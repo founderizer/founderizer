@@ -8,7 +8,7 @@ not an entry. This suite holds the line in three ways:
   1. **The facts did not change.** Every value the old constants had is written out below, by hand, and must be
      exactly what the table gives for codex, claude and grok. That is the regression fence: a wrong edit of an
      entry fails here and not in production.
-  2. **Nothing reads a runtime's name to decide.** The AST of hub.py, fleet.py and lifecycle.py is walked for a
+  2. **Nothing reads a runtime's name to decide.** The AST of the hub, fleet.py and lifecycle.py is walked for a
      comparison of a runtime against a name, and the functions that still hold one are exactly the ones named in
      MECHANICS, each with the reason it is code and not a fact.
   3. **A fourth entry is the only edit.** A stand-in provider is put in the table and every reader answers for it:
@@ -26,7 +26,7 @@ from unittest.mock import patch
 
 import acp_programs
 import fleet
-from leftovers import ROOT, scratch_home
+from leftovers import ROOT, hub_source, scratch_home
 import hub
 import hubsetup
 import lifecycle
@@ -136,8 +136,9 @@ ACP_FACTS = {
 # The functions that still compare a runtime against a name, and why each one is code and not a fact. A new name
 # here is a decision: either the comparison belongs in the table, or this line says what mechanics it holds.
 MECHANICS = {
-    # The hub decides nothing from a runtime's name any more: every answer it gives comes from an entry.
-    "hub.py": {},
+    # The hub decides nothing from a runtime's name any more: every answer it gives comes from an entry. "hub" is the
+    # package hub/, each of its files (hub_source).
+    "hub": {},
     "lifecycle.py": {
         "runtime": "each provider's own status command, and the words it answers a sign-in reading with",
         "read_models": "whether the names of a provider's model options are its own",
@@ -466,7 +467,7 @@ class NoSecondHome(unittest.TestCase):
                         found.setdefault(holder, []).extend(sorted(said & self.NAMES))
                 walk(child, child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else holder)
 
-        walk(ast.parse((KIT / name).read_text()), name)
+        walk(ast.parse(hub_source() if name == "hub" else (KIT / name).read_text()), name)
         return {k: sorted(set(v)) for k, v in found.items()}
 
     @staticmethod
@@ -482,13 +483,13 @@ class NoSecondHome(unittest.TestCase):
                                  f"A new one belongs in lifecycle.RUNTIMES, or in MECHANICS with its reason.")
 
     def test_the_table_is_where_a_runtime_is_named(self):
-        """hub.py decides nothing from a name any more: its one mention is the pointer into Codex's own entry that
+        """The hub decides nothing from a name any more: its one mention is the pointer into Codex's own entry that
         the device sign-in prompt of a server install is checked against."""
-        text = (KIT / "hub.py").read_text()
+        text = hub_source()
         named = [line.strip() for line in text.splitlines() if any(f'"{n}"' in line for n in self.NAMES)]
         self.assertEqual(named, ['CODEX_SIGN_IN = RUNTIMES["codex"]["sign_in"]["url"]     '
                                  '# the link of its own device sign-in (sign_in_prompt)'],
-                         "hub.py names a runtime again. The fact belongs in lifecycle.RUNTIMES, and a pointer into "
+                         "The hub names a runtime again. The fact belongs in lifecycle.RUNTIMES, and a pointer into "
                          "one entry belongs in this assertion with the reason it is that runtime's own.")
 
 

@@ -215,7 +215,7 @@ class Servers(OwnerAPI):
         (seed / "team.json").write_text(json.dumps(team, indent=2) + "\n")
         for name in TEAM["agents"]:
             (seed / "profiles" / f"{name}.md").write_text(PROFILE % name)
-        shutil.copy(Path(hub.__file__).with_name("join.sh"), seed / "join.sh")
+        shutil.copy(Path(hub.CODE_DIR) / "join.sh", seed / "join.sh")
         git("init", "-q", str(seed))
         git("add", "-A", cwd=seed)
         git("commit", "-q", "-m", "seed", cwd=seed)
@@ -2902,7 +2902,7 @@ class JoinLineStops(unittest.TestCase):
 
     CODE = "ABCD-EFGH-JKLM"
     ADDRESS = "100.64.0.9"
-    APP = Path(hub.__file__).with_name("app")       # the apps' folder, which the published repository never has
+    APP = Path(hub.CODE_DIR) / "app"                # the apps' folder, which the published repository never has
     NO_APP = "the apps' folder app/ is not in this tree (the published repository has none)"
 
     def line(self, kind="linux", tags=("tag:fleet",)):
@@ -4716,7 +4716,7 @@ class HomeReading(ServerService):
         svc = self.service()
         self.add_agent(runtime="codex")
         svc.loop(rounds=1)
-        shutil.copy(Path(hub.__file__).with_name("home_reading.py"), self.own / "home_reading.py")
+        shutil.copy(Path(hub.CODE_DIR) / "home_reading.py", self.own / "home_reading.py")
         reading = json.dumps({"version": 1, "read": 1700000000.0, "more": 0, "cut": [],
                               "items": [{"kind": "dot", "name": ".bashrc", "size": 3, "sha256": "b" * 64}]}).encode()
         seen, outputs, writers = [], {}, []

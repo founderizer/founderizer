@@ -3516,14 +3516,14 @@ class DoorCalls(Access):
         with self.assertRaisesRegex(hub.ToolError, "An item with a door_host needs door_script"):
             hub.t_raise_needs_you("manager", dict(base, details="cp -a /srv/app/uploads /root/uploads-copy"))
 
-    @unittest.skipUnless((Path(hub.__file__).parent / "app").is_dir(),
+    @unittest.skipUnless((Path(hub.CODE_DIR) / "app").is_dir(),
                          "the apps' folder app/ is not in this tree (the published repository has none)")
     def test_the_app_s_numbers_of_a_door_script_are_the_hub_s(self):
         """The owner's Mac and iPhone check a door card's script by DoorCall.swift (DoorCall.checked) before they sign
         Run it once, with the long bounds of the Mac that says long=1. Bug: the hub takes a card that his Mac
         refuses, so he cannot answer it with Run it once, or refuses one that his Mac signs."""
         import re
-        text = (Path(hub.__file__).parent / "app/Sources/FleetCore/DoorCall.swift").read_text()
+        text = (Path(hub.CODE_DIR) / "app/Sources/FleetCore/DoorCall.swift").read_text()
         numbers = dict(re.findall(r"public static let (\w+) = ([0-9_]+)\n", text))
         self.assertEqual({name: int(numbers[name].replace("_", "")) for name in (
             "scriptCharacters", "scriptLines", "lineCharacters", "runCharacters", "denseCharacters", "gapSpaces",

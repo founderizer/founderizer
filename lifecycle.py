@@ -264,8 +264,8 @@ def service_path(home):
 
 
 def hub_start(python):
-    """The command of the hub's service: `python3 -m hub`, which finds hub.py in the unit's WorkingDirectory, the
-    code's folder, and not `python3 <folder>/hub.py`.
+    """The command of the hub's service: `python3 -m hub`, which finds the hub package (hub/, R16; hub.py before it) in
+    the unit's WorkingDirectory, the code's folder, and not `python3 <folder>/hub.py`.
 
     Python keeps the syntax tree of a file that it runs by its path until that file ends (for a module it frees
     the tree before the module runs), and it compiles the file again at every start. A module it compiles one time
@@ -3793,8 +3793,9 @@ HUB_REPOSITORIES = ("founderizer.git", "fleet-pilot.git")
 # each other untracked file and folder but outputs/. A file there beside fleet.py would run: Python puts the folder of
 # its program first on its path, so a json.py there is the json module of the helper and of its hooks (Door's read).
 FOLLOW_KEPT = (
-    # Python's compiled files of the hub's modules on the hub's machine: hubpieces writes hub.py's whole compiled file
-    # there, which a hub of 1 GB needs at a restart. The helper, its hooks and each program in its windows never read
+    # Python's compiled files of the hub's modules on the hub's machine, also those of the hub package's parts in
+    # hub/__pycache__/ (the pattern holds at any depth), which a hub reads at a restart in place of a compile. The
+    # helper, its hooks and each program in its windows never read
     # them: they compile under PYCACHE_DIR, which each follow empties (fleet.PYCACHE, fleet.in_checkout).
     "__pycache__/",
     # the worktrees of the sub-agents of a Claude Code session that runs in the checkout (fleet.start_window): a

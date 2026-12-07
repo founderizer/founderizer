@@ -36,7 +36,7 @@ import lifecycle
 import hub
 from test_release_turns import helper_reports
 from test_ui_api import OwnerAPI, SourceHandler
-from leftovers import ROOT, scratch_home
+from leftovers import ROOT, hub_source, scratch_home
 
 CLAUDE_URL = "https://claude.ai/oauth/authorize?code=1&state=abc"
 CODEX_URL = "https://auth.openai.com/activate?user_code=WXYZ-1234"
@@ -1856,7 +1856,7 @@ class HelperSide(unittest.TestCase):
 class NoTokenPath(unittest.TestCase):
     """The feature's own source, read as text: the shortcut that would break the terms is not in it."""
 
-    TEXT = {name: (KIT / name).read_text() for name in ("hub.py", "fleet.py", "lifecycle.py")}
+    TEXT = {"hub": hub_source(), **{name: (KIT / name).read_text() for name in ("fleet.py", "lifecycle.py")}}
 
     def code_of(self, name, first, last):
         """The lines of one region, without its comments: what the program does, not what it says about itself."""
@@ -1866,12 +1866,13 @@ class NoTokenPath(unittest.TestCase):
                          if not line.lstrip().startswith("#"))
 
     def test_the_hub_never_asks_for_a_lasting_token(self):
-        region = self.code_of("hub.py", "LOGIN_RUNTIMES = ", "def machine_rows():")
+        region = self.code_of("hub", "LOGIN_RUNTIMES = ", "def machine_rows():")
         for forbidden in ("setup-token", "ANTHROPIC_API_KEY", "refresh_token", "access_token", "CLAUDE_CODE_OAUTH"):
             self.assertNotIn(forbidden, region)
 
     def test_the_hub_keeps_no_column_for_a_code_or_a_link(self):
-        table = self.code_of("hub.py", "CREATE TABLE IF NOT EXISTS signin_jobs", "CREATE TABLE IF NOT EXISTS owner_devices")
+        table = self.code_of("hub", "CREATE TABLE IF NOT EXISTS signin_jobs",
+                             "CREATE TABLE IF NOT EXISTS owner_devices")
         for forbidden in ("code", "url", "token", "secret"):
             self.assertNotIn(forbidden, table, f"the records keep a {forbidden} of a sign-in")
 
@@ -1883,7 +1884,7 @@ class NoTokenPath(unittest.TestCase):
         self.assertIsNone(entry["sign_in"])
         self.assertIn("It runs on your xAI key", entry["no_sign_in"])
         self.assertIn('"grok"', self.TEXT["lifecycle.py"])
-        for name in ("hub.py", "fleet.py"):     # no second home for the fact, in either half
+        for name in ("hub", "fleet.py"):     # no second home for the fact, in either half
             self.assertNotIn('"grok"', self.TEXT[name])
             self.assertNotIn("'grok'", self.TEXT[name])
 

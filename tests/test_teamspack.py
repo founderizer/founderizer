@@ -513,22 +513,24 @@ class Seam(Folders):
         self.assertEqual((hub.teams_part("demo"), self.refused("demo"), self.refused("other")), (None, off, off))
 
     def test_a_call_gives_the_part_the_hub_s_names_first_and_only_for_a_name_that_core_declares(self):
-        """part.<name>(...) calls <name>(H, ...); H reads the hub's names as they are at the call and writes none; Core
-        reaches only the names of TEAMS_CALLS. The bugs: Core calls a function that it does not declare, and the
-        fault shows only on a customer's hub; a part puts a function of its own in the place of the hub's."""
+        """part.<name>(...) calls <name>(H, ...); H reads the hub's names that its TeamsHost declares (R16), as they are
+        at the call, and writes none; Core reaches only the names of TEAMS_CALLS. The bugs: Core calls a function that
+        it does not declare, and the fault shows only on a customer's hub; a part puts a function of its own in the
+        place of the hub's; a part reads a name of the hub that Core does not give it (q)."""
         self.package({"teams_demo.py": DEMO})
         self.licence(LIVE)
         self.assertEqual(hub.build_schema(), [])
         part = hub.teams_part("demo")
         names, args = part.start(1, 2)
         self.assertEqual((names, args), (hub.TEAMS_H, (1, 2)))
-        self.assertIs(names.q, hub.q)
-        with patch.object(hub, "kv_get", lambda key: "patched"):
-            self.assertEqual(names.kv_get("x"), "patched")
-        for wrong in (lambda: part.secret, lambda: part.place, lambda: names.no_such_name,
-                      lambda: setattr(part, "x", 1), lambda: setattr(names, "q", print), lambda: delattr(names, "q")):
+        self.assertIs(names.read_row, hub.read_row)
+        with patch.object(hub, "now", lambda: "patched"):
+            self.assertEqual(names.now(), "patched")
+        for wrong in (lambda: part.secret, lambda: part.place, lambda: names.no_such_name, lambda: names.q,
+                      lambda: setattr(part, "x", 1), lambda: setattr(names, "read_row", print),
+                      lambda: delattr(names, "read_row")):
             self.assertRaises(AttributeError, wrong)
-        self.assertIs(names.q, hub.q)
+        self.assertIs(names.read_row, hub.read_row)
 
     def test_a_fault_of_one_teams_file_is_a_line_of_build_schema_and_the_other_parts_load(self):
         """build_schema raises nothing, so the hub starts on Core whatever a Teams file does: an import that raises or
@@ -827,7 +829,7 @@ class Seam(Folders):
         code = self.folder()
         (code / "teams_demo.py").write_text(DEMO + 'FROM = "the source tree"\n')
         self.licence(LIVE)
-        with patch.object(hub, "__file__", str(code / "hub.py")):
+        with patch.object(hub, "CODE_DIR", str(code)):
             hub.CFG["teams_source"] = True
             self.assertEqual(hub.build_schema(), [])
             self.assertEqual(sys.modules["teams_demo"].FROM, "the source tree")

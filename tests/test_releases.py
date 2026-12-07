@@ -1094,11 +1094,10 @@ class Repositories(unittest.TestCase):
 
     def runner(self, selftest=None, verify=None, schema=None, git=None):
         """Git for real; the three checks from a table, because `selftest.py` and `fleet.py verify` take minutes
-        and read the machine they run on, and the schema check needs a real `hub.py` in the clone, which this
-        fixture's two-line stand-in is not (`test_schema_guard.py` runs that one for real). The writer of the clone's
-        compiled hub.py (hubpieces.py) fails, as in a clone of a release from before it: so each release of these
-        tests also proves that a writer that fails stops nothing. Everything else is a mistake in the code under
-        test."""
+        and read the machine they run on, and the schema check needs a real hub in the clone, which this
+        fixture's two-line stand-in is not (`test_schema_guard.py` runs that one for real). Everything else, also the
+        writer of a compiled hub.py in pieces that the checks ran first until the hub package (R16), is a mistake in
+        the code under test."""
         selftest = selftest if selftest is not None else (0, WHOLE_OUT, "")
         verify = verify if verify is not None else (0, HEALTHY_VERIFY, "")
         schema = schema if schema is not None else (0, WHOLE_SCHEMA, "")
@@ -1116,8 +1115,6 @@ class Repositories(unittest.TestCase):
                 return verify
             if "--check-schema" in argv:
                 return schema
-            if argv[1:] == ["-B", "-m", "hubpieces"]:
-                return 1, "", "No module named hubpieces"
             raise AssertionError("the update ran something unexpected: " + " ".join(argv))
         return run
 
@@ -1838,7 +1835,7 @@ class Causes(Repositories):
 
     def test_the_checks_run_under_their_limit_and_git_does_not(self):
         """A check that does not fit the server's memory ran for 300 s while the server swapped and the hub answered
-        nothing (15 November 2026). The four checks run under the limit, at the lowest priority and in a memory scope
+        nothing (15 November 2026). The three checks run under the limit, at the lowest priority and in a memory scope
         with no swap where systemd gives one, so such a check ends in seconds; git's own steps run as before."""
         limit = ["nice", "-n", "19"]
         answer = releases.Update(str(self.kit), releases.check(manifest(self.publish(self.code(2))), KEY),
@@ -1846,7 +1843,7 @@ class Causes(Repositories):
                                  database=str(self.kit / "team.json")).apply()
         self.assertEqual(answer["state"], releases.DONE, answer["says"])
         checks = [argv for argv in self.ran if argv[0] != "git"]
-        self.assertEqual(len(checks), 4)            # hubpieces, the schema, selftest.py and fleet.py verify
+        self.assertEqual(len(checks), 3)            # the schema, selftest.py and fleet.py verify
         self.assertTrue(all(argv[:3] == limit and argv[3] == sys.executable for argv in checks), checks)
         everywhere = lambda name: "/usr/bin/" + name
         scope = lambda argv, timeout=None: (0, "536870912", "") if argv[0] == "systemd-run" else (1, "", "")
@@ -2182,7 +2179,7 @@ class HubRoutes(OwnerAPI):
         self.assertIn('CFG["team_path"] = os.path.abspath(args.team)', source)
         self.assertIn("db_path = os.path.expanduser(args.db)", source)
         self.assertIn('CFG["db_path"] = db_path', source)
-        self.assertEqual(hub.TEAM_DEFAULT, os.path.join(os.path.dirname(os.path.abspath(hub.__file__)), "team.json"))
+        self.assertEqual(hub.TEAM_DEFAULT, os.path.join(hub.CODE_DIR, "team.json"))
         with patch.dict(hub.CFG, {"team_path": os.path.abspath(hub.TEAM_DEFAULT),
                                   "db_path": os.path.expanduser(hub.DB_DEFAULT)}):
             self.assertTrue(hub.installed_hub())                # only compares paths: nothing is read or written
@@ -4350,7 +4347,7 @@ class HubUpdates(Repositories, HubRoutes):
         self.assertEqual((code, self.newest()["state"]), (200, releases.DONE))
         self.assertEqual(seen, [room])
         checks = [argv for argv in self.ran if argv[0] != "git"]
-        self.assertEqual(len(checks), 4)
+        self.assertEqual(len(checks), 3)            # the schema, selftest.py and fleet.py verify
         self.assertTrue(all(argv[:2] == ["env", "LIMIT=1"] for argv in checks), checks)
         self.assertEqual(during, [("updating", None)])
 

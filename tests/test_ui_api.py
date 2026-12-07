@@ -32,8 +32,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import hub
-from leftovers import (HUB_FILES, ROOT, TEST_DIR, hub_files, parent_pipe, removed_when_gone, tmux_socket, when_gone,
-                       while_this_test_runs)
+from leftovers import (HUB_FILES, ROOT, TEST_DIR, hub_files, hub_source, parent_pipe, removed_when_gone, tmux_socket,
+                       when_gone, while_this_test_runs)
 
 KIT = ROOT
 
@@ -1168,11 +1168,10 @@ class AttachmentFolder(unittest.TestCase):
             self.assertEqual(os.listdir(os.path.join(self.tmp.name, "machine")), [])
 
     def test_the_check_names_every_file_that_hub_py_keeps_below_the_home_folder(self):
-        """A file that hub.py keeps in ~/.fleet (or in ~/.config/founderizer, as the key of the Google file) later has
+        """A file that the hub keeps in ~/.fleet (or in ~/.config/founderizer, as the key of the Google file) later has
         no check until it is in REAL_FILES and in leftovers.HUB_FILES, and its writers are in OWN_FILE_FIRST: this
         fails for it. The database is the one that each test connects."""
-        with open(os.path.join(KIT, "hub.py"), encoding="utf-8") as f:
-            source = f.read()
+        source = hub_source()
         below = dict(re.findall(r'^([A-Z_]+) = os\.path\.expanduser\("~/(?:\.fleet|\.config/founderizer)/([^"]+)"\)',
                                 source, re.M))
         self.assertEqual(re.findall(r'^[A-Z_]+ = os\.path\.expanduser\("~/\.config/.*$', source, re.M),
@@ -1188,14 +1187,14 @@ class AttachmentFolder(unittest.TestCase):
         self.assertLessEqual(set(OWN_FILE_FIRST.values()), set(HUB_FILES))
 
     def test_a_tool_that_serves_a_hub_of_its_own_gives_it_files_of_its_own(self):
-        """ui_fixture.py and the decode check connect a database of their own and serve hub.py in their process,
+        """ui_fixture.py and the decode check connect a database of their own and serve the hub in their process,
         where no check of this module runs: each passes leftovers.hub_files to hub.CFG. On 13 November 2026 each run
         of the decode check left its upload in ~/.fleet/attachments of the owner's Mac, and the fixture's timer
         swept that folder. hubsetup.py is the installer of a real hub."""
         tools = {}
-        for path in sorted({*Path(ROOT).glob("*.py"), *Path(TEST_DIR).glob("*.py")}):
+        for path in sorted({*Path(ROOT).glob("*.py"), *Path(TEST_DIR).glob("*.py")}):    # the hub's own are in hub/
             text = path.read_text(encoding="utf-8")
-            if not path.name.startswith("test_") and path.name not in ("hub.py", "hubsetup.py") \
+            if not path.name.startswith("test_") and path.name != "hubsetup.py" \
                     and re.search(r"^\s*hub\.DB = sqlite3\.connect\(", text, re.M):
                 tools[path.name] = "hub.CFG.update(**hub_files(" in text
         self.assertIn("ui_fixture.py", tools, "the scan found none: its pattern no longer matches the tools")

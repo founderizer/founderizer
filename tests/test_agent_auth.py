@@ -287,7 +287,8 @@ class Routes(OwnerAPI):
                          [("fault", "hub", "ConnectionError", 1)])
         raised = inspect.getsourcelines(hub.chat_without_tools)
         line = raised[1] + next(i for i, text in enumerate(raised[0]) if text.strip().startswith("raise "))
-        self.assertEqual(faults[0]["frames"], [["hub.py", line]])
+        where = os.path.relpath(hub.chat_without_tools.__code__.co_filename, hub.CODE_DIR)     # hub/<part>.py
+        self.assertEqual(faults[0]["frames"], [[where, line]])
         code, answer = self.mcp("/mcp/alpha/test-generation/owner-chat/1", BOX, token=second)
         self.assertEqual(code, 200, answer)                 # the second chat listed its tools
         self.credential("alpha", BOX, kind="chat")

@@ -34,7 +34,7 @@ import hub
 import hubsetup
 import onboard
 import owner_mcp
-from leftovers import parent_pipe
+from leftovers import hub_source, parent_pipe
 from test_ui_api import OwnerAPI
 
 MAC, STRANGER, PHONE = "127.0.0.1", "127.0.0.9", "127.0.0.5"    # the owner's computer (OwnerAPI), another, a phone
@@ -198,12 +198,13 @@ class Rule(WithKeyFolder):
     def test_the_key_is_asked_inside_the_one_owner_rule(self):
         """The key is asked in Handler.allowed itself, for the name "owner" however a route came by that name. The
         address alone is taken in one place: the route that registers a key."""
-        source = Path(hub.__file__).read_text(encoding="utf-8")
+        source = hub_source()
         self.assertEqual(source.count("address_only=True"), 1)
         rule = source[source.index("    def allowed(self, who, broker=False, address_only=False):"):
                       source.index("    def works_for(self, agent):")]
         self.assertIn('        if who == "owner":\n            return True if address_only else self.owner_key_allowed()', rule)
-        route = source[source.index("    def ui_owner_key(self):"):source.index("    def device_allowed(self, device):")]
+        start = source.index("    def ui_owner_key(self):")
+        route = source[start:source.index("\n    def ", start)]                # the route alone, to its next method
         self.assertIn('self.allowed("owner", address_only=True)', route)
 
     def test_a_head_request_asks_for_the_key_too(self):
@@ -1853,7 +1854,7 @@ class HubThatStarts(unittest.TestCase):
                                     "--host", "127.0.0.1", "--port", str(port), "--db", str(root / "records" / "pilot.db"),
                                     "--team", str(root / "team.json"), "--tick", "60", "--parent-pipe", str(pipe)],
                                    pass_fds=fds, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                   cwd=str(Path(hub.__file__).resolve().parent), env=dict(os.environ, HOME=str(root)))
+                                   cwd=hub.CODE_DIR, env=dict(os.environ, HOME=str(root)))
         self.addCleanup(started.wait)
         self.addCleanup(started.terminate)
         base = f"http://127.0.0.1:{port}"

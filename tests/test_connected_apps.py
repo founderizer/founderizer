@@ -9,6 +9,7 @@ import ast
 import hashlib
 import http.client
 import http.server
+import inspect
 import json
 import os
 import re
@@ -28,6 +29,7 @@ from unittest.mock import patch
 
 import hub
 import oauth_server
+from leftovers import hub_source
 from test_ui_api import OwnerAPI
 
 NAME = "hub-1.tail0000.ts.net"          # the hub's DNS name on the private network, an example
@@ -100,7 +102,7 @@ class Dormant(Base):
         with patch.dict(os.environ, {"CONNECT_TEST": "1", "FLEET_CONNECT": "1"}):
             self.assertFalse(hub.capp_allowed())
         # The code names the switch twice: its definition, and capp_allowed's reading of it. Nothing writes it.
-        tree = ast.parse(Path(hub.__file__).read_text())
+        tree = ast.parse(hub_source())
         uses = [(type(n.ctx).__name__, n.lineno) for n in ast.walk(tree) if isinstance(n, ast.Name)
                 and n.id == "CONNECT_TEST"]
         self.assertEqual([kind for kind, _ in uses], ["Store", "Load"], uses)
@@ -293,30 +295,30 @@ class Offer(Base):
 
     def test_the_parity_report_reads_the_new_name(self):
         import importlib.util
-        source = Path(hub.__file__).parent / "app/windows/parity.py"
+        source = Path(hub.CODE_DIR) / "app/windows/parity.py"
         if not source.exists():         # the hub's own repository has no copy of the apps: nothing to hold there
             self.skipTest("the apps' parity report is not in this tree")
         spec = importlib.util.spec_from_file_location("parity", source)
         parity = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(parity)
-        self.assertIn("connect_offer", parity.hub_features(hub.__file__))
+        self.assertIn("connect_offer", parity.hub_features(os.path.join(hub.CODE_DIR, "hub")))     # the package
 
 
 class GateWords(unittest.TestCase):
     """The Mac app's sentence for each stop of the root step (app/Sources/FleetCore/ConnectGate.swift, ConnectGate
-    .matches) is chosen by words of the hub's own message. Each of those words stands in hubsetup.py or hub.py, so a
-    change of a message here cannot leave the Mac's match behind."""
+    .matches) is chosen by words of the hub's own message. Each of those words stands in hubsetup.py or the hub's
+    source, so a change of a message here cannot leave the Mac's match behind."""
 
     def test_each_match_of_the_mac_is_in_the_hubs_own_messages(self):
         import hubsetup
-        root = Path(hub.__file__).parent
+        root = Path(hub.CODE_DIR)
         source = root / "app/Sources/FleetCore/ConnectGate.swift"
         if not source.exists():         # the hub's own repository has no copy of the apps: nothing to hold there
             self.skipTest("the Mac app's source is not in this tree")
         swift = source.read_text()
         phrases = re.findall(r'Match\(\s*"((?:[^"\\]|\\.)*)"', swift)
         self.assertGreaterEqual(len(phrases), 18, phrases)
-        sources = (root / "hubsetup.py").read_text() + (root / "hub.py").read_text()
+        sources = (root / "hubsetup.py").read_text() + hub_source()
         built = [shlex.join(hubsetup.tailscale_argv("funnel-off")) + "` failed: ", hubsetup.CONNECT_NO_FUNNEL,
                  hubsetup.CONNECT_NO_HTTPS, hubsetup.CONNECT_FUNNEL_WAITS, hub.CAPP_NO_FUNNEL, hub.CAPP_NO_FOLDER,
                  hub.CAPP_NO_GATE]
@@ -1195,13 +1197,13 @@ class Separate(unittest.TestCase):
         self.assertNotIn(hub.ConnectHandler, hub.Handler.__mro__)
         own = {k: v for k, v in vars(hub.ConnectHandler).items() if callable(v)}
         for key, value in own.items():
-            self.assertIsNot(value, vars(hub.Handler).get(key), key)
+            self.assertIsNot(value, inspect.getattr_static(hub.Handler, key, None), key)     # its own or a base's
             # the base class's own hooks, by name: the routes, the log line and the Server header
             self.assertTrue(key.startswith("capp_") or key in ("do_GET", "do_POST", "do_DELETE", "log_message",
                                                                "version_string", "send_error"), key)
 
     def test_the_connected_apps_code_never_calls_an_owner_gate_or_handler(self):
-        tree = ast.parse(Path(hub.__file__).read_text())
+        tree = ast.parse(hub_source())
         region = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))
                   and (n.name.startswith("capp_") or n.name in ("ConnectHandler", "CappServer", "save_connect"))]
         self.assertGreater(len(region), 30)
@@ -1762,7 +1764,7 @@ class Tokens(Socket):
         self.assertEqual(self.mcp(second["access_token"], "ping")[0], 401)
         self.assertEqual(self.refresh(client_id, second["refresh_token"])[1]["error"], "invalid_grant")
         # and the hub's start calls it right after it took a copy (main, after take_restore)
-        tree = ast.parse(Path(hub.__file__).read_text())
+        tree = ast.parse(hub_source())
         main = next(f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name == "main")
         taken = [n for n in ast.walk(main) if isinstance(n, ast.If) and isinstance(n.test, ast.Name)
                  and n.test.id == "restored" and any(isinstance(c, ast.Call) and getattr(c.func, "id", "") ==

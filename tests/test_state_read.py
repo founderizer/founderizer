@@ -94,6 +94,7 @@ import urllib.request
 from unittest.mock import patch
 
 import hub
+from leftovers import hub_source
 from test_ui_api import KIT, PATIENCE, OwnerAPI, parent_pipe
 
 # Seconds that a test waits for a hub.py of its own to answer after its start, on a loaded machine too.
@@ -1268,8 +1269,11 @@ class KeptSearch(StateCase):
                      "SCAN_INDEXES", "SCAN_INDEXES_LOCK", "SCAN_INDEXES_KEPT", "scan_hashes", "SCAN_WORK",
                      "SCAN_RUNS_KEPT", "TooCostly", "CHAT_FILE_TOO_MUCH"}
         allowed = set(hub.SEARCH_CODE) | set(hub.SEARCH_VALUES) | set(dir(builtins)) | modules | passes_on
+        # a class's source is read from the hub's own (inspect looks for a class of hub in hub/__init__.py alone)
+        classes = {node.name: node for node in ast.parse(hub_source()).body if isinstance(node, ast.ClassDef)}
         for name in hub.SEARCH_CODE:
-            fn = ast.parse(textwrap.dedent(inspect.getsource(getattr(hub, name)))).body[0]
+            fn = classes[name] if isinstance(getattr(hub, name), type) else \
+                ast.parse(textwrap.dedent(inspect.getsource(getattr(hub, name)))).body[0]
             names = [n for n in ast.walk(fn) if isinstance(n, ast.Name)]
             own = {a.arg for a in ast.walk(fn) if isinstance(a, ast.arg)} | {
                 n.id for n in names if isinstance(n.ctx, ast.Store)} | {
@@ -1277,16 +1281,16 @@ class KeptSearch(StateCase):
             self.assertLessEqual({n.id for n in names if isinstance(n.ctx, ast.Load)} - own, allowed, name)
 
     def test_the_version_is_the_code_that_runs(self):
-        """search_version reads the code that this process runs and never hub.py on the disk, which a release changes
-        before the hub starts again: an old process would write the version of the new code. It is the same in each
-        process of one code (a set's order changes with the hash seed), and another when the search, one of its values
-        or the cache's own code changes."""
+        """search_version reads the code that this process runs and never the hub's files on the disk, which a release
+        changes before the hub starts again: an old process would write the version of the new code. It is the same in
+        each process of one code (a set's order changes with the hash seed), and another when the search, one of its
+        values or the cache's own code changes."""
         version = hub.search_version.__wrapped__()
         with patch("builtins.open", side_effect=OSError("no disk")):
             self.assertEqual(hub.search_version.__wrapped__(), version)
         for seed in ("1",):         # this process has a random seed of its own
             other = subprocess.run([sys.executable, "-B", "-c", "import hub; print(hub.search_version())"],
-                                   cwd=os.path.dirname(os.path.abspath(hub.__file__)), check=True, text=True,
+                                   cwd=hub.CODE_DIR, check=True, text=True,
                                    capture_output=True, env=dict(os.environ, PYTHONHASHSEED=seed)).stdout.strip()
             self.assertEqual(other, version)
         for change in (patch.object(hub, "rest_ends", hub.run_least),
@@ -1577,15 +1581,15 @@ class OwnMoment(StateCase):
         self.assertIsNone(hub.reader())
 
     def test_the_build_reads_the_records_and_the_team_only_through_its_moment(self):
-        """Every function that the body of the state's `with state_moment()` reaches in hub.py reads the records through
-        q, q1, read_rows, read_row or db_read (kv_get's since R13), and the team through team_read, which read the
-        moment's (SNAP) first, and none writes. One that named DB or TEAM itself would read the records or the team of
-        now, and a writer would write from a read. So does the moment of a cursor's changes (cursor_delta, R24), which
-        makes the views of the reports, their grant lines and the duties inside it: a grant line that took a resource's
-        title from TEAM (grant_names) would name it as the team of now beside the rows of the moment. The scan follows
-        names: a call through an attribute (self.x(), obj.y()), a function in a table or code in another module is not
-        followed. The blocks have no self. at all, and this test keeps it so."""
-        tree = ast.parse(inspect.getsource(hub))
+        """Every function that the body of the state's `with state_moment()` reaches in the hub reads the records
+        through q, q1, read_rows, read_row or db_read (kv_get's since R13), and the team through team_read, which read
+        the moment's (SNAP) first, and none writes. One that named DB or TEAM itself would read the records or the team
+        of now, and a writer would write from a read. So does the moment of a cursor's changes (cursor_delta, R24),
+        which makes the views of the reports, their grant lines and the duties inside it: a grant line that took a
+        resource's title from TEAM (grant_names) would name it as the team of now beside the rows of the moment. The
+        scan follows names: a call through an attribute (self.x(), obj.y()), a function in a table or code in another
+        module is not followed. The blocks have no self. at all, and this test keeps it so."""
+        tree = ast.parse(hub_source())
         functions = {}
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
@@ -1593,6 +1597,11 @@ class OwnMoment(StateCase):
                 for sub in node.body if isinstance(node, ast.ClassDef) else ():
                     if isinstance(sub, ast.FunctionDef):
                         functions[f"{node.name}.{sub.name}"] = sub
+        # Handler's routes stand in its bases (UiRoutes, ...): Handler.<name> is the method that its MRO finds
+        for base in [b.id for b in functions["Handler"].bases if isinstance(b, ast.Name) and b.id in functions]:
+            for sub in functions[base].body:
+                if isinstance(sub, ast.FunctionDef):
+                    functions.setdefault(f"Handler.{sub.name}", sub)
 
         def names(node):
             return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}

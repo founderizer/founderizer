@@ -20,7 +20,7 @@ import uuid
 from unittest.mock import patch
 
 import fleet
-from leftovers import scratch_home
+from leftovers import hub_source, scratch_home
 import hub
 import lifecycle
 import test_chat_apps
@@ -1670,7 +1670,7 @@ class Conversations(Base):
         the task's own agent (the owner's line of a resume and of a steer, a late permission word, a job's outcome, a
         reminder), it is about no task (a machine's notices, the door's report), it is about a task that an owner
         chat opened (start_task), or it has a key of its own (a report: reports.event_id)."""
-        direct = {node.name for node in ast.walk(ast.parse(inspect.getsource(hub)))
+        direct = {node.name for node in ast.walk(ast.parse(hub_source()))
                   if isinstance(node, ast.FunctionDef) and any(
                       isinstance(c, ast.Call) and getattr(c.func, "id", None) == "filed_under"
                       for c in ast.walk(node))}

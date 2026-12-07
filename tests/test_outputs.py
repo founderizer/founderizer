@@ -1875,7 +1875,7 @@ class Revision(unittest.TestCase):
             hub.CFG["team_path"] = str(kit / "team.json")
             self.assertEqual(hub.kit_revision(), head)
         hub.CFG.pop("team_path")                    # and the hub's own checkout reads its own commit, as the vault page
-        here = os.path.dirname(os.path.abspath(hub.__file__))
+        here = hub.CODE_DIR
         self.assertEqual(hub.kit_revision(), git("rev-parse", "HEAD", cwd=here))
 
 

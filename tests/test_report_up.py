@@ -507,8 +507,7 @@ class Circles(Base):
         hub.circle_sweep(self.clock)
         self.assertIn(f"{hub.tref(fourth)} is the 4th task of one chain", self.said()[3])
         self.assertTrue(self.said()[3].endswith(hub.CIRCLE_CHAIN_SAYS), self.said()[3])
-        with open(os.path.join(os.path.dirname(os.path.abspath(hub.__file__)), "rules", "manager.md"),
-                  encoding="utf-8") as f:
+        with open(os.path.join(hub.CODE_DIR, "rules", "manager.md"), encoding="utf-8") as f:
             rule = f.read()
         self.assertIn("**A chain of follow-ups whose last task ended badly**", rule)     # the rule that it names
         self.assertIn("causes that exclude each other", rule)

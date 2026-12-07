@@ -564,7 +564,7 @@ class Schema(RowsCase):
         holds an address, or follows the hash seed of its process (a set), would make each start of the same release
         count every block once, and each reader read every block again after each restart: two processes with other
         seeds give the same digests."""
-        here = pathlib.Path(hub.__file__).resolve().parent
+        here = pathlib.Path(hub.CODE_DIR).resolve()
         said = set()
         for seed in ("1", "2"):
             done = subprocess.run([sys.executable, "-c", "import hub; print(hub.code_digest(('rows_read',)), "

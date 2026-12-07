@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 import hub
 import test_chat_apps
+from leftovers import hub_source
 from test_memory import Base, LESSON, PREVENTS
 
 KEY = "hunter2hunter2"           # stands for a login the owner registers AFTER the text below was stored
@@ -656,7 +657,7 @@ class MemoryIsNotAPermission(Base):
     quality problem instead of a security one, so it is checked in the source and not only in behaviour: a later
     change that reads a lesson to decide a grant, a hold, a duty or a tool fails here."""
 
-    # The functions that may read these two tables at all. Everything else in hub.py decides something.
+    # The functions that may read these two tables at all. Everything else in the hub decides something.
     MEMORY_READERS = ("memory_", "memories_", "t_remember", "t_recall", "t_forget", "mref",
                       # the history index (AUTONOMY.md P6): an agent's own lessons, for its own search, decide nothing
                       "history_streams",
@@ -670,8 +671,7 @@ class MemoryIsNotAPermission(Base):
 
     def tables_read_by(self, table, allowed):
         """The hub's own functions that name this table in SQL, minus the ones allowed to."""
-        with open(hub.__file__) as f:
-            source = f.read().splitlines()
+        source = hub_source().splitlines()
         where, found = None, {}
         for line in source:
             if line.startswith("def "):
@@ -862,7 +862,7 @@ class InstructionIsNotAMemory(Base):
 class StartFactsReachRunningSessions(unittest.TestCase):
     """A session keeps the words of its start, so each fact that a start reads needs its way to the sessions that
     run (W7 of the reliability plan, 21 November 2026). It is here because it reads the whole hub, as this file's
-    other checks do, so a change of hub.py plans no other file for it."""
+    other checks do, so a change of the hub plans no other file for it."""
 
     def test_each_setting_that_a_start_reads_has_its_line_or_its_reason(self):
         """W7 of the reliability plan (21 November 2026): each fact of a session's start reaches the sessions that run.
@@ -870,7 +870,7 @@ class StartFactsReachRunningSessions(unittest.TestCase):
         changes it, so the session keeps the old value, as it kept the owner's old name. The settings that
         hub.START_ROOTS reach are the rows of hub.START_SETTINGS, each a line or a reason; and each *_start_text is
         reached from those roots, so a new part of a start is not left out of this reading."""
-        tree = ast.parse(open(hub.__file__).read())
+        tree = ast.parse(hub_source())
         defs = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
         seen, todo = set(), list(hub.START_ROOTS)
         while todo:

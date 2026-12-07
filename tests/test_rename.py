@@ -18,6 +18,7 @@ import fleet
 import hub
 import hubsetup
 import verify
+from leftovers import hub_source
 from test_servers import NEW, OTHER, OWNER, ServerService, Servers, git, sha
 
 
@@ -691,8 +692,7 @@ class Columns(unittest.TestCase):
         and turn_ended: hold an agent's name, and a rename left them under the old one, so the agent was chased again
         or reviewed again. Every prefix the code builds a key from is placed: a rename moves it (hub.AGENT_KV,
         hub.AGENT_KV_SCOPED, hub.AGENT_KV_PAIRS), or it is named here with what it holds."""
-        with open(hub.__file__) as f:
-            found = kv_prefixes(f.read())
+        found = kv_prefixes(hub_source())
         placed = set(hub.AGENT_KV) | set(hub.AGENT_KV_SCOPED) | set(hub.AGENT_KV_PAIRS)
         self.assertEqual(len(placed), len(hub.AGENT_KV) + len(hub.AGENT_KV_SCOPED) + len(hub.AGENT_KV_PAIRS))
         self.assertEqual(placed & set(self.NOT_AGENT_KV), set())
@@ -731,7 +731,7 @@ class KeptUser(unittest.TestCase):
 
     def test_verify_reads_the_kept_user(self):
         users = {"fleet-scout": (4001, "/home/fleet-scout")}
-        check = verify.Verify(str(Path(hub.__file__).parent), self.TEAM, "", platform="linux", me=("fleet", 1001),
+        check = verify.Verify(hub.CODE_DIR, self.TEAM, "", platform="linux", me=("fleet", 1001),
                               passwd=users.get)
         self.assertEqual(check.agent_user("nova"), "fleet-scout")
         self.assertEqual(check.os_user("nova"), "fleet-scout")

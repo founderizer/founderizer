@@ -46,7 +46,7 @@ import owner_mcp
 import test_servers
 from test_hub_install import StandInServer
 from test_servers import NEW, OWNER, STUDIO, Servers
-from leftovers import ROOT
+from leftovers import ROOT, hub_source
 
 HERE = pathlib.Path(ROOT)
 SHELLS = [sh for sh in ("/bin/sh", "/bin/dash") if os.access(sh, os.X_OK)]     # this machine's, Debian's and Ubuntu's
@@ -287,9 +287,9 @@ class Shape(WithServer):
 
     @classmethod
     def hub_routes(cls):
-        """Every owner command route of hub.py, by the label its own `ui_command` call gives, with the fields that
+        """Every owner command route of the hub, by the label its own `ui_command` call gives, with the fields that
         route accepts and the handler's name. The hub is the list; nothing here is kept by hand."""
-        src = (HERE / "hub.py").read_text()
+        src = hub_source()
         found = {}
         for m in re.finditer(r"\n    def (ui_\w+)\(self[^)]*\):(.*?)(?=\n    def |\Z)", src, re.S):
             name, body = m.group(1), m.group(2)
@@ -308,7 +308,7 @@ class Shape(WithServer):
 
     def test_every_owner_command_route_is_a_tool_here_or_is_left_out_for_a_reason(self):
         """Does this server have all the admin actions? The hub's own `ui_command` calls are the list of owner
-        command routes, so the answer is read from hub.py and not from a list kept by hand. A new owner route makes
+        command routes, so the answer is read from the hub and not from a list kept by hand. A new owner route makes
         this fail until somebody decides whether it belongs here, which is the only way the answer stays true."""
         routes = self.hub_routes()
         mine = {self.norm(m.group(1)) for m in re.finditer(r'"(/ui/[^"]*)"', (HERE / "owner_mcp.py").read_text())}
@@ -316,7 +316,7 @@ class Shape(WithServer):
         mine.update(self.norm(op["path"]) for op in owner_mcp.python_operations())
         missing = sorted(set(routes) - mine - set(owner_mcp.NOT_TOOLS))
         self.assertEqual(missing, [], f"owner routes that are neither a tool nor in NOT_TOOLS: {missing}")
-        src = (HERE / "hub.py").read_text()
+        src = hub_source()
         for route, why in owner_mcp.NOT_TOOLS.items():      # and a reason that names no real route is stale
             self.assertTrue(why.strip(), route)
             if route in routes:
@@ -398,7 +398,7 @@ class Shape(WithServer):
         words and no other (it has no `name` for chat_link; its `since` is owner_chat's). A route that refuses its
         item before it reads its words, or reads one word only when another is absent, needs its own case here: the
         knowledge list has one file, so that the route reads `path` whether git gave the list in time or not."""
-        dispatch = re.search(r"\n    def get\(self\):\n(.*?)\n    def ", (HERE / "hub.py").read_text(), re.S).group(1)
+        dispatch = re.search(r"\n    def get\(self\):\n(.*?)\n    def ", hub_source(), re.S).group(1)
         read, page_now = {}, [None]
 
         class Recorded(dict):
@@ -6076,7 +6076,7 @@ class Parity(unittest.TestCase):
         gives as 400. It writes the exception with `refusal_body(e)` (UI-API.md 1.181): the words as `error`, and the
         code and names that a coded refusal has beside them; a plain ValueError has none, so its answer is `error`
         alone, as the program here reads it."""
-        src = (HERE / "hub.py").read_text()
+        src = hub_source()
         self.assertIn('self.json(404, {"error": "not found"})', src)
         self.assertIn('raise ValueError(f"unknown field {extra[0]}")', src)
         self.assertIn('return self.json(400, refusal_body(e))', src)

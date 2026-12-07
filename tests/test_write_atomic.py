@@ -7,7 +7,7 @@ day, each one fixed by `read_rows`, and each one was found by reading. Since R13
 is open (`commit_unless_tx`), and a transaction inside a transaction is a savepoint of it (`write_tx`), so neither is a
 commit; every other commit still is. Reading does not scale to 69 transactions.
 
-So `Structure` measures the property instead: it reads hub.py **and every module of this folder that hub.py imports**,
+So `Structure` measures the property instead: it reads the hub **and every module of this folder that it imports**,
 follows every call a transaction body makes, and names the ones that can reach anything that commits. It needs no
 database and no fixture, it covers the whole of that code rather than the paths some test happens to drive, and it is
 the thing that catches the sixth instance. `Guard` is the other half, for the write that no reading can place: a
@@ -30,6 +30,7 @@ import uuid
 from unittest.mock import patch
 
 import hub
+from leftovers import hub_code_files, hub_source
 from test_responsibilities import CHECK, Base
 
 
@@ -64,23 +65,42 @@ def parsed(source):
 
 def hub_sources(start="hub"):
     """{module: its source} for `start` and every module of its own folder that it imports, transitively. Derived
-    from the import statements, so a module another lane adds to hub.py is swept without anyone remembering to."""
-    folder, sources, todo = os.path.dirname(os.path.abspath(hub.__file__)), {}, [start]
+    from the import statements, so a module another lane adds to the hub is swept without anyone remembering to. The
+    hub is the files of its package hub/, read as the one module that they are (hub_source)."""
+    folder, sources, todo = hub.CODE_DIR, {}, [start]
     while todo:
         name = todo.pop()
         if name in sources:
             continue
-        path = os.path.join(folder, name + ".py")
-        if not os.path.exists(path):
-            continue
-        with open(path) as f:
-            sources[name] = f.read()
+        if name == "hub":
+            sources[name] = hub_source()
+        else:
+            path = os.path.join(folder, name + ".py")
+            if not os.path.exists(path):
+                continue
+            with open(path) as f:
+                sources[name] = f.read()
         for node in ast.walk(parsed(sources[name])):
             if isinstance(node, ast.Import):
                 todo += [a.name for a in node.names]
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 todo.append(node.module)
     return sources
+
+
+def where(module, line):
+    """`<file>:<line>` of a line of a module of hub_sources: for the hub, the file of its package and the line in it
+    (hub_source joins the files in their order, each ending with a line end)."""
+    if module != "hub":
+        return f"{module}.py:{line}"
+    for path in hub_code_files():
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        lines = text.count("\n") + (not text.endswith("\n"))
+        if line <= lines:
+            return f"{os.path.relpath(path, hub.CODE_DIR)}:{line}"
+        line -= lines
+    return f"hub:{line}"
 
 
 def imports_of(tree, known):
@@ -269,18 +289,16 @@ class Structure(unittest.TestCase):
     def test_every_raw_write_holds_the_lock_or_a_transaction(self):
         """The audit of 7 November 2026: 13 writers wrote with a plain DB.execute and relied on a docstring for the
         lock. Each holds it now, or refuses without it (in_transaction, held), and so must the next one."""
-        with open(hub.__file__) as f:
-            found = unlocked_writes(f.read())
+        found = unlocked_writes(hub_source())
         self.assertEqual([], found, "A DB.execute write that holds neither LOCK nor a transaction: hold `with LOCK:`, "
                                     "or call in_transaction() or held() before it:\n"
-                         + "\n".join(f"  hub.py:{line} in {fn}()" for line, fn in found))
+                         + "\n".join(f"  {where('hub', line)} in {fn}()" for line, fn in found))
 
     def test_every_typed_list_of_task_end_states_is_terminal(self):
         """The audit of 7 November 2026: the end states of a task are typed by hand in a dozen SQL lists and tuples, so
         a fifth state in TERMINAL would leave each of them reading that task as open. Every list that names
         'completed' and 'rejected' is TERMINAL, or TERMINAL without 'canceled': the ends with a result to check."""
-        with open(hub.__file__) as f:
-            tree = parsed(f.read())
+        tree = parsed(hub_source())
         ends, lists = set(hub.TERMINAL), []
         for n in ast.walk(tree):
             if isinstance(n, ast.Constant) and isinstance(n.value, str):
@@ -319,8 +337,8 @@ class Structure(unittest.TestCase):
         self.assertEqual([], found, "A transaction() body reaches something that commits, so it writes its first "
                                     "half on its own. q, ins and a write_tx join the transaction; a call of commit() "
                                     "does not:\n"
-                         + "\n".join(f"  {module}.py:{line} in {fn}() (transaction at {tx}) calls {called}(): {how}"
-                                     for module, line, fn, tx, called, how in found))
+                         + "\n".join(f"  {where(module, line)} in {fn}() (transaction at {where(module, tx)}) calls "
+                                     f"{called}(): {how}" for module, line, fn, tx, called, how in found))
 
     def test_it_reads_the_modules_hub_imports_and_not_only_hub(self):
         """The four modules the hub calls from inside its own transactions were the blind spot: wakeups, google, mcp

@@ -4,14 +4,13 @@ gives each operation of the owner API one class, alone, told or owner.
 The manager's tool `admin` (piece M1 of ~/dev/founderizer-plans/owner-feedback-2026-11-22/F6-manager-cli-design.md,
 which the area "Needs-you and the manager" builds) runs only what this table lets it run. So a gap in the table is a
 gap in what the manager can do, and a wrong class is a power that the owner did not give. These tests read the owner
-API from hub.py itself and the pages of fleet_read from owner_mcp.py: the hub is the list, and nothing here is kept by
-hand. No hub runs, no database, no network.
+API from the hub's source itself and the pages of fleet_read from owner_mcp.py: the hub is the list, and nothing
+here is kept by hand. No hub runs, no database, no network.
 """
 import ast
 import functools
 import inspect
 import itertools
-import pathlib
 import re
 import tempfile
 import unittest
@@ -19,11 +18,12 @@ from unittest.mock import patch
 
 import hub
 import owner_mcp
+from leftovers import hub_source
 from test_ui_api import own_files
 
-# The whole source of the hub: so ship.py runs this module for each change of hub.py (WHOLE_SOURCE), and a new owner
-# route fails its push until somebody gives it its class.
-SOURCE = pathlib.Path(hub.__file__).read_text()
+# The whole source of the hub: so ship.py runs this module for each change of a part of the hub (HUB_READERS), and a
+# new owner route fails its push until somebody gives it its class.
+SOURCE = hub_source()
 
 # The one ui_command label that is not its path (test_owner_mcp.Shape.LABEL_PATHS).
 LABEL_PATHS = {"/ui/attachment_keep": "/ui/attachments/{}/keep"}
@@ -262,8 +262,8 @@ class ManagerOps(unittest.TestCase):
     def test_each_owner_route_and_each_page_has_its_class(self):
         """Claim 5 of the design: the table is whole. Each owner write route (each ui_command route, each POST route
         under /ui/ outside it, and each GET route under /ui/ that writes), each read of the owner CLI and each page of
-        fleet_read has its class, read from hub.py and owner_mcp.py and never from a list kept by hand. A route that a
-        release adds with no class makes this fail, so it cannot go out unclassed. A route with parts (a field, or the
+        fleet_read has its class, read from the hub and owner_mcp.py and never from a list kept by hand. A route that
+        a release adds with no class makes this fail, so it cannot go out unclassed. A route with parts (a field, or the
         values of a field) has each part classed: each field that the route takes, and each value of a field that the
         hub takes, so a new power of /ui/team/agents/<name> or a new action of a wake-up rule fails here too. Such a
         route can also have a class of its own, for a call that gives none of its parts (a check of the release
@@ -331,7 +331,7 @@ class ManagerOps(unittest.TestCase):
     def test_each_name_is_an_owner_operation(self):
         """A name that is no route, no field of its route or no value that its route takes classes nothing: the route
         that it meant is in no list after a rename, and a reader of the table believes a class that the tool never
-        finds. So each name is an operation of the owner API as hub.py and owner_mcp.py have it now."""
+        finds. So each name is an operation of the owner API as the hub and owner_mcp.py have it now."""
         writes, reads = owner_writes(), owner_reads()
         stale = []
         for name in self.classes:

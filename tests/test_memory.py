@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 import hub
 from test_ui_api import OwnerAPI
-from leftovers import ROOT
+from leftovers import ROOT, hub_source
 
 MADRID = ZoneInfo("Europe/Madrid")
 TEAM = {"hub": {"machine": "hub", "port": 8765},
@@ -821,7 +821,7 @@ class Keeping(Base):
     def test_no_row_of_memory_is_deleted_but_a_removed_persons_own(self):
         """Two rules. Phase 1 of AUTONOMY.md P7 keeps the row of a removed lesson: a purge is a later choice. And
         b5-privacy.md R4: while people.apart is on, the owner's removal of a person deletes that person's own lessons
-        and notes, with their words. So no statement written as a string in hub.py deletes from a table of lessons or
+        and notes, with their words. So no statement written as a string in the hub deletes from a table of lessons or
         notes, or takes a lesson out of the search index, outside memory_removed_rows and notes_removed_rows (the
         removal of an agent, AGENT_REMOVAL, deletes all of that agent's rows with a statement that it builds from
         its table names); person_remove alone calls them, and only under people.apart; and they delete the rows of
@@ -830,7 +830,7 @@ class Keeping(Base):
         removal that takes another person's or the company's memory, or one while the setting is off."""
         import ast
         import re as _re
-        tree = ast.parse(open(hub.__file__).read())
+        tree = ast.parse(hub_source())
         parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
 
         def above(node, kind):
@@ -851,7 +851,7 @@ class Keeping(Base):
             self.assertTrue(any(isinstance(i.test, ast.Call) and getattr(i.test.func, "id", None) == "people_apart"
                                 for i in above(c, ast.If)), c.func.id)
         # (a name that holds it: the whole source in a failure's message hides which line)
-        self.assertEqual(_re.findall(r"\w*MEMORY_KEEP\w*", open(hub.__file__).read()), [])
+        self.assertEqual(_re.findall(r"\w*MEMORY_KEEP\w*", hub_source()), [])
         mine, other = 7, 8
         lessons = {}
         for label in (mine, other, hub.LABEL_OWN, hub.LABEL_OWNER, None):

@@ -62,6 +62,7 @@ CLASSES = frozenset((
     "TypeError", "URLError", "UnboundLocalError", "UnicodeDecodeError", "UnicodeEncodeError", "UnicodeError",
     "ValueError", "ZeroDivisionError"))
 PROGRAMS = ("hub",)
+HUB_PACKAGE = "hub"     # the folder of the hub's own code (R16), whose files code_id holds with the top folder's
 # A file of the code tree as its path inside the tree: letters, digits, "_", "-", "." and "/" only, ending ".py".
 FILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}(/[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}){0,3}\.py")
 NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")      # a tool's name, and "other"
@@ -179,16 +180,22 @@ _code = {}
 
 
 def code_id():
-    """The code of this tree: a hash of every program file directly in it, tests left out. A release that changes
-    one gives a new id, so the faults of the code before it end (the review, 4.9: a fault ends with its release),
-    and the same code gives the same id at every start, whatever a process has imported. The hub reads it once,
-    at its start (hub.main), before a release can move a file under it."""
+    """The code of this tree: a hash of every program file directly in it, and of each file of the hub package
+    (hub/, R16), tests left out. A release that changes one gives a new id, so the faults of the code before it end
+    (the review, 4.9: a fault ends with its release), and the same code gives the same id at every start, whatever a
+    process has imported. The hub reads it once, at its start (hub.main), before a release can move a file under
+    it."""
     if "id" not in _code:
         digest = hashlib.sha256()
         try:
             names = sorted(n for n in os.listdir(ROOT) if n.endswith(".py") and not n.startswith("test_"))
         except OSError:
             names = []
+        try:
+            names += sorted(os.path.join(HUB_PACKAGE, n) for n in os.listdir(os.path.join(ROOT, HUB_PACKAGE))
+                            if n.endswith(".py"))
+        except OSError:
+            pass
         for name in names:
             try:
                 with open(os.path.join(ROOT, name), "rb") as f:

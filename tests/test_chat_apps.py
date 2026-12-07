@@ -3268,7 +3268,7 @@ class AgentFiles(ChatApps):
         read = ("import sys, zlib, hub\nplain = b'0 0 m 1 1 l S\\n' * 2000\n"
                 "sys.exit(b''.join(hub.inflate_pieces(zlib.compress(plain) + b'\\n', 1000)) != plain)\n")
         try:
-            done = subprocess.run([sys.executable, "-B", "-c", read], cwd=os.path.dirname(os.path.abspath(hub.__file__)),
+            done = subprocess.run([sys.executable, "-B", "-c", read], cwd=hub.CODE_DIR,
                                   capture_output=True, text=True, timeout=30)
         except subprocess.TimeoutExpired:
             self.fail("inflate_pieces did not end")

@@ -1160,7 +1160,7 @@ class NewAgentWritesFirst(OwnerChats):
         self.assertNotIn("start_task", text)        # what follows the owner's answer is in RULES.md, which a chat
         self.assertIn("names none that the owner did not name or that it does not hold. The task's session reads only "
                       "the task's title",
-                      (pathlib.Path(hub.__file__).parent / "RULES.md").read_text())      # that starts again reads
+                      (pathlib.Path(hub.CODE_DIR) / "RULES.md").read_text())      # that starts again reads
         for one in hub.AGENT_FIRST_SUGGESTS:
             self.assertIn(one, text)
         self.assertIn("Name no mailbox, account or repository that the owner did not name", text)

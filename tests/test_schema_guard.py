@@ -24,7 +24,6 @@ import contextlib
 import inspect
 import io
 import json
-import marshal
 import os
 import pwd
 import shlex
@@ -43,7 +42,6 @@ from unittest.mock import patch
 
 import fleet
 import hub
-import hubpieces
 import lifecycle
 import releases
 from test_ui_api import parent_pipe
@@ -62,6 +60,7 @@ PROFILE = "# Profile: manager\n\n**Character.** Careful.\n"
 # so this is the shape of the real thing and not a contrivance: one unique index, and two rows that break it.
 NEW_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS one_note_per_task ON notes(task)"
 MIGRATE_LIST = "    for statement in [\n"       # migrate()'s own list of indexes, where a release adds one
+MIGRATE_FILE = os.path.relpath(inspect.getsourcefile(hub.migrate), hub.CODE_DIR)     # the part of the hub that holds it
 
 HEALTHY_SELFTEST = (0, "127 of 127 checks passed.", "")
 BEGAN = time.time()         # when this file was taken: the process that runs these tests began before it
@@ -320,8 +319,8 @@ class StartingHub(unittest.TestCase):
 # ---------------------------------------------------------------- the whole update run
 
 class Updates(unittest.TestCase):
-    """A fleet in the shape it runs in, carrying this repository's own code: the released `hub.py` that the schema
-    check runs is the real one, not a two-line stand-in."""
+    """A fleet in the shape it runs in, carrying this repository's own code: the released hub that the schema check
+    runs is the real one (the hub package), not a two-line stand-in."""
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="fleet-schema-update-"))
@@ -329,9 +328,10 @@ class Updates(unittest.TestCase):
         seed = self.root / "seed"
         (seed / "profiles").mkdir(parents=True)
         (seed / "knowledge/owner").mkdir(parents=True)
-        for name in sorted(os.listdir(KIT)):         # the kit's own code, so the release carries a real hub.py
+        for name in sorted(os.listdir(KIT)):         # the kit's own code, so the release carries a real hub
             if name.endswith(".py") and not name.startswith("test_"):
                 shutil.copyfile(os.path.join(KIT, name), seed / name)
+        shutil.copytree(os.path.join(KIT, "hub"), seed / "hub", ignore=shutil.ignore_patterns("__pycache__"))
         (seed / "team.json").write_text(json.dumps(TEAM, indent=2) + "\n")
         (seed / "profiles/manager.md").write_text(PROFILE)
         (seed / "knowledge/owner/brand.md").write_text("# Brand\n\nBlue.\n")
@@ -361,19 +361,19 @@ class Updates(unittest.TestCase):
 
     @staticmethod
     def adds_index(statement=NEW_INDEX):
-        """A release that adds one unique index to `migrate()`, which is what every schema release does."""
+        """A release that adds one unique index to `migrate()`, which is what every schema release does, in the part
+        of the hub package that holds it."""
         def write(work):
-            text = (work / "hub.py").read_text()
+            text = (work / MIGRATE_FILE).read_text()
             if text.count(MIGRATE_LIST) != 1:
                 raise AssertionError("migrate()'s list of indexes is no longer where this test writes one")
-            (work / "hub.py").write_text(text.replace(MIGRATE_LIST, MIGRATE_LIST + f'        "{statement}",\n', 1))
+            (work / MIGRATE_FILE).write_text(text.replace(MIGRATE_LIST, MIGRATE_LIST + f'        "{statement}",\n', 1))
         return write
 
     def runner(self):
-        """Git, the writer of the clone's compiled hub.py (hubpieces.py) and the schema check for real; `selftest.py`
-        and `fleet.py verify` from a table. The writer and the schema check run in an environment of their own in
-        which Python writes its compiled files, into a folder of this test's own: as on a fleet's server, also in a
-        ship run, whose PYTHONDONTWRITEBYTECODE would write none."""
+        """Git and the schema check for real; `selftest.py` and `fleet.py verify` from a table. The schema check runs
+        in an environment of its own in which Python writes its compiled files, into a folder of this test's own: as
+        on a fleet's server, also in a ship run, whose PYTHONDONTWRITEBYTECODE would write none."""
         self.ran = []
         prefix = str(self.root / "compiled")
         compiling = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONOPTIMIZE")}
@@ -383,23 +383,18 @@ class Updates(unittest.TestCase):
             self.ran.append(argv)
             if "--check-schema" in argv:
                 self.schema_in = cwd
-            if argv[1:] == ["-B", "-m", "hubpieces"]:
-                self.pieces_in = cwd
-            if "--check-schema" in argv or argv[1:] == ["-B", "-m", "hubpieces"]:
                 done = subprocess.run(argv, cwd=cwd, env=compiling, capture_output=True, text=True,
                                       timeout=timeout or releases.GIT_WAIT, stdin=subprocess.DEVNULL)
                 return done.returncode, done.stdout.strip(), done.stderr.strip()
             if argv[0] == "git":
                 return releases._run(argv, timeout=timeout or releases.GIT_WAIT, cwd=cwd, input=input)
             if argv[-1].endswith("selftest.py"):
-                # The compiled hub.py that the self-test's hubs will read, where Python reads it: the file in pieces?
-                kept = os.path.join(prefix, os.path.realpath(os.path.dirname(argv[-1])).lstrip(os.sep),
-                                    f"hub.{sys.implementation.cache_tag}.pyc")
+                # The compiled files of the hub package that the self-test's hubs will read, where Python reads them
+                kept = os.path.join(prefix, os.path.realpath(os.path.dirname(argv[-1])).lstrip(os.sep), "hub")
                 try:
-                    with open(kept, "rb") as f:
-                        self.compiled = hubpieces.in_pieces(marshal.loads(f.read()[16:]))
-                except (OSError, EOFError, ValueError):
-                    self.compiled = None
+                    self.compiled = set(os.listdir(kept))
+                except OSError:
+                    self.compiled = set()
                 return HEALTHY_SELFTEST
             if argv[-3:] == ["verify", "--no-selftest", "--json"]:
                 return HEALTHY_VERIFY
@@ -432,28 +427,24 @@ class Updates(unittest.TestCase):
                          "the schema goes first: it takes a second and the other two take minutes")
 
     def test_the_same_release_is_taken_by_a_fleet_whose_records_fit_it(self):
-        """And its schema check runs the released hub as a module in the clone, `python3 -m hub --check-schema`,
-        not `python3 <clone>/hub.py`: Python reads a compiled file only for a module, and the hubs that selftest.py
-        starts next, as a module in the same clone, read the same one. Before that check the clone's own
-        hubpieces.py writes that file, compiled in pieces: a compile of the whole hub.py takes about 270 MB for a
-        moment, by its path here and again by the self-test's first hub, beside the fleet's own hub, on a server
-        that may have 1 GB; in pieces about 85 MB."""
+        """And its schema check runs the released hub as a module in the clone, `python3 -m hub --check-schema`: Python
+        compiles each file of the hub package by itself and keeps it, and the hubs that selftest.py starts next, as a
+        module in the same clone, read the same files. A compile of the whole one hub.py took about 270 MB for a
+        moment on a server that may have 1 GB, beside the fleet's own hub; the parts compile one at a time (R16)."""
         database = fleet_database(self.root / "fleet.db", notes=1)      # one note: the new index holds
         answer = self.update(self.publish(self.adds_index(), "a release with a new unique index"), database)
         self.assertEqual((answer["state"], answer["step"]), (releases.DONE, "follow"), answer["says"])
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), answer["reached"])
         self.assertEqual(git("rev-parse", hub.CONFIG_BRANCH, cwd=self.origin), answer["reached"])
-        self.assertIn(NEW_INDEX, (self.kit / "hub.py").read_text())
+        self.assertIn(NEW_INDEX, (self.kit / MIGRATE_FILE).read_text())
         check = next(i for i, argv in enumerate(self.ran) if "--check-schema" in argv)
         self.assertEqual(self.ran[check][:4], [sys.executable, "-m", "hub", "--check-schema"])
-        self.assertIn([sys.executable, "-B", "-m", "hubpieces"], self.ran[:check],
-                      "hub.py was not compiled in pieces before the first check that imports it")
         selftest = next(argv for argv in self.ran if argv[-1].endswith("selftest.py"))
         self.assertEqual(os.path.realpath(self.schema_in), os.path.realpath(os.path.dirname(selftest[-1])),
                          "the schema check ran in the clone, where the self-test starts its hubs")
-        self.assertEqual(os.path.realpath(self.pieces_in), os.path.realpath(self.schema_in))
-        self.assertTrue(self.compiled, "when the self-test began, the clone's compiled hub.py was not the file in "
-                                       "pieces")
+        tag = sys.implementation.cache_tag
+        self.assertLessEqual({f"{name}.{tag}.pyc" for name in ("__init__", *hub.PARTS)}, self.compiled,
+                             "when the self-test began, the clone's hub package was not compiled part by part")
 
     def test_the_live_database_is_never_opened_by_the_release(self):
         """The hub hands over a copy. A release that changed the schema must not be able to change the records of
@@ -470,17 +461,18 @@ class Updates(unittest.TestCase):
         said only "no output", or the first words, so a small server that could not compile a release looked like any
         other failure)."""
         def breaks_the_check(work):
-            (work / "hub.py").write_text("raise SystemExit('this release cannot even be read')\n")
-        answer = self.update(self.publish(breaks_the_check, "a release whose hub.py does not run"),
+            (work / "hub" / "__init__.py").write_text("raise SystemExit('this release cannot even be read')\n")
+        answer = self.update(self.publish(breaks_the_check, "a release whose hub does not run"),
                              fleet_database(self.root / "fleet.db"))
         self.assertEqual((answer["state"], answer["step"]), (releases.ROLLED_BACK, "schema"))
         self.assertIn("could not read this fleet's database", answer["says"])
         self.unchanged()
 
         def is_killed(work):            # it prints a line for each of 200 checks, and the system ends it
-            (work / "hub.py").write_text("import os, signal, sys\nprint('a warning', file=sys.stderr, flush=True)\n"
-                                         "print('\\n'.join(f'PASS check {i}' for i in range(200)), flush=True)\n"
-                                         "os.kill(os.getpid(), signal.SIGKILL)\n")
+            (work / "hub" / "__init__.py").write_text(
+                "import os, signal, sys\nprint('a warning', file=sys.stderr, flush=True)\n"
+                "print('\\n'.join(f'PASS check {i}' for i in range(200)), flush=True)\n"
+                "os.kill(os.getpid(), signal.SIGKILL)\n")
         answer = self.update(self.publish(is_killed, "a release whose check the system ends"),
                              fleet_database(self.root / "killed.db"))
         self.assertEqual((answer["state"], answer["step"]), (releases.ROLLED_BACK, "schema"))
@@ -572,11 +564,13 @@ class Unit(unittest.TestCase):
         self.assertNotIn("hub.py", self.unit())
 
     def test_a_hub_that_runs_as_a_module_holds_one_copy_of_itself_and_of_hubsetup(self):
-        """The service runs `python3 -m hub`, where hub.py is `__main__`, and hubsetup.py imports `hub` at its top:
-        with no `hub` of its own in sys.modules that import loaded hub.py a second time, with its own TEAM, DB and
-        LOCK, at hubsetup's first import, which could come after a release had moved the kit (the finding of the area
-        "Door and security", 20 November 2026). Now hubsetup comes at the hub's start from the same folder, and its
-        `hub` is the module that runs. `--start-check` runs main() and stops before the hub serves."""
+        """The service runs `python3 -m hub`, and hubsetup.py imports `hub` at its top. When the one hub.py ran as
+        `__main__`, with no `hub` of its own in sys.modules that import loaded hub.py a second time, with its own TEAM,
+        DB and LOCK, at hubsetup's first import, which could come after a release had moved the kit (the finding of the
+        area "Door and security", 20 November 2026). Now `__main__` is hub/__main__.py, which imports the package `hub`
+        (hub/__init__.py, under its own name `hub`): the hub's code runs in that one module, hubsetup comes at its
+        start from the same folder, and its `hub` is that module. `--start-check` runs main() and stops before the hub
+        serves."""
         script = ("import runpy, sys\n"
                   "sys.argv = ['hub', '--start-check']\n"
                   "try:\n"
@@ -588,9 +582,9 @@ class Unit(unittest.TestCase):
                   "print(sys.modules['hub'].__name__, hubsetup.hub is sys.modules['hub'], loaded)\n")
         done = subprocess.run([sys.executable, "-c", script], cwd=str(ROOT), capture_output=True, text=True,
                               timeout=180)
-        self.assertEqual(done.stdout.split()[-3:], ["__main__", "True", "True"], done.stdout + done.stderr)
+        self.assertEqual(done.stdout.split()[-3:], ["hub", "True", "True"], done.stdout + done.stderr)
         # A runner that keeps its own module as `__main__` (a profiler, a tracer: runpy with no alter_sys) still
-        # starts the hub: the name `hub` goes only to the module whose globals hub.py's code has.
+        # starts the hub: the hub's code runs in the package `hub`, whichever module is `__main__`.
         done = subprocess.run([sys.executable, "-c", script.replace(", alter_sys=True", "")], cwd=str(ROOT),
                               capture_output=True, text=True, timeout=180)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -760,9 +754,9 @@ class UnitFollowsCode(unittest.TestCase):
         self.path.parent.mkdir(parents=True)
         Path(self.home, ".fleet").mkdir()
         self.did = Path(self.home, ".fleet", hub.UNIT_STATE)
-        self.named = os.path.dirname(os.path.abspath(hub.__file__))     # the folder as this run names it
-        self.file = os.path.realpath(hub.__file__)
-        self.kit = os.path.dirname(self.file)
+        self.named = hub.CODE_DIR                       # the folder as this run names it
+        self.file = os.path.realpath(hub.__file__)      # the file that the proof of a start line says (hub/__init__.py)
+        self.kit = os.path.realpath(hub.CODE_DIR)
         self.wanted = lifecycle.hub_unit(self.kit, sys.executable, self.home)
         self.before = lifecycle.hub_units_before(self.named, sys.executable, self.home)[0]
         self.mark = hub.hashlib.sha256(self.wanted.encode()).hexdigest()
@@ -1167,7 +1161,7 @@ class UnitFollowsCode(unittest.TestCase):
         os.symlink(self.kit, link)
         self.path.write_text(unit_of_before(link, sys.executable, self.home))
         self.words = [sys.executable, os.path.join(link, "hub.py")]
-        with patch.object(hub, "__file__", os.path.join(link, "hub.py")):
+        with patch.object(hub, "CODE_DIR", link):
             self.started()
         self.assertEqual(self.asked, self.MOVE)
         self.assertEqual(self.path.read_text(), self.wanted)
@@ -1464,7 +1458,7 @@ class GitUnitFollowsCode(unittest.TestCase):
         self.path.parent.mkdir(parents=True)
         Path(self.home, ".fleet").mkdir()
         self.state = Path(self.home, ".fleet", hub.GIT_UNIT_STATE)
-        self.kit = os.path.dirname(os.path.realpath(hub.__file__))
+        self.kit = os.path.realpath(hub.CODE_DIR)
         self.argv = ["/usr/bin/git", "daemon", "--reuseaddr", "--listen=100.64.0.1", "--forbid-override=receive-pack",
                      "--base-path=" + self.home, self.home + "/founderizer.git"]
         self.before = git_unit_of_before(self.kit, self.home, " ".join(f'"{word}"' for word in self.argv))
@@ -1590,8 +1584,8 @@ class GitUnitFollowsCode(unittest.TestCase):
 
 class Compiled(unittest.TestCase):
     """hub.compiled_checked: a compiled file that Python cannot read makes its import fail at every start, and a hub
-    that runs as a module reads the one of hub.py. A start removes such a file when it wrote it itself, so that the
-    next start compiles again."""
+    that runs as a module reads the ones of its package's parts. A start removes such a file when it wrote it itself,
+    so that the next start compiles again."""
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="fleet-compiled-"))
@@ -1657,10 +1651,18 @@ class Compiled(unittest.TestCase):
     def test_a_folder_that_is_not_there_is_no_error(self):
         self.assertEqual(hub.compiled_checked(0, str(self.root / "none")), [])
 
-    def test_with_no_folder_it_reads_the_one_beside_the_hub_s_own_file(self):
+    def test_with_no_folder_it_reads_the_code_folder_s_and_the_hub_package_s(self):
+        """The code folder's own __pycache__ and the hub package's (R16), each name as code/name. Bug: a cut file
+        of a part, which every start of the hub reads, is never removed."""
         self.cut()
-        with patch.object(hub, "__file__", str(self.root / "hub.py")):
-            self.assertEqual(hub.compiled_checked(0), [self.made["cut"].name])
+        package = self.root / "hub" / "__pycache__"
+        package.mkdir(parents=True)
+        part = package / self.made["zeros"].name
+        part.write_bytes(self.made["zeros"].read_bytes()[:16] + b"\0" * 40)
+        with patch.object(hub, "CODE_DIR", str(self.root)):
+            self.assertEqual(hub.compiled_checked(0), [os.path.join("__pycache__", self.made["cut"].name),
+                                                       os.path.join("hub", "__pycache__", part.name)])
+        self.assertFalse(part.exists())
 
     def test_an_import_works_again_after_the_check(self):
         """Why the check is there: the Python of November 2026 (3.9 to 3.15) does not compile again over a cut

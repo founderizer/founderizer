@@ -26,7 +26,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 import hub
-from leftovers import ROOT, parent_pipe, scratch_home
+from leftovers import ROOT, hub_code_files, hub_source, parent_pipe, scratch_home
 from test_ui_api import OwnerAPI, own_files
 
 KIT = Path(ROOT)
@@ -266,13 +266,37 @@ class Pieces(unittest.TestCase):
 
     def test_only_code_that_takes_the_socket_is_run_in_place(self):
         """A release that goes back to code from before this one would bind the port that this process holds, fail,
-        and leave the hub down until systemd started it again: that code is restarted by its service, as before."""
+        and leave the hub down until systemd started it again: that code is restarted by its service, as before. The
+        code on the disk is each file of the hub package (R16), whichever part holds the line, or the one hub.py of a
+        release from before the package, also where the package's compiled files stay behind it. The small hub.py
+        beside the package holds the line too: a hub from before the package reads that file alone, and restarts in
+        place onto the package. Bugs: a read of one part that does not hold the line, a rollback to the one hub.py that
+        never restarts in place, and a first release of the package that each such hub restarts through systemd."""
         self.assertTrue(hub.code_keeps_port())
-        older = Path(tempfile.mkdtemp(prefix="fleet-older-")) / "hub.py"
-        self.addCleanup(shutil.rmtree, str(older.parent), ignore_errors=True)
-        older.write_text(Path(hub.__file__).read_text().replace(hub.KEEPS_PORT.decode(), "LISTEN = None"))
+        self.assertTrue(hub.code_keeps_port(os.path.join(hub.CODE_DIR, "hub.py")))     # what such a hub reads
+        folder = Path(tempfile.mkdtemp(prefix="fleet-older-"))
+        self.addCleanup(shutil.rmtree, str(folder), ignore_errors=True)
+        older = folder / "hub.py"
+        older.write_text(hub_source().replace(hub.KEEPS_PORT.decode(), "LISTEN = None"))
         self.assertFalse(hub.code_keeps_port(str(older)))
-        self.assertFalse(hub.code_keeps_port(str(older.parent / "gone.py")))
+        self.assertFalse(hub.code_keeps_port(str(folder / "gone.py")))
+        code = folder / "code"              # a package whose parts do not take the socket, then one that does
+        (code / "hub").mkdir(parents=True)
+        for path in hub_code_files():
+            text = Path(path).read_text()
+            (code / "hub" / os.path.basename(path)).write_text(text.replace(hub.KEEPS_PORT.decode(), "LISTEN = None"))
+        with patch.object(hub, "CODE_DIR", str(code)):
+            self.assertFalse(hub.code_keeps_port())
+            (code / "hub" / "zz_last.py").write_text(hub.KEEPS_PORT.decode() + "\n")
+            self.assertTrue(hub.code_keeps_port())
+        before = folder / "before"                      # a release from before the package: its one hub.py
+        before.mkdir()
+        (before / "hub.py").write_text(hub_source())
+        (before / "hub" / "__pycache__").mkdir(parents=True)     # what the package's compiled files leave behind
+        with patch.object(hub, "CODE_DIR", str(before)):
+            self.assertTrue(hub.code_keeps_port())
+            (before / "hub.py").write_text("LISTEN = None\n")
+            self.assertFalse(hub.code_keeps_port())
 
     def test_a_restart_in_place_needs_a_server_that_serves_here_and_code_that_takes_the_socket(self):
         self.assertFalse(hub.restart_in_place())            # a test's hub: no server of main() in this process
@@ -389,20 +413,13 @@ class Pieces(unittest.TestCase):
         self.assertNotIn(hub.CHILDREN, seen["environ"])     # no list of before goes on to a later exec
 
     def test_the_release_restarts_the_hub_in_place_and_its_service_only_when_it_cannot(self):
-        """And a restart of the hub's own service onto new code first compiles the new hub.py in pieces
-        (hubpieces.py, in the code's folder), so that the start after it reads that file and does not compile the
-        whole file in the server's memory; a writer that fails stops no restart. The restore's restart (always)
-        changes no code, and a fleet's own command gets no writer."""
-        ran, writer, folders = [], {"status": 0}, set()
-        pieces = [sys.executable, "-B", "-m", "hubpieces"]
+        """A restart onto new code runs nothing before it: the hub package (R16) compiles part by part at the start
+        that follows, so the writer of a compiled hub.py in pieces (hubpieces.py), which ran here before, is gone. The
+        restore's restart (always) changes no code, and a fleet's own command is never run in place."""
+        ran = []
 
         def run(argv, *args, **how):
             ran.append(argv)
-            if argv == pieces:
-                folders.add(how.get("cwd"))
-                if writer.get("raises"):
-                    raise writer["raises"]
-                return subprocess.CompletedProcess(argv, writer["status"], "", "No module named hubpieces")
             return subprocess.CompletedProcess(argv, 0, "", "")
 
         def restart(in_place, always=True):
@@ -419,22 +436,12 @@ class Pieces(unittest.TestCase):
             hub.CFG.pop("hub_restart", None)
             self.assertEqual(restart(True), ([], 1))
             self.assertEqual(restart(False), ([hub.HUB_RESTART], 1))
-            self.assertEqual(restart(True, always=False), ([pieces], 1))
-            self.assertEqual(restart(False, always=False), ([pieces, hub.HUB_RESTART], 1))
-            self.assertNotIn("not compiled in pieces", said.getvalue())
-            writer["status"] = 1                            # a release's code from before hubpieces.py
-            self.assertEqual(restart(False, always=False), ([pieces, hub.HUB_RESTART], 1))
-            self.assertIn("not compiled in pieces before the restart (No module named hubpieces)", said.getvalue())
-            with patch.object(hub, "print_fault") as fault:
-                for raised in (subprocess.TimeoutExpired(pieces, 120), OSError("no such file"), ValueError("a fault")):
-                    writer["raises"] = raised
-                    self.assertEqual(restart(False, always=False), ([pieces, hub.HUB_RESTART], 1), raised)
-            self.assertEqual(fault.call_count, 1, "only the error that pieces_written does not expect is a fault")
-            writer.pop("raises")
+            self.assertEqual(restart(True, always=False), ([], 1))
+            self.assertEqual(restart(False, always=False), ([hub.HUB_RESTART], 1))
+            self.assertNotIn("pieces", said.getvalue())
             hub.CFG["hub_restart"] = ["true"]               # a fleet's own command: as before, never in place
             self.assertEqual(restart(True), ([["true"]], 0))
             self.assertEqual(restart(True, always=False), ([["true"]], 0))
-        self.assertEqual(folders, {os.path.dirname(os.path.abspath(hub.__file__))}, "the writer ran in another folder")
 
     def test_the_child_processes_of_the_code_before_are_waited_for_and_no_other(self):
         sleeper = os.posix_spawn("/bin/sleep", ["sleep", "0.3"], dict(os.environ))

@@ -1116,8 +1116,8 @@ class Attachments(test_ui_api.OwnerAPI):
         one = self.upload(PNG)
         kept = os.path.join(self.files.name, one["sha256"] + ".png")
         self.assertTrue(os.path.exists(kept))
-        self.assertFalse(os.path.abspath(kept).startswith(os.path.dirname(os.path.abspath(hub.__file__)) + os.sep))
-        # hub.ATTACH_DIR is fixed when hub.py loads, from HOME at that time: a fresh hub.py, loaded with a HOME of this
+        self.assertFalse(os.path.abspath(kept).startswith(os.path.abspath(hub.CODE_DIR) + os.sep))
+        # hub.ATTACH_DIR is fixed when the hub loads, from HOME at that time: a fresh hub, loaded with a HOME of this
         # test, names the folder in that HOME. HOME read now, in this process, says nothing of what that load used.
         with tempfile.TemporaryDirectory(prefix="fleet-attach-home-") as home:
             loaded = subprocess.run([sys.executable, "-c", "import hub; print(hub.ATTACH_DIR)"], cwd=ROOT,

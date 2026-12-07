@@ -120,7 +120,7 @@ CLOUD_PACKAGES="openssl"
 # The Founderizer files this installer needs in the copy it runs from. The rules, the manager's parts of them and its
 # profile are in the list because the manager reads them at every start: a hub without them runs but has no manager
 # worth the name.
-NEEDED="hub.py fleet.py hubsetup.py ports.py releases.py selftest.py config-ref.sh team.json RULES.md rules/lead.md rules/manager.md profiles/manager.md"
+NEEDED="hub/__init__.py fleet.py hubsetup.py ports.py releases.py selftest.py config-ref.sh team.json RULES.md rules/lead.md rules/manager.md profiles/manager.md"
 # Seconds that each apt-get waits for the package lock: a new server runs its first updates for about 9 minutes after
 # its first boot, and they hold it (hubsetup.py's APT_LOCK_WAIT).
 APT_LOCK_WAIT=1200

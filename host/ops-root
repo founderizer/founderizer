@@ -843,14 +843,20 @@ def install_verified_browser_helper():
         raise Refused("this machine has no verified vault release")
     source = P(lib + "/source.git")
     git = ["/usr/bin/git", "--no-replace-objects", "-C", source]
+    env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    # hubsetup imports hub: the hub package (hub/, R16), which Python finds before the small hub.py beside it, and
+    # which binds the hub's names. A release from before it has none, and a pathspec that matches nothing stops git.
+    package = run([*git, "cat-file", "-e", f"{revision}:hub/__init__.py"], env=env)[0] == 0
     with tempfile.TemporaryDirectory(prefix="fleet-browser-upgrade-") as folder:
         archive = os.path.join(folder, "release.tar")
         checked(run([*git, "archive", "--format=tar", "--output=" + archive, revision,
-                     ":(top,glob)*.py", ":(top,glob)*.json", ":(top,glob)*.pub"],
-                    env={"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}), None)
+                     ":(top,glob)*.py", ":(top,glob)*.json", ":(top,glob)*.pub",
+                     *([":(top,glob)hub/*.py"] if package else [])], env=env), None)
+        if package:
+            os.mkdir(os.path.join(folder, "hub"))
         with tarfile.open(archive, "r:") as bundle:
             for item in bundle:
-                if item.isfile() and re.fullmatch(r"[A-Za-z0-9_.-]+\.(py|json|pub)", item.name):
+                if item.isfile() and re.fullmatch(r"[A-Za-z0-9_.-]+\.(py|json|pub)|hub/[A-Za-z0-9_]+\.py", item.name):
                     with bundle.extractfile(item) as src, open(os.path.join(folder, item.name), "xb") as dst:
                         shutil.copyfileobj(src, dst)
         setup = "import sys; sys.path.insert(0,sys.argv[1]); import hubsetup; hubsetup.upgrade_browser_helper()"

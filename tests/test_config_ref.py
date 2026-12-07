@@ -35,7 +35,7 @@ import hub
 import lifecycle
 import releases
 from test_ui_api import OwnerAPI
-from leftovers import ROOT
+from leftovers import ROOT, hub_source
 
 SCRIPT = Path(ROOT) / "config-ref.sh"
 
@@ -1436,7 +1436,7 @@ class ConfigRef(OwnerAPI):
         monitor.write_text(f"#!/bin/sh\ntouch '{ran}'\nexit 1\n")
         monitor.chmod(0o755)
         (home / ".gitconfig").write_text(f"[core]\n\tfsmonitor = {monitor}\n")
-        check = (f"import sys; sys.path.insert(0, {os.path.dirname(os.path.abspath(hub.__file__))!r}); import verify; "
+        check = (f"import sys; sys.path.insert(0, {hub.CODE_DIR!r}); import verify; "
                  f"print(verify.Verify({str(self.kit)!r}, {{}}).version())")
         env = {k: v for k, v in os.environ.items() if k not in ("GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME")}
         with mock.patch.dict(os.environ, dict(env, HOME=str(home)), clear=True):
@@ -3424,7 +3424,7 @@ class ConfigRef(OwnerAPI):
         which holds LOCK for each of its steps (tick_slice), calls kit_flying() first in each sweep that can commit;
         and a tool of the table TOOLS that call_tool runs under LOCK is in KIT_TOOLS (door_fleet came on 18 November
         2026 without it)."""
-        tree = ast.parse(Path(hub.__file__).read_text())
+        tree = ast.parse(hub_source())          # every part of the hub, as one module (its lines are no file's)
         defs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
 
         def names(node):         # the module's functions that a node names, and not a local of the same name
@@ -3442,14 +3442,24 @@ class ConfigRef(OwnerAPI):
             if not more:
                 break
             writes |= more
-        handler = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Handler")
+        # Handler's routes stand in its bases UiRoutes, UiTeamRoutes and HelperRoutes (R16), as test_state_read reads
+        # them: each method of Handler and of those bases
+        classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+        handler = classes["Handler"]
+        methods = [m for cls in [handler, *(classes[b.id] for b in handler.bases if isinstance(b, ast.Name)
+                                            and b.id in classes)]
+                   for m in cls.body if isinstance(m, ast.FunctionDef)]
+        commands = [m for m in methods if any(isinstance(c, ast.Call) and getattr(c.func, "attr", None) == "ui_command"
+                                              for c in ast.walk(m))]
+        self.assertGreaterEqual(len(commands), 95, "the scan found too few owner routes: does it read each class "
+                                                   "whose methods are Handler's?")
         missing = []
-        for method in (m for m in handler.body if isinstance(m, ast.FunctionDef)):
+        for method in commands:
             for call in ast.walk(method):
                 if isinstance(call, ast.Call) and getattr(call.func, "attr", None) == "ui_command" and \
                         names(method) & writes and not {k.arg for k in call.keywords} & {"kit", "unlocked"}:
                     missing.append(f"{method.name}: ui_command {ast.unparse(call.args[0])}")
-        for owner in [*defs.values(), *(m for m in handler.body if isinstance(m, ast.FunctionDef))]:
+        for owner in [*defs.values(), *methods]:
             for block in ast.walk(owner):
                 if not (isinstance(block, ast.With) and "LOCK" in [ast.unparse(i.context_expr) for i in block.items]):
                     continue
@@ -3669,7 +3679,7 @@ class Migration(unittest.TestCase):
 
 # A stand-in git on PATH: it appends its arguments and its environment to $SEEN, one block for each run, and answers as
 # $STAND_IN says: its version, a bare repository's own config, a fetch that brings both refs, or one that the hub
-# refused with its 403 and its one line (hub.py CODE_WORDS). With one of git's traces asked for, it prints its whole
+# refused with its 403 and its one line (the hub's CODE_WORDS). With one of git's traces asked for, it prints its whole
 # environment on its error output, as a trace can print a request's headers.
 STAND_IN_GIT = r"""#!/bin/sh
 { printf 'ARGV'; for a; do printf ' %s' "$a"; done; printf '\n'; env; printf 'END\n'; } >> "$SEEN"

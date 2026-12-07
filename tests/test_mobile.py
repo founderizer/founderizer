@@ -22,6 +22,7 @@ import uuid
 from unittest.mock import patch
 
 import hub
+from leftovers import hub_source
 # not `from test_ui_api import OwnerAPI`: a test class among this module's names runs all its tests here again
 import test_ui_api
 from test_ui_api import PATIENCE
@@ -1928,14 +1929,14 @@ class MobileMoment(unittest.TestCase):
         self.assertEqual((then["token"], then["time"]), (hub.change_token(), T0 + 7))
 
     def test_the_build_reads_the_records_and_the_team_only_through_its_moment(self):
-        """Every function that the body of the phone's `with state_moment()` reaches in hub.py reads the records through
+        """Each function of the hub that the body of the phone's `with state_moment()` reaches reads the records through
         q, q1, read_rows, read_row or db_read (kv_get's since R13), and the team through team_read, which read the
         moment's (SNAP) first, and none writes, as test_state_read holds for GET /ui/state. One that named DB or TEAM
         itself would read the records or the team of now, and a writer would write from a read. scrub is not reached:
         it reads the logins after the build, so that a login registered meanwhile is masked. The scan follows names: a
         call through an attribute (self.x(), obj.y()), a function in a table or code in another module is not followed.
         The block has no self. at all, and this test keeps it so."""
-        tree = ast.parse(inspect.getsource(hub))
+        tree = ast.parse(hub_source())
         functions = {}
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
@@ -1947,8 +1948,10 @@ class MobileMoment(unittest.TestCase):
         def names(node):
             return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
         # The route's body is hub.phone_mobile since the connected apps call it too (the build specification of the
-        # MCP address, section 4), and the route calls it after ui_allowed.
-        self.assertIn("phone_mobile", names(functions["Handler.ui_mobile"]))
+        # MCP address, section 4), and the route calls it after ui_allowed. The route is Handler's own method or one of
+        # a class of its routes (UiRoutes): the class that Handler takes it from.
+        route = next(f"{c.__name__}.ui_mobile" for c in hub.Handler.__mro__ if "ui_mobile" in vars(c))
+        self.assertIn("phone_mobile", names(functions[route]))
         block = next(n for n in ast.walk(functions["phone_mobile"]) if isinstance(n, ast.With)
                      and ast.unparse(n.items[0].context_expr) == "state_moment()")
         selfs = [ast.unparse(n) for stmt in block.body for n in ast.walk(stmt)      # the scan cannot follow these

@@ -98,7 +98,6 @@ RELEASE_AGENT = "founderizer-release"
 SELFTEST_WAIT = 300         # seconds for selftest.py, as verify.py gives it
 VERIFY_WAIT = 420           # seconds for fleet.py verify; the run's own selftest.py comes before it, and it runs none
 SCHEMA_WAIT = 120           # seconds for the released code's schema against a copy of this fleet's database
-PIECES_WAIT = 120           # seconds for the clone's hubpieces.py, which compiles hub.py in pieces in about a second
 GIT_WAIT = 300              # seconds for one git step; a fetch of the whole repository is the slow one
 PUSH_TRIES = 4              # the push of the configuration ref, and three more when the hub moved the ref under it
 READS = 3                   # readings of the configuration ref after a push that ended badly (Update.ref_after)
@@ -1168,8 +1167,9 @@ def kind(cause):
 # **What a release's checks need** (W2 of that plan). The peak of the memory that the self-test of a release took,
 # summed over its own process and the hubs it starts, was 497 MiB and 444 MiB in two runs on the owner's Mac on 21
 # November 2026 (macOS 27, Python 3.12, the code of commit 89eb5eddd, 214 of 214 checks passed in 47 s and 42 s): the
-# code exported into a folder of its own, its hub.py compiled in pieces first (`python3 -B -m hubpieces`), as a
-# release's run does, then `python3 selftest.py` there, with `ps -axo pid=,ppid=,rss=` read every 0.1 s and the RSS of
+# code exported into a folder of its own, its hub.py compiled in pieces first (`python3 -B -m hubpieces`, as a
+# release's run did until the hub package of R16, whose parts Python compiles one by one), then `python3 selftest.py`
+# there, with `ps -axo pid=,ppid=,rss=` read every 0.1 s and the RSS of
 # the process tree summed. `fleet.py verify --no-selftest --json` took 118 MiB, and the schema check is one hub. A
 # sum of RSS counts the pages that processes share once for each of them, so it is above what a Linux memory cgroup
 # counts. With a fifth more for a release that grows, CHECK_NEED: a hub whose server has less free memory and swap
@@ -1774,16 +1774,6 @@ class Update:
                                                     f"stays at {self.pinned[:12]}.", "check")
         return None
 
-    def pieces(self):
-        """The clone's compiled hub.py, compiled in pieces (hubpieces.py), before the first check that imports hub:
-        the schema check, the hubs of selftest.py and fleet.py verify then read that file, where the first of them
-        would otherwise compile the whole file, about 270 MB for a moment on a server with 1 GB, against about 85 MB
-        in pieces (measured on 20 November 2026). It runs the clone's own hubpieces.py, so each release brings the
-        writer of its own hub.py, with -B, so that Python writes no compiled file of the writer itself. Its answer is
-        not read, and it stops nothing: when it writes no file (a clone of a release from before it, a process that
-        the system ended), the first check compiles the whole file, as before."""
-        self.check_run([self.python, "-B", "-m", "hubpieces"], PIECES_WAIT)
-
     def schema_check(self):
         """The released code's own schema against a copy of this fleet's database, in the clone.
 
@@ -1798,11 +1788,10 @@ class Update:
         folder `apply()` deletes, so the released code can only ever open a file this run wrote. That costs the
         database's size in the tempdir for the length of the run, which is the right price for the invariant.
 
-        The released hub runs as a module from the clone (`python3 -m hub`), not by its path. Python then reads the
-        compiled hub.py that `pieces` wrote in the clone just before (or, when it wrote none, compiles the whole file
-        here and keeps it in the clone's __pycache__), and the hubs that selftest.py starts next in that clone, also
-        as a module, read the same file: hub.py is compiled one time in a run, before the first check that imports
-        it, and not again beside the self-test and its hubs."""
+        The released hub runs as a module from the clone (`python3 -m hub`), not by its path. Python compiles each
+        part of the hub package (R16) by itself here and keeps it in the clone's __pycache__, and the hubs that
+        selftest.py starts next in that clone, also as a module, read the same files: the hub is compiled one time in
+        a run, part by part, before the first check that imports it, and not again beside the self-test and its hubs."""
         if not self.database:
             return None
         version, pinned = self.manifest["version"], self.pinned[:12]
@@ -1835,7 +1824,6 @@ class Update:
         in the clone, so they read the released code and not this hub's. Any one failing keeps the fleet where it
         is. The schema goes first because it takes a second and selftest.py about a minute."""
         from verify import OWNER_STEPS
-        self.pieces()
         answer = self.schema_check()
         if answer:
             return answer

@@ -9,7 +9,7 @@ import uuid
 from unittest.mock import patch
 
 import fleet
-from leftovers import scratch_home
+from leftovers import hub_source, scratch_home
 import hub
 import test_contacts_v2
 import test_thread_door
@@ -1641,19 +1641,18 @@ class Door(Base):
 
 
 class Writers(unittest.TestCase):
-    """The source of hub.py itself: no hub, no database."""
+    """The source of the hub itself (all files of the package hub/): no hub, no database."""
 
     def test_each_write_of_a_conversation_message_says_its_mark(self):
         """Person access plan, section 5: a narrowed pair's rows carry the person's mark (narrowed_mark), and every
-        read of the other sessions leaves a marked row out. So each INSERT into conversation_messages in hub.py names
+        read of the other sessions leaves a marked row out. So each INSERT into conversation_messages in the hub names
         scope_person, with narrowed_mark or NULL, and names its columns, so that a hub of the release before still
         writes into the table after the column came. The bug: a new writer (WhatsApp files, say) stores a narrowed
         person's words with no mark, and every session with more reads them."""
         import ast
         import re
-        from pathlib import Path
         found = []
-        for node in ast.walk(ast.parse(Path(hub.__file__).read_text())):
+        for node in ast.walk(ast.parse(hub_source())):
             text = node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else \
                 "".join(v.value for v in node.values if isinstance(v, ast.Constant)) \
                 if isinstance(node, ast.JoinedStr) else ""

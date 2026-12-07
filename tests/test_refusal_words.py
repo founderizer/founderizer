@@ -1,8 +1,8 @@
-"""A refusal's code and its names (refusal_words.py, and the places of hub.py that use it).
+"""A refusal's code and its names (refusal_words.py, and the places of the hub that use it).
 
 The hub keeps its English in `error` and adds a `code` beside it, and `names` for the values inside the words. An app
 shows its own words for a code that it knows and `error` for another, so the English must never change, and each
-code must stay the one sentence that it was given for. This file holds that: the table, the places of hub.py that
+code must stay the one sentence that it was given for. This file holds that: the table, the places of the hub that
 name a code, the old English of every place that was converted (written out here, so that a change of the table is a
 change of this file too), and the three ways that an exception reaches an answer.
 
@@ -23,7 +23,7 @@ import hub
 import refusal_words
 from refusal_words import CODE, HOLE, WORDS, Coded, answer, fields, holes, refusal_body, shown, words
 from test_ui_api import OwnerAPI, own_files, quick
-from leftovers import ROOT
+from leftovers import ROOT, hub_code_files, hub_source
 
 KIT = ROOT
 
@@ -214,7 +214,7 @@ OLD = {
 SITES = {
     'add_server_agent': {'profile_unread': 1, 'team_changed': 1},
     'add_server_refusal': {'no_such_server': 1, 'server_no_service': 1, 'server_silent': 1},
-    'BUSY_SAID': {'hub_busy': 1},     # the body of each 503 of a busy hub, a constant of hub.py's top level (R11)
+    'BUSY_SAID': {'hub_busy': 1},     # the body of each 503 of a busy hub, a constant of the hub's top level (R11)
     'answer_secret': {'command_reused_message': 1, 'request_answered': 1, 'request_unknown_ended': 1,
                       'secret_value_asked': 1},
     'attachment_check': {'login_as_file': 1},
@@ -373,7 +373,7 @@ SITES = {
 # import refuses, which is an entry's `error` in an answer that succeeded, and no refusal of the whole command.
 LEFT = {"a registered login cannot be sent as text": 1}
 # The codes that a Teams part raises in its own file (teams-design-1, 3.8: "A part's other refusals are its own"), by
-# the part's feature. That file is not published, so no place of hub.py names them; the part's own test holds each one
+# the part's feature. That file is not published, so no place of the hub names them; the part's own test holds each one
 # to the place that raises it (test_teams_<feature>.py). The apps know them as the client side of the part.
 PART_CODES = {"role_sets_contacts_off": "role_sets", "role_no_set": "role_sets",
               **{code: "person_links" for code in ("join_no_code", "join_two", "join_file", "link_no_agent",
@@ -390,8 +390,8 @@ NO_NAME = {"code": "hub_changed", "names": None}
 
 
 def source():
-    with open(os.path.join(KIT, "hub.py"), encoding="utf-8") as f:
-        return ast.parse(f.read())
+    """The hub's whole source (each file of the package hub/), parsed as one module."""
+    return ast.parse(hub_source(KIT))
 
 
 def sentence(node):
@@ -404,7 +404,7 @@ def sentence(node):
 
 
 class Calls(ast.NodeVisitor):
-    """Each call in hub.py that gives a refusal its code, with the function that holds it (the outermost one, as the
+    """Each call in the hub that gives a refusal its code, with the function that holds it (the outermost one, as the
     scan of the owner API's routes names it): (function, code or None, names or None, line, how). `code` None: the
     call gives a code that is not a text in the source."""
 
@@ -419,7 +419,7 @@ class Calls(ast.NodeVisitor):
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_Assign(self, node):
-        """A constant of hub.py's top level whose value names a code (BUSY_SAID): the name that it binds holds the
+        """A constant of the hub's top level whose value names a code (BUSY_SAID): the name that it binds holds the
         place, as a function's name holds the places inside it."""
         top = not self.functions and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
         if top:
@@ -453,9 +453,15 @@ class Calls(ast.NodeVisitor):
 
 
 def coded_places():
-    calls = Calls()
-    calls.visit(source())
-    return calls.found
+    """The places of each file of the hub package, with their line as `<file>:<line>` of that file."""
+    found = []
+    for path in hub_code_files(KIT):
+        calls = Calls()
+        with open(path, encoding="utf-8") as f:
+            calls.visit(ast.parse(f.read()))
+        where = os.path.relpath(path, KIT)
+        found += [(holder, code, names, f"{where}:{line}", how) for holder, code, names, line, how in calls.found]
+    return found
 
 
 class Table(unittest.TestCase):
@@ -597,7 +603,7 @@ class Exceptions(unittest.TestCase):
 
 
 class Places(unittest.TestCase):
-    """The places of hub.py that name a code."""
+    """The places of the hub that name a code."""
 
     @classmethod
     def setUpClass(cls):
@@ -606,7 +612,7 @@ class Places(unittest.TestCase):
     def test_each_code_that_a_place_names_is_in_the_table_and_its_names_fill_the_holes_exactly(self):
         self.assertGreaterEqual(len(self.places), 135)
         for holder, code, names, line, how in self.places:
-            where = f"hub.py:{line} in {holder}"
+            where = f"{line} in {holder}"
             self.assertNotEqual(how, "a message and a code together", f"{where}: the words come from the table")
             self.assertIsNotNone(code, f"{where}: a code is a text in the source, so that this test can read it")
             self.assertIn(code, WORDS, where)
@@ -655,8 +661,7 @@ class Places(unittest.TestCase):
             self.assertEqual(answer(code, **names)["error"], old.format(**names), code)
 
     def test_the_plumbing_has_no_line_that_drops_the_fields_of_an_exception(self):
-        with open(os.path.join(KIT, "hub.py"), encoding="utf-8") as f:
-            text = f.read()
+        text = hub_source(KIT)
         self.assertNotIn('{"error": str(e)}', text)
         self.assertNotIn('dict(getattr(e, "extra", {}), error=str(e))', text)
 

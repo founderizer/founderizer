@@ -1,0 +1,2555 @@
+# hub/auth.py, a part of the hub package: hub/__init__.py runs the parts in the order of PARTS, each in the one
+# namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds the key swap; the
+# key of the owner's computer and what that computer is; what the owner's apps draw; pings to the owner's phone.
+
+import base64, cloud_hub, contextlib, hashlib, hmac, json, lifecycle, os, push, re, secrets, stat, threading, wakeups
+
+
+# ---------------------------------------------------------------- the key swap (VAULT.md, "The key swap")
+#
+# An API key that an agent reads can stay out of its sessions. On a machine whose vault swaps keys, the session holds
+# a placeholder, and the vault's proxy puts the key into the Authorization header, or the one header that its form
+# names, of an HTTPS request to the key's own site (vault.py). The hub's part: it names the site and the form of each
+# key that can swap in its answer to the
+# vault's read, and it answers the vault's question at each use, "does this agent still read this key at this site?".
+# Whether a machine swaps is its vault's own root-owned setting, and no report of an agent's side: the hub does not
+# ask it, and its answers to a vault do not decide by it. What the hub SAYS about an agent's keys (the settings check,
+# a start text) goes by the owner's own word for the agent's server: team.json "servers", "key_swap": true, which
+# the owner's command writes after root's step there (key_swaps, server_key_swap).
+
+def key_swap(agent, ref):
+    """(the primary site, the form) of an API key that a session of this agent holds as a placeholder on a machine whose
+    vault swaps keys, or None: the rule is lifecycle.key_swap, and each part of it is the owner's setting in team.json."""
+    return lifecycle.key_swap(TEAM, agent, ref)
+
+
+def key_swap_sites(agent, ref):
+    """((site, ...), form) of an API key that a session of this agent holds as a placeholder, or None."""
+    return lifecycle.key_swap_sites(TEAM, agent, ref)
+
+
+def key_swaps(agent, ref):
+    """(the site, the form) of an API key that the sessions of this agent hold as a placeholder and not as the key, or
+    None: the rule (key_swap), on a server that swaps keys by the owner's own word. That word is `"key_swap": true` in
+    the entry of the agent's server in team.json "servers". Only the owner's command writes it (server_key_swap),
+    after root's step on that server; no report of a helper, a vault or an agent is read for it. It opens nothing
+    and refuses nothing: three readers say what is so by it (session_keys, the settings check's words, key_words)."""
+    team = team_read()                  # one moment for the agent, its server and the rule
+    entry = (team.get("servers") or {}).get(((team.get("agents") or {}).get(agent) or {}).get("machine"))
+    return lifecycle.key_swap(team, agent, ref) if isinstance(entry, dict) and entry.get("key_swap") is True else None
+
+
+def swap_token(agent, ref):
+    """The token of one agent and key, which the vault of the agent's machine gets with a read and sends back with each
+    question (helper_vault_swap): an HMAC under the hub's own key, the one of its fingerprint salts, so it is the same
+    after a restart and the hub keeps no list. It opens nothing: its question has the answers yes and no. Under the
+    caller's LOCK, as fingerprint_salt may write that key at its first use."""
+    fingerprint_salt("key swap")
+    return hmac.new(bytes.fromhex(kv_get("fingerprint_key")),
+                    f"key swap\n{kv_get('db_id')}\n{agent}\n{ref.lower()}".encode(), hashlib.sha256).hexdigest()
+
+
+# The table of well-known services (the changed key swap, Part C; the owner's choices C29, C30 and C34): a key of such
+# a service gets its site at its birth, from the address that the owner gave with it (Add secret, a request's card, an
+# import row), when nothing holds it. The mark "table" ({row, on}) says that the table made the site. A site that the
+# owner sets (save_login) ends the mark: that site is the owner's lock. The fleet manager switches a table-made site
+# off and on again (switch_key_site). The site is a default, not a lock: a manager that an agent persuades gives the
+# key as a value.
+
+def key_table_mark_ok(entry):
+    """True for the shape of the mark of a table-made site: {"row": a row's name, "on": true or false}, on an API key.
+    On: the entry has a site that can swap (key_site) and a form. Off: it has neither. The row is not compared with
+    the table: a later release can change a row or take one out, and a team.json that it marked loads all the same;
+    only switch_key_site's "on" reads the row again."""
+    mark = entry.get("table")
+    if entry.get("kind") != "api_key" or not isinstance(mark, dict) or set(mark) != {"row", "on"} \
+            or not (isinstance(mark["row"], str) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", mark["row"])) \
+            or not isinstance(mark["on"], bool):
+        return False
+    if mark["on"]:
+        return bool(lifecycle.key_sites(entry)) and lifecycle.key_form(entry.get("form"))
+    return "site" not in entry and "sites" not in entry and "form" not in entry
+
+
+def key_hold_index(team):
+    """What holds the catalog's keys, read once for a write of many entries: (the references that a grant of an agent
+    at any level, a profile or an account names, the variables that an MCP server or a saved check names). A "use"
+    grant counts, because a site limits where the vault sends the key (vault.py swap_call). A saved check is a wake-up
+    rule or a duty's watch, whose arguments name a variable (as checks/url_lines.py's args.key does). A profile that git
+    does not give now may name a key: 503 profile_unread, never a profile that names none, so that the table gives no
+    site to a key that a profile holds (a finding of the area "Hub core", 20 November 2026)."""
+    refs, envs, rev = set(), set(), kit_revision(fresh=True)
+    for name, a in (team.get("agents") or {}).items():
+        try:
+            listed = profile_logins(name, rev, strict=True)
+        except KitUnread:
+            raise Refusal(503, code="profile_unread", names={"agent": shown_role(name)}) from None
+        refs |= set((a.get("secrets") or {}) if isinstance(a, dict) else {}) | listed
+    refs |= {x.get("secret") for x in (team.get("accounts") or {}).values() if isinstance(x, dict)}
+    for server in (team.get("mcp") or {}).values():
+        if isinstance(server, dict):
+            envs |= {server.get("key")} | set((server.get("env") or {}).values())
+    for r in q("SELECT check_spec FROM triggers WHERE check_spec IS NOT NULL"):
+        if '"form": "read"' in (r["check_spec"] or "") and wakeups.is_read(json.loads(r["check_spec"])):
+            continue                # a read's arguments name labels (INBOX), never a variable
+        envs |= set(re.findall(r'"([A-Z][A-Z0-9_]{0,59})"', r["check_spec"] or ""))
+    return refs, envs
+
+
+def key_table_site(team, ref, env, row, index):
+    """The fields that the table gives the API key `ref`, whose variable is `env`, at its birth: {site, form, table},
+    or {} when a condition does not hold: the row is in the table now, the key's entry in `team` (if any) has no site
+    and no mark, and nothing holds the key or names its variable (key_hold_index). The row comes from the address that
+    the owner gave (lifecycle.key_table_row)."""
+    entry = (team.get("logins") or {}).get(ref) or {}
+    found = lifecycle.KEY_TABLE.get(row) if isinstance(row, str) else None
+    refs, envs = index
+    if not found or entry.get("site") or entry.get("sites") or entry.get("table") or ref in refs or env in envs:
+        return {}
+    out = {"site": found["site"], "form": found["form"], "table": {"row": row, "on": True}}
+    if "sites" in found:
+        out["sites"] = list(found["sites"])
+    return out
+
+
+def key_kept_fields(before, entry):
+    """The fields that an entry which is saved again keeps of the one before it (save_secret, save_secrets): its site(s),
+    and an API key's form and mark. A site that the table made goes with its mark: an entry that is saved again as
+    another kind keeps neither, so no table-made site stays without its mark, which would make it the owner's lock
+    that the owner never set."""
+    api_key = entry.get("kind") == "api_key"
+    if before.get("table") and not api_key:
+        return ()
+    # its note too, with its writer: the same secret under the same reference is the same account or key
+    return ("site", "sites", "note", "note_by") + (("form", "table") if api_key else ())
+
+
+def switch_key_site(by, key, to, why):
+    """The fleet manager's switch of a table-made site (switch_key_site): "off" takes the site and the form out of an
+    entry with the mark when no agent holds a grant of it, and the mark says off; "on" writes the site(s) and the
+    form of the mark's row as the table has them now. Refuses "off" while any agent holds the key, to read or to use,
+    so a session cannot be silently downgraded from swap placeholder to plaintext environment variable."""
+    rev = kit_revision(fresh=True)
+    team, current, _ = team_view(rev)
+    catalog = dict(team.get("logins") or {})
+    refs = [key.lower()] if BWS_REF.fullmatch(key.lower()) else key_named(team, key)
+    if len(refs) != 1 or (catalog.get(refs[0]) or {}).get("kind") != "api_key":
+        raise Refusal(404, f"The list has no API key {key}.")
+    ref = refs[0]
+    entry = catalog[ref]
+    mark = entry.get("table")
+    if not isinstance(mark, dict):
+        raise Refusal(409, f"{entry['env']} has no site from the table of well-known services: its site is the "
+                           f"owner's own, or it has none, and only the owner changes it.")
+    if mark["on"] == (to == "on"):
+        return entry["env"], False, None
+    if to == "off":
+        # any level: a grant to use it could become a read once the site is off, which hands a session the plaintext
+        holders = sorted(n for n, a in (team.get("agents") or {}).items()
+                         if isinstance(a, dict) and secret_grants(n, team).get(ref))
+        if holders:
+            raise Refusal(409, f"Cannot switch the site of {entry['env']} off while {key_names(holders)} "
+                               f"{'holds' if len(holders) == 1 else 'hold'} it: taking the site off would expose the "
+                               f"plaintext key to a session. Take the grant back first, or raise a Needs-you item.")
+        new = {k: v for k, v in entry.items() if k not in ("site", "sites", "form")}
+        new["table"] = {"row": mark["row"], "on": False}
+    else:
+        found = lifecycle.KEY_TABLE.get(mark["row"])
+        if not found:
+            raise Refusal(409, f"The table of well-known services has no row {mark['row']} any more, so "
+                               f"{entry['env']} gets no site from it.")
+        new = {k: v for k, v in entry.items() if k != "sites"}
+        new.update(site=found["site"], form=found["form"], table={"row": mark["row"], "on": True})
+        if "sites" in found:
+            new["sites"] = list(found["sites"])
+    team["logins"] = dict(catalog, **{ref: new})
+    try:
+        validate_team(team)
+    except ValueError as e:
+        raise Refusal(400, str(e)) from None
+    data = (json.dumps(team, indent=2) + "\n").encode()
+    commit = commit_kit_file("team.json", data, f"{by.capitalize()} switched the table's site of {entry['env']} {to}: "
+                                                f"{CONTROL.sub(' ', why)}")     # no control character in a message
+    apply_team(team)
+    log(by, f"switched the table's site of {entry['env']} ({ref}) {to} in {commit[:12]}: {CONTROL.sub(' ', why)}")
+    return entry["env"], True, commit
+
+
+# The form of a key's placeholder in a request (lifecycle.KEY_FORMS), in the words of a start text: the proxy puts the
+# key in only in that form (vault.py swap_found), so the words name it beside the host (the changed key swap, Part D)
+KEY_FORM_WORDS = {"bearer": "as Bearer", "token": "as token", "basic-user": "as the user name of Basic",
+                  "basic-password": "as the password of Basic", "key": "as Key"}
+
+
+def key_form_said(form):
+    """A key's form in the words of a start text: KEY_FORM_WORDS, a header form's own words, or the form by its name
+    (a later release's form)."""
+    if form in KEY_FORM_WORDS:
+        return KEY_FORM_WORDS[form]
+    if isinstance(form, str) and form.startswith(lifecycle.KEY_HEADER_FORM):
+        return f"as the whole value of the header {form[len(lifecycle.KEY_HEADER_FORM):]}"
+    return f"in the form {form}"
+
+
+def key_names(names):
+    """"A", "A and B", "A, B and C": each name, for a clause that must name each key that it is true of."""
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def key_words(agent, short=False):
+    """What a start text says of this agent's keys that can swap, after their names, or "": which host each one is
+    for, and what a placeholder is. On a server that swaps keys by the owner's word (key_swaps), the words say that
+    the variable holds a placeholder, for an agent whose sessions get the variable (session_keys' first rule); they
+    keep the prefix, so a session sees a wrong word of the owner's itself. Elsewhere the hub does not know whether
+    the agent's machine swaps keys, so the words say how the session sees it: the value begins with vaultswap_, and
+    they stay the words of before Part D but for each key's form (its brief, section 4, and the manager's point 6).
+    From team.json only: a start text reads nothing else.
+
+    The changed key swap, Part D (the manager's choice C41): each key's form beside its host, in the long and the
+    short words (KEY_FORM_WORDS), because the proxy refuses another form and a duty's run sends requests too. On a
+    server with the owner's word the words also say that a placeholder in a file or a configuration does not work,
+    and when a program cannot use one, the agent asks its requester (RULES.md: nobody skips a level) with which key,
+    which program and what it answered, and does not look for the key. Then one clause for the keys whose site the
+    table made (the entry's mark is on: the fleet manager can switch it off, switch_key_site) and one for the keys
+    whose site the owner set (only the owner changes it), each naming only its own keys. The manager's own words name
+    its own acts, under its rule's condition (a program cannot use the placeholder and the work needs the key):
+    switch_key_site for a table's site, and one Needs-you item for an owner's site.
+    A key whose mark is off has no site, so key_swap gives nothing and it gets no words here: it is a value. An owner
+    chat reads none of this: its start text (fleet.chat_instructions) names no key, and its work goes to a task
+    (start_task), whose start text has these words."""
+    gone = vault_missing(agent)         # C11: a key that the last read did not give has no placeholder to speak of
+    catalog = (TEAM.get("logins") if isinstance(TEAM, dict) else None) or {}
+    held = []
+    for ref, name in read_secrets(agent):
+        found = key_swap_sites(agent, ref) if name not in gone else None
+        if found:
+            entry = catalog.get(ref) if isinstance(catalog.get(ref), dict) else {}
+            mark = entry.get("table")
+            hosts_label = key_names([s.split("://", 1)[1] for s in found[0]])
+            held.append((name, hosts_label, found[1], isinstance(mark, dict) and mark.get("on") is True))
+    if not held:
+        return ""
+    said = key_form_said
+    sure = not shell_off(agent) and (agents().get(agent) or {}).get("vault") == "broker" \
+        and any(key_swaps(agent, ref) for ref, _name in read_secrets(agent))    # one server, so each of them or none
+    if not sure:                # the words of before Part D with each key's form, and no new clause (its section 4)
+        if short:
+            return " (a placeholder when its value begins with vaultswap_: " \
+                + ", ".join(f"{name} for {host} {said(form)}" for name, host, form, _made in held) + ")"
+        return (" (" + ", ".join(f"{name} is for {host} only, {said(form)}" for name, host, form, _made in held)
+                + ": when its value begins with vaultswap_, it is a placeholder, and this machine's vault puts the key "
+                "into an HTTPS request to that host, in that form, and nowhere else; a program that needs "
+                "the key itself does not work with a placeholder, so ask your requester then, and do not look for the "
+                "key)")
+    manager = role_of(agent) == "manager"
+    table = [name for name, _host, _form, made in held if made]
+    owner = [name for name, _host, _form, made in held if not made]
+    if short:
+        return (" (a placeholder, which begins with vaultswap_, and not the key: "
+                + ", ".join(f"{name} for {host} {said(form)}" for name, host, form, _made in held)
+                + "; never in a file or a configuration"
+                + ((f"; when a program cannot use {key_names(table)} and the work needs it, switch that key's site off "
+                    "with switch_key_site" if table else "")
+                   + (f"; when a program cannot use {key_names(owner)} and the work needs it, raise a Needs-you item"
+                      if owner else "")
+                   if manager else
+                   "; when a program cannot use it, ask your requester"
+                   + (f"; the fleet manager can give your next session {key_names(table)} itself" if table else ""))
+                + ")")
+    return (" (" + ", ".join(f"{name} is for {host} only, {said(form)}" for name, host, form, _made in held)
+            + ": the variable holds a placeholder, which begins with vaultswap_, and not the key, and this machine's "
+            "vault puts the key in its place only in an HTTPS request to that host, in "
+            "that form, and nowhere else; a request with the placeholder in another form or another place gets a "
+            "refusal; never write a placeholder into a file or into an application's configuration, on a server or "
+            "in a repository: it works only in this session's own requests; when a program needs the key itself, "
+            "sends it in another form, or the work must put a key into a configuration, "
+            + ("do not look for the key" if manager else
+               "ask your requester, say which key, which program and what it answered, and do not look for the key")
+            + (f"; {key_names(table)} {'has its site' if len(table) == 1 else 'have their sites'} from the fleet's "
+               "table of well-known services: "
+               + ("when a program cannot use the placeholder of such a key and the work needs the key, switch its "
+                  "site off with switch_key_site" if manager else
+                  "the fleet manager can switch such a site off")
+               + ", and your next session then holds that key itself" if table else "")
+            + (f"; {key_names(owner)} {'has' if len(owner) == 1 else 'have'} the owner's own "
+               f"{'site' if len(owner) == 1 else 'sites'}, which only the owner changes"
+               + (": when a program cannot use the placeholder of such a key and the work needs the key, raise one "
+                  "Needs-you item" if manager else "") if owner else "")
+            + ")")
+
+
+def machine_agents(name):
+    """The agents on the address of this agent's machine (owner API 1.12), itself included."""
+    here = address_of(name)
+    return [n for n in agents() if here and address_of(n) == here]
+
+
+def shared_machine(name):
+    """True when other agents use the address of this agent's machine: then the address alone names nobody."""
+    return len(machine_agents(name)) > 1
+
+
+def agent_key(name):
+    """{sha256, created} of the agent's registered key (owner API 1.12), or None. The hub keeps only the SHA-256."""
+    row = db_read_one("SELECT sha256, created FROM agent_keys WHERE agent=?", (name,))
+    return dict(row) if row else None
+
+
+def key_matches(name, token):
+    """True when token is this agent's registered key."""
+    row = agent_key(name)
+    return bool(row and token) and hmac.compare_digest(row["sha256"], hashlib.sha256(token.encode()).hexdigest())
+
+
+def revoke_sessions(name, t0):
+    """Inside a transaction: every session credential of the agent stops at once (its key changed or was removed)."""
+    in_transaction("revoke_sessions")
+    DB.execute("UPDATE session_credentials SET revoked=? WHERE agent=? AND revoked IS NULL", (t0, name))
+
+
+def revoked_windows(name):
+    """The windows of the standing session and the owner chat of this agent whose newest session credential is
+    revoked: revoke_sessions stopped it (the owner replaced or removed the key), and no newer one replaced it. Such a
+    window can make no MCP call. The helper's poll answer names them (revoked), so that its helper closes them and
+    each starts again with a new credential (fleet.Helper.close_revoked), also a helper that started after the change.
+    A new credential for the same session revokes the older one, so the newest one is the one its window holds. An
+    agent without a key gets none: alone on its address, its helper starts these windows without a credential, so a
+    revoked row would close them in every round, and the first round with a key closes them (close_keyless)."""
+    if agent_key(name) is None:
+        return []
+    # One read for both: `revoked` of the newest row of each kind (as chat_session_ready, this generation's rows
+    # only; a session of another one starts again for its generation). The newest is the one written last: each part
+    # reads one row of session_credential_generation, by rowid. With MAX() and GROUP BY it read every credential of
+    # the agent of both kinds at each answer of the poll, and by `created` a clock that went back made an older row
+    # the newest.
+    newest = q1("SELECT (SELECT revoked FROM session_credentials WHERE agent=? AND kind='standing' AND generation=? "
+                "ORDER BY rowid DESC LIMIT 1) AS standing, (SELECT revoked FROM session_credentials WHERE "
+                "agent=? AND kind='chat' AND generation=? ORDER BY rowid DESC LIMIT 1) AS chat",
+                (name, kv_get("db_id"), name, kv_get("db_id")))
+    return [window for kind, window in (("standing", "manager"), ("chat", "owner-chat")) if newest[kind] is not None]
+
+
+UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "limit_holds",
+               # owner API 1.324: outcomes[].checker says who checks each unknown outcome; an app reads it only
+               # from a hub that serves this name, so that a hub that went back to an older release, which still
+               # sends the column and gives no check to anyone, keeps the apps' own rule (OUTCOME_CHECKS)
+               "outcome_checks",
+               "liveness", "live_desktop", "machines", "goals", "profiles", "goal_tokens",
+               "task_steering", "health", "reporting_lines", "leads", "browser_desktop",
+               "machine_check", "file_changes", "subagents", "vault_isolation",
+               "triggers", "trigger_checks", "agent_setup", "wakeups",
+               "screen_model", "agent_auth", "vault_access", "runtime_switch", "runtime_switch_multi",
+               "account_email", "secrets", "login_create", "login_capture", "api_request",
+               "owner_knowledge", "secret_grants", "integrations", "chat_apps", "people", "conversations",
+               "agent_messages", "google", "mcp", "mcp_check", "mcp_program", "servers", "responsibilities",
+               "kpis",              # lanes/agent-kpis.md: GET /ui/kpis and agents[].kpis of GET /ui/state (1.275)
+               # the owner, 15 November 2026 ("Yes, all three", "The hub"): a program server of npm or PyPI that
+               # the agent's helper installs, with arguments and plain settings, and POST /ui/mcp/package
+               "mcp_packages",
+               "mcp_find",          # the same answers: Find a server, POST /ui/mcp/find over the official MCP Registry
+               "company_assistant", # Living Company Canvas assistant: GET /ui/company/templates & POST /ui/company/assistant/propose
+               "server_prepare",
+               "mobile", "attachments", "resource_grants", "machine_signin",
+               # owner API 1.328: the manager gives each resource that the fleet holds by default (resource_standing),
+               # and GET /ui/vault's standing.due names the pool statements that the owner's app signs for it
+               "pool_default",
+               "knowledge_key",     # owner API 1.335: POST /ui/knowledge refuses a key (knowledge_key) and takes key_kept
+               "knowledge_hierarchy",  # Wave 2B: visibility/anchors/customer_visible on owner knowledge + POST /ui/knowledge/access
+               "steer_files",       # the owner, 19 November 2026 ("Yes, build it" to the pictures of the file "+" on a
+                                    # task's guidance box): POST /ui/tasks/<id>/steer takes `attachments` (owner API
+                                    # 1.223), and each task of GET /ui/state says from_conversation (UI-API.md 1.231)
+               "office_files",      # the owner, 20 November 2026 ("Yes, fix both"): POST /ui/attachments takes Word,
+                                    # Excel and PowerPoint files too (ATTACH_OFFICE, owner API 1.251)
+               "text_files",        # the owner, 26 November 2026 ("we need to improve this UI"): POST /ui/attachments
+                                    # takes a text file of any name under that name, and a file that the owner
+                                    # did not send has a name that runs nothing (owner API 1.361)
+               "zip_files",         # owner API 1.399: the search for logins reads each file of a ZIP, so an app sends a
+                                    # file that passes no check of its type, and is no UTF-8 text, in a ZIP of its own
+                                    # to this hub only
+               "drive_folders",     # the owner, 20 November 2026 ("Yes, as drawn"): Drive access to some folders only
+                                    # (POST /ui/team/google with folder, a Drive resource's folders; owner API 1.255)
+               "mobile_ended",      # owner API 1.166: GET /ui/mobile/ended and the ended_mark of GET /ui/mobile
+               "older_tasks",       # owner API 1.254: GET /ui/state takes tasks=window, and GET /ui/tasks/older has
+                                    # the ended tasks that the window leaves out. A reader goes by `older_tasks` of
+                                    # the answer, not by this name: a hub whose marks are not in place (older_schema)
+                                    # gives the whole state to a reader that asks for the window
+               "older_rows",        # owner API 1.258: GET /ui/state takes rest=window, and GET /ui/older has the
+                                    # Needs-you items, reports and messages that it leaves out; a reader goes by
+                                    # `older_rows` of the answer, as by `older_tasks`
+               "ended_asks",        # owner API 1.258: GET /ui/mobile/ended takes chat and from: the ended heads of
+                                    # what the owner asked for in one chat, from a time on
+               "ended_blocks",      # owner API 1.270: GET /ui/mobile/ended takes window, blocks and block: the heads
+                                    # of the newest ids, and the older ones in blocks with marks (ended_read); a
+                                    # reader goes by `older` of the window's answer, as by `older_tasks`
+               "releases", "entitlement",
+               "release_control_hold",      # owner API 1.437: POST /ui/releases/control-hold, the owner's release
+                                            # control hold, which the hub sends to its control signer where one runs
+               "teams_claim",       # teams-design-1-shop-and-licence.md 3.11 (H1 step 3): POST /ui/teams/claim takes
+                                    # the key of a purchase of Founderizer for Teams, and the hub trades it itself
+               "agent_signin", "github_app", "need_options", "restore",
+               "manager_start", "agent_notes", "edit_in_place", "machine_access", "push",
+               "attachment_knowledge", "asking_and_waiting", "account_limits", "secret_requests",
+               "signed_grants", "agent_rename", "agent_memory", "live_changes",
+               "memory_undo",       # the owner, 20 November 2026 ("ok as advised" to the design "An agent keeps its
+                                    # own rules", slice 3): POST /ui/notes/<agent>/restore and POST
+                                    # /ui/memory/<agent>/<id>/forget (owner API 1.277)
+               "kept_pins",         # GET /ui/vault names when each machine's kept pin was signed (kept_pin_at)
+               "settings", "standing", "history", "costs",
+               "costs_by",          # owner API 1.260: GET /ui/costs by= gives the tokens by day, agent, model, kind
+                                    # or machine (token_slots)
+               "costs_by_task",     # GET /ui/costs by= also accepts task (task id, or null for chat/standing sessions)
+               "costs_by_hour",     # GET /ui/costs by= also accepts hour (YYYY-MM-DDTHH:00 in the fleet's time zone)
+               "server_names",      # the owner, 30 October 2026: a server's name is its name in Tailscale
+               "os_updates_gate",   # Wave 1D: two-state+running security.os_updates ({state, at}) patch gate reading
+               "mac_setup",         # the owner, 31 October 2026: one sitting at a new Mac
+               "agent_move",        # DevOps plan C7, 2 November 2026: an agent moves to an empty server
+               "agent_move_beside", # one OS user for each agent, 10 November 2026: a move also goes to the other
+                                    # kind, and to a Linux server with agents, each as its own user (UI-API.md 1.192)
+               "agent_move_targets",    # F1 of the owner's feedback, 22 November 2026 ("The Server row becomes a
+                                        # menu"): GET /ui/team/agents/<agent>/move, where an agent can move
+               *([] if HUB_MOVE_HELD else ["agent_move_share_hub"]),
+                                        # the same feedback ("Yes, with that one confirmation"): a move onto the own
+                                        # server of a hub that takes no agents, with share_hub, writes the word too;
+                                        # held with F1 P8 (HUB_MOVE_HELD)
+               "server_access",     # DevOps plan C4: Read or Fix on a server, through the door
+               "servers_for_apps",  # the owner, 11 November 2026: a server for apps, the door on the hub's server,
+                                    # the manager as a holder, /ui/servers "apps" (UI-API.md 1.122)
+               "sealed_push",       # the owner, 3 November 2026: a ping says nothing to founderizer.com or Apple
+               "device_by_code",    # the owner, 3 November 2026: Add device shows the QR at once, with no fields
+               "door_calls",        # DevOps plan 5.4: the owner's signed yes lets one door call through, once
+               "door_modes",        # the owner, 11 November 2026 ("Yes, as shown"): the door card's Full access on
+                                    # <server>, his signed mode of that server, which the Mac signs
+               "door_mode_set",     # the owner, 11 November 2026 ("Yes, as shown", the row "Managed by <agent>"):
+                                    # his signed mode of a server, Auto or Full access, with no Needs-you item
+                                    # (POST /ui/door/mode), and each server's mode in /ui/servers "apps"
+               "recovery_copy",     # DevOps plan V12: a phone keeps a copy of the recovery code, sealed to its key
+               "server_ai_choice",  # the owner, 1 November 2026: "why are we asking for chatgpt AND claude login"
+               "manager_server",    # the owner, 4 November 2026: a new fleet's manager gets its server in its setup
+               "knowledge_edit",    # the owner, 5 November 2026: the pencil of a knowledge file, whose edit says
+                                    # "changed" and stops a page's daily read (knowledge_replace)
+               "knowledge_internal_read",
+                                    # the owner, 20 November 2026 ("Yes, read-only"): GET /ui/knowledge gives the
+                                    # owner's computer an internal file too, which a card's badge opens (UI-API.md
+                                    # 1.278)
+               "door_setup",        # the owner, 6 November 2026 (DevOps D24): the app keeps the door, no hand step
+               "agent_remove",      # the owner, 7 November 2026: "an option to Delete an agent (after confirmation)"
+               "repo_picker",       # the owner, 9 November 2026: "ok yes" to the list that gives an agent repositories
+               "need_talk",         # the owner, 9 November 2026: short Needs-you cards, Details, ticked options
+               "knowledge_fts",     # Wave 5C: SQLite FTS5 multilingual (unicode61 remove_diacritics 2) knowledge search
+               "frontdesk_gmail",   # Wave 5B: Shell-off thread-scoped Gmail tools + inbound email triggers enabled
+               "person_scope",      # the owner, 11 November 2026: "Yes, build it" (All access, or only these)
+               "history_messages",  # the owner, 12 November 2026 ("Yes, all four"): "In messages" in the search
+                                    # card, from GET /ui/history?mode=messages (UI-API.md 1.128)
+               "secret_compare",    # the same yes: "Changed in 1Password" on the import page, from
+                                    # GET /ui/secrets/same (UI-API.md 1.129)
+               "secrets_import",    # the owner, 13 November 2026, of a 9-minute import: "it needs to be much
+                                    # faster!!": POST /ui/secrets/import, all of an import's entries in one commit
+               "key_table",         # the owner's "Yes to all four" of 14 November 2026 (C29, C30): POST
+                                    # /ui/secrets/add and each entry of /ui/secrets/import take `address`, and a key
+                                    # of a well-known service gets its site from the table at its birth
+               "key_swap_reading",  # Part B of the changed key swap (the manager's choice C43, 15 November 2026):
+                                    # POST /ui/servers/<server>/key-swap-reading, the owner's wish in
+                                    # /ui/servers/<server>/key-swap, and the key_swap fields of GET /ui/servers
+               "default_models",    # the owner, 9 November 2026: "a default for each [AI provider] somewhere under
+                                    # settings, and then each agent can be changed individually"
+               "web_hosts",         # the host list of an agent whose Shell box is off (UI-API.md, "the host list")
+               "homes",             # the owner, 20 November 2026 ("Yes, slice 0"), the session wall's slice 0:
+                                    # POST /server/<name>/homes takes a home reading, GET /ui/homes reads the rows
+               "hosts",             # the owner, 17 November 2026 ("Yes, all nine"), step 1 of the outgoing gate:
+                                    # POST /server/<name>/egress takes a gate's counts, GET /ui/hosts reads them
+               "hub_shared",        # the owner, 14 November 2026 (the slider's first step, "Yes, as shown"): the
+                                    # hub's own server takes agents when team.json says "hub": {"shared": true};
+                                    # GET /ui/servers has hub_shared, and the door's refusals have `why`
+                                    # (UI-API.md 1.168)
+               "fleet_shape",       # the owner, 15 November 2026 ("Yes, start it", of the hub work for the name page
+                                    # and the slider in a fleet that exists): the fleet keeps the step of the
+                                    # slider that the owner chose last, team.json "shape": {"step"}; GET
+                                    # /ui/servers has shape, POST /ui/servers/shape writes it (UI-API.md 1.176)
+               "hub_shared_later",  # the same yes: POST /ui/servers/shape with the step one gives a hub that
+                                    # runs the word hub.shared, and hubsetup.py one-server is its root part
+               "manager_rename",    # the same yes: a manager that has no server yet takes a new name
+                                    # (POST /ui/team/agents/<agent>/rename, with no job)
+               "chat_waits",        # the owner, 13 November 2026 ("Yes, fix it"): the phone's list of chats says
+                                    # "Thinking" for every conversation, from agents[].waits_since of GET /ui/mobile
+                                    # (UI-API.md 1.142)
+               "diagnostics",       # the owner, 14 November 2026, to the pictures C0, E1, E2 and E3: GET
+                                    # /ui/diagnostics, the hub's own faults and refused calls (UI-API.md 1.167)
+               "owner_key",         # the owner, 14 November 2026 ("it needs to be tested and verified"): the owner's
+                                    # computer sends a key with its address, and POST /ui/owner/key registers it
+                                    # (UI-API.md 1.169)
+               "owner_computer",    # windows-app-plan-v2.md 5.3, H1: the owner's computer says that it is a Mac or a
+                                    # PC, and what its app can do, with POST /ui/owner/computer, and owner_computer of
+                                    # GET /ui/state and GET /ui/mobile says it back (UI-API.md 1.273)
+               "asks",              # the owner, 15 November 2026 ("the thing I asked for", then "Both places"): a
+                                    # task names the owner's message that it comes from, tasks[].ask, with that
+                                    # message's messages[].asked and a Needs-you item's needs[].ask of GET /ui/state
+               "model_accounts",    # the owner, 16 November 2026 ("Yes, start", the coordinator's D35): an agent on
+                                    # a key or a model server from the owner's apps, GET /ui/servers model_providers,
+                                    # the words and codes of its install, state and refusals (UI-API.md 1.186)
+               "need_run",          # the owner, 16 November 2026 ("Yes, as drawn"): Run on the command of a hand
+                                    # step, needs[].run_command and run_on, and its answer, POST /ui/needs/<id> ran
+                                    # (UI-API.md 1.197)
+               "owner_profile",     # the owner, 16 November 2026 ("bots should talk in Spanish", "your profile
+                                    # with the user name"): the settings owner.language and owner.name, which the
+                                    # owner's Mac sets from its own language and account (UI-API.md 1.200)
+               "owner_app_language",    # the owner, 23 November 2026 ("Yes, two values"): the setting
+                                    # owner.app_language, the language that the owner's app shows, which the Mac sends;
+                                    # the hub's own fixed words on a card take it (UI-API.md 1.323)
+               "error_reports",     # the owner, 16 November 2026 ("Yes, as drawn"): the switch of error reports (now
+                                    # Settings › Help › Help improve Founderizer, and the first page of the setup),
+                                    # GET and POST /ui/error-reports, off until he turns it on
+               "jobs",              # the owner, 18 November 2026 ("Yes, build it" to the picture of the Tasks page
+                                    # with one card for each job): tasks[].job, the task whose job a task joins,
+                                    # tasks[].job_name, the name of a job on its first task, and tasks[].plain, a
+                                    # result in plain words, of GET /ui/state
+               "ask_follow_ups",    # the owner, 25 November 2026 ("Yes, this" to round 2 of "Your asks"): messages[].ask,
+                                    # the first message of the ask that a follow-up goes on with, and `ask` of POST
+                                    # /ui/messages, the card that he wrote a message on (UI-API.md 1.360)
+               "need_give",         # the owner, 19 November 2026 (his picks of the mockup of a card for access): an
+                                    # item that carries its grant, needs[].give, whose first option, Give, makes it
+                                    # at his press (UI-API.md, "Give on a card")
+               "takeover_linux",    # build plan 04, S6 (D7): Take over for an agent on a Linux server, POST
+                                    # /ui/needs/<id>/takeover with the agent's screen port and a one-time password
+                                    # (UI-API.md 1.225)
+               "code_over_hub_port",    # the owner, 16 November 2026 ("Yes, build it" to the plan install-auto-repair,
+                                    # part 2): the fleet's code over the hub's own port, git's smart HTTP protocol at
+                                    # /code/<repo>/..., which join.sh takes when port 9418 does not answer (UI-API.md
+                                    # 1.205)
+               "telegram",          # the owner, 15 November 2026 ("Yes, build it"): Telegram is the third chat app,
+                                    # with a person's invite link and its groups and channels (UI-API.md 1.243)
+               "company_layout",    # Living Company canvas (5 Dec 2026): GET and POST /ui/company/layout keep agent
+                                    # card coordinates in Hub SQLite without team.json commit churn or /ui/state bloat
+               "secret_notes",      # the owner, 19 November 2026 ("Build it" to the picture of the key card): the note
+                                    # of a secret, `note` and `note_by` of a login of the team, `note` of a request's
+                                    # `secret` and of its answer, and of POST /ui/team/logins (UI-API.md 1.249)
+               "secret_clarify",    # the same yes ("I prefer Needs clarification"): `clarify` of POST
+                                    # /ui/needs/<id>/secret, the owner's words about a key request (UI-API.md 1.249)
+               "secret_clarify_phone",      # the owner, 20 November 2026 ("Yes, build it" to the picture of the
+                                    # iPhone's key card): the hub takes `clarify` from a phone's key too, and its
+                                    # receipt has `created`, as the receipt of an answer has (UI-API.md 1.252)
+               "need_marks",        # the owner, 21 November 2026 ("Yes, as drawn" to the marks on an answered
+                                    # card): where a pressed team card's plan stands, `team_state` and `team_reason`,
+                                    # and the task that an answer lets go on, `task` (UI-API.md 1.280)
+               "need_recommended",  # the owner, 20 November 2026 (his pick B of three pictures): an item's
+                                    # `recommended`, the answer that the agent recommends (UI-API.md 1.269)
+               "need_clarify",      # the owner, 20 November 2026 ("Keep Your answer too" to the picture of the
+                                    # card): Needs clarification on every card, POST /ui/needs/<id>/talk keeps the
+                                    # item open, and an item's `clarify` and `talk` (UI-API.md 1.272)
+               "message_about",     # the owner, 21 November 2026 ("Yes, build it" to the drawing of the feedback
+                                    # box): POST /ui/messages takes `about`, the task or the job that a message is
+                                    # about, and messages[].about of GET /ui/state names it with its title (UI-API.md
+                                    # 1.279)
+               "chat_waits_answers",    # the owner, 21 November 2026, after three answers to the manager's cards:
+                                    # "shouldn't we show somehow that they are being done?": for the manager,
+                                    # turn_ended_after and waits_since count his answers too (chat_waited_kinds), and
+                                    # an app waits under such an answer only on a hub that names this (UI-API.md 1.283)
+               "need_pictures",     # the owner, 20 November 2026 ("the idea would be that Needs You shows multiple
+                                    # options as images too"): this hub reads X-Fleet-Draws, and an item can have
+                                    # `pictures`, one for each option (UI-API.md 1.285)
+               "need_steps",        # the owner, 28 November 2026 ("B: steps": "For the same question, one card can be
+                                    # enough"): an item can have `steps`, two or three questions of one job that the
+                                    # owner answers in order on one card, and POST /ui/needs/<id> takes `steps`, while
+                                    # each app of the owner's says need_steps in X-Fleet-Draws (UI-API.md 1.404)
+               "need_question_fold",  # the owner, 2 December 2026 ("Yes, closed fold inside Details"): an item's
+                                    # `asked_questions` carries each asking agent's own words whole, behind a closed
+                                    # fold inside Details instead of clipped into `details` (UI-API.md 1.427)
+               "need_proposal",     # the owner, 2 December 2026 ("Yes, build it (white only for hub-executed sends)"):
+                                    # proposal box (draft email executed by hub, or read-only change diff) behind
+                                    # X-Fleet-Draws: need_proposal (UI-API.md 1.432)
+               "need_updates",      # the owner, 22 November 2026 ("Yes, as drawn" to the pictures of a card that the
+                                    # agent updates after his Needs clarification): an item's `awaits`, `versions` and
+                                    # `since`, and a close of the card that answers his message is a reply under it
+                                    # (UI-API.md 1.316)
+               "need_later",        # the owner, 2 December 2026 ("Yes, build Later and rename Not now to Skip"):
+                                    # POST /ui/needs/<id>/later and needs[].later_until (UI-API.md 1.428)
+               "agent_tags",        # the owner, 20 November 2026 ("Name a helper", "Yes, as drawn", "Build tags
+                                    # now"): POST /ui/messages takes `mentions`, the @ tags of a message, and
+                                    # messages[].mentions of GET /ui/state gives them (UI-API.md 1.288)
+               "message_hands",     # the owner, 24 November 2026 ("B, go ahead" to an outlined bubble with the AI's
+                                    # mark for words that an AI session sent for him): `hand` and `runtime` of each
+                                    # owner's message and of each entry of a card's talk (message_hand, UI-API.md 1.332)
+               "voice_notes",       # the owner, 25 November 2026 (yes to elements 1 to 5 of the voice page): POST
+                                    # /ui/attachments takes audio/mp4, and POST /ui/messages and /ui/needs/<id> take
+                                    # `spoken`, which the header of the words says (UI-API.md 1.357)
+               "voice_talk",        # the owner, 25 November 2026 (yes to elements 6 to 8 of the voice page): POST
+                                    # /ui/messages takes `talk` beside `spoken`, words of a live talk, whose header asks
+                                    # for a reply that reads well aloud (UI-API.md 1.348)
+               "chat_stop",         # the owner, 21 November 2026 ("Yes, add Stop (Recommended)": "While the agent
+                                    # works on your message or your answer, Stop stands where Send stands. A press
+                                    # interrupts that turn, as Pause does for a task."): agents[].chat_stop of GET
+                                    # /ui/state and GET /ui/mobile, and POST /ui/chats/<agent>/stop (UI-API.md 1.301)
+               "message_skills",    # the owner, 21 November 2026 ("Yes, as drawn" to the / list) and 22 November 2026
+                                    # ("Yes, as drawn" to the given skill): POST /ui/messages takes `skills`, a skill to
+                                    # use and the ZIP of a skill that the owner gives, and messages[].skills of GET
+                                    # /ui/state gives them (UI-API.md 1.304)
+               "task_limit",        # owner API 1.330: each task's `limit` in GET /ui/state, GET /ui/mobile and GET
+                                    # /ui/mobile/task/<id> is its own wait (held_task_limit); an app reads a task's wait
+                                    # from it alone, and from its agent's `limit` on a hub without this name
+               "agent_spelling",    # the owner, 25 November 2026 ("it doesn't let me use upper case the first letter
+                                    # of the bot"): agents[].spelling of GET /ui/state and GET /ui/mobile, kept in
+                                    # team.json, and the `spelling` of the routes that add and rename an agent
+                                    # (UI-API.md 1.339)
+               "server_made",       # F17 design A, Setup's piece SP1 (the owner's rule of 22 November 2026, "my mac is
+                                    # just a client"): the signed records of the servers that clients made (GET and
+                                    # POST /ui/servers/made, POST /ui/servers/made/swept) and the mark of an install's
+                                    # end (POST /ui/servers/<server>/install-ended, servers[].install_ended of GET
+                                    # /ui/servers); nothing on the owner's screen (UI-API.md 1.362)
+               "ui_state_stream",   # durable state cursor and /ui/stream
+               "state_changes",     # the owner, 26 November 2026 ("can yuo do them all?" to the resource findings):
+                                    # GET /ui/state?changes=1&base=<window> gives only what changed since the window
+                                    # that the reader holds, and the whole window when the hub no longer holds it
+                                    # (state_answer, UI-API.md 1.370)
+               "company_large"]     # piece 4 of the company's logo (the Teams coordinator's D149 and D150): this hub's
+                                    # POST /ui/company takes png128, the large logo beside the small one (UI-API.md
+                                    # 1.398). Always listed, also with no Teams: the route itself says teams_off
+# The junction: each lane adds its own feature name here, and /ui/state and /ui/mobile both answer with this one list.
+# Two names are not here because they are not always true: central_vault, which ui_features() adds only while the
+# central vault answers (central_ok), and contact_roles, only while the fleet setting contacts.v2 is on: the app
+# shows its Roles card (AUTONOMY.md 5.1) only then, so the owner sees nothing new before the switch.
+
+
+OWNER_DEVICE_LIMIT = 4          # the owner's own devices (MOBILE-APP.md): the phone, and three more
+DEVICE_CODE_LIFE = 600          # seconds an enrollment code works
+DEVICE_TRIES = 5                # wrong codes from one device in an hour before the hub stops answering it
+MOBILE_TASKS = 20               # task heads that the phone reads beside the open ones
+# Owner API 1.166: a device's read of every ended task (phone_ended), for an Ended lane that counts and opens all ended
+# tasks of its period as the Mac's does (the owner, 14 November 2026: "Yes, as the Mac"). Its heads carry the schedule
+# that a task ran for, so the lane groups a schedule's runs as the Mac does (EndedTasks.groups).
+ENDED_STATES = "('completed','failed','rejected','canceled')"
+MOBILE_CHAT = 30                # chat items in one page for the phone
+MOBILE_PREVIEW = 120            # characters of a chat preview in the phone's agent list
+MOBILE_HEAD = ("id", "title", "state", "owner", "requester", "goal", "needs", "attempt", "accepted", "created",
+               "started", "last_activity", "delivered", "checked_at", "waiting_on", "follows",
+               # what the Mac's own state word reads, so that the phone's Tasks row says "Stalled" as its page does
+               "stalled_since", "nudge_level", "missing_since",
+               # owner API 1.162: the task it is a subtask of, so a device's board puts a task that waits for its open
+               # subtasks in Waiting, as the Mac's (HubState.subtaskWaits)
+               "parent",
+               # owner API 1.189: the owner's message that the task's work began from (owner feature asks), so the
+               # phone's chat shows one row for each thing that the owner asked for there, as the Mac's does
+               "ask")
+MOBILE_ANSWERED = 50            # answered Needs-you items that the phone reads, for the folded cards of its chats
+MOBILE_SEEN = 60                # seconds: a helper seen this recently is online in both apps (helperIsRecent)
+DEVICE_PATHS = (("/ui/mobile", ("GET",)), ("/ui/state", ("GET",)), ("/ui/knowledge", ("GET",)),
+                ("/ui/owner/devices", ("GET",)), ("/ui/messages", ("POST",)),
+                ("/ui/tasks", ("GET", "POST")), ("/ui/wait", ("GET",)))
+DEVICE_PUSH = re.compile(r"/ui/owner/devices/[a-z][a-z0-9-]{1,30}/(push|recovery/held)")   # a device's own token
+#                                                       (push), and that it holds its copy of the recovery code (V12)
+# The owner's files (owner feature attachments), by their own rule: POST /ui/attachments sends one before its message,
+# and GET /ui/attachments/<id> reads the bytes of one that a chat shows (ui_attachment_file). The prefix rule of
+# DEVICE_PATHS would also take POST /ui/attachments/<id>/keep, which stays on the owner's Mac.
+DEVICE_FILE = re.compile(r"/ui/attachments/[^/]+")
+# An item: POST /ui/needs/<id> answers it, POST /ui/needs/<id>/secret its secret request and POST /ui/needs/<id>/talk
+# takes his message under its card (Needs clarification, owner API 1.272), and no other route under /ui/needs is a
+# device's. Build plan 04, S6: the one-time password of a Linux agent's screen (POST
+# /ui/needs/<id>/takeover) goes to the owner's Mac app only, which opens the tunnel to it. A prefix would give a device
+# each later route under /ui/needs with nobody having said so (test_access_refusals.DeviceRoutes), and a path as it
+# came (/ui/needs/12/%74akeover, which the router reads as the take-over) matches no entry here.
+DEVICE_NEED = re.compile(r"/ui/needs/[^/]+(?:/secret|/talk|/later)?")
+# Agent artifacts (stage 1, piece 1 step C, H16): exact routes under /ui/pages/ that an enrolled device may reach.
+# Never under /ui/wait/, /ui/tasks/, or /ui/mobile/, and never a broad prefix.
+DEVICE_PAGE = re.compile(
+    r"/ui/pages(?:/PG-[1-9][0-9]{0,17}(?:/(?:rows|wait|"
+    r"files/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)*)))?)?"
+)
+DEVICE_PAGE_WRITE = re.compile(r"/ui/pages/PG-[1-9][0-9]{0,17}/rows")
+
+
+def owner_devices():
+    """The owner's devices from team.json (MOBILE-APP.md): name -> {label, address}. The owner Mac is not one."""
+    return TEAM.get("owner_devices") or {}
+
+
+def owner_device_at(address):
+    """The owner device of this address, or None. validate_team gives each device an address of its own."""
+    return next((name for name, d in sorted(owner_devices().items()) if d.get("address") == address), None)
+
+
+# The class of an enrolled owner device in the header of an owner message (T3 Code idea 5). Only the class goes to the
+# agent, never the device's name or a client id.
+OWNER_DEVICE_VIA = "iPhone"
+
+# The kinds of owner device (owner API 1.149, the plan of the Windows app, section 5): the app sends its kind at its
+# enrollment, and a device with none is an iPhone, so the phones and the App Store build of before the kind change
+# nothing. Each kind: the name and the label that the hub gives a new device of it in team.json (enroll_new_device),
+# and the class that the header of its messages says (owner_message_text).
+OWNER_DEVICE_KINDS = {"iphone": {"name": "iphone", "label": "iPhone", "via": OWNER_DEVICE_VIA},
+                      "windows": {"name": "pc", "label": "PC", "via": "Windows"}}
+
+
+def device_kind(form):
+    """The kind that an enrollment names, "iphone" when it names none. Checked before the code, so that a wrong kind
+    burns no code."""
+    kind = form.get("kind")
+    if kind is None:
+        return "iphone"
+    if not isinstance(kind, str) or kind not in OWNER_DEVICE_KINDS:
+        raise Refusal(400, "kind is " + " or ".join(sorted(OWNER_DEVICE_KINDS)))
+    return kind
+
+
+def owner_device_class(device):
+    """The class of an enrolled owner device for the header of its messages ("iPhone", "Windows"), or None when
+    device is None. A device whose key came before the kind is an iPhone."""
+    if device is None:
+        return None
+    row = db_read_one("SELECT kind FROM owner_devices WHERE device=?", (device,))
+    return OWNER_DEVICE_KINDS.get((row["kind"] if row else None) or "iphone", OWNER_DEVICE_KINDS["iphone"])["via"]
+
+
+# The hand that sent an owner request (the review of the hand-over of 20 November 2026, issue 4). Card N-230 ("Raise
+# the Amazon UK check start window from 70 to 80?") was answered in the owner's voice by a Claude Code session on his
+# Mac, through founderizer-cli: the hub told the manager "The owner wrote this in their own words", the manager kept the
+# words as the owner's standing item I-98 for the whole fleet, and a production setting changed 78 seconds later. Each
+# program on the Mac that holds the Mac key is the owner to ui_allowed, so the hub keeps, with each owner message,
+# answer, steer and command, the kind of program that sent it, and the session that it names:
+#   "app"       the Mac app's own screen (its label, OWNER_APP_LABELS)
+#   "device"    an app on an enrolled device of the owner's, by its checked key (owner_device_at) and its label
+#               (OWNER_DEVICE_LABELS), with no session
+#   "connected" a connected app (capp_connections), "chat" a chat app's message (its origin)
+#   "job"       the release job on the owner's Mac (autopublish.py, under launchd, OWNER_JOB_LABELS), also when it names
+#               a session: a session that runs the job by hand still sends the job's words. Its POST /ui/messages is
+#               a note of the hub's to the manager and no message of the owner's (job_message); on each other route
+#               it is a program's ("[owner via program]", request_via)
+#   "tool"      the owner tools that his AI sessions use (the MCP server and the shell forms of founderizer-cli and
+#               owner_mcp.py, OWNER_TOOL_LABELS), or any request that names a session (X-Fleet-Session), from the
+#               owner's computer or from an enrolled device alike
+#   "other"     any other label: a script, a test, from the owner's computer or from an enrolled device alike
+# A label is the client's own claim (SECURITY.md): this tells an honest AI session from the owner's hand, never a
+# program that lies about itself.
+OWNER_TOOL_LABELS = ("founderizer-cli/", "founderizer-mcp/")
+# The User-Agent of the owner tools' two programs (founderizer-cli in the app, owner_mcp.py), whose reads send no label:
+# GET /ui/chat-apps/<id>/link reads a request with no label by it (UI-API.md 1.395). As a label, it is a claim.
+OWNER_TOOL_AGENTS = ("founderizer-cli/", "founderizer-owner/")
+# The release job's label (owner API 1.325). Until then the job sent the owner tools' own label, so its message to the
+# manager was the owner's own bubble in his apps, and the manager read "[owner via ai-session]".
+OWNER_JOB_LABELS = ("founderizer-release/",)
+OWNER_APP_LABELS = ("founderizer-swift/", "founderizer-windows/")     # the Mac app's screen, the PC app's
+# The apps of the owner's devices (piece E3b, 23 November 2026). On a computer, a program of the same user can send with
+# the device's key, as each program on the Mac can with the Mac key. So only these labels are the owner's own hand on a
+# device, and a program that gives its own name (`curl/8.7.1`) is "other", as on the owner's computer. The iPhone app's
+# label is in this list alone: no iPhone is the owner's computer.
+OWNER_DEVICE_LABELS = OWNER_APP_LABELS + ("founderizer-ios/",)
+OWNER_SESSION = re.compile(r"[A-Za-z0-9._:/-]{1,128}")      # X-Fleet-Session, e.g. claude-code/<session id>
+OWNER_TOOL_VIA = "ai-session"           # the mark of a tool's request in its header: [owner via ai-session]
+OWNER_PROGRAM_VIA = "program"           # and of an "other" request (any label that no app of the owner's gives)
+MANAGER_MARK = "[fleet manager]"        # the whole mark of an act with the fleet manager's hand (MANAGER_HAND)
+# The hands whose words are the owner's own (Fable's check of 20 November 2026, finding 1: a request with any label
+# that no client lists, `curl/8.7.1` for one, had the owner's force, so the whole chain of N-230 ran again): the Mac
+# app's own screen, an app on an enrolled device and a chat app's message. No hand (None) is none of them (owner API
+# 1.336).
+OWNER_FORCE_HANDS = ("app", "device", "chat")
+
+
+def board_hand():
+    """The hand of a write of the hub's own board form (/needs/<id>, /say): a program's ("other") on a hub that holds
+    an owner key, which no browser sends, and the owner's (None) on a hub that holds none, where the owner's own
+    browser may use the board."""
+    return "other" if owner_key() else None
+
+
+def owner_force(hand):
+    """True when words with this hand (request_hand) are the owner's own: they can be the source of the owner's
+    standing item, the owner's words of a decision card, and the answer in words of a card that has its own answers.
+    No hand has no force (owner API 1.336; the security read of 22 November 2026, claim 9): a caller that forgot its
+    hand, or an act of the manager without its own, must not count as the owner. So a row of before the hand
+    was kept (21 November 2026) is no longer the owner's word for a new standing item or a skill's retire."""
+    return hand in OWNER_FORCE_HANDS
+
+
+# What links a device or an app to the owner is made only by the owner's own hand (Door's finding of 28 November 2026,
+# rows A2 and A3; its rules 1 and 5): an AI session that the owner tools steer, or a program, never adds or changes an
+# owner device, never gets a device's code or a new phone's code, and never makes a connected app's code. A phone gets
+# 403 on these routes (device_may), so the words name the owner's computer, a Mac or a PC.
+OWNER_DEVICE_HAND = ("An owner device is added, changed or given a code only with Add device in Founderizer on the "
+                     "owner's computer, never by an AI session or a program.")
+CONNECT_CODE_HAND = ("A connected app's code is made only in Founderizer on the owner's computer, never by an AI "
+                     "session or a program.")
+
+
+REFUSED_HANDS = set()           # the (hand, route) pairs that owners_own_hand logged since the start
+
+
+def owners_own_hand(handler, words, route):
+    """Refuses (409, `words`) a request whose hand (`request_hand`) is not the owner's own (`owner_force`: the app, an
+    owner device, a chat of the owner's). The one check of each route that links a device or an app to the owner, so
+    that a statement that only a press in the app signs can join it here later (the finding's rule 1). The hand is the
+    client's own label: this stops an owner tool that says what it is, not a shell on the computer that reads the owner
+    key and sends the app's label, nor a computer-use session that presses Add device and reads its QR (the finding's
+    limits, written there). A refused try is a security event, so it is logged, by the route's own name (`route`), never
+    by the request's path, which a caller writes; once for each hand and route until the hub starts again, so a loop
+    of tries cannot fill the log (as REFUSED_HOSTS does)."""
+    session = (handler.headers.get("X-Fleet-Session") or "").strip() or None
+    hand = request_hand(handler.headers.get("X-Fleet-Client", "").strip(), handler.ui_device, None, None, session)
+    if not owner_force(hand):
+        if (hand, route) not in REFUSED_HANDS:
+            REFUSED_HANDS.add((hand, route))
+            log("owner", f"refused {route}: the hand {hand or 'none'} is not the owner's own")
+        raise Refusal(409, words)
+
+
+def request_via(hand):
+    """The mark of a request's header for its hand: ai-session for a tool, program for any other label that is no app
+    of the owner's and for the release job ("job"), None for the owner's own hand (whose device or app the caller marks
+    as before). A hand that is no owner's hand always has a mark: None would say that the owner wrote it. For the fleet
+    manager's own `admin` (MANAGER_HAND) it is the whole mark MANAGER_MARK, "[fleet manager]", with no "owner" in it:
+    words with that hand are never the owner's, nor "[owner via ...]", which RULES.md tells an agent to do as the
+    owner's request (claim 9 of the F6 design). No route writes such a line yet: each route that writes a line into an
+    agent's chat or task as the owner is the owner's in MANAGER_OPS, and the manager's admin is refused there until
+    piece M1 decides how its line reads."""
+    return OWNER_TOOL_VIA if hand == "tool" else OWNER_PROGRAM_VIA if hand in ("other", "job") else \
+        MANAGER_MARK if hand == MANAGER_HAND else None
+
+
+def request_hand(client, device=None, connection=None, origin=None, session=None):
+    """The hand that sent an owner request (OWNER_TOOL_LABELS above): "app", "device", "connected", "chat", "job",
+    "tool" or "other". client: its X-Fleet-Client; device: true when it came from an enrolled owner device whose key
+    the route checked; connection: the connected app that sent it; origin: the chat app message that brought it;
+    session: its X-Fleet-Session.
+    The release job's label (OWNER_JOB_LABELS) counts before a session: a session that runs the job by hand sends the
+    job's words, not its own. It counts only on the owner's computer, where the job runs: on an enrolled device it is a
+    program's label like any other, so no program on a PC or a phone makes a note that says it is the owner's Mac's.
+    A tool's label counts before the device (the equal-Macs design of 22 November 2026, hazard 4.9 and piece E3): a
+    device that runs the owner tools, as a second main Mac does, gives their calls the hand "tool", never the owner's
+    own words (OWNER_FORCE_HANDS), as on the owner's computer. A device's own hand needs the label of an app of the
+    owner's devices (OWNER_DEVICE_LABELS, piece E3b): any other label on a device is "other"."""
+    label = str(client or "")
+    if connection is not None:      # the hub's own record of a connected app; its label alone is a program's claim
+        return "connected"
+    if origin:
+        return "chat"
+    if label.startswith(OWNER_JOB_LABELS) and not device:   # the release job, on the owner's computer only
+        return "job"
+    if session or label.startswith(OWNER_TOOL_LABELS):      # an AI session's request, from any machine
+        return "tool"
+    if device:
+        return "device" if label.startswith(OWNER_DEVICE_LABELS) else "other"
+    return "app" if label.startswith(OWNER_APP_LABELS) else "other"
+
+
+# Owner feature message_hands (UI-API.md 1.332). On 24 November 2026 an AI session sent a message to the manager through
+# the owner tools, and the owner's Mac chat showed it as his own filled bubble: "why does it look like I sent that
+# message? I didn't". His answer to the pictures ("B, go ahead"): the apps draw words that he did not type with an
+# outlined bubble, and an AI session's with the mark of its AI. So each owner's message, steer and entry of a card's
+# talk, and the owner's side of agents[].last of GET /ui/mobile, give the apps their hand, and the AI program of a
+# session, from this list only: the part of X-Fleet-Session before its first "/" (owner_mcp.session_label sends
+# claude-code/<session id>). The session's id stays in the hub's records.
+# The names are the runtime table's own (lifecycle.RUNTIMES, the one home of a runtime's facts: test_runtime_table):
+# each entry's label in lower case, its words joined by "-", so Claude Code's sessions give claude-code.
+MESSAGE_RUNTIMES = tuple(sorted({re.sub(r"[^a-z0-9]+", "-", entry["label"].lower()).strip("-")
+                                 for entry in RUNTIMES.values()}))
+# The hands that the apps read: a closed list, so that a hand that a later change adds to request_hand (the release
+# job's "job", for one) goes to the apps as "other", whatever the order of the merges, and never as a value that an app
+# may draw as the owner's own words.
+MESSAGE_HANDS = ("app", "device", "chat", "connected", "tool", "other")
+
+
+def message_hand(hand, session):
+    """{hand, runtime} of one owner's message, steer or entry of a card's talk, for the apps (owner feature
+    message_hands): hand is the row's request_hand when MESSAGE_HANDS names it, "other" for any other hand, and None
+    for a row of before it was kept (owner API 1.289); runtime is the AI program of a "tool" row's session when
+    MESSAGE_RUNTIMES names it, else None."""
+    hand = None if hand is None else hand if hand in MESSAGE_HANDS else "other"
+    runtime = str(session or "").split("/", 1)[0] if hand == "tool" else None
+    return {"hand": hand, "runtime": runtime if runtime in MESSAGE_RUNTIMES else None}
+
+# The place of a row of attachments and of ui_requests (their column `device`): where the request that wrote it came
+# from (the review of 24 November 2026). An enrolled owner device is its name (ENTRY_ID), the owner's computer is
+# OWNER_COMPUTER_PLACE, and a message that came through the hub itself (a chat app's, a connected app's) has the
+# computer's place too. NO_OWNER_PLACE, the column's default, is no place of the owner's: a file that no app of his
+# sent up (an agent's attach_file, a chat app's file), a row whose place the hub did not keep (of before the column,
+# or written by an older hub after a rollback), and the rows of a device that the owner removed (save_owner_device).
+# Neither mark is a device's name (ENTRY_ID), and a request's place is never NO_OWNER_PLACE or NULL, so no request
+# takes such a file (owner_upload_rows) or corrects or edits such a message (phone_submit): what the hub does not know
+# lets nothing act.
+NO_OWNER_PLACE = "?"
+OWNER_COMPUTER_PLACE = "@computer"
+
+
+def owner_place(device):
+    """The place of an owner request (attachments.device, ui_requests.device): device, the enrolled owner device that
+    the route found by its address and its key, or OWNER_COMPUTER_PLACE for None, the owner's computer (and a connected
+    app, which reaches the hub through it)."""
+    return device if device is not None else OWNER_COMPUTER_PLACE
+
+
+def place_cleared(device):
+    """Inside the caller's transaction: the files that no message took and the owner requests of the place `device`
+    lose it (NO_OWNER_PLACE). A device's place is its name, and a new device of the same kind gets the name again
+    ("iphone", "pc"), so a name that leaves a device (save_owner_device) and a name that the hub gives a device
+    (enroll_new_device, a new one in save_owner_device) clears it: each one alone misses a removal or an addition
+    through git, a restore or a reload of team.json, a stop between team.json's commit and these rows, and a request
+    that passed ui_allowed before the removal (the review of 24 November 2026, rounds 3 and 4)."""
+    in_transaction("place_cleared")
+    DB.execute("UPDATE attachments SET device=? WHERE device=? AND message IS NULL", (NO_OWNER_PLACE, device))
+    # Track B · B1 (S-R1): also revoke any active cloud mTLS certs bound to this device name so an old phone's
+    # cert can never reactivate if a new phone later receives the reused device name.
+    cloud_cert_revoke_device_rows(device)
+    DB.execute("UPDATE ui_requests SET device=? WHERE device=?", (NO_OWNER_PLACE, device))
+
+
+def owner_device_key(device):
+    """{sha256, created} of the device's enrolled key, or None. The hub keeps only the SHA-256."""
+    row = q1("SELECT sha256, created FROM owner_devices WHERE device=?", (device,))
+    return dict(row) if row else None
+
+
+def device_key_matches(device, token):
+    """True when token is this device's enrolled key."""
+    row = owner_device_key(device)
+    return bool(row and token) and hmac.compare_digest(row["sha256"], hashlib.sha256(token.encode()).hexdigest())
+
+
+def device_contact(device, auth):
+    """One device reached the hub: when, and what the hub answered (an `auth` code, or None when it passed). It is
+    not proof of a read: `last_seen` stays the time of a request that the hub accepted."""
+    with area("quiet"):
+        q("INSERT INTO owner_device_contacts(device,ts,auth) VALUES(?,?,?) ON CONFLICT(device) DO UPDATE SET "
+          "ts=excluded.ts, auth=excluded.auth", (device, now(), auth))
+
+
+def device_may(path, method):
+    """A device reaches the phone's own routes only, each with its own methods (MOBILE-APP.md, decision D7). The
+    setup routes - the team, profiles, secrets, the vault, machines, onboarding and the integrations -
+    stay on the owner's Mac, and so does every write of the owner's knowledge."""
+    path = path.split("?", 1)[0].rstrip("/") or "/"
+    method = "GET" if method == "HEAD" else method
+    if (method, path) == ("GET", "/ui/stream"):
+        return True
+    if method == "POST" and DEVICE_PUSH.fullmatch(path):      # the one device write under /ui/owner/devices
+        return True
+    if (method, path) == ("POST", "/ui/attachments") or (method == "GET" and DEVICE_FILE.fullmatch(path)):
+        return True                                             # a file of a chat, never its keep (DEVICE_FILE)
+    if method == "POST" and DEVICE_NEED.fullmatch(path):       # an item and its secret request, and no other route
+        return True
+    if method == "GET" and DEVICE_PAGE.fullmatch(path):        # exact artifact read/wait/file routes (H16)
+        return True
+    if method == "POST" and DEVICE_PAGE_WRITE.fullmatch(path):  # exact artifact row write route (H16)
+        return True
+    return any(method in methods and (path == p or path.startswith(p + "/")) for p, methods in DEVICE_PATHS)
+
+
+# The form of a Teams member's join code (the Teams join wire, build design (a), version 16, section 3 and limit 11):
+# 8 of these 20 letters, and the last is the check letter of the 7 before it. An app reads a code by its form, also
+# on a fleet with no Teams, and sends a code of this form to the mailbox's find, not to the owner's enrollment. So the
+# hub draws an owner's device code again while it has this form (owner_device_raw). teams_links.py has the same rule,
+# but Core imports no Teams file: this is Core's own copy, and test_teams_links.py keeps the two copies equal.
+MEMBER_LETTERS = "BCDFGHJKLMNPQRSTVWXZ"         # 20 consonants: no vowel and no Y
+MEMBER_WEIGHTS = (3, 1, 7, 9, 11, 17, 13)       # the weights of the first 7 letters
+
+
+def member_form(raw):
+    """True when the 8 symbols `raw` have the form of a Teams member's join code: each is one of MEMBER_LETTERS, and
+    the last is the letter at the place (sum of weight * place of letter) mod 20 of the 7 letters before it."""
+    if len(raw) != 8 or any(ch not in MEMBER_LETTERS for ch in raw):
+        return False
+    total = sum(weight * MEMBER_LETTERS.index(ch) for weight, ch in zip(MEMBER_WEIGHTS, raw))
+    return MEMBER_LETTERS[total % len(MEMBER_LETTERS)] == raw[7]
+
+
+def owner_device_raw(choice=None):
+    """The 8 symbols of a new owner's device code (new_device_code, new_phone_code): random symbols of LINK_ALPHABET,
+    drawn again while they have a member's form (member_form; about 1 draw in 860). `choice` is secrets.choice when
+    it is None; a test gives its own source. A source that gives no code in 1000 draws is not random: RuntimeError."""
+    choice = choice or secrets.choice
+    for _ in range(1000):
+        raw = "".join(choice(LINK_ALPHABET) for _ in range(8))
+        if not member_form(raw):
+            return raw
+    raise RuntimeError("no owner's device code in 1000 draws: the source of symbols is not random")
+
+
+def new_device_code(device):
+    """POST /ui/owner/devices/<device>/code: one code, ten minutes, once. The hub keeps only its SHA-256, and a new
+    code replaces the device's open one. A repeat of the command gives code null: make a new code. A new code also
+    clears the device's count of wrong codes, so that after too many the device can use the new code at once (F7 A3
+    of the owner's feedback of 22 November 2026; UI-API.md and the apps say "Wait an hour, or make a new code"). A
+    guesser still gets five tries for each code that the owner's computer makes."""
+    if device not in owner_devices():
+        raise Refusal(404, "no such owner device")
+    t0, raw = now(), owner_device_raw()
+    with transaction():
+        DB.execute("DELETE FROM owner_device_codes WHERE device=? AND used IS NULL", (device,))
+        DB.execute("INSERT INTO owner_device_codes(device,sha256,created,expires) VALUES(?,?,?,?)",
+                   (device, hashlib.sha256(raw.encode()).hexdigest(), t0, t0 + DEVICE_CODE_LIFE))
+        DB.execute("DELETE FROM owner_device_tries WHERE device=?", (device,))     # a new code ends the wait (F7 A3)
+    log("owner", f"made an enrollment code for the owner device {device}")
+    return {"device": device, "label": owner_devices()[device]["label"], "code": f"{raw[:4]}-{raw[4:]}",
+            "expires": t0 + DEVICE_CODE_LIFE}
+
+
+# owner_device_codes.device of the open code of Add device: for a phone that team.json does not hold yet
+# (enroll_new_device), or for one that it holds, which takes the code for itself (enroll_device)
+NEW_DEVICE = ""
+
+
+def new_phone_code():
+    """POST /ui/owner/devices/code (owner feature device_by_code; the owner, 3 November 2026: Add device shows the QR
+    at once, with no fields): one code for a phone that team.json does not hold yet, ten minutes, once. The phone that
+    brings it to POST /ui/owner/enroll is added with the address it calls from (enroll_new_device). One such code is
+    open at a time, and the hub keeps only its SHA-256. A phone whose address is a device already takes it for that
+    device (enroll_device). A new code clears the wrong codes of every address that may bring it: each address that is
+    no device, and each device (F7 A3; as new_device_code does for its one device)."""
+    if len(owner_devices()) >= OWNER_DEVICE_LIMIT:
+        raise Refusal(409, f"a fleet has at most {OWNER_DEVICE_LIMIT} devices; remove one first")
+    t0, raw = now(), owner_device_raw()
+    with transaction():
+        DB.execute("DELETE FROM owner_device_codes WHERE device=? AND used IS NULL", (NEW_DEVICE,))
+        DB.execute("INSERT INTO owner_device_codes(device,sha256,created,expires) VALUES(?,?,?,?)",
+                   (NEW_DEVICE, hashlib.sha256(raw.encode()).hexdigest(), t0, t0 + DEVICE_CODE_LIFE))
+        DB.execute("DELETE FROM owner_device_tries")      # each address and each device may bring it (F7 A3)
+    log("owner", "made an enrollment code for a new owner device")
+    return {"device": None, "code": f"{raw[:4]}-{raw[4:]}", "expires": t0 + DEVICE_CODE_LIFE}
+
+
+def hide_device_code(result):
+    """What the hub keeps of an enrollment command: no code. A repeat gives code null; make a new code."""
+    return dict(result, code=None)
+
+
+def device_signing(form):
+    """The phone's own signing key and the HMAC that binds it to the one-time value of the Mac's QR (owner feature
+    door_calls), from its enrollment, or None. Both come, or neither."""
+    key, binding = form.get("signing_key"), form.get("binding")
+    if key is None and binding is None:
+        return None
+    try:
+        raw, mac = base64.b64decode(key, validate=True), base64.b64decode(binding, validate=True)
+    except (TypeError, ValueError):
+        raise Refusal(400, "signing_key and binding are base64") from None
+    if len(raw) != 65 or raw[0] != 4 or len(mac) != 32:
+        raise Refusal(400, "signing_key is an uncompressed P-256 point and binding an HMAC-SHA256")
+    found = {"key": key, "binding": binding}
+    rkey, rbinding = form.get("recovery_key"), form.get("recovery_binding")     # plan V12, from a newer phone
+    if rkey is not None or rbinding is not None:
+        try:
+            raw, mac = base64.b64decode(rkey, validate=True), base64.b64decode(rbinding, validate=True)
+        except (TypeError, ValueError):
+            raise Refusal(400, "recovery_key and recovery_binding are base64") from None
+        if len(raw) != 65 or raw[0] != 4 or len(mac) != 32 or rkey == key:
+            raise Refusal(400, "recovery_key is a second uncompressed P-256 point and recovery_binding an HMAC-SHA256")
+        found.update(recovery_key=rkey, recovery_binding=rbinding)
+    return found
+
+
+def certify_device(device, statement, signature):
+    """POST /ui/owner/devices/<device>/certify: the owner key's certificate of a phone's signing key, {v: 1, kind:
+    "owner-device", fleet, device, key, at} in its canonical form, for the key that this phone sent at enrollment.
+    The door checks the signature; the hub keeps the certificate and serves it to the door (door_approvals)."""
+    row = q1("SELECT key FROM owner_device_signing WHERE device=?", (device,))
+    if not row:
+        raise Refusal(404, "this device sent no signing key at its enrollment")
+    try:
+        said = json.loads(statement) if isinstance(statement, str) else None
+    except (ValueError, RecursionError):
+        said = None
+    fleet_id = kv_get("fleet_id")
+    if not isinstance(said, dict) or set(said) != {"v", "kind", "fleet", "device", "key", "at"} or \
+            json.dumps(said, sort_keys=True, separators=(",", ":"), ensure_ascii=False) != statement or \
+            type(said["v"]) is not int or said["v"] != 1 or type(said["at"]) is not int or \
+            said["kind"] != "owner-device" or said["device"] != device or \
+            said["key"] != row["key"] or not fleet_id or said["fleet"] != fleet_id:
+        raise Refusal(400, "the statement is not the owner's certificate of this phone's key")
+    q("UPDATE owner_device_signing SET statement=?, signature=? WHERE device=?", (statement, signature, device))
+    log("owner", f"certified the signing key of the owner device {device}")
+    return {"device": device, "certified": True}
+
+
+# The owner's "OpenSSL as a second check" (20 November 2026; the central vault since a7ff7da18, the door since
+# c7ca3a0e2): a phone's yes counts here only when our own ECDSA and this machine's OpenSSL both take its signature, as
+# the door that it lets through checks it (vault.owner_signed_twice); with our ECDSA alone the hub could record a yes
+# that the door then refuses, and close the owner's item for nothing. OpenSSL takes about 15 ms, and a phone's answer
+# is written under LOCK, so phone_submit asks first, before it takes LOCK, and each answer is kept for this process by
+# the hash of the key, the statement and the signature. Under LOCK OpenSSL never runs (an OpenSSL that hangs waits
+# seconds): the check there reads the kept answer, and with none (OpenSSL could not be asked, or the key changed
+# meanwhile) the yes does not count this time (503 signature_unchecked), and the next press asks again.
+PHONE_SIGNED, PHONE_SIGNED_MOST = {}, 4096
+
+
+def phone_signed(device, statement, signature, ask=True):
+    """True when this phone's own signing key, which the owner's Mac certified (owner feature door_calls), signed the
+    statement, by both checks; False when not; None when OpenSSL could not be asked this time. The door counts a
+    phone's yes only through that certificate, so the hub records no other: a key that the Mac has not certified yet,
+    or one that the phone replaced, would let nothing through. The hub keeps the certificate as the Mac sent it: its
+    signature is the door's to check, as the Mac's own yes is. ask=False, under LOCK: the answer that a check before
+    it kept, and None for none, with no run of OpenSSL."""
+    row = q1("SELECT key FROM owner_device_signing WHERE device=? AND statement IS NOT NULL", (device,))
+    if not row or not isinstance(statement, str) or not isinstance(signature, str):
+        return False
+    key = hashlib.sha256(json.dumps([row["key"], statement, signature]).encode()).hexdigest()
+    said = PHONE_SIGNED.get(key)
+    if said is None and ask:
+        said = owner_signed_twice({"owner_keys": [row["key"]]}, statement, signature)
+        if said is not None:
+            if len(PHONE_SIGNED) >= PHONE_SIGNED_MOST:
+                PHONE_SIGNED.clear()
+            PHONE_SIGNED[key] = said
+    return said
+
+
+def enroll_device(device, code, signing=None, kind="iphone", address=None, code_id=None):
+    """POST /ui/owner/enroll, from the device's own address: one unused code gives one key, once. The hub keeps only
+    the SHA-256, and a new key replaces the device's old one. A lost answer burns the code: make another one. A phone's
+    own signing key (device_signing) replaces its old one, which loses its certificate; an enrollment with none drops
+    it. kind (device_kind): the kind of app that takes the key, which the header of its messages says.
+
+    The code is the device's own (new_device_code) or the open code for a new phone (new_phone_code), which the owner's
+    Mac shows at Add device: a phone that was linked before has an address that is a device already, and Add device is
+    what its owner presses (F7 A2 of the owner's feedback of 22 November 2026). That code then gives this device what
+    its own code gives, with no second device and no change of team.json. Only the owner's computer makes either
+    code, the device is at its own address already, and a wrong code counts against the device as before.
+
+    One take of LOCK holds the count of wrong codes, the code and the record of a wrong one: with a take for each,
+    parallel wrong codes from one address all met a count of less than five (enroll_new_device holds kit_lock for the
+    same steps). The handler reads the device from the address with no lock, so a device that the owner removed since
+    then is refused here, under LOCK, where TEAM is current (apply_team): else Add device's code, which a removal
+    leaves open, gave a removed device a key and rows. address: the calling address, for the words of that refusal.
+    A key ends the device's other open codes: its row's code gave one more key at that address.
+
+    code_id: the row of the code for a new phone that enroll_new_device checked, against the clock and the count of
+    wrong codes, before its commit of team.json. That row, while it is unused, gives the key: the commit (a git commit
+    and its push) can take longer than the code's time, and a device that the commit added and that then got no key
+    stayed in team.json with none."""
+    raw = re.sub(r"[^A-Z0-9]", "", code.upper()) if isinstance(code, str) else ""
+    t0, key = now(), None
+    with LOCK:
+        if code_id is None and q1("SELECT COUNT(*) n FROM owner_device_tries WHERE device=? AND ts>?",
+                                  (device, t0 - 3600))["n"] >= DEVICE_TRIES:
+            raise Refusal(429, "too many wrong codes; wait an hour, or make a new code on the owner's Mac")
+        with transaction():
+            if device not in owner_devices():       # the owner removed it after the handler read the address
+                raise Refusal(403, code="not_owner_device", names={"address": address or device})
+            label = owner_devices()[device]["label"]
+            digest = hashlib.sha256(raw.encode()).hexdigest()
+            if not raw:
+                row = None
+            elif code_id is not None:       # checked already, before the commit: its time may have ended since
+                row = DB.execute("SELECT id, device FROM owner_device_codes WHERE id=? AND device IN (?,?) AND "
+                                 "sha256=? AND used IS NULL", (code_id, device, NEW_DEVICE, digest)).fetchone()
+            else:
+                row = DB.execute("SELECT id, device FROM owner_device_codes WHERE device IN (?,?) AND sha256=? AND "
+                                 "used IS NULL AND expires>?", (device, NEW_DEVICE, digest, t0)).fetchone()
+            if row:
+                key, added = secrets.token_urlsafe(32), row["device"] == NEW_DEVICE
+                DB.execute("DELETE FROM owner_device_codes WHERE device=? AND used IS NULL AND id<>?",
+                           (device, row["id"]))
+                # the code for a new phone is this device's from now on, as enroll_new_device makes it for a new one
+                DB.execute("UPDATE owner_device_codes SET used=?, device=? WHERE id=?", (t0, device, row["id"]))
+                DB.execute("INSERT INTO owner_devices(device,sha256,created,last_seen,kind) VALUES(?,?,?,NULL,?) "
+                           "ON CONFLICT(device) DO UPDATE SET sha256=excluded.sha256, created=excluded.created, "
+                           "last_seen=NULL, kind=excluded.kind", (device, hashlib.sha256(key.encode()).hexdigest(), t0,
+                                                                  kind))
+                DB.execute("DELETE FROM owner_device_tries WHERE device=?", (device,))
+                if signing:
+                    DB.execute("INSERT INTO owner_device_signing(device,key,binding,created,recovery_key,"
+                               "recovery_binding) VALUES(?,?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET "
+                               "key=excluded.key, binding=excluded.binding, created=excluded.created, statement=NULL, "
+                               "signature=NULL, recovery_key=excluded.recovery_key, "
+                               "recovery_binding=excluded.recovery_binding",
+                               (device, signing["key"], signing["binding"], t0, signing.get("recovery_key"),
+                                signing.get("recovery_binding")))
+                else:
+                    DB.execute("DELETE FROM owner_device_signing WHERE device=?", (device,))
+                DB.execute("DELETE FROM owner_device_recovery WHERE device=?", (device,))  # a new key: no copy yet
+        if key is None:               # the record of a wrong code comes after the transaction, which rolls back
+            ins("INSERT INTO owner_device_tries(device,ts) VALUES(?,?)", (device, t0))
+            raise Refusal(403, "that code is not valid")
+    # never the key itself; and which code gave it, since the used row of Add device's code has this device's name now
+    log("owner", f"the owner device {device} took its key" + (" with the code of Add device" if added else ""))
+    return {"device": device, "label": label, "key": key, "since": t0}
+
+
+def enroll_new_device(address, code, signing=None, kind="iphone", bucket=None):
+    """POST /ui/owner/enroll from an address that no owner device has (device_by_code): the open code for a new phone
+    adds it to team.json as "iPhone" (then "iPhone 2", ...) with the address it calls from, and then gives its key as
+    enroll_device does. A PC (kind windows, owner API 1.149) is added as "PC" (then "PC 2", ...) in the same way. validate_team refuses the address of a machine of the fleet, so no agent's machine becomes an
+    owner device; a refusal leaves the code open. Wrong codes count against the address (or cloud cert bucket), five in an hour. Run under
+    LOCK: the team.json write and the code are one step."""
+    raw = re.sub(r"[^A-Z0-9]", "", code.upper()) if isinstance(code, str) else ""
+    t0, tries = now(), "@" + (bucket or address)
+    if q1("SELECT COUNT(*) n FROM owner_device_tries WHERE device=? AND ts>?", (tries, t0 - 3600))["n"] >= DEVICE_TRIES:
+        raise Refusal(429, "too many wrong codes; wait an hour, or make a new code on the owner's Mac")
+    row = q1("SELECT id FROM owner_device_codes WHERE device=? AND sha256=? AND used IS NULL AND expires>?",
+             (NEW_DEVICE, hashlib.sha256(raw.encode()).hexdigest(), t0)) if raw else None
+    if not row:
+        ins("INSERT INTO owner_device_tries(device,ts) VALUES(?,?)", (tries, t0))
+        raise Refusal(403, code="not_owner_device_no_code", names={"address": address})
+    taken, number, named = owner_devices(), 1, OWNER_DEVICE_KINDS[kind]
+    while (named["name"] if number == 1 else f"{named['name']}-{number}") in taken:
+        number += 1
+    device, label = (named["name"], named["label"]) if number == 1 else \
+        (f"{named['name']}-{number}", f"{named['label']} {number}")
+
+    def change(team):
+        team["owner_devices"] = dict(sorted(dict(team.get("owner_devices") or {},
+                                                 **{device: {"label": label, "address": address}}).items()))
+        return True
+    with transaction():         # the name is no device's now, so its rows lose its place before it has one again
+        place_cleared(device)
+    cloud_sync_revocations(best_effort=True)
+    save_integration(None, change, f"Owner added the device {device} with a code")
+    # The code is the new device's now, and the device starts with no wrong code: the count of an earlier device of
+    # the same name is not this one's (a removal through git or a restore takes no row of the hub's)
+    with transaction():
+        q("UPDATE owner_device_codes SET device=? WHERE id=?", (device, row["id"]))
+        q("DELETE FROM owner_device_tries WHERE device IN (?,?)", (tries, device))
+    return enroll_device(device, code, signing, kind, address, code_id=row["id"])
+
+
+def save_owner_device(body):
+    """One owner device saved in or removed from team.json. A removal also makes its key and its codes invalid, and its
+    files that no message took and its owner requests lose its place (NO_OWNER_PLACE): a device's place is its name,
+    and a new device of the same kind gets the name again (enroll_new_device: "iphone", "pc"), which took the removed
+    device's files and corrected or edited its messages (the review of 24 November 2026, round 3). A save of a name
+    that team.json does not hold gives a device that name, so its rows lose the place first too (place_cleared)."""
+    device = body["device"]
+    if not body.get("delete") and device not in owner_devices():
+        with transaction():     # the name is no device's now (save_integration's turn checks team.json again)
+            place_cleared(device)
+        cloud_sync_revocations(best_effort=True)
+
+    def change(team):
+        devices = dict(team.get("owner_devices") or {})
+        if body.get("delete"):
+            if device not in devices:
+                raise Refusal(404, "no such owner device")
+            del devices[device]
+        else:
+            devices[device] = {"label": body["label"], "address": body["address"]}
+        if devices == (team.get("owner_devices") or {}):
+            return False
+        if devices:
+            team["owner_devices"] = dict(sorted(devices.items()))
+        else:
+            team.pop("owner_devices", None)
+        return True
+
+    word = "removed" if body.get("delete") else "saved"
+    result = save_integration(body["base_sha256"], change, f"Owner {word} the device {device}")
+    if body.get("delete"):
+        with transaction():
+            for table in ("owner_devices", "owner_device_codes", "owner_device_tries", "owner_device_contacts",
+                          "owner_device_push", "owner_device_signing", "owner_device_recovery"):
+                DB.execute(f"DELETE FROM {table} WHERE device=?", (device,))
+            cloud_cert_revoke_device_rows(device, now())
+            place_cleared(device)
+            draws_forget(device)        # and what its app said that it draws
+        cloud_sync_revocations(best_effort=True)
+    return dict(result, device=device, deleted=bool(body.get("delete")))
+
+
+CLOUD_REVOKE_LOCK = threading.Lock()
+
+
+def cloud_cert_register(tbs_sha256, device, role, cn, not_after, created=None):
+    """Persist an issued cloud mTLS device certificate in SQLite (`role` is 'owner' or 'device')."""
+    if role not in ("owner", "device"):
+        raise ValueError("cloud cert role must be owner or device")
+    if not isinstance(tbs_sha256, str) or not cloud_hub.HEX64.fullmatch(tbs_sha256.lower()):
+        raise ValueError("invalid tbs_sha256")
+    if not isinstance(cn, str) or not cloud_hub.DEVICE_CN.fullmatch(cn):
+        raise ValueError("invalid cn")
+    ts = now() if created is None else float(created)
+    with transaction():
+        DB.execute(
+            "INSERT INTO cloud_device_certs(tbs_sha256, device, role, cn, not_after, created, revoked_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, NULL)",
+            (tbs_sha256.lower(), device, role, cn, float(not_after), ts),
+        )
+
+
+def cloud_cert_revoke_device_rows(device, ts=None):
+    """Inside an active transaction: mark every non-revoked cloud cert of `device` revoked."""
+    in_transaction("cloud_cert_revoke_device_rows")
+    at = now() if ts is None else float(ts)
+    cur = DB.execute(
+        "UPDATE cloud_device_certs SET revoked_at=? WHERE device=? AND revoked_at IS NULL",
+        (at, device),
+    )
+    return cur.rowcount
+
+
+def cloud_cert_prune_removed_devices(ts=None):
+    """Revoke any active role='device' cloud certificates whose device is no longer in team.json, then sync."""
+    at = now() if ts is None else float(ts)
+    active_devices = set(owner_devices())
+    rows = q("SELECT DISTINCT device FROM cloud_device_certs WHERE role='device' AND revoked_at IS NULL")
+    removed = [r["device"] for r in rows if r["device"] not in active_devices]
+    if not removed:
+        return 0
+    total = 0
+    with transaction():
+        for dev in removed:
+            total += cloud_cert_revoke_device_rows(dev, at)
+    cloud_sync_revocations(best_effort=True)
+    return total
+
+
+def cloud_cert_revoke_tbs(tbs_sha256, ts=None):
+    """Revoke one specific cloud certificate by its 64-hex `tbs_sha256` digest."""
+    if not isinstance(tbs_sha256, str) or not cloud_hub.HEX64.fullmatch(tbs_sha256.lower()):
+        raise ValueError("tbs_sha256 must be 64 lowercase hex characters")
+    at = now() if ts is None else float(ts)
+    with transaction():
+        cur = DB.execute(
+            "UPDATE cloud_device_certs SET revoked_at=? WHERE tbs_sha256=? AND revoked_at IS NULL",
+            (at, tbs_sha256.lower()),
+        )
+    return cur.rowcount
+
+
+CLOUD_SOCKET_ACTIVE = False  # Set True while the cloud Unix socket server is actively serving (Track B · B2b).
+CLOUD = {"server": None, "thread": None, "socket_path": None, "socket_id": None, "revoked_dirty": None}
+# Invariant: NEVER acquire LOCK or call log()/q()/ins() while holding CLOUD_LOCK.
+# Canonical lock order is strictly: LOCK -> CLOUD_REVOKE_LOCK -> CLOUD_LOCK.
+CLOUD_LOCK = threading.Lock()
+
+
+def cloud_configure(*, socket_path=None, ca_dir=None, revoked_path=None, hosts=None, gate_uid=None, socket_mode=None):
+    """Store opt-in Founderizer Cloud runtime settings in CFG (Track B · B2b).
+
+    Passing None leaves an existing key unchanged (so callers cannot reset `gate_uid` or `socket_mode` to None here).
+    """
+    if socket_path is not None:
+        CFG["cloud_socket"] = os.path.expanduser(socket_path) if socket_path else None
+    if ca_dir is not None:
+        CFG["cloud_ca_dir"] = os.path.expanduser(ca_dir) if ca_dir else None
+    if revoked_path is not None:
+        CFG["cloud_revoked_path"] = os.path.expanduser(revoked_path) if revoked_path else None
+    if hosts is not None:
+        CFG["cloud_hosts"] = [h.strip().lower() for h in hosts if isinstance(h, str) and h.strip()]
+    if gate_uid is not None:
+        CFG["cloud_gate_uid"] = gate_uid
+    if socket_mode is not None:
+        CFG["cloud_socket_mode"] = socket_mode
+
+
+def _cloud_detach_locked():
+    """Inside CLOUD_LOCK: clear and return active (server, thread, socket_path, socket_id)."""
+    global CLOUD_SOCKET_ACTIVE
+    CLOUD_SOCKET_ACTIVE = False
+    state = (CLOUD["server"], CLOUD["thread"], CLOUD["socket_path"], CLOUD["socket_id"])
+    CLOUD["server"] = None
+    CLOUD["thread"] = None
+    CLOUD["socket_path"] = None
+    CLOUD["socket_id"] = None
+    return state
+
+
+def _cloud_teardown(srv, th, sock_path, sock_id, unlink=True):
+    """Shut down a detached cloud Unix-socket server outside CLOUD_LOCK and unlink only our own socket inode."""
+    if srv is not None:
+        with contextlib.suppress(Exception):
+            srv.shutdown()
+        with contextlib.suppress(Exception):
+            srv.server_close()
+    if th is not None and th.is_alive():
+        th.join(timeout=2.0)
+    if unlink and sock_path and sock_id is not None:
+        with contextlib.suppress(OSError):
+            st = os.lstat(sock_path)
+            if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == sock_id:
+                os.unlink(sock_path)
+
+
+def cloud_start():
+    """Start the Founderizer Cloud Unix-socket listener after merging/syncing `revoked.txt` fail-closed (Track B · B2b).
+
+    - Canonical lock order is strictly `LOCK -> CLOUD_REVOKE_LOCK -> CLOUD_LOCK`: `cloud_merge_revocation_file()`
+      runs BEFORE taking `CLOUD_LOCK`.
+    - Dormant (returns None, CLOUD_SOCKET_ACTIVE=False) when neither `cloud_revoked_path` nor `cloud_socket` is set.
+    - Fail-closed for the cloud socket ONLY (B1 R4 nit #4): any error in `cloud_merge_revocation_file()` marks
+      `revoked_dirty` (preventing later syncs from overwriting the unmerged file) and leaves the cloud socket OFF
+      while letting the hub's normal TCP listener run so the owner is never locked out of their hub.
+    """
+    global CLOUD_SOCKET_ACTIVE
+    with CLOUD_LOCK:
+        prev = _cloud_detach_locked()
+    if prev[0] is not None:
+        _cloud_teardown(*prev, unlink=True)
+
+    revoked_path = CFG.get("cloud_revoked_path")
+    socket_path = CFG.get("cloud_socket")
+    if not revoked_path and not socket_path:
+        return None
+    if socket_path and not revoked_path:
+        log("hub", "cloud socket disabled: cloud_revoked_path is required when cloud_socket is set")
+        return None
+    try:
+        cloud_merge_revocation_file(revoked_path)
+    except Exception as e:
+        with CLOUD_LOCK:
+            CLOUD["revoked_dirty"] = os.path.realpath(revoked_path)
+        log("hub", f"cloud socket disabled: startup revocation merge failed ({type(e).__name__}: {e})")
+        return None
+    if not socket_path:
+        return None
+    raw_hosts = CFG.get("cloud_hosts") or ()
+    hosts = frozenset(
+        h.strip().lower() for h in raw_hosts
+        if isinstance(h, str) and h.strip() and not any(c.isspace() for c in h.strip())
+    )
+    if not hosts:
+        log("hub", "cloud socket disabled: at least one valid cloud_hosts entry is required")
+        return None
+    gate_uid = CFG.get("cloud_gate_uid")
+    if gate_uid is not None and (type(gate_uid) is not int or gate_uid < 0):
+        log("hub", "cloud socket disabled: cloud_gate_uid must be a non-negative integer")
+        return None
+    mode = CFG.get("cloud_socket_mode", 0o600)
+    if type(mode) is not int:
+        log("hub", "cloud socket disabled: cloud_socket_mode must be an integer octal mode")
+        return None
+    if (mode & 0o070) != 0 and gate_uid is None:
+        log("hub", "cloud socket disabled: group-accessible socket mode requires --cloud-gate-uid")
+        return None
+
+    bind_err = None
+    srv = None
+    with CLOUD_LOCK:
+        try:
+            srv = cloud_hub.create_cloud_socket(socket_path, CloudUnixHandler, mode=mode, allow_uid=gate_uid)
+        except Exception as e:
+            bind_err = e
+        if bind_err is None:
+            sock_id = None
+            try:
+                st = os.lstat(socket_path)
+                sock_id = (st.st_dev, st.st_ino)
+                srv.cloud_hosts = hosts
+                th = threading.Thread(target=srv.serve_forever, name="cloud-unix", daemon=True)
+                th.start()
+                CLOUD["server"] = srv
+                CLOUD["thread"] = th
+                CLOUD["socket_path"] = socket_path
+                CLOUD["socket_id"] = sock_id
+                CLOUD_SOCKET_ACTIVE = True
+            except BaseException:
+                CLOUD_SOCKET_ACTIVE = False
+                CLOUD["server"] = None
+                CLOUD["thread"] = None
+                CLOUD["socket_path"] = None
+                CLOUD["socket_id"] = None
+                with contextlib.suppress(Exception):
+                    srv.server_close()
+                if sock_id is not None:
+                    with contextlib.suppress(OSError):
+                        st2 = os.lstat(socket_path)
+                        if stat.S_ISSOCK(st2.st_mode) and (st2.st_dev, st2.st_ino) == sock_id:
+                            os.unlink(socket_path)
+                raise
+    if bind_err is not None:
+        log("hub", f"cloud socket disabled: bind failed ({type(bind_err).__name__}: {bind_err})")
+        return None
+    log("hub", f"cloud Unix socket listening on {socket_path} for {', '.join(sorted(hosts))}")
+    return srv
+
+
+def cloud_stop(unlink=True):
+    """Stop the Founderizer Cloud Unix-socket listener cleanly and unlink only our own bound socket inode."""
+    with CLOUD_LOCK:
+        state = _cloud_detach_locked()
+    _cloud_teardown(*state, unlink=unlink)
+
+
+def cloud_device_still_valid(device, tbs_sha256):
+    """Re-verify under LOCK / per stream frame that a cloud certificate is still active (not revoked, not expired)
+    and, for role='device', that its device is still enrolled in team.json owner_devices()."""
+    if not isinstance(tbs_sha256, str) or not cloud_hub.HEX64.fullmatch(tbs_sha256.lower()):
+        return False
+    row = q1("SELECT tbs_sha256, device, role, not_after, revoked_at FROM cloud_device_certs WHERE tbs_sha256=?",
+             (tbs_sha256.lower(),))
+    if not row or row["revoked_at"] is not None or float(row["not_after"]) <= now():
+        return False
+    if device is None:
+        return row["role"] == "owner"
+    return row["role"] == "device" and row["device"] == device and device in owner_devices()
+
+
+def cloud_sync_revocations(revoked_path=None, best_effort=False, now_ts=None):
+    """Atomically rewrite `revoked.txt` (ending in `# end`) with canonical lock order `LOCK -> CLOUD_REVOKE_LOCK -> CLOUD_LOCK`
+    (deadlock-free with callers that hold `LOCK`, such as `save_owner_device` and `apply_team`) and a 24h skew grace."""
+    target = revoked_path or CFG.get("cloud_revoked_path")
+    if not target:
+        return None
+    with LOCK, CLOUD_REVOKE_LOCK:
+        with CLOUD_LOCK:
+            dirty = CLOUD["revoked_dirty"]
+        if dirty and dirty == os.path.realpath(target):
+            log("hub", "cloud revocation list write refused: startup merge failed; preserving unmerged revoked.txt")
+            if best_effort:
+                return None
+            raise OSError("refusing to overwrite unmerged revoked.txt after failed startup merge")
+        rows = q("SELECT tbs_sha256, not_after FROM cloud_device_certs WHERE revoked_at IS NOT NULL")
+        entries = [(r["tbs_sha256"], r["not_after"]) for r in rows]
+        try:
+            return cloud_hub.write_revocation_list(target, entries, now_ts=now() if now_ts is None else now_ts)
+        except OSError as e:
+            log("hub", f"cloud revocation list write failed: {type(e).__name__}")
+            if best_effort:
+                return None
+            raise
+
+
+def cloud_merge_revocation_file(revoked_path=None):
+    """Startup / post-restore safeguard: merge any digests from existing `revoked.txt` into SQLite so an older
+    backup restore can never un-revoke a revoked certificate, prune removed devices, and rewrite `revoked.txt`.
+
+    Unknown digests from `revoked.txt` (certs revoked after a restored backup was taken) are inserted as tombstones
+    with `not_after = now + 365 days`, so they remain in `revoked.txt` for 366 days including `REVOKE_SKEW_GRACE`.
+    Acquires `LOCK` before `CLOUD_REVOKE_LOCK` and `CLOUD_LOCK` to preserve canonical lock ordering."""
+    target = revoked_path or CFG.get("cloud_revoked_path")
+    if not target:
+        return 0
+    with LOCK:
+        ts = now()
+        existing = cloud_hub.read_revocation_list(target)
+        if existing:
+            with transaction():
+                for digest in sorted(existing):
+                    row = DB.execute("SELECT revoked_at FROM cloud_device_certs WHERE tbs_sha256=?", (digest,)).fetchone()
+                    if row is not None:
+                        if row["revoked_at"] is None:
+                            DB.execute("UPDATE cloud_device_certs SET revoked_at=? WHERE tbs_sha256=?", (ts, digest))
+                    else:
+                        DB.execute(
+                            "INSERT INTO cloud_device_certs(tbs_sha256, device, role, cn, not_after, created, revoked_at) "
+                            "VALUES(?, 'restored', 'revoked', 'revoked', ?, ?, ?)",
+                            (digest, ts + 365 * 86400, ts, ts),
+                        )
+        cloud_cert_prune_removed_devices(ts=ts)
+        with CLOUD_LOCK:
+            if CLOUD["revoked_dirty"] == os.path.realpath(target):
+                CLOUD["revoked_dirty"] = None
+        return cloud_sync_revocations(target, best_effort=False, now_ts=ts)
+
+
+def devices_off_machines(team):
+    """In `team`, on its way to team.json: each owner device whose address is now a machine's leaves owner_devices,
+    which validate_team allows no other way ("a device has its own address"). The owner's other computer, a device
+    of owner_devices, is the owner's computer when a second claim (hubsetup.py cmd_claim) or a restore (restored_team)
+    gives the hub's owner its address: else either one stopped on that rule, and the owner of a lost Mac could reach
+    the hub from no computer of theirs. An empty owner_devices goes, as save_owner_device leaves it. Returns the
+    names of the devices that left."""
+    devices = team.get("owner_devices")
+    if not isinstance(devices, dict):
+        return []
+    machines = {ip for ip in (team.get("addresses") or {}).values() if isinstance(ip, str)}
+    gone = sorted(device for device, entry in devices.items()
+                  if isinstance(entry, dict) and entry.get("address") in machines)
+    for device in gone:
+        del devices[device]
+    if not devices:
+        team.pop("owner_devices", None)
+    return gone
+
+
+def device_rows(source, caller_device=None):
+    """GET /ui/owner/devices: each device with its key, its last read and its open code, never a code itself."""
+    t0, out = now(), []
+    for name, d in sorted(owner_devices().items()):
+        key = owner_device_key(name)
+        code = q1("SELECT expires FROM owner_device_codes WHERE device=? AND used IS NULL AND expires>? "
+                  "ORDER BY id DESC LIMIT 1", (name, t0))
+        row = q1("SELECT last_seen, kind FROM owner_devices WHERE device=?", (name,))
+        seen = q1("SELECT ts, auth FROM owner_device_contacts WHERE device=?", (name,))
+        pings = q1("SELECT 1 FROM owner_device_push WHERE device=?", (name,))
+        signing = q1("SELECT key, binding, statement, recovery_key, recovery_binding FROM owner_device_signing "
+                     "WHERE device=?", (name,))
+        copy = q1("SELECT sealed IS NOT NULL sealed, held FROM owner_device_recovery WHERE device=?", (name,))
+        out.append({"device": name, "label": d["label"], "address": d["address"], "key": key is not None,
+                    # owner API 1.149: the kind of app that took the key, null while the device has none
+                    "kind": ((row["kind"] if row else None) or "iphone") if key else None,
+                    "since": key["created"] if key else None, "last_seen": row["last_seen"] if row else None,
+                    "last_contact": seen["ts"] if seen else None, "last_answer": seen["auth"] if seen else None,
+                    "code_expires": code["expires"] if code else None,
+                    "this_device": (name == caller_device) if caller_device is not None else (d["address"] == source),
+                    "push": pings is not None, "signing_key": signing["key"] if signing else None,
+                    "binding": signing["binding"] if signing else None,
+                    "certified": bool(signing and signing["statement"]),
+                    # plan V12: the key that the Mac seals the recovery code to, and whether this phone holds it
+                    "recovery_key": signing["recovery_key"] if signing else None,
+                    "recovery_binding": signing["recovery_binding"] if signing else None,
+                    "recovery": {"sealed": bool(copy["sealed"]), "held": copy["held"]} if copy else None})
+    return out
+
+
+# ---------------------------------------------------------------- The key of the owner's computer (owner feature owner_key)
+#
+# The hub knew the owner's computer by its address alone. A VM or a container on that computer leaves through the
+# computer's own address (NAT), so the hub took such a guest for the owner (proved three times on 14 November 2026).
+# So the owner's computer proves itself with its address AND a key, as an owner device does (device_allowed). The
+# computer makes the key and the hub keeps only its SHA-256, in one file beside its records: not in team.json, which
+# every machine reads, and not in the records, which a restore replaces with the records of another time.
+#
+# Three things write that file, and each one proves more than the address:
+#   - the claim of a new hub and a second claim (hubsetup.py cmd_claim): the one-time code of the hub's own server;
+#   - POST /ui/owner/key with a proof: the one-time value that the hub wrote into a file of its own server, which the
+#     owner's computer read over its SSH connection to that server (owner_key_proof);
+#   - nothing else. No route gives, replaces or removes the key for a caller that has only the address.
+# The rule itself is in Handler.allowed("owner"), which every route of the owner goes through: ui_allowed, the board,
+# the records, the older writes and GET /events/owner.
+# A hub that holds no key file (a fleet from before the key, until its owner's computer registers one) keeps the
+# address rule. What the key does not guard against: a program that runs on the owner's computer as the owner's user
+# reads the key there, as it reads the owner's SSH keys.
+OWNER_KEY_FILE = "owner-key.json"       # {"sha256", "since", "kind"?, "can"?}, mode 600, in CFG owner_key_dir (the
+#                                         folder of --db); kind and can: owner_computer
+OWNER_PROOF_FILE = "owner-key.proof"    # the one-time value of a registration, mode 600, in the same folder
+OWNER_PROOF_LIFE = 600                  # seconds that one value works
+OWNER_KEY_SHA = re.compile(r"[0-9a-f]{64}")
+OWNER_KEY_LOCK = threading.Lock()
+OWNER_KEY = {"stamp": None, "value": None}      # the file as it was last read: (mtime_ns, size, inode) and its key
+OWNER_PROOF = {"value": None, "expires": 0.0,   # the open one-time value, in memory only: a restart ends it
+               "stamp": None}                   # its file as this hub wrote it (owner_key_proof)
+OWNER_KEY_BROKEN = {"sha256": "", "since": None}    # a key file that cannot be read matches no key: the hub refuses
+OWNER_REFUSALS = {}     # (auth code, address) -> the calls from an address that the key's rule refused (refuse_counted)
+
+
+def owner_key_path(name=OWNER_KEY_FILE):
+    """Where the hub keeps the key's SHA-256 (or, with `name`, the one-time value), or None for a hub with no such
+    folder: main() sets it beside --db, so a hub that a test imports as a module holds no key and reads no file of
+    the machine that the test runs on."""
+    folder = CFG.get("owner_key_dir")
+    return os.path.join(folder, name) if folder else None
+
+
+def owner_key():
+    """{sha256, since, computer} of the key that the owner's computer registered, or None while it registered none.
+    computer is (kind, can) of what that computer said it is (computer_said). A file that is there and cannot be read,
+    or that holds no SHA-256, is OWNER_KEY_BROKEN: it matches no key, so a damaged file never opens the owner's routes
+    to the address alone. Read again only when the file changed."""
+    path = owner_key_path()
+    if not path:
+        return None
+    with OWNER_KEY_LOCK:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            gone = bool(OWNER_KEY["value"] and OWNER_KEY["value"].get("sha256"))
+            OWNER_KEY.update(stamp=None, value=None)
+            # Nothing at all at the path is "no key". A link whose file is gone is a key file that is damaged.
+            if os.path.islink(path):
+                return dict(OWNER_KEY_BROKEN)
+            if gone:        # in the service's own output, as the line of a start with no key (main)
+                print("The file of the key of the owner's computer is gone, so this hub knows that computer by its "
+                      "address alone again, and so does a VM or a container on it. Founderizer on that computer "
+                      "registers a key by itself; a second claim does too: sh hub.sh --reclaim", flush=True)
+            return None
+        except OSError:
+            return dict(OWNER_KEY_BROKEN)
+        # the mode, the owner, the group and ctime too: a chmod or a chown that repairs a file that could not be read
+        # changes nothing else of it, and the hub must read it again, with no restart; ctime alone can stay the same on
+        # Linux, where it moves in coarse steps, so a chmod 0 and a chmod 600 of one step look alike
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns, st.st_mode, st.st_uid, st.st_gid)
+        if OWNER_KEY["stamp"] != stamp:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    held = json.loads(f.read(4096))
+                ok = isinstance(held, dict) and isinstance(held.get("sha256"), str) and \
+                    OWNER_KEY_SHA.fullmatch(held["sha256"]) is not None
+            except (OSError, ValueError, RecursionError):
+                ok = False
+            since = held.get("since") if ok else None
+            OWNER_KEY.update(stamp=stamp, value={"sha256": held["sha256"], "since": since if isinstance(
+                since, (int, float)) and not isinstance(since, bool) else None,
+                "computer": computer_said(held)} if ok else dict(OWNER_KEY_BROKEN))
+        return dict(OWNER_KEY["value"])
+
+
+def owner_key_matches(token):
+    """True when token is the key that the owner's computer registered."""
+    held = owner_key()
+    return bool(held and held["sha256"] and token) and \
+        hmac.compare_digest(held["sha256"], hashlib.sha256(token.encode()).hexdigest())
+
+
+def write_owner_file(path, text):
+    """One file of the key's folder, mode 600 from its first byte, in place of anything that was there."""
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+
+
+def keep_owner_key(digest):
+    """The SHA-256 of the key of the owner's computer, in place of any earlier one. The time it was kept."""
+    t0 = now()
+    with OWNER_KEY_LOCK:
+        write_owner_file(owner_key_path(), json.dumps({"sha256": digest, "since": t0}) + "\n")
+        # The next read takes the file as it is now. Until then this is the key, so a file that goes before that
+        # read is a key that went, and the hub says so (owner_key). A new key starts again from the default
+        # (owner_computer): the file has no kind.
+        OWNER_KEY.update(stamp=None, value={"sha256": digest, "since": t0, "computer": OWNER_DEFAULT})
+        OWNER_PROOF.update(value=None, expires=0.0, stamp=None)
+        with contextlib.suppress(OSError):
+            os.remove(owner_key_path(OWNER_PROOF_FILE))
+    log("owner", "the owner's computer registered its key")     # the hub never has the key itself
+    return t0
+
+
+def owner_key_proof():
+    """(path, expires) of the one-time value of a key registration: 32 random bytes in a file that only the hub's
+    own user and root read. The owner's computer reads it over its SSH connection to this server and sends it back
+    with the SHA-256 of its key (owner_proof_taken), which a guest behind that computer cannot do: it has the
+    address and no SSH key. An open value is given again and not replaced, so a second asker cannot take the value
+    away from the one that reads it now. The path is the real one, with no link in it. The owner's computer reads it
+    as the file's own user, never as root (OwnerMacKeyRegistration.program in the app), so whatever this hub names
+    there, the read gets nothing that the hub's own user could not read."""
+    path, t0 = os.path.realpath(owner_key_path(OWNER_PROOF_FILE)), now()
+    with OWNER_KEY_LOCK:
+        if not OWNER_PROOF["value"] or OWNER_PROOF["expires"] <= t0:
+            OWNER_PROOF.update(value=secrets.token_urlsafe(32), expires=t0 + OWNER_PROOF_LIFE, stamp=None)
+        # Written once for each value, and again only when the file is not as this hub left it: a caller with the
+        # address alone can ask as often as it likes, and each owner call takes this lock.
+        try:
+            st = os.lstat(path)
+            stamp = (st.st_mtime_ns, st.st_size, st.st_ino, stat.S_IMODE(st.st_mode), stat.S_ISREG(st.st_mode))
+        except OSError:
+            stamp = None
+        if stamp is None or stamp != OWNER_PROOF.get("stamp"):
+            write_owner_file(path, OWNER_PROOF["value"] + "\n")
+            st = os.lstat(path)
+            OWNER_PROOF["stamp"] = (st.st_mtime_ns, st.st_size, st.st_ino, stat.S_IMODE(st.st_mode),
+                                    stat.S_ISREG(st.st_mode))
+        return path, OWNER_PROOF["expires"]
+
+
+def owner_proof_taken(proof):
+    """True when proof is the open one-time value, which this call then takes: the compare and the end of the value
+    are one step, so two calls that bring one value at the same time register one key. Whether it matches or not, a
+    value is compared in constant time and never written to the log."""
+    with OWNER_KEY_LOCK:
+        value, expires = OWNER_PROOF["value"], OWNER_PROOF["expires"]
+        if not (value and isinstance(proof, str) and expires > now()
+                and hmac.compare_digest(value.encode(), proof.strip().encode())):
+            return False
+        OWNER_PROOF.update(value=None, expires=0.0, stamp=None)
+        with contextlib.suppress(OSError):
+            os.remove(owner_key_path(OWNER_PROOF_FILE))
+        return True
+
+
+# ---------------------------------------------------------------- What the owner's computer is (owner feature
+# owner_computer, owner API 1.273; windows-app-plan-v2.md 5.3, H1)
+#
+# The owner's computer is a Mac or a PC, and its app may not have every page yet. It says both with POST
+# /ui/owner/computer, and the hub keeps them in the key's file beside the key's SHA-256: a restore of the records
+# changes neither, and a new key (keep_owner_key, a claim) starts again from the default, because its file has no kind.
+# The default, for a file with no kind and for a hub with no key file (a Mac fleet from before the key), is a Mac that
+# can do every name of OWNER_CAN: a Mac fleet reads what it read before, with one field more.
+OWNER_KINDS = {"mac": "Mac", "windows": "PC"}       # kind -> the label that the owner and the agents read
+# A page name says that the app has those pages; a card in a chat needs no name.
+OWNER_CAN = {                                       # name -> what the owner's app does with it, in words for an agent
+    "run": "run a card's command on their computer",
+    "takeover": "take over an agent's screen",
+    "door": "set up the door to the servers and approve its calls",
+    "agents": "add or change an agent by hand, on the Agents pages",
+    "servers": "add, check or remove a server by hand, on the Servers page",
+    "secrets": "add a secret with no request, or change who may use one, on the Secrets page",
+    "apps": "connect apps: Google, MCP servers and the GitHub App",
+    "people": "add people and give them access",
+    "channels": "link chat apps and read conversations",
+    "knowledge": "write knowledge files",
+    "backup": "make a copy of the fleet and restore one",
+    "devices": "add and remove the owner's devices",
+}
+OWNER_DEFAULT = ("mac", tuple(OWNER_CAN))
+
+
+def can_names(names):
+    """The names of OWNER_CAN that `names` holds, in the table's order and each once. A name that the table does not
+    have, and a value that is no text, is dropped: a newer app may send a name that this hub does not know yet."""
+    said = {name for name in names if isinstance(name, str)} if isinstance(names, list) else set()
+    return tuple(name for name in OWNER_CAN if name in said)
+
+
+def computer_said(held):
+    """(kind, can) of the key's file `held`: OWNER_DEFAULT for a file with no kind, or with a kind that this hub does
+    not know."""
+    kind = held.get("kind")
+    if not isinstance(kind, str) or kind not in OWNER_KINDS:
+        return OWNER_DEFAULT
+    return kind, can_names(held.get("can"))
+
+
+def owner_computer():
+    """owner_computer of GET /ui/state and GET /ui/mobile: {kind, label, can} of the owner's computer, from the key's
+    file, and the default where there is no key or the file has no kind."""
+    kind, can = (owner_key() or {}).get("computer") or OWNER_DEFAULT
+    return {"kind": kind, "label": OWNER_KINDS[kind], "can": list(can)}
+
+
+def keep_owner_computer(digest, kind, can):
+    """POST /ui/owner/computer after its checks: `kind` and the names `can` (can_names) in the key's file, beside the
+    key whose SHA-256 is `digest`, the key that the call came with. True when the file changed; False when it said
+    them already, so the same body twice writes nothing; None when the file holds another key now, or cannot be read:
+    a registration came between the call's check and this write, and that key starts from the default. Every writer
+    of the file in a hub that runs takes OWNER_KEY_LOCK; a claim writes it while the hub is stopped, because the
+    claim's listener takes the hub's port."""
+    path = owner_key_path()
+    with OWNER_KEY_LOCK:
+        try:
+            with open(path, encoding="utf-8") as f:
+                held = json.loads(f.read(4096))
+        except (OSError, ValueError, RecursionError):
+            return None
+        if not (isinstance(held, dict) and isinstance(held.get("sha256"), str)
+                and OWNER_KEY_SHA.fullmatch(held["sha256"]) and hmac.compare_digest(held["sha256"], digest)):
+            return None
+        if computer_said(held) == (kind, can):
+            return False
+        kept = {name: held[name] for name in ("sha256", "since") if name in held}
+        write_owner_file(path, json.dumps(dict(kept, kind=kind, can=list(can))) + "\n")
+        OWNER_KEY.update(stamp=None)        # the next read takes the file as it is now
+    return True
+
+
+# ---------------------------------------------------------------- What the owner's apps draw (owner API 1.285)
+#
+# The owner, 20 November 2026: "the idea would be that Needs You shows multiple options as images too, so I can choose
+# between different ads or designs for example without going to the chat". The hub must not give the owner's apps a
+# thing that they cannot show: an item whose pictures no app draws would be a choice that the owner makes blind. No way
+# existed for the hub to know what an app draws: ui_features goes the other way, a Mac app sends no owner_computer
+# (whose default is every name), and a phone cannot call that route. So each app says it with one request header on
+# its own read of the state, X-Fleet-Draws, the names with commas between them:
+#   - on each GET /ui/state (also ?head=1) and each GET /ui/mobile that it makes, from the computer or a device;
+#   - a build sends a name only when that build draws it, so silence is "no";
+#   - each read says it again, so a restore, a new key and a new enrollment repair themselves at the next read, and a
+#     read of an app of before, which has no header, takes the word back (draws_heard).
+# The hub keeps what each app said in app_draws, with the key that the read came with and the generation, and asks
+# apps_draw(name) before it takes what only such an app shows. No word of this goes to the owner.
+DRAWS_HEADER = "X-Fleet-Draws"
+APP_DRAWS = {"need_pictures": "pictures as the options of a Needs-you item",     # name -> what such an app draws
+             # the Mac only, and a word of readiness that opens nothing: the press still needs the signed grant itself
+             "key_give": "the owner key's signature of the grant that a card's Give of a key gives",
+             # not a picture: an app of the owner's computer whose machine update (the Mac app's
+             # MachineInstall.update, the PC app's InstallPlan.Update) fetches the configuration with the agent's
+             # key, which step (c) of who reads the configuration waits for (CODE_APP_FEATURE)
+             "machine_update_keyed": "a machine update that fetches the configuration with the agent's key",
+             "need_steps": "steps on a Needs-you item",         # owner API 1.404: two or three questions, one card
+             "pages": "interactive artifacts that an agent keeps",   # artifacts stage 1, piece 1 step A (dormant)
+             "need_proposal": "a proposal box on a Needs-you item",  # owner API 1.432: draft email or change diff
+             # not need_proposal: the apps of 2 December 2026 say that one, with the layout for which the send is held
+             "need_proposal_send": "the whole email of a Needs-you item wherever its Send it can be pressed"}
+DRAWS_NAME = re.compile(r"[a-z_]{1,40}")
+DRAWS_NAMES_MOST = 16           # names in one header
+DRAWS_CHARS = 512               # characters of one header
+DRAWS_COMPUTER = "computer"     # app_draws.app of the owner's computer; a device's is device/<name> (device_app)
+# What app_draws holds for each app, as this process last read or wrote it: {app: (key, db, names), or None for no
+# row}. A read that says what the table has then costs one comparison and no write. It is of one connection
+# (DRAWN["db"]): the records of a hub change only at its start, and a test opens its own.
+DRAWN = {"db": None, "apps": {}}
+
+
+def device_app(device):
+    """app_draws.app of an owner device. A device's name has no slash, so it is never DRAWS_COMPUTER."""
+    return f"device/{device}"
+
+
+def draws_names(value):
+    """The names of APP_DRAWS that a value of X-Fleet-Draws holds, in the table's order and each once. A name that
+    the table does not have is dropped: a newer app may send a name that this hub does not know yet. A value that
+    does not parse (more than DRAWS_CHARS characters or DRAWS_NAMES_MOST names, or a name that is not [a-z_]{1,40};
+    spaces around a name are no part of it) is an empty value, so no value opens a guard by accident."""
+    if not isinstance(value, str) or len(value) > DRAWS_CHARS:
+        return ()
+    said = [name.strip(" \t") for name in value.split(",")]
+    if len(said) > DRAWS_NAMES_MOST or not all(DRAWS_NAME.fullmatch(name) for name in said):
+        return ()
+    return tuple(name for name in APP_DRAWS if name in said)
+
+
+def draws_row(row):
+    """(key, db, names) of a row of app_draws. Names that cannot be read are no names."""
+    try:
+        names = json.loads(row["names"])
+    except (ValueError, TypeError, RecursionError):
+        names = []
+    return row["key"], row["db"], tuple(n for n in names if isinstance(n, str)) if isinstance(names, list) else ()
+
+
+def draws_heard(app, key, value, front=False):
+    """One read of the state (GET /ui/state or GET /ui/mobile) by one of the owner's apps, after ui_allowed said yes
+    (Handler.draws_heard): what the hub keeps of what that app draws. app: DRAWS_COMPUTER or device/<name>; key: the SHA-256 of the key that the read came
+    with ("" for a computer on a hub with no key file); value: the read's X-Fleet-Draws, None for none; front: the
+    read had X-Fleet-Present: 1.
+    - With the header: its names (draws_names), with the key and the generation.
+    - With none, from a device: its row goes. A device has one app, so this is an app of before.
+    - With none, from the computer, with X-Fleet-Present: its row goes. Only the Mac app sends that header, so this
+      is a Mac app of before, in front.
+    - With none, from the computer, without it: nothing. It can be owner_mcp.py, the board or the CLI, which draw
+      nothing and take no app's word back.
+    A device's read never writes the computer's row, and the computer's never a device's: the caller names the app
+    from the address that ui_allowed checked. The hub writes only when the row changes, quietly, because no screen
+    shows it, and logs each change. True when it wrote."""
+    if value is None and app == DRAWS_COMPUTER and not front:
+        return False
+    if app == DRAWS_COMPUTER:
+        config_app_seen(now())          # an app of the owner's computer read: step (c) waits for its word
+    with LOCK:
+        if DRAWN["db"] is not DB:
+            DRAWN.update(db=DB, apps={})
+        generation = read_row("SELECT v FROM kv WHERE k='db_id'") if value is not None else None
+        want = None if value is None else (key, generation["v"] if generation else "", draws_names(value))
+        if app in DRAWN["apps"] and DRAWN["apps"][app] == want:
+            return False                # the usual read: it says what the table has
+        row = read_row("SELECT key, db, names FROM app_draws WHERE app=?", (app,))
+        wrote = (draws_row(row) if row else None) != want
+        if wrote:
+            with area("quiet"), write_tx():
+                if want is None:
+                    DB.execute("DELETE FROM app_draws WHERE app=?", (app,))
+                else:
+                    DB.execute("INSERT INTO app_draws(app,key,db,names,said) VALUES(?,?,?,?,?) ON CONFLICT(app) DO "
+                               "UPDATE SET key=excluded.key, db=excluded.db, names=excluded.names, said=excluded.said",
+                               (app, want[0], want[1], json.dumps(list(want[2])), now()))
+        DRAWN["apps"][app] = want
+    if wrote:
+        who = "the owner's computer" if app == DRAWS_COMPUTER else f"the owner device {app.split('/', 1)[1]}"
+        log("owner", f"{who} no longer says what it draws" if want is None else
+            f"{who} draws: {', '.join(want[2])}" if want[2] else f"{who} draws nothing that this hub names")
+    return wrote
+
+
+def draws_forget(device):
+    """Removing an owner device removes what its app said (save_owner_device). Inside the caller's transaction."""
+    in_transaction("draws_forget")
+    DB.execute("DELETE FROM app_draws WHERE app=?", (device_app(device),))
+    DRAWN["apps"].pop(device_app(device), None)
+
+
+def app_not_drawing(name):
+    """The first of the owner's apps that did not say that it draws `name` (DRAWS_COMPUTER or device/<name>), or None
+    when each one said it: the app on the owner's computer, and the app on each owner device of team.json that has a
+    key. A device with no key reads nothing, so it is not asked, and a fleet with no device needs the computer alone.
+    An app's word counts only with the key that the app has now and in this generation of the records: a new key of
+    the computer, a new enrollment of a device and a restore each end it until that app's next read says it again.
+    Silence is "no". read_rows only: tools_for asks it inside the transactions of a call."""
+    held, devices = owner_key(), owner_devices()
+    # "" on a hub with no key file, as the computer's reads have no key there; a damaged key file matches no row
+    keys = {DRAWS_COMPUTER: "" if held is None else (held["sha256"] or None)}
+    keys.update({device_app(r["device"]): r["sha256"] for r in read_rows(
+        "SELECT device, sha256 FROM owner_devices ORDER BY device") if r["device"] in devices})
+    generation = read_row("SELECT v FROM kv WHERE k='db_id'")
+    said = {r["app"]: draws_row(r) for r in read_rows("SELECT app, key, db, names FROM app_draws")}
+    for app, key in keys.items():
+        row = said.get(app)
+        if row is None or key is None or not generation or row[:2] != (key, generation["v"]) or name not in row[2]:
+            return app
+    return None
+
+
+def apps_draw(name):
+    """True only while the app on the owner's computer and the app on each owner device said that it draws `name`
+    (app_not_drawing)."""
+    return app_not_drawing(name) is None
+
+
+# **The wall of agent artifacts** (Door's ruling of 3 December 2026, recorded in lanes/agent-artifacts.md):
+# pages_open() is False while this is False, read first, before any row or key. No claim, key, word or setting opens
+# it: a program on the owner's computer that can read its key file could send the word "pages". Opening it is one
+# commit that sets this literal to True, after Door's PASS on a box tip and on the conditions of that ruling, with the
+# gate's pass line in lanes/agent-artifacts.md, which only the gate's session writes, alone on its line:
+# "GATE-PASS pages-constant <40 hex>". test_page_store.PageGuard holds both, and that this line is the only write of the
+# name in this file; the tests of the page routes, tools and kit patch it True to hold the conditions behind the wall.
+PAGES_SHIPPED = False
+
+
+def pages_open():
+    """True only while the wall is open (PAGES_SHIPPED), the hub holds a valid key of the owner's computer AND the
+    owner's computer said that it draws artifacts (APP_DRAWS 'pages', Mac-first). On a keyless hub computer_draws can be
+    True, so checking owner_key() enforces design 4.1 (H6): no artifact is offered or served without an owner key."""
+    if not PAGES_SHIPPED:
+        return False
+    held = owner_key()
+    return bool(held and held.get("sha256") and computer_draws("pages"))
+
+
+def computer_draws(name, device=None):
+    """True only while the app on the owner's computer said that it draws `name`, with its key of now and in this
+    generation (app_not_drawing, for the computer alone): what only the Mac does, such as the owner key's signature at
+    the press of a key's Give (need_give_key_refusal). device: the app of that enrolled owner device in its place, for
+    a press that only an app which shows the thing may make (need_draft_hand). read_rows only."""
+    held = owner_key() if device is None else read_row("SELECT sha256 FROM owner_devices WHERE device=?", (device,))
+    key = (held["sha256"] or None) if held else "" if device is None else None
+    generation = read_row("SELECT v FROM kv WHERE k='db_id'")
+    row = read_row("SELECT key, db, names FROM app_draws WHERE app=?",
+                   (DRAWS_COMPUTER if device is None else device_app(device),))
+    said = draws_row(row) if row else None
+    return bool(said and key is not None and generation and said[:2] == (key, generation["v"]) and name in said[2])
+
+
+def save_recovery_copy(device, sealed):
+    """POST /ui/owner/devices/<device>/recovery (owner feature recovery_copy, DevOps plan V12): the recovery code of
+    the central vault, which the owner's Mac sealed to this phone's own recovery key once the key's HMAC of its QR's
+    one-time value matched. The hub carries the sealed box only, until the phone confirms that it holds the code. None
+    is taken while the central vault has the list of the owner's devices (central_listed): the code opens nothing
+    then. No person meets that refusal, because ui_features leaves the feature out."""
+    if central_listed():
+        raise Refusal(409, "the central vault has the list of your devices, so it makes no copy that a recovery code "
+                           "opens, and no phone keeps one")
+    row = q1("SELECT recovery_key FROM owner_device_signing WHERE device=?", (device,))
+    if not row or not row["recovery_key"]:
+        raise Refusal(404, "this device sent no recovery key at its enrollment")
+    q("INSERT INTO owner_device_recovery(device,sealed,created,held) VALUES(?,?,?,NULL) ON CONFLICT(device) DO "
+      "UPDATE SET sealed=excluded.sealed, created=excluded.created, held=NULL", (device, sealed, now()))
+    log("owner", f"sealed the recovery code to the owner device {device}")         # never the code, never the box
+    return {"device": device, "sealed": True}
+
+
+def recovery_held(device, digest=None):
+    """POST /ui/owner/devices/<device>/recovery/held, from that phone: it opened its copy and keeps it on that phone
+    alone, so the hub deletes the sealed box and keeps only the time. With `digest` (`sealed_sha256`, owner API 1.436:
+    the SHA-256 of the box that the phone opened, as its GET gave it), only that box: a late POST must not delete a box
+    that the Mac sealed again in the meantime, or the phone keeps the old code and the hub no box (Hub core's reader B
+    of the iPhone store's T10, 3 December 2026). No app sends it yet (4 December 2026). Another box is a 409 with
+    "sealed": true, and no box a 409 with "sealed": false: after either the phone reads the box again.
+    A POST with no digest (a phone of before) deletes the box that is there, as before. Under LOCK (ui_command), so
+    the Mac's save of a new box (save_recovery_copy) comes before the read or after the delete; the delete names the
+    box that it read all the same."""
+    row = q1("SELECT sealed FROM owner_device_recovery WHERE device=?", (device,))
+    if not row or row["sealed"] is None:
+        raise Conflict("the hub holds no sealed copy for this device", sealed=False)
+    if digest is not None and not hmac.compare_digest(hashlib.sha256(row["sealed"].encode()).hexdigest(), digest):
+        raise Conflict("the hub holds another sealed copy for this device: read it again", sealed=True)
+    q("UPDATE owner_device_recovery SET sealed=NULL, held=? WHERE device=? AND sealed=?",
+      (now(), device, row["sealed"]))
+    log("owner", f"the owner device {device} holds its copy of the recovery code")
+    return {"device": device, "held": True}
+
+
+# ---------------------------------------------------------------- Pings to the owner's phone (owner feature push)
+
+PUSH_ENVIRONMENTS = push.ENVIRONMENTS   # the app's own build: production from TestFlight, development from Xcode
+PUSH_TEXT = 178         # characters of an item's title in a ping: about four lines of a notification
+# All that a ping says to a phone that cannot open its sealed part, and a rule of the wire: our side's push route takes
+# a ping only when its `aps.alert` is exactly {"title": PUSH_BANNER} (the website's BANNER in src/lib/push.ts, and
+# docs/CONTRACTS.md). A new banner needs that change on the website first.
+PUSH_BANNER = "Needs you"
+# Characters that an answer button shows whole; an item with a longer option opens the app. iOS 27 draws a button
+# title on three lines at most and cuts the rest: on an iPhone 18 Pro, about 70 characters at the default text size
+# and about 60 at extra-extra-large (measured in the simulator, 20 October 2026).
+PUSH_BUTTON = 50
+PUSH_KEEP = 86400       # seconds that Apple keeps a ping for a phone that is switched off
+PING_EVERY = 30         # seconds between two looks at the queue when nothing woke the sender
+PING_WAKE = threading.Event()
+_ping_hold = {"until": 0.0, "licence": None}    # no ping goes before this time: our side held one back (a count is
+                                                # full, a 503...); `licence`: the entitlement that a 401 or 402 refused
+                                                # ("" for none), whose hold another one ends (owner_hold_until); None
+                                                # for each other hold
+PHONE_HOLDS = {}                # an owner's device -> the time until which Apple holds its pings (PHONE), under LOCK
+                                # (the member thread reads it too); in memory, so after a restart that phone asks again
+PING_FLIGHT = {"n": 0}          # owner's pings (Needs-you, replies) between 'sending' and their end, under LOCK
+PING_HELD_EVERY = 3600          # seconds between two log lines of the owner's pings that one kind of hold queued again
+PING_HELD_LINE = {}             # the kind of a hold (its words) -> {"n": tries since its last line, "at": that line}
+# **The number on the app's icon** (the owner's yes of 12 November 2026, "Yes, all four", point 1): the count of what
+# needs the owner now (owner_count), and no number at zero. Each Needs-you ping carries it as aps.badge; when it changes
+# and no Needs-you ping is about to carry it, the sender sends each phone one push that holds only {"aps": {"badge": n}}
+# (badge_look): no banner, no sound, no sealed part, and so no word. In memory only, so that a restart tries again:
+BADGE = {"off": False,          # our side refused that shape (400, a site from before it): no badge-only push now
+         "until": 0.0}          # our side held a badge-only push back (429): no badge-only push before this time
+BADGE_TRIED = {}                # device -> the number of its last badge-only push that did not get through
+PUSH_BADGE_MOST = 9999          # the highest aps.badge that our side takes (the website's MAX_BADGE in src/lib/push.ts)
+# **The owner is at the Mac app** (quiet phone, plan section 10): a read of the owner's Mac (ui_allowed) with
+# X-Fleet-Present: 1, which the Mac app sends while it is in front, the screen is unlocked and his last input is less
+# than two minutes old. He then sees each new item in the sidebar, so the sender holds the Needs-you pings in the queue
+# until PRESENCE_HOLD seconds after the last such read, and then sends each one whose item is still open. In memory
+# only, by caller address: a hub restart forgets it, and the held pings go. A phone's read never sets it.
+PRESENCE_HEADER = "X-Fleet-Present"
+PRESENCE_HOLD = 10              # seconds that one read of the Mac app counts the owner as present
+PRESENT = {}                    # the caller address of an owner's Mac -> the time until which the owner is present
+PRESENT_LOCK = threading.Lock()
+
+
+def owner_present_until(t0=None):
+    """The time until which the owner is at a Mac app, or 0.0 when no Mac counts him present now."""
+    t0 = now() if t0 is None else t0
+    with PRESENT_LOCK:
+        for address in [a for a, until in PRESENT.items() if until <= t0]:
+            del PRESENT[address]
+        return max(PRESENT.values(), default=0.0)
+
+
+def owner_seen_present(address, t0=None):
+    """One read of the owner's Mac that said the owner is present: he is, for PRESENCE_HOLD seconds from now."""
+    with PRESENT_LOCK:
+        PRESENT[address] = (now() if t0 is None else t0) + PRESENCE_HOLD
+
+
+def save_push_token(device, token, environment, seal=None):
+    """POST /ui/owner/devices/<device>/push: the token that Apple gave this phone, which the app sends at each start,
+    and the phone's own key that seals what a ping says (sealed_push; an app from before it sends none). A new token
+    replaces the old one with its key, and removing the device removes both. The icon's number that Apple took for
+    the old token is not known for a new one (badge_look)."""
+    q("INSERT INTO owner_device_push(device,token,environment,updated,seal) VALUES(?,?,?,?,?) ON CONFLICT(device) DO "
+      "UPDATE SET token=excluded.token, environment=excluded.environment, updated=excluded.updated, seal=excluded.seal, "
+      "badge=CASE WHEN owner_device_push.token=excluded.token THEN owner_device_push.badge END",
+      (device, token, environment, now(), seal))
+    BADGE_TRIED.pop(device, None)       # the app started again: one more try of a number that did not get through
+    log("owner", f"the owner device {device} gave its push token ({environment})")      # never the token itself
+    return {"device": device, "push": True, "environment": environment}
+
+
+def ping_need(nid):
+    """A Needs-you item that the owner is told about: one ping for each owner device that gave a push token. The row
+    holds no text: the sender reads the item when it sends, and an item that was answered by then gets no ping."""
+    queue_pings("needs", nid)
+
+
+def ping_reply(talk):
+    """The manager's reply under a card (discuss_need, owner feature need_clarify), which the owner is told about: a
+    ping of its own kind, whose row names the reply (need_talk's id), and whose words say that the manager replied,
+    with no options (ping_payload). The area of Needs-you, 20 November 2026, from the review of the iPhone's part: the
+    reply rang with the card's own ping, which said nothing of a reply, and whose buttons answered the card and closed
+    it before he had read the reply. It goes as a card's ping goes: held while he is at a Mac app, with the icon's
+    number, and none for a card that was answered by then, but by the close whose reason is this reply (withdraw_need
+    after his message, owner API 1.316)."""
+    queue_pings("talk", talk)
+
+
+def queue_pings(kind, item):
+    """One ping of `kind` for `item` to each owner device that gave a push token, which the sender sends."""
+    devices = [r["device"] for r in q("SELECT device FROM owner_device_push ORDER BY device")
+               if r["device"] in owner_devices()]
+    if not devices:
+        return
+    t0, generation = now(), kv_get("db_id")
+    with transaction():
+        for device in devices:
+            DB.execute("INSERT INTO pings(device,kind,item,db,state,created) VALUES(?,?,?,?,'queued',?)",
+                       (device, kind, item, generation, t0))
+    PING_WAKE.set()
+
+
+def owner_count():
+    """The count of what needs the owner now: the open Needs-you items, and each task that only he can move once (an
+    outcome that no agent can check, a stop that the helper did not confirm). It is the iPhone's Needs you tab count,
+    and its twin is MobileStore.needsYouCount in app/ios/Sources/MobileStore.swift, which counts the same rows of GET
+    /ui/mobile (mobile_state): a change to one is a change to the other. It commits nothing. At most PUSH_BADGE_MOST,
+    the most that our side's push route takes, so that no count can make it refuse a Needs-you ping.
+
+    An unknown outcome is the owner's only when its checker is 'owner' (outcome_step): a session of the task's own
+    agent checks it first while one comes, and else the agent above it on the chain (outcome_check_sweep). The owner,
+    19 November 2026, of a task's orange check: "what does this mean?? who needs to check?", and 23 November 2026, of
+    the cards that were left: "this sohuld be automatically reattempted or reviewed by the agents!". The apps read the
+    same column (FleetCore's TaskOutcome.waitsOnOwner)."""
+    with LOCK:
+        needs = read_row("SELECT COUNT(*) n FROM needs WHERE answer IS NULL AND (later_until IS NULL OR later_until <= ?)",
+                         (now(),))["n"]
+        tasks = {r["task"] for r in read_rows("SELECT task FROM outcomes WHERE state='unknown' AND resolved IS NULL "
+                                              "AND checker='owner'")}
+        tasks |= {r["task"] for r in read_rows("SELECT task FROM holds WHERE released IS NULL AND state='not_confirmed'")}
+    return min(needs + len(tasks), PUSH_BADGE_MOST)
+
+
+def badge_look():
+    """Queues a badge-only push for each phone whose icon shows another number than owner_count, unless a Needs-you
+    ping for it waits that carries the number when it goes (not while the owner is at a Mac app, which holds those
+    pings). At most one badge-only push waits for each phone: a newer number takes the place of the older one. A
+    number whose push did not get through is not tried again until the number changes, the app gives its token again
+    or the hub starts again, so that nothing loops. True when it queued or changed one."""
+    if BADGE["off"]:
+        return False
+    with LOCK:
+        count, present, generation = owner_count(), owner_present_until() > 0, kv_get("db_id")
+        devices = owner_devices()
+        changes = []
+        for row in read_rows("SELECT device, badge FROM owner_device_push ORDER BY device"):
+            device = row["device"]
+            if device not in devices or (row["badge"] or 0) == count or BADGE_TRIED.get(device) == count:
+                continue
+            if not present and read_row("SELECT 1 FROM pings WHERE device=? AND kind IN ('needs','talk') AND "
+                                        "state='queued'", (device,)):
+                continue
+            waiting = read_row("SELECT id, item FROM pings WHERE device=? AND kind='badge' AND state='queued' "
+                               "ORDER BY id LIMIT 1", (device,))
+            if not waiting or waiting["item"] != count:
+                changes.append((device, waiting["id"] if waiting else None))
+        if not changes:
+            return False
+        with transaction():
+            for device, waiting in changes:
+                if waiting:
+                    DB.execute("UPDATE pings SET item=?, db=? WHERE id=?", (count, generation, waiting))
+                else:
+                    DB.execute("INSERT INTO pings(device,kind,item,db,state,created) VALUES(?,'badge',?,?,'queued',?)",
+                               (device, count, generation, now()))
+    return True
+
+
+def push_words(text):
+    """Words in a ping's sealed part: screened as /ui/state screens them, and at most PUSH_TEXT characters."""
+    text = scrub(text)
+    return text if len(text) <= PUSH_TEXT else text[:PUSH_TEXT - 1].rstrip() + "…"
+
+
+def ping_payload(need, generation, seal=None, badge=None, reply=None):
+    """What a ping carries for one Needs-you item. **Sealed** (the owner, 3 November 2026): our side and Apple carry
+    the item's number, the hub's generation and a sealed part, and no word of the item. The banner that they see,
+    "Needs you", is all that a phone shows when it cannot open that part; a device that gave no key, an app from
+    before the seal, gets that banner alone, and a tap opens the app.
+
+    The sealed part is what the phone's notification service extension shows instead, with the phone's own key:
+    **the agent that asks** (T-39), "Atlas" as the apps name it, over the item's title, so he sees who asks before
+    he opens anything ("Needs you" for an item that names no agent); and its options, only when each one fits a
+    button whole, because a label that is cut can be pressed for the wrong answer. Its text passes the screening of
+    /ui/state. The part names the item and the generation again, and the phone answers the item that it names.
+
+    `badge` is the number for the app's icon (owner_count) when the sender gives one: a number, never a word.
+
+    `reply`: the manager's reply under the card (ping_reply, a row of need_talk). Its sealed part says "<Role> replied
+    about: <title>", as the Mac's notice says it, over the reply's first words, **and has no options**: a press would
+    answer the card and close it before he has read the reply, and a tap opens the card, where the reply stands."""
+    payload = {"need": need["id"], "db": generation,
+               "aps": {"alert": {"title": PUSH_BANNER}, "sound": "default", "thread-id": "needs"}}
+    if badge is not None:
+        payload["aps"]["badge"] = badge
+    if not seal:
+        return payload
+    if reply:
+        said = {"need": need["id"], "db": generation, "body": push_words(reply["text"]),
+                "title": push_words(f"{shown_role(reply['who']) or PUSH_BANNER} replied about: {need_title(need)}")}
+        return sealed_ping(payload, said, seal)
+    said = {"need": need["id"], "db": generation, "title": shown_role(need["by"]) or PUSH_BANNER,
+            "body": push_words(need_title(need))}
+    options = need_options(need)
+    # the lane "Give on a card": no buttons for an item that carries its grant, whose Give the phone does not press;
+    # the lane "Give on the iPhone" (owner API 1.247): none for the door's card of a run either, whose Run it once
+    # signs a root script that a ping does not show (the owner's "Show the script" of 19 November 2026) and whose Full
+    # access only the Mac signs: a tap opens the card, which shows the script. It replaces the `no_button` of 1.245.
+    door_run = "door_host" in need.keys() and need["door_host"]
+    # owner API 1.285: and none for an item with pictures. A button on a notice shows words alone, and the owner must
+    # not choose an ad that they did not see: a tap opens the card, which shows the pictures.
+    pictured = "pictures" in need.keys() and need["pictures"]
+    # and none for a GitHub App card or an Add device card, whose first option starts on the Mac (a GitHub page, the
+    # Add device picture): a press of it on the lock screen closed the card and started nothing
+    on_mac = any(k in need.keys() and need[k] for k in ("github_app", "add_device"))
+    # owner API 1.404: and none for a card with steps, whose options are step 1's: a press of one that goes on would be
+    # refused, and a tap opens the card at its first question
+    stepped = "step_list" in need.keys() and need["step_list"]
+    # owner API 1.432: and none for a card with a draft email, whose "Send it" sends a text that a notice does not show
+    if 2 <= len(options) <= NEED_OPTIONS_MAX and all(len(o) <= PUSH_BUTTON for o in options) \
+            and scrub(options) == options and need_give_view(need) is None and not door_run and not pictured \
+            and not on_mac and not stepped and not need_proposal_draft(need):
+        said["options"] = options         # the phone's notification content extension draws one button for each
+    return sealed_ping(payload, said, seal)
+
+
+def sealed_ping(payload, said, seal):
+    """`payload` with `said` sealed with the phone's own key (seal), which its notification service extension opens."""
+    sealed = push.seal(push.seal_key(seal), json.dumps(said, ensure_ascii=False, separators=(",", ":")).encode())
+    payload["sealed"] = base64.b64encode(sealed).decode()
+    payload["aps"]["mutable-content"] = 1
+    return payload
+
+
+def settle_pings():
+    """At the start of the hub: Apple may have taken a ping that was sending when the hub stopped, so that ping is
+    unknown and is never sent a second time."""
+    q("UPDATE pings SET state='unknown', error='the hub stopped while it was sending' WHERE state='sending'")
+
+
+def ping_sender():
+    """The one thread that sends pings: in order, and each one once. While our side holds the queue back (send_ping)
+    it looks again when that time ends; a ping that is queued meanwhile wakes it, and it sends nothing before then.
+    When the queue is empty, it looks whether a phone's icon shows another number than now (badge_look): each change of
+    the records wakes it (changed). When a ping that may go now still waits after its look (the owner's presence at a
+    Mac app ended after send_ping read it), it looks again at once in place of PING_EVERY later: member pings wait for
+    it (owner_pings_now). Its wait is read before that second look, so a presence or a hold that ends after the look
+    still ends the wait on time."""
+    while True:
+        wait = None
+        try:
+            while send_ping() or badge_look():
+                pass
+            wait = ping_wait()      # before the second look: an end of his presence or of a hold after it is in it
+            if owner_pings_now() > 0:
+                continue            # his presence at the Mac ended after send_ping read it: the ping goes now
+        except Exception:
+            print_fault()
+        try:                        # ping_wait reads the records in a hold of the licence: a fault there ends no thread
+            wait = ping_wait() if wait is None else wait
+        except Exception:
+            print_fault()
+            wait = PING_EVERY
+        PING_WAKE.wait(wait)
+        PING_WAKE.clear()
+
+
+def ping_wait():
+    """The seconds until the sender looks at the queue again: PING_EVERY, or less when our side's hold ends sooner,
+    or when the owner's presence at a Mac app ends sooner, so that the pings it held go then."""
+    t0 = now()
+    with LOCK:                      # the member thread ends a phone's hold under LOCK too (owner_pings_now)
+        phones = [PHONE_HOLDS[d] for d in phones_held(t0)]
+    ends = [until - t0 for until in (owner_hold_until(), owner_present_until(t0), BADGE["until"], *phones)
+            if until > t0]
+    return min([PING_EVERY] + ends)
+
+
+def phones_held(t0=None):
+    """The owner's devices whose pings Apple holds now (PHONE_HOLDS), sorted; a hold that ended goes. Under LOCK, as
+    each write of PHONE_HOLDS: the sender and the member thread (owner_pings_now) both read it."""
+    t0 = now() if t0 is None else t0
+    with LOCK:
+        for device in [d for d, until in PHONE_HOLDS.items() if until <= t0]:
+            PHONE_HOLDS.pop(device, None)
+        return sorted(PHONE_HOLDS)
+
+
+def owner_hold_until():
+    """The time until which our side holds the owner's pings back (_ping_hold), or 0.0. A hold for the licence (a 401
+    or 402 of the entitlement that it names, "" for none) ends as soon as the fleet holds another entitlement (a first
+    one too), also one stored while that ping's call ran, before the hold was set; the sender looks again then. A hold
+    whose time ended names no entitlement any more."""
+    with LOCK:
+        hold = dict(_ping_hold)
+        if hold.get("licence") is None:
+            return hold["until"]
+        if hold["until"] <= now():
+            _ping_hold.update(until=0.0, licence=None)
+            return 0.0
+        row = read_row("SELECT token FROM entitlement WHERE id=1")     # a read that commits nothing: its caller may
+        if ((row["token"] if row else None) or "") == hold["licence"]:  # hold a transaction (teams_moved)
+            return hold["until"]
+        if _ping_hold.get("licence") == hold["licence"]:                # not another hold that came meanwhile
+            _ping_hold.update(until=0.0, licence=None)
+    PING_WAKE.set()
+    return 0.0
+
+
+def owner_pings_now():
+    """The count of the owner's pings that may go now, by send_ping's own conditions: the queued Needs-you pings and
+    replies, none while our side holds the owner's pings back (_ping_hold) or while the owner is at a Mac app, no
+    badge-only push, and the one that send_ping took and has not ended (PING_FLIGHT, in memory: a row that a fault left
+    in 'sending' holds nothing back). The mark and the rows are read in one hold of LOCK, and send_ping sets the mark
+    in the same hold that makes its row 'sending', so no read falls between the two. It commits nothing.
+
+    The one read of the Teams part person_links in this region (B9, b9-phone-members.md, section 5): the part's own
+    thread sends no ping to a member's phone while this count is above 0, so the owner's pings go first, and a ping of
+    his that waits for him at the Mac or for our side's hold stops no member ping. A member ping never sets
+    _ping_hold, and the part never reads or writes the table pings: it holds its own pings, in memory."""
+    with LOCK:
+        flying = PING_FLIGHT["n"]
+        if now() < owner_hold_until() or owner_present_until() > 0:
+            return flying
+        held = phones_held()        # a phone that Apple holds sends nothing now, so its rows stop no member ping
+        return flying + read_row("SELECT COUNT(*) n FROM pings WHERE state='queued' AND kind IN ('needs','talk') AND "
+                                 f"device NOT IN ({','.join('?' * len(held))})", tuple(held))["n"]
+
+
+def send_ping():
+    """Sends the oldest queued ping, through our side (push.py): with this fleet's entitlement as the bearer when it
+    holds one, and with no Authorization header when it does not, because our side's route asks for no account. False
+    when none waits. push.outcome's one table decides its state (below): a token that Apple calls gone (410, 400
+    BadDeviceToken or DeviceTokenNotForTopic) or that push.py's own checks refuse is dropped, so that phone gets no
+    ping until the app gives a new one at its next start; a ping that our side refuses for its own fault fails with
+    the one line that says why.
+
+    A ping that our side held back because a count of its is full (429) is queued again, first of the queue, and no
+    ping goes before the time that our side named (push.PushError.retry_after): our side sent nothing to Apple, so
+    the ping still reaches Apple once at most. It goes again as it was, except that Apple keeps it until PUSH_KEEP
+    after the ping was made, and a ping that would be older than that by then fails with our side's line, at the 429
+    or, after a hub that was down, before it goes. The time is kept in memory only: after a restart the queue asks
+    once more.
+
+    A badge-only push (badge_look) goes after every Needs-you ping that may go now, so that it never stands before one,
+    with the number of the moment it goes. Its refusals touch no Needs-you ping: a 429 holds back only the badge-only
+    pushes (BADGE["until"]), and a 400, our side's answer to a shape that it does not take, ends them until the hub
+    starts again (BADGE["off"]). Apple keeps no badge-only push for a phone that is off (expires 0), so it never takes
+    the place of a Needs-you ping that Apple keeps for that phone.
+
+    Each answer goes through push.outcome's one table, as for the members' pings, for a development build's ping too:
+    held (our side's 502, 503, 401, 402, 429, no connection, a 3xx, 403, 404, 405, 408, 421, 425, 426 or 431, a channel
+    or a bearer that cannot go out; Apple's 5xx, its 403 of a production ping, its 429 TooManyProviderTokenUpdates)
+    queues the ping again first while inside PUSH_KEEP and holds every owner ping for its time (a row past PUSH_KEEP
+    fails and holds nothing); Apple's other 429 holds only that phone's pings (PHONE_HOLDS, in memory: after a restart
+    that phone asks again); may have gone (status 0, our side's 500, 504 or other 5xx) makes it unknown and holds the
+    next pings RETRY_DEFAULT; the ping's own fault fails it, also Apple's 403 of a development ping (our side's key is a
+    production key for the app alone, UI-API 1.76: such a ping never arrives), and the token goes when the table says so
+    (push.py's own refusal of it, Apple's 410, its 400 BadDeviceToken or DeviceTokenNotForTopic). A 502 that is not our
+    side's own (a proxy's, when our side stops at a deploy) holds a ping one time, and the row keeps it (status 502)
+    while it stays queued, through the other holds in between and across a restart: one second send, which can ring
+    twice; the second such 502 of the same row makes it unknown. Apple names no 502 of its own, so a row's 502 is a
+    proxy's.
+
+    The end of the call goes to the row only while it is 'sending': a row that went meanwhile (join_items_gone_rows),
+    or a new row whose id came back, takes none of it.
+
+    While a held Needs-you ping stays queued, up to PUSH_KEEP, badge_look sends that phone no badge-only push, so its
+    icon's number waits with it: a badge-only push never stands before a Needs-you ping, and it would meet the same
+    hold."""
+    if now() < owner_hold_until():
+        return False
+    present = owner_present_until() > 0     # the owner is at a Mac app: a Needs-you ping waits in the queue
+    badges_wait = BADGE["off"] or now() < BADGE["until"]
+    with LOCK:
+        held = phones_held()
+        row = q1("SELECT * FROM pings WHERE state='queued' AND NOT (? AND kind IN ('needs','talk')) AND NOT "
+                 f"(? AND kind='badge') AND device NOT IN ({','.join('?' * len(held))}) ORDER BY kind='badge', id "
+                 "LIMIT 1", (present, badges_wait, *held))
+        if not row:
+            return False
+        q("UPDATE pings SET state='sending' WHERE id=?", (row["id"],))
+        badge = row["kind"] == "badge"
+        # a reply's row names the reply (ping_reply), and the reply its card
+        reply = q1("SELECT * FROM need_talk WHERE id=?", (row["item"],)) if row["kind"] == "talk" else None
+        nid = reply["need"] if reply else None if row["kind"] == "talk" else row["item"]
+        need = None if badge or nid is None else q1("SELECT * FROM needs WHERE id=?", (nid,))
+        device = q1("SELECT * FROM owner_device_push WHERE device=?", (row["device"],))
+        generation, channel, entitlement = kv_get("db_id"), release_channel(), entitlement_token()
+        count = owner_count()
+        if not badge:       # last, in the hold that made the row 'sending': owner_pings_now counts it from now on
+            PING_FLIGHT["n"] += 1
+    if badge:
+        return send_badge(row, device, count, generation, channel, entitlement)
+    try:
+        state, status, error, hold, got, licence, kind = "skipped", None, None, None, None, False, ""
+        phone_until, again = None, None
+        if not device or row["device"] not in owner_devices():
+            error = "the device has no push token now"
+        elif not need or row["db"] != generation:
+            error = "the item is not in these records"
+        elif need["answer"] is not None and not (reply and need["answered_by"] == reply["who"] and
+                                                 need["answered"] == reply["ts"]):
+            # (a close whose reason is the agent's reply to his message, made in the same moment, is that reply's own
+            # end: it goes, t_withdraw_need, owner API 1.316)
+            error = "the item was answered before the ping went"
+        elif row["kind"] == "needs" and "later_until" in need.keys() and need["later_until"] is not None and \
+                float(need["later_until"]) > now():
+            error = "the item was set aside for later before the ping went"
+        elif row["error"] and now() >= row["created"] + PUSH_KEEP:
+            state, error = "failed", row["error"]       # our side held it back, and its day ended (a hub that was down)
+        else:
+            # A ping that our side held back has its line in `error` while it is queued again, and keeps the day from
+            # its making; a first try gets a day from now, as always.
+            expires = (row["created"] if row["error"] else now()) + PUSH_KEEP
+            refused = None
+            try:
+                status, reason = push.send(channel, entitlement, device["token"],
+                                           ping_payload(need, generation, device["seal"], count, reply),
+                                           device["environment"], collapse=f"need-{need['id']}", expires=expires)
+                got = push.outcome(status, reason, environment=device["environment"])
+            except push.PushError as e:
+                refused, got = e, push.outcome(error=e, environment=device["environment"])
+            if refused is not None and refused.status == 502 and refused.word != "unreachable" and \
+                    got.kind == push.HELD:
+                # A proxy's 502 holds his ping one time (a second send, which can ring twice), and the row keeps it
+                # (status 502), also across a restart; at the second one of this row its first call may well have
+                # reached Apple, so it never goes again.
+                if row["status"] == 502:
+                    got = push.Outcome(push.MAYBE, push.RETRY_DEFAULT, False, False, got.words)
+                status = 502
+            # push.outcome's one table: held (queued again while inside PUSH_KEEP), may have gone (unknown, and the
+            # next pings wait), the ping's own fault (failed), sent
+            error = got.words or None
+            kind = (f"our side: {refused.status} {refused.word or refused.setting or ''}" if refused is not None
+                    else f"Apple: {status} {reason}")       # the kind of a hold, for its log line
+            if got.kind == push.SENT:
+                state = "sent"
+            elif got.kind in (push.PHONE, push.HELD):
+                state = "queued" if now() + got.wait - row["created"] < PUSH_KEEP else "failed"
+                if state == "queued":           # a row past PUSH_KEEP fails and holds nothing
+                    again = got.wait
+                    if got.kind == push.PHONE:  # that phone's pings wait; the others go
+                        phone_until = now() + got.wait
+                    else:
+                        hold, licence = got.wait, got.licence
+            elif got.kind == push.MAYBE:
+                state, hold = "unknown", got.wait
+            else:
+                state = "failed"
+            if state == "queued" and row["status"] == 502:
+                status = 502                    # the proxy's mark stays through each other hold until the row ends
+            if state == "sent":                 # the cause of each hold ended: a new outage says its first line again
+                PING_HELD_LINE.clear()
+        with LOCK:
+            q("UPDATE pings SET state=?, sent=?, status=?, error=? WHERE id=? AND state='sending'",
+              (state, now(), status, error, row["id"]))
+            if phone_until:
+                PHONE_HOLDS[row["device"]] = phone_until
+            if hold:
+                # The next ping too. A full count of this caller or of all pings would hold it back as well. Our
+                # side's count of one phone holds the pings of the other phones back for that time too, push.RETRY_MOST
+                # at most: our side's answer to the owner's route does not say which count is full. Apple's PHONE
+                # answers hold only that phone (PHONE_HOLDS). A hold of the licence names the entitlement of this call
+                # ("" for none).
+                _ping_hold.update(until=now() + hold, licence=(entitlement or "") if licence else None)
+            if status == 200:           # the icon shows the number that the ping carried
+                q("UPDATE owner_device_push SET badge=? WHERE device=? AND token=?",
+                  (count, row["device"], device["token"]))
+                BADGE_TRIED.pop(row["device"], None)
+            if got is not None and got.token_gone:
+                q("DELETE FROM owner_device_push WHERE device=? AND token=?", (row["device"], device["token"]))
+        line = (f"ping {row['id']} to {row['device']} for " + (f"N-{nid}" if nid else "a reply that is gone")
+                + (" (a reply)" if reply else "") + f": {state}" + (f" ({error})" if error else "")
+                + (f"; it goes again in {again} seconds" if state == "queued" else ""))
+        if state != "queued":
+            log("hub", line)
+        else:                       # each kind of hold says its first line, then a count, one line an hour at most
+            t0 = now()
+            if len(PING_HELD_LINE) >= 64 and kind not in PING_HELD_LINE:
+                PING_HELD_LINE.clear()
+            seen = PING_HELD_LINE.setdefault(kind, {"n": 0, "at": 0.0})
+            if t0 - seen["at"] >= PING_HELD_EVERY:
+                more = seen["n"]
+                seen.update(n=0, at=t0)
+                log("hub", line + (f" ({more} more held tries since the last line)" if more else ""))
+            else:
+                seen["n"] += 1
+        return True
+    finally:
+        with LOCK:
+            PING_FLIGHT["n"] -= 1
+
+
+def send_badge(row, device, count, generation, channel, entitlement):
+    """send_ping for a badge-only push: {"aps": {"badge": count}}, the number of now, and nothing else. A phone that
+    shows that number already gets none."""
+    state, status, error, hold = "skipped", None, None, None
+    if not device or row["device"] not in owner_devices():
+        error = "the device has no push token now"
+    elif row["db"] != generation:
+        error = "the number is not of these records"
+    elif BADGE["off"]:
+        error = "our side takes no badge-only push"
+    elif (device["badge"] or 0) == count:
+        error = "the icon shows that number already"
+    else:
+        try:
+            status, reason = push.send(channel, entitlement, device["token"], {"aps": {"badge": count}},
+                                       device["environment"], collapse="badge", expires=0)
+            state, error = ("sent" if status == 200 else "unknown" if status == 0 else "failed"), reason or None
+        except push.PushError as e:
+            state, error, hold = "failed", str(e), e.retry_after
+            if hold:
+                state = "queued"            # it goes again after our side's time, with the number of then
+            elif e.status == 400:
+                BADGE["off"] = True         # a site from before badge-only pushes: none until the hub starts again
+    with LOCK:
+        q("UPDATE pings SET state=?, item=?, sent=?, status=?, error=? WHERE id=? AND state='sending'",
+          (state, count, now(), status, error, row["id"]))     # a row that went meanwhile takes none of it
+        if status == 200:
+            q("UPDATE owner_device_push SET badge=? WHERE device=? AND token=?", (count, row["device"], device["token"]))
+        if status == 410 or (status == 400 and error in push.GONE_REASONS):
+            q("DELETE FROM owner_device_push WHERE device=? AND token=?", (row["device"], device["token"]))
+    if status == 200 or state == "queued":
+        BADGE_TRIED.pop(row["device"], None)
+    elif state != "skipped":
+        BADGE_TRIED[row["device"]] = count  # not again until the number changes
+    if hold:
+        BADGE["until"] = now() + hold
+    log("hub", f"ping {row['id']} to {row['device']} for the icon's number {count}: {state}"
+        + (f" ({error})" if error else "") + (f"; it goes again in {hold} seconds" if state == "queued" else ""))
+    return True
+
+

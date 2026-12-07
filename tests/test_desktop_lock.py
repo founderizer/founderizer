@@ -32,6 +32,7 @@ import base64
 import hashlib
 import http.client
 import json
+import os
 import socket
 import sys
 import threading
@@ -68,7 +69,7 @@ def clocked(answer):
 
 class Watched(desktop.Frames):
     """desktop.Frames, with a record of each use of its rows while the thread does not hold the hub's lock: the name of
-    the function of hub.py that used them. The rows are a plain dict that view, put, prune and drop change, so every
+    the function of the hub that used them. The rows are a plain dict that view, put, prune and drop change, so every
     use of them is inside the lock, and the record stays empty."""
     outside = None          # the record starts after __init__, whose first rows no other thread can see
 
@@ -88,10 +89,10 @@ class Watched(desktop.Frames):
 
     def note(self):
         if self.outside is not None and not hub.LOCK._is_owned():
-            caller = sys._getframe(2)
-            while caller and caller.f_code.co_filename != hub.__file__:
+            caller, folder = sys._getframe(2), os.path.join(hub.CODE_DIR, "hub")     # the hub package's files
+            while caller and os.path.dirname(caller.f_code.co_filename) != folder:
                 caller = caller.f_back
-            self.outside.append(caller.f_code.co_name if caller else "a caller outside hub.py")
+            self.outside.append(caller.f_code.co_name if caller else "a caller outside the hub")
 
 
 class Frames(unittest.TestCase):

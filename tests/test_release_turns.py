@@ -45,6 +45,13 @@ try:
 except ImportError:     # rollback_read runs a copy of this file in an older tree, whose leftovers.py has neither name:
     ROOT = TEST_DIR = os.path.dirname(os.path.abspath(leftovers.__file__))      # its tests and hub share one folder
 KIT = ROOT
+try:
+    from leftovers import hub_source
+except ImportError:     # an older tree's leftovers.py (rollback_read): its hub is the one file hub.py
+    def hub_source(root=None):
+        older = root or KIT
+        with open(os.path.join(older, "hub.py"), encoding="utf-8") as f:
+            return f.read()
 TEAM = {"hub": {"machine": "hub", "port": 8765},
         # One address for each machine (owner API 1.12). Every call of this test comes from 127.0.0.1, so it is vps's
         # machine: the agent alone on its address, which enrolls its key and gets its session credentials itself.
@@ -1784,8 +1791,7 @@ class FeatureFlags(unittest.TestCase):
     def test_every_helper_feature_the_hub_asks_for_is_one_a_helper_reports(self):
         """A flag that the hub reads and lifecycle.FEATURES does not list is a behaviour that never runs, but for a
         feature that the hub reads ahead of its reporters behind a wait (AHEAD_FEATURES)."""
-        with open(os.path.join(KIT, "hub.py"), encoding="utf-8") as f:
-            source = f.read()
+        source = hub_source(KIT)
         found = re.findall(r'(?:"([a-z_]+)"|\b([A-Z][A-Z_]+)) (?:not )?in (?:(?! in |\band\b|\bor\b)[^\n])*?'
                            r'(?:helper_features\(|\bfeatures\b)', source)
         names = {name for name, _ in found if name} | {getattr(hub, const) for _, const in found if const}

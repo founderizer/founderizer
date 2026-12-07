@@ -28,11 +28,13 @@ import uuid
 import diagnostics
 import hub
 from test_ui_api import OwnerAPI
-from leftovers import ROOT, TEST_DIR
+from leftovers import ROOT, TEST_DIR, hub_source
 
 # this file as diagnostics.place names a frame: by its path in the hub's tree, "tests/test_diagnostics.py" in a
 # clone of the published repository
 HERE = os.path.relpath(os.path.join(TEST_DIR, os.path.basename(__file__)), ROOT)
+# a file of the hub as diagnostics.place names a frame there: the path of one part of hub/ in the tree (call_tool's)
+HUB_FILE = os.path.relpath(hub.call_tool.__code__.co_filename, hub.CODE_DIR)
 
 
 def canary():
@@ -167,7 +169,8 @@ class Recorder(unittest.TestCase):
         self.assertRegex(first, r"^[0-9a-f]{24}$")
 
     def test_the_answer_keeps_only_tools_of_the_hubs_list_and_files_of_the_tree(self):
-        refusal = {"kind": "refusal", "program": "hub", "name": "nova_acme_merger", "frames": '[["hub.py",9]]',
+        refusal = {"kind": "refusal", "program": "hub", "name": "nova_acme_merger",
+                   "frames": json.dumps([[HUB_FILE, 9]]),
                    "errno": None, "http": None, "count": 1, "first": 5.0, "last": 6.0}
         self.assertEqual(diagnostics.view([refusal], tools={"send_message"})["refusals"], [])
         self.assertEqual(len(diagnostics.view([dict(refusal, name="send_message")], tools={"send_message"})["refusals"]), 1)
@@ -196,26 +199,27 @@ class Recorder(unittest.TestCase):
         self.assertEqual(len(diagnostics.view([dict(fault, frames=json.dumps(fault["frames"]))])["faults"]), 1)
 
     def test_the_answer_checks_numbers_and_shows_at_most_twenty_of_each(self):
-        row = {"kind": "fault", "program": "hub", "name": "KeyError", "frames": '[["hub.py",120]]',
+        row = {"kind": "fault", "program": "hub", "name": "KeyError", "frames": json.dumps([[HUB_FILE, 120]]),
                "errno": 10 ** 9, "http": 999, "count": 1, "first": 1.0, "last": 2.0}
         (fault,) = diagnostics.view([row])["faults"]
         self.assertEqual((fault["errno"], fault["http"]), (None, None))
-        many = [dict(row, frames=f'[["hub.py",{n}]]', last=float(n)) for n in range(1, 31)]
+        many = [dict(row, frames=json.dumps([[HUB_FILE, n]]), last=float(n)) for n in range(1, 31)]
         self.assertEqual(len(diagnostics.view(many)["faults"]), diagnostics.MAX_SHOWN)
 
     def test_the_answer_checks_every_value_again_and_keeps_no_free_text(self):
-        good = {"kind": "fault", "program": "hub", "name": "KeyError", "frames": '[["hub.py",120],["lib",0]]',
+        good = {"kind": "fault", "program": "hub", "name": "KeyError",
+                "frames": json.dumps([[HUB_FILE, 120], ["lib", 0]]),
                 "errno": None, "http": None, "count": 2, "first": 10.0, "last": 20.0}
-        refusal = {"kind": "refusal", "program": "hub", "name": "send_message", "frames": '[["hub.py",9]]',
+        refusal = {"kind": "refusal", "program": "hub", "name": "send_message", "frames": json.dumps([[HUB_FILE, 9]]),
                    "errno": None, "http": None, "count": 1, "first": 5.0, "last": 6.0}
         bad = [dict(good, name="Secret " + canary()), dict(good, frames='[["/home/ana/x.py",3]]'),
                dict(good, frames='[["../x.py",3]]'), dict(good, frames='[["lib",7]]'), dict(good, count=-1),
                dict(good, frames="not json"), dict(good, program="ana"), dict(refusal, name="Ana's " + canary()),
-               dict(good, frames=json.dumps([["hub.py", 1]] * (diagnostics.MAX_FRAMES + 1)))]
+               dict(good, frames=json.dumps([[HUB_FILE, 1]] * (diagnostics.MAX_FRAMES + 1)))]
         answer = diagnostics.view([good, refusal] + bad)
         self.assertEqual(len(answer["faults"]), 1)
         self.assertEqual(len(answer["refusals"]), 1)
-        self.assertEqual(answer["faults"][0]["frames"], [{"file": "hub.py", "line": 120}, {"file": "lib", "line": 0}])
+        self.assertEqual(answer["faults"][0]["frames"], [{"file": HUB_FILE, "line": 120}, {"file": "lib", "line": 0}])
         # No free text anywhere: each text is a class of the list, a program, a file of the tree or "lib", or a tool.
         for text in strings(answer):
             self.assertTrue(text in diagnostics.CLASSES or text in ("other", "lib") or text in diagnostics.PROGRAMS
@@ -587,7 +591,7 @@ class OnTheHub(OwnerAPI):
             hub.fault_flush(hub.now())
         (row,) = self.request("/ui/diagnostics?db=test-generation")[1]["refusals"]
         self.assertEqual(row["tool"], "other")
-        self.assertEqual(row["file"], "hub.py")
+        self.assertEqual(row["file"], os.path.relpath(hub.call_tool.__code__.co_filename, hub.CODE_DIR))
         self.assertNotIn("no_such_tool", json.dumps(row))
 
     def test_system_status_says_how_many_times_and_since_when_only_while_no_error_report_can_go(self):
@@ -642,7 +646,7 @@ class OnTheHub(OwnerAPI):
 
     def test_a_row_older_than_its_days_is_not_answered_before_a_write_ends_it(self):
         hub.ins("INSERT INTO faults(sig,kind,program,name,frames,count,first,last,code) VALUES(?,?,?,?,?,?,?,?,?)",
-                ("too-old", "fault", "hub", "KeyError", '[["hub.py",2]]', 1, 1.0,
+                ("too-old", "fault", "hub", "KeyError", json.dumps([[HUB_FILE, 2]]), 1, 1.0,
                  hub.now() - (hub.FAULT_DAYS + 1) * 86400, diagnostics.code_id()))
         self.assertEqual(self.request("/ui/diagnostics?db=test-generation")[1]["faults"], [])
 
@@ -677,8 +681,7 @@ class OnTheHub(OwnerAPI):
 
 
     def test_every_handler_counts_its_fault(self):
-        with open(hub.__file__, encoding="utf-8") as f:
-            source = f.read()
+        source = hub_source()                                          # every part of the hub, as one text
         self.assertEqual(source.count("traceback.print_exc()"), 1)      # only print_fault's own
         self.assertIn("step(fault_steps)", inspect.getsource(hub.tick))     # each pass counts the faults (R13)
         self.assertIn("fault_flush", inspect.getsource(hub.fault_steps))
@@ -720,8 +723,8 @@ class OnTheHub(OwnerAPI):
     def test_the_warning_counts_only_recent_faults_of_this_code(self):
         def row(sig, kind, last, code):
             hub.ins("INSERT INTO faults(sig,kind,program,name,frames,count,first,last,code) VALUES(?,?,?,?,?,?,?,?,?)",
-                    (sig, kind, "hub", "KeyError" if kind == "fault" else "read_messages", '[["hub.py",2]]', 5,
-                     last, last, code))
+                    (sig, kind, "hub", "KeyError" if kind == "fault" else "read_messages",
+                     json.dumps([[HUB_FILE, 2]]), 5, last, last, code))
         row("old", "fault", hub.now() - (hub.FAULT_WARN_HOURS + 1) * 3600, diagnostics.code_id())
         row("refused", "refusal", hub.now(), diagnostics.code_id())
         row("other-code", "fault", hub.now(), "another-code")
@@ -734,7 +737,8 @@ class OnTheHub(OwnerAPI):
     def test_the_route_answers_only_tools_of_the_hubs_list(self):
         for sig, tool in (("made-up", "acme_merger"), ("real", "read_messages")):
             hub.ins("INSERT INTO faults(sig,kind,program,name,frames,count,first,last,code) VALUES(?,?,?,?,?,?,?,?,?)",
-                    (sig, "refusal", "hub", tool, '[["hub.py",2]]', 1, hub.now(), hub.now(), diagnostics.code_id()))
+                    (sig, "refusal", "hub", tool, json.dumps([[HUB_FILE, 2]]), 1, hub.now(), hub.now(),
+                     diagnostics.code_id()))
         refusals = self.request("/ui/diagnostics?db=test-generation")[1]["refusals"]
         self.assertEqual([r["tool"] for r in refusals], ["read_messages"])
 

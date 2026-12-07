@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import hub
-from leftovers import scratch_home
+from leftovers import hub_source, scratch_home
 from test_need_pictures import DrawsCase, KEY, MAC, PHONE
 
 
@@ -61,23 +61,23 @@ class PageGuard(DrawsCase):
             self.assertTrue(given & set(hub.PAGE_TOOLS))        # so the loop above can see a page tool
 
     def test_the_wall_opens_only_with_doors_pass_on_record(self):
-        """hub.py writes PAGES_SHIPPED in one line only, the literal True or False, and the constant is True only with
+        """The hub writes PAGES_SHIPPED in one line only, the literal True or False, and the constant is True only with
         the gate's pass line on record: a line of lanes/agent-artifacts.md that is exactly "GATE-PASS pages-constant"
         and 40 hex digits (that file's form for the gate's pass lines, which only the gate's session writes). The bugs:
         a commit opens artifacts on every fleet with no read of the security area's; or the constant comes from a
         setting, an environment variable or a later write, which the ruling forbids. A text check, since ast.parse of
-        hub.py takes seconds. A known limit: ship.py runs no test for a change of lane files alone, so this catches a
+        the hub takes seconds. A known limit: ship.py runs no test for a change of lane files alone, so this catches a
         flip of the constant, not a lane edit after it. While the wall is closed nothing is open, and the test checks
         only the literal: a skip there would send this module to the Mac's line in each ship run (a skip that ship.py's
         SANDBOX_SKIPS does not hold)."""
-        source = Path(hub.__file__).read_text(encoding="utf-8")
+        source = hub_source()                                   # every part of the hub, as one text
         writes = re.findall(r"(?m)^.*\bPAGES_SHIPPED\b\s*(?::=|//=|\*\*=|<<=|>>=|[-+*/|&^%@]?=(?!=)).*$", source)
         self.assertIn(writes, (["PAGES_SHIPPED = False"], ["PAGES_SHIPPED = True"]),
-                      "hub.py must write PAGES_SHIPPED once, at its first column, as the literal True or False")
+                      "the hub must write PAGES_SHIPPED once, at its first column, as the literal True or False")
         self.assertNotRegex(source, r"""global\s[^\n]*\bPAGES_SHIPPED\b|["']PAGES_SHIPPED["']""")
         if not hub.PAGES_SHIPPED:
             return
-        lane = Path(hub.__file__).resolve().parent / "lanes" / "agent-artifacts.md"
+        lane = Path(hub.CODE_DIR).resolve() / "lanes" / "agent-artifacts.md"
         if not lane.parent.is_dir():
             self.skipTest("a published tree carries no lanes/: the private checkout holds the gate")
         lines = lane.read_text(encoding="utf-8").splitlines() if lane.exists() else []

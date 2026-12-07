@@ -33,7 +33,7 @@ import errorreports
 import hub
 import owner_mcp
 import releases
-from test_diagnostics import canary, fail_with, strings
+from test_diagnostics import HUB_FILE, canary, fail_with, strings
 from test_ui_api import OwnerAPI
 from leftovers import ROOT, TEST_DIR, parent_pipe
 
@@ -122,20 +122,21 @@ class Report(unittest.TestCase):
     def test_a_file_and_a_tool_go_as_their_mark_and_names_gives_them_back(self):
         """Our side takes no name of a file or a tool (words joined by "_", which a stranger's report could spell a
         sentence with), only its mark: and the reader of the kinds of error needs names() to read the report."""
-        body = report({"faults": [a_fault(frames=[{"file": "hub.py", "line": 120}, {"file": "lib", "line": 0}])],
-                       "refusals": [a_refusal(tool="report_up"), a_refusal(tool="other")]})
-        hub_py, tool = errorreports.mark("hub.py"), errorreports.mark("report_up")
-        self.assertEqual(body["faults"][0]["frames"], [{"file": hub_py, "line": 120}, {"file": "lib", "line": 0}])
-        self.assertEqual([(r["tool"], r["file"]) for r in body["refusals"]], [(tool, hub_py), ("other", hub_py)])
-        self.assertTrue(errorreports.MARK.fullmatch(hub_py) and errorreports.MARK.fullmatch(tool))
+        body = report({"faults": [a_fault(frames=[{"file": HUB_FILE, "line": 120}, {"file": "lib", "line": 0}])],
+                       "refusals": [a_refusal(tool="report_up", file=HUB_FILE),
+                                    a_refusal(tool="other", file=HUB_FILE)]})
+        hub_file, tool = errorreports.mark(HUB_FILE), errorreports.mark("report_up")
+        self.assertEqual(body["faults"][0]["frames"], [{"file": hub_file, "line": 120}, {"file": "lib", "line": 0}])
+        self.assertEqual([(r["tool"], r["file"]) for r in body["refusals"]], [(tool, hub_file), ("other", hub_file)])
+        self.assertTrue(errorreports.MARK.fullmatch(hub_file) and errorreports.MARK.fullmatch(tool))
         text = json.dumps(body)
-        self.assertNotIn("hub.py", text)
+        self.assertNotIn(HUB_FILE, text)
         self.assertNotIn("report_up", text)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(errorreports.main(["names"]), 0)
         lines = set(out.getvalue().splitlines())
-        for line in (f"{hub_py} hub.py", f"{tool} report_up"):        # a file of the tree, a tool of hub.TOOLS
+        for line in (f"{hub_file} {HUB_FILE}", f"{tool} report_up"):  # a file of the tree, a tool of hub.TOOLS
             self.assertIn(line, lines)
 
     def test_a_stall_goes_as_a_fault_of_its_kind_after_the_faults(self):
@@ -716,7 +717,7 @@ class OnTheHub(OwnerAPI):
         fault() stores a fault: by the pass that began at `t0`, else by one that begins now; with `t0` False, by none
         yet (the next pass of the tick stores it)."""
         watch = diagnostics.Watch(cpu=lambda ids: None, wall=lambda: hub.now(), out=io.StringIO())
-        watch.stall("hold", "a thread", (("hub.py", 1),), took)
+        watch.stall("hold", "a thread", ((HUB_FILE, 1),), took)        # a place of the tree: view keeps no other
         if t0 is not False:
             with hub.LOCK:
                 hub.fault_flush(hub.now() if t0 is None else t0)
@@ -910,10 +911,10 @@ class OnTheHub(OwnerAPI):
         self.tick()                             # the day's report
         at[0] += 50
         began, across = at[0] - 40, diagnostics.Watch(cpu=lambda ids: None, wall=lambda: hub.now(), out=io.StringIO())
-        across.stall("hold", "a thread", (("hub.py", 2),), 40.0)     # a stall that goes on into the jump
+        across.stall("hold", "a thread", ((HUB_FILE, 2),), 40.0)     # a stall that goes on into the jump
         self.tick()
         at[0] += errorreports.DAY + 1           # the jump: one pass, which sends the day's report
-        across.stall("hold", "a thread", (("hub.py", 2),), 40.0)
+        across.stall("hold", "a thread", ((HUB_FILE, 2),), 40.0)
         self.count(ValueError)
         self.stall(40.0, t0=False)
         self.tick()
@@ -1870,10 +1871,10 @@ class HealthOnTheHub(OnTheHub):
                           hub.kv_get("error_reports_early_at"), self.sent), (None, None, None, []))
 
     def test_a_report_during_a_restart_onto_new_code_names_the_code_that_runs(self):
-        """From the start of a restart onto new code until the process ends (the compile in pieces, the report before
-        it, a bridge's restart, the drain: up to some minutes), the checkout's HEAD is at the new release while this
-        process runs the code before it. A report that the tick sends then names the release of that code, whose code
-        id and faults it holds: else our side would keep the old code's faults under the new release."""
+        """From the start of a restart onto new code until the process ends (the report before it, a bridge's restart,
+        the drain: up to some minutes), the checkout's HEAD is at the new release while this process runs the code
+        before it. A report that the tick sends then names the release of that code, whose code id and faults it holds:
+        else our side would keep the old code's faults under the new release."""
         self.switch(True)
         t0 = hub.now()
         self.sweep(t0)                          # the day's report

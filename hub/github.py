@@ -1,0 +1,2135 @@
+# hub/github.py, a part of the hub package: hub/__init__.py runs the parts in the order of PARTS, each in the one
+# namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds GitHub repositories
+# and tools.
+
+import base64, contextlib, datetime, hashlib, http.client, ipaddress, json, lifecycle, mcp, os, re, refusal_words
+import releases, secrets, subprocess, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request
+
+
+# ---------------------------------------------------------------- GitHub repositories and tools (owner feature integrations)
+
+GITHUB_API = "https://api.github.com"
+# The most repositories that one agent holds (validate_team): GitHub makes one App installation token for at most 500,
+# and a session gets one token for each owner and level. It was 32, then 64 (2 November 2026), while each task start
+# fetched every repository; since 9 November 2026 a start fetches only what the task has used (fleet.held_repos).
+REPOS_MOST = 500
+# The hub's GitHub App, on the hub machine only: a mode-600 file of the hub user with the line app_id=<App ID> and
+# then the App's private key as GitHub gave it (openssl reads the key and skips the line before it). Never in git.
+GITHUB_APP = os.path.expanduser("~/.fleet/github-app.pem")
+# The App permissions of each level (REPO_ACCESS). deploy is write and the two that a deployment needs: workflows,
+# without which GitHub refuses any push that touches .github/workflows (actions: write does not cover it), and
+# actions, to start a run and read it. The owner's App must carry both and the installation must have accepted them,
+# which is what DEPLOY_APP_NOTE says wherever a deploy token is refused. A read or write token also reads the runs
+# where the installation holds Actions, and a token of each level gets issues where the installation holds Issues:
+# read at read, write at write and deploy (github_permissions).
+GITHUB_ACCESS = {"read": {"contents": "read", "pull_requests": "read", "metadata": "read"},
+                 "write": {"contents": "write", "pull_requests": "write", "metadata": "read"},
+                 "deploy": {"contents": "write", "pull_requests": "write", "metadata": "read",
+                            "workflows": "write", "actions": "write"}}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an answer, never a second request: the App's JWT never goes to another place."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+GITHUB_OPENER = urllib.request.build_opener(NoRedirect)
+
+
+class GitHubError(Exception):
+    """GitHub access that the hub cannot give now. The message is safe to show: it never holds a key or a token.
+    status: GitHub's HTTP status, when GitHub answered."""
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+# The App's own private key, as GitHub downloads it: one PEM block of a private key and nothing else. A public key, a
+# certificate, a key with a passphrase (openssl would ask for it) and anything with a line of its own in front are all
+# refused by this, before the key is ever written beside the live one.
+GITHUB_KEY = re.compile(r"-----BEGIN RSA PRIVATE KEY-----\n(?:[A-Za-z0-9+/=]{1,76}\n)+-----END RSA PRIVATE KEY-----"
+                        r"|-----BEGIN PRIVATE KEY-----\n(?:[A-Za-z0-9+/=]{1,76}\n)+-----END PRIVATE KEY-----")
+GITHUB_APP_ID = re.compile(r"[1-9][0-9]{0,11}")
+GITHUB_APP_OPENED = {"last": None}
+
+
+def openssl_sign_pem(pem, data):
+    """Sign `data` with `pem` through an anonymous pipe, so no private key byte ever touches a temporary file."""
+    key_r, key_w = os.pipe()
+    started = False
+    try:
+        def feed():
+            try:
+                view = memoryview(pem.encode("utf-8") if isinstance(pem, str) else pem)
+                while view:
+                    wrote = os.write(key_w, view)
+                    if wrote <= 0:
+                        break
+                    view = view[wrote:]
+            except OSError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(key_w)
+        writer = threading.Thread(target=feed, daemon=True)
+        writer.start()
+        started = True
+        fd_path = f"/proc/self/fd/{key_r}" if os.path.isdir("/proc/self/fd") else f"/dev/fd/{key_r}"
+        try:
+            r = subprocess.run(["openssl", "dgst", "-sha256", "-sign", fd_path, "-passin", "pass:"], input=data,
+                               pass_fds=(key_r,), capture_output=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            r = None
+        with contextlib.suppress(OSError):
+            os.close(key_r)
+        key_r = None
+        writer.join(2)
+    finally:
+        if not started:
+            with contextlib.suppress(OSError):
+                os.close(key_w)
+        if key_r is not None:
+            with contextlib.suppress(OSError):
+                os.close(key_r)
+    return r
+
+
+def github_app_read(path=None):
+    """((App ID, private key PEM), form) of the hub's GitHub App file, or (None, None) before the owner put it in place.
+    Opened without following a link or waiting (owner_file_bytes): a sealed file (R03) opens with its key (sealed_read),
+    and a plain file from before is read as it is until startup or the next write seals it."""
+    path = path or CFG.get("github_app") or GITHUB_APP
+    raw, fault = owner_file_bytes(path)
+    if raw is None and fault is None:
+        return None, None
+    if fault == "mode":
+        raise GitHubError("the GitHub App file of the hub must be a regular file of the hub user with mode 600")
+    if fault is not None:
+        raise GitHubError("the GitHub App file of the hub cannot be read now")
+    last = GITHUB_APP_OPENED["last"]
+    if last is not None and last[0] == path and last[1] == raw:
+        return last[2], "sealed"
+    if raw.lstrip().startswith(b"{"):
+        data, problem, _ = sealed_read(path, "github-app.pem", retry_lost=True)
+        if problem:
+            raise GitHubError(f"the GitHub App file of the hub cannot be read: {problem}")
+        app_id = data.get("app_id") if isinstance(data, dict) else None
+        key = data.get("key") if isinstance(data, dict) else None
+        if not (isinstance(app_id, str) and GITHUB_APP_ID.fullmatch(app_id) and isinstance(key, str) and key.strip()):
+            raise GitHubError("the GitHub App file of the hub cannot be read")
+        pair = (app_id, key.strip())
+        GITHUB_APP_OPENED["last"] = (path, raw, pair)
+        return pair, "sealed"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GitHubError("the GitHub App file of the hub cannot be read") from None
+    first, _, rest = text.partition("\n")
+    found = re.fullmatch(r"app_id=([1-9][0-9]{0,11})", first.strip())
+    if not found:
+        raise GitHubError("the first line of the GitHub App file of the hub must be app_id=<App ID>")
+    return (found.group(1), rest.strip()), "plain"
+
+
+def github_app_seal_plain(path=None):
+    """At the hub's start (google_start): a plain GitHub App file from before R03 is written again sealed."""
+    path = path or CFG.get("github_app") or GITHUB_APP
+    try:
+        got, form = github_app_read(path)
+    except GitHubError:
+        return None
+    if not got or form != "plain" or not got[1]:
+        return None
+    try:
+        sealed_write(path, "github-app.pem", {"app_id": got[0], "key": got[1]}, part=False, prefix=".github-app.")
+        GITHUB_APP_OPENED["last"] = None
+    except OSError as e:
+        log("hub", f"could not seal the GitHub App file: {e.strerror or e}")
+        return False
+    holder = "central vault" if GOOGLE_OPENED["vault"] is not None else "hub"
+    log("hub", f"sealed the GitHub App file with the {holder}'s key")
+    return True
+
+
+def github_app_file(app_id, key):
+    """POST /ui/github-app: write the hub's GitHub App file sealed (atrest.py, AAD github-app.pem), mode 600, in
+    `~/.fleet`, after proving through an anonymous pipe that openssl signs with the key."""
+    path = CFG.get("github_app") or GITHUB_APP
+    replaced = os.path.exists(path)
+    r = openssl_sign_pem(f"{key}\n", b"fleet-github-app")
+    if not r or r.returncode != 0 or not r.stdout:
+        raise Refusal(400, "openssl cannot sign with that key, so it is not the App's private key. Paste the "
+                           "whole .pem file that GitHub downloaded, from BEGIN to END.")
+    unready = google_key_ready()
+    if unready:
+        raise google_file_refusal(unready)
+    try:
+        sealed_write(path, "github-app.pem", {"app_id": app_id, "key": key}, part=False, prefix=".github-app.")
+    except GoogleKeyError:
+        raise google_file_refusal(refusal_words.words("google_file_key")) from None
+    GITHUB_APP_OPENED["last"] = None
+    log("owner", f"saved the GitHub App {app_id}" + (" in place of the earlier one" if replaced else ""))
+    return {"app": True, "app_id": app_id, "replaced": replaced}
+
+
+def github_app_remove():
+    """The same route with delete: true. The hub then mints no token at all, and every agent keeps its repositories
+    in team.json until the owner puts an App back."""
+    path = CFG.get("github_app") or GITHUB_APP
+    gone = remove_secret_file(path)
+    GITHUB_APP_OPENED["last"] = None
+    log("owner", "removed the GitHub App of the hub" if gone else "had no GitHub App to remove")
+    return {"app": False, "app_id": None, "replaced": gone}
+
+
+def github_app():
+    """(App ID, key file) of the hub's GitHub App, or None before the owner put the file in place."""
+    path = CFG.get("github_app") or GITHUB_APP
+    got, _form = github_app_read(path)
+    return (got[0], path) if got else None
+
+
+def github_jwt(app_id, path):
+    """The App's JSON web token for ten minutes at most (GitHub's limit), signed by openssl with the key file."""
+    def part(data):
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+    got, _form = github_app_read(path)
+    if not got or not got[1]:
+        raise GitHubError("openssl could not sign with the GitHub App key of the hub")
+    t0 = int(time.time())
+    signed = part(json.dumps({"alg": "RS256", "typ": "JWT"}).encode()) + "." + \
+        part(json.dumps({"iat": t0 - 60, "exp": t0 + 540, "iss": int(app_id)}).encode())
+    r = openssl_sign_pem(got[1] + "\n", signed.encode())
+    if not r or r.returncode != 0 or not r.stdout:
+        raise GitHubError("openssl could not sign with the GitHub App key of the hub")
+    return signed + "." + part(r.stdout)
+
+
+def github_call(method, path, jwt, body=None):
+    headers = {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + jwt,
+               "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "founderizer-hub"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request((CFG.get("github_api") or GITHUB_API) + path, method=method, headers=headers,
+                                 data=None if body is None else json.dumps(body).encode())
+    try:
+        with GITHUB_OPENER.open(req, timeout=20) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            message = json.loads(e.read() or b"{}").get("message")
+        except (ValueError, AttributeError):
+            message = None
+        raise GitHubError(f"GitHub answered {e.code}" + (f": {str(message)[:200]}" if message else ""), e.code) from None
+    except (urllib.error.URLError, OSError, ValueError):
+        raise GitHubError("GitHub cannot be reached now") from None
+
+
+def github_hint(access, step, status, names):
+    """What else the agent and its requester read when GitHub refuses one group's token: the one thing to put right.
+    A refused token request for deploy is the App's own permissions, which only the owner can add and accept; every
+    other refusal is still the installation. So nobody reads a bare GitHub error and looks for the cause."""
+    if status not in (403, 404, 422):
+        return ""
+    if access == "deploy" and step == "token":
+        return (f"; {DEPLOY_APP_NOTE}. Until the owner has done that, {', '.join(names)} works at write and not at "
+                f"deploy.")
+    return f"; the GitHub App must be installed on {', '.join(names)}"
+
+
+def github_permissions(access, held):
+    """The permissions of one token at this access, from an installation that holds `held` (its own permissions, as
+    GitHub gives them with the installation): GITHUB_ACCESS of the access, and for read and write also actions: read
+    where the installation holds Actions, so that a session reads the runs of GitHub Actions (10 November 2026), and
+    issues where the installation holds Issues: read at read, write at write and deploy, so that a session reads the
+    issues of its repositories and, from write, opens them and comments on them (12 November 2026), but never more
+    than the installation holds; as the door's tokens do (door.token_permissions). GitHub refuses the whole token (422)
+    when it asks for a permission that the installation does not hold, so elsewhere the token is exactly
+    GITHUB_ACCESS of the access."""
+    asked = dict(GITHUB_ACCESS[access])
+    held = held if isinstance(held, dict) else {}
+    if access in ("read", "write") and held.get("actions") in ("read", "write"):
+        asked["actions"] = "read"
+    if held.get("issues") in ("read", "write"):
+        asked["issues"] = "write" if access != "read" and held["issues"] == "write" else "read"
+    return asked
+
+
+def github_tokens(repos, agent=None):
+    """([{token, expires_at, access, repos}], [{repos, error}]) for an agent's {owner/name: read | write | deploy}: one
+    installation token for each account and access, limited to those repositories and that access. A token lasts
+    one hour (GitHub's rule). A group that GitHub refuses is an error; the other groups still get their tokens.
+
+    The highest access comes first, because the session's GH_TOKEN is the first group's (fleet.py integration_env):
+    a deploy token does everything a write token does and more, so the most capable one is the one that gh and the
+    GitHub tool get, and no repository loses what its own level allows."""
+    if door_conf() is not None:         # DevOps plan C4: a hub with a door asks it, and keeps no key of its own
+        return door_github_tokens(agent, repos)
+    app = github_app()
+    if app is None:
+        raise GitHubError("the hub has no GitHub App yet: the owner puts its file in place first")
+    jwt, groups, installs, tokens, errors = github_jwt(*app), {}, {}, [], []
+    for repo, access in sorted(repos.items()):
+        groups.setdefault((repo.split("/")[0], access), []).append(repo)
+    for (account, access), names in sorted(groups.items(), key=lambda g: (-REPO_ACCESS.index(g[0][1]), g[0][0])):
+        step = "install"
+        try:
+            if account not in installs:     # one installation for each account that the owner installed the App on
+                installs[account] = github_call("GET", f"/repos/{names[0]}/installation", jwt)
+            install = installs[account] if isinstance(installs[account], dict) else {}
+            if isinstance(install.get("id"), bool) or not isinstance(install.get("id"), int):
+                raise GitHubError(f"GitHub gave no installation for {names[0]}")
+            step = "token"
+            got = github_call("POST", f"/app/installations/{install['id']}/access_tokens", jwt,
+                              {"repositories": [n.split("/", 1)[1] for n in names],
+                               "permissions": github_permissions(access, install.get("permissions"))})
+            if not isinstance(got.get("token"), str) or not GITHUB_TOKEN.fullmatch(got["token"]):
+                raise GitHubError("GitHub gave no valid token")
+            tokens.append({"token": got["token"], "expires_at": got.get("expires_at"), "access": access, "repos": names})
+        except GitHubError as e:
+            errors.append({"repos": names, "error": f"{e}{github_hint(access, step, e.status, names)}"})
+    return tokens, errors
+
+
+# What the hub's GitHub App reaches (owner feature integrations): the repositories of each of its installations, read
+# with that installation's own token. A repository grant outside them is marked in GET /ui/team, GET /ui/resources and
+# the receipt of POST /ui/team/repos, with the GitHub page where the owner adds it. An App cannot add a repository to
+# its own installation: GitHub lets only a person do that. So the hub marks the grant and does not refuse it, and an
+# agent's clone no longer fails later with nobody told why (2 November 2026: 32 of 34 new grants were outside the App).
+# A reading counts GITHUB_REACH_FRESH seconds, and an older one starts the next in a thread of its own, so no answer
+# under LOCK waits for GitHub. A read that failed marks nothing.
+GITHUB_REACH_FRESH = 60         # seconds: the owner who added a repository on GitHub sees its mark go within a minute
+GITHUB_REACH_WAIT = 4           # seconds that a repository grant waits for a reading, outside LOCK: the app waits 10
+GITHUB_REACH_PAGES = 30         # pages of 100 repositories that the hub reads of one installation, at most
+GITHUB_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
+GITHUB_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,99}")
+GITHUB_REACH = {"at": None, "reach": None, "reading": False, "error": None}     # error: of the last reading
+GITHUB_REACH_DONE = threading.Condition()
+
+
+def github_reach_read():
+    """What the hub's GitHub App reaches now, from GitHub, every name in lower case: {"pages": {account: the settings
+    page of its installation}, "all": {account whose installation has all its repositories}, "repos": {owner/name},
+    "install": the page that installs the App on another account}. None while the hub has no App. The pages are built
+    here from the account and the installation, never taken from GitHub's answer. A hub that holds no App key and is
+    linked to its door takes the door's reading (door_reach_read)."""
+    app = github_app()
+    if app is None:
+        return door_reach_read()
+    jwt = github_jwt(*app)
+    slug = github_call("GET", "/app", jwt).get("slug")
+    installs = github_call("GET", "/app/installations?per_page=100", jwt)
+    if not isinstance(installs, list):
+        raise GitHubError("GitHub gave no list of the App's installations")
+    reach = {"pages": {}, "all": set(), "repos": set(), "many": set(),
+             "install": f"https://github.com/apps/{slug}/installations/new"
+             if isinstance(slug, str) and GITHUB_SLUG.fullmatch(slug) else None}
+    for one in installs:
+        account = one.get("account") or {}
+        iid, login = one.get("id"), account.get("login")
+        if isinstance(iid, bool) or not isinstance(iid, int) or not isinstance(login, str) or \
+                not GITHUB_LOGIN.fullmatch(login):
+            continue
+        reach["pages"][login.lower()] = (f"https://github.com/organizations/{login}/settings/installations/{iid}"
+                                         if account.get("type") == "Organization" else
+                                         f"https://github.com/settings/installations/{iid}")
+        if one.get("suspended_at"):
+            continue        # it reaches nothing until the owner lets it work again, on that same page
+        if one.get("repository_selection") == "all":
+            reach["all"].add(login.lower())
+            continue
+        token = github_call("POST", f"/app/installations/{iid}/access_tokens", jwt,
+                            {"permissions": {"metadata": "read"}}).get("token")
+        if not isinstance(token, str) or not GITHUB_TOKEN.fullmatch(token):
+            raise GitHubError("GitHub gave no valid token")
+        ids = {}
+        for page in range(1, GITHUB_REACH_PAGES + 1):
+            got = github_call("GET", f"/installation/repositories?per_page=100&page={page}", token)
+            rows = [r for r in got.get("repositories") or [] if isinstance(r, dict)]
+            names = [r.get("full_name") for r in rows]
+            for r in rows:
+                full = r.get("full_name")
+                if isinstance(full, str):
+                    low = full.lower()
+                    reach["repos"].add(low)
+                    if github_repo_id(r.get("id")):
+                        ids[low] = r["id"]
+            if len(names) < 100:
+                break
+        else:
+            reach["all"].add(login.lower())     # more than the hub reads: it marks none of this account's
+            reach["many"].add(login.lower())    # but the pool reaches only those that it read (github_reaches)
+        if ids:
+            reach.setdefault("ids", {}).update(ids)
+            with GITHUB_REPOS_LOCK:
+                GITHUB_REPO_IDS.update(ids)
+    return reach
+
+
+GITHUB_ORG_PAGE = re.compile(r"https://github\.com/organizations/([A-Za-z0-9][A-Za-z0-9-]{0,38})/settings/installations/"
+                             r"[0-9]{1,15}")
+GITHUB_USER_PAGE = re.compile(r"https://github\.com/settings/installations/[0-9]{1,15}")
+GITHUB_INSTALL_PAGE = re.compile(r"https://github\.com/apps/[a-z0-9][a-z0-9-]{0,99}/installations/new")
+GITHUB_FULL_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}")
+
+
+def door_reach_read(conf=None):
+    """github_reach_read for a hub linked to its door, which holds the App key (DevOps plan 13, item 4): the door
+    reads the App's installations, and the hub keeps a page only in one of GitHub's own forms, so the app's marks open
+    GitHub and nothing else. None while the hub has no door. `conf`: the door with the two secrets of a link that the
+    hub does not keep yet (door_mint_check)."""
+    conf = conf or door_conf()
+    if conf is None:
+        return None
+    status, answer = door_call(conf, "GET", "/github/reach", conf["token"])
+    if status != 200 or not isinstance(answer, dict) or not isinstance(answer.get("pages"), dict):
+        raise GitHubError("the door gave no reading of what its App reaches")
+    pages = {}
+    for login, page in answer["pages"].items():
+        org = GITHUB_ORG_PAGE.fullmatch(page) if isinstance(page, str) else None
+        if isinstance(login, str) and GITHUB_LOGIN.fullmatch(login) and (
+                (org and org.group(1).lower() == login.lower()) or (isinstance(page, str) and
+                                                                     GITHUB_USER_PAGE.fullmatch(page))):
+            pages[login.lower()] = page
+    install = answer.get("install")
+    out = {"pages": pages,
+           "all": {a.lower() for a in answer.get("all") or [] if isinstance(a, str) and GITHUB_LOGIN.fullmatch(a)},
+           "repos": {r.lower() for r in answer.get("repos") or [] if isinstance(r, str) and
+                     GITHUB_FULL_NAME.fullmatch(r.lower())},
+           "install": install if isinstance(install, str) and GITHUB_INSTALL_PAGE.fullmatch(install) else None,
+           "owners": {o.lower() for o in answer.get("owners") or [] if isinstance(o, str) and GITHUB_LOGIN.fullmatch(o)},
+           "many": {a.lower() for a in answer.get("many") or [] if isinstance(a, str) and GITHUB_LOGIN.fullmatch(a)},
+           # M2: the repositories that a GitHub App of their own reaches on the door, which stay the owner's to give
+           "own": {r.lower() for r in answer.get("own") or [] if isinstance(r, str) and
+                   GITHUB_FULL_NAME.fullmatch(r.lower())}}
+    ids = {r.lower(): i for r, i in (answer.get("ids") or {}).items()
+           if isinstance(r, str) and GITHUB_FULL_NAME.fullmatch(r.lower()) and github_repo_id(i)} \
+        if isinstance(answer.get("ids"), dict) else {}
+    own_ids = {i for i in answer.get("own_ids") or [] if github_repo_id(i)} \
+        if isinstance(answer.get("own_ids"), list) else set()
+    if ids:
+        out["ids"] = ids
+        with GITHUB_REPOS_LOCK:
+            GITHUB_REPO_IDS.update(ids)
+    if own_ids:
+        out["own_ids"] = own_ids
+    return out
+
+
+# Every repository that the fleet's GitHub Apps reach, for the app's list that gives an agent its repositories (owner
+# feature repo_picker; the owner, 9 November 2026: "ok yes" to that list). Unlike the reading above, it names the
+# repositories of an installation that has all its account's repositories too. Only in the hub's memory.
+GITHUB_REPOS = {"at": 0.0, "list": None, "failed": 0.0, "reading": None, "part": None, "again": 0.0, "told": None}
+GITHUB_REPO_IDS = {}            # {owner/name in lower case: GitHub repository id}, under GITHUB_REPOS_LOCK
+GITHUB_REPOS_LOCK = threading.Lock()
+
+
+def github_repos_read():
+    """({account: {"name": the account as GitHub writes it, "repos": [owner/name in lower case]}}, problems): the
+    repositories of every installation of the hub's own App and of the door's Apps, archived ones and suspended
+    installations left out. A source that cannot be read is a problem, and the other still counts. The product's own
+    repositories are left out too, which no grant gives (vendor_repo_check). An account that has only those is kept
+    with no repositories and "product": the app's list leaves it out (ui_github_repos), and github_repo_known reads it
+    as an account read whole, where a name does not exist (the owner's card N-327)."""
+    import door_targets
+    found, problems, ids = {}, [], {}
+
+    def keep(login, name, repos, whole=False):
+        mine = {r for r in repos if REPO_NAME.fullmatch(r) and r.split("/")[0] == login.lower()}
+        own = {r for r in mine if not door_targets.vendor(r)}
+        entry = found.setdefault(login.lower(), {"name": name, "repos": set(), "product": True})
+        entry["repos"] |= own
+        entry["whole"] = entry.get("whole", False) or whole is True
+        if own or not mine:
+            entry.pop("product", None)
+    app = github_app()
+    installs, jwt = [], None
+    if app is not None:
+        try:
+            jwt = github_jwt(*app)
+            installs = github_call("GET", "/app/installations?per_page=100", jwt)
+            if not isinstance(installs, list):
+                raise GitHubError("GitHub gave no list of the App's installations")
+        except GitHubError as e:
+            problems.append(str(e))
+            installs = []
+    for one in installs:
+        account = (one.get("account") or {}) if isinstance(one, dict) else {}
+        iid, login = one.get("id") if isinstance(one, dict) else None, account.get("login")
+        if isinstance(iid, bool) or not isinstance(iid, int) or not isinstance(login, str) or \
+                not GITHUB_LOGIN.fullmatch(login) or one.get("suspended_at"):
+            continue
+        try:        # one installation that fails stops no other (github_repo_known reads the accounts read whole)
+            token = github_call("POST", f"/app/installations/{iid}/access_tokens", jwt,
+                                {"permissions": {"metadata": "read"}}).get("token")
+            if not isinstance(token, str) or not GITHUB_TOKEN.fullmatch(token):
+                raise GitHubError("GitHub gave no valid token")
+            repos = set()
+            for page in range(1, GITHUB_REACH_PAGES + 1):
+                rows = github_call("GET", f"/installation/repositories?per_page=100&page={page}",
+                                   token).get("repositories")
+                if not isinstance(rows, list):      # no short list: a name after it would read as one that is not
+                    raise GitHubError(f"GitHub gave no list of the repositories of {login}")    # there
+                rows = [r for r in rows if isinstance(r, dict)]
+                for r in rows:
+                    if isinstance(r.get("full_name"), str) and not r.get("archived"):
+                        low = r["full_name"].lower()
+                        repos.add(low)
+                        if github_repo_id(r.get("id")):
+                            ids[low] = r["id"]
+                if len(rows) < 100:
+                    break
+            else:
+                raise GitHubError(f"{login} has more repositories than the hub reads")
+        except GitHubError as e:
+            problems.append(str(e))
+            continue
+        keep(login, login, repos, one.get("repository_selection") == "all")
+    conf = door_conf()
+    if conf is not None:
+        status, answer = door_call(conf, "GET", "/github/repos", conf["token"])
+        if status == 200 and isinstance(answer, dict) and isinstance(answer.get("accounts"), dict):
+            for login, entry in answer["accounts"].items():
+                if isinstance(login, str) and GITHUB_LOGIN.fullmatch(login) and isinstance(entry, dict):
+                    name = entry.get("name")
+                    keep(login, name if isinstance(name, str) and name.lower() == login.lower() else login,
+                         {r.lower() for r in entry.get("repos") or [] if isinstance(r, str)}, entry.get("whole"))
+            if isinstance(answer.get("ids"), dict):
+                for r, i in answer["ids"].items():
+                    if isinstance(r, str) and GITHUB_FULL_NAME.fullmatch(r.lower()) and github_repo_id(i):
+                        ids[r.lower()] = i
+        else:
+            problems.append("the door's code does not list repositories yet" if status == 404 else
+                            "the door gave no list of repositories" + (f": {answer['error']}" if isinstance(answer, dict)
+                                                                      and isinstance(answer.get("error"), str) else ""))
+    if ids:
+        with GITHUB_REPOS_LOCK:
+            GITHUB_REPO_IDS.update(ids)
+    return {a: dict({"name": e["name"], "repos": sorted(e["repos"]), "whole": e.get("whole", False)},
+                    **({"product": True} if e.get("product") else {}))
+            for a, e in sorted(found.items())}, problems
+
+
+def github_repo_list(again=False):
+    """(the newest github_repos_read, its problem in words or None): a reading counts GITHUB_REACH_FRESH seconds, so
+    the list opens at once the second time, unless again. Never under LOCK: it calls GitHub and the door. A reading
+    with a problem is read again next time, and its accounts are kept apart (GITHUB_REPOS "part"), for
+    github_repo_known: a problem in one source does not stop the list of an account that a source read whole."""
+    with GITHUB_REPOS_LOCK:
+        if not again and GITHUB_REPOS["list"] is not None and now() - GITHUB_REPOS["at"] < GITHUB_REACH_FRESH:
+            return GITHUB_REPOS["list"], None
+    try:
+        found, problems = github_repos_read()
+    except (OSError, ValueError, GitHubError) as e:
+        found, problems = {}, [str(e)[:300] or "GitHub did not answer"]
+    if problems:
+        problem = "; ".join(problems)[:300]
+        with GITHUB_REPOS_LOCK:
+            GITHUB_REPOS["part"] = {"at": now(), "list": found, "problem": problem}
+        return found, problem
+    if not found and github_app() is None and door_conf() is None:
+        return {}, "Founderizer holds no GitHub App yet."
+    with GITHUB_REPOS_LOCK:
+        GITHUB_REPOS.update(at=now(), list=found, part=None)
+    return found, None
+
+
+# The line of an account that no App of the door reaches comes again on a count of the hub's readings of what the App
+# reaches (GITHUB_REACH "at"): at most one each GITHUB_REACH_FRESH, and only while a read of the hub asks for one, so
+# the first line again comes after about an hour of them at the least, and the gap stops growing at about 7 days.
+GITHUB_ASK_START = 3600 // GITHUB_REACH_FRESH       # 60 readings
+GITHUB_ASK_MOST = 7 * 86400 // GITHUB_REACH_FRESH   # 10,080 readings
+
+
+def github_app_asks(reach):
+    """DevOps plan 13, item 4 (plan 2.20): an account where agents hold repositories, which no App of the door reaches
+    and which owns none of them, needs a GitHub App of its own, because a private App reaches only the account that
+    made it. The hub tells the manager of each such account, and the manager raises the one Needs-you item whose
+    first option makes it (raise_needs_you github_app). While the account stays so and no such item of it is open, the
+    line comes again, quiet, on the count of the hub's readings of what the App reaches (told_again; the design of 28
+    November 2026, "told again", row 9): only that item holds it (told_acted kind), as a plain card asks for no App.
+    An account that is reached again ends its record, and may be told about again later. Gives the accounts told about
+    now for the first time."""
+    if not reach or door_conf() is None:
+        return []
+    made = set(((TEAM.get("door") or {}).get("github_apps") or {}))
+    held = {}
+    for a in agents().values():
+        for repo in a.get("repos") or {}:
+            held.setdefault(repo.split("/")[0].lower(), []).append(repo)
+    told, writes, again, t0, reading = [], {}, [], now(), GITHUB_REACH["at"]
+    with LOCK:
+        for owner, repos in sorted(held.items()):
+            key = f"github_app_asked:{owner}"
+            # M2: an account whose held repositories each have a GitHub App of their own needs no App of the door
+            # there (the order's row 6: in the gate's organization only its two Apps are installed)
+            own = set(reach.get("own") or ()) | set(repo_apps_kept())
+            if owner in reach["pages"] or owner in reach["all"] or owner in reach.get("owners", set()) or \
+                    owner in made or all(r.lower() in own for r in repos):
+                kv_set(key, None)
+                continue
+            line = (f"[hub] No GitHub App of the door reaches {owner}, where agents hold {len(repos)} repositories, "
+                    f"so they get no token for them. A private App reaches only the account that made it. Raise one "
+                    f"Needs-you item with github_app \"{owner}\": its first option, which the owner presses in "
+                    f"Founderizer on their Mac, makes the App in {owner} with GitHub's own pages, and its key goes to "
+                    f"the door.")
+            before = kv_get(key)
+            if before and told_record(key, "unreached") is None:
+                try:            # a record of before the lines said again holds the time of its tell alone
+                    first = float(before)
+                except ValueError:
+                    first = None
+                if first is not None:
+                    with area("quiet"), transaction():
+                        told_mark(key, "unreached", reading, first, start=GITHUB_ASK_START)
+            if told_record(key, "unreached") is not None:
+                due = told_again(key, "unreached", reading,
+                                 lambda since, owner=owner: told_acted([owner], since, cards=False,
+                                                                       kind=("github_app", owner)),
+                                 t0, writes, start=GITHUB_ASK_START, most=GITHUB_ASK_MOST)
+                if due:
+                    again.append(told_line(due, f'github_app "{owner}"', line, t0))
+                continue
+            with transaction():
+                told_mark(key, "unreached", reading, t0, start=GITHUB_ASK_START)
+                event_rows([(manager_name(), "say", None, line, None)], t0)
+            told.append(owner)
+        told_say(writes, again, t0)
+    return told
+
+
+def github_reach(wait=0):
+    """The newest reading of what the hub's GitHub App reaches (github_reach_read), or None: before the first, while
+    the hub has no App, and after a read that failed. A reading older than GITHUB_REACH_FRESH starts the next one in a
+    thread of its own. wait: the seconds to wait for it, which only a caller outside LOCK may give."""
+    with GITHUB_REACH_DONE:
+        at = GITHUB_REACH["at"]
+        if not GITHUB_REACH["reading"] and (at is None or now() - at >= GITHUB_REACH_FRESH):
+            GITHUB_REACH["reading"] = True
+            threading.Thread(target=github_reach_refresh, name="github-reach", daemon=True).start()
+        if wait:
+            GITHUB_REACH_DONE.wait_for(lambda: not GITHUB_REACH["reading"], wait)
+        return GITHUB_REACH["reach"]
+
+
+def github_reach_refresh():
+    reach, error = None, None
+    try:
+        reach = github_reach_read()
+    except (GitHubError, AttributeError, TypeError) as e:
+        # GitHub did not answer, or gave an answer of another shape: no reading, so no mark. Its error stays for
+        # github_repo_known, which names it, and the hub's log says it once for each reading that fails
+        error = clip(str(e) or type(e).__name__, 200)
+    finally:
+        with GITHUB_REACH_DONE:
+            GITHUB_REACH.update(at=now(), reach=reach, reading=False, error=error)
+            GITHUB_REACH_DONE.notify_all()
+    if error:       # after the end is signalled: log() takes LOCK, which a caller that waits for this read can hold
+        log("hub", f"the reading of what the GitHub App reaches failed: {error}")
+    if reach:
+        with LOCK:
+            if reach.get("own_ids") and door_conf() is not None:
+                repo_apps_keep(repo_ids=reach["own_ids"])
+            github_app_asks(reach)
+
+
+def github_reaches(repo):
+    """Whether the newest reading of what the fleet's GitHub App reaches (github_reach, with no wait) names this
+    repository: by its name, or by its account, whose installation has all of that account's repositories, when the
+    hub's list of the last minute names it (not one of an account with more repositories than the hub reads, "many":
+    only those that it read). The owner
+    gave the fleet that reach on GitHub's own page, so the pool default covers such a repository as one that the
+    fleet holds (the owner's card N-327 of 26 November 2026: a repository that the App reaches and no agent holds
+    still went to the owner). False with no reading: then the owner gives it, as before."""
+    reach = github_reach()
+    if not reach or not isinstance(repo, str) or "/" not in repo:
+        return False
+    account = repo.split("/")[0].lower()
+    if repo.lower() in reach["repos"]:
+        return True
+    if account not in reach["all"] or account in (reach.get("many") or ()):
+        return False
+    # an account whose installation has all of its repositories names none in the reading, so only the hub's list
+    # of the last minute (github_repo_list) says that this one exists: an invented name would get the agent's read
+    # tokens of that account refused at GitHub (the coordinator's validator, P1). No list then: not held
+    return github_listed(repo) is True
+
+
+def github_listed(repo):
+    """Whether the hub's list of the last minute (github_repo_list) names this repository: True or False, or None with
+    no fresh list. It reads memory only, so LOCK may be held."""
+    with GITHUB_REPOS_LOCK:
+        listed = GITHUB_REPOS["list"] if now() - GITHUB_REPOS["at"] < GITHUB_REACH_FRESH else None
+    if listed is None:
+        return None
+    return repo.lower() in ((listed.get(repo.split("/")[0].lower()) or {}).get("repos") or ())
+
+
+def github_repo_list_ahead(wait=None, again=False):
+    """Before a lock: the hub's list of the last minute (github_repo_list), read in a thread of its own that this call
+    waits for at most GITHUB_REACH_WAIT seconds, and that keeps the list when it comes later. One read runs at a time.
+    A read that failed is not tried again for GITHUB_REACH_FRESH seconds, so an outage of GitHub or of the door costs
+    one read a minute, and a press waits no longer than the app does (the coordinator's validator and the Door area's
+    S5); github_repo_known reads such a failure as "failed", not as a read to come. again: read a list of the last
+    minute again (github_repo_ahead)."""
+    with GITHUB_REPOS_LOCK:
+        if not again and GITHUB_REPOS["list"] is not None and now() - GITHUB_REPOS["at"] < GITHUB_REACH_FRESH:
+            return
+        done = GITHUB_REPOS.get("reading")
+        if done is None:
+            if now() - (GITHUB_REPOS.get("failed") or 0.0) < GITHUB_REACH_FRESH:
+                return
+            done = GITHUB_REPOS["reading"] = threading.Event()
+            threading.Thread(target=github_repo_list_refresh, args=(done, again), name="github-repos",
+                             daemon=True).start()
+    done.wait(GITHUB_REACH_WAIT if wait is None else wait)
+
+
+def github_repo_list_refresh(done, again=False):
+    """github_repo_list_ahead's thread: one read, and its failure kept for a minute."""
+    problem = "the read stopped"
+    try:
+        problem = (github_repo_list(again=True) if again else github_repo_list())[1]
+    except Exception as e:      # a failure of any kind is a failed read: the next one comes after a minute
+        problem = f"{type(e).__name__}: {e}"
+    finally:
+        with GITHUB_REPOS_LOCK:
+            GITHUB_REPOS["reading"] = None
+            if problem:
+                GITHUB_REPOS["failed"] = now()
+            tell = bool(problem) and GITHUB_REPOS.get("told") != problem    # once for each new problem
+            GITHUB_REPOS["told"] = problem
+        done.set()
+    if tell:        # after done.set(): log() takes LOCK, which a caller that waits for this read can hold
+        log("hub", f"the list of the repositories that the GitHub Apps reach had a problem: {clip(problem, 200)}")
+
+
+def github_repo_ahead(repo):
+    """github_repos_ahead for one repository."""
+    github_repos_ahead([repo])
+
+
+def github_repos_ahead(repos):
+    """Before LOCK, for a call that names these repositories (grant_access, raise_needs_you, ask_my_requester, a plan
+    of change_team): the App's reading, waiting up to GITHUB_REACH_WAIT for one, and the hub's list too when only the
+    list can decide, for a repository that the reading does not name, of an account whose installation has all of its
+    repositories (github_reaches, team_repo_refusal), which waits at most GITHUB_REACH_WAIT (github_repo_list_ahead).
+    One wait of each for the whole set, so a Give of NEED_GIVE_MOST repositories waits no longer than one of one. A
+    saved list that does not hold a name is read again, at most once a minute. A thread that holds LOCK (the tick's
+    pass of pressed plans, team_plans_retry) waits for neither: it starts the reads for the next pass and goes on with
+    what the hub has (the Needs-you area's validator: else every call and read of the hub stopped for up to 8 s each
+    minute while a pressed plan waited)."""
+    repos = [r for r in repos if isinstance(r, str) and "/" in r]
+    locked = LOCK._is_owned()
+    reach = github_reach(0 if locked else GITHUB_REACH_WAIT) if repos else None
+    if not reach:
+        return
+    listed = [r for r in repos if r.lower() not in reach["repos"] and r.split("/")[0].lower() in reach["all"] and
+              r.split("/")[0].lower() not in (reach.get("many") or ())]
+    if not listed:
+        return
+    github_repo_list_ahead(0 if locked else None)
+    # a saved list that does not hold one is read again, so that a repository made a moment ago counts: at most once
+    # a minute, and never after a read that failed (the throttle of github_repo_list_ahead)
+    if any(github_listed(r) is False for r in listed):
+        with GITHUB_REPOS_LOCK:
+            due = now() - (GITHUB_REPOS.get("again") or 0.0) >= GITHUB_REACH_FRESH
+            if due:
+                GITHUB_REPOS["again"] = now()
+        if due:
+            github_repo_list_ahead(0 if locked else None, again=True)
+
+
+def github_unreached(repos):
+    """{owner/name: the GitHub page where the owner adds it} of each of these repositories that the hub's GitHub App
+    does not reach, from the newest reading (github_reach); {} without one. No page for one of the product's own
+    repositories, an old hold or standing of one: adding it to the App would not make it work (vendor_repo_check)."""
+    import door_targets
+    repos = sorted({r for r in repos if not door_targets.vendor(r)})
+    reach = github_reach() if repos else None
+    if not reach:
+        return {}
+    pages = {repo: reach["pages"].get(repo.split("/")[0]) or reach["install"] for repo in repos
+             if repo not in reach["repos"] and repo.split("/")[0] not in reach["all"]}
+    return {repo: page for repo, page in pages.items() if page}
+
+
+def github_repo_known(repo):
+    """(state, why) of one repository (owner/name in lower case), from the hub's newest readings, which a card's raise
+    and a plan read before LOCK (github_repo_ahead), and a press of Give for the App's reading only. state: "reached"
+    when they name it in what the GitHub App reaches; "missing" when the App reaches every repository of its account
+    (github_reach "all") and the hub's list of them from the last minute (github_listed) does not name it, so it does
+    not exist or is archived; "unreached" when a reading from the last minute does not name it and does not reach its
+    account whole, where the hub cannot tell whether it exists; "no_app" in a fleet with no GitHub App and no door;
+    None while a read that can tell is still to come (no reading yet, a reading older than a minute, a list that is read
+    now with no failed one before it); "failed" when the read ended with a fault, which can last (a file of the hub's
+    own that it cannot read, a reading or a list that failed, more repositories than the hub reads). why says what the
+    hub lacks, in words for the manager. The product's own repositories are not in the list (github_repos_read), so
+    each caller refuses them first."""
+    owner = repo.split("/")[0]
+    try:
+        app = github_app()
+    except GitHubError:
+        return "failed", "it cannot read its GitHub App file now"
+    door = door_conf()
+    if app is None and door is None:
+        if isinstance(TEAM.get("door"), dict) and TEAM["door"].get("address"):
+            return "failed", "it cannot read its door's file now"
+        return "no_app", None
+    reach = github_reach()
+    if not reach:
+        error = None if GITHUB_REACH["reading"] else GITHUB_REACH.get("error")
+        return ("failed", f"its last reading of what its GitHub App reaches failed: {error}") if error else \
+            (None, "it has no reading yet of what its GitHub App reaches")
+    if repo in reach["repos"]:
+        return "reached", None
+    if owner in reach["all"]:
+        if owner in (reach.get("many") or ()):      # more than the hub reads: never "missing"
+            return "failed", f"its GitHub App reaches more repositories of {owner} than it reads"
+        listed = github_listed(repo)            # the list of the last minute, read whole
+        if listed:
+            return "reached", None
+        with GITHUB_REPOS_LOCK:
+            whole, part, reading = GITHUB_REPOS["list"] or {}, GITHUB_REPOS.get("part"), GITHUB_REPOS.get("reading")
+            failed = GITHUB_REPOS.get("failed") or 0.0
+        if listed is False and owner in whole:
+            return "missing", None          # also in an account that holds only the product's own repositories
+        if part:
+            # A problem in one source: an account that a source listed, that source read whole. With one source, a name
+            # that is not in its list does not exist; with two, the other source can hold more of the account.
+            age = now() - part["at"]
+            if age < GITHUB_REACH_FRESH and repo in (part["list"].get(owner) or {}).get("repos", ()):
+                return "reached", None
+            if age < GITHUB_REACH_FRESH and owner in part["list"] and (app is None or door is None):
+                return "missing", None
+            # a read that failed, also while the next one runs (a door that times out: each read is slower than a
+            # call's wait, and none would ever end under LOCK)
+            if age < GITHUB_REACH_FRESH or reading is not None and age < 2 * GITHUB_REACH_FRESH:
+                return "failed", f"its last list of the repositories of {owner} had a problem: {part['problem']}"
+        if now() - failed < GITHUB_REACH_FRESH:     # a read that stopped before it wrote its part
+            return "failed", f"its last read of the list of the repositories of {owner} failed"
+        return None, f"it has no list from the last minute of the repositories of {owner}, all of which its GitHub " \
+                     f"App reaches"
+    at = GITHUB_REACH["at"]
+    if at is None or now() - at >= GITHUB_REACH_FRESH:
+        return None, "its newest reading of what its GitHub App reaches is older than a minute"
+    return "unreached", None
+
+
+def repo_missing_fact(repo):
+    """The words that say that this repository does not exist (github_repo_known "missing"), with no full stop."""
+    return (f"{repo} does not exist: the fleet's GitHub App reaches each repository of {repo.split('/')[0]}, and "
+            f"{repo} is not one of them, or it is archived")
+
+
+def save_repo_reached(body, _waited):
+    """POST /ui/team/repos: save_repo, and in its receipt `unreached`, the page where the owner adds the repository,
+    when the hub's GitHub App does not reach it; for a list of repositories, {owner/name: page} of those it does not
+    reach. The route waited for a reading first, outside LOCK."""
+    result = save_repo(body)
+    many = isinstance(body["repo"], list)
+    pages = github_unreached(body["repo"] if many else [body["repo"]]) if body.get("access") or body.get("level") else {}
+    page = pages if many else pages.get(body["repo"])
+    return dict(result, unreached=page) if page else result
+
+
+# Custom MCP servers (owner feature mcp)
+MCP_FILE = os.path.expanduser("~/.fleet/mcp.json")
+MCP_PENDING = 900               # seconds that a Connect waits for its finish
+MCP_REFRESH = 300               # seconds: an access token with less time left is refreshed first
+MCP_TOKEN_ROWS = 4              # the newest rows of one server's token that stay (mcp_fingerprints)
+MCP_STALE = refusal_words.words("connect_stale")     # the one sentence of Google's Connect too: one code (rule 8)
+MCP_NO_OAUTH = "This MCP server does not use the hub's Connect: its auth is not oauth."
+MCP_UNCONNECTED = "The owner has not connected this MCP server yet."
+MCP_ENDED = "The access of this MCP server ended. Connect it again."
+MCP_PROBE_WAIT = 15             # seconds the hub waits for a machine's answer about a command server's program
+MCP_PROBE_STEP = 0.25           # seconds between two looks for that answer
+MCP_PROBE_MAX = 8               # machines that one check asks; the rest are named as not asked
+MCP_PROBE_WHY = 500             # characters of a machine's reason for a failed install of a package that a check keeps
+MCP_PROBE_FEATURE = "mcp_program"       # the helper step that answers it: an older helper reports it not
+MCP_PACKAGE_FEATURE = "mcp_packages"    # the helper step that installs a package and answers whether it is in place
+MCP_LOOKUP_MOST = 32 << 20      # bytes of a registry's record of one package that the hub reads (POST /ui/mcp/package)
+MCP_LOOKUP_WAIT = 20            # seconds for that read
+NPM_RECORDS = "https://registry.npmjs.org/"
+PYPI_RECORDS = "https://pypi.org/pypi/"
+MCP_REGISTRY = "https://registry.modelcontextprotocol.io/v0/servers"     # the official MCP Registry (POST /ui/mcp/find)
+MCP_FIND_MOST = 20              # servers that one search answers
+MCP_FIND_WORDS = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._@/-]{0,59}")       # what the owner types into Find a server
+# The endings of a name of this machine or of a private network: no remote of Find a server has one (the app holds the
+# same list), and no locked session loads a server there (lifecycle.mcp_remote): one list
+MCP_PRIVATE_HOSTS = lifecycle.LOCAL_NAME_ENDINGS
+MCP_RENEW_SOON = 14 * 86400     # seconds before an access that cannot renew ends, when the manager is told
+MCP_RENEW_EVERY = 600           # seconds between two looks of mcp_renew_sweep
+MCP_DEFINITE_ENDS = ("invalid_grant", "invalid_client", "unauthorized_client")   # a refused refresh that is no outage
+# Only in the hub's memory: each server's access token (with the SHA-256 of the refresh token that it came from), the
+# problem of each server whose refresh the server refused, the pending Connect, and the program checks of
+# POST /ui/mcp/check that wait for a machine's answer. A restart ends them all.
+MCP = {"tokens": {}, "problems": {}, "pending": None, "probes": {}, "kinds": {}}
+MCP_OPENED = {"last": None}
+MCP_LOCK = threading.Lock()
+
+
+def mcp_read_at(path):
+    """(the saved MCP file, problem or None, form): {} before the owner connected a server. Opened without following
+    a link or waiting (owner_file_bytes): a sealed file (R03) opens with its key (sealed_read), and a plain file from
+    before is read as it is until startup or the next write seals it."""
+    raw, fault = owner_file_bytes(path)
+    if raw is None and fault is None:
+        return {}, None, None
+    if fault == "mode":
+        return {}, "the MCP file of the hub must be a regular file of the hub user with mode 600", None
+    if fault is not None:
+        return {}, "the MCP file of the hub cannot be read now", None
+    last = MCP_OPENED["last"]
+    if last is not None and last[0] == path and last[1] == raw:
+        return json.loads(last[2]), None, "sealed"
+    data, problem, form = sealed_read(path, "mcp.json", plain_ok=True, retry_lost=True)
+    if problem == refusal_words.words("google_file_mode"):
+        return {}, "the MCP file of the hub must be a regular file of the hub user with mode 600", None
+    if problem:
+        return {}, f"the MCP file of the hub cannot be read: {problem}", form
+    if not isinstance(data, dict) or not isinstance(data.get("servers", {}), dict):
+        return {}, "the MCP file of the hub cannot be read: it is not a JSON object with servers", None
+    if form == "sealed":
+        MCP_OPENED["last"] = (path, raw, json.dumps(data).encode())
+    return data, None, form
+
+
+def mcp_saved():
+    """(the saved MCP file, problem or None): {} before the owner connected a server. It must be a regular file of the
+    hub user with mode 600. The hub reads it at each use, so a change needs no restart."""
+    return mcp_read_at(CFG.get("mcp_file") or MCP_FILE)[:2]
+
+
+def mcp_connection(saved, name):
+    """The saved connection of one server, or None. A server that gives refresh tokens is kept by its refresh token; a
+    server that gives none (an authorization_code server, such as a CRM with a long access token) is kept by that
+    access token until it ends."""
+    entry = (saved.get("servers") or {}).get(name)
+    return entry if isinstance(entry, dict) and entry.get("token_endpoint") and (
+        entry.get("refresh_token") or entry.get("access_token")) else None
+
+
+def mcp_seal_plain(path=None):
+    """At the hub's start (google_start): a plain MCP file from before R03 is written again sealed."""
+    path = path or CFG.get("mcp_file") or MCP_FILE
+    saved, bad, form = mcp_read_at(path)
+    if bad or form != "plain":
+        return None
+    try:
+        sealed_write(path, "mcp.json", saved, part=False, prefix=".mcp.", extra={"servers": None})
+        MCP_OPENED["last"] = None
+    except OSError as e:
+        log("hub", f"could not seal the MCP file: {e.strerror or e}")
+        return False
+    holder = "central vault" if GOOGLE_OPENED["vault"] is not None else "hub"
+    log("hub", f"sealed the MCP file with the {holder}'s key")
+    return True
+
+
+def mcp_lost(bad):
+    """True strictly when `mcp_saved` refused because the MCP file's sealing key was permanently lost (GOOGLE_LOST),
+    never for a transient vault wait (google_file_key), wrong mode or damaged JSON."""
+    return bool(bad) and bad == f"the MCP file of the hub cannot be read: {GOOGLE_LOST}"
+
+
+def mcp_set_aside():
+    """An MCP file that its key no longer opens (google_file_lost) goes aside under a name of its own beside it, so
+    that a Connect can start a new file."""
+    return set_aside(CFG.get("mcp_file") or MCP_FILE, "the MCP file", lambda: MCP_OPENED.update(last=None),
+                     "this Connect starts a new one")
+
+
+def mcp_store(data):
+    """Write the MCP file sealed (atrest.py, AAD mcp.json): a temporary file and a rename in its folder (mode 700),
+    with mode 600, and any plain inode zeroed."""
+    path = CFG.get("mcp_file") or MCP_FILE
+    sealed_write(path, "mcp.json", data, part=False, prefix=".mcp.", extra={"servers": None})
+    MCP_OPENED["last"] = None
+
+
+def mcp_fingerprints(name, token, client_secret, rotated=False):
+    """At Connect: the salted fingerprints of the token that the hub keeps for this server (its refresh token, or its
+    access token when the server gives no refresh token) and of its client secret, as for a Google account, so that
+    every text check refuses or masks them."""
+    items = []
+    for kind, value in ((f"token {name}", token), (f"client-secret {name}", client_secret)):
+        if not value or len(value) < 8:
+            continue
+        salt = fingerprint_salt(fingerprint_label("mcp", kind))
+        items.append({"kind": kind, "len": len(value), "hash": hashlib.sha256((salt + value).encode()).hexdigest(),
+                      "tag": scan_tag_here(value)})
+    if items:
+        register_fingerprints("mcp", items)
+    if rotated:
+        # A server that rotates its refresh token gives a new one at each refresh, and the one before ends then: only
+        # the newest MCP_TOKEN_ROWS of the server's token stay, so the logins do not grow with each refresh, and each
+        # text is not searched again for every token that the server ever gave. A Connect (no rotation) drops none:
+        # the token before may still be valid at the server.
+        salt = fingerprint_salt(fingerprint_label("mcp", f"token {name}"))
+        q("DELETE FROM secrets WHERE salt=? AND id NOT IN (SELECT id FROM secrets WHERE salt=? ORDER BY id DESC "
+          "LIMIT ?)", (salt, salt, MCP_TOKEN_ROWS))
+
+
+def mcp_why(e):
+    """The server's reason for an McpError, else its text (safe to show: never a token, a secret or a code)."""
+    return e.reason or str(e) or "no answer"
+
+
+def mcp_access(name):
+    """A fresh access token of one connected server: (token, expires_at). The hub refreshes it when less than
+    MCP_REFRESH seconds are left, keeps it in memory only, and never logs it. Refusal: a Refusal with the reason, and
+    the problem shows on the owner's page until a Connect or a working refresh."""
+    if not LOCK._is_owned():
+        google_vault_ask()
+    saved, bad = mcp_saved()
+    if bad:
+        raise Refusal(409, bad)
+    entry = mcp_connection(saved, name)
+    if not entry:
+        raise Refusal(409, MCP_UNCONNECTED)
+    if not entry.get("refresh_token"):      # the access token is the whole connection
+        ends = entry.get("access_expires_at")
+        if not isinstance(ends, (int, float)) or ends - now() <= MCP_REFRESH:
+            with MCP_LOCK:
+                MCP["problems"][name] = MCP_ENDED
+            changed()
+            raise Refusal(409, MCP_ENDED)
+        return entry["access_token"], int(ends)
+    print_name = hashlib.sha256(entry["refresh_token"].encode()).hexdigest()
+    with MCP_LOCK:
+        held = MCP["tokens"].get(name)
+        if held and held["refresh_sha256"] == print_name and held["expires_at"] - now() > MCP_REFRESH:
+            return held["access_token"], held["expires_at"]
+    def taken(field):
+        """Another call's refresh or the owner took the place of this connection while its server answered."""
+        saved, bad = mcp_saved()
+        return not bad and (mcp_connection(saved, name) or {}).get(field) != entry.get(field)
+
+    def address():
+        return ((TEAM.get("mcp") or {}).get(name) or {}).get("url")
+    asked = address()
+
+    def again():
+        """The access of the connection that took the place, never for the address that the caller knows no more."""
+        access = mcp_access(name)
+        if address() != asked:
+            raise Refusal(409, MCP_UNCONNECTED)
+        return access
+    try:
+        got = mcp.refresh(entry["token_endpoint"], entry["client_id"], entry.get("client_secret"),
+                          entry["refresh_token"], resource=entry.get("resource"))
+    except mcp.McpError as e:
+        if taken("refresh_token"):      # the server refused a token that the hub keeps no more: it says nothing of now
+            return again()
+        if e.why == "token_form":       # the hub refused what the server gave, and a new Connect gets the same
+            with MCP_LOCK:
+                MCP["problems"][name] = mcp.TOKEN_FORM_SAYS
+            changed()
+            log("owner", f"the MCP server {name} renewed its access with a token of another form")
+            raise Refusal(502, mcp.TOKEN_FORM_SAYS) from None
+        with MCP_LOCK:
+            MCP["problems"][name] = f"{mcp_why(e)}. Connect this server again."
+            if e.status in (400, 401) and e.reason in MCP_DEFINITE_ENDS:     # not an outage: the access ended
+                MCP.setdefault("ended", {})[name] = True
+        changed()
+        log("owner", f"the MCP server {name} refused the saved access: {mcp_why(e)}")
+        raise Refusal(502, f"the MCP server {name} refused the saved access: {mcp_why(e)}") from None
+    if taken("connected_at"):           # this access is of the account that the owner left
+        return again()
+    if got["refresh_token"] != entry["refresh_token"]:      # a server that rotates its refresh token
+        if not LOCK._is_owned():
+            google_vault_ask()
+        with LOCK:
+            saved, bad = mcp_saved()
+            kept = None if bad else mcp_connection(saved, name)
+            if kept and kept.get("connected_at") == entry.get("connected_at"):
+                servers = dict(saved["servers"])
+                servers[name] = dict(servers[name], refresh_token=got["refresh_token"])
+                try:
+                    mcp_store(dict(saved, servers=servers))
+                except GoogleKeyError as e:
+                    log("hub", f"could not keep the rotated refresh token of {name} in the MCP file "
+                               f"({e.strerror or type(e).__name__})")
+                else:
+                    mcp_fingerprints(name, got["refresh_token"], "", rotated=True)
+                    print_name = hashlib.sha256(got["refresh_token"].encode()).hexdigest()
+    with MCP_LOCK:
+        MCP["tokens"][name] = {"access_token": got["access_token"], "expires_at": got["expires_at"],
+                               "refresh_sha256": print_name}
+        MCP.setdefault("ended", {}).pop(name, None)
+        if MCP["problems"].pop(name, None) is not None:
+            changed()
+    return got["access_token"], got["expires_at"]
+
+
+def mcp_state(team):
+    """The connection of each owner server of team.json, for the catalog of GET /ui/team: connected, when, the scopes,
+    the tools of the last check and the problem of a refused refresh. No token and no secret."""
+    saved, bad = mcp_saved()
+    with MCP_LOCK:
+        problems, ended = dict(MCP["problems"]), dict(MCP.get("ended") or {})
+    state = {}
+    for name, entry in ((team.get("mcp") or {})).items():
+        if (entry or {}).get("auth") != "oauth":
+            continue
+        kept = mcp_connection(saved, name) or {}
+        ends = kept.get("access_expires_at") if not kept.get("refresh_token") else None
+        over = MCP_ENDED if isinstance(ends, (int, float)) and ends - now() <= MCP_REFRESH else None
+        # the renewal's mark keeps an end of this connection across a restart; a read that commits nothing, because
+        # grant_check reaches here (card_dead), and a transaction() may hold it
+        row = read_row("SELECT v FROM kv WHERE k=?", (f"mcp_renew:{name}",))
+        try:
+            mark = json.loads((row["v"] if row else None) or "{}")
+        except ValueError:
+            mark = {}
+        kept_end = isinstance(mark, dict) and mark.get("event") == "ended" and kept and \
+            mark.get("connected_at") == kept.get("connected_at")
+        state[name] = {"connected": bool(kept), "connected_at": kept.get("connected_at"),
+                       "scopes": list(kept.get("scopes") or []), "server": kept.get("server"),
+                       "tools": list(kept.get("tools") or []), "access_ends": ends,
+                       "problem": problems.get(name) or bad or over,
+                       # a definite end (mcp_renew_sweep's): Sign in again helps, which no outage needs
+                       "ended": bool(kept) and bool(ended.get(name) or over or kept_end)}
+    return state
+
+
+def mcp_key_names():
+    """The variable names of the API keys that this fleet holds (owner feature secrets), for a server that needs
+    one: a server whose key is not one of these reaches a session without it."""
+    return {entry["env"] for entry in logins().values()
+            if isinstance(entry, dict) and entry.get("kind") == "api_key" and entry.get("env")}
+
+
+def mcp_probe_candidates(name, agent=None):
+    """Whose machine would run a command server's program: the agent that the owner named, else every worker and
+    lead that has this server in team.json now. The manager gets no MCP server, so it is never one of them. The
+    owner usually checks a server before it saves it, when no agent has it yet: then the app names the agent."""
+    if agent:
+        return [agent]
+    return sorted(n for n, a in agents().items() if a.get("role") in ("worker", "lead")
+                  and name in (a.get("tools") or []))
+
+
+def mcp_probe_waiting(token):
+    """True while one program check still waits for its answer. The hub hands a helper no older one: a check that
+    gave up leaves nothing for a machine to run minutes later."""
+    with MCP_LOCK:
+        probe = MCP["probes"].get(token) if isinstance(token, str) else None
+    return bool(probe) and probe["answer"] is None
+
+
+def mcp_probe_answer(agent, token, found, path, error=None):
+    """One machine's answer (POST /helper/mcp/program/<agent>). False when the hub does not wait for it any more: a
+    check that gave up, an answer that came twice, or another agent's token. error: the machine's reason why the
+    install of a package failed there, or None."""
+    with MCP_LOCK:
+        probe = MCP["probes"].get(token) if isinstance(token, str) else None
+        if not probe or probe["agent"] != agent or probe["answer"] is not None:
+            return False
+        probe["answer"] = {"found": found, "path": path, "error": error}
+        return True
+
+
+def mcp_probe(names, command, package=None):
+    """Ask each of these agents' machines whether it has this program, and wait once for all the answers. Nobody
+    runs the program: the helper resolves the name as a task session does (PATH, then ~/.local/bin) and sends back
+    what it found. A machine that has not checked in, and one whose Fleet is older than this check, are not asked at
+    all, so the hub waits only for a machine that can answer. One row for each agent, in the order given. package:
+    the package of a program server that the helper installs (owner feature mcp_packages); then the helper says
+    whether that package is in place, and why its install failed there (state failed), and a machine whose Fleet
+    cannot install one is not asked."""
+    t0, rows, waiting = now(), [], {}
+
+    def label(agent):
+        machine = (agents().get(agent) or {}).get("machine")
+        return f"{agent} ({machine})" if machine else str(agent)
+
+    def row(agent, state, says, path=None):
+        made = {"agent": agent, "machine": (agents().get(agent) or {}).get("machine"), "state": state,
+                "path": path, "says": f"{label(agent)}: {says}"}
+        rows.append(made)
+        return made
+
+    for agent in names[:MCP_PROBE_MAX]:
+        if not helper_online(agent, t0):
+            row(agent, "not_asked", "not asked, this server has not checked in.")
+        elif MCP_PROBE_FEATURE not in helper_features(agent) or (
+                package is not None and MCP_PACKAGE_FEATURE not in helper_features(agent)):
+            row(agent, "not_asked", "not asked, this server's Founderizer is older than this check.")
+        else:
+            token = secrets.token_urlsafe(16)
+            with MCP_LOCK:
+                MCP["probes"][token] = {"agent": agent, "command": command, "asked": t0, "answer": None}
+            emit(agent, "mcp_program", f"Does this machine have the program {command}?",
+                 extra=dict({"probe": token, "command": command}, **({"package": package} if package else {})))
+            waiting[token] = row(agent, "asked", "asked.")
+    for agent in names[MCP_PROBE_MAX:]:
+        row(agent, "not_asked", f"not asked, one check asks at most {MCP_PROBE_MAX} servers.")
+    asked = list(waiting)
+    deadline = t0 + MCP_PROBE_WAIT
+    while waiting and now() < deadline:
+        time.sleep(MCP_PROBE_STEP)
+        for token in list(waiting):
+            with MCP_LOCK:
+                got = (MCP["probes"].get(token) or {}).get("answer")
+            if not got:
+                continue
+            made = waiting.pop(token)
+            why = got.get("error") if package else None
+            if got["found"]:
+                state, says = "found", f"{command} is at {got['path']}."
+            elif why:       # the next task session does not install it: it says this reason too, as the check does
+                state, says = "failed", f"{command} could not be installed: {why}" + ("" if why.endswith(".") else ".")
+            else:
+                state, says = "missing", (f"{command} is not installed yet: its next task session installs it."
+                                          if package else f"no {command} on its PATH or in ~/.local/bin.")
+            made.update(state=state, path=got["path"], says=f"{label(made['agent'])}: {says}")
+    for made in waiting.values():
+        made.update(state="no_answer",
+                    says=f"{label(made['agent'])}: no answer in {MCP_PROBE_WAIT} seconds.")
+    with MCP_LOCK:
+        for token in asked:
+            MCP["probes"].pop(token, None)
+    return rows
+
+
+def check_mcp_server(name, entry, agent=None, new=False):
+    """Does one MCP server answer? What POST /ui/mcp/check says about the server the owner is about to save, with no
+    change to anything.
+
+    A url server is asked for real: one `initialize` of mcp.check, with this server's saved access token when it is
+    connected. A server that answers 401 or 403 is there and wants credentials, which the hub never types for it, so
+    that is an answer too and `needs` says which one is missing; a server saved as auth "none" that asks for
+    credentials is not. A command server is a program of the agent's own machine, so the hub asks that machine to
+    resolve the name, as a task session does, and nobody runs it: `machines` says what each one answered, and a
+    machine that was not asked is named with the reason. For both kinds the hub names the API keys that the server
+    needs and the fleet does not hold, because that is the other typo that shows only in a session. ValueError (the
+    shape) is the caller's 400. agent: whose machine to ask about a command server, for a server that no agent has
+    yet; it changes nothing for a url server. new: a server that the owner is about to save, which takes the rules
+    of a new write (lifecycle.mcp_server, D33), and the saved token only at the saved server's own address."""
+    made = mcp_server(name, entry, new=new)         # ValueError with the reason
+    field = lifecycle.mcp_expanded(made)
+    if field:           # a saved server of before the rule: no session loads it, so it is not asked
+        raise ValueError(f"the MCP server {name}: {lifecycle.MCP_EXPANDS_SAYS[field]}")
+    needs = [v for v in tool_needs(made) if v != mcp_variable(name)]
+    kind = "url" if "url" in made else "package" if "package" in made else "command"
+    result = {"name": name, "kind": kind, "checked": False, "answers": None,
+              "needs": None, "says": "", "server": None, "version": None, "tools": [], "note": None,
+              "machines": [], "keys": {"needs": needs, "missing": sorted(set(needs) - mcp_key_names())}}
+    if kind in ("command", "package"):
+        package = made.get("package")
+        program = made["command"] if package is None else (package["bin"] or package["name"].rsplit("/", 1)[-1])
+        if package is not None:
+            result["version"] = package["version"]
+        where = mcp_probe(mcp_probe_candidates(name, agent), program, package)
+        answered = [w for w in where if w["state"] in ("found", "missing", "failed")]
+        open_ones = [w for w in where if w["state"] not in ("found", "missing", "failed")]
+        result["machines"] = where
+        said = " ".join(w["says"] for w in where)
+        what = (f"{package['name']} {package['version']} from {package['registry']} is a program that each agent's "
+                f"server installs itself at its first task session with this server, so the hub never runs it"
+                if package else f"{program} is a program of the agent's own server, so the hub never runs it")
+        if not answered:
+            result.update(needs="machine", says=(
+                f"{what}, and no server answered this check. " + (said or f"No agent has {name} yet, so there was "
+                f"no server to ask: give {name} to an agent, or name one.") +
+                " The session's start text says it when the program is not installed."))
+            return result
+        # what a server lacks that its next task session does not bring: a command's program, or a package whose
+        # install failed there (a package that is only missing is installed by that session)
+        short = any(w["state"] == ("failed" if package else "missing") for w in answered)
+        result.update(checked=True, answers=not short, needs="machine" if short or open_ones else None,
+                      says=f"{what}: each server answered for itself and nobody ran it. {said}")
+        return result
+    key = lifecycle.mcp_fleet_key(made)
+    if key:             # a saved server whose key is Fleet's own: no session loads it, so it is not asked
+        raise ValueError(f"the MCP server {name}: {lifecycle.mcp_fleet_key_says(key)}")
+    access, url = None, made["url"]
+    # The saved access token of a connected server goes only to the address that was connected: a check of a new
+    # server under a connected name, at another address, asks without it. Else any caller of the owner's route (an AI
+    # session of the owner's, or a client that steers one) could send the token to an address of its own choice.
+    kept = (TEAM.get("mcp") or {}).get(name)
+    if made["auth"] == "oauth" and (not new or isinstance(kept, dict) and kept.get("url") == url):
+        saved, bad = mcp_saved()
+        if not bad and mcp_connection(saved, name):
+            with contextlib.suppress(Refusal):
+                access = mcp_access(name)[0]
+    local = (" The address is a loopback address, so the hub asked its own server, which is the agent's server "
+             "only when the agent works there." if urllib.parse.urlsplit(url).hostname in ("127.0.0.1", "localhost")
+             else "")
+    # one sentence, in each answer of this check; hub.py names no runtime (test_runtime_table)
+    if any(lifecycle.mcp_expanded(made, runtime) for runtime in lifecycle.MCP_LOOSE_RUNTIMES):
+        local += (" A Grok or OpenCode agent does not load it: its address holds a $ before a letter, which those "
+                  "programs may replace with a variable of the session.")
+    try:
+        about = mcp.check(url, access)
+    except mcp.McpError as e:
+        result["checked"] = True
+        moved = made["auth"] == "oauth" and isinstance(kept, dict) and kept.get("url") != url and \
+            mcp_connection(mcp_saved()[0], name) is not None
+        if e.status in (401, 403) and moved:        # a new address under a connected name: the token stayed home
+            result.update(answers=True, needs="connect", says=(
+                f"{url} answers and asks for a sign-in. The saved sign-in of {name} goes only to {kept.get('url')}: "
+                f"save the new address, then Connect again."))
+        elif e.status in (401, 403) and made["auth"] == "oauth" and not access:
+            has_oauth = None
+            try:
+                mcp.discover(url, site=mcp_site())
+                has_oauth = True
+            except mcp.McpError as de:
+                if de.why == "no_oauth":
+                    has_oauth = False
+            result.update(answers=True, needs="connect", oauth=has_oauth,
+                          says=f"{url} answers and asks for a sign-in: Connect it.")
+        elif e.status in (401, 403) and made["auth"] == "oauth":
+            result.update(answers=False, needs="connect",
+                          says=f"{url} refused the access that the hub has saved: Connect this server again.")
+        elif e.status in (401, 403) and made["auth"] == "key":
+            result.update(answers=True, needs="key", says=(
+                f"{url} answers and asks for its key. The hub never has it: the agent sends {made['bearer']} from "
+                f"its own session, so what the key opens is not checked here."))
+        elif e.status in (401, 403):
+            result.update(answers=False, says=(
+                f"{url} asks for credentials, and this server is saved with auth \"none\": give it \"oauth\" or a "
+                f"key."))
+        else:
+            result.update(answers=False, says=f"{url} did not answer as an MCP server: {mcp_why(e)}")
+        result["says"] += local
+        return result
+    told = f" It calls itself {about['server']}." if about["server"] else ""
+    keyless = (f" It answered without a key, so {made['bearer']} itself is not checked."
+               if made["auth"] == "key" else "")
+    result.update(checked=True, answers=True, server=about["server"], version=about["version"],
+                  tools=about["tools"], note=about["note"],
+                  says=f"{url} answers as an MCP server with {len(about['tools'])} tool(s).{told}{keyless}"
+                       + (f" It listed no tools: {about['note']}" if about["note"] else "") + local)
+    return result
+
+
+def mcp_package_day(today=None):
+    """The newest as_of that an owner's write may give a package now: PACKAGE_DAYS before today, in UTC."""
+    day = today or datetime.datetime.now(datetime.timezone.utc).date()
+    return (day - datetime.timedelta(days=lifecycle.PACKAGE_DAYS)).isoformat()
+
+
+def mcp_package_age(made, today=None):
+    """ValueError when the package of this checked server (mcp_server) takes the registry as of a day less than
+    PACKAGE_DAYS ago: the owner's rule that Fleet installs no package newer than that. The helper checks it again by
+    its own clock before an install."""
+    package = made.get("package")
+    if package and package["as_of"] > mcp_package_day(today):
+        raise ValueError(f"the MCP server's package {package['name']} is taken as of {package['as_of']}, less than "
+                         f"{lifecycle.PACKAGE_DAYS} days ago: use {mcp_package_day(today)} or an earlier day")
+
+
+def mcp_package_soon(made, today=None):
+    """ValueError for a package whose as_of is a day after today (UTC), for every write of team.json (validate_team).
+    The 7-day window itself is checked at the owner's write and by the helper before an install, so a clock that
+    steps back blocks no write of an entry that was right."""
+    package = made.get("package")
+    day = today or datetime.datetime.now(datetime.timezone.utc).date()
+    if package and package["as_of"] > day.isoformat():
+        raise ValueError(f"the MCP server's package {package['name']} is taken as of {package['as_of']}, a day that "
+                         f"has not come")
+
+
+def mcp_prerelease(registry, version):
+    """True for a version that its registry marks as a test release: npm's 1.2.3-beta.1, PyPI's 1.2rc1 or 1.2.dev3."""
+    return "-" in version if registry == "npm" else bool(re.search(r"[A-Za-z]", version.split("+")[0].replace(
+        "post", "")))
+
+
+def mcp_version_key(version):
+    """A sort key of a version by its numbers, which is enough to find the newest of a registry's releases."""
+    return [int(x) for x in re.findall(r"[0-9]+", re.split(r"[-+]", version)[0])[:6]]
+
+
+def mcp_lookup_open(request, timeout):
+    """One read of a registry's record for mcp_package_lookup (a seam for the tests)."""
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+def mcp_package_lookup(registry, name, version=None, today=None, fetch=None):
+    """What POST /ui/mcp/package answers: the version of a package that Fleet may install now, and the day as of which
+    every dependency is taken (the owner's rule: nothing newer than PACKAGE_DAYS). With a version: that version, when it
+    was published before that day. Without one: the newest release that was, not a test release. The hub reads the
+    registry's own record (npm's registry, PyPI's JSON API), at most MCP_LOOKUP_MOST bytes. ValueError (Coded): no
+    such package or version, or only newer ones; Refusal 502 with its code: the registry did not answer (rule 8 of
+    COORDINATION.md)."""
+    as_of = mcp_package_day(today)
+    lifecycle.mcp_package("package", {"registry": registry, "name": name, "version": version or "0", "as_of": as_of})
+    if registry == "npm":
+        url = NPM_RECORDS + urllib.parse.quote(name, safe="@")
+    else:
+        url = PYPI_RECORDS + re.sub(r"[-_.]+", "-", name).lower() + "/json"
+    try:
+        with (fetch or mcp_lookup_open)(urllib.request.Request(
+                url, headers={"User-Agent": mcp.AGENT, "Accept": "application/json"}), timeout=MCP_LOOKUP_WAIT) as r:
+            raw = r.read(MCP_LOOKUP_MOST + 1)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise refusal_words.Coded("package_unknown", registry=registry, name=name) from None
+        raise Refusal(502, code="package_unread", names={"registry": registry, "name": name,
+                                                         "http_status": e.code}) from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException):
+        raise Refusal(502, code="package_registry_away", names={"registry": registry}) from None
+    if len(raw) > MCP_LOOKUP_MOST:
+        raise Refusal(502, code="package_record_large", names={"name": name, "registry": registry,
+                                                               "megabytes": MCP_LOOKUP_MOST >> 20})
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        record = None
+    if not isinstance(record, dict):
+        raise Refusal(502, code="package_no_record", names={"registry": registry, "name": name})
+    published, bins = {}, {}
+    if registry == "npm":
+        times, versions = record.get("time") or {}, record.get("versions") or {}
+        for v, made in versions.items() if isinstance(versions, dict) else ():
+            if isinstance(v, str) and isinstance(times.get(v), str) and lifecycle.PACKAGE_VERSION.fullmatch(v):
+                published[v] = times[v][:19]
+                given = made.get("bin") if isinstance(made, dict) else None
+                bins[v] = sorted([name.rsplit("/", 1)[-1]] if isinstance(given, str) else
+                                 [k for k in given if isinstance(k, str)] if isinstance(given, dict) else [])
+    else:
+        for v, files in (record.get("releases") or {}).items():
+            times = [f.get("upload_time_iso_8601") for f in files or [] if isinstance(f, dict) and not f.get("yanked")]
+            times = [x for x in times if isinstance(x, str)]
+            if isinstance(v, str) and times and lifecycle.PACKAGE_VERSION.fullmatch(v):
+                published[v] = min(times)[:19]
+    old_enough = {v: at for v, at in published.items() if at < as_of + "T00:00:00"}
+    if version:
+        if version not in published:
+            raise refusal_words.Coded("package_no_version", registry=registry, version=version, name=name)
+        if version not in old_enough:
+            ready = [v for v in old_enough if not mcp_prerelease(registry, v)]
+            newest = max(ready, key=mcp_version_key) if ready else None
+            if newest:
+                raise refusal_words.Coded("package_too_new_older", name=name, version=version,
+                                          day=published[version][:10], days=lifecycle.PACKAGE_DAYS, newest=newest)
+            raise refusal_words.Coded("package_too_new", name=name, version=version, day=published[version][:10],
+                                      days=lifecycle.PACKAGE_DAYS)
+        chosen = version
+    else:
+        ready = [v for v in old_enough if not mcp_prerelease(registry, v)]
+        if not ready:
+            raise refusal_words.Coded("package_none_old", name=name, days=lifecycle.PACKAGE_DAYS)
+        chosen = max(ready, key=mcp_version_key)
+    releases = [v for v in published if not mcp_prerelease(registry, v)]
+    newest = max(releases, key=mcp_version_key) if releases else chosen
+    return {"registry": registry, "name": name, "version": chosen, "as_of": as_of,
+            "published": published[chosen][:10], "newest": newest, "bins": bins.get(chosen, [])}
+
+
+def mcp_registry_publisher(record):
+    """Who publishes a server of the MCP Registry, from the namespace of its name, which the registry checks when a
+    server is published (com.acme/x is acme.com; io.github.acme/x is github.com/acme). Its site and repository are
+    the publisher's own words, so they say nothing here."""
+    space = str(record.get("name") or "").split("/")[0].split(".")
+    if space[:2] == ["io", "github"] and len(space) > 2:
+        return "github.com/" + space[2][:40]
+    return ".".join(reversed(space))[:60]
+
+
+def mcp_registry_words(value, most):
+    """One line of a registry record's own words for the owner's page: no control or format character (no
+    right-to-left mark can turn a title around), white space as single spaces, at most `most` characters."""
+    text = "".join(" " if unicodedata.category(c) == "Cc" else c for c in str(value or "")
+                   if unicodedata.category(c) not in ("Cf", "Co", "Cs"))
+    return " ".join(text.split())[:most]
+
+
+def mcp_registry_remote(remote):
+    """True for a remote of a registry record that Fleet can reach: streamable HTTP at https with a public DNS name
+    (mcp_public_name: no address in any form, no name of this machine or of a private network), whose only required
+    or secret header is Authorization. A record is anybody's words, so the hub takes no address of its own network
+    from one; a public name that resolves to such an address is still possible, and TLS's name check limits it."""
+    if not isinstance(remote, dict) or remote.get("type") != "streamable-http":
+        return False
+    url = remote.get("url")
+    if lifecycle.mcp_expands(url):      # an address that a session would replace: the form's Add refuses it
+        return False
+    host = urllib.parse.urlsplit(url).hostname if isinstance(url, str) and lifecycle.mcp_address(url) else None
+    if not host or urllib.parse.urlsplit(url).scheme != "https" or not mcp_public_name(host):
+        return False
+    headers = remote.get("headers") or []
+    return isinstance(headers, list) and all(
+        isinstance(h, dict) and (str(h.get("name")).lower() == "authorization" or not (h.get("isSecret") or
+                                                                                         h.get("isRequired")))
+        for h in headers)
+
+
+def mcp_public_name(host):
+    """True for a host name of the public DNS: with a dot, no address in any form (dotted, hexadecimal, octal or IPv6,
+    which a resolver takes as an address), not localhost, and no private ending (MCP_PRIVATE_HOSTS), after a trailing
+    dot. A name can still resolve to a private address; TLS's name check is what limits that."""
+    import ipaddress
+    name = host.strip("[]").rstrip(".").lower()
+    if not name.isascii():              # a full-width or other form that a resolver turns into ASCII: check that form
+        try:
+            name = name.encode("idna").decode("ascii").rstrip(".").lower()
+        except UnicodeError:
+            return False
+    try:
+        ipaddress.ip_address(name)
+        return False
+    except ValueError:
+        pass
+    labels = name.split(".")
+    if len(labels) < 2 or name == "localhost" or name.endswith(MCP_PRIVATE_HOSTS) or \
+            all(re.fullmatch(r"(?:0x[0-9a-f]*|[0-9]+)", label) for label in labels):
+        return False
+    return True
+
+
+def mcp_registry_server(record):
+    """One server of the MCP Registry as Find a server shows it and as the form takes it, or None for one that Fleet
+    cannot run: a remote server that mcp_registry_remote takes (auth key when it has a secret Authorization header,
+    else oauth), or a program of npm or PyPI over stdio that needs no argument of its own. A program's environment
+    variables are its settings, and those that the record marks secret, or that have a secret's name
+    (lifecycle.secret_name), are its keys. A record that does not have this shape is no server."""
+    if not isinstance(record, dict) or not isinstance(record.get("name"), str):
+        return None
+    title = mcp_registry_words(record.get("title") or record["name"].rsplit("/", 1)[-1], 60)
+    about = {"id": record["name"][:200], "title": title or mcp_registry_words(record["name"], 60),
+             "publisher": mcp_registry_publisher(record),
+             "description": mcp_registry_words(record.get("description"), 200),
+             "version": mcp_registry_words(record.get("version"), 40)}
+    for remote in record.get("remotes") or []:
+        if mcp_registry_remote(remote):
+            secret = any(isinstance(h, dict) and h.get("isSecret") for h in remote.get("headers") or [])
+            return dict(about, kind="remote", url=remote["url"], auth="key" if secret else "oauth", package=None,
+                        settings=[], keys=[], args=[])
+    for package in record.get("packages") or []:
+        if not isinstance(package, dict) or package.get("registryType") not in lifecycle.MCP_REGISTRIES or \
+                not isinstance(package.get("transport") or {}, dict) or \
+                (package.get("transport") or {}).get("type", "stdio") != "stdio":
+            continue
+        arguments = [a for a in package.get("packageArguments") or [] if isinstance(a, dict) and a.get("isRequired")]
+        if any(not isinstance(a.get("value"), str) or not a["value"] for a in arguments):
+            continue                    # it needs an argument of its own, which the form does not ask for
+        fixed = [w for a in arguments for w in ([a["name"], a["value"]] if a.get("type") == "named" and
+                                                isinstance(a.get("name"), str) else [a["value"]])]
+        if not all(lifecycle.plain_value(w, lifecycle.MCP_ARG_MOST) and w for w in fixed) or \
+                len(fixed) > lifecycle.MCP_ARGS_MOST:
+            continue
+        name, version = package.get("identifier"), package.get("version")
+        try:
+            lifecycle.mcp_package("found", {"registry": package["registryType"], "name": name,
+                                            "version": version if isinstance(version, str) else "0",
+                                            "as_of": "2026-01-01"})
+        except ValueError:
+            continue
+        settings, keys = [], []
+        for variable in package.get("environmentVariables") or []:
+            own = variable.get("name") if isinstance(variable, dict) else None
+            if not lifecycle.setting_name(own):
+                continue
+            row = {"name": own, "description": mcp_registry_words(variable.get("description"), 200),
+                   "required": variable.get("isRequired") is True}
+            if variable.get("isSecret") is True or lifecycle.secret_name(own):
+                keys.append(row)
+            else:
+                default = variable.get("default")
+                settings.append(dict(row, default=default if lifecycle.plain_value(default, lifecycle.MCP_SETTING_MOST)
+                                     else None))
+        return dict(about, kind="program", url=None, auth="none", settings=settings[:16], keys=keys[:8], args=fixed,
+                    package={"registry": package["registryType"], "name": name,
+                             "version": version if isinstance(version, str) and
+                             lifecycle.PACKAGE_VERSION.fullmatch(version) else None})
+    return None
+
+
+def mcp_registry_find(words, fetch=None):
+    """What POST /ui/mcp/find answers: the servers of the official MCP Registry whose name has these words, in their
+    newest version, as mcp_registry_server makes them, at most MCP_FIND_MOST. The registry is a list that anybody can
+    publish to: the result names who publishes each server, and the owner decides. A record that breaks the reading is
+    left out, and the search goes on. Refusal 502 with its code: the registry did not answer."""
+    query = urllib.parse.urlencode({"search": words, "limit": 50, "version": "latest"})
+    try:
+        with (fetch or mcp_lookup_open)(urllib.request.Request(
+                f"{MCP_REGISTRY}?{query}", headers={"User-Agent": mcp.AGENT, "Accept": "application/json"}),
+                timeout=MCP_LOOKUP_WAIT) as r:
+            raw = r.read(MCP_LOOKUP_MOST + 1)
+    except (urllib.error.URLError, OSError, http.client.HTTPException):
+        raise Refusal(502, code="mcp_registry_away") from None
+    try:
+        answer = json.loads(raw) if len(raw) <= MCP_LOOKUP_MOST else None
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict) or not isinstance(answer.get("servers"), list):
+        raise Refusal(502, code="mcp_registry_no_list")
+    found, seen = [], set()
+    for item in answer["servers"]:
+        try:
+            made = mcp_registry_server(item.get("server") if isinstance(item, dict) else None)
+        except (ValueError, TypeError, AttributeError, KeyError):
+            made = None
+        if made and made["id"] not in seen:
+            seen.add(made["id"])
+            found.append(made)
+    return {"servers": found[:MCP_FIND_MOST], "more": len(found) > MCP_FIND_MOST}
+
+
+def mcp_renew_sweep(t0):
+    """The owner's "Row and Needs you" (15 November 2026): the fleet manager hears once when the access of an owner
+    server with Connect ended (the server refused the saved access for good: invalid_grant, invalid_client or
+    unauthorized_client, or an access token that cannot renew ran out), and once when such an access ends within
+    MCP_RENEW_SOON, so that it asks the owner on Needs you to sign in again in Settings, Apps. An outage is no end.
+    The message has fixed words and the server's title only: a server's own error text never reaches the manager.
+    Each mark keeps the connection it is about (connected_at), so the same end is told once also after a restart of
+    the hub, and a new Connect clears it; the mark of a server that is gone goes too. At most every MCP_RENEW_EVERY
+    seconds, and nothing at all in a fleet without a server with Connect."""
+    servers = {n: e for n, e in (TEAM.get("mcp") or {}).items() if isinstance(e, dict) and e.get("auth") == "oauth"}
+    # a server that no session loads (lifecycle.mcp_expanded) asks for no sign-in
+    servers = {n: e for n, e in servers.items() if not lifecycle.mcp_expanded(e)}
+    marks = {r["k"][len("mcp_renew:"):]: r["k"] for r in q("SELECT k FROM kv WHERE k >= ? AND k < ?",
+                                                           kv_range("mcp_renew:"))}
+    if not servers and not marks:
+        return
+    if t0 - float(kv_get("mcp_renew_at", 0) or 0) < MCP_RENEW_EVERY:
+        return
+    with area("quiet"):
+        kv_set("mcp_renew_at", t0)
+    state = mcp_state(TEAM) if servers else {}
+    with MCP_LOCK:
+        ended = dict(MCP.get("ended") or {})
+    for name in sorted(set(marks) - set(state)):
+        with area("quiet"):
+            kv_set(marks[name], None)
+    for name, entry in sorted((n, e) for n, e in state.items() if n in servers):
+        title = (servers.get(name) or {}).get("title") or name
+        ends, since = entry.get("access_ends"), entry.get("connected_at")
+        try:
+            mark = json.loads(kv_get(f"mcp_renew:{name}") or "{}")
+        except ValueError:
+            mark = {}
+        mark = mark if isinstance(mark, dict) else {}
+        if entry.get("connected") and (ended.get(name) or entry.get("problem") == MCP_ENDED):
+            event, words = "ended", "ended: the server does not take the saved access any more"
+        elif entry.get("connected") and isinstance(ends, (int, float)) and ends - t0 <= MCP_RENEW_SOON:
+            event, words = f"soon:{int(ends)}", (f"ends on {time.strftime('%d %B %Y', time.gmtime(ends))}, and this "
+                                                 f"server gives no renewal")
+        else:
+            if mark and mark.get("connected_at") != since:       # a new Connect: its next end is told again
+                with area("quiet"):
+                    kv_set(f"mcp_renew:{name}", None)
+            continue
+        if mark.get("connected_at") == since and mark.get("event") in (event, "ended"):
+            continue                    # told already; an end is not told again as "soon" for the same connection
+        text = (f"[hub] The access of the MCP server {title} ({name}) {words}. Ask the owner on Needs you to sign in "
+                f"again: Settings, Apps, MCP servers, Sign in again on its row. Agents get no token of it until then.")
+        with transaction():             # the mark and the message together: a crash loses neither alone
+            event_rows([(manager_name(), "say", None, text, None)], t0)
+            DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                       (f"mcp_renew:{name}", json.dumps({"event": event, "connected_at": since}, sort_keys=True)))
+
+
+def mcp_forget(name):
+    """The owner ended this server's connection: what the hub holds of it in memory goes, and a sign-in that its server
+    still answers writes nothing (ui_mcp_finish)."""
+    with MCP_LOCK:
+        for part in ("tokens", "ended", "kinds", "finishing"):
+            MCP.setdefault(part, {}).pop(name, None)
+        if MCP["problems"].pop(name, None) is not None:
+            changed()
+
+
+def save_mcp(body, _vault=None):
+    """One owner change of team.json "mcp": a new server, a changed one, or a delete, which also takes the server from
+    every agent that had it. A delete, and a change of a server's url or auth, end the owner's connection of it."""
+    name, entry, deleting = body["name"], body.get("server"), body.get("delete") is True
+    was = []            # the server's entry in team.json before this write, or None
+
+    def change(team):
+        servers = dict(team.get("mcp") or {})
+        was[:] = [servers.get(name)]
+        if deleting:
+            if name not in servers:
+                raise Refusal(404, f"no MCP server {name}")
+            del servers[name]
+        elif servers.get(name) == entry:
+            return False
+        else:
+            servers[name] = entry
+        old = was[0] if isinstance(was[0], dict) else None
+        moved = not deleting and old is not None and any(old.get(k) != (entry or {}).get(k) for k in ("url", "auth"))
+        if (deleting or moved) and (old or {}).get("auth") == "oauth":
+            saved_before, bad_before = mcp_saved()
+            if bad_before:
+                raise Refusal(409, bad_before)
+            if name in (saved_before.get("servers") or {}):
+                unready = google_key_ready()
+                if unready:
+                    raise google_file_refusal(unready)
+        changed = False
+        for agent in team["agents"].values():           # a deleted server reaches no session any more
+            tools = [x for x in agent.get("tools") or [] if x != name or not deleting]
+            if tools != list(agent.get("tools") or []):
+                changed = True
+                if tools:
+                    agent["tools"] = tools
+                else:
+                    agent.pop("tools", None)
+        if servers:
+            team["mcp"] = dict(sorted(servers.items()))
+        else:
+            team.pop("mcp", None)
+        return True
+    what = f"removed the MCP server {name}" if deleting else f"added or changed the MCP server {name}"
+    result = save_integration(body["base_sha256"], change, f"Owner {what}")
+    if result["changed"]:
+        # a new server says the next step once; one that signs in (oauth) says it at its Connect, after this save. The
+        # app saves a found server with oauth first, and again with none when the server has no Connect (no_oauth),
+        # so a server that leaves oauth with no connection says it too
+        old = was[0] if was and isinstance(was[0], dict) else None
+        first = not deleting and (entry or {}).get("auth", "none") != "oauth" and (
+            old is None or old.get("auth") == "oauth" and mcp_connection(mcp_saved()[0], name) is None)
+        # The owner's connection keeps no use when its server is gone, and is no longer this server's when its address
+        # or its sign-in changed: else the next check (check_mcp_server) and each task session (helper_mcp) would send
+        # the saved token to the new address. A Connect at the new address is a new one (ui_mcp_finish refuses a
+        # Connect whose address changed while it ran).
+        moved = not deleting and old is not None and any(old.get(k) != (entry or {}).get(k) for k in ("url", "auth"))
+        if deleting or moved:
+            with LOCK:          # a Connect's finish and a rotated token write this file too
+                saved, bad = mcp_saved()
+                if not bad and name in (saved.get("servers") or {}):
+                    try:
+                        mcp_store(dict(saved, servers={k: v for k, v in saved["servers"].items() if k != name}))
+                    except GoogleKeyError:
+                        raise google_file_refusal(refusal_words.words("google_file_key")) from None
+                mcp_forget(name)
+        emit(manager_name(), "say", f"[hub] The owner {what}. An agent gets it in its next task session." +
+             (team_no_holder_for(f"tool:{name}") if first else ""))
+    return dict(result, name=name, deleted=deleting, server=None if deleting else entry)
+
+
+def save_integration(base, change, message, by="owner", left=()):
+    """One owner change of the agents' repos or tools: change(team) edits team.json at the hub revision and says
+    whether anything changed. Checked, committed through the hub and applied at once: each next task session of an
+    agent gets it from the hub at its start. base None: the revision that the hub has now, for a write that changes one
+    entry and can never undo another one (the manager's grant_access). by: who the hub logs it under. left: the chat
+    app account IDs that change() takes out of the fleet, read after it ran (apply_team)."""
+    rev = kit_revision(fresh=True)
+    team, current, _ = team_view(rev)
+    if base is not None and base != current:
+        raise Conflict(code="team_changed", sha256=current)
+    if not change(team):
+        return {"revision": rev, "sha256": current, "changed": False}
+    try:
+        validate_team(team)
+    except ValueError as e:
+        raise Refusal(400, str(e)) from None
+    data = (json.dumps(team, indent=2) + "\n").encode()
+    # an agent's or the owner's why is in the message (door_hold, door_gitops, door_rollout): no control character
+    message = CONTROL.sub(" ", message)
+    commit = commit_kit_file("team.json", data, message)
+    apply_team(team, left=left)
+    log(by, f"{message} in {commit[:12]}")
+    return {"revision": commit, "sha256": hashlib.sha256(data).hexdigest(), "changed": True}
+
+
+def integrations_view(team, lines):
+    """GET /ui/team (owner features integrations and google): each line's repos, tools and Google levels at this
+    revision, the tool catalog, whether the hub has its GitHub App file, and the Google connection."""
+    for line in lines:
+        a = team["agents"].get(line["agent"]) or {}
+        line.update(repos=dict(a.get("repos") or {}), tools=list(a.get("tools") or []), google=dict(a.get("google") or {}))
+    try:
+        found = github_app()
+        app, app_id, problem = found is not None, found[0] if found else None, None
+    except GitHubError as e:
+        app, app_id, problem = False, None, str(e)
+    door = door_conf() is not None      # DevOps plan 13, item 4: the door mints every token, with the same App
+    app, app_id = app or door, app_id or (door_app_id() if door else None) or \
+        next(iter(sorted(((team.get("door") or {}).get("github_apps") or {}).items())), (None, None))[1]
+    state = mcp_state(team)
+    tools = {name: dict({k: v for k, v in tool.items()
+                         if k in ("title", "command", "args", "url", "runtimes", "custom", "auth") or
+                         tool.get("custom") and k in ("package", "settings", "env")},
+                        needs=tool_needs(tool), **state.get(name, {}))
+             for name, tool in tool_catalog(team).items()}
+    unreached = github_unreached(r for line in lines for r in line["repos"]) if app else {}
+    # plan 13, item 4: the GitHub App rows show their form while the item that asks for the App's new key is open
+    renew = door_renewal() or {}
+    renew = door and renew.get("step") == "ask" and q1("SELECT 1 FROM needs WHERE github_key=? AND answer IS NULL",
+                                                       (renew.get("owner"),)) is not None
+    return {"tools": tools, "github": {"app": app, "app_id": app_id, "problem": problem, "unreached": unreached,
+                                       "door": door, "renew": renew},
+            "google": google_view(team)}
+
+
+def known_agents(team, names):
+    unknown = sorted(set(names) - set(team["agents"]))
+    if unknown:
+        raise Refusal(400, "no such agent: " + ", ".join(unknown))
+
+
+def vendor_repo_check(team, names, levels):
+    """POST /ui/team/repos: refused (400, repo_vendor) when the change gives an agent of `levels` ({agent: level, or
+    None for a take-back}) one of the product's own repositories of `names` at a level that it does not hold now. The
+    door refuses them in every fleet (door_targets.vendor), so such a grant would be taken and never work: the agent's
+    clone fails. A take-back passes, and so does a hold that stays as it is, so a grant from before (validate_team
+    keeps it) leaves by a write that names the other agents as they are, as the owner MCP's grant_access sends one."""
+    import door_targets
+    for one in names:
+        if door_targets.vendor(one) and any(
+                level and ((team["agents"][name].get("repos") or {}).get(one) != level)
+                for name, level in levels.items()):
+            raise Refusal(400, code="repo_vendor", names={"repo": one})
+
+
+def save_repo(body):
+    """Who may use one GitHub repository, and how: {agent: read | write | deploy}. An agent that is not named loses
+    it; {} removes the repository from every agent. repo may be a list: each of them gets this access, in one change.
+    With agent and level instead of access (owner feature repo_picker), only that agent's access to each repository
+    changes, and level null takes them away from it: the other agents keep theirs."""
+    if "agent" in body:
+        return save_agent_repos(body)
+    repo, access = body["repo"], body["access"]
+    names = repo if isinstance(repo, list) else [repo]
+
+    def change(team):
+        known_agents(team, access)
+        vendor_repo_check(team, names, access)
+        changed = False
+        for name, a in team["agents"].items():
+            repos = dict(a.get("repos") or {})
+            before = dict(repos)
+            for one in names:
+                repos.pop(one, None)
+                if name in access:
+                    repos[one] = access[name]
+            if repos != before:
+                changed = True
+                if repos:
+                    a["repos"] = dict(sorted(repos.items()))
+                else:
+                    a.pop("repos", None)
+        return changed
+    what = f"{len(names)} repositories" if isinstance(repo, list) else repo
+    result = save_integration(body["base_sha256"], change, f"Owner changed the access to {what}")
+    if result["changed"]:
+        words = ", ".join(f"{n} {v}" for n, v in sorted(access.items())) or "no agent"
+        emit(manager_name(), "say", ((f"[hub] The owner changed who may use the GitHub repository {repo}: {words}. An "
+                                      f"agent gets it in its next task session.") if not isinstance(repo, list) else
+                                     (f"[hub] The owner changed who may use {len(names)} GitHub repositories "
+                                      f"({named_few(names)}): {words}. An agent gets them in its next task session."))
+             + door_round_next(any(door_lacks(name, names) for name in access)))
+    return dict(result, repo=repo, access=access)
+
+
+def save_agent_repos(body):
+    """save_repo for one agent: it gets level on each repository, or loses each one with level null, in one change and
+    one message to the manager; every other agent keeps what it holds."""
+    repo, agent, level = body["repo"], body["agent"], body["level"]
+    names = repo if isinstance(repo, list) else [repo]
+
+    def change(team):
+        known_agents(team, {agent: level or "read"})
+        vendor_repo_check(team, names, {agent: level})
+        a = team["agents"][agent]
+        repos = dict(a.get("repos") or {})
+        before = dict(repos)
+        for one in names:
+            repos.pop(one, None)
+            if level:
+                repos[one] = level
+        if repos == before:
+            return False
+        if repos:
+            a["repos"] = dict(sorted(repos.items()))
+        else:
+            a.pop("repos", None)
+        return True
+    what = f"{len(names)} repositories" if isinstance(repo, list) else repo
+    result = save_integration(body["base_sha256"], change, f"Owner changed {agent}'s access to {what}")
+    if result["changed"]:
+        held = f"GitHub repositories ({named_few(names)})" if isinstance(repo, list) else f"the GitHub repository {repo}"
+        count = f"{len(names)} " if isinstance(repo, list) else ""
+        emit(manager_name(), "say", "[hub] The owner " + (f"gave {agent} {level} access to {count}{held}" if level else
+                                                           f"took {count}{held} away from {agent}") +
+             ". An agent gets the change in its next task session." + door_round_next(door_lacks(agent, names)))
+    return dict(result, repo=repo, agent=agent, level=level)
+
+
+def save_tool(body):
+    """Which agents get one tool of the catalog in their task sessions. Each agent that the owner's tick adds gets the
+    owner's record of that hold, so a newer tick of theirs counts over an older grant of the manager's (owner_gave:
+    a kept OAuth app's token goes only to a hold that the owner gave, mcp_hold_kept)."""
+    tool, chosen = body["tool"], body["agents"]
+    gained = []
+
+    def change(team):
+        known_agents(team, chosen)
+        changed = False
+        gained[:] = []
+        for name, a in team["agents"].items():
+            old = list(a.get("tools") or [])
+            new = sorted({t for t in old if t != tool} | ({tool} if name in chosen else set()))
+            if set(new) != set(old):
+                changed = True
+                if tool in new and tool not in old:
+                    gained.append(name)
+                if new:
+                    a["tools"] = new
+                else:
+                    a.pop("tools", None)
+        return changed
+    result = save_integration(body["base_sha256"], change, f"Owner changed the agents of the tool {tool}")
+    if result["changed"] and gained and result.get("revision"):
+        with transaction():
+            for name in gained:
+                resource_record(f"tool:{tool}", name, "use", "owner", result["revision"])
+    if result["changed"]:
+        emit(manager_name(), "say", f"[hub] The owner changed who has the tool {tool}: {', '.join(chosen) or 'no agent'}. "
+             f"An agent gets it in its next task session.")
+    return dict(result, tool=tool, agents=chosen)
+
+
+def manager_flag_shown():
+    """The manager's warning words as the owner's screens show them (the board, GET /ui/state and /ui/mobile): none for a
+    held kind, which its helper puts right by itself (manager_flag_update)."""
+    return None if kv_get("mgr_flag_held") else kv_get("mgr_flag")
+
+
+def manager_warning():
+    """The current manager warning episode: its kind and when that kind started (owner API 1.3). A `down` says which
+    one it is in `cause` (16 November 2026): `not_running`, its helper answers and its window is gone, which its
+    helper starts again by itself, so the owner's apps give it Report a problem; or `server_silent`, its server went
+    silent with a message waiting, whose band keeps the manager's page."""
+    kind, since = kv_get("mgr_flag_kind"), kv_get("mgr_flag_since")
+    if not (kind and since) or kv_get("mgr_flag_held"):     # held: its helper puts it right (manager_flag_update)
+        return None
+    warning = {"kind": kind, "since": float(since)}
+    if kind == "down":
+        warning["cause"] = "not_running" if kv_get("mgr_flag") == MANAGER_NOT_RUNNING else "server_silent"
+    return warning
+
+
+CHECK_WAIT = 60      # seconds a requested machine check may take before it counts as failed or offline
+# The AI providers build (the coordinator's decision D12): a helper whose `account` item runs long (a model server's
+# check takes minutes) sends a first report with that item in state CHECKING, and the check's wait then ends on the
+# helper's next report, not at CHECK_WAIT. kv CHECK_RUNNING<check id> (the agent) marks it while it runs.
+CHECKING = "checking"
+CHECK_RUNNING = "check_running:"
+# The detail of such a check that the owner's new request ended (the coordinator's decision D20). Proposed, not
+# approved: the new check stands in its place at once, so the owner's apps show this only in a check's history.
+CHECK_REPLACED = "Replaced by a new check."
+# D21: a check that the hub asks itself, at a change of what a model account's check proves (the agent's model, the
+# account's model or address, the agent's server), waits for the helper's report that holds those settings
+# (check_holds) and only then goes out: kv CHECK_AFTER<check id> (the agent) marks it until then.
+CHECK_AFTER = "check_after:"
+# W1 of the fourth review: the probe job of one check, so that its report ends that job and no newer check's.
+CHECK_PROBE = "check_probe:"
+# The coordinator's decision D27 (the fifth review X7, as lane S3 measured it on 15 November 2026: four checks at once
+# of one llama.cpp server with -c 65536 all failed "Its context is smaller than 64,000 tokens.", and each passes
+# alone): the hub sends the checks of the agents of one model server one after the other. kv CHECK_QUEUED<check id>
+# (the agent) marks a check that waits for its turn, which it gets at its helper's report after the earlier one ended.
+CHECK_QUEUED = "check_queued:"
+CHECK_MARKS = (CHECK_RUNNING, CHECK_AFTER, CHECK_PROBE, CHECK_QUEUED)
+
+
+def check_view(r):
+    """A machine check as the owner's answers give it. waits_for (the coordinator's decision D22): what a requested
+    check waits for, so that a new request replaces it (start_machine_check): "account", its account item that runs
+    long (D12), or "settings", the helper's load of the settings of a check that the hub asked itself (D21); null
+    for each other check, which a new request gives back as before."""
+    return {"id": r["id"], "state": r["state"], "requested_at": r["requested"], "completed_at": r["completed"],
+            "detail": r["detail"], "waits_for": check_waits(r["id"]) if r["state"] == "requested" else None} \
+        if r else None
+
+
+def check_waits(cid):
+    """"account" while a requested check waits for its account item (D12), "settings" while one that the hub asked
+    itself waits for its helper's settings (D21), "turn" while one waits for the check of another agent of its model
+    server to end (D27), else None: a new request replaces such a check (D20, D21)."""
+    return "account" if kv_get(CHECK_RUNNING + str(cid)) else "settings" if kv_get(CHECK_AFTER + str(cid)) else \
+        "turn" if kv_get(CHECK_QUEUED + str(cid)) else None
+
+
+def server_check_out(agent):
+    """True while a check of another agent of this agent's model server is out: sent to its helper and not ended
+    (D27). Only for an account of kind server: a key account's check is one call to its provider."""
+    held = lifecycle.model_account(team_read(), agents().get(agent))
+    if not held or held["kind"] != "server":
+        return False
+    others = [n for n, a in agents().items() if n != agent and a.get("account") == held["id"]]
+    return any(not kv_get(CHECK_AFTER + str(c["id"])) and not kv_get(CHECK_QUEUED + str(c["id"]))
+               for n in others for c in q("SELECT id FROM machine_checks WHERE agent=? AND state='requested'", (n,)))
+
+
+def check_ended(cid):
+    """The end of a check's marks, and of its own probe job (W1), when a new request replaced it."""
+    probe = kv_get(CHECK_PROBE + str(cid))
+    if probe and str(probe).isdigit():
+        q("UPDATE jobs SET finished=COALESCE(finished,?) WHERE id=? AND kind='probe'", (now(), int(probe)))
+    for mark in CHECK_MARKS:
+        kv_set(mark + str(cid), None)
+
+
+def settle_checks(t0):
+    """A check whose report did not come in time: offline when the helper has not checked in since it was asked,
+    otherwise failed (the helper is there but sent no report, for example an older helper)."""
+    # D20: the mark of a check that no longer waits (answered, replaced, or gone with its agent's removal) goes
+    for mark in CHECK_MARKS:
+        q("DELETE FROM kv WHERE k >= ? AND k < ? AND k NOT IN (SELECT ? || id FROM machine_checks WHERE "
+          "state='requested')", (*kv_range(mark), mark))
+    for c in q("SELECT * FROM machine_checks WHERE state='requested' AND requested < ?", (t0 - CHECK_WAIT,)):
+        if check_waits(c["id"]):
+            continue        # D12: its account item runs; D21: its helper has not loaded its settings yet
+        seen = (q1("SELECT last_seen FROM agents WHERE name=?", (c["agent"],)) or {"last_seen": None})["last_seen"]
+        offline = not seen or seen < c["requested"]
+        name = shown_role(c["agent"])          # the server check's line, which he reads
+        q("UPDATE machine_checks SET state=?, completed=?, detail=? WHERE id=?",
+          ("offline" if offline else "failed", t0,
+           f"{name} has been silent since the check was asked." if offline else
+           f"{name} sent no report in {CHECK_WAIT} seconds.", c["id"]))
+        # The coordinator's decision D23 (the fifth review, X1): its probe job ends with it. Each check keeps its own
+        # (W1), and a report of an ended check ends none, so without this the job stayed open until the hub started
+        # again, and the agent's sign-out and runtime switch were refused. A check from before that mark ends each
+        # open probe job of its agent that is no newer than it.
+        if kv_get(CHECK_PROBE + str(c["id"])):
+            check_ended(c["id"])
+        else:
+            q("UPDATE jobs SET finished=COALESCE(finished,?) WHERE agent=? AND kind='probe' AND finished IS NULL "
+              "AND created<=?", (t0, c["agent"], c["requested"] + 1))
+
+
+def record_status(agent, data):
+    """Store one status report and move a requested update forward. Returns the hub's answer to the helper."""
+    desired = kit_revision()
+    data, released = dict(data), False
+    check, verify = data.pop("check", None), data.pop("verify", None)
+    if check and any(i.get("kind") == "account" and i.get("state") == CHECKING for i in verify or []):
+        # D12: the first report of a check whose account item runs long. The check stays requested, and no clock
+        # ends it: the report that follows does (the helper sends it when the item is done).
+        if q1("SELECT 1 FROM machine_checks WHERE id=? AND agent=? AND state='requested'", (check, agent)):
+            kv_set(CHECK_RUNNING + str(check), agent)
+    elif check and q1("SELECT 1 FROM machine_checks WHERE id=? AND agent=? AND state='requested'", (check, agent)):
+        items = verify_merge(agent, verify or [], data)          # owner API 1.9: the setup check of this report
+        q("UPDATE machine_checks SET state='completed', completed=?, detail=NULL, verify=?, revision=? "
+          "WHERE id=? AND agent=? AND state='requested'", (now(), json.dumps(items), data.get("revision"), check, agent))
+        # W1 of the fourth review: this check's own probe job, and no newer check's; a check from before that mark
+        # ends each open one, as before
+        probe = kv_get(CHECK_PROBE + str(check))
+        if probe and str(probe).isdigit():
+            q("UPDATE jobs SET finished=COALESCE(finished,?) WHERE id=? AND agent=? AND kind='probe'",
+              (now(), int(probe), agent))
+        else:
+            q("UPDATE jobs SET finished=COALESCE(finished,?) WHERE agent=? AND kind='probe' AND finished IS NULL",
+              (now(), agent))
+        for mark in CHECK_MARKS:
+            kv_set(mark + str(check), None)
+    elif not check:
+        # D12: a report with no check, from a helper whose check ran: it no longer runs (the helper started again,
+        # or its last report did not arrive), so settle_checks answers it as any check
+        for c in q("SELECT id FROM machine_checks WHERE agent=? AND state='requested'", (agent,)):
+            kv_set(CHECK_RUNNING + str(c["id"]), None)
+    # D21: a check that the hub asked itself goes out once a report of this helper holds the settings that it is for.
+    # Only the owner's and the manager's writes ask for one (account_check_due): no report, and no check's own
+    # result, ever asks for a check.
+    for c in q("SELECT id FROM machine_checks WHERE agent=? AND state='requested'", (agent,)):
+        after, queued = kv_get(CHECK_AFTER + str(c["id"])), kv_get(CHECK_QUEUED + str(c["id"]))
+        if not (after or queued) or after and not check_holds(agent, data.get("revision"), desired):
+            continue
+        if server_check_out(agent):         # D27: its model server checks one agent at a time
+            if after:
+                kv_set(CHECK_AFTER + str(c["id"]), None)
+                kv_set(CHECK_QUEUED + str(c["id"]), agent)      # its settings hold: it waits for its turn only
+            continue
+        kv_set(CHECK_AFTER + str(c["id"]), None)
+        kv_set(CHECK_QUEUED + str(c["id"]), None)
+        q("UPDATE machine_checks SET requested=? WHERE id=?", (now(), c["id"]))     # its CHECK_WAIT counts now
+        send_machine_check(agent, c["id"])
+    old = q1("SELECT data FROM machine_status WHERE agent=?", (agent,))
+    with area("state" if not old or said(json.loads(old["data"])) != said(data) else "activity"):
+        q("INSERT INTO machine_status(agent,data,reported) VALUES(?,?,?) "
+          "ON CONFLICT(agent) DO UPDATE SET data=excluded.data, reported=excluded.reported", (agent, json.dumps(data), now()))
+    vault_read_missing(agent, data)     # C11: a read key that starts to be missing is told to the manager once
+    keep_first_store(agent)             # C9: a machine's first key comes from its reports before its first session
+    end_signed_in_waits(agent)          # a sign-in this report says is made is over, whatever is still waiting for it
+    if agent == manager_name():
+        manager_flag_update(now())      # the banner follows the manager's own report at once (live_changes)
+    # The new runtime is loaded, nothing of the previous runtime's session is left, and a session of the new runtime
+    # runs (manager_bound is not null). From now on only that session can read the manager's messages, and a question
+    # on its screen, a failed start or a usage limit shows as for any manager session.
+    if manager_held(agent) and data.get("manager_bound") is not None and not data.get("other_runtime_windows") and \
+            (data.get("runtime") or {}).get("name") == agents()[agent].get("runtime"):
+        # The end of the hold, the hand-over and its notice commit together: a hub that stops between them would end
+        # the hold and lose the hand-over.
+        ids, t0, kv = handover_ids(agent, data.get("manager_handover")), now(), \
+            "INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+        handled = handled_elsewhere(agent, data.get("manager_handover"), ids)
+        notices = [(agent, "say", filed_under(agent, "say", None), text, None) for text in
+                   ([handover_notice(agent, ids)] if ids else []) + ([handled_notice(agent, handled)] if handled else [])]
+        with transaction():
+            DB.execute("DELETE FROM kv WHERE k=?", ("switching:" + agent,))       # its held messages go on
+            DB.execute(kv, ("switched:" + agent, str(t0)))      # and its silence counts from now (switch_ended)
+            if ids:     # read by the previous session's turn that stopped: unread again, in their own order
+                DB.execute(f"UPDATE events SET read_at=NULL WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))
+            if notices:
+                event_rows(notices, t0)
+        released = True                             # the helper forgets the hand-over (handover_done)
+        log(agent, "the manager session of its new runtime runs; its messages are delivered again")
+    # **A machine's first report that is behind the hub is asked to follow.** apply_team asks the machines that have
+    # reported, so a helper that loaded team.json before a change of it, and reports for the first time after it, was
+    # asked by nobody: it kept the settings that it loaded, the hub waited for the new ones (settings_pending), and no
+    # session of its agent started until the file changed again. The fourth agent of a new fleet stood so for ten
+    # minutes on 13 November 2026, with the owner's message unread: the hub gave it the desktop of its Mac by default
+    # one second before its first report. Only a first report, and only a commit that the hub's own revision has in
+    # its history: a later report meets the request that apply_team made, and a commit that the hub does not know can
+    # be a later one (contains_revision).
+    first = data.get("revision")
+    if not old and desired and isinstance(first, str) and REVISION.match(first) and first != desired and \
+            git_kit("cat-file", "-e", f"{first}^{{commit}}")[0] == 0 and not same_code(first, desired) and \
+            git_kit("merge-base", "--is-ancestor", first, desired)[0] == 0:
+        request_update(agent, desired)
+        log(agent, f"its first report is behind the hub at {first[:12]}; it is asked to follow to {desired[:12]}")
+    up = q1("SELECT * FROM machine_updates WHERE agent=?", (agent,))
+    if up and up["state"] in ("requested", "waiting_idle", "updating", "failed"):
+        target, rev = up["desired"] or desired, data.get("revision")
+        state = data["update"]["state"]
+        # A machine that runs the hub's own code, or a later commit, has the update: on the hub machine the checkout
+        # is the hub's, which can commit again before that machine's helper reports. That holds also after a failed
+        # update, for example when the owner restarted the helper by hand as its failure text says.
+        if same_code(rev, target) or same_code(rev, desired) or contains_revision(rev, target):
+            q("UPDATE machine_updates SET state='current', detail=NULL, finished=? WHERE agent=?", (now(), agent))
+            log(agent, f"runs the requested revision {target[:12]}")
+        elif state in ("waiting_idle", "updating") or state == "failed" and up["state"] != "failed":
+            # A helper takes an update only from a request, so a step that it reports is the request that stands,
+            # also after a failure: a report of the earlier failure can come between a new request and the helper's
+            # update event, and the row must not stay at that failure while the helper updates.
+            q("UPDATE machine_updates SET state=?, detail=?, started=CASE WHEN ?='updating' AND started IS NULL "
+              "THEN ? ELSE started END, finished=CASE WHEN ?='failed' THEN ? ELSE finished END WHERE agent=?",
+              (state, data["update"]["detail"], state, now(), state, now(), agent))
+        elif state is None and up["state"] in ("waiting_idle", "updating") and isinstance(rev, str) and \
+                REVISION.match(rev) and git_kit("cat-file", "-e", f"{rev}^{{commit}}")[0] == 0:
+            # The helper that took the request is gone (a restart or a reboot before its checkout moved), and the
+            # process that reports now has none in hand: the request stands again, and this answer asks it again.
+            # A commit that the hub does not have yet can hold the update (contains_revision fetches it): it waits.
+            q("UPDATE machine_updates SET state='requested', detail=NULL, started=NULL WHERE agent=?", (agent,))
+            log(agent, f"its helper started again before its update ended; it is asked again for {target[:12]}")
+    up = q1("SELECT * FROM machine_updates WHERE agent=?", (agent,))
+    # The manager's helper too: its kit update is a worker's (request_update), so a release, a change of its own
+    # settings and the owner's own button all reach it the same way.
+    requested = bool(up and up["state"] in ("requested", "waiting_idle"))
+    answer = {"desired_revision": (up["desired"] if requested and up["desired"] else desired), "update_requested": requested}
+    head = config_head()            # P1: the hub's own tip now, beside the revision of the 30 s reading
+    if head:
+        answer[CONFIG_HEAD] = head
+    # **The standing session cannot be told that a tool is new**, so its helper starts it again (restart_for_tools).
+    # Only when this hub served that session its list: before that there is nothing to compare, and a session that
+    # has not asked yet will get the current one anyway.
+    if agents()[agent].get("role") == "manager":
+        served = kv_get("tools:" + agent)
+        answer["manager_tools_changed"] = bool(served) and served != tool_contract(agent)
+    if data.get("manager_handover"):
+        # The helper forgets its hand-over when nothing needs it any more: this report ended the switch with it, or no
+        # switch of this manager is open, so that no end of a switch would use it.
+        answer["handover_done"] = released or not manager_held(agent)
+    return answer
+
+

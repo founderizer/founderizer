@@ -32,7 +32,7 @@ import hub
 import refusal_words
 from test_integrations import git
 from test_login_cuts import across, assert_no_part, register
-from leftovers import ROOT, parent_pipe
+from leftovers import ROOT, hub_source, parent_pipe
 from test_ui_api import OwnerAPI
 
 TEAM = {"hub": {"machine": "hub", "port": 8765},
@@ -117,8 +117,7 @@ class SealAtStart(unittest.TestCase):
 
     def test_main_seals_before_the_timers_and_the_server_start(self):
         """The order of main()'s steps: the seal before the first thread that can read the file and the server."""
-        with open(Path(ROOT) / "hub.py", encoding="utf-8") as f:
-            tree = ast.parse(f.read())
+        tree = ast.parse(hub_source())
         main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
         lines = [ast.unparse(statement) for statement in main.body]
         # its own order: test_the_start_reads_the_vaults_status_...; in a try, so that a fault of it stops no start
@@ -369,7 +368,7 @@ class GoogleHub(OwnerAPI):
     # ---- helpers
     def opened(self, raw=None):
         """What the Google file holds (or the bytes `raw` of one): its sealed text opened with the test's key file,
-        with the cipher and the form of UI-API.md 1.202 and none of hub.py's readers, so that a reader that went
+        with the cipher and the form of UI-API.md 1.202 and none of the hub's readers, so that a reader that went
         wrong is seen here."""
         envelope = json.loads(self.file.read_bytes() if raw is None else raw)
         self.assertEqual({k: envelope[k] for k in ("sealed", "v", "key", "accounts")},

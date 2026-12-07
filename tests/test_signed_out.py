@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 import hub
 import test_agent_auth
-from leftovers import ROOT, scratch_home
+from leftovers import ROOT, hub_source, scratch_home
 from test_agent_auth import BOX, KEYS
 
 REFUSED = {"type": "error", "code": hub.AUTH_FAILED, "message": "Not logged in · Please run /login",
@@ -640,8 +640,7 @@ class SignedOut(test_agent_auth.Routes):
         self.assertIn("Say it in fewer words: this card takes no details. This one has 141.", said)
         self.assertNotIn("in details", said)
         # the limits of that check, which the comment above NEED_SIGN_IN_CODE writes: each is true, and each is written
-        with open(hub.__file__, encoding="utf-8") as f:
-            source = f.read()
+        source = hub_source()
         lines = source[source.index("# what a why beside the hub's step of a sign-in"):
                        source.index("\nNEED_SIGN_IN_CODE = ")].splitlines()
         comment = " ".join(line.lstrip("# ") for line in lines)      # its words, read whole across the lines

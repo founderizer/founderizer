@@ -1,5 +1,5 @@
 """R13 of the architecture plan of 1 December 2026: one writer at a time, reads that wait for no writer, and a pass of
-the timers that holds the hub's lock one step at a time (write_tx, db_read and tick_slice in hub.py).
+the timers that holds the hub's lock one step at a time (write_tx, db_read and tick_slice in the hub).
 
 Until R13 each read through q() committed under LOCK, and inside a transaction it was refused; a transaction inside a
 transaction was refused; an owner command's write let go of LOCK in the middle of its stack to run its git
@@ -19,13 +19,13 @@ import threading
 import time
 import unittest
 import uuid
-from pathlib import Path
 from unittest.mock import patch
 
 import hub
 import leftovers
 import test_config_ref
 import test_ui_api
+from leftovers import hub_source
 
 HOLD_MOST = 0.050       # seconds: the longest hold of LOCK, by any thread, in a pass of the timers under load (one
                         # COMMIT's fsync took 26.2 ms in a test server's container)
@@ -83,7 +83,7 @@ class Holds:
 class Shape(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        tree = ast.parse(Path(hub.__file__).read_text())
+        tree = ast.parse(hub_source())
         cls.defs = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
         cls.code = tree
 

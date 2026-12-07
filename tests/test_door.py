@@ -53,7 +53,7 @@ import door_render
 import door_targets
 import ops
 import vault
-from leftovers import ROOT
+from leftovers import ROOT, hub_source
 
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEBBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5f"     # an example host key
 KEY2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyOfAnotherServerWithTheSameName0000000"    # of another server
@@ -8258,8 +8258,7 @@ class Probe(DoorCase):
         path = os.path.join(ROOT, "app", "Sources", "FleetCore", "DoorAccess.swift")
         if not os.path.isfile(path):
             self.skipTest("this clone has no app folder")
-        with open(os.path.join(ROOT, "hub.py"), encoding="utf-8") as f:
-            text = f.read()
+        text = hub_source()
         kinds = list(ast.literal_eval(re.search(r"^DOOR_PROVIDERS = (\(.*\))$", text, re.M).group(1)))
         account = re.search(r'^DOOR_CREDENTIAL = .*r"\):(.+?)\|" \+ DOOR_APP_KEY\)$', text, re.M).group(1)
         app_key = re.search(r'^DOOR_APP_KEY = r"(.+)"$', text, re.M).group(1)

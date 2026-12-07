@@ -351,7 +351,7 @@ class Copy(Fixture):
         notes = zipfile.ZipFile(io.BytesIO(self.download()[2])).read("RESTORE.md").decode()
         self.assertIn("vault store keys", notes)
         self.assertIn("vps on vps (broker)", notes)
-        self.assertIn("python3 hub.py --restore", notes)
+        self.assertIn("python3 -m hub --restore", notes)
 
     def test_the_copy_names_the_key_that_the_mac_app_can_add_to_it(self):
         """RESTORE.md says that no key is in the copy as the hub made it, and names the one that the Mac app can add
@@ -1489,7 +1489,7 @@ class Restore(Fixture):
                 hub.DB = db
 
     def test_a_restore_by_hand_never_runs_beside_the_service(self):
-        """Door's MUST 1 of round 10: `hub.py --restore` takes the records' lock file with no wait, so it refuses while
+        """Door's MUST 1 of round 10: `-m hub --restore` takes the records' lock file with no wait, so it refuses while
         the hub's service holds it, before it writes anything: the service's look would put back its values while its
         commit is in flight. The bug: a restore by hand whose configuration the running service serves with no key."""
         data, served, fleet = self.copy_from_after_step_c()
@@ -2513,16 +2513,15 @@ class Restore(Fixture):
 
 class ByHand(Fixture):
     def test_the_hub_machine_can_take_a_copy_from_a_shell(self):
-        """`python3 hub.py --restore <copy>`: the same staging, for a person whose app cannot reach this hub. It runs
-        hub.py by its path, as UI-API.md and each copy's RESTORE.md tell that person to type; the other tests start
-        the hub as a module (`-m hub`), which reads a compiled copy and does not compile hub.py again."""
+        """`python3 -m hub --restore <copy>` in the code folder: the same staging, for a person whose app cannot reach
+        this hub. It runs the hub as that person types it on the hub machine, in a process of its own."""
         self.work()
         data = self.download()[2]
         path = os.path.join(self.tmp.name, "copy.zip")
         with open(path, "wb") as f:
             f.write(data)
         fresh = os.path.join(self.tmp.name, "fresh.db")
-        done = subprocess.run([sys.executable, os.path.join(KIT, "hub.py"), "--restore", path, "--db", fresh,
+        done = subprocess.run([sys.executable, "-m", "hub", "--restore", path, "--db", fresh,
                                "--team", os.path.join(self.kit, "team.json")],
                               capture_output=True, text=True, timeout=120, cwd=KIT)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
