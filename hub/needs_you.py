@@ -1758,11 +1758,11 @@ def mobile_agent(name, config, stops=None, waiting=None, open_count=None):
             if last else None}
 
 
-def mobile_state(generation, at=None):
+def mobile_state(generation, at=None, pages=False):
     """GET /ui/mobile: the heads that the phone's pages need at once. A task's details, a conversation and a task's
     notes come one at a time from the two routes below, because together they are too much for a phone. `at` is the
     time of the answer: Handler.ui_mobile gives the time of the moment that the rows are of (state_moment), and
-    without it the answer has the time of now."""
+    without it the answer has the time of now. pages: pages_for of the app that reads it (ui_features)."""
     ended = "('completed','failed','rejected','canceled')"
     tasks = [dict({k: r[k] for k in MOBILE_HEAD}, title=owner_task_title(r))     # W1 4: a run's card name
              for r in q(f"SELECT * FROM tasks WHERE state NOT IN {ended} ORDER BY id")]
@@ -1793,7 +1793,8 @@ def mobile_state(generation, at=None):
     stops = chat_stops_newest()             # owner feature chat_stop: one read for all the agents
     waiting = chat_read_waiting(n for n, c in agents().items() if owner_chat(c, n) and agent_active(n))
     return {"schema_version": 1, "db": generation, "time": now() if at is None else at,
-            "manager_flag": manager_flag_shown(), "manager_warning": manager_warning(), "ui_features": ui_features(),
+            "manager_flag": manager_flag_shown(), "manager_warning": manager_warning(),
+            "ui_features": app_features(pages),
             "agents": [mobile_agent(name, config, stops, waiting) for name, config in agents().items()],
             "needs": needs, "answered_needs": list(reversed(answered)), "tasks": tasks,
             "recent": list(reversed(recent)), "ended_mark": mark, "asked": asked,
@@ -2730,15 +2731,21 @@ def rows_team_reads(name):
     return []
 
 
-def rows_team(name, resources, conf, team):
+def rows_team(name, resources, conf, team, pages=False):
     """One digest of every value of team.json that a row of this list can show, or None for a list that shows none:
     the label of each chat app account (a message's origin), and the kind and title of each resource that a grant
     line can name (report_grants, grant_names). conf and team are chat_apps() and team_read() of the moment of the
-    rows. It reads no row, so it runs after the moment."""
+    rows. It reads no row, so it runs after the moment. pages: for the reports, whether the app that reads them gets
+    their artifacts (pages_for, asked in the moment of the rows). So the marks of the head and of each block of the
+    reports change when its word, the computer's word, the owner key or the wall changes it: the Mac keeps a block until
+    its mark changes, and kept, with the old answer, its blocks showed no artifact after its build said "pages", or
+    entries that open to a refusal after the wall shut (reader A's S2 and reader B's 8, 3 December 2026). A reader that
+    gets none has the marks of before."""
     if name == "messages":
         return rows_digest(sorted([str(account), (value or {}).get("label", account)] for account, value in conf.items()))
     if name == "reports":
-        return rows_digest(sorted([rid, list(named)] for rid, named in grant_names(resources, team).items()))
+        named = sorted([rid, list(named)] for rid, named in grant_names(resources, team).items())
+        return rows_digest(named + [["pages"]] if pages else named)
     return None
 
 
@@ -2815,7 +2822,7 @@ def message_views(rows, attached, conf, named=None):
 def report_views(rows, files, outbound, granted, pages=()):
     """The reports of GET /ui/state and of a block of them, from their rows: files are the rows of their files,
     outbound the newest chat_out row of kind message of each of them, granted report_grants of them, pages the linked
-    artifacts (empty while not pages_open() or when unlinked)."""
+    artifacts (empty when unlinked, or while the app that reads them does not get artifacts: pages_for)."""
     delivery = {r["report"]: {"app": r["app"], "account": r["account"], "state": r["state"], "at": r["updated"],
                               "error": r["error"], "outbound": r["id"]} for r in outbound}
     reported = {}                           # CHAT-APPS.md 20: the files that an agent's report carries
@@ -2835,14 +2842,15 @@ def report_views(rows, files, outbound, granted, pages=()):
             for r in rows]
 
 
-def rows_read(query):
+def rows_read(query, app=None):
     """GET /ui/older after ui_allowed (owner API 1.258). `list` is needs, reports or messages. Without `from`: the
     blocks of that list below the window of the state, each with its mark and the number of its rows, and the head of
     them all, which a window read of the state gives too (`older_rows`, rows_head).
     With `from`, the first key of a block: the older rows of that block as GET /ui/state gives them (an answered item, a
     report, a message with its event), under the list's own name, and the block's mark of the same moment. A reader
     keeps a block until its mark differs. A block at or above the window is none: 404, and the reader reads the list
-    again."""
+    again. app: the app that reads it (Handler.draws_app): a report carries its artifacts only for an app that gets
+    them (pages_for, asked in the moment of the rows, as Handler.state_snapshot asks it)."""
     generation = kv_get("db_id")
     if query.get("db") != generation:               # a read of a generation that the client holds (its marks)
         return 409, refusal_words.answer("hub_changed"), None
@@ -2854,12 +2862,13 @@ def rows_read(query):
     size, start = ROWS_BLOCK[name], query.get("from")
     if start is None:
         with state_moment():
+            pages = pages_for(app) if name == "reports" else False
             before = rows_before(name)
             counted, resources = rows_counted(name, before), rows_team_reads(name)
             counts = {r["block"]: r for r in q("SELECT block, rev, rows FROM row_blocks WHERE list = ? AND block >= 0 "
                                                "AND block < ?", (name, before // size))}
             conf, team = chat_apps(), team_read()
-        shown = rows_team(name, resources, conf, team)
+        shown = rows_team(name, resources, conf, team, pages)
         nothing = {"rev": 0, "rows": 0}         # a block that never held a row
         return 200, dict(rows_head(name, before, counted, shown), db=generation, list=name,
                          blocks=[{"from": block * size, "mark": row_block_mark(name, counts.get(block, nothing)["rev"], shown),
@@ -2870,6 +2879,7 @@ def rows_read(query):
     start = int(start)
     end = start + size
     with state_moment():
+        pages = pages_for(app) if name == "reports" else False
         if start >= rows_before(name):
             return 404, {"error": "no such block of older rows"}, None
         counted = q1("SELECT rev FROM row_blocks WHERE list = ? AND block = ?", (name, start // size))
@@ -2880,7 +2890,7 @@ def rows_read(query):
         elif name == "reports":
             rows = q("SELECT * FROM owner_reports WHERE id >= ? AND id < ? ORDER BY id", (start, end))
             files = q("SELECT * FROM attachments WHERE report >= ? AND report < ? ORDER BY id", (start, end))
-            report_pages = page_links_between(start, end) if pages_open() else []
+            report_pages = page_links_between(start, end) if pages else []
             outbound = q(f"{ROWS_OUT} AND report >= ? AND report < ? GROUP BY report)", (start, end))
             records = q("SELECT ts, resource, agent, level, by FROM resource_grants")
         else:
@@ -2900,7 +2910,8 @@ def rows_read(query):
             attached.setdefault(r["message"], []).append(attachment_view(r))
         views = message_views(rows, attached, conf, named)
     answer = {"db": generation, "list": name, "from": start,
-              "mark": row_block_mark(name, counted["rev"] if counted else 0, rows_team(name, resources, conf, team)),
+              "mark": row_block_mark(name, counted["rev"] if counted else 0,
+                                     rows_team(name, resources, conf, team, pages)),
               name: views}
     return 200, scrub(answer), {"Cache-Control": "no-store"}
 
@@ -2929,9 +2940,10 @@ def mobile_tagged(answer):
     return dict({k: v for k, v in answer.items() if k not in ("time", "token", "seq")}, agents=agents)
 
 
-def mobile_chat(agent, since):
+def mobile_chat(agent, since, pages=False):
     """One agent's conversation for the phone: the owner's messages and the agent's reports in one list, oldest
-    first. Without a cursor it gives the last page; with one, the page after it."""
+    first. Without a cursor it gives the last page; with one, the page after it. pages: pages_for of the app that reads
+    it: the artifacts linked to each report only then."""
     said = q("SELECT u.*, e.read_at FROM ui_requests u JOIN events e ON e.id=u.event_id "
              "WHERE u.recipient=? AND u.created>? ORDER BY u.created", (agent, since))
     files = {}                              # owner feature attachments: the files that each message carries
@@ -2954,7 +2966,7 @@ def mobile_chat(agent, since):
              for r in said]
     reports = q("SELECT * FROM owner_reports WHERE agent=? AND created>? ORDER BY id", (agent, since))
     carried = carried_files("report", [r["id"] for r in reports])      # CHAT-APPS.md 20: an agent's files
-    linked_pages = carried_pages([r["id"] for r in reports]) if pages_open() else {}
+    linked_pages = carried_pages([r["id"] for r in reports]) if pages else {}
     items += [dict({"kind": "report", "ts": r["created"], "id": r["id"], "text": r["text"], "about": r["about"],
                     "in_reply_to": r["in_reply_to"], "pushed": bool(r["pushed"]),
                     "attachments": carried.get(r["id"], []),

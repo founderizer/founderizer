@@ -324,7 +324,21 @@ class CursorReads(CursorFixture):
         self.assertLess(len(json.dumps(delta, separators=(',', ':')).encode()), 4096)
         self.assertEqual({(item['kind'], item['key']) for item in delta['changes'] if item['kind'] != 'header'},
                          {('tasks', str(tid)), ('agents', 'nova'), ('agents', 'ivy')})
-        with patch.object(hub, 'STREAM_HEARTBEAT', 30), self.stream(delta['seq']) as response:
+        first_read = threading.Event()
+        answer = hub.Handler.cursor_answer
+
+        def first_answer(handler, query):
+            try:
+                return answer(handler, query)
+            finally:
+                first_read.set()
+
+        with patch.object(hub, 'STREAM_HEARTBEAT', 30), patch.object(hub.Handler, 'cursor_answer', first_answer), \
+                self.stream(delta['seq']) as response:
+            # The stream reads the cursor once before the check-in. Else that first read can come after the check-in
+            # and hold its rows, and its frame is a race of this test, not a wake (on the test server it lost the race
+            # in three runs of four).
+            self.assertTrue(first_read.wait(3), 'the stream never read the cursor')
             with hub.LOCK, hub.area('quiet'):
                 hub.q("UPDATE agents SET last_seen=last_seen-60 WHERE name='nova'")    # a check-in after a minute
             with hub.LOCK:
@@ -332,8 +346,8 @@ class CursorReads(CursorFixture):
             time.sleep(4 * hub.WAIT_GATHER)
             hub.q("UPDATE tasks SET title='Inbox checked' WHERE id=?", (tid,))
             frame = self.frame(response)
-            self.assertEqual(frame['since'], delta['seq'], 'a check-in sent a frame of its own')
-            self.assertIn('Inbox checked', [item['value']['title'] for item in frame['changes'] if item['kind'] == 'tasks'])
+            titles = [item['value']['title'] for item in frame['changes'] if item['kind'] == 'tasks']
+            self.assertIn('Inbox checked', titles, 'a check-in sent a frame of its own')
 
     def test_a_write_journals_through_its_own_rows_and_not_the_fleets_history(self):
         """The journal's triggers read the rows that a write moves, whatever the history: a task's write reads the

@@ -1888,7 +1888,7 @@ class HelperRoutes:
 
         try:
             if isinstance(helper_err, str) and helper_err:
-                said = page_said(helper_err[:2000])[:300]       # its search before the lock, as in fail
+                said = page_said(helper_err[:2000])[:1200]      # its search before the lock, as in fail
                 with PAGES_LOCK:
                     if not pending["done"] and pending["answer"] is None:
                         pending["answer"] = {"error": said}

@@ -97,7 +97,7 @@ PACKS_MARK = 16         # hex characters of a session credential's SHA-256 that 
 
 
 def packs_known(pages=None):
-    """The packs that a session can turn on and read of: `pages` only while agent artifacts are open (pages_open, or
+    """The packs that a session can turn on and read of: `pages` only while agent artifacts are open (pages_open() or
     what the caller read of it). The tools' static text names the others alone, and tools_for adds this one. Never
     repo_narrow: only a session with a fixed list and no enable_capabilities has its repository calls (a narrowed or
     a locked one, SCOPE_TOOLS and APART_TOOLS, or an answer session, ANSWER_REPO_READS). CAPABILITY_PACKS keeps it, so

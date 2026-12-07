@@ -2591,7 +2591,9 @@ def ui_features():
     ready (capp_offer), and the name of each Teams part that this hub serves now (teams_features). recovery_copy of
     UI_FEATURES is left out while the central vault has the list of the owner's devices (central_listed): a recovery
     code opens nothing then. client_list, the name of POST /ui/vault/client (owner API 1.317), is not in the list: no
-    app uses that route before the piece that gives each device its list key."""
+    app uses that route before the piece that gives each device its list key. pages only while pages_open(): an app
+    reads the list through app_features, which keeps it only for an app that gets artifacts itself. Its signature
+    stays as it is: app/windows/parity.py reads the names that it adds from its text."""
     ok = central_ok()
     return [name for name in UI_FEATURES if (name != "recovery_copy" or not central_listed())
             and (name != "ui_state_stream" or cursor_on())] + \
@@ -2600,6 +2602,14 @@ def ui_features():
         (["contact_roles"] if contacts_v2() else []) + (["connected_apps"] if capp_ready() else []) + \
         (["connect_offer"] if capp_offer() else []) + (["pages"] if pages_open() else []) + \
         (["cloud_mtls"] if CFG.get("cloud_ca_dir") and CFG.get("cloud_socket") and CLOUD_SOCKET_ACTIVE else []) + teams_features()
+
+
+def app_features(pages):
+    """ui_features() as one app reads them (GET /ui/state, its head and its cursor's deltas, GET /ui/mobile): "pages"
+    only when `pages`, pages_for of that app, which its read asks in the moment of its rows. So a phone or a PC app
+    that never said the word gets no such feature (the gate's M1), and the feature and the artifacts on its reports
+    follow one answer, also when the key file changes between ui_features' own pages_open() and that answer."""
+    return [name for name in ui_features() if name != "pages"] + (["pages"] if pages else [])
 
 
 def central_due():

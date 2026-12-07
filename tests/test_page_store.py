@@ -2,7 +2,8 @@
 - APP_DRAWS['pages'] and pages_open() (closed on a keyless hub, H6, and while any owner app has not advertised pages)
 - artifact store tables, ~/.fleet/pages/ isolation from ~/.fleet/attachments/ (H1), version budget + file sweep
 - agent rename, agent removal keeper transfer (H9), and person removal clearing shares/rows (Teams D24, D69)
-- hub restore (read_bundle) accepts streamed pages/PG-<id>/<file> members (H4 release 1; backup writes none yet)."""
+- hub restore (read_bundle) accepts streamed pages/PG-<id>/<file> members (H4 release 1; backup writes none yet), by
+  the one name rule of app/vectors/page-box.json, which the Mac's check of a copy reads too (C5)."""
 import hashlib
 import json
 import os
@@ -14,8 +15,10 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import door_targets
 import hub
-from leftovers import hub_source, scratch_home
+import page_names
+from leftovers import ROOT, hub_source, scratch_home
 from test_need_pictures import DrawsCase, KEY, MAC, PHONE
 
 
@@ -29,6 +32,24 @@ def load_tests(loader, _tests, _pattern):
     for cls in (PageGuard, PageStore):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
+
+
+def wall_bindings(name):
+    """{form: a pattern of it} of the forms that bind `name` in Python's text other than an assignment and a def:
+    each one, after the wall's one line, would open it past test_the_wall_opens_only_with_doors_pass_on_record."""
+    n = re.escape(name)
+    return {
+        "an annotation": rf"(?m)(?:^|;)[ \t]*{n}[ \t]*:(?!=)",
+        "a target in a tuple": rf"\b{n}\s*,",
+        "a target in brackets": rf"[(\[]\s*{n}\s*[)\]][\s)\],]*=(?!=)",
+        "an import": rf"(?m)^[ \t]*(?:from[ \t]+\S+[ \t]+)?import\b(?:[^\n(]*|[ \t]*\([^)]*)\b{n}\b",
+        "an as": rf"\bas[\s(\[]+{n}\b",
+        "a class": rf"\bclass\s+{n}\b",
+        "a target of for": rf"\bfor\s+(?:(?!\bin\b)[^\n:])*\b{n}\b",
+        "a case pattern": rf"(?m)^[ \t]*case\s+(?:(?!\bif\b)[^\n])*\b{n}\b",
+        "global or nonlocal": rf"\b(?:global|nonlocal)\s[^\n]*\b{n}\b",
+        "the name in quotes": rf"""["']{n}["']""",
+    }
 
 
 class PageGuard(DrawsCase):
@@ -47,34 +68,53 @@ class PageGuard(DrawsCase):
         patch_wall.start()
         self.addCleanup(patch_wall.stop)
         self.keyed(KEY)
-        self.read(source=MAC, token=KEY, draws="need_pictures,pages", present=True)
+        head = self.read(source=MAC, token=KEY, draws="need_pictures,pages", present=True)
         self.assertTrue(hub.computer_draws("pages"))            # every condition behind the wall holds
         self.assertFalse(hub.pages_open())
-        self.assertNotIn("pages", hub.ui_features())
+        self.assertFalse(hub.pages_for(hub.DRAWS_COMPUTER))
+        self.assertNotIn("pages", head["ui_features"])
         for agent in hub.agents():                              # no session of any agent gets a page tool
             given = {t["name"] for t in hub.tools_for(agent)}
             self.assertFalse(given & set(hub.PAGE_TOOLS), agent)
         with patch.object(hub, "PAGES_SHIPPED", True):
             self.assertTrue(hub.pages_open())                   # the wall alone kept it closed
-            self.assertIn("pages", hub.ui_features())
+            head = self.read(source=MAC, token=KEY, draws="need_pictures,pages", present=True)
+            self.assertIn("pages", head["ui_features"])
             given = set().union(*({t["name"] for t in hub.tools_for(agent)} for agent in hub.agents()))
             self.assertTrue(given & set(hub.PAGE_TOOLS))        # so the loop above can see a page tool
 
     def test_the_wall_opens_only_with_doors_pass_on_record(self):
-        """The hub writes PAGES_SHIPPED in one line only, the literal True or False, and the constant is True only with
-        the gate's pass line on record: a line of lanes/agent-artifacts.md that is exactly "GATE-PASS pages-constant"
-        and 40 hex digits (that file's form for the gate's pass lines, which only the gate's session writes). The bugs:
-        a commit opens artifacts on every fleet with no read of the security area's; or the constant comes from a
-        setting, an environment variable or a later write, which the ruling forbids. A text check, since ast.parse of
-        the hub takes seconds. A known limit: ship.py runs no test for a change of lane files alone, so this catches a
-        flip of the constant, not a lane edit after it. While the wall is closed nothing is open, and the test checks
-        only the literal: a skip there would send this module to the Mac's line in each ship run (a skip that ship.py's
-        SANDBOX_SKIPS does not hold)."""
+        """The constant is True only with the gate's pass line on record: a line of lanes/agent-artifacts.md that is
+        exactly "GATE-PASS pages-constant" and 40 hex digits (that file's form for the gate's pass lines, which only the
+        gate's session writes). The bugs: a commit opens artifacts on every fleet with no read of the security area's;
+        or the constant, or pages_open(), takes its value from a setting, an environment variable or a later write,
+        which the ruling forbids. A known limit: ship.py runs no test for a change of lane files alone, so this catches
+        a flip of the constant, not a lane edit after it. While the wall is closed the test checks only the text: a
+        skip there would send this module to the Mac's line in each ship run (a skip that ship.py's SANDBOX_SKIPS does
+        not hold).
+
+        It reads the hub's parts as one text (hub_source(); ast.parse of the hub takes seconds) for these forms, and no
+        other: an assignment of PAGES_SHIPPED other than its one line at its first column, the literal True or False,
+        and of pages_open other than its one def (=, := or an augmented one); for either name, an annotation, a target
+        in a tuple, in brackets or after `for`, an import, an `as`, a class, a case pattern, global or nonlocal, or the
+        name in quotes (globals()[...], setattr); a def of PAGES_SHIPPED; a decorator line over def pages_open; and
+        pages_open() with anything but the wall as its first statement after its docstring (a condition beside it, such
+        as `if not (PAGES_SHIPPED or os.environ.get(...))`, opens what the constant keeps shut)."""
         source = hub_source()                                   # every part of the hub, as one text
-        writes = re.findall(r"(?m)^.*\bPAGES_SHIPPED\b\s*(?::=|//=|\*\*=|<<=|>>=|[-+*/|&^%@]?=(?!=)).*$", source)
+        assign = r"\s*(?::=|//=|\*\*=|<<=|>>=|[-+*/|&^%@]?=(?!=))"
+        writes = re.findall(rf"(?m)^.*\bPAGES_SHIPPED\b{assign}.*$", source)
         self.assertIn(writes, (["PAGES_SHIPPED = False"], ["PAGES_SHIPPED = True"]),
                       "the hub must write PAGES_SHIPPED once, at its first column, as the literal True or False")
-        self.assertNotRegex(source, r"""global\s[^\n]*\bPAGES_SHIPPED\b|["']PAGES_SHIPPED["']""")
+        opens = rf"(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+pages_open\b|\bpages_open\b{assign}"
+        self.assertEqual(len(re.findall(opens, source)), 1, "hub.py must bind pages_open once, with its def")
+        for name in ("PAGES_SHIPPED", "pages_open"):
+            for form, pattern in wall_bindings(name).items():
+                self.assertNotRegex(source, pattern, f"hub.py binds {name} in another form: {form}")
+        self.assertNotRegex(source, r"\bdef\s+PAGES_SHIPPED\b", "hub.py binds PAGES_SHIPPED in another form: a def")
+        self.assertNotRegex(source, r"(?m)^[ \t]*@[^\n]*\n(?:[ \t]*(?:#[^\n]*)?\n)*[ \t]*(?:async[ \t]+)?def[ \t]+"
+                                    r"pages_open\b", "a decorator wraps pages_open()")
+        self.assertRegex(source, r'(?m)^def pages_open\(\):\n    """(?:[^"]|"(?!""))*"""\n    if not PAGES_SHIPPED:\n'
+                                 r"        return False\n", "pages_open() must read the wall alone, first")
         if not hub.PAGES_SHIPPED:
             return
         lane = Path(hub.CODE_DIR).resolve() / "lanes" / "agent-artifacts.md"
@@ -363,6 +403,52 @@ class PageStore(DrawsCase):
 
         with self.assertRaises(hub.Refusal):
             hub.read_bundle(str(bad_zip), str(Path(self.tmp.name) / "unpacked-bad.sqlite3"))
+
+    @unittest.skipUnless(os.path.isdir(os.path.join(ROOT, "app")),
+                         "the apps' folder app/ is not in this tree (the published repository has none)")
+    def test_a_copys_artifact_files_are_named_by_the_rule_that_the_apps_read(self):
+        """C5 and Door's ruling on the names in pages/ (3 December 2026): an artifact's files are named by one rule,
+        page_names.py, which the hub (a version's files, a backup copy's members) and the helper (fleet.collect_page)
+        read, and app/vectors/page-box.json holds for the apps (FleetRestore.Manifest.isPageMember, RestoreTests). The
+        bugs: the module and the file drift apart (a refused group or ending dropped, a wider part, another
+        extension), so the Mac app takes and sends a copy that the hub's restore refuses, or a helper, hub or app takes
+        a package.json, a node_modules folder, a vite.config.js or a CLAUDE.md that a later session runs or reads as
+        its rules; or the hub keeps a copy of its own of the rule (test_page_files holds the helper's cases)."""
+        with open(os.path.join(ROOT, "app", "vectors", "page-box.json"), encoding="ascii") as f:
+            names = json.load(f)["names"]
+        rule = page_names
+        self.assertEqual((names["longest"], names["depth"], names["part"], names["extensions"]),
+                         (rule.PATH_MAX, rule.DEPTH, rule.PART.pattern, sorted(rule.EXTENSIONS)))
+        self.assertEqual((names["refused"], names["refused_endings"]), (
+            {group: sorted(one) for group, one in rule.REFUSED_NAMES.items()}, list(rule.REFUSED_ENDINGS)))
+        self.assertEqual((names["devices"], names["deploy_tops"], names["deploy_extension"]),
+                         (sorted(rule.DEVICES), sorted(rule.DEPLOY_TOPS), rule.DEPLOY_EXTENSION))
+        widest = names["part_longest"]
+        self.assertEqual((bool(rule.PART.fullmatch("c" * widest)), bool(rule.PART.fullmatch("c" * (widest + 1)))),
+                         (True, False))
+        self.assertIs(hub.page_names, rule)         # the hub reads the rule there, with no copy of its own
+        members = names["members"]
+        self.assertEqual({m["member"] for m in members}, {True, False})
+        refused_paths = [m["name"].split("/") for m in members if not m["member"]]
+        for group, refused in names["refused"].items():
+            for name in refused:            # a case of each as a file, as a folder, in capitals and with a last dot
+                self.assertEqual((any(p[-1] == name for p in refused_paths), any(name in p[:-1] for p in refused_paths),
+                                  any(x.lower() == name != x for p in refused_paths for x in p),
+                                  any(name + "." in p[:-1] for p in refused_paths)),
+                                 (True, True, True, True), (group, name))
+        for m in members:
+            self.assertIs(hub.page_backup_member(m["name"]), m["member"], m)
+
+    def test_each_runtime_file_that_the_door_never_writes_is_a_refused_page_name(self):
+        """Door's ruling of 3 December 2026 on more page names, (a): the instruction group holds the first part of each
+        path that the door never lets an agent write (door_targets.NEVER_PATHS: an AI runtime's instructions and
+        settings), but the door's own two. page_names imports nothing of the door, so it keeps a copy. The bug: Door
+        adds a runtime's file there and the page rule lacks it, so a page can carry .vscode/tasks.json or a runtime's
+        folder of commands once the dot rule or the extension list changes."""
+        own = {"policy.hujson", "scripts/security/check-tailnet-policy.mjs"}
+        firsts = {path.split("/", 1)[0].lower() for path in door_targets.NEVER_PATHS if path not in own}
+        self.assertEqual(firsts - set(page_names.REFUSED_NAMES["instructions"]), set())
+        self.assertFalse([name for name in firsts if page_names.part_ok(name)])
 
 
 if __name__ == "__main__":

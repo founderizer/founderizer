@@ -1934,18 +1934,33 @@ def app_not_drawing(name):
     An app's word counts only with the key that the app has now and in this generation of the records: a new key of
     the computer, a new enrollment of a device and a restore each end it until that app's next read says it again.
     Silence is "no". read_rows only: tools_for asks it inside the transactions of a call."""
-    held, devices = owner_key(), owner_devices()
-    # "" on a hub with no key file, as the computer's reads have no key there; a damaged key file matches no row
-    keys = {DRAWS_COMPUTER: "" if held is None else (held["sha256"] or None)}
-    keys.update({device_app(r["device"]): r["sha256"] for r in read_rows(
-        "SELECT device, sha256 FROM owner_devices ORDER BY device") if r["device"] in devices})
+    devices = owner_devices()
+    apps = [DRAWS_COMPUTER] + [device_app(r["device"]) for r in read_rows(
+        "SELECT device FROM owner_devices ORDER BY device") if r["device"] in devices]
+    return next((app for app in apps if not app_said(app, name)), None)
+
+
+def app_said(app, name):
+    """True only while this one app of the owner's (DRAWS_COMPUTER, or device/<name> of an owner device of team.json
+    that has a key) said that it draws `name`, with the key that it has now and in this generation of the records
+    (app_not_drawing asks it of each app). Any other value of `app` (None for a caller that is no app of the owner's,
+    such as a connected app, or a device that left) said nothing. Silence is "no". read_rows only, and the team through
+    team_read (owner_devices' own value), so that a function of a read of the state may ask it (need_view's
+    computer_draws)."""
+    if app == DRAWS_COMPUTER:
+        held = owner_key()
+        # "" on a hub with no key file, as the computer's reads have no key there; a damaged key file matches no row
+        key = "" if held is None else (held["sha256"] or None)
+    elif isinstance(app, str) and app.startswith("device/") and \
+            app[len("device/"):] in (team_read().get("owner_devices") or {}):
+        row = read_row("SELECT sha256 FROM owner_devices WHERE device=?", (app[len("device/"):],))
+        key = row["sha256"] if row else None
+    else:
+        return False
     generation = read_row("SELECT v FROM kv WHERE k='db_id'")
-    said = {r["app"]: draws_row(r) for r in read_rows("SELECT app, key, db, names FROM app_draws")}
-    for app, key in keys.items():
-        row = said.get(app)
-        if row is None or key is None or not generation or row[:2] != (key, generation["v"]) or name not in row[2]:
-            return app
-    return None
+    row = read_row("SELECT key, db, names FROM app_draws WHERE app=?", (app,))
+    said = draws_row(row) if row else None
+    return bool(said and key is not None and generation and said[:2] == (key, generation["v"]) and name in said[2])
 
 
 def apps_draw(name):
@@ -1974,18 +1989,24 @@ def pages_open():
     return bool(held and held.get("sha256") and computer_draws("pages"))
 
 
+def pages_for(app):
+    """What one calling app gets of agent artifacts (the gate's M1, 3 December 2026): True only while artifacts are
+    open on this hub (pages_open: the wall, the owner computer's key and its word "pages") AND this app said "pages"
+    itself (app_said). So a phone or a PC app whose build never said the word gets no "pages" feature and no artifact on
+    a report, whatever the Mac said. app: DRAWS_COMPUTER for the owner's computer, device/<name> for an enrolled device
+    (Handler.draws_app), None for a caller that is no app of the owner's (a connected app): False. A read of the state
+    asks it once, inside its state_moment() (its reads are of that moment, SNAP, and take no LOCK; team_read is the
+    moment's team), and passes the answer in (app_features, the report readers, the marks of the older reports), so
+    that its features, its reports and its `seq` follow one answer."""
+    return pages_open() and (app == DRAWS_COMPUTER or app_said(app, "pages"))
+
+
 def computer_draws(name, device=None):
     """True only while the app on the owner's computer said that it draws `name`, with its key of now and in this
-    generation (app_not_drawing, for the computer alone): what only the Mac does, such as the owner key's signature at
-    the press of a key's Give (need_give_key_refusal). device: the app of that enrolled owner device in its place, for
-    a press that only an app which shows the thing may make (need_draft_hand). read_rows only."""
-    held = owner_key() if device is None else read_row("SELECT sha256 FROM owner_devices WHERE device=?", (device,))
-    key = (held["sha256"] or None) if held else "" if device is None else None
-    generation = read_row("SELECT v FROM kv WHERE k='db_id'")
-    row = read_row("SELECT key, db, names FROM app_draws WHERE app=?",
-                   (DRAWS_COMPUTER if device is None else device_app(device),))
-    said = draws_row(row) if row else None
-    return bool(said and key is not None and generation and said[:2] == (key, generation["v"]) and name in said[2])
+    generation (app_said): what only the Mac does, such as the owner key's signature at the press of a key's Give
+    (need_give_key_refusal). device: the app of that enrolled owner device in its place, for a press that only an
+    app which shows the thing may make (need_draft_hand). read_rows only."""
+    return app_said(DRAWS_COMPUTER if device is None else device_app(device), name)
 
 
 def save_recovery_copy(device, sealed):

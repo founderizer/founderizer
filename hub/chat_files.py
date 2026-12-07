@@ -149,13 +149,18 @@ def page_summary(row):
 
 
 def page_link_view(row):
-    """Public linked-artifact entry on a report in report_views / mobile_chat."""
+    """Public linked-artifact entry on a report in report_views / mobile_chat, with no version, which each write_page
+    moves and no trigger watches (an app reads the artifact's version from GET /ui/pages/PG-<id>). title and ended are
+    watched by the triggers that mark a report (row_block_page_update and the cursor's watch of pages), so a report's
+    block mark and the cursor move when they change. name and keeper are watched by none: they change only with a
+    rename of the keeper or a move of its artifacts to another keeper (pages_move_keeper), and only the keeper links
+    an artifact to its reports (page_link_rows), so that write moves or removes those reports, which moves their marks,
+    and changes the team, which resets the cursor."""
     return {
         "id": f"PG-{row['id']}",
         "name": row["name"],
         "title": row["title"],
         "keeper": row["keeper"],
-        "current_version": row["current_version"],
         "ended": row["ended"],
     }
 
@@ -199,7 +204,7 @@ def carried_pages(report_ids):
     out = {}
     for chunk in id_lists(list(report_ids)):
         marks = ",".join("?" * len(chunk))
-        for r in q(f"SELECT pl.report, p.id, p.name, p.title, p.keeper, p.current_version, p.ended "
+        for r in q(f"SELECT pl.report, p.id, p.name, p.title, p.keeper, p.ended "
                    f"FROM page_links pl JOIN pages p ON p.id=pl.page "
                    f"WHERE pl.report IN ({marks}) ORDER BY pl.created, pl.page", chunk):
             out.setdefault(r["report"], []).append(page_link_view(r))
@@ -209,23 +214,23 @@ def carried_pages(report_ids):
 def page_links_window(before=None):
     """Read linked artifacts for /ui/state reports inside state_moment() (window when `before` is int, else all)."""
     if before is not None:
-        return q("SELECT pl.report, p.id, p.name, p.title, p.keeper, p.current_version, p.ended "
+        return q("SELECT pl.report, p.id, p.name, p.title, p.keeper, p.ended "
                  "FROM page_links pl JOIN pages p ON p.id=pl.page "
                  "WHERE pl.report >= ? OR pl.report < 0 ORDER BY pl.created, pl.page", (before,))
-    return q("SELECT pl.report, p.id, p.name, p.title, p.keeper, p.current_version, p.ended "
+    return q("SELECT pl.report, p.id, p.name, p.title, p.keeper, p.ended "
              "FROM page_links pl JOIN pages p ON p.id=pl.page ORDER BY pl.created, pl.page")
 
 
 def page_links_between(start, end):
     """Read linked artifacts for one /ui/older reports block inside state_moment()."""
-    return q("SELECT pl.report, p.id, p.name, p.title, p.keeper, p.current_version, p.ended "
+    return q("SELECT pl.report, p.id, p.name, p.title, p.keeper, p.ended "
              "FROM page_links pl JOIN pages p ON p.id=pl.page "
              "WHERE pl.report >= ? AND pl.report < ? ORDER BY pl.created, pl.page", (start, end))
 
 
 def page_links_for_report(report_id):
     """Read linked artifacts for one owner report (cursor_row)."""
-    return read_rows("SELECT pl.report, p.id, p.name, p.title, p.keeper, p.current_version, p.ended "
+    return read_rows("SELECT pl.report, p.id, p.name, p.title, p.keeper, p.ended "
                      "FROM page_links pl JOIN pages p ON p.id=pl.page "
                      "WHERE pl.report=? ORDER BY pl.created, pl.page", (report_id,))
 

@@ -11,8 +11,10 @@
 - What a session reads of artifacts while they are open: the pack `pages`, the keeper's start and the `files` field."""
 import base64
 import hashlib
+import http.client
 import json
 import re
+import socket
 import sqlite3
 import threading
 import time
@@ -326,6 +328,77 @@ class PageTools(DrawsCase):
         self.assertIn("No pack is named pages. The packs: ", text)
         self.assertNotIn(", pages", text)
 
+    def head_only(self, agent):
+        """The answer to a POST /helper/pages/<agent> whose head says 34 MiB and whose body never comes: (status,
+        answer), or socket.timeout when the hub waits for the body."""
+        with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=5) as raw:
+            raw.sendall(f"POST /helper/pages/{agent} HTTP/1.1\r\nHost: 127.0.0.1:{self.server.server_port}\r\n"
+                        f"Content-Type: application/json\r\nContent-Length: {hub.PAGE_BODY_MAX}\r\n\r\n".encode())
+            raw.settimeout(2)       # a body's time is far longer, and its 34 MiB never come
+            answer = http.client.HTTPResponse(raw)
+            answer.begin()
+            return answer.status, json.loads(answer.read())
+
+    def test_an_upload_that_no_write_page_waits_for_is_refused_before_its_body(self):
+        """R11: POST /helper/pages/<agent> takes up to PAGE_BODY_MAX (34 MiB) and one of the few places of the
+        uploads. Its head check asked only for the agent's key, so a helper (a fault, or a stolen key) could send
+        34 MiB while artifacts were closed or while no write_page waited, and the hub read all of it before the route
+        said 409 or taken False. Now such a head gets 409 at once, with no byte of its body read: while artifacts are
+        closed, while open with no write_page of that agent waiting (another agent's wait, or a wait whose upload the
+        hub checks now, does not count), and an upload for a waiting write_page still passes the head (taken False
+        for a wrong token comes from the route, after the body)."""
+        self.assertEqual(self.head_only("wes"), (409, {"error": hub.PAGES_CLOSED_WORDS}))
+        self.open_pages()
+        none = (409, {"error": "no write_page of yours waits for its files now: call write_page"})
+        self.assertEqual(self.head_only("wes"), none)
+
+        def wait(token, agent, checking=False):
+            with hub.PAGES_LOCK:
+                hub.PAGES_PENDING[token] = {"agent": agent, "page": "board", "event": threading.Event(),
+                                            "answer": None, "done": False, "checking": checking}
+            self.addCleanup(hub.PAGES_PENDING.pop, token, None)
+        wait("lena-token", "lena")
+        wait("checked-token", "wes", checking=True)
+        self.assertEqual(self.head_only("wes"), none)
+        wait("wes-token", "wes")
+        self.assertEqual(self.post_helper_pages("wes", {"page": "board", "token": "nope", "files": []}),
+                         (200, {"taken": False}))
+        with self.assertRaises(socket.timeout):     # its head passed: the hub waits for its body
+            self.head_only("wes")
+
+    def test_a_page_request_whose_write_page_waits_no_more_goes_out_no_more(self):
+        """Reader B's point 3 (3 December 2026): a write_page's wait lives in memory (PAGES_PENDING) and ends at its
+        time, at its answer, or with a restart of the hub, while its page_files event stays. The bug: each poll of the
+        helper gave that event again, the upload got 409 at its head (R11), and a helper on a slow link read a reset in
+        place of the 409 (its 34 MiB did not come in BODY_MOST), acknowledged nothing and sent the files again at each
+        round, without end. Now the poll gives the event only while its wait stands, holds it back while its upload is
+        being checked, and marks it as taken (helper_ack) once no wait stands."""
+        self.open_pages()
+
+        def event(token):
+            return hub.emit("wes", "page_files", "Send the files of pages/board/",
+                            extra={"page": "board", "token": token})
+
+        def given():
+            with urllib.request.urlopen(f"{self.base}/events/wes?delivery=1&after=0&wait=0", timeout=10) as r:
+                answer = json.loads(r.read().decode("utf-8"))
+            return {e["id"] for e in answer["events"] if e["kind"] == "page_files"}
+
+        def taken(event_id):
+            return hub.q1("SELECT helper_ack FROM events WHERE id=?", (event_id,))["helper_ack"] is not None
+
+        lost, live = event("lost-token"), event("live-token")   # a restart lost the first wait; the second stands
+        wait = {"agent": "wes", "page": "board", "event": threading.Event(), "answer": None, "done": False,
+                "checking": False}
+        with hub.PAGES_LOCK:
+            hub.PAGES_PENDING["live-token"] = wait
+        self.addCleanup(hub.PAGES_PENDING.pop, "live-token", None)
+        self.assertEqual((given(), taken(lost), taken(live)), ({live}, True, False))
+        wait["checking"] = True                     # its upload is being checked: not again, and not settled
+        self.assertEqual((given(), taken(live)), (set(), False))
+        wait.update(checking=False, done=True)      # its time ended
+        self.assertEqual((given(), taken(live)), (set(), True))
+
     def test_write_page_end_to_end_helper_route_secret_scan_and_budgets(self):
         """write_page streams files through POST /helper/pages/<agent>, validates paths/page.json, runs whole-version
         secret scan under page_check_lock (422 hit), enforces budgets/DISK_LOW, and prunes dropped lists."""
@@ -360,9 +433,9 @@ class PageTools(DrawsCase):
         f_idx = hub.q1("SELECT sha256, size FROM page_files WHERE version_id=? AND path='index.html'", (ver["id"],))
         self.assertEqual(hub.page_bytes(f_idx["sha256"], f_idx["size"]), b"<!doctype html><h1>Board</h1>")
 
-        # Unknown token returns taken=False
+        # No write_page waits: 409 at the head (R11), before the body
         self.assertEqual(self.post_helper_pages("wes", {"page": "board", "token": "nope", "files": []}),
-                         (200, {"taken": False}))
+                         (409, {"error": "no write_page of yours waits for its files now: call write_page"}))
 
         # Missing index.html refused (400)
         (text, err), code, _ = self.write_via_helper("wes", ctx, "board", {"app.js": "x"})
@@ -433,6 +506,11 @@ class PageTools(DrawsCase):
             self.assertIn("registered secret", text)
             self.assertNotIn(secret_val[:8], text)
             self.assertNotIn(odd_val[:8], text)
+        # The agent reads the helper's whole reason, after the longest path that it can name
+        reason = f"{'a' * 100}/{'b' * 95}.gif: {fleet.PAGE_BAD_NAME}"
+        (text, err), _code, _ = self.write_via_helper("wes", ctx, "board", {}, helper_error=reason)
+        self.assertTrue(err, text)
+        self.assertIn(reason, text)
         # A page's name and a row's key are kept and shown, so they hold no key either
         name_val = "pagename7k2m9x4q1w8e"
         self.add_secret(name_val, salt="pgs3")

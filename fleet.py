@@ -1451,7 +1451,7 @@ DENY = ["Read(~/.fleet/**)", "Edit(~/.fleet/**)", "Bash(*.fleet/*)"] + UNSEEN_TO
 CHROME_TOOLS = "mcp__claude-in-chrome__*"      # the tools that Claude Code's --chrome adds to a browser task
 # The files of this checkout that no worker session edits: Fleet's code, the rules, the owner's files, and the agents'
 # skills, which an agent changes with write_skill only (design v4 D1).
-PROTECTED = ("fleet.py", "hook_clean.py", "hook_hosts.py", "tool_proxy.py", "hidden.py", "remote_mcp.py", "lifecycle.py", "onboard.py", "vault.py", "acp_runner.py", "claude_runner.py", "runner_io.py", "acp_programs.py", "prices/**", "pins.py", "prices.py", "screen_runner.py", "locked_runner.py", "desktop.py", "FleetWorker.swift", "worker_install.py", "install-worker.sh", "Install Fleet Worker.command", "hub.py", "hub/**", "wakeups.py", "usage.py", "threads.py", "selftest.py", "test_logins.py", "tests/test_logins.py", "verify.py", "verify_case.py", "pilot.py", "publish.py", "publish/**", "team.json", "RULES.md", "rules/**", "CLAUDE.md", "AGENTS.md", "profiles/**", "skills/**")
+PROTECTED = ("fleet.py", "hook_clean.py", "hook_hosts.py", "tool_proxy.py", "hidden.py", "remote_mcp.py", "lifecycle.py", "page_names.py", "onboard.py", "vault.py", "acp_runner.py", "claude_runner.py", "runner_io.py", "acp_programs.py", "prices/**", "pins.py", "prices.py", "screen_runner.py", "locked_runner.py", "desktop.py", "FleetWorker.swift", "worker_install.py", "install-worker.sh", "Install Fleet Worker.command", "hub.py", "hub/**", "wakeups.py", "usage.py", "threads.py", "selftest.py", "test_logins.py", "tests/test_logins.py", "verify.py", "verify_case.py", "pilot.py", "publish.py", "publish/**", "team.json", "RULES.md", "rules/**", "CLAUDE.md", "AGENTS.md", "profiles/**", "skills/**")
 # No Claude session that a helper starts loads a setting source of its machine (--setting-sources ''). A Mac keeps one
 # desktop user for its agents (PRODUCT.md P2), so that person's own CLAUDE.md, rules, skills, agents, plugins and hooks
 # would steer every agent there unseen, and an agent could write them to steer its own later sessions; and the
@@ -8713,19 +8713,25 @@ def open_output(full):
 # ---------------------------------------------------------------- agent artifacts (helper feature page_files)
 # When an agent writes an artifact (write_page), the hub asks this helper for the files of pages/<name>/ in its
 # checkout. Unlike collect_outputs (which skips bad entries), a symbolic link or non-regular file anywhere in the path
-# refuses the whole version so no file outside pages/<name>/ can ever be read. The name and extension rules match
-# app/vectors/page-box.json. They are lifecycle's: the follow at each task start keeps in pages/ only what they let
-# through (lifecycle._prune_pages).
+# refuses the whole version so no file outside pages/<name>/ can ever be read. The names are the one rule of
+# page_names.py, which app/vectors/page-box.json holds for the apps. The page folder's name is lifecycle's: the follow
+# at each task start keeps in pages/ only what lifecycle lets through (lifecycle._prune_pages).
 PAGE_NAME = lifecycle.PAGE_NAME
 PAGE_FILES = 100
 PAGE_FILE_MAX = 8 * 1024 * 1024
 PAGE_TOTAL_MAX = 24 * 1024 * 1024
-PAGE_DEPTH = lifecycle.PAGE_DEPTH
-PAGE_PATH_MAX = 200                     # longest relative path inside pages/<name>/ (page-box.json names.longest)
-PAGE_SEGMENT = lifecycle.PAGE_SEGMENT
-PAGE_EXTENSIONS = lifecycle.PAGE_EXTENSIONS
-PAGE_BAD_NAME = ("its name must use ASCII letters, digits, . _ -, not start with ., be at most 200 characters, "
-                 "not be AGENTS.md, and use an allowed extension")
+# Why a name of an artifact is refused, in the words that an agent reads: a file's and a folder's. The extensions are
+# page_names.EXTENSIONS (test_page_files checks the two lists).
+PAGE_BAD_PART = ("be at most 120 characters, not start or end with ., and not be a Windows device name (con, nul, com1 "
+                 "and the like), a name that a tool takes code or commands from (node_modules, package.json, "
+                 "gulpfile.js, firebase.json, a name that ends in .config.js or .conf.js, and the like), a deploy's "
+                 "server code (_worker.js, middleware.js) or an AI runtime's instructions or settings (AGENTS.md, "
+                 "CLAUDE.md, .vscode, crush.json and the like)")
+PAGE_BAD_FOLDER = f"its name must use ASCII letters, digits, . _ -, {PAGE_BAD_PART}"
+PAGE_BAD_NAME = ("its name must use ASCII letters, digits, . _ -, end in one of the extensions css, csv, html, jpg, "
+                 "js, json, png, svg, txt, webp or woff2, in lower case (pages/ keeps no other file: a .jpeg, .ico, "
+                 ".ttf or .PNG goes at the next task start), not be a .js file below a top folder api, functions or "
+                 f"netlify (a deploy's server code), {PAGE_BAD_PART}")
 
 
 def _open_dir_nofollow(parent_fd, segment, label):
@@ -8759,6 +8765,9 @@ def collect_page(kit, name):
     with base64 bytes, or ([], reason) when anything in the path or folder fails the rules. A symbolic link anywhere
     from `kit` down through `pages/`, `<name>/`, or any child folder or file refuses the whole version, and so does a
     file with a second name (a hard link)."""
+    # Here, not at the top: the copy of this file in /usr/local/lib/fleet-browser runs with a few modules beside it
+    # (hubsetup.py), and a browser never sends an artifact.
+    import page_names
     if not isinstance(name, str) or not PAGE_NAME.fullmatch(name):
         return [], "invalid page folder name"
     if not isinstance(kit, str) or not kit:
@@ -8785,6 +8794,8 @@ def collect_page(kit, name):
             nonlocal total
             for entry in sorted(os.listdir(dir_fd)):
                 rel = f"{prefix}/{entry}" if prefix else entry
+                if len(rel) > page_names.PATH_MAX:      # never a part of it in these words, as for a folder's name
+                    raise ValueError(f"a path in pages/{name} is longer than {page_names.PATH_MAX} characters")
                 try:
                     st = os.lstat(entry, dir_fd=dir_fd)
                 except OSError:
@@ -8792,12 +8803,12 @@ def collect_page(kit, name):
                 if stat.S_ISLNK(st.st_mode):
                     raise ValueError(f"{rel} is a symbolic link")
                 if stat.S_ISDIR(st.st_mode):
-                    if not PAGE_SEGMENT.fullmatch(entry):
+                    if not page_names.part_ok(entry):
                         # no name of a folder in these words: it can be the first part of a key with a "/" in it,
                         # which the hub's search of them finds only whole (the readers of the page rule, rounds 4-5)
-                        raise ValueError(f"a folder in pages/{name}: {PAGE_BAD_NAME}")
-                    if depth + 1 >= PAGE_DEPTH:
-                        raise ValueError(f"a folder in pages/{name} is deeper than {PAGE_DEPTH} names")
+                        raise ValueError(f"a folder in pages/{name}: {PAGE_BAD_FOLDER}")
+                    if depth + 1 >= page_names.DEPTH:
+                        raise ValueError(f"a folder in pages/{name} is deeper than {page_names.DEPTH} names")
                     sub_fd = _open_dir_nofollow(dir_fd, entry, rel)
                     try:
                         walk(sub_fd, rel, depth + 1)
@@ -8806,8 +8817,7 @@ def collect_page(kit, name):
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     raise ValueError(f"{rel} is not a regular file")
-                if (len(rel) > PAGE_PATH_MAX or not PAGE_SEGMENT.fullmatch(entry) or "." not in entry or
-                        entry.rsplit(".", 1)[1] not in PAGE_EXTENSIONS):
+                if not page_names.path_ok(rel):
                     raise ValueError(f"{rel}: {PAGE_BAD_NAME}")
                 low = rel.lower()
                 if low in seen_lower:

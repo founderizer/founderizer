@@ -99,7 +99,7 @@ class LiveChanges(ManagerSwitch):
 
     def test_health_says_how_often_the_signal_moves(self):
         changes = self.request("/ui/health?db=test-generation")[1]["changes"]
-        self.assertEqual(set(changes), {"state_per_minute", "activity_per_minute", "waiting"})
+        self.assertEqual(set(changes), {"state_per_minute", "activity_per_minute", "waiting", "page_waiting"})
 
     def test_a_window_list_that_changes_counts_and_the_banner_follows_it(self):
         self.status()

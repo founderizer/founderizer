@@ -453,7 +453,8 @@ class Marks(RowsCase):
 
     def test_a_linked_artifact_moves_the_mark_of_its_report_block(self):
         """H3: linking, renaming, ending, or unlinking an artifact moves the block mark of its older report; a row
-        write (updating only pages.updated) moves no block."""
+        write (updating only pages.updated) moves no block, and nor does a new version (C2/R24): the report's entry
+        shows no version, so an entry that showed one with no trigger on it would leave an app with the old block."""
         self.fill_rows()
         q = hub.q
         old = self.reports[0]
@@ -469,6 +470,8 @@ class Marks(RowsCase):
                     "UPDATE pages SET ended=? WHERE id=?", (T0, page_id))),
                 (False, "a linked artifact's updated time moves (a row write)", lambda: q(
                     "UPDATE pages SET updated=? WHERE id=?", (T0 + 5, page_id))),
+                (False, "a linked artifact gets a new version (write_page)", lambda: q(
+                    "UPDATE pages SET current_version=2, updated=? WHERE id=?", (T0 + 6, page_id))),
                 (True, "the artifact link leaves", lambda: q(
                     "DELETE FROM page_links WHERE page=? AND report=?", (page_id, old))),
             ):

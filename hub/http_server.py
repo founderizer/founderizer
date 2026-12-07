@@ -688,6 +688,12 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 record_mac_build_taken(int(mac_ua.group(1)))
         return True
 
+    def draws_app(self):
+        """The app of this request as app_draws names it, after ui_allowed said yes: DRAWS_COMPUTER for the owner's
+        computer, device/<name> for the enrolled device that ui_allowed found (ui_device). What a read gives of agent
+        artifacts follows that app's own word (pages_for)."""
+        return DRAWS_COMPUTER if self.ui_device is None else device_app(self.ui_device)
+
     def draws_heard(self):
         """On GET /ui/state and GET /ui/mobile, after ui_allowed said yes: what this read says of what its app draws
         (draws_heard, owner API 1.285). The app is the one of the address that ui_allowed checked, and the key is the
@@ -888,7 +894,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
     def file_sender_allowed(self):
         """Before a file's bytes come (do_POST): the check of its route that its head carries, the credential or the
         one-time line, so that a caller that the route refuses gets that refusal now, and takes no place of the
-        uploads and no time of a file's body. The route checks it again after the body, and that check decides. Else
+        uploads and no time of a file's body. The route checks it again after the body, and that check decides. An
+        artifact's files also need artifacts open and a write_page of their agent that waits for them (R11). Else
         False, with the route's own answer sent."""
         parts = self.route()[0]
         if parts == ["ui", "attachments"]:
@@ -896,9 +903,20 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         if parts == ["bridge", "files"]:
             return self.bridge_allowed()
         if parts[:2] in (["helper", "outputs"], ["helper", "pages"]):
-            if parts[2] in agents():
-                return self.allowed(parts[2])
-            self.json(404, {"error": "unknown agent"})
+            if parts[2] not in agents():
+                self.json(404, {"error": "unknown agent"})
+            elif not self.allowed(parts[2]):
+                return False
+            elif parts[1] != "pages":
+                return True
+            # R11: an artifact's files (up to PAGE_BODY_MAX) come only while artifacts are open and a write_page of
+            # this agent waits for them, so that no other upload takes a place of the uploads or a body's time
+            elif not pages_open():
+                self.json(409, {"error": PAGES_CLOSED_WORDS})
+            elif not page_files_waiting(parts[2]):
+                self.json(409, {"error": "no write_page of yours waits for its files now: call write_page"})
+            else:
+                return True
         elif parts[:2] == ["google", "file"] and not google_upload_open(parts[2]):
             self.send(404, "This link is not valid: it was used, it ended, or its task ended.\n",
                       "text/plain; charset=utf-8")
@@ -1684,6 +1702,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                             gone.add(t["id"])           # its helper's list has no window of it (below)
                     if r["kind"] == "chat_stop" and not chat_stop_due(agent, r["id"], extra, now()):
                         continue        # owner feature chat_stop: no late interrupt (chat_stop_due)
+                    if r["kind"] == "page_files" and not page_files_due(agent, r["id"], extra, now()):
+                        continue        # a write_page that waits for no file now (page_files_due)
                     if r["kind"] == "chat" and any(extra.get(k) is not None for k in CHAT_STOPPED):
                         continue        # owner feature chat_stop: a stopped message, and the hub's line about it,
                                         # which the chat's next read gives (CHAT_OPEN)

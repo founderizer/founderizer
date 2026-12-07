@@ -3570,8 +3570,7 @@ def bundle_read(path, records_into):
                 continue        # a skill file of a copy's key name, from a copy of before such names were refused
             output = re.match(r"outputs/(T-[1-9][0-9]{0,17})/", name)     # R15: a task's file, for the hub's store
             output = bool(output and outputs_allow(output.group(1)).match(name))
-            page_m = PAGE_BACKUP_PREFIX.match(name)     # artifacts stage 1 (H4 release 1): accept pages/ members
-            page_member = bool(page_m and page_path_valid(page_m.group(2)) and not COPY_KEY_NAME.match(name))
+            page_member = page_backup_member(name)      # an artifact's file, by page-box.json's one rule (C5)
             if name not in (BACKUP_DB, CENTRAL_MEMBER) and not output and not page_member and not (
                     name.startswith(BACKUP_CONFIG) and CONFIG_FILES.match(name[len(BACKUP_CONFIG):])):
                 raise Refusal(422, f"this copy carries {name}, which is not a file a restore may write")

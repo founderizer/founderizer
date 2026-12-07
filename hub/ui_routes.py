@@ -326,7 +326,7 @@ class UiRoutes:
         if not self.ui_allowed():
             return
         self.draws_heard()              # what this app draws (owner API 1.285)
-        code, result, headers = phone_mobile(query)
+        code, result, headers = phone_mobile(query, self.draws_app())
         if code == 200 and self.headers.get("If-None-Match") == headers["ETag"]:
             return self.send(304, b"", headers=headers)
         return self.json(code, result, headers)
@@ -335,7 +335,7 @@ class UiRoutes:
         """GET /ui/mobile/chat/<agent>: one agent's conversation, one page at a time (phone_chat)."""
         if not self.ui_allowed():
             return
-        return self.json(*phone_chat(agent, query))
+        return self.json(*phone_chat(agent, query, self.draws_app()))
 
     def ui_mobile_ended(self, query):
         """GET /ui/mobile/ended: the head of every ended task (phone_ended)."""
@@ -562,7 +562,7 @@ class UiRoutes:
         leaves out, or one of them (rows_read; owner API 1.258)."""
         if not self.ui_allowed():
             return
-        return self.json(*rows_read(query))
+        return self.json(*rows_read(query, self.draws_app()))
 
     def ui_state(self):
         if not self.ui_allowed():
@@ -570,7 +570,7 @@ class UiRoutes:
         self.draws_heard()
         query = self.route()[1]
         if query.get("head") == "1":
-            return self.json(200, scrub(state_head(repo_address())))
+            return self.json(200, scrub(state_head(repo_address(), self.draws_app())))
         if "since" in query and not self.cursor_valid(query):
             return
         answer = self.cursor_answer(query)
@@ -591,12 +591,12 @@ class UiRoutes:
 
     def cursor_answer(self, query):
         if "since" in query:
-            delta = cursor_delta(query)
+            delta = cursor_delta(query, self.draws_app())
             if delta is not None:
                 return delta
         cursor_flush_external()
         if query.get("view") == "mobile":
-            result = phone_mobile({})[1]
+            result = phone_mobile({}, self.draws_app())[1]
         else:
             result = self.state_snapshot(query)
         if "since" in query:
@@ -708,13 +708,17 @@ class UiRoutes:
         # and messages of the newest keys, and `older_rows`, which says where the others are (rows_read); its duties
         # carry their cases without their steps. Without it, or on a hub whose marks are not in place, every row.
         rest = ROWS["on"] and query.get("rest") == "window"
+        app = self.draws_app()
         with state_moment() as (token, at):
             # The rows, the token and the team of one moment (state_moment): LOCK is held for that moment only. A write
-            # after it is not in this answer, and it moves the token past this answer's (live_changes).
+            # after it is not in this answer, and it moves the token past this answer's (live_changes). What this app
+            # gets of artifacts is of the same moment: a word that it or the computer says during the read is either
+            # in this answer and its `seq`, or after both, so the next delta resets for it (app_draws' watch).
+            pages = pages_for(app)
             result = {"schema_version": 1, "db": kv_get("db_id"), "time": at, "token": token,
                       "manager_flag": manager_flag_shown(),
                       "manager_warning": manager_warning(),
-                      "ui_features": ui_features(), "repository": repository, **teams_state()}
+                      "ui_features": app_features(pages), "repository": repository, **teams_state()}
             sequence = cursor_seq()
             before = older_before() if window else None
             reads = {table: read for table, _, read in OLDER_TABLES}
@@ -741,7 +745,7 @@ class UiRoutes:
                           "rowid >= ? OR rowid < 0) ORDER BY id", (befores["messages"],))
                 report_files = q("SELECT * FROM attachments WHERE report >= ? OR report < 0 ORDER BY id",
                                  (befores["reports"],))
-                report_pages = page_links_window(befores["reports"]) if pages_open() else []
+                report_pages = page_links_window(befores["reports"]) if pages else []
                 outbound = q(f"{ROWS_OUT} AND (report >= ? OR report < 0) GROUP BY report)", (befores["reports"],))
                 reports = rows_window("reports", befores["reports"])
             else:
@@ -749,7 +753,7 @@ class UiRoutes:
                              "ORDER BY u.created,u.request_id")
                 files = q("SELECT * FROM attachments WHERE message IS NOT NULL ORDER BY id")
                 report_files = q("SELECT * FROM attachments WHERE report IS NOT NULL ORDER BY id")    # CHAT-APPS.md 20
-                report_pages = page_links_window() if pages_open() else []
+                report_pages = page_links_window() if pages else []
                 outbound = q("SELECT * FROM chat_out WHERE id IN (SELECT MAX(id) FROM chat_out WHERE kind='message' "
                              "AND report IS NOT NULL GROUP BY report)")
                 reports = q("SELECT * FROM owner_reports ORDER BY id")
@@ -834,7 +838,7 @@ class UiRoutes:
         result["reports"] = report_views(reports, report_files, outbound, report_grants(reports, grant_records, grant_team), report_pages)
         if rest:
             result["older_rows"] = {name: rows_head(name, befores[name], counted[name],
-                                                    rows_team(name, team_reads[name], conf, grant_team))
+                                                    rows_team(name, team_reads[name], conf, grant_team, pages))
                                     for name in ROW_LISTS}
         catalog = knowledge_shown()             # a read that fails lists the catalog that the hub read last
         if catalog is not None:

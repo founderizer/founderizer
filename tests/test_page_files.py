@@ -2,6 +2,7 @@
 in the path), Helper.send_page, and /pages/ in .gitignore so verify.py never warns on an agent's artifacts."""
 import base64
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 import fleet
 import lifecycle
+import page_names
 from leftovers import scratch_home
 
 
@@ -133,12 +135,41 @@ class PageFiles(unittest.TestCase):
             ("too-deep", {"pages/e/1/2/3/4/5/6/a.txt": "x"}),
             ("too-long", {"pages/f/" + ("a" * 197) + ".txt": "x"}),
         ]
-        for label, tree in cases:
+        # Door's ruling (3 December 2026): a file or a folder from which a tool that a session runs in the folder takes
+        # code or commands, or an AI runtime's instructions, in any case and at any depth, with an extension that
+        # passes. The bug: the rule loses a group, and a session's npm, node or AI runtime in the folder runs or reads
+        # as its rules what another session's version put there.
+        named = [
+            ("package-json", {"pages/g/index.html": "ok", "pages/g/package.json": "{}"}),
+            ("node-modules", {"pages/h/index.html": "ok", "pages/h/node_modules/left-pad/index.js": "x"}),
+            ("tool-config", {"pages/i/index.html": "ok", "pages/i/sub/Vite.Config.js": "x"}),
+            ("opencode-json", {"pages/j/index.html": "ok", "pages/j/assets/OpenCode.json": "{}"}),
+            ("instruction-folder", {"pages/k/index.html": "ok", "pages/k/Claude.MD/index.html": "x"}),
+            # Door's second ruling: a runtime's settings, a deploy's server code by its name and by its place, a test
+            # runner's config; and a last dot, which Windows drops, and a Windows device name
+            ("runtime-settings", {"pages/l/index.html": "ok", "pages/l/sub/Crush.json": "{}"}),
+            ("deploy-name", {"pages/m/index.html": "ok", "pages/m/a/_Worker.js": "x"}),
+            ("deploy-place", {"pages/n/index.html": "ok", "pages/n/Functions/a/b.js": "x"}),
+            ("test-runner", {"pages/o/index.html": "ok", "pages/o/karma.conf.js": "x"}),
+            ("last-dot", {"pages/p/index.html": "ok", "pages/p/gulpfile.js./index.js": "x"}),
+            ("device", {"pages/q/index.html": "ok", "pages/q/assets/NUL.txt": "x"}),
+        ]
+        for label, tree in cases + named:
             write(self.kit, tree)
             name = next(iter(tree)).split("/")[1]
             files, err = fleet.collect_page(str(self.kit), name)
             self.assertEqual(files, [], label)
             self.assertIsNotNone(err, label)
+            if label in ("node-modules", "instruction-folder", "last-dot"):     # no folder's name: it can start a key
+                self.assertEqual(err, f"a folder in pages/{name}: {fleet.PAGE_BAD_FOLDER}", label)
+            elif (label, tree) in named or label in ("upper-ext", "bad-ext"):
+                self.assertIn(fleet.PAGE_BAD_NAME, err, label)
+        # The refusal of an extension names the ones that pages/ keeps, and their case, so that an agent can rename a
+        # .jpeg or a .PNG: the follow at each task start removes such a file with no word (lifecycle._prune_pages).
+        # The bug: page_names gets or loses an extension and the words still name the old list.
+        said = re.search(r"one of the extensions (.+?), in lower case", fleet.PAGE_BAD_NAME)[1]
+        self.assertEqual(set(re.findall(r"\w+", said)) - {"or"}, page_names.EXTENSIONS)
+        self.assertEqual(lifecycle.PAGE_EXTENSIONS, page_names.EXTENSIONS)     # what _prune_pages keeps
 
         # Invalid page folder name
         self.assertEqual(fleet.collect_page(str(self.kit), "../escape")[0], [])

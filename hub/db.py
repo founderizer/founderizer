@@ -86,6 +86,7 @@ import mcp
 import oauth_server     # the connected apps' own OAuth server: its pure parts (the MCP address build spec)
 import push
 import refusal_words     # a refusal's code and names: the table of its words, and the answer of an exception
+import page_names       # the one name rule of an agent artifact's files (fleet.collect_page reads it too)
 from refusal_words import refusal_body
 import releases
 from lifecycle import (APP_SERVER, APP_SERVER_RUNTIME, DEPLOY_APP_NOTE, GITHUB_TOKEN, MCP_LIMIT, MCP_NAME,
@@ -1532,12 +1533,17 @@ def change_state():
 
 
 def change_counts(t0=None):
-    """For /ui/health: the changes of the last minute by area, and the waits open now."""
+    """For /ui/health: the changes of the last minute by area, and the waits open now: GET /ui/wait's (waiting) and
+    the artifacts' twin wait's, GET /ui/pages/PG-<id>/wait (page_waiting, PAGE_CHANGE_WAITS), each of which holds a
+    thread of the hub as one of GET /ui/wait does."""
     t0 = t0 or now()
     with CHANGES:
         recent = [name for at, name in CHANGE_TIMES if t0 - at <= 60]
-        return {"state_per_minute": recent.count("state"), "activity_per_minute": recent.count("activity"),
-                "waiting": CHANGE_WAITS[0]}
+        counts = {"state_per_minute": recent.count("state"), "activity_per_minute": recent.count("activity"),
+                  "waiting": CHANGE_WAITS[0]}
+    with PAGE_CHANGES:
+        counts["page_waiting"] = PAGE_CHANGE_WAITS[0]
+    return counts
 
 
 def in_transaction(what):

@@ -2,8 +2,8 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds a Teams part's
 # sealed files; agent artifacts: their files (step A), their tools and their helper route (step B).
 
-import atrest, base64, collections, contextlib, datetime, errno, google, hashlib, json, math, os, re, refusal_words
-import secrets, stat, threading, time, uuid
+import atrest, base64, collections, contextlib, datetime, errno, google, hashlib, json, math, os, page_names, re
+import refusal_words, secrets, stat, threading, time, uuid
 
 
 # ---------------------------------------------------------------- a Teams part's sealed files (decision D10)
@@ -3023,10 +3023,9 @@ PAGE_VERSION_KEEP_BYTES = 64 * 1024 * 1024
 PAGE_SWEEP_EVERY = 3600
 PAGE_SWEEP_BATCH = 2000         # the record entries that one transaction of page_sweep lets go
 PAGE_SHA = re.compile(r"[0-9a-f]{64}")
-PAGE_PATH_MAX = 200
-PAGE_DEPTH = 6
-PAGE_SEGMENT = re.compile(r"(?!(?i:agents\.md)\Z)[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}")
-PAGE_EXTENSIONS = frozenset(("html", "css", "js", "json", "csv", "txt", "png", "jpg", "webp", "woff2", "svg"))
+PAGE_PATH_MAX = page_names.PATH_MAX                 # the one name rule's, by these names here too
+PAGE_DEPTH = page_names.DEPTH
+PAGE_EXTENSIONS = page_names.EXTENSIONS
 PAGE_BACKUP_PREFIX = re.compile(r"pages/PG-([1-9][0-9]{0,17})/(.+)\Z")
 PAGE_KIT_DIR = os.path.join(CODE_DIR, "page_kit")
 PAGE_KIT_FILES = (
@@ -3037,14 +3036,18 @@ PAGE_KIT_BY_PATH = {rel: (disk, ext) for rel, disk, ext in PAGE_KIT_FILES}
 
 
 def page_path_valid(rel):
-    """True when `rel` (a file path inside an artifact version) matches page-box.json's rules."""
-    if not isinstance(rel, str) or not rel or len(rel) > PAGE_PATH_MAX:
-        return False
-    parts = rel.split("/")
-    if len(parts) > PAGE_DEPTH or not all(PAGE_SEGMENT.fullmatch(p) for p in parts):
-        return False
-    leaf = parts[-1]
-    return "." in leaf and leaf.rsplit(".", 1)[1] in PAGE_EXTENSIONS
+    """True when `rel` (a file path inside an artifact version) keeps the one name rule (page_names.path_ok, which
+    app/vectors/page-box.json holds for the apps)."""
+    return page_names.path_ok(rel)
+
+
+def page_backup_member(name):
+    """True when `name`, a member of a backup copy, is an artifact's file: pages/PG-<id>/<path>, with an id of 1 to 18
+    digits and no zero in front, a path that page_path_valid takes, and no name of a copy's key (COPY_KEY_NAME). The one
+    rule of app/vectors/page-box.json (names.members), which the Mac's check of a copy reads too
+    (FleetRestore.Manifest.isPageMember), so that the app sends no copy that a restore refuses for such a name (C5)."""
+    found = PAGE_BACKUP_PREFIX.match(name) if isinstance(name, str) else None
+    return bool(found and page_path_valid(found.group(2)) and not COPY_KEY_NAME.match(name))
 
 
 def page_path_reserved(rel):
@@ -3442,6 +3445,32 @@ PAGES_LOCK = threading.Lock()
 PAGES_PENDING = {}
 PAGE_FILE_CHECKS = threading.Lock()     # H17: guards PAGE_FILE_CHECKS_OF; never CHAT_FILE_CHECKS
 PAGE_FILE_CHECKS_OF = {}                # agent -> the lock of its one whole-version secret search at a time
+
+
+def page_files_waiting(agent):
+    """True while a write_page of this agent waits for its files and no upload is being checked for it (R11): the
+    head check of POST /helper/pages/<agent> refuses any other upload before it reads a byte of the body."""
+    with PAGES_LOCK:
+        return any(p["agent"] == agent and not (p["done"] or p["checking"]) and p["answer"] is None
+                   for p in PAGES_PENDING.values())
+
+
+def page_files_due(agent, event_id, extra, t0):
+    """Whether the helper's delivery poll gives the event page_files (Handler.events): only while the write_page that
+    wrote it waits for its files (PAGES_PENDING holds its token for this agent, with no answer yet). While an upload of
+    it is being checked, the poll holds it back: that check ends the wait, or gives it back. A wait that ended (its
+    time, its answer) or that a restart of the hub lost (PAGES_PENDING lives in memory) waits for no file: the hub
+    marks the event as taken (helper_ack), so that the poll never reads it again. Before, it stayed: each poll gave it
+    again, the head check of the upload refused it with 409 before its body (R11), and a helper on a slow link, whose
+    34 MiB did not come in BODY_MOST, read a reset in place of that answer, acknowledged nothing and sent it again at
+    each round, without end (reader B's point 3, 3 December 2026)."""
+    with PAGES_LOCK:
+        pending = PAGES_PENDING.get(extra.get("token"))
+        if pending is not None and pending["agent"] == agent and not pending["done"] and pending["answer"] is None:
+            return not pending["checking"]
+    with area("quiet"):
+        q("UPDATE events SET helper_ack=COALESCE(helper_ack,?) WHERE id=?", (t0, event_id))
+    return False
 
 
 # What one session may do with pages (page_session_rule): its page tools, in PAGE_TOOLS' order, and the person whose

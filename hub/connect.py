@@ -467,6 +467,10 @@ def cursor_triggers():
         watch(table, [ident("goals", "goal")])
     # The licence: the state's `teams`, and the parts of Teams in `ui_features` (teams_state, ui_features).
     watch("entitlement", [("header", "'teams'", ""), ("header", "'ui_features'", "")])
+    # The word of one of the owner's apps (draws_heard, R24): its `ui_features` ("pages", pages_for), the artifacts
+    # of each report that it reads, and what each Needs-you item shows (computer_draws): a new snapshot. It is written
+    # only when the word changes, quietly: each reader takes it at its next delta.
+    watch("app_draws", [("header", "'ui_features'", ""), reset()])
     # What masks every row (the registered logins), a grant that each report and reader list shows, and a person's name
     # that each duty with a person shows: a new snapshot.
     for table in ("secrets", "resource_grants", "people"):
@@ -682,9 +686,10 @@ def cursor_task(row, mobile, limits=None):
     return task
 
 
-def cursor_value(kind, key, task_before, befores, mobile, limits=None):
+def cursor_value(kind, key, task_before, befores, mobile, limits=None, pages=False):
     """The row as it belongs to this snapshot shape. None removes a deleted or out-of-window row. limits: a function
-    that gives limit_reads' answer of this delta, read at its first call (cursor_delta)."""
+    that gives limit_reads' answer of this delta, read at its first call (cursor_delta). pages: pages_for of the app
+    that reads it: a report carries its artifacts only then."""
     if kind == "agents":
         config = agents().get(key)
         return agent_view(key, config) if config else None
@@ -702,7 +707,7 @@ def cursor_value(kind, key, task_before, befores, mobile, limits=None):
         if not rows:
             return None
         files = read_rows("SELECT * FROM attachments WHERE report=? ORDER BY id", (key,))
-        report_pages = page_links_for_report(key) if pages_open() else []
+        report_pages = page_links_for_report(key) if pages else []
         sent = read_rows("SELECT * FROM chat_out WHERE report=? AND kind='message' ORDER BY id DESC LIMIT 1", (key,))
         grants = read_rows("SELECT ts,resource,agent,level,by FROM resource_grants WHERE ts=?", (rows[0]["created"],))
         return report_views(rows, files, sent, report_grants(rows, grants, team_read()), report_pages)[0]
@@ -790,9 +795,11 @@ def cursor_mobile_fields(keys, names, at):
     return fields
 
 
-def cursor_delta(query):
+def cursor_delta(query, app=None):
     """None calls for a snapshot of a new moment, with its own cursor. No writer or reader lock is
-    held while the HTTP server sends the answer. Bound catch-up work before resolving changed rows."""
+    held while the HTTP server sends the answer. Bound catch-up work before resolving changed rows. app: the app that
+    reads it (Handler.draws_app): its features and its reports' artifacts follow pages_for of that app, asked in the
+    moment."""
     since = int(query["since"])
     if not since or not cursor_on():
         return None
@@ -800,6 +807,7 @@ def cursor_delta(query):
     with state_moment() as (token, at):
         if getattr(SNAP, "external_pending", False):
             return None
+        pages = pages_for(app)
         db, seq = kv_get("db_id"), cursor_seq()
         floor_row = read_row("SELECT min_kept_seq FROM state_cursor_meta WHERE id=1")
         floor = floor_row[0] if floor_row else None
@@ -839,7 +847,7 @@ def cursor_delta(query):
             names |= shared
         header = {"manager_flag": manager_flag_shown, "manager_warning": manager_warning,
                   "chat_apps": lambda: {"paused": chat_paused(), **({} if mobile else {"problems": chat_problems()})},
-                  "door_grant_waits": door_grant_waits, "ui_features": ui_features,
+                  "door_grant_waits": door_grant_waits, "ui_features": lambda: app_features(pages),
                   "teams": lambda: teams_state().get("teams"),
                   "owner_work": lambda: owner_work(team_read())}    # R22: of this moment's team (owner_work_changes)
         for field in sorted(key for kind, key in keys if kind == "header"):
@@ -854,7 +862,8 @@ def cursor_delta(query):
                 "tasks", "notes", "permissions", "holds", "outcomes", "steers"}:
             changes.append(dict(kind="header", key="older_tasks", value=older_head(before)))
         if not mobile and befores and kinds.intersection(ROW_LISTS):
-            head = {n: rows_head(n, b, rows_counted(n, b), rows_team(n, rows_team_reads(n), chat_apps(), team_read()))
+            head = {n: rows_head(n, b, rows_counted(n, b),
+                                 rows_team(n, rows_team_reads(n), chat_apps(), team_read(), pages))
                     for n, b in befores.items()}
             changes.append(dict(kind="header", key="older_rows", value=head))
         if mobile:
@@ -872,7 +881,7 @@ def cursor_delta(query):
         for kind, key in sorted(keys):
             if mobile and kind in ("agents", "goals", "responsibilities", "permissions", "steers", "notes"):
                 continue
-            value = cursor_value(kind, key, before, befores, mobile, limits)
+            value = cursor_value(kind, key, before, befores, mobile, limits, pages)
             item = dict(kind=kind, key=key)
             if value is None:
                 answer["tombstones"].append(item)
@@ -1059,25 +1068,30 @@ def state_answer(answer, base, logins):
 # arguments.
 
 
-def state_head(repository):
+def state_head(repository, app=None):
     """GET /ui/state?head=1 (owner API 1.256): the head of the state and none of its lists: the generation (`db`), the
     hub's time, the change token, the features and the repository's address, with `head` true, and `teams` as the
     state has it (teams_state: only on a fleet that holds a licence of Founderizer for Teams). A program that needs
     the generation or the features reads this, and no task: the owner's tools read the whole state before their first
     call for those two values, 8.9 MB on the first fleet on 20 November 2026. The values are of one moment, as the
     state's are (state_moment), and `repository` is read before it, as there (Handler.ui_state). A hub from before
-    this version reads no such word and gives the state, which holds the same keys: one read serves both."""
+    this version reads no such word and gives the state, which holds the same keys: one read serves both. app: the app
+    that reads it (Handler.draws_app): its features hold "pages" by pages_for of that app, asked in the moment."""
     with state_moment() as (token, at):
-        return {"schema_version": 1, "db": kv_get("db_id"), "time": at, "token": token, "ui_features": ui_features(),
+        pages = pages_for(app)
+        return {"schema_version": 1, "db": kv_get("db_id"), "time": at, "token": token,
+                "ui_features": app_features(pages),
                 "repository": repository, "head": True, **teams_state()}
 
 
-def phone_mobile(query):
+def phone_mobile(query, app=None):
     """GET /ui/mobile after ui_allowed: (status, answer, headers). The answer carries the change token (live_changes)
     of the moment that its rows are of, for the phone's GET /ui/wait; the ETag in the headers leaves it out, and the
-    route compares it with If-None-Match."""
+    route compares it with If-None-Match. app: the app that reads it (Handler.draws_app), None for a caller that is no
+    app of the owner's (a connected app): its features hold "pages" only for an app that gets them (pages_for)."""
     cursor_flush_external()
     with state_moment() as (token, at):
+        pages = pages_for(app)          # in the moment: the word and the rows of one moment (team_read is its team)
         generation = kv_get("db_id")
         if query.get("db") not in (None, generation):
             return 409, refusal_words.answer("hub_changed"), None
@@ -1085,7 +1099,7 @@ def phone_mobile(query):
         # LOCK is held for that moment only. A write after it is not in this answer, and it moves the token past
         # this answer's (live_changes). Until 11 November 2026 the build held LOCK for all its statements: 138 on a
         # copy of the first fleet's records, and 148 on one with 2.3 times its rows.
-        result = dict(mobile_state(generation, at), token=token, owner_computer=None, seq=cursor_seq())
+        result = dict(mobile_state(generation, at, pages), token=token, owner_computer=None, seq=cursor_seq())
         result["asks"] = owner_asks_rows(at)     # owner feature ask_follow_ups: the phone's "Asked by me"
     # Owner API 1.273: after the moment, so a change of the key's file that this answer does not hold moves the token
     # past this answer's (keep_owner_computer, then changed()), and the phone's GET /ui/wait wakes for it.
@@ -1102,8 +1116,10 @@ def phone_mobile(query):
     return 200, result, {"ETag": tag, "Cache-Control": "no-store"}
 
 
-def phone_chat(agent, query):
-    """GET /ui/mobile/chat/<agent> after ui_allowed: one agent's conversation, one page at a time."""
+def phone_chat(agent, query, app=None):
+    """GET /ui/mobile/chat/<agent> after ui_allowed: one agent's conversation, one page at a time. app: the app that
+    reads it (Handler.draws_app), None for a caller that is no app of the owner's: a report carries its artifacts only
+    for an app that gets them (pages_for)."""
     generation = kv_get("db_id")
     if query.get("db") not in (None, generation):
         return 409, refusal_words.answer("hub_changed"), None
@@ -1116,7 +1132,7 @@ def phone_chat(agent, query):
     except (TypeError, ValueError):
         return 400, {"error": "since must be the cursor of the page before"}, None
     with LOCK:
-        items = mobile_chat(agent, since)
+        items = mobile_chat(agent, since, pages_for(app))      # the word under the same LOCK as the rows
     return 200, scrub({"db": generation, "agent": agent, "items": items,
                        "cursor": items[-1]["ts"] if items else since}), {"Cache-Control": "no-store"}
 

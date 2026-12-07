@@ -15,6 +15,7 @@ import base64
 import hashlib
 import json
 import re
+import sys
 import threading
 import time
 import unittest
@@ -41,13 +42,14 @@ def setUpModule():
 def load_tests(loader, _tests, _pattern):
     """Only this file's checks: DrawsCase comes from test_need_pictures/test_mobile."""
     suite = unittest.TestSuite()
-    for cls in (PageRoutes,):
+    for cls in (PageRoutes, PageReads):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
 
-class PageRoutes(DrawsCase):
-    """App routes under /ui/pages/, twin artifact wait, DEVICE_PAGE, message links, and triggers."""
+class PageCase(DrawsCase):
+    """The hub of the artifact tests behind the wall, and their reads and writes. No test of its own: PageRoutes and
+    PageReads each take it, so that a run of one class by its name runs none of the other's tests (reader A's N5)."""
 
     def setUp(self):
         super().setUp()
@@ -157,6 +159,10 @@ class PageRoutes(DrawsCase):
                     (pid, lname, kind, vtype, json.dumps(spec, sort_keys=True, separators=(",", ":"))),
                 )
         return pid
+
+
+class PageRoutes(PageCase):
+    """App routes under /ui/pages/, twin artifact wait, DEVICE_PAGE, message links, and triggers."""
 
     def test_dormant_and_keyless_refusals_and_ui_features(self):
         """Keyless hub returns 409 'this hub keeps no key of the owner's computer'; keyed hub with pages_open() False
@@ -335,6 +341,14 @@ class PageRoutes(DrawsCase):
         wt = threading.Thread(target=do_wait, daemon=True)
         wt.start()
         time.sleep(0.1)
+        # C4: /ui/health counts the twin's waits beside GET /ui/wait's, since each holds a thread of the hub. The bug:
+        # a hub full of artifact waits shows no wait at all.
+        for _ in range(100):
+            _, _, health = self.json_call(f"/ui/health?db={DB}")
+            if health["changes"]["page_waiting"]:
+                break
+            time.sleep(0.02)
+        self.assertEqual((health["changes"]["page_waiting"], health["changes"]["waiting"]), (1, 0), health["changes"])
 
         code, _, written = self.json_call(
             f"/ui/pages/PG-{pid}/rows",
@@ -353,6 +367,7 @@ class PageRoutes(DrawsCase):
         self.assertLess(woke["elapsed"], 2.5)
         self.assertNotEqual(woke["body"]["token"], wait_token)
         self.assertEqual(woke["body"]["revision"], 1)
+        self.assertEqual(self.json_call(f"/ui/health?db={DB}")[2]["changes"]["page_waiting"], 0)    # it ended
 
         # Enrolled device with hand 'device' can write too (and strike its own log row)
         code, _, dev_add = self.json_call(
@@ -738,3 +753,247 @@ class PageRoutes(DrawsCase):
         _, _, closed_mchat = self.json_call(f"/ui/mobile/chat/wes?db={DB}")
         closed_m = {i["id"]: i for i in closed_mchat["items"] if i["kind"] == "report"}
         self.assertNotIn("pages", closed_m[rid1])
+
+
+class PageReads(PageCase):
+    """What each app reads of artifacts on the reports and in its features follows that app's own word (the gate's
+    security read, M1 of 3 December 2026): GET /ui/state (and its head and its cursor's deltas), GET /ui/mobile, GET
+    /ui/mobile/chat/<agent> and GET /ui/older. One artifact is linked to the oldest report, which is in an older block
+    (small blocks here, as test_older_rows.RowsCase has them), and to the newest, which is in the window. Each test runs
+    behind the wall (PageCase's setUp patches PAGES_SHIPPED True), unless it shuts the wall itself."""
+
+    def setUp(self):
+        for table, size in ((hub.ROWS_KEEP, 3), (hub.ROWS_BLOCK, 4)):    # before the records: the triggers take them
+            sized = patch.dict(table, {"reports": size})
+            sized.start()
+            self.addCleanup(sized.stop)
+        self.addCleanup(hub.ROWS.update, on=False)      # the next test's own records say it again
+        super().setUp()
+        self.pid = self.seed_artifact(keeper="wes", name="q4-board", title="Q4 Revenue")
+        self.reports = [hub.ins("INSERT INTO owner_reports(text,about,created,agent,in_reply_to,pushed) "
+                                "VALUES(?,?,?,?,?,?)", (f"report {n}", "the board", 1000 + n, "wes", None, 0))
+                        for n in range(12)]
+        self.linked = {self.reports[0], self.reports[-1]}
+        for report in sorted(self.linked):
+            hub.ins("INSERT INTO page_links(page,report,created) VALUES(?,?,?)", (self.pid, report, 2000))
+
+    @staticmethod
+    def pages_of(reports):
+        """{report: its artifacts' ids} of the reports that carry a `pages` field."""
+        return {r["id"]: [p["id"] for p in r["pages"]] for r in reports if "pages" in r}
+
+    def seen(self, source=MAC, token=KEY, draws=None):
+        """What one app reads: {read: its features hold "pages", or the artifacts of its reports}. draws: the app's
+        X-Fleet-Draws on its reads of the state (a device's read without it takes the device's word back)."""
+        headers = {"X-Fleet-Draws": draws} if draws is not None else None
+        read = {}
+        for path in ("/ui/state", "/ui/state?head=1", "/ui/mobile"):
+            code, _, body = self.json_call(path, source=source, token=token, headers=headers)
+            self.assertEqual(code, 200, (path, body))
+            read[path] = "pages" in body["ui_features"]
+            if path == "/ui/state":
+                read["reports"] = self.pages_of(body["reports"])
+        code, _, chat = self.json_call(f"/ui/mobile/chat/wes?db={DB}", source=source, token=token)
+        self.assertEqual(code, 200, chat)
+        read["chat"] = self.pages_of(i for i in chat["items"] if i["kind"] == "report")
+        if source == MAC:                       # a device reads no /ui/older (DEVICE_PATHS)
+            code, _, older = self.json_call(f"/ui/older?db={DB}&list=reports&from=0", source=source, token=token)
+            self.assertEqual(code, 200, older)
+            read["older"] = self.pages_of(older["reports"])
+        return read
+
+    def delta(self, write, source=MAC, token=KEY, draws=None):
+        """{report: its `pages` field or None} of the reports in one cursor delta of an app around `write`."""
+        headers = {"X-Fleet-Draws": draws} if draws is not None else None
+        _, _, at = self.json_call("/ui/state", source=source, token=token, headers=headers)
+        write()
+        code, _, changed = self.json_call(f"/ui/state?since={at['seq']}&db={at['db']}", source=source, token=token,
+                                          headers=headers)
+        self.assertEqual(code, 200, changed)
+        self.assertFalse(changed["reset"])
+        return {int(c["key"]): c["value"].get("pages") for c in changed["changes"] if c["kind"] == "reports"}
+
+    def retitle(self, title):
+        return lambda: hub.q("UPDATE pages SET title=? WHERE id=?", (title, self.pid))
+
+    def test_each_app_gets_artifacts_on_its_own_word(self):
+        """The bug (M1): the features and the reports follow the computer's word alone, so once the Mac says "pages",
+        a phone or a PC app whose build never said it gets the feature and the artifacts of every report, from each of
+        its reads. Each app gets them on its own word, and a phone that says the word gets them from then on."""
+        self.open_pages()
+        phone = self.enroll_phone()
+        old, new = self.reports[0], self.reports[-1]
+        every = {old: [f"PG-{self.pid}"], new: [f"PG-{self.pid}"]}
+        mac = self.seen()
+        self.assertEqual(mac, {"/ui/state": True, "/ui/state?head=1": True, "/ui/mobile": True, "reports": every,
+                               "chat": every, "older": {old: [f"PG-{self.pid}"]}})
+        apart = dict(source=test_mobile.PHONE, token=phone, draws="need_pictures")   # its build has no "pages"
+        self.assertEqual(self.seen(**apart), {"/ui/state": False, "/ui/state?head=1": False, "/ui/mobile": False,
+                                              "reports": {}, "chat": {}})
+        self.assertTrue(hub.pages_open())                   # the computer's word stands all the while
+        self.assertEqual(self.delta(self.retitle("Q4 Revenue v2"), **apart), {old: None, new: None})
+        moved = self.delta(self.retitle("Q4 Revenue v3"))
+        self.assertEqual({r: [p["title"] for p in pages] for r, pages in moved.items()},
+                         {old: ["Q4 Revenue v3"], new: ["Q4 Revenue v3"]})
+        said = dict(apart, draws="need_pictures,pages")     # the phone's build that draws artifacts
+        self.assertEqual(self.seen(**said), {"/ui/state": True, "/ui/state?head=1": True, "/ui/mobile": True,
+                                             "reports": every, "chat": every})
+        self.assertEqual({r: [p["title"] for p in pages] for r, pages in
+                          self.delta(self.retitle("Q4 Revenue v4"), **said).items()},
+                         {old: ["Q4 Revenue v4"], new: ["Q4 Revenue v4"]})
+
+    def test_no_artifact_on_an_older_block_or_a_delta_while_closed_or_unsaid(self):
+        """The bug: GET /ui/older or a cursor's delta gives a report's artifacts while the snapshot gives none: with
+        the wall shut (the key and the word "pages" hold, PAGES_SHIPPED is False), or while the computer that reads
+        them has not said "pages". A reader that asked no gate, or asked only on the snapshot's path, would show
+        them."""
+        self.open_pages()
+        old, new = self.reports[0], self.reports[-1]
+        with patch.object(hub, "PAGES_SHIPPED", False):
+            self.assertEqual(self.seen(), {"/ui/state": False, "/ui/state?head=1": False, "/ui/mobile": False,
+                                           "reports": {}, "chat": {}, "older": {}})
+            self.assertEqual(self.delta(self.retitle("Shut")), {old: None, new: None})
+        self.read(source=MAC, token=KEY, draws="need_pictures", present=True)     # an app of the computer without it
+        self.assertEqual(self.seen(), {"/ui/state": False, "/ui/state?head=1": False, "/ui/mobile": False,
+                                       "reports": {}, "chat": {}, "older": {}})
+        self.assertEqual(self.delta(self.retitle("Unsaid")), {old: None, new: None})
+        self.open_pages()                                   # and the same reads carry them once it says the word
+        self.assertEqual(self.seen()["older"], {old: [f"PG-{self.pid}"]})
+        self.assertEqual({r: [p["title"] for p in pages] for r, pages in self.delta(self.retitle("Said")).items()},
+                         {old: ["Said"], new: ["Said"]})
+
+    def test_a_new_word_of_an_app_is_a_new_snapshot_at_its_next_delta(self):
+        """R24: an app's word moves what it reads (its `ui_features`, the artifacts of its reports), and the hub keeps
+        the word in app_draws, which the cursor's journal did not watch. The bug: a phone whose new build says "pages"
+        for the first time on a read of its cursor gets a delta with no change, and goes on with no artifacts and no
+        feature until something else resets its cursor; and a Mac app that takes the word back keeps both. Now each
+        change of the word is a new snapshot at the next delta."""
+        self.open_pages()
+        phone = self.enroll_phone()
+        every = {self.reports[0]: [f"PG-{self.pid}"], self.reports[-1]: [f"PG-{self.pid}"]}
+
+        def next_read(source, token, before, after):
+            _, _, at = self.json_call("/ui/state", source=source, token=token, headers={"X-Fleet-Draws": before})
+            code, _, read = self.json_call(f"/ui/state?since={at['seq']}&db={at['db']}", source=source, token=token,
+                                           headers={"X-Fleet-Draws": after})
+            self.assertEqual(code, 200, read)
+            return read["reset"], "pages" in read.get("ui_features", ()), self.pages_of(read.get("reports", ()))
+        self.assertEqual(next_read(test_mobile.PHONE, phone, "need_pictures", "need_pictures,pages"),
+                         (True, True, every))
+        self.assertEqual(next_read(MAC, KEY, "need_pictures,pages", "need_pictures"), (True, False, {}))
+
+    def test_a_delta_carries_each_change_of_a_report_s_artifact(self):
+        """C2/R24: a client that reads the cursor's deltas holds each report with an artifact as a new snapshot gives
+        it, after the artifact is renamed, gets a new version and ends. The bug: a field of a report's entry that the
+        cursor's watch of pages does not name (the version, which each write_page moves) changes in the snapshot and in
+        no delta, so the app shows the old entry until its next reset; or a watch that misses the title or the end."""
+        self.open_pages()
+        _, _, at = self.json_call("/ui/state")
+        held, seq = {r["id"]: r for r in at["reports"]}, at["seq"]
+        for why, write in (
+                ("renamed", self.retitle("Q4 Revenue v2")),
+                ("a new version", lambda: hub.q("UPDATE pages SET current_version=current_version+1, updated=? "
+                                                "WHERE id=?", (hub.now(), self.pid))),
+                ("ended", lambda: hub.q("UPDATE pages SET ended=? WHERE id=?", (hub.now(), self.pid)))):
+            write()
+            code, _, changed = self.json_call(f"/ui/state?since={seq}&db={DB}")
+            self.assertEqual(code, 200, changed)
+            self.assertFalse(changed["reset"], why)
+            held.update({int(c["key"]): c["value"] for c in changed["changes"] if c["kind"] == "reports"})
+            seq = changed["seq"]
+            _, _, whole = self.json_call("/ui/state")
+            now = {r["id"]: r for r in whole["reports"]}
+            self.assertEqual({r: held[r] for r in self.linked}, {r: now[r] for r in self.linked}, why)
+        self.assertEqual([(p["title"], p["ended"] is not None) for p in now[self.reports[0]]["pages"]],
+                         [("Q4 Revenue v2", True)])
+
+    def test_the_word_and_the_rows_of_a_read_are_of_one_moment(self):
+        """Reader B's point 2 (3 December 2026): each read asked pages_for before its state_moment(). The bug: the
+        computer says "pages" for the first time between the two; the answer's `seq` and token are past the reset that
+        the word wrote (app_draws' watch), while its features and reports are of before the word, so the next delta from
+        that `seq` has no reset and the phone shows no artifacts until another reset, hours or days later. Now the word
+        is read in the moment of the rows: a word said as the moment starts is in the answer, and the next delta has
+        nothing new."""
+        self.keyed(KEY)
+        phone = self.enroll_phone()
+        said = {"X-Fleet-Draws": "need_pictures,pages"}
+        real, fire = hub.state_moment, []
+
+        def word_as_the_moment_starts():
+            if fire and sys._getframe(1).f_code.co_name == fire[0]:
+                fire.clear()        # the Mac's read, in another thread, says the word for the first time now
+                hub.draws_heard(hub.DRAWS_COMPUTER, hashlib.sha256(KEY.encode()).hexdigest(), "need_pictures,pages")
+            return real()
+        every = {self.reports[0]: [f"PG-{self.pid}"], self.reports[-1]: [f"PG-{self.pid}"]}
+        for path, reader in (("/ui/state", "state_snapshot"), ("/ui/state?head=1", "state_head"),
+                             ("/ui/mobile", "phone_mobile")):
+            self.read(source=MAC, token=KEY, draws="need_pictures", present=True)     # the computer has not said it
+            self.assertFalse(hub.pages_open(), path)
+            fire.append(reader)
+            with patch.object(hub, "state_moment", word_as_the_moment_starts):
+                code, _, body = self.json_call(path, source=test_mobile.PHONE, token=phone, headers=said)
+            self.assertEqual((code, fire, "pages" in body["ui_features"]), (200, [], True), path)
+            if path == "/ui/state":
+                self.assertEqual(self.pages_of(body["reports"]), every)
+                code, _, next_read = self.json_call(f"/ui/state?since={body['seq']}&db={DB}", source=test_mobile.PHONE,
+                                                    token=phone, headers=said)
+                self.assertEqual((code, next_read["reset"], next_read["changes"]), (200, False, []))
+
+    def test_the_marks_of_older_report_blocks_follow_what_the_app_gets(self):
+        """Reader A's S2 and reader B's 8 (3 December 2026): the Mac keeps each block of the older reports, on its disk
+        too, until the block's mark changes. The bug: the marks of the head (GET /ui/older, a window read's
+        `older_rows`, a delta's header) and of each block held the block size, the count and the team's digest, and not
+        whether the app gets artifacts; so after the wall shut, the word went or the Mac's build said "pages", the kept
+        blocks kept the old answer: entries that open to a refusal, or no artifact. Now each mark changes with that
+        answer and comes back with it, and a delta's head has the marks of a fresh read."""
+        self.open_pages()
+
+        def marks():
+            code, _, head = self.json_call(f"/ui/older?db={DB}&list=reports")
+            self.assertEqual(code, 200, head)
+            _, _, block = self.json_call(f"/ui/older?db={DB}&list=reports&from=0")
+            _, _, state = self.json_call("/ui/state?rest=window")
+            return (head["mark"], [b["mark"] for b in head["blocks"]], block["mark"],
+                    state["older_rows"]["reports"]["mark"])
+
+        def delta_head_is_a_fresh_one():
+            _, _, at = self.json_call("/ui/state?rest=window")
+            hub.ins("INSERT INTO owner_reports(text,about,created,agent,in_reply_to,pushed) VALUES(?,?,?,?,?,?)",
+                    ("one more", "the board", 3000, "wes", None, 0))
+            code, _, changed = self.json_call(f"/ui/state?rest=window&since={at['seq']}&db={DB}")
+            self.assertEqual((code, changed["reset"]), (200, False), changed)
+            head = next(c["value"] for c in changed["changes"] if (c["kind"], c["key"]) == ("header", "older_rows"))
+            _, _, fresh = self.json_call("/ui/state?rest=window")
+            self.assertEqual(head["reports"]["mark"], fresh["older_rows"]["reports"]["mark"])
+        opened = marks()
+        with patch.object(hub, "PAGES_SHIPPED", False):
+            shut = marks()
+        self.read(source=MAC, token=KEY, draws="need_pictures", present=True)
+        unsaid = marks()
+        self.open_pages()
+        self.assertEqual(marks(), opened)
+        self.assertEqual(shut, unsaid)
+        self.assertEqual([a == b for a, b in zip(opened[:1] + opened[2:], shut[:1] + shut[2:])], [False] * 3)
+        self.assertTrue(all(a != b for a, b in zip(opened[1], shut[1])) and opened[1])
+        delta_head_is_a_fresh_one()
+
+    def test_a_read_that_names_no_app_of_the_owners_gets_no_artifact(self):
+        """Reader A's N4: two reads of the phone's own functions name the app that reads them in their own way: the
+        snapshot of a cursor read whose view is mobile (Handler.cursor_answer) and the connected apps' reads
+        (capp_read), which name no app of the owner's at all. The bug: one of them names the computer, so a phone whose
+        build never said "pages", or a connected app, gets the computer's answer: the feature and every artifact."""
+        self.open_pages()
+        phone = self.enroll_phone()
+        unsaid = {"X-Fleet-Draws": "need_pictures"}
+        _, _, at = self.json_call("/ui/mobile", source=test_mobile.PHONE, token=phone, headers=unsaid)
+        hub.q("INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) VALUES('reset','state','reset',?)",
+              (hub.now(),))
+        code, _, snapshot = self.json_call(f"/ui/state?since={at['seq']}&db={DB}&view=mobile",
+                                           source=test_mobile.PHONE, token=phone, headers=unsaid)
+        self.assertEqual((code, snapshot["reset"], "pages" in snapshot["ui_features"]), (200, True, False), snapshot)
+        status, fleet_status = hub.capp_read("fleet_status", {})
+        self.assertEqual((status, "pages" in fleet_status["ui_features"]), (200, False))
+        status, chat = hub.capp_read("read_chat", {"agent": "wes"})
+        self.assertEqual((status, self.pages_of(i for i in chat["items"] if i["kind"] == "report")), (200, {}))
+        mac = self.seen()                           # the same reads carry them for the app that said the word
+        self.assertTrue(mac["/ui/mobile"] and mac["chat"])
