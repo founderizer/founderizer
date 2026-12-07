@@ -3247,6 +3247,15 @@ def github_text(values, tools):
     elif repos:
         text += (f"Before you work in one, run `{command}`: it clones the repository, or fetches it, into "
                  "~/fleet-work/<owner>/<name> and prints that folder. ")
+    # A route file of the repository's owner wins over the rule of the default branch (M10 step 11, item 0f), the same
+    # rule as Release's route bullet in rules/github.md: a repository's main can refuse an agent's push, and its
+    # FLEET-ROUTE.md names the branch to push to. Only origin/HEAD's copy counts, not one that the task's own clone
+    # changed. The sentences hold no value of a task, so the start's cached part stays the same from one task to the
+    # next.
+    route = ("A repository can have a route file of its owner, FLEET-ROUTE.md, in the top folder of origin's default "
+             "branch. Before you work in a repository, read that file from that branch only: "
+             "`git show origin/HEAD:FLEET-ROUTE.md`. The route in that file wins over the rule of the default branch "
+             "above, also over \"Do not make a branch\". ")
     if repos and values.get("FLEET_WORK"):
         # Each task's clone is a git worktree of one shared clone, on a branch of its own that tracks origin's default
         # branch (own_worktree): two of them cannot both check out the default branch itself, so the second session
@@ -3256,12 +3265,12 @@ def github_text(values, tools):
                  "commits to it. Commit your change and push it with git push. Do not check out the default branch "
                  "itself (git checkout <branch>): another task's clone of the same repository can hold that branch, "
                  "and git then refuses it. Do not make a branch, and do not open a pull request. Give your commit in "
-                 "where_output_is. A task that asks for something else wins. ")
+                 "where_output_is. A task that asks for something else wins. " + route)
     elif repos:
         text += ("In each repository, work on the default branch of origin: git pull --rebase, commit your change, and "
                  "push it to that branch (git push, or git push origin HEAD:<branch>). Do not make a branch, and do "
                  "not open a pull request. Give your commit in "
-                 "where_output_is. A task that asks for something else wins. ")
+                 "where_output_is. A task that asks for something else wins. " + route)
     if repos:
         text += (
                  # what the tokens hold (hub.github_permissions, door.token_permissions): Actions is read at read and

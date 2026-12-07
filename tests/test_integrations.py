@@ -826,7 +826,10 @@ class HelperSide(unittest.TestCase):
         """4 November 2026: each task works in its own clone of each repository, which FLEET_WORK names. The start text
         says $FLEET_WORK and not its path, so the cached start stays the same from one task to the next. Since
         9 November 2026 a start fetches only the clones that the task has already, and the text lists the repositories
-        and names the command that brings one (fleet.py repo)."""
+        and names the command that brings one (fleet.py repo). Since 7 December 2026 (M10 step 11, item 0f), both forms
+        say in the same words that a route file of the repository's owner, FLEET-ROUTE.md on origin's default branch,
+        wins over the rule of the default branch, as Release's route bullet in rules/github.md does: a fleet agent then
+        pushes where the route says. The words "do not open a pull request" stay in the text."""
         place = str(self.tmp / "work/.tasks/dev/0123456789ab/T-3")
         os.makedirs(os.path.join(place, "acme", "web", ".git"))          # an earlier attempt of this task used acme/web
         missing = {"acme/web": "the default branch of origin is not known"}
@@ -854,6 +857,14 @@ class HelperSide(unittest.TestCase):
         self.assertEqual(text, fleet.github_text(dict(values, FLEET_WORK=place.replace("T-3", "T-4")), []))
         self.assertNotIn(place, text)
         self.assertIn("into ~/fleet-work/<owner>/<name>", fleet.github_text(plain, []))   # the shared clones of before
+        route = ("A task that asks for something else wins. A repository can have a route file of its owner, "
+                 "FLEET-ROUTE.md, in the top folder of origin's default branch. Before you work in a repository, read "
+                 "that file from that branch only: `git show origin/HEAD:FLEET-ROUTE.md`. The route in that file wins "
+                 "over the rule of the default branch above, also over \"Do not make a branch\". ")
+        for form in (text, fleet.github_text(plain, [])):
+            self.assertEqual(form.count(route), 1, form)
+            # the route's sentence quotes "Do not make a branch", and the words about a pull request stay
+            self.assertIn("Do not make a branch, and do not open a pull request.", form)
 
     def test_hundreds_of_repositories_make_short_notes(self):
         """An agent may hold up to 500 repositories (hub.REPOS_MOST): a note names a few and counts the rest."""
