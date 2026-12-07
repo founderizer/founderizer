@@ -29,7 +29,183 @@ local server:
 
 `FOUNDERIZER_HUB` can be left out: then the agent calls `use_hub` once with the address, or
 `install_hub` and `claim_hub` when there is no hub yet, and the server writes the address into
-`~/.founderizer/hub`. That file is no credential.
+`~/.founderizer/hub`. That file is no credential. `claim_hub` and `use_hub` take only the hub's
+number on the fleet's private network (100.64.0.0/10 or fd7a:115c:a1e0::/48; `claim_hub` only an
+IPv4 number, as a network step reports it), never a name, and keep that number. A number of that
+network is no proof alone: with Tailscale off or on another tailnet this Mac reaches other hosts
+there, and 100.64.0.0/10 is also the carriers' shared range. So before either tool sends anything,
+`tailscale status --json` on this Mac must say `Running` and show the number as exactly one peer of
+this Mac's tailnet: not this Mac itself, online, and not shared in from another tailnet (no
+`ShareeNode`, no `AltSharerUserID`). Else the tool refuses and says what the owner does (the Door
+area's read of bind-tools round 4 and the feedback coordinator's BT3-S1). The server runs only the
+program of Tailscale's app (`/Applications/Tailscale.app/Contents/MacOS/Tailscale`, from Tailscale's
+installer or the App Store), or `/usr/bin/tailscale` or `/usr/sbin/tailscale` on Linux, never one of
+the PATH, and only when root owns it and each folder above it and no other user or group may write
+them (on macOS, the group admin may write `/Applications`). It runs it with `TAILSCALE_BE_CLI=1` and
+no other variable but `PATH` and `HOME`, and reads 4 MiB of its output at most. A program that the
+owner's user can change could say that any host is a peer (the Door area's read of round 7). The
+standalone app from Tailscale's installer passed this check and gave its status on a Mac on 28
+November 2026; the App Store's build is not tested yet. Two gaps of this check stay open, both to
+the owner's own processes, so out of its scope: between the check and the start of the program, any
+process of the owner's user can move another bundle to that path, because a Mac's first user is an
+administrator, whose group may write `/Applications`; and root's ownership of the App Store's
+program does not make its answer root's, because it reads Tailscale's state through the user's
+`HOME`. The Mac app reads its own Tailscale status in its own way, which this check does not cover: it
+runs the first `tailscale` of `/usr/local/bin`, the app's bundle, `/opt/homebrew/bin` and `/usr/bin` that
+it can run, through this Mac's shell, with no check of who owns it (Homebrew's folders belong to the owner's
+user), and its match of a host also takes this Mac itself, a node that is offline and a node that another
+tailnet shares in. The app's checks of a take-over, of a machine's Terminal, Screen Sharing and Run, and of
+the vault's move of an address rest on that answer.
+`use_hub` keeps the number only when this Mac holds an owner key for it (a hub that this Mac
+claimed, or that the Founderizer app on this Mac set up) and a read with that key answers 200; else
+the hub of before stays (the Door area's finding of 28 November 2026, A16). That read catches a hub
+that another computer owns, but a hostile server answers 200 to any key. `claim_hub` also takes only
+an address that a network step of this server reported (`install_hub`'s or `add_machine`'s, its SSH
+keys kept). That check alone stops only a slip, not an agent: until `claim_hub` checks the hub's
+own Tailscale tag (the next piece of this area), a pin that a session's own `add_machine` or
+`install_hub` call made can give `claim_hub` its kept number. The Mac app takes no such pin: no
+host that it has met, no move of the vault and no proof come of it. The claim goes only to the hub's
+own port, where a real install's claim listens (`claim_port` is that port), never to another port of
+the hub's machine, where any of its programs can listen: a first claim goes to port 8765, or to the
+port that `install_log` read for that number in the install's own log. And `claim_hub` claims only
+this Mac's first hub, or again the hub that the server names (a second claim, after
+`sh hub.sh --reclaim`; with no hub named, the one hub whose owner key this Mac holds). `claim_hub`
+claims no other hub while this Mac uses one: while the server names another hub
+(`~/.founderizer/hub` or `FOUNDERIZER_HUB`), or while this Mac holds an owner key, or a claim's key
+that waits, of another hub in `~/.founderizer/owner-keys`, whether that hub answers now or not; a
+hub file that the server cannot read refuses it too. `install_hub` refuses before its first step in
+the same case, unless its host is a hub that this Mac uses, so no install waits 30 minutes for a
+claim that `claim_hub` would refuse. A second claim keeps the key that works and keeps the new key
+as the key that waits, which the next call that the hub takes with it makes the key; the installer's
+claim line does the same and writes no `.previous`. Where no firewall rule keeps the hub's port for
+the hub, another program of its machine can answer those calls too. So the key that a promotion
+replaced stays beside it (`<key file>.previous`, one per line, in the order of their slots, a new
+slot at the front) until newer keys or a proof push it out, and when the hub refuses the new key,
+the next calls go with the key that waits and then those keys, in the order of their lines, and the
+one that the hub takes is the key again: the key heals when the hub answers again. The owner tools,
+the Founderizer app and its owner program keep and try that file by one rule, under one lock
+(`~/.founderizer/owner-keys.write.lock`, with no write when it cannot be taken), with the cases of
+`app/Tests/FleetCoreTests/Fixtures/previous-keys.json`: a key of before that is the key again
+changes place with the key, so no slot gets younger (but for the proven key, which keeps its own
+line while the key that it replaced takes a new slot); a new key puts the key that it replaced into
+a new slot at the front; past four slots that are not proven, the oldest of them goes, and no claim
+is refused for it. One more line can be `proven <key>`: the key of this Mac (the key, the key that
+waits or a key of before) whose SHA-256 the app read in the hub's own record, as root over a
+connection that this Mac kept itself, chosen by the hub's own number and never by a name that the
+hub's pages give (`proofTarget`): the root route's connection; else the install's or the owner's at
+the hub's number; else the install's at the origin of this Mac's own pin of the hub's number (the
+line "<origin>@<number>" of `~/.founderizer/known_hosts`), which then goes to the hub's number and
+reads its host key strictly against that line alone; else a connection kept before the writers were
+recorded, at the hub's number, as root; never one whose host or user the hub's record gave. A closer
+look keeps such a connection only at a host that this Mac has met by its own records (a connection
+of the install, of the owner or of the root route at that host, or a pin of the owner tools that
+names it beside the app's own install connection at the pin's origin, never a pin alone and never
+a line of a known_hosts file), in place of no connection of another writer, and no step takes it:
+the vault's, the owner's access line, the door's and the take-over's take no connection whose host
+or user the record gave; a look at a host of the record writes no file of the owner's: at a host
+that this Mac has met it reads the owner's files strictly (or this Mac's own pin of it alone), and
+at one that it has not met it keeps that host's key in a file of the look alone, which goes with
+the look, so no later step trusts it; a kept public address moves for a root step only to the
+address of this Mac's own pin of it (beside its own install there), or to the address of the list of
+servers that this Mac's own Tailscale names as that server; each take-over of an agent's screen (a
+Mac's or a Linux server's), the Terminal and Screen Sharing buttons of a machine's page (Screen
+Sharing straight or through the tunnel) and Run on a Mac of the fleet open only at an address that
+this Mac's own Tailscale names as the machine that the hub names for them, and else open nothing;
+and the root steps take no master connection of the owner's configuration
+(`ControlMaster=no`, `ControlPath=none`); after each registration, once in each run of the app and
+then once a day while the hub takes this Mac's key, so a key that a claim made gets the mark too
+(`OwnerMacKeyRegistration.record`, `proven` and `proveRecorded`: `.fleet/owner-key.json` in the home
+of the hub's own user `fleet`, a regular file and no link that the uid of that user owns, at most
+4,096 bytes, never a path that an answer names, on a server that has the hub's own number among its
+addresses). At that proof `.previous` holds the proven key alone; no new key pushes its line out,
+and only a later proof moves the mark. A read that fails, that names a key that this Mac does not
+hold, or that comes from a server without the hub's own number proves nothing and moves or removes
+no mark; the owner tools and the owner program prove no key and keep the mark as the app wrote it.
+One lock, which does not wait, holds from the check of the hub that `claim_hub` claims to the write
+of the hub file, so two servers on this Mac do not both pass it, and the claim's whole answer has
+one deadline of 40 seconds. `use_hub` does not switch away from a hub whose owner key this Mac
+holds, nor from a hub that the server names by a name while this Mac holds other keys. So the known
+limit is a node of this Mac's tailnet, while this Mac uses no hub yet, also a new Mac of a fleet
+that runs already. A check of the hub's own Tailscale tag, a later piece
+(`hub-own-tailscale-tag-2026-11-28.md` in the plans), would close it. These checks keep a steered
+session that has only the owner tools from a claim of, or a switch to, a hub that this Mac's Tailscale
+does not show as an online peer of its own tailnet, but for the known limit of the file tools. They do
+not stop a shell on this Mac that runs the same commands itself,
+and they do not cover the other known limits below. The known limit of the file tools: until the rule
+of the owner's folders (a later piece of the owner tools) is in the code, `read_attachment` and
+`take_backup` write at any path of this Mac that the agent names, in both programs. So a steered
+session with only the owner tools can put a `made@<address>` line into `~/.founderizer/known_hosts`
+from an attachment, and `install_hub` or `add_machine` then sends the Tailscale auth key to that host.
+It can also write `~/.founderizer/hub` (then the owner tools use that hub with no check of `use_hub`),
+a key into `~/.ssh`, an owner key or a program of the PATH. Other known limits: an
+address that `~/.founderizer/hub` held before 28 November 2026 is not checked again; a key of before stays
+in `.previous` with no time limit until newer keys or a proof push it out, and it goes to that hub's
+number after a refusal of the key: it opens nothing there (the hub keeps the SHA-256 of one key, and
+its owner rule needs this Mac's address too), and it is never taken out on a 2xx, which any host at
+that number and port could give; with no proof, five new keys in a row push the hub's own key out of
+`.previous` (five second claims, which `claim_hub` makes in seconds, or a program at the hub's port
+that answers five registrations of the app, one each ten minutes: about 40 minutes of a held port in
+one run of the app, whose pace is in its memory), and then only a second claim or a new registration
+heals it, while with a proof a program at the hub's port pushes out no proven key; a proof protects
+only the key that it proved: after a true second claim the mark stays on the key of before until the
+app's next read of the record, at most a day later, moves it, and the new key has the four slots
+meanwhile, as with no proof; a proof removes the older keys from `.previous`, so after a restore of
+the hub's `~fleet/.fleet` to an older key this Mac needs a new registration or a second claim; a Mac
+with no such connection of its own at the hub's number, or one that cannot become root there, proves
+no key; a hub whose records are not in `.fleet` of its own user (`hub.py --db` elsewhere) has no
+record at the place that the proof reads, so it proves no key, and the bound of five new keys alone
+holds; the hub's key can change in the seconds between the read of the record and the write of the
+mark, and then the proof can remove a key of before that the hub holds by then, which the next
+registration repairs; the app's registration and its own claim send the new key's SHA-256 first and
+make it the key afterwards, so when that write on this Mac fails afterwards (a file that something
+else changed meanwhile) the new key stays the key that waits, and each call goes with it only after
+the hub refused the key; `claim_hub`, the installer's claim line, the app's registration and its own
+claim refuse a folder at `.previous` before they send, and in each program a link or a pipe there is
+replaced by a file of its own, never followed; a closer look at a host of the hub's record that this
+Mac has not met shows answers from a host that this Mac never checked, so the server's page is then
+no proof that the server is the one that the owner set up; an older build of the app that keeps a
+connection writes the connections back with no writer, and then each counts as one kept before the
+writers were recorded (a route only at the hub's number, as root, and a closer look at it is one at
+a host of the record); a connection of the record that an older build kept, whose host key its first
+look put into the owner's known_hosts, stays trusted by the app's strict root steps until the owner
+removes that connection or that key; the pins of the owner's MCP server name the server by the
+address that its network step read, also when an `add_machine` reads the hub's own number there, and
+a pin opens a route of a proof only beside an install connection of the app at that same origin,
+which is what keeps such a pin harmless; a look that ends with the app (a quit) leaves its folder in
+the temporary folder, where it opens nothing; the line that the install prompt gives the owner's AI
+to run in Terminal still keeps a first key in the owner's own known_hosts, for the host that the AI
+uses, and so does the owner's own command that `add_machine` gives where it cannot join a server
+(`owner_network_line`), for the host that the AI named: neither host is then one that the app has
+met; the app's key registration still takes the move of a kept public address of the hub's server
+to the address of the list of servers (`ServerRecords.target`) with no check of this Mac's
+Tailscale, and reads the host key there strictly; the check of the take-over, of a machine's
+Terminal and Screen Sharing buttons and of Run binds the address to the machine that the hub's list
+or reading names, not to the agent: a hub that is broken into can name another Mac of the fleet as
+the agent's machine, where a program of that machine's agent can ask for the owner's password; a
+link that an agent writes (`vnc://…` or `ssh://…` in a message, a request or a thread) still goes
+through the app's link handling (`openCardLink`, `LinkPresses`) straight to macOS with no check,
+until the Door area's link rule (a link opens outside the app only as https, with no user info, to a
+public DNS name) lands as its own pieces: the cards' and chats' links in the Needs-you area (with the
+Chat and files area's `LinkPresses`), and the iPhone and PC apps in the App shell area;
+a connection that the app's install kept for a server stays when the server is removed, so its
+address still counts as the origin of this Mac's own pin, and a pin at that address counts again if
+the address goes to another machine (the vault's steps there still need this Mac's Tailscale to name
+the address as that machine);
+the Windows program still moves a kept public
+address to the address of the list of servers (its `ServerRecords`, and the shared cases of
+`app/vectors/remote-root.json`), which its own area changes; the installer's claim line runs the
+script that the hub's port serves (`curl` of `/claim`), so a program that holds that port runs its
+own script in the owner's Terminal; a `FOUNDERIZER_HUB` that names the hub by a name is never the
+number of a claim, so a second claim of that hub is refused: write its number there; the installer's
+own Terminal line and the Founderizer app's own install of a hub claim with no such check and take
+no lock, so this Mac can become the owner of two hubs (the hub file names one while the app uses the
+other): then `claim_hub` and `install_hub` refuse, `use_hub` does not switch away from the hub that
+the file names, and no key is written over another (one key file for each address and port); the
+app's own claim makes its new key the key at once when the listener says that it kept it, which does
+no harm while the app claims no hub that has an owner; and the Tailscale check runs at `claim_hub`
+and `use_hub` only, so with this Mac's Tailscale off later, an owner call to the kept number, with
+the owner key, can reach a host of the local or the carrier's network over http (the Vault area's
+read of 28 November 2026).
 
 The install's firewall lets SSH in over the fleet's private network only. So `install_hub` puts the
 server on that network itself, before the install starts, and keeps the public keys of the server's
@@ -37,16 +213,27 @@ SSH, and the port of its SSH, in `~/.founderizer/known_hosts`, for its address o
 reads them over the owner's own SSH to the address that the owner gave. The owner's own
 `known_hosts` knows the key of that address, or the first SSH there keeps the key that the server
 gives (`StrictHostKeyChecking=accept-new`), as the Mac app's install does: then SSH refuses a key
-that changed. The first read of `install_hub` and `install_log` goes to the address that the
-owner gave; when SSH gets no connection there, the read and the later steps go to the private
-address, and SSH checks the server there against those keys only. In BatchMode, SSH refuses a server
-whose key it does not know, and the owner's `known_hosts` does not know the private address. Each
-line has the name `<host>@<address>`, so the keys that one server gave count for the commands of its
-own host. They count for a command whose host is that private address itself only when each host
-that found the address gave the same keys and port, because a server can say that it has the
-address of another server. That file is no credential either. The owner's own
-`~/.ssh/known_hosts` changes only at the first SSH to an address that it does not know: then SSH
-adds the key of that address.
+that changed. That first key goes into a file of the owner tools' own,
+`~/.founderizer/tools_known_hosts`, the first file of the list that SSH reads beside the owner's own
+files, and never into the owner's `~/.ssh/known_hosts` (the coordinator's validator, BT16-M1 of
+bind-tools round 16); SSH updates no key there either (`UpdateHostKeys=no`), and the owner's files
+are named with `~`, which SSH expands to the owner's own home folder. The app counts no line of a
+known_hosts file as a host that it has met, and a pin of the owner tools only beside the app's own
+install connection at the pin's origin. So a host that an AI session names in one call, and the
+address that the pin of that same call names, become no host that the app has met (the Door area's
+D17-MUST of bind-tools round 17), and no strict root step of the app trusts their keys. A command
+at a private address whose keys no network step read reads the owner's files strictly and keeps no
+key there. The first read of `install_hub` and
+`install_log` goes to the address that the owner gave; when SSH gets no connection there, the read
+and the later steps go to the private address, and SSH checks the server there against those keys
+only. In BatchMode, SSH refuses a server whose key it does not know, and the owner's `known_hosts`
+does not know the private address. Each line has the name `<host>@<address>`, so the keys that one
+server gave count for the commands of its own host. They count for a command whose host is that
+private address itself only when each host that found the address gave the same keys and port,
+because a server can say that it has the address of another server. That file is no credential
+either. The owner's own `~/.ssh/known_hosts` does not change. A limit: the owner tools read the
+owner's default known_hosts files and not another file that the owner's `~/.ssh/config` names, so a
+key that only such a file holds is met again as a first key.
 
 The server runs the code of that folder, as it was when the agent's session started it. So a tool that a later
 release adds reaches the agent only when the folder holds that release and a new session starts.
@@ -1484,12 +1671,27 @@ because this server would be the thing that carried the value.
 Two kinds of short text do pass, and both are allowed by RULES.md, "Logins":
 
 - **The Tailscale auth key is named, never carried.** `install_hub` takes the *path* of a file on
-  this Mac, refuses it unless only its owner can read it (mode 600), never reads it in Python, and
-  gives it on `ssh`'s standard input to the step that puts the server on the private network, as
+  this Mac, refuses it unless only its owner can read it (mode 600) and it holds one Tailscale auth
+  key and nothing else (one line that starts with `tskey-`: a private key of `~/.ssh` would else go
+  to the server), never shows or keeps the key, and gives it on `ssh`'s standard input to the step that puts
+  the server on the private network, as
   `INSTALL-PROMPT.md` A2 does, with a time limit and `--reset` for `tailscale up`, and only for a
   server that is not on that network yet.
   `add_machine` does the same with its `authkey_file` (B2). That step removes the server's copy of
-  the key after `tailscale up`, and the install itself reads no key.
+  the key after `tailscale up`, and the install itself reads no key. **Both send the key only to a
+  server that this Mac's own `cloud_step` made in the owner's cloud account**: `cloud_check` by
+  `name` keeps that server's SSH keys under `made@<address>` in `~/.founderizer/known_hosts`, and
+  each later SSH there checks the server against those keys alone; `cloud_remove` of that server
+  drops them, because the cloud can give its address to a new server. For every other host the tool
+  refuses `authkey_file` before any SSH, and its words give the exact command that the owner runs in
+  Terminal on this Mac (the same network step, with the key file on standard input and never the
+  key). Then the agent sends the tool again without `authkey_file`. A steered agent can name any
+  host, and the key would put that host on the fleet's private network (the Door area's finding of
+  28 November 2026, A14). A network step never writes a `made@` name (`pin` keeps no line of that
+  origin). Two known limits: the file tools write at any path that the agent names (the known limit of
+  the file tools, in the part on `claim_hub` above), so a steered session can write a `made@` line for
+  a stranger's host, and then this check passes for that host; and the command that the refusal gives
+  runs in any shell on this Mac, so a session that has a shell can run it itself.
 - **A one-time code that dies in minutes** — the install's claim code, a machine's join code, the
   device code a provider shows the owner. "A one-time code that dies within minutes is the only
   thing you may pass on as plain text." The hub keeps each of them only as a SHA-256.
@@ -1657,7 +1859,7 @@ Machines, accounts and sign-ins.
 
 | Tool | Route | What it does |
 | --- | --- | --- |
-| `add_machine` | `/ui/servers/join` | The one-time join line, and with `host` it runs it over SSH: as root on Linux, as the Mac user on a Mac. A Linux server that is not on the private network goes on it first, with `authkey_file` (B2); without that file, it stops before the hub makes a code. |
+| `add_machine` | `/ui/servers/join` | The one-time join line, and with `host` it runs it over SSH: as root on Linux, as the Mac user on a Mac. A Linux server that is not on the private network goes on it first, with `authkey_file` (B2), only for a server that this Mac's `cloud_step` made; for another server the refusal gives the owner's own command. Without that file, such a server stops before the hub makes a code. |
 | `remove_machine` | `/ui/servers/<s>/remove` | A server with no agent leaves. It deletes nothing at its provider, which still bills a rented server until it is deleted there. |
 | `check_machine` / `update_machine` | `/ui/machines/<a>/check`, `/update` | Take a reading now; update Fleet when idle. |
 | `machine_access` | `/ui/team/access` | How the fleet reaches a machine: its SSH user, port, Screen Sharing. |
@@ -1721,10 +1923,10 @@ A new fleet, this Mac and the owner's phones.
 
 | Tool | Route | What it does |
 | --- | --- | --- |
-| `which_hub` / `use_hub` | `/ui/state` | Which hub, on what authority; and point at one. |
-| `install_hub` | SSH, `hub.sh` (INSTALL-PROMPT.md A1–A5) | Install a hub on a server the owner names. It puts the server on the private network first (A2), with `authkey_file`, and starts the install at the server's address there. It changes nothing on a server where an install runs. `servers` is the owner's own choice, 1 or 2, and the tool takes no default ("How many servers a fleet starts with", below). `manager_name` is the owner's own name for the manager, which the tool gives to `hub.sh` (the same section). |
+| `which_hub` / `use_hub` | `/ui/state` | Which hub, on what authority; and point at one: only a number of the fleet's private network that this Mac's Tailscale shows as an online peer, for which this Mac holds an owner key, and which takes it. |
+| `install_hub` | SSH, `hub.sh` (INSTALL-PROMPT.md A1–A5) | Install a hub on a server the owner names. It puts the server on the private network first (A2), with `authkey_file` for a server that this Mac's `cloud_step` made, and starts the install at the server's address there. Another server must be on that network before: the refusal gives the owner's own command, and `install_hub` then goes on with no key file. It changes nothing on a server where an install runs. `servers` is the owner's own choice, 1 or 2, and the tool takes no default ("How many servers a fleet starts with", below). `manager_name` is the owner's own name for the manager, which the tool gives to `hub.sh` (the same section). |
 | `install_log` | SSH, `tail` | The install's own log, with the claim code read out of it. When SSH gets no connection to the host, because of the install's firewall, it reads the log at the server's address on the private network. |
-| `claim_hub` | `POST /claim` | Prove this Mac's address. This is what grants the authority. |
+| `claim_hub` | `POST /claim` | Prove this Mac's address. This is what grants the authority. Only to a number that a network step reported and that this Mac's Tailscale shows as an online peer, and only for this Mac's first hub or again for the hub that the server names, and only on the hub's own port: none while this Mac names another hub or holds an owner key, or a claim's key that waits, of another hub. |
 | `owner_device` / `device_code` | `/ui/owner/devices[/<d>/code]` | Takes one of the owner's phones out. A new phone, a change and a code are the owner's own, in Add device on their computer: the hub refuses this server (since 28 November 2026), and always refuses `device_code`. |
 | `setup_state` / `setup_show` / `setup_diagnosis` | the link to the running app | The program's own reads: where the setup stands in the app on this Mac; the app to the front on one of its pages; why the hub does not answer. |
 | `prepare_problem_report` | the link to the running app | The program's own: the agent's text into the app's problem report form. It sends nothing: only the owner sends it. |
@@ -1779,12 +1981,36 @@ hub; the join is the owner's.
   and checked against its pattern, never taken from a field.
 - **The steps of a new server**: `cloud_look`; `group` (Azure); `firewall` (the server's own, with
   nothing let in); `server` (Ubuntu 24.04, about 2 GB, a disk of 30 GB, the one public key, no identity
-  of the cloud; it costs money from that moment); `open_ssh` (TCP 22 from `ssh_from` alone, at most a
-  `/24`); `check` (the Mac app's `ServerCheck` script over the admin's own SSH: stop, wait or ready);
-  the join (`add_machine`, or `install_hub` for a hub; or the app's Add server, VPS, Other VPS);
-  `close_ssh`. After the join, the server's own firewall lets SSH in over the fleet's private network
-  only. The Tailscale key never goes to the cloud: it travels as today, in `add_machine`'s
-  `authkey_file`.
+  of the cloud; it costs money from that moment); `open_ssh` (TCP 22 from `ssh_from` alone: one
+  address, `/32`, never a range); `check` (the Mac app's `ServerCheck` script over the admin's own
+  SSH: stop, wait or ready; by `name`, it keeps the server's SSH keys as `made@<address>`: the key
+  that its first SSH was shown, in a new file of its own with no other known_hosts, so no old line
+  and no pattern line of the owner's own known_hosts counts); the join
+  (`add_machine`, or `install_hub` for a hub; or the app's Add server, VPS, Other VPS); `close_ssh`.
+  After the join, the server's own firewall lets SSH in over the fleet's private network only. The
+  Tailscale key never goes to the cloud: it travels as today, in `add_machine`'s `authkey_file`, and
+  only to a server whose keys a `check` by `name` kept.
+- **The one public key is this computer's own**: `ssh_public_key_file` passes only when its key is a
+  key that the SSH agent holds (`ssh-add -L`) or the public half of a private key file of `~/.ssh`
+  (`ssh-keygen -y -P ''`), in both programs, before any program of the cloud runs. ssh-keygen and
+  ssh-add come from absolute folders of the PATH, with no shell and 10 seconds each. Of a file of
+  `~/.ssh` with no .pub beside it, this code reads only its first 40 bytes, to see whether it is a
+  private key; the key itself only ssh-keygen reads. A stranger's key would give the stranger SSH as
+  root into the new server (the Door area's finding of 28 November 2026, A15). Two known limits: the file
+  tools write at any path that the agent names (the known limit of the file tools, in the part on
+  `claim_hub` above), so a steered session can put a stranger's private key into `~/.ssh`, and then this
+  check passes for the stranger's public key; and a shell on this Mac can run the cloud's program with
+  another key itself. Another known limit: only the
+  agent of `SSH_AUTH_SOCK` is asked. A key that only another agent holds (1Password or Secretive,
+  through `IdentityAgent` in `~/.ssh/config`) is refused, and its words ask for `ssh-add`, which
+  cannot load it: then name the .pub of a key whose private half is a file of `~/.ssh`.
+- **A known limit of the check by `name`** (the Door area's read of 28 November 2026): the server's
+  address comes from the cloud's own program, signed in to the owner's account. At Google, a
+  stranger can give that account the role of a viewer on the stranger's own project and label an
+  instance there with the server's name, and the check would keep that instance's key. Today no
+  recipe has proved (`proved` is none), so the check by `name` refuses at each cloud. Before a recipe
+  proves, the check must take only a server that this Mac's own cloud_step made (a record on this
+  Mac), and at Google only a project where the signed-in account is an owner.
 - **A server that exists**: `cloud_look` with `instance` (it says when the server has a role, a
   managed identity or a service account of the cloud), `check` with `host` and `ssh_user`, the join.
   No step changes such a server in the cloud.

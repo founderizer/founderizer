@@ -18,7 +18,7 @@ from unittest.mock import patch
 import door_targets
 import hub
 import page_names
-from leftovers import ROOT, hub_source, scratch_home
+from leftovers import ROOT, scratch_home
 from test_need_pictures import DrawsCase, KEY, MAC, PHONE
 
 
@@ -50,6 +50,16 @@ def wall_bindings(name):
         "global or nonlocal": rf"\b(?:global|nonlocal)\s[^\n]*\b{n}\b",
         "the name in quotes": rf"""["']{n}["']""",
     }
+
+
+def hub_files_text():
+    """Each file of the hub that a start can run, as one text: every .py file under hub/, found by a list of the folder,
+    and the launcher hub.py. Not leftovers.hub_source(), which is hub/__init__.py and its PARTS (the parts in their
+    order, which other tests read): the service's hub/__main__.py (`python3 -m hub`) and a start by the path's hub.py
+    run at each start and are no parts, and a later file of the package that is no part is in this list too."""
+    files = sorted(Path(ROOT, "hub").rglob("*.py")) + [Path(ROOT, "hub.py")]
+    texts = [one.read_text(encoding="utf-8") for one in files]
+    return "".join(text if text.endswith("\n") else text + "\n" for text in texts)
 
 
 class PageGuard(DrawsCase):
@@ -91,26 +101,28 @@ class PageGuard(DrawsCase):
         which the ruling forbids. A known limit: ship.py runs no test for a change of lane files alone, so this catches
         a flip of the constant, not a lane edit after it. While the wall is closed the test checks only the text: a
         skip there would send this module to the Mac's line in each ship run (a skip that ship.py's SANDBOX_SKIPS does
-        not hold).
+        not hold). And the bug of Door's ruling of 7 December 2026: a write of the constant in a file that a start runs
+        but that is no part of the hub (hub/__main__.py, the launcher hub.py) passes a check of the parts alone.
 
-        It reads the hub's parts as one text (hub_source(); ast.parse of the hub takes seconds) for these forms, and no
-        other: an assignment of PAGES_SHIPPED other than its one line at its first column, the literal True or False,
+        It reads the hub's files as one text (hub_files_text(); ast.parse of the hub takes seconds) for these forms, and
+        no other: an assignment of PAGES_SHIPPED other than its one line at its first column, the literal True or False,
         and of pages_open other than its one def (=, := or an augmented one); for either name, an annotation, a target
         in a tuple, in brackets or after `for`, an import, an `as`, a class, a case pattern, global or nonlocal, or the
         name in quotes (globals()[...], setattr); a def of PAGES_SHIPPED; a decorator line over def pages_open; and
         pages_open() with anything but the wall as its first statement after its docstring (a condition beside it, such
         as `if not (PAGES_SHIPPED or os.environ.get(...))`, opens what the constant keeps shut)."""
-        source = hub_source()                                   # every part of the hub, as one text
+        source = hub_files_text()                               # every file of the hub, as one text
         assign = r"\s*(?::=|//=|\*\*=|<<=|>>=|[-+*/|&^%@]?=(?!=))"
         writes = re.findall(rf"(?m)^.*\bPAGES_SHIPPED\b{assign}.*$", source)
         self.assertIn(writes, (["PAGES_SHIPPED = False"], ["PAGES_SHIPPED = True"]),
                       "the hub must write PAGES_SHIPPED once, at its first column, as the literal True or False")
         opens = rf"(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+pages_open\b|\bpages_open\b{assign}"
-        self.assertEqual(len(re.findall(opens, source)), 1, "hub.py must bind pages_open once, with its def")
+        self.assertEqual(len(re.findall(opens, source)), 1, "the hub's files must bind pages_open once, with its def")
         for name in ("PAGES_SHIPPED", "pages_open"):
             for form, pattern in wall_bindings(name).items():
-                self.assertNotRegex(source, pattern, f"hub.py binds {name} in another form: {form}")
-        self.assertNotRegex(source, r"\bdef\s+PAGES_SHIPPED\b", "hub.py binds PAGES_SHIPPED in another form: a def")
+                self.assertNotRegex(source, pattern, f"the hub's files bind {name} in another form: {form}")
+        self.assertNotRegex(source, r"\bdef\s+PAGES_SHIPPED\b",
+                            "the hub's files bind PAGES_SHIPPED in another form: a def")
         self.assertNotRegex(source, r"(?m)^[ \t]*@[^\n]*\n(?:[ \t]*(?:#[^\n]*)?\n)*[ \t]*(?:async[ \t]+)?def[ \t]+"
                                     r"pages_open\b", "a decorator wraps pages_open()")
         self.assertRegex(source, r'(?m)^def pages_open\(\):\n    """(?:[^"]|"(?!""))*"""\n    if not PAGES_SHIPPED:\n'

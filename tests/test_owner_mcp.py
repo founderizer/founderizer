@@ -75,6 +75,11 @@ class Refused(Exception):
     """A tool that answered with `isError`: the hub's own words, or the server's."""
 
 
+# `tailscale status --json` of a Mac whose tailnet has the fixture hub (127.0.0.1) as an online peer (`tailnet_peer`)
+LOOPBACK_TAILNET = {"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.2"]},
+                    "Peer": {"nodekey:hub": {"TailscaleIPs": ["127.0.0.1"], "Online": True}}}
+
+
 class Client:
     """One MCP client of `owner_mcp.py`, over standard input and output, as the owner's agent is. Its home is this
     test's own, so the server's saved hub address and client label are the test's and not this Mac's. A thread reads
@@ -83,7 +88,7 @@ class Client:
     the answer to one request. `every`: the seconds between two progress notifications of the server
     (owner_mcp.PROGRESS_EVERY), for a test that cannot wait 30 seconds."""
 
-    def __init__(self, test, hub_base=None, path=None, every=None, session=None):
+    def __init__(self, test, hub_base=None, path=None, every=None, session=None, loopback_hub=False):
         self.home = pathlib.Path(tempfile.mkdtemp(prefix="fleet-owner-mcp-"))
         test.addCleanup(shutil.rmtree, str(self.home), True)
         env = dict(os.environ, HOME=str(self.home))
@@ -99,9 +104,14 @@ class Client:
         if path:
             env["PATH"] = path + os.pathsep + env.get("PATH", "")
         server = [sys.executable, str(HERE / "owner_mcp.py")]
-        if every is not None:                       # the same server, with its own main
-            server = [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(HERE)!r}); import owner_mcp; "
-                                            f"owner_mcp.PROGRESS_EVERY = {every!r}; sys.exit(owner_mcp.main())"]
+        if every is not None or loopback_hub:       # the same server, with its own main
+            # loopback_hub: the fixture hub listens on 127.0.0.1, which claim_hub and use_hub take only here, and only
+            # as an online peer of this Mac's tailnet (`tailnet_peer`): a status of the test's, never this Mac's own
+            server = [sys.executable, "-c", f"import sys, ipaddress; sys.path.insert(0, {str(HERE)!r}); import owner_mcp; "
+                                            f"owner_mcp.PROGRESS_EVERY = {every or owner_mcp.PROGRESS_EVERY!r}; "
+                                            + ("owner_mcp.HUB_NETWORKS += (ipaddress.ip_network('127.0.0.0/8'),); "
+                                               f"owner_mcp.tailscale_status = lambda: {LOOPBACK_TAILNET!r}; "
+                                               if loopback_hub else "") + "sys.exit(owner_mcp.main())"]
         self.proc = subprocess.Popen(server, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, env=env, cwd=str(HERE))
         self.number = 0
@@ -470,10 +480,15 @@ class FromNothing(WithServer):
     """Nothing to a machine with an agent on it, and then every check — with one MCP server and nothing else."""
 
     def claim_listener(self):
-        """The real claim listener of `hubsetup.py`, on a port of its own, with one code. It answers once and stops,
-        exactly as it does at the end of a hub install."""
+        """The real claim listener of `hubsetup.py`, with one code, on the hub's own address and port, as an install
+        and `sh hub.sh --reclaim` give it (hubsetup.py HubPause): the fixture hub stops for the time of the claim and
+        starts again on the same port when the listener has its owner. It answers once and stops, exactly as it does
+        at the end of a hub install."""
         raw, shown = hubsetup.new_code()
-        port = free_port()
+        port, handler, kind = self.server.server_port, self.server.RequestHandlerClass, type(self.server)
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
         # The listener binds here, and says the hub's own address, which is another machine: the claim refuses a
         # code that comes from the hub itself, so the owner's Mac and the hub are never the same address.
         server = hubsetup.ClaimServer(("127.0.0.1", port), "127.0.0.2", port,
@@ -483,20 +498,38 @@ class FromNothing(WithServer):
 
         def serve():
             end = time.monotonic() + 30
-            while server.owner is None and time.monotonic() < end:
-                server.handle_request()
+            try:
+                while server.owner is None and time.monotonic() < end:
+                    server.handle_request()
+            finally:            # the hub starts again on its port, as HubPause starts it (tearDown stops this one)
+                server.server_close()
+                self.server = kind(("127.0.0.1", port), handler)
+                self.server.socket.listen(hub.HubServer.request_queue_size)
+                self.server.busy, self.server.idle = 0, threading.Condition()
+                self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02},
+                                               daemon=True)
+                self.thread.start()
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 2)
         return shown, port, server
 
     def test_an_agent_with_only_this_server_claims_a_hub_adds_a_machine_and_puts_an_agent_on_it(self):
-        client = self.started()
+        # no hub named before the claim (no FOUNDERIZER_HUB): claim_hub makes only this Mac's first hub
+        client = self.client(hub_base=None, loopback_hub=True)
+        # install_hub's network step kept the new hub's keys for its address: claim_hub takes only that address
+        (client.home / ".founderizer").mkdir(exist_ok=True)
+        (client.home / ".founderizer" / "known_hosts").write_text(
+            "203.0.113.9@127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZU5ld0h1Yg\n")
+        # and install_log read the claim's port for that number in the install's own log: the fixture hub's port
+        (client.home / ".founderizer" / "claim-ports").write_text(json.dumps({"127.0.0.1": self.server.server_port}))
+        client.start()
         code, claim_port, listener = self.claim_listener()
 
-        # 1. The claim: the one-time code goes back from this Mac, and the address of that call is the owner's.
-        claimed = client.call("claim_hub", address="127.0.0.1", claim_code=code, claim_port=claim_port,
-                              port=int(self.base.rsplit(":", 1)[1]))
+        # 1. The claim: the one-time code goes back from this Mac, to the hub's own port, and the address of that
+        # call is the owner's.
+        self.assertEqual(claim_port, int(self.base.rsplit(":", 1)[1]))
+        claimed = client.call("claim_hub", address="127.0.0.1", claim_code=code, claim_port=claim_port)
         self.assertEqual(listener.owner, "127.0.0.1")
         self.assertEqual(claimed["hub"], self.base)
         self.assertEqual(claimed["generation"], "test-generation")
@@ -1199,10 +1232,22 @@ class Install(unittest.TestCase):
     def ran(self, part):
         return sum(part in c["args"][-1] for c in self.sent())
 
-    def client(self, hub_base=None):
+    # The key of the SSH server of the stand-in machine, which cloud_check kept when this Mac's cloud_step made it.
+    HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE1hZGVTZXJ2ZXJLZXlPZlRoZUluc3RhbGw"
+
+    def client(self, hub_base=None, made=True):
+        """A started client. `made`: 203.0.113.9 is a server that this Mac's cloud_step made (`made`)."""
         client = Client(self, hub_base=hub_base, path=str(self.calls))
+        if made:
+            self.made(client)
         client.start()
         return client
+
+    def made(self, client):
+        """203.0.113.9 is a server that this Mac's cloud_step made: the client's server keeps its keys as cloud_check
+        keeps them (`pin_made`), so the auth key may go there (`made_here`)."""
+        (client.home / ".founderizer").mkdir(exist_ok=True)
+        (client.home / ".founderizer" / "known_hosts").write_text(f"made@203.0.113.9 {self.HOST_KEY}\n")
 
     def gated(self, part):
         """A started client with 0.1 seconds between two progress notifications, whose commands that hold `part` wait
@@ -1227,7 +1272,9 @@ class Install(unittest.TestCase):
     def test_it_installs_a_hub_with_the_steps_of_the_install_prompt_and_the_key_on_standard_input(self):
         """The steps of INSTALL-PROMPT.md A1 to A5, in order: the read of the machine, the code, the plan, the network
         step with the key on standard input, a read at the server's address on the private network, and the start
-        there, which the server's own SSH keys check."""
+        there, which the server's own SSH keys check. The server is one that this Mac's cloud_step made, so each
+        command before the private address checks it against the keys that cloud_check kept (made@<host>, strictly),
+        and never takes a new key. Bug: the auth key goes over an SSH that takes any key that the host gives."""
         client = self.client()
         done = client.call("install_hub", host="203.0.113.9", ssh_user="root", servers=2,
                            source="https://example.invalid/founderizer.git", authkey_file=str(self.key))
@@ -1242,17 +1289,85 @@ class Install(unittest.TestCase):
         self.assertEqual([k for k in order if k], ["id -u", "ps -A", "install git", "git clone", "rev-parse",
                                                    "--check", "tailscale status", "cat >", "id -u", "setsid"])
         known = client.home / ".founderizer" / "known_hosts"
-        self.assertEqual(known.read_text(), "203.0.113.9@100.64.0.1 ssh-ed25519 "
+        self.assertEqual(known.read_text(), f"made@203.0.113.9 {self.HOST_KEY}\n203.0.113.9@100.64.0.1 ssh-ed25519 "
                                             "AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg port=2222\n")
         for line in lines[-2:]:                     # the read at the private address, and the start there
             for option in ("-o HostName=100.64.0.1", "-o HostKeyAlias=203.0.113.9@100.64.0.1",
                            f'-o UserKnownHostsFile="{known}"', "-o StrictHostKeyChecking=yes", "-p 2222"):
                 self.assertIn(f"{option} ", line)
         self.assertFalse(any("HostName=" in line or "-p " in line for line in lines[:-2]), lines)
+        for line in lines[:-2]:                     # the made server's own keys, at the address that the owner gave
+            for option in ("-o HostKeyAlias=made@203.0.113.9", f'-o UserKnownHostsFile="{known}"',
+                           "-o StrictHostKeyChecking=yes"):
+                self.assertIn(f"{option} ", line)
+            self.assertNotIn("accept-new", line)
         key = self.key.read_text()
         self.assertEqual([c["stdin"] for c in self.sent() if c["stdin"]], [key])    # on standard input, once
         self.assertTrue(all(key.strip() not in " ".join(c["args"]) for c in self.sent()))
         self.assertNotIn(key.strip(), json.dumps(done))
+
+    def test_the_auth_key_goes_to_no_host_that_this_mac_did_not_make(self):
+        """**install_hub and add_machine refuse authkey_file for a host that this Mac's cloud_step did not make, before
+        any SSH** (`made_here`; the Door area's finding of 28 November 2026, row A14). Their words give the owner's
+        own command that puts the server on the fleet's private network, with the path of the key file in it and
+        never the key, and say to send the tool again without authkey_file. Without a key file, a server off that
+        network is refused with the same command, with KEYFILE for the path. Bug: a steered agent names a stranger's
+        host, and the fleet's Tailscale auth key puts the stranger's server on the private network."""
+        client, key = self.client(made=False), self.key.read_text().strip()
+        line = owner_mcp.owner_network_line("203.0.113.9", "deploy", self.key)
+        for tool, args in (("install_hub", {"source": "https://example.invalid/f.git", "servers": 2}),
+                           ("add_machine", {"kind": "linux"})):
+            with self.assertRaises(Refused) as caught:
+                client.call(tool, host="203.0.113.9", ssh_user="deploy", authkey_file=str(self.key), **args)
+            words = str(caught.exception)
+            self.assertEqual(self.sent(), [], tool)
+            for part in ("203.0.113.9 is not a server that this Mac made with cloud_step",
+                         "nothing was sent to 203.0.113.9", f"`{line}`", f"send {tool} again without authkey_file"):
+                self.assertIn(part, words, tool)
+            self.assertNotIn(key, words)
+        # only another server's line for that address, and no made@ line: the network step pinned that server, and
+        # this Mac's cloud_step never made 203.0.113.9 (the validator's BT-S2)
+        pinned = Client(self, path=str(self.calls))
+        (pinned.home / ".founderizer").mkdir(exist_ok=True)
+        (pinned.home / ".founderizer" / "known_hosts").write_text(f"203.0.113.20@203.0.113.9 {self.HOST_KEY}\n")
+        pinned.start()
+        with self.assertRaises(Refused) as caught:
+            pinned.call("add_machine", kind="linux", host="203.0.113.9", ssh_user="deploy", authkey_file=str(self.key))
+        self.assertIn("203.0.113.9 is not a server that this Mac made with cloud_step", str(caught.exception))
+        self.assertEqual(self.sent(), [])
+        # made@203.0.113.9 is there, but another server said that it has that address, with other keys: the hosts do
+        # not agree (`kept`), so SSH there could reach that other server, and the key goes to neither
+        other = Client(self, path=str(self.calls))
+        self.made(other)
+        with (other.home / ".founderizer" / "known_hosts").open("a") as known:
+            known.write("203.0.113.20@203.0.113.9 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE90aGVyU2VydmVyU2F5c0l0SGFzSXQ\n")
+        other.start()
+        with self.assertRaises(Refused) as caught:
+            other.call("add_machine", kind="linux", host="203.0.113.9", ssh_user="deploy", authkey_file=str(self.key))
+        self.assertIn("203.0.113.9 is not a server that this Mac made with cloud_step", str(caught.exception))
+        self.assertEqual(self.sent(), [])
+        self.assertTrue(line.startswith(f"grep -qx 'tskey-[A-Za-z0-9-]*' {self.key} && ! grep -qvx "
+                                        f"'tskey-[A-Za-z0-9-]*' {self.key} && "
+                                        f"ssh deploy@203.0.113.9 'sudo -n -i -- /bin/sh -c "), line)
+        self.assertTrue(line.endswith(f" < {self.key}"), line)
+        self.assertIn("tailscale up --reset --auth-key=file:/root/fleet-authkey", line)
+        with self.assertRaises(Refused) as caught:
+            client.call("add_machine", kind="linux", host="203.0.113.9", ssh_user="root")
+        words = str(caught.exception)
+        for part in (f"`{owner_mcp.owner_network_line('203.0.113.9', 'root')}`", "in place of KEYFILE",
+                     "send add_machine again without authkey_file", "No join line was made"):
+            self.assertIn(part, words)
+        self.assertNotIn(key, words)
+        # install_hub with no key file, on a server off that network that this Mac did not make: the same command
+        with self.assertRaises(Refused) as caught:
+            client.call("install_hub", host="203.0.113.9", ssh_user="root", source="https://example.invalid/f.git",
+                        servers=2)
+        words = str(caught.exception)
+        for part in ("The install goes on only on a server that is on that network",
+                     f"`{owner_mcp.owner_network_line('203.0.113.9', 'root')}`", "send install_hub again without "
+                                                                                  "authkey_file"):
+            self.assertIn(part, words)
+        self.assertFalse([c for c in self.sent() if c["stdin"]], "a command got the key file on standard input")
 
     def test_a_long_command_keeps_the_call_open_with_progress_when_the_client_asks_for_it(self):
         """**While a tool call runs, the server sends a progress notification for it every PROGRESS_EVERY seconds,
@@ -1267,6 +1382,7 @@ class Install(unittest.TestCase):
         each SSH asks the server for a sign of life every 30 seconds, as the Mac app's install SSH does."""
         (self.calls / "slow.json").write_text(json.dumps({"command -v git": 0.6, "hub.sh --check": 0.6}))
         client = Client(self, path=str(self.calls), every=0.1)
+        self.made(client)
         client.start()
         install = {"host": "203.0.113.9", "ssh_user": "root", "source": "https://example.invalid/f.git",
                    "authkey_file": str(self.key), "servers": 2}
@@ -1535,12 +1651,77 @@ class Install(unittest.TestCase):
                         source="https://example.invalid/f.git", authkey_file=str(self.key))
         self.assertIn("chmod 600", str(caught.exception))
         self.assertEqual(self.sent(), [])
+        refusals = {str(caught.exception)}
         self.key.unlink()
         with self.assertRaises(Refused) as caught:
             client.call("install_hub", host="203.0.113.9", ssh_user="root", servers=2,
                         source="https://example.invalid/f.git", authkey_file=str(self.key))
-        self.assertIn("cannot read", str(caught.exception))
+        refusals.add(str(caught.exception))
         self.assertEqual(self.sent(), [])
+        # Only one Tailscale auth key: any other file of mode 600 would go to the server's standard input (the Vault
+        # area's read of 5ae023437), such as the owner's private key, a key with a second line, or an empty line.
+        for words, body in (("a private key", "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA==\n"),
+                            ("two lines", "tskey-auth-example-one\ntskey-auth-example-two\n"),
+                            ("a key with words after it", "tskey-auth-example-one and more\n"),
+                            ("no key", "\n\n")):
+            with self.subTest(words):
+                self.key.write_text(body)
+                self.key.chmod(0o600)
+                with self.assertRaises(Refused) as caught:
+                    client.call("install_hub", host="203.0.113.9", ssh_user="root", servers=2,
+                                source="https://example.invalid/f.git", authkey_file=str(self.key))
+                refusals.add(str(caught.exception))
+                if body.strip():                                # no byte of the file in the words
+                    self.assertNotIn(body.strip()[:12], str(caught.exception))
+                self.assertEqual(self.sent(), [])
+        # A mode, a missing file and other bytes get one text, which says what a key file is and gives an agent no
+        # fact of the path (the Door area's read of the other branch, round 8)
+        self.assertEqual(len(refusals), 1, refusals)
+        for part in ("mode 600", "one Tailscale auth key (one line that starts with tskey-) and nothing else",
+                     "(no link)"):
+            self.assertIn(part, next(iter(refusals)))
+
+    def test_the_key_that_goes_to_the_server_is_the_one_checked(self):
+        """key_file opens the file once, with no link at its last part, and the bytes that it checked are what goes
+        to ssh's standard input: the path is never opened again (the Vault area's read of bind-tools round 6). A bug
+        here lets a session name a good key file and put a link to ~/.ssh/id_ed25519 in its place during the install's
+        minutes, and the owner's private key goes to the server."""
+        key = self.key
+        key.write_text("tskey-auth-example-checked\n")
+        key.chmod(0o600)
+        checked = owner_mcp.key_file({"authkey_file": str(key)})
+        self.assertEqual((checked.data, str(checked)), (b"tskey-auth-example-checked\n", str(key)))
+        private = key.with_name("id_ed25519")
+        private.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA==\n")
+        private.chmod(0o600)
+        key.unlink()
+        key.symlink_to(private)                         # the swap, after the check
+        given = []
+
+        def ssh(host, user, remote, stdin=None, **_):
+            if stdin is None:
+                return {"exit": 1, "out": "", "error": ""}       # the read: not on the network, so the key goes
+            given.append(stdin.read())
+            return {"exit": 1, "out": "", "error": "a stand-in refusal"}
+        with patch.object(owner_mcp, "ssh", ssh), patch.object(owner_mcp, "made_here", lambda host: True), \
+                self.assertRaises(owner_mcp.Refused):
+            owner_mcp.join_network("203.0.113.9", "root", "", checked)
+        self.assertEqual(given, [b"tskey-auth-example-checked\n"])
+        with self.assertRaises(owner_mcp.Refused) as caught:        # a link at the path is no key file
+            owner_mcp.key_file({"authkey_file": str(key)})
+        self.assertIn("is no key file that this server takes: a plain file on this Mac (no link)",
+                      str(caught.exception))
+        # the owner's own command checks the file's form before it sends it: a line of a key and no other line, so a
+        # file with a private key's lines beside a key goes nowhere (the Vault area's nit on bind-tools round 7)
+        guard, _, rest = owner_mcp.owner_network_line("203.0.113.9", "root", checked).partition(" && ssh ")
+        self.assertTrue(rest.startswith("root@203.0.113.9 ") and rest.endswith(f" < {key}"), rest)
+        for text, goes in (("tskey-auth-example-checked\n", True), ("", False), ("not-a-key\n", False),
+                           ("tskey-auth-example-checked\n" + private.read_text(), False)):
+            key.unlink()
+            key.write_text(text)
+            ran = subprocess.run(["/bin/sh", "-c", guard + " && echo goes"], capture_output=True, text=True,
+                                 timeout=10)
+            self.assertEqual(ran.stdout.strip() == "goes", goes, text)
 
     def test_a_host_or_user_that_would_not_be_one_argument_is_refused_before_any_command(self):
         client = self.client()
@@ -1550,7 +1731,32 @@ class Install(unittest.TestCase):
                 client.call("install_log", host=host, ssh_user=user)
         self.assertEqual(self.sent(), [])
 
+    def test_a_host_that_a_session_names_keeps_its_first_key_in_the_tools_own_file(self):
+        """**The first key of a host that the owner tools meet goes into a file of their own, never into the owner's
+        known_hosts** (`ssh`, `tools_hosts`; the coordinator's validator, BT16-M1 of bind-tools round 16, the first link
+        of its chain): the file is the first of the list, so ssh writes a new key there alone, and it still reads the
+        owner's files, so a key that he knows holds. Bug: one call of a steered session with a host Y puts Y's key into
+        ~/.ssh/known_hosts; a hub's record then names Y for a server, the app's next Check finds Y met and keeps root
+        there, and the vault's root steps take that connection. The owner's files are named with "~", which ssh expands
+        to his own home folder, not this server's HOME (the Vault area's NIT 3 of round 17), and ssh updates no key in
+        any of them (`UpdateHostKeys=no`, the Vault area's SHOULD 2): with "UpdateHostKeys yes" in his configuration,
+        a connection to a host that he knows would rewrite his known_hosts."""
+        client = self.client(made=False)
+        with contextlib.suppress(Refused):
+            client.call("install_log", host="203.0.113.77", ssh_user="root")
+        line = self.sent()[-1]["args"]
+        files = " ".join(f'"{one}"' for one in (client.home / ".founderizer" / "tools_known_hosts",
+                                                "~/.ssh/known_hosts", "~/.ssh/known_hosts2"))
+        self.assertIn("UserKnownHostsFile=" + files, line)
+        self.assertIn("StrictHostKeyChecking=accept-new", line)
+        self.assertIn("UpdateHostKeys=no", line)
+        self.assertLess(line.index("UserKnownHostsFile=" + files), line.index("root@203.0.113.77"))
+
     def test_it_reads_the_claim_code_and_the_hub_address_out_of_the_install_log(self):
+        """The claim code, the hub's address and the claim's port, out of the install's own log. The port is kept for
+        claim_hub's first claim only when the log names the number that this server found for the host
+        (`keep_claim_port`; the Door area's read of bind-tools round 10, SHOULD 3). Bug: a log of another server, or a
+        port that the caller names, gives claim_hub a port where any program of the hub's machine can listen."""
         client = self.client()
         read = client.call("install_log", host="203.0.113.9", ssh_user="root")
         self.assertEqual(read["claim_code"], "ABCD-EFGH-JKLM")
@@ -1559,6 +1765,34 @@ class Install(unittest.TestCase):
         self.assertFalse(read["ready"])
         self.assertIsNone(read["stopped"])
         self.assertIn("claim_hub", read["next"])
+        ports = client.home / ".founderizer" / "claim-ports"
+        self.assertFalse(ports.exists())                # no number kept for 203.0.113.9
+        with (client.home / ".founderizer" / "known_hosts").open("a") as known:
+            known.write(f"203.0.113.9@100.64.0.1 {self.HOST_KEY}\n")
+        # The installer's whole claim line, and the last one of the log: a line of apt, pip or git that only looks like
+        # it, or holds its address in other words, chooses no port (the Door area's read of round 11, SHOULD 4)
+        decoy = ("Get:1 http://100.64.0.1:7000/claim a mirror\n"
+                 "    FLEET_CLAIM=WXYZ-WXYZ-WXYZ sh -c \"$(curl -fsS http://100.64.0.1:7001/claim)\" and more\n"
+                 "    FLEET_CLAIM=WXYZ-WXYZ-WXYZ sh -c \"$(curl -fsS http://100.64.0.1:7002/claim)\"\n")
+        log = decoy + self.MACHINE["tail -n"].replace(":8765", ":9000")
+        (self.calls / "table.json").write_text(json.dumps(dict(self.MACHINE, **{"tail -n": log})))
+        read = client.call("install_log", host="203.0.113.9", ssh_user="root")
+        self.assertEqual((read["claim_code"], read["claim_port"]), ("ABCD-EFGH-JKLM", 9000))
+        self.assertEqual(json.loads(ports.read_text()), {"100.64.0.1": 9000})
+        self.assertEqual(stat.S_IMODE(ports.stat().st_mode), 0o600)
+        # The line that hubsetup.py's claim prints itself, not a copy of it: a change of that line that install_log no
+        # longer reads fails here (the Door area's read of round 12, SHOULD B2)
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed), patch.object(hubsetup, "say", lambda *_: None), \
+                contextlib.suppress(Exception):
+            hubsetup.claim("100.64.0.1", 0, wait=0.05, where=("127.0.0.1", 0))
+        lines = owner_mcp.CLAIM_LINE.findall(printed.getvalue())
+        self.assertEqual(len(lines), 1, printed.getvalue())
+        table = dict(self.MACHINE, **{"tail -n": decoy + printed.getvalue()})
+        (self.calls / "table.json").write_text(json.dumps(table))
+        read = client.call("install_log", host="203.0.113.9", ssh_user="root")
+        self.assertEqual((read["claim_code"], read["hub_address"], read["claim_port"]),
+                         (lines[0][0], "100.64.0.1", int(lines[0][2])))
 
     def test_a_hub_that_has_its_owner_makes_no_code_and_the_log_read_says_so(self):
         """**A user's report of 15 November 2026**: an install that runs again on a hub that has its owner waits for a
@@ -1633,11 +1867,199 @@ class Install(unittest.TestCase):
         self.assertEqual(len(self.sent()), 1)
 
     def test_a_claim_code_that_is_not_one_is_refused_without_a_call(self):
+        """A claim code that is not one, and an address that is no number of the private network or that no network
+        step of this server reported (no kept keys): refused with nothing sent and no key written (the Door area's
+        reads of 28 November 2026). A bug here sends the claim, and this Mac's new owner key, to any listener: a name,
+        a public number, or a number that no step of this server found. The words of that last refusal send the owner
+        to the app's paste of the install's own claim line, and never to Terminal, where that line runs what the host
+        at the number serves; and they say the limit (the Door area's read of bind-tools round 4)."""
         client = self.client()
         for code in ("", "short", "abcd-efgh-jklm!!", "A" * 40):
             with self.assertRaises(Refused) as caught:
                 client.call("claim_hub", address="100.64.0.1", claim_code=code)
             self.assertIn("claim_code must be", str(caught.exception))
+        for address, words in (("hub.example.com", "private network"), ("203.0.113.9", "private network"),
+                               ("100.64.0.1", "that a network step of this server reported")):
+            with self.subTest(address=address), self.assertRaises(Refused) as caught:
+                client.call("claim_hub", address=address, claim_code="ABCD-EFGH-JKLM")
+            self.assertIn(words, str(caught.exception))
+        said = str(caught.exception)
+        for part in ("install_hub's or add_machine's", "not only for a hub that was installed by hand",
+                     "give the owner these words", "stops only a slip",
+                     "a node of this Mac's tailnet, while this Mac uses no hub yet (also a new Mac of a fleet that "
+                     "runs already)", "hub's own Tailscale tag", "install_hub or add_machine of this server"):
+            self.assertIn(part, said)
+        for part in ("Terminal", "paste", "Founderizer app"):       # no step that claims nothing (round 9, MUST 2)
+            self.assertNotIn(part, said)
+        self.assertFalse((client.home / ".founderizer" / "owner-keys").exists())
+
+    def test_claim_hub_and_use_hub_send_only_to_one_online_peer_of_this_mac_s_own_tailnet(self):
+        """**claim_hub and use_hub send nothing unless this Mac's Tailscale runs and shows the number as exactly one
+        peer of this Mac's own tailnet, online, and shared in by no other tailnet** (`tailnet_peer`; the Door area's
+        read of bind-tools round 4, option ii, and the feedback coordinator's BT3-S1), for an IPv4 and an IPv6 number.
+        A stand-in `tailscale` prints each status, or is not there; the owner check (`root_owned`) takes it here, and
+        a working stand-in on the PATH is never run. It gets TAILSCALE_BE_CLI=1, the system PATH and no other variable
+        of this process. Nothing goes to a hub before the check: a call of `_call` fails the test. Bug: with Tailscale
+        off or on another tailnet, or for this Mac's own number, a shared-in node or one that is offline, the claim
+        code with this Mac's new owner key, or the owner tools, go to whatever host answers at that number
+        (100.64.0.0/10 is also the carriers' shared range)."""
+        folder = pathlib.Path(tempfile.mkdtemp(prefix="fleet-tailnet-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        command, on_path = folder / "tailscale", folder / "on-path"
+
+        def stand_in(path, status):
+            path.write_text(f'#!/bin/sh\necho "$@" >> "{folder}/args"\n'
+                            f'echo "$TAILSCALE_BE_CLI|$PATH|${{SECRET_OF_THIS_TEST:-none}}" >> "{folder}/env"\n'
+                            f'exec /bin/cat "{status}"\n')
+            path.chmod(0o755)
+        (folder / "known_hosts").write_text("203.0.113.9@100.64.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXk\n")
+        posted, read, sent = [], [], []
+
+        def claim(listener, code, base):
+            posted.append(listener)
+            raise owner_mcp.Refused("the stand-in listener")
+
+        def hub(method, path, *rest, base=None, **named):
+            read.append(base)
+            raise owner_mcp.Refused("the stand-in hub")
+
+        def early(method, path, *rest):
+            sent.append(path)
+            raise AssertionError(f"{method} {path} went to a hub before the check of Tailscale")
+
+        def keys(held):             # use_hub needs a key; claim_hub claims nothing while this Mac holds one
+            shutil.rmtree(folder / "owner-keys", True)
+            for base in ("http://100.64.0.1:8765", "http://[fd7a:115c:a1e0::1]:8765") if held else ():
+                owner_mcp.write_owner_key(owner_mcp.owner_key_file(base), "a-synthetic-owner-key-of-this-test-0123")
+        peer = {"TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0:0:0:0:0:1"], "Online": True}
+        running = {"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.2"]}, "TailscaleIPs": ["100.64.0.2"],
+                   "Peer": {"nodekey:hub": peer}}
+        on_path.mkdir()
+        (folder / "running").write_text(json.dumps(running))
+        stand_in(on_path / "tailscale", folder / "running")      # what a search of the PATH would find
+        cases = (("no tailscale program", None, "no `tailscale` program that root owns"),
+                 ("an output that is no JSON", "failed to connect to local tailscaled\n", "Tailscale gave no status"),
+                 ("Tailscale stopped", dict(running, BackendState="Stopped"), "is not connected now (it says 'Stopped')"),
+                 ("signed out", dict(running, BackendState="NeedsLogin"), "is not connected now (it says 'NeedsLogin')"),
+                 ("this Mac's own number", dict(running, Self={"TailscaleIPs": peer["TailscaleIPs"]}, TailscaleIPs=[],
+                                                Peer={}), "this Mac's own address"),
+                 ("another tailnet", dict(running, Peer={"nodekey:b": dict(peer, TailscaleIPs=["100.64.0.3"])}),
+                  "is no machine of the Tailscale network"),
+                 ("a shared-in node", dict(running, Peer={"nodekey:hub": dict(peer, ShareeNode=True)}),
+                  "another tailnet shares into"),
+                 ("a node that another user shares", dict(running, Peer={"nodekey:hub": dict(peer,
+                                                                                              AltSharerUserID=1234)}),
+                  "another tailnet shares into"),
+                 ("an offline peer", dict(running, Peer={"nodekey:hub": dict(peer, Online=False)}), "offline now"),
+                 ("a peer with no Online field", dict(running, Peer={"nodekey:hub": {
+                     "TailscaleIPs": peer["TailscaleIPs"]}}), "offline now"),
+                 ("two peers with the number", dict(running, Peer={"nodekey:hub": peer, "nodekey:b": peer}),
+                  "more than one machine"))
+        with patch.object(owner_mcp, "HOME", folder), patch.object(owner_mcp, "HUB_FILE", folder / "hub"), \
+                patch.object(owner_mcp, "KNOWN_HOSTS", folder / "known_hosts"), \
+                patch.object(owner_mcp, "TAILSCALE_COMMANDS", (str(command),)), \
+                patch.object(owner_mcp, "root_owned", lambda path: path if os.access(path, os.X_OK) else None), \
+                patch.dict(os.environ, {"PATH": str(on_path), "FOUNDERIZER_HUB": "", "SECRET_OF_THIS_TEST": "x"}), \
+                patch.object(owner_mcp, "_claim_post", claim), patch.object(owner_mcp, "call", hub), \
+                patch.object(owner_mcp, "_call", early):
+            for name, status, words in cases:
+                command.unlink(missing_ok=True)
+                if status is not None:
+                    stand_in(command, folder / "status")
+                    (folder / "status").write_text(status if isinstance(status, str) else json.dumps(status))
+                for tool, args in (("claim_hub", {"address": "100.64.0.1", "claim_code": "ABCD-EFGH-JKLM"}),
+                                   ("use_hub", {"address": "100.64.0.1"}),
+                                   ("use_hub", {"address": "[fd7a:115c:a1e0::1]"})):
+                    keys(tool == "use_hub")
+                    with self.assertRaises(owner_mcp.Refused, msg=(name, tool, args)) as caught:
+                        getattr(owner_mcp, tool)(args)
+                    self.assertIn(words, str(caught.exception), (name, tool, args))
+                    self.assertIn("nothing was sent", str(caught.exception), (name, tool, args))
+                    if tool == "claim_hub":         # no key that waits is written before the check
+                        self.assertFalse((folder / "owner-keys").exists(), name)
+                self.assertEqual((posted, read, sent), ([], [], []), name)
+            # One online peer of this Mac's own tailnet: then the claim and the read go, to that number only
+            (folder / "status").write_text(json.dumps(running))
+            keys(False)
+            with self.assertRaisesRegex(owner_mcp.Refused, "the stand-in listener"):
+                owner_mcp.claim_hub({"address": "100.64.0.1", "claim_code": "ABCD-EFGH-JKLM"})
+            keys(True)
+            for address in ("100.64.0.1", "[fd7a:115c:a1e0::1]"):          # Tailscale's own spelling counts for nothing
+                with self.assertRaisesRegex(owner_mcp.Refused, "the stand-in hub"):
+                    owner_mcp.use_hub({"address": address})
+        self.assertEqual((posted, read, sent), (["http://100.64.0.1:8765"],
+                                                ["http://100.64.0.1:8765", "http://[fd7a:115c:a1e0::1]:8765"], []))
+        self.assertEqual(set((folder / "args").read_text().splitlines()), {"status --json"})
+        self.assertEqual(set((folder / "env").read_text().splitlines()), {f"1|{owner_mcp.TAILSCALE_PATH}|none"})
+        self.assertFalse((folder / "hub").exists())
+
+    def test_tailscale_status_runs_no_tailscale_that_root_does_not_own(self):
+        """**tailscale_status runs only a `tailscale` that root owns, in folders that only root can change**
+        (`root_owned`; the Door area's read of bind-tools round 7, MUST 1). A stand-in program in a folder of this
+        test's user, and a link to it, never run, and the words send the owner to Tailscale's app. A folder that a
+        group may write counts only for /Applications itself and the group admin (80), as macOS makes it; a program
+        or a folder below it that a group may write, a folder that another user owns or that all may write, count
+        not. A status of more than TAILSCALE_MAX bytes, or a program that does not end in TAILSCALE_TIME seconds, gives
+        no status. Bug: a `tailscale` that a
+        process of the owner's user put in /usr/local/bin, /opt/homebrew/bin or on the PATH says that any host is an
+        online peer, and claim_hub sends the claim code with this Mac's new owner key there."""
+        folder = pathlib.Path(tempfile.mkdtemp(prefix="fleet-tailscale-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        command = folder / "tailscale"
+        command.write_text(f'#!/bin/sh\ntouch "{folder}/ran"\necho \'{{"BackendState": "Running"}}\'\n')
+        command.chmod(0o755)
+        (folder / "link").symlink_to(command)
+        self.assertEqual([owner_mcp.root_owned(str(path)) for path in (command, folder / "link")], [None, None])
+        with patch.object(owner_mcp, "TAILSCALE_COMMANDS", (str(command), str(folder / "link"))), \
+                patch.dict(os.environ, {"PATH": str(folder)}):
+            said = owner_mcp.tailscale_status()
+        for part in ("no `tailscale` program that root owns", "https://tailscale.com/download", "App Store"):
+            self.assertIn(part, said)
+        self.assertFalse((folder / "ran").exists())
+        self.assertEqual(owner_mcp.root_owned("/bin/sh"), os.path.realpath("/bin/sh"))
+        # the app's program is at its real path, on a Mac with the app and on a machine with none
+        app = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+        macos = {"/": (0, 0, 0o755), "/Applications": (0, 80, 0o775), "/Applications/Tailscale.app": (0, 0, 0o755),
+                 "/Applications/Tailscale.app/Contents": (0, 0, 0o755),
+                 "/Applications/Tailscale.app/Contents/MacOS": (0, 0, 0o755), app: (0, 0, 0o755)}
+        for why, change, ran in (("as macOS makes it", {}, app),
+                                 ("/Applications of another group", {"/Applications": (0, 20, 0o775)}, None),
+                                 ("/Applications that all may write", {"/Applications": (0, 80, 0o777)}, None),
+                                 ("a folder of the owner's user", {"/Applications/Tailscale.app": (501, 20, 0o755)},
+                                  None),
+                                 ("a folder below /Applications that the group admin may write",
+                                  {"/Applications/Tailscale.app/Contents": (0, 80, 0o775)}, None),
+                                 ("a program that its group may write", {app: (0, 80, 0o775)}, None),
+                                 ("a program of the owner's user", {app: (501, 20, 0o755)}, None)):
+            tree = dict(macos, **change)
+
+            def look(place, tree=tree):
+                uid, gid, mode = tree[place]
+                return types.SimpleNamespace(st_uid=uid, st_gid=gid,
+                                             st_mode=mode | (stat.S_IFREG if place == app else stat.S_IFDIR))
+            self.assertEqual(owner_mcp.root_owned(app, look), ran, why)
+        # A program that root owns (here the check takes the stand-in) gives a status of at most TAILSCALE_MAX bytes,
+        # in at most TAILSCALE_TIME seconds: more, or later, is no status
+        status = json.dumps({"BackendState": "Running", "Peer": {}})
+        for why, script, words in (("a status of TAILSCALE_MAX bytes", f"printf '%s' '{status}'", None),
+                                   ("one byte more", f"printf '%s ' '{status}'", "more than"),
+                                   ("much more", "exec /usr/bin/yes", "more than"),
+                                   ("a program that does not end", "exec /bin/sleep 30", "gave no status")):
+            command.write_text(f"#!/bin/sh\n{script}\n")
+            started = time.monotonic()
+            with patch.object(owner_mcp, "TAILSCALE_COMMANDS", (str(command),)), \
+                    patch.object(owner_mcp, "root_owned", lambda path: path), \
+                    patch.object(owner_mcp, "TAILSCALE_MAX", len(status)), patch.object(owner_mcp, "TAILSCALE_TIME", 1):
+                said = owner_mcp.tailscale_status()
+            if words is None:
+                self.assertEqual(said, json.loads(status), why)
+            else:
+                self.assertIn(words, said, why)
+            self.assertLess(time.monotonic() - started, 5, why)
+
+
+# The proof dates of the recipes as owner_mcp.py ships them, before a test of the Cloud class gives each one its own
+SHIPPED_PROOFS = {cloud: recipe["proved"] for cloud, recipe in owner_mcp.CLOUD_RECIPES["clouds"].items()}
 
 
 class Lines:
@@ -1830,7 +2252,12 @@ class Progress(unittest.TestCase):
             return owner_mcp.Answer(200, None, b"claimed", {})
 
         args = {"address": "100.64.0.1", "claim_code": "ABCD-EFGH-JKLM"}
+        (home / "known_hosts").write_text("203.0.113.9@100.64.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXk\n")
+        tailnet = dict(LOOPBACK_TAILNET, Peer={"nodekey:hub": {"TailscaleIPs": ["100.64.0.1"], "Online": True}})
         with patch.object(owner_mcp, "HOME", home), patch.object(owner_mcp, "HUB_FILE", home / "hub"), \
+                patch.object(owner_mcp, "KNOWN_HOSTS", home / "known_hosts"), \
+                patch.dict(os.environ, {"FOUNDERIZER_HUB": ""}), \
+                patch.object(owner_mcp, "tailscale_status", lambda: tailnet), \
                 patch.object(owner_mcp, "_claim_post", claim), \
                 patch.dict(owner_mcp.TOOLS, {"claim_hub": {"run": owner_mcp.claim_hub}}):
             calls = self.calls(Lines())
@@ -1891,6 +2318,24 @@ class Progress(unittest.TestCase):
 
 
 @unittest.skipIf(os.geteuid() == 0, "the stand-in server closes root's folders with file modes, which root ignores")
+def stdin_path(stdin, keyfile, test):
+    """What a stand-in ssh got on its standard input, as a path that the stand-in server reads: the key file's own path
+    when the bytes are the key file's (owner_mcp gives ssh the checked bytes in a temporary file, never the path, since
+    bind-tools round 7), else a file of the test's own with those bytes; None for no standard input."""
+    if stdin is None or stdin is subprocess.DEVNULL:
+        return None
+    data = stdin.read()
+    if isinstance(data, str):
+        data = data.encode()
+    if data == pathlib.Path(keyfile).read_bytes():
+        return str(keyfile)
+    handle, given = tempfile.mkstemp(prefix="fleet-stdin-")
+    with os.fdopen(handle, "wb") as kept:
+        kept.write(data)
+    test.addCleanup(os.remove, given)
+    return given
+
+
 class RootThroughSudo(unittest.TestCase):
     """**Each program that this server runs as root reaches `/bin/sh` unchanged, also on a server that the owner's SSH
     reaches as a user who is not root**, and the install and the join run there as they run for root. `install_hub`,
@@ -1970,12 +2415,19 @@ echo READY
     PS = '#!/bin/sh\n[ -s "$STATE/installing" ] && /bin/cat "$STATE/installing"\nexit 0\n'
 
     def setUp(self):
-        """The known_hosts file of this server is a file of this test, never the owner's (`owner_mcp.KNOWN_HOSTS`)."""
+        """The known_hosts file of this server is a file of this test, never the owner's (`owner_mcp.KNOWN_HOSTS`), and
+        so are its hub file and its owner keys, which install_hub reads before its first step (`claim_blocked`): none,
+        a Mac's first hub. HOST is a server that this Mac's cloud_step made: the file keeps its keys as cloud_check
+        keeps them (`pin_made`), so the tools may send it the auth key (`made_here`). A test of the keys of the network
+        step or of the first SSH starts with no file."""
         folder = pathlib.Path(tempfile.mkdtemp(prefix="fleet-known-hosts-"))
         self.addCleanup(shutil.rmtree, str(folder), True)
-        keep = patch.object(owner_mcp, "KNOWN_HOSTS", folder / "known_hosts")
-        keep.start()
-        self.addCleanup(keep.stop)
+        for keep in (patch.object(owner_mcp, "KNOWN_HOSTS", folder / "known_hosts"),
+                     patch.object(owner_mcp, "HOME", folder), patch.object(owner_mcp, "HUB_FILE", folder / "hub"),
+                     patch.dict(os.environ, {"FOUNDERIZER_HUB": ""})):
+            keep.start()
+            self.addCleanup(keep.stop)
+        owner_mcp.KNOWN_HOSTS.write_text(f"made@{self.HOST} {' '.join(self.HOST_KEY.split()[:2])}\n")
 
     def server(self, mac=False):
         """A new stand-in server, whose install puts this test's git among the system's programs. A Mac (`mac`) gives
@@ -2026,7 +2478,7 @@ echo READY
         def ssh(_host, _user, remote, stdin=None, timeout=120, late="", lost=False, via=None):
             if remote in reads:
                 return {"exit": 0, "out": reads[remote], "error": ""}
-            ran = run(remote, stdin.name if stdin else None)
+            ran = run(remote, stdin_path(stdin, server.keyfile, self))
             ran.limit, ran.late, ran.lost = timeout, late, lost
             sent.append((remote, ran))
             return {"exit": ran.status, "out": ran.out.strip(), "error": ran.err.strip()}
@@ -2626,7 +3078,8 @@ echo READY
         for user, args, system, said in (
                 ("dana", {"kind": "mac", "authkey_file": key}, "Darwin", "only for a Linux server"),
                 ("root", {"kind": "linux", "host": "", "authkey_file": key}, "Linux", "only for a Linux server"),
-                ("root", {"kind": "linux", "authkey_file": str(server.folder)}, "Linux", "not a file that this Mac")):
+                ("root", {"kind": "linux", "authkey_file": str(server.folder)}, "Linux",
+                 "no key file that this server takes")):
             answer, seen, _sent, made = self.joined(server, user, "/bin/sh", args, system)
             if not isinstance(answer, owner_mcp.Refused) or said not in str(answer) or made or seen:
                 issues.append(f"a key file with {args}: add_machine made {made} and sent {len(seen)} commands: "
@@ -2755,7 +3208,8 @@ exec /bin/cat "$FILES/install.log"
         file (UserKnownHostsFile, with StrictHostKeyChecking=yes) finds the key there under the name that it looks up
         (HostKeyAlias, else the address). The machine's reads are answered as Ubuntu 24.04 answers them for `user`, and
         each other command runs on the server as `user` (`as_root`, or `through_sudo` with `sh`). It gives each command
-        with the address that it went to, the file on its standard input, and SSH's own failure or None."""
+        with the address that it went to, the file on its standard input, and SSH's own failure or None. With `private`
+        a text, SSH at that address ends with those words, as a server that refuses this Mac there."""
         uid = "0" if user == "root" else "1000"
         reads = {self.READ: f'{user}\n{uid}\nPRETTY_NAME="Ubuntu 24.04.1 LTS"\nNAME="Ubuntu"\n/usr/bin/systemctl',
                  "id -un; id -u": f"{user}\n{uid}"}
@@ -2784,8 +3238,9 @@ exec /bin/cat "$FILES/install.log"
                       f"ssh: connect to host {address} port 22: Operation timed out"
                       if (address == self.HOST and (server.state / "firewall").exists())
                       or (address == server.ADDRESS and not (on_network and private)) else
+                      private if address == server.ADDRESS and isinstance(private, str) else
                       None if knows(options, address) else "Host key verification failed.")
-            given = getattr(stdin, "name", None)
+            given = stdin_path(stdin, server.keyfile, self)
             sent.append((address, remote, given, failed))
             if failed:
                 return subprocess.CompletedProcess(line, 255, "", failed + "\n")
@@ -2858,22 +3313,42 @@ exec /bin/cat "$FILES/install.log"
         because the firewall of the install lets SSH in only there. When the server's address on that network does not
         answer (here this Mac is not on the network), install_hub stops before the start, says where it could not
         connect and what the owner checks, and the server's firewall stays as it is. Until 11 November 2026 install_hub
-        started the install, and after its firewall step nobody could read its log over SSH. And when a firewall
-        refuses the public address and the private address does not answer either, install_log gives SSH's words at
-        each address; with no private address kept for the host, its words name the firewall as a cause; and for a
-        private address as the host, they say to check that this Mac is on the private network."""
-        issues = []
+        started the install, and after its firewall step nobody could read its log over SSH. Such an install also
+        takes out the keys that its network step kept for the server's address, so that claim_hub takes no number of
+        it (`unpin`; the Door area's read of bind-tools round 4), and keeps each line of another host and the made@
+        line (the feedback coordinator's BT5-S1 and the Door area's SHOULD 6 of round 7). And when a firewall refuses
+        the public address and
+        the private address does not answer either, install_log gives SSH's words at each address; with no private
+        address kept for the host, its words name the firewall as a cause; and for a private address as the host,
+        they say to check that this Mac is on the private network. When the server ends SSH at the private address
+        with "Too many authentication failures", the words name the Host block of the host that SSH reads there."""
+        issues, real_pin = [], owner_mcp.pin
         for user in ("root", "deploy"):
+            # HOST as cloud_check pins it, and another host's keys, again for each user: the step "log with no address"
+            # took the whole file
+            others = [f"made@{self.HOST} {' '.join(self.HOST_KEY.split()[:2])}",
+                      f"198.51.100.20@100.64.7.7 {' '.join(self.HOST_KEY.split()[:2])}"]
+            owner_mcp.KNOWN_HOSTS.write_text("\n".join(others) + "\n")
             server = self.server()
             (server.files / "hub.sh").write_text(self.FIREWALL_HUB)
             reach = {"host": self.HOST, "ssh_user": user}
-            answers = {}
-            with self.private_network(server, user, private=False):
+            answers, kept = {}, []
+
+            def pin(*args):                 # the network step keeps the server's keys, so the refusal has some to drop
+                kept.append(real_pin(*args))
+                return kept[-1]
+            with self.private_network(server, user, private=False), patch.object(owner_mcp, "pin", pin):
                 for name, tool, args in (("install", "install_hub", dict(self.install(server), **reach)),
                                          ("log", "install_log", reach), ("log with no address", "install_log", reach),
                                          ("log at the address", "install_log", dict(reach, host=server.ADDRESS))):
                     if name == "log":
                         (server.state / "firewall").write_text("on\n")         # an install of another kind
+                        pins = owner_mcp.KNOWN_HOSTS.read_text().splitlines()
+                        if kept != [True] or pins != others:
+                            issues.append(f"{user}: the network step kept keys {kept}, and the install that did not "
+                                          f"start left the lines {pins}")
+                        with owner_mcp.KNOWN_HOSTS.open("a") as known:         # as an earlier network step kept them
+                            known.write(f"{self.HOST}@{server.ADDRESS} {' '.join(self.HOST_KEY.split()[:2])}\n")
                     elif name == "log with no address":
                         owner_mcp.KNOWN_HOSTS.unlink()
                     try:
@@ -2899,6 +3374,124 @@ exec /bin/cat "$FILES/install.log"
             at = words["log at the address"]
             if not at or "check that this Mac is on that network" not in at or "If an install turned on" in at:
                 issues.append(f"{user}: install_log at a private address that does not answer said {at}")
+        # An SSH agent with many keys: ssh() names HOST and gives the address as HostName, so SSH reads the Host block
+        # of HOST there, and a block for the address does nothing
+        owner_mcp.KNOWN_HOSTS.write_text(f"made@{self.HOST} {' '.join(self.HOST_KEY.split()[:2])}\n")
+        server = self.server()
+        (server.files / "hub.sh").write_text(self.FIREWALL_HUB)
+        with self.private_network(server, "root", private=f"Received disconnect from {server.ADDRESS} port 22:2: Too "
+                                                          f"many authentication failures"):
+            with self.assertRaises(owner_mcp.Refused) as caught:
+                owner_mcp.install_hub(dict(self.install(server), host=self.HOST, ssh_user="root"))
+        said = str(caught.exception)
+        if any(part not in said for part in ("Too many authentication failures", "`IdentitiesOnly yes`",
+                                             f"to the Host block for {self.HOST} in ~/.ssh/config")) \
+                or f"block for {server.ADDRESS}" in said or server.read("fleet-install.log") is not None:
+            issues.append(f"too many keys: install_hub started, or said {said}")
+        self.assertNoIssues(issues)
+
+    def test_install_hub_starts_no_install_that_this_mac_could_not_claim(self):
+        """**install_hub starts nothing on a Mac that names another hub, or that holds an owner key or a claim's key
+        that waits of another hub, unless the host is the hub that this server names** (`claim_blocked`; the Door
+        area's read of bind-tools round 9, MUST 2): an install waits 30 minutes for a claim, and claim_hub would refuse
+        it. Its words say that rule and name no step that claims nothing. The hub that this server names, by its kept
+        private address, is installed again. Bug: an install starts on a stranger's server, or on a second server of
+        the owner's, and waits for a claim that this Mac never makes."""
+        key = " ".join(self.HOST_KEY.split()[:2])
+        args = {"host": self.HOST, "ssh_user": "root", "source": StandInServer.SOURCE, "servers": 2}
+        went = []
+
+        def ssh(host, user, remote, **_):
+            went.append(remote)
+            raise owner_mcp.Refused("the stand-in ssh")
+        issues = []
+        for why, named, keys, kept, goes, host in (
+                ("another hub named", "http://100.64.0.1:8765", (), None, False, self.HOST),
+                ("another hub's key held", None, ("100.64.0.1_8765",), None, False, self.HOST),
+                ("another hub's key that waits", None, ("100.64.0.1_8765.pending",), None, False, self.HOST),
+                ("the named hub, by its kept private address", "http://100.101.102.103:8765",
+                 ("100.101.102.103_8765",), "100.101.102.103", True, self.HOST),
+                ("the named hub, by its number as host", "http://100.101.102.103:8765", ("100.101.102.103_8765",),
+                 None, True, "100.101.102.103"),
+                ("a first hub", None, (), None, True, self.HOST)):
+            shutil.rmtree(owner_mcp.HOME / owner_mcp.OWNER_KEYS, True)
+            owner_mcp.HUB_FILE.unlink(missing_ok=True)
+            if named:
+                owner_mcp.HUB_FILE.write_text(named + "\n")
+            for name in keys:
+                (owner_mcp.HOME / owner_mcp.OWNER_KEYS).mkdir(mode=0o700, exist_ok=True)
+                (owner_mcp.HOME / owner_mcp.OWNER_KEYS / name).write_text("a-synthetic-owner-key-of-this-test-0123\n")
+            owner_mcp.KNOWN_HOSTS.write_text(f"made@{self.HOST} {key}\n" +
+                                             (f"{self.HOST}@{kept} {key}\n" if kept else ""))
+            went.clear()
+            with patch.object(owner_mcp, "ssh", ssh), self.assertRaises(owner_mcp.Refused) as caught:
+                owner_mcp.install_hub(dict(args, host=host))
+            said = str(caught.exception)
+            if goes and (said != "the stand-in ssh" or len(went) != 1):
+                issues.append(f"{why}: install_hub said {said}, after {went}")
+            if not goes and (went or "so install_hub started nothing on" not in said
+                             or "claim_hub claims no other hub while this Mac uses one" not in said
+                             or "give that hub's address on the fleet's private network as host" not in said
+                             or any(part in said for part in ("paste", "Terminal", "Founderizer app"))):
+                issues.append(f"{why}: install_hub said {said}, after {went}")
+        self.assertNoIssues(issues)
+
+    def test_a_refused_install_puts_back_the_lines_that_let_its_first_read_in_at_the_kept_address(self):
+        """**An install that this Mac cannot reach at the server's new private address takes out the keys that its
+        network step kept, and puts back, in the same write, the lines that let its first read in at the kept private
+        address** (`unpin`; the Door area's read of bind-tools round 7, SHOULD 4, and the feedback coordinator's
+        BT5-S2). When the first read went in at the address that the owner gave, no line of that host stays. Each line
+        of another host, and the made@ line, stay. The same is true when that read does not end in its time (Refused)
+        and when the client cancels the call during it (Cancelled), which go to the agent as they came (the Door
+        area's read of round 8, SHOULD 4). Bug: a second install_hub of a hub whose firewall lets SSH in over the
+        private network only takes out the one line that reaches it, and install_log and each later install_hub can no
+        longer reach the server; or a steered agent cancels the call at that read, and the number that the server
+        reported stays kept for claim_hub."""
+        key = " ".join(self.HOST_KEY.split()[:2])
+        made, other = f"made@{self.HOST} {key}", f"198.51.100.20@100.64.7.7 {key}"
+        old = f"{self.HOST}@100.64.0.5 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE9sZEtleU9mVGhlU2VydmVyMDEyMzQ1Njc4OQ"
+        machine = 'root\n0\nPRETTY_NAME="Ubuntu 24.04.1 LTS"\nNAME="Ubuntu"\n/usr/bin/systemctl'
+        late = owner_mcp.Refused("the read at the new address did not end in its time")
+        issues = []
+        for why, at_host, left, ends in (("the first read went in at the host", True, [made, other], None),
+                                         ("the first read went in at the kept address", False, [made, other, old],
+                                          None),
+                                         ("a read at the new address that does not end", True, [made, other], late),
+                                         ("a cancel during the read at the new address", False, [made, other, old],
+                                          owner_mcp.Cancelled())):
+            owner_mcp.KNOWN_HOSTS.write_text("\n".join([made, other, old]) + "\n")
+            went, during = [], []
+
+            def ssh(host, user, remote, stdin=None, timeout=120, late="", lost=False, via=None, at_host=at_host,
+                    ends=ends):
+                went.append((remote[:20], via))
+                if remote == self.READ:                         # the first read: at the host, or at the kept address
+                    if via is None and not at_host:
+                        return {"exit": 255, "out": "", "error": f"ssh: connect to host {host} port 22: Operation "
+                                                                 f"timed out"}
+                    return {"exit": 0, "out": machine, "error": ""}
+                if remote == "id -un; id -u":                   # the read at the new private address does not answer
+                    during.append(owner_mcp.KNOWN_HOSTS.read_text())
+                    if ends is not None:
+                        raise ends
+                    return {"exit": 255, "out": "", "error": f"ssh: connect to host {via} port 22: Operation timed "
+                                                             f"out"}
+                if "sshd -T" in remote:                         # the network step: on the network, with its keys
+                    return {"exit": 0, "out": f"port 22\n{self.HOST_KEY}\n100.101.102.103", "error": ""}
+                return {"exit": 0, "out": "", "error": ""}
+            with patch.object(owner_mcp, "ssh", ssh), \
+                    self.assertRaises(type(ends) if ends is not None else owner_mcp.Refused) as caught:
+                owner_mcp.install_hub({"host": self.HOST, "ssh_user": "root", "source": StandInServer.SOURCE,
+                                       "servers": 2})
+            lines = owner_mcp.KNOWN_HOSTS.read_text().splitlines()
+            vias = {via for _remote, via in went if via}
+            said = "could not reach" in str(caught.exception) if ends is None else caught.exception is ends
+            if not said or lines != left:
+                issues.append(f"{why}: install_hub said {caught.exception!r}, and left the lines {lines}")
+            if len(during) != 1 or f"{self.HOST}@100.101.102.103 {key}" not in during[0]:
+                issues.append(f"{why}: the network step kept no keys before the read at the new address: {during}")
+            if vias != ({"100.101.102.103"} if at_host else {"100.64.0.5", "100.101.102.103"}):
+                issues.append(f"{why}: the steps went to {vias}")
         self.assertNoIssues(issues)
 
     def test_the_first_read_goes_to_the_kept_private_address_only_when_ssh_gets_no_connection_to_the_host(self):
@@ -2908,14 +3501,16 @@ exec /bin/cat "$FILES/install.log"
         replaced and that still runs, and a read there would send the install to the wrong machine. A refusal of SSH
         that is not a missing connection, such as a host key that changed, goes to the agent as it came. A command to
         the private address checks the server against the keys of that host only, on the port that its SSH said, with
-        no jump host and no proxy command. A host with no kept address gets no second read."""
+        no jump host and no proxy command. A host with no kept address gets no second read. Each of them updates no key
+        (`UpdateHostKeys=no`; the Vault area's SHOULD 2 of bind-tools round 17)."""
+        owner_mcp.KNOWN_HOSTS.unlink()                  # no server that this Mac made (setUp)
         private = "100.101.102.103"
         owner_mcp.pin(self.HOST, private, f"port 2222\n{self.HOST_KEY}\n{private}\n")
         timed_out = f"ssh: connect to host {self.HOST} port 22: Operation timed out"
         no_route = f"ssh: connect to host {private} port 22: No route to host"
         pinned = ["-o HostName=100.101.102.103", "-o ProxyJump=none", "-o ProxyCommand=none",
                   f"-o HostKeyAlias={self.HOST}@{private}", f'-o UserKnownHostsFile="{owner_mcp.KNOWN_HOSTS}"',
-                  "-o StrictHostKeyChecking=yes", "-o UpdateHostKeys=no", "-p 2222"]
+                  "-o StrictHostKeyChecking=yes", "-p 2222"]
         issues = []
         for why, host, at_host, at_private, went, via in (
                 ("the host answers", self.HOST, (0, ""), (0, ""), ["host"], None),
@@ -2941,6 +3536,7 @@ exec /bin/cat "$FILES/install.log"
                 issues.append(f"{why}: the tool gets {got[1]['error']!r} and {got[2]!r}")
             for line, place in zip(lines, where):
                 wrong = [option for option in pinned if (option in line) != (place == private)]
+                wrong += [] if "-o UpdateHostKeys=no" in line else ["no -o UpdateHostKeys=no"]
                 if wrong or not line.endswith(f"root@{host} id -un; id -u"):
                     issues.append(f"{why}: the command to {place} is {line!r}: {wrong}")
         self.assertNoIssues(issues)
@@ -2952,14 +3548,21 @@ exec /bin/cat "$FILES/install.log"
         12 November 2026 `ssh` gave SSH no value of StrictHostKeyChecking at the address that the owner gave. So
         install_hub and add_machine stopped at their first read on each new server, and the agent could give the
         owner only SSH's error. Now SSH keeps the key that the server gives at the first connection (accept-new), in
-        the owner's own known_hosts, as the Mac app's install and INSTALL-PROMPT.md A1 do. `run` plays SSH's check as
-        OpenSSH does it with the first value of StrictHostKeyChecking that it gets: against the owner's known_hosts (a
-        file of this test), or against the file that UserKnownHostsFile names, under the name of HostKeyAlias. A key
-        that it keeps goes on, another key stops it, and an unknown key goes on only with accept-new, which keeps it.
-        A command to the private address with the keys that the network step kept still checks them strictly."""
+        the owner tools' own file (`tools_hosts`, the first file of UserKnownHostsFile), and never in the owner's own
+        known_hosts, which it still reads (the coordinator's validator, BT16-M1 of bind-tools round 16). `run` plays
+        SSH's check as OpenSSH does it with the first value of StrictHostKeyChecking that it gets: against each file
+        that UserKnownHostsFile names (each one possibly quoted, "~" as the owner's home), under the name of
+        HostKeyAlias. A key that one of them keeps goes on, another key stops it, and an unknown key goes on only with
+        accept-new, which keeps it in the first file alone. A command to the private address with the keys that the
+        network step kept still checks them strictly; one at a private address whose keys it did not read reads the
+        owner's files strictly and keeps no key (the Vault area's NIT 4 of bind-tools round 17): with accept-new in his
+        own configuration, his known_hosts kept that address's first key."""
+        owner_mcp.KNOWN_HOSTS.unlink()                  # a new server, which this Mac did not make (setUp)
         folder = pathlib.Path(tempfile.mkdtemp(prefix="fleet-owner-known-hosts-"))
         self.addCleanup(shutil.rmtree, str(folder), True)
-        owner, key, sent = folder / "known_hosts", " ".join(self.HOST_KEY.split()[:2]), []
+        (folder / ".ssh").mkdir()
+        owner, key, sent, lines = folder / ".ssh" / "known_hosts", " ".join(self.HOST_KEY.split()[:2]), [], []
+        tools = owner_mcp.tools_hosts()
         owner.write_text("")                                        # the owner's SSH has never seen a server
         earlier = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFuRWFybGllck1hY2hpbmVBdFRoaXNBZGRyZXNzMDE"
         changed = ("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n"
@@ -2974,30 +3577,33 @@ exec /bin/cat "$FILES/install.log"
                     name, _, value = line[at + 1].partition("=")
                     options.setdefault(name.lower(), value)         # as in ssh, the first value of an option counts
                 at += 2
-            known = pathlib.Path(options.get("userknownhostsfile", str(owner)).strip('"'))
+            files = [pathlib.Path(one).expanduser()
+                     for one in shlex.split(options.get("userknownhostsfile", str(owner)))]
             name = options.get("hostkeyalias", options.get("hostname", line[at].partition("@")[2]))
             sent.append((name, options.get("stricthostkeychecking", "ask")))
-            keys = [" ".join(entry.split()[1:3]) for entry in (known.read_text().splitlines() if known.exists() else [])
-                    if entry.split()[:1] == [name]]
+            lines.append(line)
+            keys = [" ".join(entry.split()[1:3]) for known in files if known.exists()
+                    for entry in known.read_text().splitlines() if entry.split()[:1] == [name]]
             if keys and key not in keys:
                 return subprocess.CompletedProcess(line, 255, "", changed)
             if not keys and sent[-1][1] != "accept-new":
                 return subprocess.CompletedProcess(line, 255, "", "Host key verification failed.\n")
             if not keys:
-                with open(known, "a") as kept:
+                with open(files[0], "a") as kept:
                     kept.write(f"{name} {key}\n")
             return subprocess.CompletedProcess(line, 0, "root\n0\nLinux\n", "" if keys else (
                 f"Warning: Permanently added '{name}' (ED25519) to the list of known hosts.\n"))
 
         played = types.SimpleNamespace(run=run, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired)
         issues, private = [], "100.101.102.103"
-        with patch.object(owner_mcp, "subprocess", played):
+        with patch.object(owner_mcp, "subprocess", played), patch.dict(os.environ, {"HOME": str(folder)}):
             for read in ("the first read of a new server", "the read after it"):
                 _via, said, _tried = owner_mcp.first_read(self.HOST, "root", "id -un; id -u", "late")
-                if (said["exit"], sent[-1], owner.read_text().splitlines()) != (
-                        0, (self.HOST, "accept-new"), [f"{self.HOST} {key}"]):
+                held = (tools.read_text().splitlines() if tools.exists() else [], owner.read_text().splitlines())
+                if (said["exit"], sent[-1], held) != (0, (self.HOST, "accept-new"), ([f"{self.HOST} {key}"], [])):
                     issues.append(f"{read} ended with {said['exit']} ({said['error']!r}), SSH got {sent[-1]}, and the "
-                                  f"owner's known_hosts holds {owner.read_text().splitlines()}")
+                                  f"tools' file and the owner's known_hosts hold {held}")
+            tools.unlink(missing_ok=True)                   # no key met by the tools; an earlier one of his
             owner.write_text(f"{self.HOST} {earlier}\n")
             _via, said, tried = owner_mcp.first_read(self.HOST, "root", "id -un; id -u", "late")
             words = str(owner_mcp.ssh_failed(self.HOST, "root", said, tried))
@@ -3011,7 +3617,7 @@ exec /bin/cat "$FILES/install.log"
                         or "REMOTE HOST IDENTIFICATION HAS CHANGED" not in said_words):
                     issues.append(f"{tool}, where the owner's known_hosts keeps the key of an earlier machine for the "
                                   f"address, said: {said_words}")
-            if said["exit"] != 255 or owner.read_text() != f"{self.HOST} {earlier}\n":
+            if said["exit"] != 255 or owner.read_text() != f"{self.HOST} {earlier}\n" or tools.exists():
                 issues.append(f"the read where the owner's known_hosts keeps the key of an earlier machine ended with "
                               f"{said['exit']}, and the owner's known_hosts holds {owner.read_text().splitlines()}")
             owner_mcp.pin(self.HOST, private, f"{self.HOST_KEY}\n{private}\n")
@@ -3021,6 +3627,11 @@ exec /bin/cat "$FILES/install.log"
                     0, (f"{self.HOST}@{private}", "yes"), pinned):
                 issues.append(f"the command to the private address ended with {said['exit']} ({said['error']!r}), "
                               f"and SSH got {sent[-1]}")
+            said = owner_mcp.ssh(self.HOST, "root", "id -u", via="100.101.102.104")
+            if (said["exit"], sent[-1], "UpdateHostKeys=no" in lines[-1], owner.read_text(), tools.exists()) != (
+                    255, ("100.101.102.104", "yes"), True, f"{self.HOST} {earlier}\n", False):
+                issues.append(f"the command to a private address whose keys no step read ended with {said['exit']}, "
+                              f"SSH got {sent[-1]}, and the owner's known_hosts holds {owner.read_text().splitlines()}")
         self.assertNoIssues(issues)
 
     def test_the_keys_that_a_server_gives_count_for_its_own_host_and_change_no_other(self):
@@ -3031,6 +3642,7 @@ exec /bin/cat "$FILES/install.log"
         no more, because the two hosts that found it do not agree. The keys of the hub at a new address replace its
         old lines. A file that this Mac cannot read as text gets no write, so no line of it is lost, and no temporary
         file stays."""
+        owner_mcp.KNOWN_HOSTS.unlink()                  # the keys of the network step alone (setUp)
         other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE90aGVyU2VydmVyS2V5T2ZUaGlzVGVzdA root@vps-2"
         hub, other_key = " ".join(self.HOST_KEY.split()[:2]), " ".join(other.split()[:2])
         self.assertTrue(owner_mcp.pin(self.HOST, "100.101.102.103", f"port 22\n{self.HOST_KEY}\n100.101.102.103\n"))
@@ -3152,6 +3764,27 @@ exec /bin/cat "$FILES/install.log"
                     server.ADDRESS, False, True, server.ADDRESS):
                 issues.append(f"{who}: the network step gave {network}")
         self.assertNoIssues(issues)
+        # A host named "made" (an alias of ~/.ssh/config) keeps no key and drops no line of the servers that this Mac
+        # made: its lines would start with "made@" too (the Door area's read of 28 November 2026). A bug here takes
+        # each made@ key away, or writes a made@ line for a server that cloud_check never reached.
+        made = f"made@203.0.113.9 {' '.join(own.split()[:2])}\n"
+        owner_mcp.KNOWN_HOSTS.write_text(made)
+        self.assertFalse(owner_mcp.pin(owner_mcp.MADE, "100.64.0.9", own))
+        self.assertEqual(owner_mcp.KNOWN_HOSTS.read_text(), made)
+
+    def test_the_network_step_sends_the_key_to_no_host_that_this_mac_did_not_make(self):
+        """join_network checks made_here itself before the key goes, whoever calls it: the tools check before any SSH,
+        but the kept keys can change between that check and the step (a cloud_remove of a second owner MCP server
+        while an install runs), and a later caller can lack its own check (the Door area's read of 28 November 2026).
+        A bug here sends the fleet's Tailscale auth key to a stranger's server."""
+        server = self.server()
+        server.give("tailscale")                    # there, but not up: the step would need the key
+        owner_mcp.KNOWN_HOSTS.unlink(missing_ok=True)
+        with self.reached(server, "root", lambda remote, stdin: self.as_root(server, remote, stdin)), \
+                self.assertRaises(owner_mcp.Refused) as refused:
+            owner_mcp.join_network(self.HOST, "root", "", str(server.keyfile))
+        self.assertIn(f"{self.HOST} is not a server that this Mac made with cloud_step", str(refused.exception))
+        self.assertEqual((server.given_key(), server.key_file()), (None, None))
 
     def test_a_mac_joins_as_the_user_that_ssh_reaches_and_never_as_root(self):
         """**add_machine runs a Mac's join line as the Mac user that will run its agents**, as a line in Terminal runs
@@ -5498,6 +6131,7 @@ def parity_cloud_cases(case):
         cloud_case("signed out", "cloud_step", dict(base, step=journey[0][1]["step"]),
                    rules=[dict(signed_out, has=[reads[cloud]])] + rules)
         cloud_case("a value with a space", "cloud_step", dict(base, step="open_ssh", ssh_from="203.0.113.9 x"))
+        cloud_case("a range for ssh_from", "cloud_step", dict(base, step="open_ssh", ssh_from="203.0.113.0/24"))
         if cloud in ("aws", "azure"):
             other = {"aws": {"Account": "999999999999", "Arn": "arn:aws:iam::999999999999:user/x"},
                      "azure": {"id": "99999999-1111-2222-3333-444444444444", "user": {"name": "x"}}}[cloud]
@@ -5512,6 +6146,26 @@ def parity_cloud_cases(case):
                    "before": [], "proved": True, "missing": False})
     group = {"GroupId": "sg-0a1b2c3d4e5f67890", "GroupName": f"founderizer-{Cloud.NAME}",
              "Tags": [{"Key": "founderizer-server", "Value": Cloud.NAME}]}
+    # A key that the agent does not hold, and no ~/.ssh: the step server refuses it before any program of the cloud.
+    case("aws: a key that is not a key of this computer", "cloud_step",
+         dict(aws, step="server", ssh_public_key_file=PARITY_KEY), files={"id_ed25519.pub": Cloud.KEY + "\n"},
+         programs={"rules": [{"has": ["ssh-add -L"], "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFub3RoZXJLZXk "
+                                                           "other@example.invalid\n"}] + Cloud.cloud_rules("aws"),
+                   "before": [], "proved": True, "missing": False})
+    # No file at that path, as when only ~/.ssh/id_ed25519 is there: the words give the step that writes the .pub
+    case("aws: a key file that is not there", "cloud_step", dict(aws, step="server", ssh_public_key_file=PARITY_KEY),
+         programs={"rules": Cloud.cloud_rules("aws"), "before": [], "proved": True, "missing": False})
+    # A folder, a file of two lines, a file that this computer cannot read and a private key: the same words in both
+    # programs, which give an agent no fact of the path (the Door area's read of bind-tools round 9, SHOULD 5)
+    for name, path, more in (("a key file that is a folder", "<tmp>/keys", {"folders": ["keys"]}),
+                             ("a key file of two lines", "<tmp>/two.pub",
+                              {"files": {"two.pub": Cloud.KEY + "\n" + Cloud.KEY + "\n"}}),
+                             ("a key file that this computer cannot read", PARITY_KEY,
+                              {"files": {"id_ed25519.pub": {"text": Cloud.KEY + "\n", "mode": 0}}}),
+                             ("a private key", "<tmp>/id_ed25519",
+                              {"files": {"id_ed25519": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA==\n"}})):
+        case(f"aws: {name}", "cloud_step", dict(aws, step="server", ssh_public_key_file=path),
+             programs={"rules": Cloud.cloud_rules("aws"), "before": [], "proved": True, "missing": False}, **more)
     case("aws: a read that fails after run-instances", "cloud_step",
          dict(aws, step="server", ssh_public_key_file=PARITY_KEY), files={"id_ed25519.pub": Cloud.KEY + "\n"},
          programs={"rules": Cloud.cloud_rules("aws", groups=[group], made={"exit": 254, "err": "Throttling"}),
@@ -5797,10 +6451,12 @@ def parity_programs(programs, scratch, work):
     folder = scratch / "bin"
     folder.mkdir()
     if not programs["missing"]:
-        for program in ("aws", "az", "gcloud"):
+        # and the programs that check that a public key is this computer's (`own_key`): their commands and answers
+        # are in the fixture too, so both programs get the same answers from them
+        for program in ("aws", "az", "gcloud") + Cloud.KEY_PROGRAMS:
             (folder / program).write_text(f"#!{sys.executable}\n" + Cloud.STAND_IN)
             (folder / program).chmod(0o755)
-    (folder / "rules.json").write_text(json.dumps(programs["rules"]))
+    (folder / "rules.json").write_text(json.dumps(programs["rules"] + [Cloud.AGENT]))
     recipes = json.loads(json.dumps(owner_mcp.CLOUD_RECIPES))
     for recipe in recipes["clouds"].values():
         recipe["proved"] = "2026-12-01" if programs["proved"] else None
@@ -5852,16 +6508,25 @@ def python_only_requests(folder):
     def send(method, path, *args, **kwargs):
         return owner_mcp.Answer(200, responses[path.split("?")[0]], b"", {})
 
+    # use_hub takes only a number of the fleet's private network for which this Mac holds an owner key, where this
+    # Mac's Tailscale shows an online peer and a read with that key answers (bind-tools): the key is a file of this
+    # home, and the peer and the key's read are stand-ins, so no request leaves the catalog's transport
+    keys = home / owner_mcp.OWNER_KEYS
+    keys.mkdir(mode=0o700)
+    (keys / "100.64.0.9_8765").write_text("k" * 43 + "\n")
+    (keys / "100.64.0.9_8765").chmod(0o600)
     with patch.object(owner_mcp, "call", send), patch.object(owner_mcp, "HOME", home), \
             patch.object(owner_mcp, "CLIENT_FILE", home / "client"), patch.object(owner_mcp, "HUB_FILE", home / "hub"), \
             patch.dict(owner_mcp.GENERATION, db=None), patch.object(owner_mcp, "on_a_mac", return_value=True), \
+            patch.object(owner_mcp, "tailnet_peer", return_value=None), \
+            patch.object(owner_mcp, "knows_owner_key", return_value=True), \
             patch.object(owner_mcp, "open_in_browser"), patch.object(owner_mcp, "GoogleLoopback") as loop, \
             trace_catalog_requests() as seen:
         loop.return_value.done.is_set.return_value = False
         loop.return_value.redirect_uri = "http://127.0.0.1/callback"
         loop.return_value.code.return_value = "test"
         owner_mcp.TOOLS.update({t["name"]: t for t in owner_mcp.tools()})
-        for name, args in [("use_hub", {"address": "127.0.0.1"}), ("which_hub", {}),
+        for name, args in [("use_hub", {"address": "100.64.0.9"}), ("which_hub", {}),
                            ("add_machine", {"kind": "linux"}), ("connect_google", {"service": "drive"})]:
             result, failed = owner_mcp.call_tool(name, args)
             assert not failed, (name, result)
@@ -5895,6 +6560,9 @@ def shared_parity_fixture():
                     (work / name).parent.mkdir(parents=True, exist_ok=True)
                     if isinstance(content, dict) and "base64" in content:      # a file that is no text: a picture
                         (work / name).write_bytes(base64.b64decode(content["base64"]))
+                    elif isinstance(content, dict) and "mode" in content:     # a file of text with a mode of its own
+                        (work / name).write_text(content["text"], encoding="utf-8")
+                        os.chmod(work / name, content["mode"])
                     elif isinstance(content, dict):
                         with open(work / name, "wb") as f:
                             f.truncate(content["sparse"])
@@ -5918,6 +6586,9 @@ def shared_parity_fixture():
                         parity_programs(c["programs"], scratch, work) as commands:
                     text, bad = owner_mcp.call_tool(c["tool"], args)
                     called = commands() if commands else None
+                for name, content in c["setup"]["files"].items():      # each file can be read after the call
+                    if isinstance(content, dict) and "mode" in content:
+                        os.chmod(work / name, 0o600)
                 older = sum(parity_older(req["answer"]) for req in hub_.requests
                             if req["path"] not in PARITY_NO_REFUSAL)
                 if bad and "\n" + owner_mcp.OLDER_HUB in text:
@@ -7107,7 +7778,7 @@ class Cloud(unittest.TestCase):
     # output and its words on standard error. Each command goes into calls.jsonl, with the text of each file that it
     # names (`file://<path>`, `ssh-keys=<path>`, or a path as a word) and its standard input.
     STAND_IN = (
-        "import json, os, sys\n"
+        "import json, os, shlex, sys\n"
         "where = os.path.dirname(os.path.abspath(__file__))\n"
         "argv = [os.path.basename(sys.argv[0])] + sys.argv[1:]\n"
         "line = ' '.join(argv)\n"
@@ -7128,6 +7799,13 @@ class Cloud(unittest.TestCase):
         "        out = rule.get('out', '')\n"
         "        answer = {'exit': rule.get('exit', 0), 'out': out if isinstance(out, str) else json.dumps(out),\n"
         "                  'err': rule.get('err', '')}\n"
+        # ssh keeps a new server's key in the first file of the list that the option names (each file possibly quoted)
+        "        if rule.get('known'):\n"
+        "            raw = {w.split('=', 1)[0]: w.split('=', 1)[1] for w in argv if '=' in w}\n"
+        "            opts = {name: value.strip('\"') for name, value in raw.items()}\n"
+        "            if 'UserKnownHostsFile' in opts and opts.get('StrictHostKeyChecking') == 'accept-new':\n"
+        "                with open(shlex.split(raw['UserKnownHostsFile'])[0], 'a') as kept:\n"
+        "                    kept.write(rule['known'].replace('{alias}', opts.get('HostKeyAlias', '')))\n"
         "        break\n"
         "with open(log, 'a') as out:\n"
         "    out.write(json.dumps({'argv': argv, 'line': line, 'files': files, 'stdin': stdin,\n"
@@ -7136,19 +7814,29 @@ class Cloud(unittest.TestCase):
         "sys.stderr.write(answer['err'])\n"
         "sys.exit(answer['exit'])\n")
 
+    # The SSH agent of this computer, as the stand-in `ssh-add` plays it: it holds KEY, the key of `key_file`
+    # (`owner_mcp.own_key`). A rule of a test that comes first wins over it.
+    AGENT = {"has": ["ssh-add -L"], "out": KEY + " admin@example.invalid\n"}
+    # The programs of this computer that check that a public key is its own: their commands are no command of a cloud
+    # (`sent`), and `key_checks` gives them.
+    KEY_PROGRAMS = ("ssh-add", "ssh-keygen")
+
     def setUp(self):
+        """The test's own folder is the PATH and the HOME, so no test reads this computer's ~/.ssh or runs its
+        ssh-add."""
         self.folder = pathlib.Path(tempfile.mkdtemp(prefix="fleet-cloud-"))
         self.addCleanup(shutil.rmtree, str(self.folder), True)
-        for program in ("aws", "az", "gcloud", "ssh"):
+        for program in ("aws", "az", "gcloud", "ssh", "ssh-add"):
             path = self.folder / program
             path.write_text(f"#!{sys.executable}\n" + self.STAND_IN)
             path.chmod(0o755)
+        (self.folder / "home").mkdir()
         self.key_file = self.folder / "id_ed25519.pub"
         self.key_file.write_text(self.KEY + " admin@example.invalid\n")
         self.recipes = json.loads(json.dumps(owner_mcp.CLOUD_RECIPES))
         for recipe in self.recipes["clouds"].values():
             recipe["proved"] = "2026-12-01"                 # a proved cloud; test 7 holds what an unproved one does
-        for patcher in (patch.dict(os.environ, {"PATH": str(self.folder)}),
+        for patcher in (patch.dict(os.environ, {"PATH": str(self.folder), "HOME": str(self.folder / "home")}),
                         patch.object(owner_mcp, "CLOUD_RECIPES", self.recipes),
                         patch.object(owner_mcp, "KNOWN_HOSTS", self.folder / "known_hosts")):
             patcher.start()
@@ -7159,11 +7847,19 @@ class Cloud(unittest.TestCase):
     # -- the stand-ins
 
     def rules(self, rules):
-        (self.folder / "rules.json").write_text(json.dumps(rules))
+        (self.folder / "rules.json").write_text(json.dumps(rules + [self.AGENT]))
 
     def sent(self):
+        """The commands of the cloud's programs and of ssh, in their order."""
         log = self.folder / "calls.jsonl"
-        return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+        lines = [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+        return [one for one in lines if one["argv"][0] not in self.KEY_PROGRAMS]
+
+    def key_checks(self):
+        """The commands of ssh-add and ssh-keygen, in their order."""
+        log = self.folder / "calls.jsonl"
+        lines = [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+        return [one["argv"] for one in lines if one["argv"][0] in self.KEY_PROGRAMS]
 
     @classmethod
     def cloud_rules(cls, cloud, name=NAME, **changed):
@@ -7361,9 +8057,11 @@ class Cloud(unittest.TestCase):
 
     def test_a_value_cannot_become_an_option_or_a_second_command(self):
         """Test 2 of design 9: for each field, a value with a first "-", a space, a quote, "$", ";", "|", "&", a
-        backslash or a new line is refused before a program runs; ssh_from 0.0.0.0/0 and a /23 are refused; a private
-        key file is refused. And a fact of the cloud that does not match its pattern stops the step before its change
-        (rule 3). Bug: a pattern that was made wider, or a fact that reaches a command unchecked."""
+        backslash or a new line is refused before a program runs; ssh_from 0.0.0.0/0, a /23 and a /24 are refused, and
+        one address, bare or as /32, is taken; a private key file is refused. And a fact of the cloud that does not
+        match its pattern stops the step before its change (rule 3). Bug: a pattern that was made wider, a range that
+        lets SSH in from the computers of other people too (the Door area's finding of 28 November 2026, row A15), or a
+        fact that reaches a command unchecked."""
         bad = ("-", " ", "'", '"', "$", ";", "|", "&", "\\", "\n", "`")
         for cloud, recipe in self.recipes["clouds"].items():
             for field, rule in owner_mcp.cloud_value_rules(recipe).items():
@@ -7378,6 +8076,7 @@ class Cloud(unittest.TestCase):
         for field, value in (("name", "-agents"), ("name", "agents 1"), ("name", "door"), ("account", "1234; rm"),
                              ("place", "eu-central-1\n"), ("size", "--t3.small"), ("subnet", "subnet-$x"),
                              ("profile", "-p"), ("ssh_from", "0.0.0.0/0"), ("ssh_from", "198.51.100.0/23"),
+                             ("ssh_from", "198.51.100.0/24"), ("ssh_from", "198.51.100.8/29"),
                              ("ssh_from", "203.0.113.9/24"), ("ssh_from", "100.64.0.7"), ("ssh_from", "10.0.0.0/24"),
                              ("ssh_from", "192.168.1.5"), ("ssh_from", "172.20.0.0/24"), ("disk_gb", "30"),
                              ("disk_gb", 4096), ("use", "agent;")):
@@ -7386,21 +8085,37 @@ class Cloud(unittest.TestCase):
             with self.assertRaises(Refused, msg=(field, value)) as caught:
                 self.call("cloud_step", **args)
             self.assertIn("Nothing ran", str(caught.exception), (field, value))
-        # The range has two guards, the pattern of the data and the code: each one alone refuses a range wider than /24.
-        self.assertIsNone(re.fullmatch(owner_mcp.CLOUD_RECIPES["values"]["ssh_from"]["pattern"], "198.51.100.0/23"))
-        for wide in ("198.51.100.0/23", "0.0.0.0/0", "100.64.0.0/24"):
+        # A range has two guards, the pattern of the data and the code: each one alone refuses it.
+        for wide in ("198.51.100.0/23", "198.51.100.0/24", "198.51.100.8/29", "198.51.100.8/31"):
+            self.assertIsNone(re.fullmatch(owner_mcp.CLOUD_RECIPES["values"]["ssh_from"]["pattern"], wide), wide)
+        for wide in ("198.51.100.0/23", "198.51.100.0/24", "198.51.100.8/31", "0.0.0.0/0", "100.64.0.0/24"):
             with self.assertRaises(owner_mcp.Refused, msg=wide):
                 owner_mcp.ssh_from_value(wide)
         self.assertEqual(owner_mcp.ssh_from_value("203.0.113.9"), "203.0.113.9/32")
+        self.assertEqual(owner_mcp.ssh_from_value("203.0.113.9/32"), "203.0.113.9/32")
+        for given in ("203.0.113.9", "203.0.113.9/32"):
+            values = owner_mcp.cloud_values("aws", self.recipes["clouds"]["aws"],
+                                            dict(self.base("aws"), step="open_ssh", ssh_from=given), "cloud_step",
+                                            ("ssh_from",))
+            self.assertEqual(values["ssh_from"], "203.0.113.9/32", given)
         private = self.folder / "id_ed25519"
         private.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n"
                            "-----END OPENSSH PRIVATE KEY-----\n")
         two = self.folder / "two.pub"
         two.write_text(self.KEY + "\n" + self.KEY + "\n")
-        for path, said in ((private, "holds a private key"), (two, "not one line"),
-                           (self.folder / "none.pub", "not a public key file")):
-            with self.assertRaisesRegex(Refused, said):
+        stranger = self.folder / "stranger.pub"     # another computer's key: it runs ssh-add -L first
+        stranger.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFN0cmFuZ2VyS2V5Tm90T2ZUaGlzQ29tcHV0ZXI x\n")
+        closed = self.folder / "closed.pub"         # a file that this computer cannot read (root reads each file)
+        closed.write_text(self.KEY + "\n")
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o600)
+        refusals = []
+        for path in (private, two, self.folder / "none.pub", self.folder, stranger,
+                     *((closed,) if os.geteuid() != 0 else ())):
+            with self.assertRaisesRegex(Refused, "is not the public key of a key of this computer") as caught:
                 self.call("cloud_step", **self.base("aws"), step="server", ssh_public_key_file=str(path))
+            refusals.append(str(caught.exception).replace(str(path), "<path>"))
+        self.assertEqual(len(set(refusals)), 1, refusals)          # no fact of a path but that it gives no key
         with self.assertRaisesRegex(Refused, "has no field"):
             self.call("cloud_step", **self.base("aws"), step="firewall", command="aws iam list-roles")
         self.assertEqual(self.sent(), [])
@@ -7416,6 +8131,121 @@ class Cloud(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "did not give the owner of the image"):
             self.call("cloud_step", **self.base("aws"), step="server", ssh_public_key_file=str(self.key_file))
         self.assertFalse(any("run-instances" in one["line"] for one in self.sent()))
+
+    def test_only_a_key_of_this_computer_goes_into_a_new_server(self):
+        """**The step server takes the .pub of a key of this computer only** (`own_key`; the Door area's finding of 28
+        November 2026, row A15): a key that the SSH agent holds (`ssh-add -L`, asked first), or the public half of a
+        private key file of ~/.ssh (`ssh-keygen -y`). The .pub of any other key is refused before any program of the
+        cloud runs. ssh-keygen gets the private key files of ~/.ssh only: a file with a .pub beside it, or whose first
+        line says that it is a private key; no other file, no link and no file of another folder. Bug: a steered
+        agent writes a stranger's key into a .pub, and the stranger gets SSH as root into a new server in the owner's
+        cloud account, which can then get the fleet's Tailscale auth key."""
+        other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFN0cmFuZ2VyS2V5Tm90T2ZUaGlzQ29tcHV0ZXI"
+        stranger = self.folder / "stranger.pub"
+        stranger.write_text(other + " x@example.invalid\n")
+        server = dict(self.base("aws"), step="server")
+        with self.assertRaisesRegex(Refused, "is not the public key of a key of this computer") as caught:
+            self.call("cloud_step", **server, ssh_public_key_file=str(stranger))
+        with self.assertRaises(owner_mcp.Refused) as none:         # the words of a path that is not there
+            owner_mcp.public_key_line(str(self.folder / "none.pub"))
+        self.assertEqual(str(caught.exception).replace(str(stranger), "<path>"),
+                         str(none.exception).replace(str(self.folder / "none.pub"), "<path>"))
+        self.assertEqual((self.sent(), self.key_checks()), ([], [["ssh-add", "-L"]]))
+        # The agent holds no key now. ~/.ssh has two private key files of this test (never a real key), the
+        # owner's other files, and a link to a key file of another folder.
+        (self.folder / "ssh-keygen").write_text(f"#!{sys.executable}\n" + self.STAND_IN)
+        (self.folder / "ssh-keygen").chmod(0o755)
+        ssh = self.folder / "home" / ".ssh"
+        ssh.mkdir()
+        (ssh / "id_ed25519").write_text("a synthetic private key file of this test\n")
+        (ssh / "id_ed25519.pub").write_text(self.KEY + " admin@example.invalid\n")
+        (ssh / "deploy").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic, of this test\n")
+        (ssh / "config").write_text("Host *\n  IdentitiesOnly yes\n")
+        (ssh / "known_hosts").write_text(f"198.51.100.7 {self.KEY}\n")
+        # a link to a private key file of another folder: a scan that follows it runs ssh-keygen on that file too
+        (self.folder / "other-private").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic, elsewhere\n")
+        (ssh / "elsewhere").symlink_to(self.folder / "other-private")
+        group = {"GroupId": "sg-0a1b2c3d4e5f67890", "GroupName": f"founderizer-{self.NAME}",
+                 "Tags": [{"Key": "founderizer-server", "Value": self.NAME}]}
+        self.rules([{"has": ["ssh-add -L"], "exit": 1, "out": "The agent has no identities.\n"},
+                    {"has": [f"-f {ssh / 'deploy'}"], "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIERlcGxveUtleU9m"
+                                                             "VGhpc0NvbXB1dGVyT25seQ deploy@example.invalid\n"},
+                    {"has": [f"-f {ssh / 'id_ed25519'}"], "out": self.KEY + " admin@example.invalid\n"}]
+                   + self.cloud_rules("aws", groups=[group]))
+        (self.folder / "calls.jsonl").unlink()
+        with self.assertRaisesRegex(Refused, "is not the public key of a key of this computer"):
+            self.call("cloud_step", **server, ssh_public_key_file=str(stranger))
+        self.assertEqual(self.sent(), [])
+        checks = [["ssh-add", "-L"], ["ssh-keygen", "-y", "-P", "", "-f", str(ssh / "deploy")],
+                  ["ssh-keygen", "-y", "-P", "", "-f", str(ssh / "id_ed25519")]]
+        self.assertEqual(self.key_checks(), checks)
+        (self.folder / "calls.jsonl").unlink()
+        made = self.call("cloud_step", **server, ssh_public_key_file=str(self.key_file))
+        self.assertEqual(self.key_checks(), checks)
+        run = [one for one in self.sent() if "run-instances" in one["line"]]
+        self.assertEqual(len(run), 1, made)
+        self.assertIn(f"  - {self.KEY}\n", "".join(run[0]["files"].values()))
+
+    def test_a_check_by_name_keeps_the_servers_keys_and_a_check_by_host_keeps_none(self):
+        """**The check of the server that the recipe made, by its name, keeps the key that its own SSH was shown
+        under made@<address>, and each later SSH there checks the server against those keys alone** (`pin_made`); a
+        check by host keeps none. That first SSH keeps the key in a new file of its own with no other known_hosts, so
+        an old line or a pattern line of the owner's known_hosts is never kept (the Door area's read of 28 November
+        2026), and the file goes after the check. Only a host with such keys gets the Tailscale auth key from a tool
+        (`made_here`; the Door area's finding, row A14), and `next` gives authkey_file for it only. A marker line
+        (@revoked) gives no key. Bug: a check by host, where a steered agent names any host, makes that host one that
+        gets the auth key; a stale key of the owner's known_hosts is kept; or a later SSH to the made server takes
+        another key."""
+        host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZU1hZGVTZXJ2ZXI"
+        revoked = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFJldm9rZWRLZXlPZlRoaXNUZXN0"
+        stale = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFN0YWxlS2V5T2ZBbk9sZFNlcnZlcg"
+        (self.folder / "home" / ".ssh").mkdir(parents=True, exist_ok=True)       # the owner's own known_hosts
+        (self.folder / "home" / ".ssh" / "known_hosts").write_text(f"198.51.100.7 {stale}\n198.51.100.* {stale}\n")
+        # the first check by name: its SSH takes the key and then fails (255), and that pins nothing
+        failed = {"has": ["sh -s", "HostKeyAlias=198.51.100.7"], "before": ["HostKeyAlias=198.51.100.7"], "exit": 255,
+                  "err": "Connection closed by 198.51.100.7 port 22", "known": f"{{alias}} {host_key}\n"}
+        self.rules([failed] + self.cloud_rules("aws") + [{"has": ["sh -s"], "out": self.READING, "known":
+                                                          f"{{alias}} {host_key}\n@revoked {{alias}} {revoked}\n"}])
+        for tool, args in self.journey("aws"):
+            if args.get("step") == "check":
+                break
+            self.call(tool, **args)
+        by_host = self.call("cloud_step", cloud="aws", step="check", host="203.0.113.20", ssh_user="ubuntu")
+        self.assertFalse(owner_mcp.KNOWN_HOSTS.exists())
+        self.assertNotIn("authkey_file", by_host["next"]["arguments"])
+        self.assertIn("no tool sends it the Tailscale auth key", by_host["next"]["words"])
+        with self.assertRaises(Refused):
+            self.call("cloud_step", **self.base("aws"), step="check")
+        self.assertFalse(owner_mcp.KNOWN_HOSTS.exists())
+        by_name = self.call("cloud_step", **self.base("aws"), step="check")
+        first = " ".join([one for one in self.sent() if one["argv"][0] == "ssh"][-1]["argv"])
+        self.assertEqual(owner_mcp.KNOWN_HOSTS.read_text(), f"made@198.51.100.7 {host_key}\n")
+        for option in ("-o GlobalKnownHostsFile=/dev/null", "-o HostKeyAlias=198.51.100.7", "-o UpdateHostKeys=no"):
+            self.assertIn(option, first)
+        fresh = re.search(r'UserKnownHostsFile="([^"]+)"', first).group(1)
+        self.assertFalse(os.path.exists(os.path.dirname(fresh)), "the check's own file of keys stays")
+        self.assertIn("authkey_file", by_name["next"]["arguments"])
+        self.assertEqual((owner_mcp.made_here("198.51.100.7"), owner_mcp.made_here("203.0.113.20")), (True, False))
+        self.call("cloud_step", **self.base("aws"), step="check")
+        again = " ".join([one for one in self.sent() if one["argv"][0] == "ssh"][-1]["argv"])
+        self.assertIn("-o StrictHostKeyChecking=accept-new", first)
+        for option in ("-o HostKeyAlias=made@198.51.100.7", f'-o UserKnownHostsFile="{owner_mcp.KNOWN_HOSTS}"',
+                       "-o StrictHostKeyChecking=yes"):
+            self.assertIn(option, again)
+        self.assertNotIn("accept-new", again)
+        self.assertEqual(self.key_checks(), [["ssh-add", "-L"]])
+        # The removal of the server drops its keys: the cloud can give the address to a new server later.
+        self.call("cloud_remove", **self.base("aws"), step="server")
+        self.assertEqual(owner_mcp.KNOWN_HOSTS.read_text().strip(), "")
+        self.assertFalse(owner_mcp.made_here("198.51.100.7"))
+
+    def test_no_recipe_proves_while_a_check_by_name_can_keep_a_server_that_this_mac_did_not_make(self):
+        """The check by name keeps the keys of the server that the cloud's own program names (`pin_made`), and at
+        Google a stranger can label an instance of a project of theirs with that name and give the owner's account a
+        viewer's role there (the Door area's read of 28 November 2026, a known limit of OWNER-MCP.md). No recipe proves
+        today, so the check by name refuses at each cloud. A bug here gives a recipe a proof date before the check keeps
+        only a server that this Mac's own cloud_step made (a record on this Mac): then this test fails first."""
+        self.assertEqual(SHIPPED_PROOFS, {cloud: None for cloud in SHIPPED_PROOFS})
 
     def test_one_step_sends_at_most_one_change(self):
         """Test 3 of design 9: each call of a whole new server and its removal, at each cloud, sends at most one

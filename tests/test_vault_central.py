@@ -660,7 +660,8 @@ class CentralVault(CentralFixture, unittest.TestCase):
                                           "removes": True, "replaces": True, "key_addresses": True,
                                           "hub_keys": True, "scan_tags": "v1", "hub_key_ids": {}, "values": {},
                                           "makes": True,
-                                          "made": {}, "lists": True, "clients": None, "source": None})
+                                          "made": {}, "lists": True, "clients": None, "launches": True,
+                                          "launch_pins": [], "source": None})
         self.signed("pin", PIN_1, SIG_PIN_1)
         self.signed("recovery", RECOVERY_1, SIG_RECOVERY_1)
         status = self.ask("status")

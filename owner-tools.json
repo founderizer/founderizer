@@ -2582,9 +2582,9 @@
     "pattern": "[a-z][a-z0-9-]{0,29}[a-z0-9]"
    },
    "ssh_from": {
-    "about": "the public IPv4 address that the computer of the join reaches the internet from, or a range of at most 256 addresses, as a.b.c.0/24: ask the admin for it, never guess it, and never 0.0.0.0/0",
+    "about": "the one public IPv4 address that the computer of the join reaches the internet from, as 203.0.113.9 or 203.0.113.9/32, and never a range: ask the admin for it, and never guess it",
     "example": "203.0.113.9",
-    "pattern": "(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?:/(?:2[4-9]|3[0-2]))?"
+    "pattern": "(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?:/32)?"
    },
    "ssh_user": {
     "about": "the user that this computer's SSH reaches the server with",
@@ -14743,7 +14743,7 @@
     "additionalProperties": false,
     "properties": {
      "authkey_file": {
-      "description": "Only for a Linux server, with host and ssh_user, that is not on the fleet's private network yet: the path on this Mac of the file that holds the fleet's Tailscale auth key, mode 600. Never the key. Then add_machine puts the machine on that network before the join. Without it, such a machine is refused.",
+      "description": "Only for a Linux server, with host and ssh_user, that this Mac made with cloud_step and that is not on the fleet's private network yet: the path on this Mac of the file that holds the fleet's Tailscale auth key, mode 600. Never the key. Then add_machine puts the machine on that network before the join. For another server it is refused, with the command that the owner runs to put it there.",
       "type": "string"
      },
      "host": {
@@ -14826,7 +14826,7 @@
       "type": "string"
      },
      "ssh_from": {
-      "description": "The public IPv4 address that the computer of the join reaches the internet from, or a range of at most 256 addresses (a.b.c.d/24 to /32). Ask the admin for it; never guess it. Never 0.0.0.0/0.",
+      "description": "The one public IPv4 address that the computer of the join reaches the internet from (a.b.c.d, or a.b.c.d/32), never a range. Ask the admin for it; never guess it.",
       "type": "string"
      },
      "subnet": {
@@ -14860,7 +14860,7 @@
     "python",
     "swift"
    ],
-   "description": "Servers: Run one step for a new server at AWS, Azure or Google Cloud: the step that cloud_look gave as next. One call runs at most one command that changes the cloud, built from the recipe of this release and from the fields below, never from free text. firewall makes the server's own firewall with nothing let in. server makes the server, which costs money from that moment. open_ssh lets SSH in from ssh_from alone, for the join. close_ssh removes that rule after the join. check reads a server over the admin's own SSH before its join and changes nothing on it; it also works for a server that the company has already, with host and ssh_user. A step never opens a port to every address, never touches an identity, a role or a billing setting, and never changes a thing that this recipe did not make. ssh_public_key_file is the path of a public key file, never a private key. Then call cloud_look again.",
+   "description": "Servers: Run one step for a new server at AWS, Azure or Google Cloud: the step that cloud_look gave as next. One call runs at most one command that changes the cloud, built from the recipe of this release and from the fields below, never from free text. firewall makes the server's own firewall with nothing let in. server makes the server, which costs money from that moment. open_ssh lets SSH in from ssh_from alone, for the join. close_ssh removes that rule after the join. check reads a server over the admin's own SSH before its join and changes nothing on it; it also works for a server that the company has already, with host and ssh_user. A step never opens a port to every address, never touches an identity, a role or a billing setting, and never changes a thing that this recipe did not make. ssh_public_key_file is the path of the public key file of a key of this computer, never a private key. Then call cloud_look again.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -14902,11 +14902,11 @@
       "type": "string"
      },
      "ssh_from": {
-      "description": "The public IPv4 address that the computer of the join reaches the internet from, or a range of at most 256 addresses (a.b.c.d/24 to /32). Ask the admin for it; never guess it. Never 0.0.0.0/0.",
+      "description": "The one public IPv4 address that the computer of the join reaches the internet from (a.b.c.d, or a.b.c.d/32), never a range. Ask the admin for it; never guess it.",
       "type": "string"
      },
      "ssh_public_key_file": {
-      "description": "The path on this computer of the SSH public key (.pub) of the computer that runs the join. Only the key's type and the key go to the cloud.",
+      "description": "The path on this computer of the SSH public key (.pub) of a key of this computer: one in ~/.ssh, or one that the SSH agent holds. Only the key's type and the key go to the cloud.",
       "type": "string"
      },
      "ssh_user": {
@@ -16921,7 +16921,7 @@
    "clients": [
     "python"
    ],
-   "description": "Setup: Point this server at a hub that runs already. It proves the address by reading the owner API from this Mac, and stores nothing but the address.",
+   "description": "Setup: Point this server at a hub that runs already: address is the hub's number on the fleet's private network (100.64.0.0/10 or fd7a:115c:a1e0::/48), never a name. It takes only an address that this Mac's Tailscale shows as an online machine of its own tailnet, and for which this Mac holds an owner key (one that this Mac claimed, or that the Founderizer app on this Mac set up), reads the owner API there with that key, and stores nothing but that number. It does not switch away from a hub whose owner key this Mac holds: the owner switches hubs in the Founderizer app.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -16951,12 +16951,12 @@
    "clients": [
     "python"
    ],
-   "description": "Setup: Install a new hub on a Linux server the owner names (Ubuntu 22.04, 24.04 or 26.04, or Debian 12 or 13, root or a user that becomes root with sudo and no password), over the owner's own SSH. Give the Tailscale auth key as the path of a mode-600 file on this Mac, never the key: it travels on standard input to the step that puts the server on the fleet's private network. Then read install_log with the same host, and call claim_hub. servers is the owner's own choice of how many servers the fleet starts with. Ask the owner which one, with both in these words, before you call install_hub. Never choose for them, and never tell them that a fleet needs two servers. manager_name is the owner's own name for the fleet's manager, its first agent: ask the owner for it too, and leave it out when they want none. A call of this tool can run for many minutes. This server runs one call at a time: another call that you send meanwhile waits for this call to end. So wait for its answer before you call a tool of this server again.",
+   "description": "Setup: Install a new hub on a Linux server the owner names (Ubuntu 22.04, 24.04 or 26.04, or Debian 12 or 13, root or a user that becomes root with sudo and no password), over the owner's own SSH. For a server that this Mac made with cloud_step, give the Tailscale auth key as the path of a mode-600 file on this Mac, never the key: it travels on standard input to the step that puts the server on the fleet's private network. Another server must be on that network before: install_hub then takes no key file, and its refusal gives the command that the owner runs. Then read install_log with the same host, and call claim_hub. install_hub installs only this Mac's first hub, or again the hub that this server names: none while this server names another hub, or while this Mac holds an owner key, or a claim's key that waits, of another hub. servers is the owner's own choice of how many servers the fleet starts with. Ask the owner which one, with both in these words, before you call install_hub. Never choose for them, and never tell them that a fleet needs two servers. manager_name is the owner's own name for the fleet's manager, its first agent: ask the owner for it too, and leave it out when they want none. A call of this tool can run for many minutes. This server runs one call at a time: another call that you send meanwhile waits for this call to end. So wait for its answer before you call a tool of this server again.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
      "authkey_file": {
-      "description": "The path on this Mac of the file that holds the fleet's Tailscale auth key, mode 600.",
+      "description": "Only for a server that this Mac made with cloud_step and that is not on the fleet's private network yet: the path on this Mac of the file that holds the fleet's Tailscale auth key, mode 600.",
       "type": "string"
      },
      "host": {
@@ -16997,7 +16997,6 @@
      "host",
      "ssh_user",
      "source",
-     "authkey_file",
      "servers"
     ],
     "type": "object"
@@ -17046,7 +17045,7 @@
    "clients": [
     "python"
    ],
-   "description": "Setup: Claim a new hub for this Mac: the installer's one-time code goes back to it from here, and the address of that call becomes the hub's owner. This is what gives this server its authority, and it works only from the owner's own Mac.",
+   "description": "Setup: Claim a new hub for this Mac: the installer's one-time code goes back to it from here, and the address of that call becomes the hub's owner. This is what gives this server its authority, and it works only from the owner's own Mac. address is the hub's IPv4 number on the fleet's private network (100.64.0.0/10) that install_hub found, never a name, and this Mac's Tailscale must show it as an online machine of this Mac's own tailnet. The claim goes to the hub's own port. It claims only this Mac's first hub, or again the hub that this server names: none while this server names another hub, or while this Mac holds an owner key, or a claim's key that waits, of another hub.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -17171,5 +17170,5 @@
    "whole": []
   }
  ],
- "version": "f27c577961026a184c485cd05c6d0b71f8b9715dbcabeb0a71a0888a46c11f8b"
+ "version": "e4cb342d445760ca3378bcf5a386ea8e01f8991f582713f29f1062d4a6ba0b19"
 }

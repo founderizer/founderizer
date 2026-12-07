@@ -305,12 +305,23 @@ STATEMENTS = {"pin": {"v", "kind", "fleet", "machine", "recipient", "at"},
               # its own sign key signs and root gives (first_list_key).
               "client-add": {"v", "kind", "fleet", "device", "os", "label", "sign", "list", "at"},
               "client-end": {"v", "kind", "fleet", "keys", "at"},
-              "client-first": {"v", "kind", "fleet", "device", "os", "label", "sign", "list", "at"}}
+              "client-first": {"v", "kind", "fleet", "device", "os", "label", "sign", "list", "at"},
+              # launch (Founderizer Cloud B2a): owner-signed 1-hour authorization naming up to LAUNCH_MACHINES new
+              # servers (sorted comma-separated, never "door") that may be pinned once on first boot while the owner's
+              # Mac lid is closed. Enforced strictly at both intake and launch_pin against the vault's wall clock,
+              # active decision_keys, and never-overwrite pin state.
+              "launch": {"v", "kind", "fleet", "machines", "at", "expires"}}
 # The list of the owner's devices and the signers of the kept records (F17, design A, 1.1 and 1.2): two files of the
 # central vault beside its state, and never members of it, because the program from before them refuses a state with a
 # member that it does not know, and must run again when an update puts it back.
 CLIENTS = "clients.json"
 SIGNERS = "signers.json"
+LAUNCHES = "launches.json"
+LAUNCH_VERSION = 1
+LAUNCH_MAX_TTL = 3600                               # 1 hour hard cap on a launch window (expires - at)
+LAUNCH_CLOCK_SKEW = 300                             # max future clock skew on a launch statement's `at` (5 min)
+LAUNCH_MACHINES = 32                                # most machine names in one launch statement
+LAUNCH_ACTIVE_MAX = 16                              # most concurrent unexpired launch statements kept
 CLIENT_LIST = 1                                     # the format of both files
 CLIENT_OS = ("mac", "iphone", "windows")            # an iPhone's entry has one key more, save, which asks for the face
 CLIENT_DEVICE = re.compile(r"[a-z][a-z0-9-]{1,30}")     # as the hub names an owner device (hub.ENTRY_ID)
@@ -5559,6 +5570,24 @@ def client_fields(said, kind):
     return len(set(points)) == len(points)
 
 
+def launch_fields(said):
+    """True when the own fields of a launch statement have their strict canonical form: `expires` is a whole Unix
+    second strictly after `at` and at most LAUNCH_MAX_TTL (1 hour) after it, and `machines` is 1 to LAUNCH_MACHINES
+    distinct valid machine names (never DOOR_MACHINE), sorted and joined by commas."""
+    if type(said.get("expires")) is not int:
+        return False
+    ttl = said["expires"] - said["at"]
+    if ttl <= 0 or ttl > LAUNCH_MAX_TTL:
+        return False
+    raw = said.get("machines")
+    if not isinstance(raw, str) or not raw:
+        return False
+    names = raw.split(",")
+    return 1 <= len(names) <= LAUNCH_MACHINES \
+        and all(MACHINE.fullmatch(m) is not None and m != DOOR_MACHINE for m in names) \
+        and names == sorted(set(names))
+
+
 def owner_statement(conf, req, kind):
     """The owner's statement of this kind ({v, kind, fleet, at, and its machine, recipient, login, agent and sha256 as
     STATEMENTS says}), signed by a key that signs his decisions (decision_keys, signed_statement)."""
@@ -5589,7 +5618,8 @@ def signed_statement(conf, req, kind, keys, whose="the owner"):
             or ("recipient" in said and not RECIPIENT.fullmatch(said["recipient"])) \
             or ("login" in said and not (SECRET_REF.fullmatch(said["login"]) and said["login"] == said["login"].lower())) \
             or ("agent" in said and not AGENT_NAME.fullmatch(said["agent"])) \
-            or (kind in ("client-add", "client-end", "client-first") and not client_fields(said, kind)):
+            or (kind in ("client-add", "client-end", "client-first") and not client_fields(said, kind)) \
+            or (kind == "launch" and not launch_fields(said)):
         raise Refused(f"the statement is not a valid {kind} statement")
     if said["fleet"] != conf["fleet"]:
         raise Refused("the statement is for another fleet")
@@ -5690,7 +5720,7 @@ def central_state(conf):
                 SECRET_REF.fullmatch(ref) and ref == ref.lower() and isinstance(x, dict) and set(x) == {"sha256", "at"}
                 and isinstance(x["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", x["sha256"]) is not None
                 and type(x["at"]) is int for ref, x in data["values"].items())
-    except ValueError:
+    except (ValueError, RecursionError):
         good = False
     if not good:
         raise Refused("the central vault's state cannot be read")
@@ -5885,7 +5915,7 @@ def held_clients(conf):
             and isinstance(data["entries"], list) and all(kept_client(e) for e in data["entries"]) \
             and isinstance(data["ended"], dict) \
             and all(KEY_HASH.fullmatch(k) and kept_end(x) for k, x in data["ended"].items())
-    except ValueError:
+    except (ValueError, RecursionError):
         good = False
     if not good:
         raise Refused("the central vault's list of the owner's devices cannot be read")
@@ -6089,6 +6119,8 @@ def central_status(conf):
             # the list of the owner's devices, public keys alone, or None while this vault has none; the count of the
             # ended set. A list in force ends the recovery key's work (central_signed, export).
             "clients": {"entries": clients["entries"], "ended": len(clients["ended"])} if clients else None,
+            "launches": True,
+            "launch_pins": launch_claimed_pins(conf, state),
             "source": conf.get("_source")}
 
 
@@ -7046,6 +7078,265 @@ def hub_key_make(path):
         raise Refused("the key of the hub's file could not be made") from None
 
 
+def launch_clock():
+    """(boot_id, monotonic_seconds): wall-clock-independent clock for launch window expiry (MF-1).
+    On Linux uses /proc/sys/kernel/random/boot_id and CLOCK_BOOTTIME (falling back to CLOCK_MONOTONIC);
+    elsewhere uses a per-process identifier and time.monotonic()."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            boot = f.read().strip() or f"pid:{os.getpid()}"
+    except OSError:
+        boot = f"pid:{os.getpid()}"
+    clock_id = getattr(time, "CLOCK_BOOTTIME", None)
+    mono = time.clock_gettime(clock_id) if clock_id is not None else time.monotonic()
+    return boot, int(mono)
+
+
+def kept_launch(entry):
+    """One launch authorization record in launches.json beside state.json."""
+    if not isinstance(entry, dict) or set(entry) != {"at", "expires", "machines", "claimed", "by", "when",
+                                                     "boot", "mono", "budget"}:
+        return False
+    if type(entry["at"]) is not int or entry["at"] < 0 or type(entry["expires"]) is not int:
+        return False
+    ttl = entry["expires"] - entry["at"]
+    if ttl <= 0 or ttl > LAUNCH_MAX_TTL:
+        return False
+    if not isinstance(entry["boot"], str) or not entry["boot"] or len(entry["boot"]) > 128 \
+            or type(entry["mono"]) is not int or entry["mono"] < 0 \
+            or type(entry["budget"]) is not int or not (1 <= entry["budget"] <= LAUNCH_MAX_TTL):
+        return False
+    machines = entry["machines"]
+    if not isinstance(machines, list) or not (1 <= len(machines) <= LAUNCH_MACHINES) \
+            or not all(isinstance(m, str) and MACHINE.fullmatch(m) and m != DOOR_MACHINE for m in machines) \
+            or machines != sorted(set(machines)):
+        return False
+    claimed = entry["claimed"]
+    if not isinstance(claimed, dict) or not all(
+            isinstance(m, str) and m in machines and isinstance(rec, dict)
+            and set(rec) == {"recipient", "pin_at", "when"}
+            and isinstance(rec["recipient"], str) and RECIPIENT.fullmatch(rec["recipient"]) is not None
+            and type(rec["pin_at"]) is int and rec["pin_at"] >= 0
+            and type(rec["when"]) is int
+            for m, rec in claimed.items()):
+        return False
+    return isinstance(entry["by"], str) and KEY_HASH.fullmatch(entry["by"]) is not None and type(entry["when"]) is int
+
+
+def kept_launch_pin(rec):
+    """One persisted launch-origin pin marker so central_status can report unconfirmed launch pins even after expiry."""
+    return isinstance(rec, dict) and set(rec) == {"recipient", "pin_at", "launch"} \
+        and isinstance(rec["recipient"], str) and RECIPIENT.fullmatch(rec["recipient"]) is not None \
+        and type(rec["pin_at"]) is int and rec["pin_at"] >= 0 \
+        and isinstance(rec["launch"], str) and KEY_HASH.fullmatch(rec["launch"]) is not None
+
+
+def held_launches(conf):
+    """Active owner-signed launch statements, persisted high-water wall clock, and launch-origin pin markers, kept
+    beside state.json so state.json stays backward-compatible. Fails closed if the file exists and cannot be read."""
+    path = beside(conf, LAUNCHES)
+    if not os.path.lexists(path):
+        return {"v": LAUNCH_VERSION, "high_water": 0, "launches": {}, "pins": {}}
+    try:
+        data = json.loads(read_private(path, "launch statements"))
+        good = isinstance(data, dict) and set(data) == {"v", "high_water", "launches", "pins"} \
+            and data["v"] == LAUNCH_VERSION \
+            and type(data["high_water"]) is int and data["high_water"] >= 0 \
+            and isinstance(data["launches"], dict) \
+            and all(isinstance(lid, str) and KEY_HASH.fullmatch(lid) is not None and kept_launch(e)
+                    for lid, e in data["launches"].items()) \
+            and isinstance(data["pins"], dict) \
+            and all(isinstance(m, str) and MACHINE.fullmatch(m) and m != DOOR_MACHINE and kept_launch_pin(rec)
+                    for m, rec in data["pins"].items())
+    except (ValueError, RecursionError):
+        good = False
+    if not good:
+        raise Refused("the central vault's launch statements cannot be read")
+    return data
+
+
+def launch_claimed_pins(conf, state):
+    """Sorted machine names currently pinned in state.json whose pin came from a launch statement and has not yet
+    been replaced or removed by an explicit owner pin/unpin. Returns None if launches.json cannot be read so
+    central_status never fails on a damaged launches file."""
+    try:
+        data = held_launches(conf)
+    except Refused:
+        return None
+    out = []
+    for machine, rec in data["pins"].items():
+        if state["pins"].get(machine) == {"recipient": rec["recipient"], "at": rec["pin_at"]}:
+            out.append(machine)
+    return sorted(out)
+
+
+def launch_entry_active(entry, now, boot, mono, active_signers):
+    """True only when a launch entry is unexpired on BOTH the wall clock and the monotonic/boot clock, with no clock
+    rollback relative to intake, and its signing key is still in decision_keys(conf)."""
+    if entry["by"] not in active_signers:
+        return False
+    if now < entry["when"]:
+        return False
+    if entry["expires"] <= now or entry["at"] - now > LAUNCH_CLOCK_SKEW \
+            or entry["expires"] - now > LAUNCH_MAX_TTL:
+        return False
+    if entry["boot"] != boot:
+        return False
+    elapsed = mono - entry["mono"]
+    return 0 <= elapsed < entry["budget"]
+
+
+def launch_add(conf, req):
+    """launch: keep one owner-signed 1-hour launch authorization naming brand-new machines that may pin themselves
+    once while the owner's Mac is closed. Enforces a strict <= 3600 s window against BOTH this vault's wall clock
+    (with persisted high_water rollback guard) and its monotonic boot clock, refuses any machine that already has a
+    pin or unpin record, and never allows DOOR_MACHINE.
+
+    Trust boundary & cancellation:
+    - During the <= 60-minute window, a compromised hub can supply an arbitrary recipient for a named brand-new
+      machine, once per machine.
+    - Launch-pinned machines can receive any secret reachable via `sealable` (secrets in the grantable pool —
+      including an owner-pooled money key, while `default_pool` never pools money keys — or secrets explicitly
+      granted to that machine; Door-granted secrets are never reachable, and `owner_pinned` broker handovers still
+      require an explicit owner-signed `pin` statement).
+    - Ending the signing device via `client-end` immediately invalidates all unclaimed names in its active launches;
+      pins already claimed stay in `state["pins"]` until the owner signs an `unpin` (and are reported in
+      `central_status()["launch_pins"]` so the app can prompt the owner to confirm or revoke them).
+    - A reboot of the central vault's host closes all open launch windows (boot_id mismatch fails closed).
+    - To cancel an active launch early, the owner signs an `unpin` for each listed machine name (which permanently
+      blocks `launch_pin` for those names) or ends the signing device."""
+    said, by = signed_statement(conf, req, "launch", decision_keys(conf))
+    now = time.time()
+    boot, mono = launch_clock()
+    launches = held_launches(conf)
+    if now < launches["high_water"]:
+        raise Refused("the vault's wall clock moved backward, so the launch statement is refused")
+    if said["at"] - now > LAUNCH_CLOCK_SKEW:
+        raise Refused("the owner's launch statement is dated too far after this vault's clock, so it is not kept")
+    if said["expires"] <= now:
+        raise Refused("the owner's launch statement has already expired, so it is not kept")
+    if said["expires"] - now > LAUNCH_MAX_TTL:
+        raise Refused("the owner's launch statement expires more than an hour from now, so it is not kept")
+    launch_id = hashlib.sha256(req["statement"].encode("utf-8")).hexdigest()
+    if launch_id in launches["launches"]:
+        entry = launches["launches"][launch_id]
+        if not launch_entry_active(entry, now, boot, mono, {by}):
+            raise Refused("this launch statement is no longer active on this vault's clock")
+        log(f"launch statement of the owner: same ({launch_id[:12]})")
+        return {"ok": True, "kind": "launch", "saved": "same", "launch": launch_id,
+                "machines": list(entry["machines"]), "expires": entry["expires"]}
+    state = central_state(conf)
+    names = said["machines"].split(",")
+    already = [m for m in names if m in state["pins"]]
+    if already:
+        raise Refused("launch cannot include machine(s) that already have a pin record: " + ", ".join(already))
+    active = {lid: e for lid, e in launches["launches"].items() if e["expires"] > now and e["boot"] == boot}
+    if len(active) >= LAUNCH_ACTIVE_MAX:
+        raise Refused("the vault already holds the maximum number of active launch statements")
+    budget = min(LAUNCH_MAX_TTL, max(1, int(said["expires"] - now)))
+    active[launch_id] = {"at": said["at"], "expires": said["expires"], "machines": names,
+                         "claimed": {}, "by": by, "when": int(now),
+                         "boot": boot, "mono": mono, "budget": budget}
+    kept_pins = {m: rec for m, rec in launches["pins"].items()
+                 if state["pins"].get(m) == {"recipient": rec["recipient"], "at": rec["pin_at"]}}
+    keep_file(beside(conf, LAUNCHES),
+              {"v": LAUNCH_VERSION, "high_water": max(launches["high_water"], int(now)),
+               "launches": active, "pins": kept_pins},
+              "launch statements")
+    log(f"launch statement of the owner: new ({launch_id[:12]}, {len(names)} machine(s))")
+    return {"ok": True, "kind": "launch", "saved": "new", "launch": launch_id,
+            "machines": names, "expires": said["expires"]}
+
+
+def launch_pin(conf, req):
+    """launch_pin: pin one brand-new joining server under an active, unexpired owner-signed launch statement whose
+    signing key is still in decision_keys(conf). Enforces BOTH wall-clock high-water and monotonic/boot expiry
+    (closing clock-rollback attacks), records pin `at = min(launch.at, int(now))` so an owner unpin is never blocked
+    by future clock skew, never overwrites an existing pin or unpin, never pins DOOR_MACHINE, refuses recipients
+    already pinned to another live machine, and recovers cleanly if retried with the exact same (machine, recipient)
+    after a partial write."""
+    machine, recipient = req.get("machine"), req.get("recipient")
+    wanted_id = req.get("launch")
+    if not (isinstance(machine, str) and MACHINE.fullmatch(machine) and machine != DOOR_MACHINE):
+        raise Refused("launch_pin needs a valid machine name (never the door)")
+    if not (isinstance(recipient, str) and RECIPIENT.fullmatch(recipient)):
+        raise Refused("launch_pin needs a valid age recipient key")
+    if wanted_id is not None and not (isinstance(wanted_id, str) and KEY_HASH.fullmatch(wanted_id)):
+        raise Refused("launch_pin launch id must be a 64-character lowercase hex digest")
+    launches = held_launches(conf)
+    state = central_state(conf)
+    now = time.time()
+    boot, mono = launch_clock()
+    if now < launches["high_water"]:
+        raise Refused("the vault's wall clock moved backward, so launch auto-pinning is closed")
+    active_signers = {key_hash(k) for k in decision_keys(conf)}
+    matching = []
+    for lid, entry in launches["launches"].items():
+        if wanted_id is not None and lid != wanted_id:
+            continue
+        if machine not in entry["machines"]:
+            continue
+        if not launch_entry_active(entry, now, boot, mono, active_signers):
+            continue
+        matching.append((lid, entry))
+    if not matching:
+        raise Refused("no active, unexpired owner launch statement authorizes this machine")
+    # Check idempotent retry or crash recovery for a launch that already recorded this exact claim
+    for lid, entry in matching:
+        claimed = entry["claimed"].get(machine)
+        if claimed is not None and claimed["recipient"] == recipient:
+            pin_at = claimed["pin_at"]
+            held_pin = state["pins"].get(machine)
+            if held_pin == {"recipient": recipient, "at": pin_at}:
+                log(f"launch_pin {machine}: same ({lid[:12]})")
+                return {"ok": True, "kind": "launch_pin", "saved": "same", "machine": machine, "recipient": recipient}
+            if held_pin is None:
+                # Crash recovery: launches.json recorded the claim before state.json wrote the pin.
+                # Re-persist the launch_pins marker too (N-1: an intervening launch write may have pruned it while
+                # state.json did not yet hold `machine`).
+                if any(p.get("recipient") == recipient for p in state["pins"].values()):
+                    raise Refused("this recipient key is already pinned to another live machine")
+                active = {k: v for k, v in launches["launches"].items() if v["expires"] > now and v["boot"] == boot}
+                kept_pins = {m: rec for m, rec in launches["pins"].items()
+                             if state["pins"].get(m) == {"recipient": rec["recipient"], "at": rec["pin_at"]}}
+                kept_pins[machine] = {"recipient": recipient, "pin_at": pin_at, "launch": lid}
+                keep_file(beside(conf, LAUNCHES),
+                          {"v": LAUNCH_VERSION, "high_water": max(launches["high_water"], int(now)),
+                           "launches": active, "pins": kept_pins},
+                          "launch statements")
+                keep_signer(conf, "pin", {"machine": machine, "at": pin_at}, entry["by"])
+                state["pins"][machine] = {"recipient": recipient, "at": pin_at}
+                keep_state(conf, state)
+                log(f"launch_pin {machine}: new (recovered {lid[:12]})")
+                return {"ok": True, "kind": "launch_pin", "saved": "new", "machine": machine, "recipient": recipient}
+            if held_pin.get("recipient") == recipient and held_pin["at"] > pin_at:
+                raise Refused("this machine already has a newer explicit owner pin")
+            raise Refused("this machine's pin record was changed after launch, so launch_pin cannot overwrite it")
+    # Never overwrite any existing pin or unpin, and never re-claim a machine with a different recipient
+    if machine in state["pins"]:
+        raise Refused("this machine already has a pin record, so a launch statement cannot change it")
+    if any(machine in e["claimed"] for _, e in matching):
+        raise Refused("this machine was already pinned under an active launch statement")
+    if any(p.get("recipient") == recipient for p in state["pins"].values()):
+        raise Refused("this recipient key is already pinned to another live machine")
+    lid, entry = max(matching, key=lambda item: (item[1]["at"], item[0]))
+    pin_at = min(entry["at"], int(now))
+    active = {k: v for k, v in launches["launches"].items() if v["expires"] > now and v["boot"] == boot}
+    active[lid]["claimed"][machine] = {"recipient": recipient, "pin_at": pin_at, "when": int(now)}
+    kept_pins = {m: rec for m, rec in launches["pins"].items()
+                 if state["pins"].get(m) == {"recipient": rec["recipient"], "at": rec["pin_at"]}}
+    kept_pins[machine] = {"recipient": recipient, "pin_at": pin_at, "launch": lid}
+    keep_file(beside(conf, LAUNCHES),
+              {"v": LAUNCH_VERSION, "high_water": max(launches["high_water"], int(now)),
+               "launches": active, "pins": kept_pins},
+              "launch statements")
+    keep_signer(conf, "pin", {"machine": machine, "at": pin_at}, entry["by"])
+    state["pins"][machine] = {"recipient": recipient, "at": pin_at}
+    keep_state(conf, state)
+    log(f"launch_pin {machine}: new ({lid[:12]})")
+    return {"ok": True, "kind": "launch_pin", "saved": "new", "machine": machine, "recipient": recipient}
+
+
 def central(conf, req):
     """One request to the central vault (handle): its own operations and status, and nothing of a machine's broker."""
     op = req.get("op")
@@ -7055,6 +7346,10 @@ def central(conf, req):
         return intake(conf, req)
     if op in ("pin", "unpin", "recovery", "grant", "ungrant", "pool", "unpool", "default_pool", "model_grant"):
         return central_signed(conf, req, op)
+    if op == "launch":
+        return launch_add(conf, req)
+    if op == "launch_pin":
+        return launch_pin(conf, req)
     if op == "client-add":
         return client_add(conf, req)
     if op == "client-end":

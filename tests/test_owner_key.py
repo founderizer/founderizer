@@ -14,6 +14,7 @@ import hashlib
 import http.server
 import io
 import json
+import ipaddress
 import os
 import shutil
 import socket
@@ -34,11 +35,16 @@ import hub
 import hubsetup
 import onboard
 import owner_mcp
-from leftovers import hub_source, parent_pipe
+from leftovers import ROOT, hub_source, parent_pipe
 from test_ui_api import OwnerAPI
 
 MAC, STRANGER, PHONE = "127.0.0.1", "127.0.0.9", "127.0.0.5"    # the owner's computer (OwnerAPI), another, a phone
 KEY, OTHER_KEY = "mac-key-" + "a" * 35, "mac-key-" + "b" * 35
+# `tailscale status --json` of this computer, whose tailnet has the fixture hub (127.0.0.1) and a new hub (100.64.0.9)
+# as online peers (owner_mcp.tailnet_peer): a status of the test's, never this computer's own
+TAILNET = {"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.2"]},
+           "Peer": {"nodekey:hub": {"TailscaleIPs": ["127.0.0.1"], "Online": True},
+                    "nodekey:new": {"TailscaleIPs": ["100.64.0.9"], "Online": True}}}
 HUB_IP, CODE, SHOWN = "100.64.0.9", "ABCDEFGHJKLM", "ABCD-EFGH-JKLM"
 # Each owner route that is older than /ui and asks the owner's rule itself, with a body for the writes. The last one
 # takes the owner's name from its path, and asked for the address alone until the review of 14 November 2026.
@@ -766,6 +772,519 @@ class Clients(WithKeyFolder):
                               base=self.base)
         self.assertEqual(sent.status, 200, sent.data)
 
+    def test_use_hub_keeps_only_a_hub_that_knows_this_computer_s_key(self):
+        """**use_hub keeps an address only when the hub there takes this computer's key for it** (the Door area's
+        finding of 28 November 2026, row A16). With no key file for that address, nothing is sent. A hub that holds no
+        key answers a read with no key, and refuses the read with the key (key_not_expected); a hub that holds another
+        key refuses the read. Each time the hub of before stays. With its own key, the address is kept. Bug: a steered
+        agent points the owner tools at a stranger's server that answers any read, and each later tool sends that
+        server the owner's messages, profiles and knowledge."""
+        self.addCleanup(owner_mcp.NO_KEY.clear)
+        before, port = "http://127.0.0.1:1", int(self.base.rsplit(":", 1)[1])
+        owner_mcp.HUB_FILE.write_text(before + "\n")
+        sent, real = [], owner_mcp._call
+
+        def counted(method, path, *rest):
+            sent.append((path, rest[-1]))                       # the route and the key that the request carries
+            return real(method, path, *rest)
+        with patch.dict(os.environ, {"FOUNDERIZER_HUB": ""}), patch.dict(owner_mcp.GENERATION), \
+                patch.object(owner_mcp, "_call", counted):
+            # Only a number of the fleet's private network (the Door and Vault areas' reads of 28 November 2026): a
+            # name, another network's address, this Mac's own loopback and a near miss send nothing and keep nothing.
+            for address in ("127.0.0.1", "hub.example.com", "203.0.113.9", "100.128.0.1", "fd7a:115c:a1e1::1", ""):
+                with self.subTest(address=address), self.assertRaisesRegex(owner_mcp.Refused, "private network"):
+                    owner_mcp.use_hub({"address": address, "port": port})
+            self.assertEqual((sent, owner_mcp.HUB_FILE.read_text().strip()), ([], before))
+            self.assertEqual([owner_mcp.private_hub(a) for a in ("100.64.0.7", "[fd7a:115c:a1e0:0:0:0:0:5]")],
+                             ["http://100.64.0.7:8765", "http://[fd7a:115c:a1e0::5]:8765"])
+            loopback = patch.object(owner_mcp, "HUB_NETWORKS", owner_mcp.HUB_NETWORKS + (ipaddress.ip_network(
+                "127.0.0.0/8"),))           # the fixture hub listens on 127.0.0.1: from here on, as one of that network
+            loopback.start()
+            self.addCleanup(loopback.stop)
+            peer = patch.object(owner_mcp, "tailscale_status", lambda: TAILNET)     # and as a peer of this tailnet
+            peer.start()
+            self.addCleanup(peer.stop)
+            with self.assertRaisesRegex(owner_mcp.Refused, "this Mac has no owner key for the hub") as said:
+                owner_mcp.use_hub({"address": "127.0.0.1", "port": port})
+            self.assertIn(f"still reads the hub at {before}", str(said.exception))
+            # A key that waits for a claim's answer is no owner key: a claim that failed leaves it (Door's read of
+            # bind-tools round 3), and it alone must not let a stranger's server at that number in.
+            self.file.parent.mkdir(mode=0o700, exist_ok=True)
+            waits = self.file.with_name(self.file.name + ".pending")
+            waits.write_text(KEY + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(owner_mcp.Refused, "this Mac has no owner key for the hub"):
+                owner_mcp.use_hub({"address": "127.0.0.1", "port": port})
+            waits.unlink()
+            self.assertEqual(sent, [])
+            self.keep(KEY)
+            with self.assertRaisesRegex(owner_mcp.Refused, "did not take this Mac's owner key") as said:
+                owner_mcp.use_hub({"address": "127.0.0.1", "port": port})
+            self.assertIn("403, key_not_expected", str(said.exception))
+            self.assertEqual(sent[-1], (owner_mcp.STATE_HEAD, KEY))
+            hub.keep_owner_key(sha(OTHER_KEY))
+            with self.assertRaises(owner_mcp.Refused):
+                owner_mcp.use_hub({"address": "127.0.0.1", "port": port})
+            self.assertEqual(owner_mcp.HUB_FILE.read_text().strip(), before)
+            hub.keep_owner_key(sha(KEY))
+            # This computer holds an owner key for the hub of before too: use_hub does not switch away from it, and
+            # sends nothing (the Door area's read of bind-tools round 7, MUST 2)
+            away = self.file.with_name("127.0.0.1_1")
+            away.write_text(OTHER_KEY + "\n", encoding="utf-8")
+            count = len(sent)
+            with self.assertRaisesRegex(owner_mcp.Refused, "use_hub did not switch to") as switched:
+                owner_mcp.use_hub({"address": "127.0.0.1", "port": port})
+            self.assertIn("the owner switches hubs in the Founderizer app", str(switched.exception))
+            self.assertEqual((len(sent), owner_mcp.HUB_FILE.read_text().strip()), (count, before))
+            # The hub of before is a name, and this computer holds a key of another hub (127.0.0.1_1): use_hub cannot
+            # tell whether it is that hub's key, also when the name has an address now, which a later lookup can
+            # change, so it does not switch either
+            owner_mcp.HUB_FILE.write_text("http://hub.example.invalid:1\n")
+            for number in (None, "127.0.0.9"):
+                with patch.object(owner_mcp, "host_address", lambda host, number=number: number), \
+                        self.assertRaisesRegex(owner_mcp.Refused, "a name and not a number", msg=number):
+                    owner_mcp.use_hub({"address": "127.0.0.1", "port": port})
+            self.assertEqual((len(sent), owner_mcp.HUB_FILE.read_text().strip()),
+                             (count, "http://hub.example.invalid:1"))
+            owner_mcp.HUB_FILE.write_text(before + "\n")
+            away.unlink()
+            self.assertEqual(owner_mcp.use_hub({"address": "127.0.0.1", "port": port})["hub"], self.base)
+            self.assertEqual(sent[-1], (owner_mcp.STATE_HEAD, KEY))
+            # use_hub to the hub that it reads goes on, with that hub's key
+            self.assertEqual(owner_mcp.use_hub({"address": "127.0.0.1", "port": port})["hub"], self.base)
+        self.assertEqual(owner_mcp.HUB_FILE.read_text().strip(), self.base)
+        self.assertNotIn(KEY, str(said.exception))
+        self.assertNotIn(OTHER_KEY, str(switched.exception))
+
+    def test_claim_hub_claims_only_a_first_hub_or_the_named_hub_again(self):
+        """**claim_hub makes only this computer's first hub, or a second claim of the hub that it names** (the feedback
+        coordinator's BT3-S1, and the Door area's reads of bind-tools rounds 7 and 8): no claim while it names another
+        hub (one that takes this computer's key, one that holds another key, one that does not answer), while it holds
+        a key or a key that waits for another hub, also beside this hub's own key, or while it cannot read its hub file
+        or its owner-keys folder. It asks no hub first, so nothing is sent and the hub file stays. A claim goes on with
+        no key, with this hub's own key that waits (an answer that was lost), with this hub's own key, and to the hub
+        that it names (sh hub.sh --reclaim, which `refusal` gives for a key that the hub refuses). Bug: a steered agent
+        claims a node of the tailnet that it runs, and each later owner tool sends that node the owner's messages,
+        profiles and knowledge in place of the owner's own fleet; or a reclaim of the owner's own hub, the one way
+        back without the app, is refused, and the hub waits 30 minutes for a claim."""
+        self.addCleanup(owner_mcp.NO_KEY.clear)
+        posted, sent, real = [], [], owner_mcp._call
+        folder, mine, new = self.file.parent, self.file.name, "100.64.0.9_8765"
+
+        def claim(listener, code, base):
+            posted.append(listener)
+            raise owner_mcp.Refused("the stand-in listener")
+
+        def counted(method, path, *rest):
+            sent.append(path)
+            return real(method, path, *rest)
+
+        def state(named, files):
+            shutil.rmtree(folder, True)
+            folder.mkdir(mode=0o700)
+            for name, key in files.items():
+                (folder / name).write_text(key + "\n", encoding="utf-8")
+            if named:
+                owner_mcp.HUB_FILE.write_text(named + "\n")
+            else:
+                owner_mcp.HUB_FILE.unlink(missing_ok=True)
+        known = Path(self.tmp.name) / "known_hosts"     # a network step of this server reported the new hub's number
+        known.write_text("203.0.113.9@100.64.0.9 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXk\n")
+        args, base = {"address": "100.64.0.9", "claim_code": SHOWN}, "http://100.64.0.9:8765"
+        with patch.dict(os.environ, {"FOUNDERIZER_HUB": ""}), patch.object(owner_mcp, "KNOWN_HOSTS", known), \
+                patch.object(owner_mcp, "tailscale_status", lambda: TAILNET), \
+                patch.object(owner_mcp, "_claim_post", claim), patch.object(owner_mcp, "_call", counted):
+            for why, named, files, kept, words in (
+                    ("another hub named, that takes this computer's key", self.base, {mine: KEY}, KEY,
+                     f"reads the hub at {self.base}"),
+                    ("another hub named, that holds another computer's key", self.base, {mine: KEY}, OTHER_KEY,
+                     f"reads the hub at {self.base}"),
+                    ("another hub named that does not answer, and no key", "http://127.0.0.1:1", {}, KEY,
+                     "reads the hub at http://127.0.0.1:1"),
+                    ("another hub's key, and no hub file", None, {mine: KEY}, KEY,
+                     f"of another hub already ({mine}"),
+                    ("another hub's key that waits, and no hub file", None, {mine + ".pending": KEY}, KEY,
+                     f"({mine}.pending in"),
+                    ("this hub named again, beside another hub's key", base, {new: KEY, mine: OTHER_KEY}, KEY,
+                     f"of another hub already ({mine}")):
+                hub.keep_owner_key(sha(kept))
+                state(named, files)
+                with self.assertRaises(owner_mcp.Refused, msg=why) as said:
+                    owner_mcp.claim_hub(args)
+                for part in ("so claim_hub did not claim http://100.64.0.9:8765", "the claim code is not used",
+                             "whether that hub answers now or not",
+                             "claim_hub claims no other hub while this Mac uses one", words):
+                    self.assertIn(part, str(said.exception), why)
+                self.assertNotIn(KEY, str(said.exception))
+                self.assertEqual((posted, sent), ([], []), why)
+                self.assertEqual(owner_mcp.HUB_FILE.read_text().strip() if named else None, named, why)
+                self.assertEqual(sorted(os.listdir(folder)), sorted(files), why)       # no key that waits was written
+            if os.geteuid() != 0:                       # root reads a file of mode 000
+                for why, what, words in (("a hub file that this computer cannot read", owner_mcp.HUB_FILE,
+                                          f"cannot read {owner_mcp.HUB_FILE}"),
+                                         ("an owner-keys folder that this computer cannot read", folder,
+                                          "of another hub already (owner-keys")):
+                    state(None if what == folder else base, {})
+                    what.chmod(0)
+                    try:
+                        with self.assertRaises(owner_mcp.Refused, msg=why) as said:
+                            owner_mcp.claim_hub(args)
+                    finally:
+                        what.chmod(0o700 if what == folder else 0o600)
+                    self.assertIn(words, str(said.exception), why)
+                    self.assertEqual((posted, sent), ([], []), why)
+            for why, named, files in (("no key", None, {}),
+                                      ("this hub's own key that waits, as a claim whose answer was lost leaves it",
+                                       None, {new + ".pending": KEY}),
+                                      ("this hub's own key, and no hub file", None, {new: KEY}),
+                                      ("the hub that it names again, with its key and a key that waits", base,
+                                       {new: KEY, new + ".pending": OTHER_KEY}),
+                                      ("keys of before of a hub whose key is gone, as Start again once left them",
+                                       None, {mine + ".previous": KEY})):
+                state(named, files)
+                with self.assertRaisesRegex(owner_mcp.Refused, "the stand-in listener", msg=why):
+                    owner_mcp.claim_hub(args)
+            # Four keys of before stop no second claim (the oldest slot goes when its key is made the key), and
+            # neither does a link or a pipe where they go, which the write replaces (`a_folder_at`, as the app writes
+            # it; the Door and Vault areas' reads of round 14, D2 = V2); a folder there does, with words that say what
+            # to remove, before anything is sent
+            four = "\n".join(c * 43 for c in "wxyz")
+            state(base, {new: KEY, new + ".previous": four})
+            with self.assertRaisesRegex(owner_mcp.Refused, "the stand-in listener"):
+                owner_mcp.claim_hub(args)
+            elsewhere = Path(self.tmp.name) / "elsewhere.previous"
+            elsewhere.write_text(four + "\n", encoding="utf-8")
+            state(base, {new: KEY})
+            (folder / (new + ".previous")).symlink_to(elsewhere)
+            self.assertEqual(owner_mcp.previous_lines(folder / new), [])         # a link holds no keys
+            with self.assertRaisesRegex(owner_mcp.Refused, "the stand-in listener"):
+                owner_mcp.claim_hub(args)
+            self.assertEqual(elsewhere.read_text(encoding="utf-8"), four + "\n")
+            state(base, {new: KEY})
+            os.mkfifo(folder / (new + ".previous"))
+            self.assertEqual(owner_mcp.previous_lines(folder / new), [])         # and nothing waits for a writer
+            with self.assertRaisesRegex(owner_mcp.Refused, "the stand-in listener"):
+                owner_mcp.claim_hub(args)
+            state(base, {new: KEY})
+            (folder / (new + ".previous")).mkdir()
+            with self.assertRaisesRegex(owner_mcp.Refused, "is a folder, so this Mac cannot keep the key of before"):
+                owner_mcp.claim_hub(args)
+            # A first claim goes to port 8765, or to the port that install_log read in the install's own log for that
+            # number, never to a port that the caller names (the Door area's read of round 10, SHOULD 3)
+            state(None, {})
+            with self.assertRaisesRegex(owner_mcp.Refused, "on this Mac's first claim of 100.64.0.9, the claim goes "
+                                                           "only to port 8765"):
+                owner_mcp.claim_hub(dict(args, port=9999))
+            owner_mcp.keep_claim_port("100.64.0.9", 9999)
+            with self.assertRaisesRegex(owner_mcp.Refused, "the stand-in listener"):
+                owner_mcp.claim_hub(dict(args, port=9999))
+            # The port of each number, in a file of this user alone, and only for the numbers that this Mac keeps
+            owner_mcp.keep_claim_port("100.64.0.8", 7000)
+            self.assertEqual((owner_mcp.claim_port_of("100.64.0.9"), owner_mcp.claim_port_of("100.64.0.8")),
+                             (9999, 7000))
+            self.assertEqual(stat.S_IMODE((owner_mcp.HOME / owner_mcp.CLAIM_PORTS).stat().st_mode), 0o600)
+            owner_mcp.keep_claim_port("100.64.0.7", 6000)               # 100.64.0.8 has no kept address and no key
+            self.assertEqual([owner_mcp.claim_port_of(n) for n in ("100.64.0.9", "100.64.0.8", "100.64.0.7")],
+                             [9999, None, 6000])
+            for other in ("null", "5", "[1]"):                          # a file of another form is no list of ports
+                (owner_mcp.HOME / owner_mcp.CLAIM_PORTS).write_text(other)
+                owner_mcp.keep_claim_port("100.64.0.9", 9998)
+                self.assertEqual(owner_mcp.claim_port_of("100.64.0.9"), 9998, other)
+        self.assertEqual((posted, sent), ([base] * 8 + ["http://100.64.0.9:9999"], []))
+
+    def test_a_claim_goes_only_to_the_hub_s_port_and_a_second_claim_keeps_the_key_that_works(self):
+        """**claim_hub sends the claim only to the hub's own port, and a second claim of a hub whose key this computer
+        holds keeps that key, with the new one as the key that waits** (the Door area's read of bind-tools round 9,
+        MUST 1). A real install's claim listens on the hub's own address and port (hubsetup.py HubPause), and any
+        program of the hub's machine can listen on another one. With the real `_claim_post` and the real claim
+        listener (hubsetup.ClaimServer): a claim_port that is not the hub's port is refused, and nothing reaches the
+        listener; on a second claim, the listener's "kept" leaves this computer's key in place, and the new key waits
+        beside it until the hub takes a call with it (`call`). Bug: a program on the hub's machine listens on another
+        port, answers 200 "kept" to any code, and this computer's key for the hub becomes one that the hub never saw:
+        the owner tools and the app are locked out until sh hub.sh --reclaim."""
+        self.addCleanup(owner_mcp.NO_KEY.clear)
+        server, _listener = self.listener()                 # the real claim listener, on a port of its own
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        file = owner_mcp.owner_key_file(base)
+        known = Path(self.tmp.name) / "known_hosts"     # a network step of this server reported the hub's number
+        known.write_text("203.0.113.9@127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXk\n")
+        loopback = owner_mcp.HUB_NETWORKS + (ipaddress.ip_network("127.0.0.0/8"),)
+        with patch.dict(os.environ, {"FOUNDERIZER_HUB": ""}), patch.object(owner_mcp, "KNOWN_HOSTS", known), \
+                patch.object(owner_mcp, "HUB_NETWORKS", loopback), \
+                patch.object(owner_mcp, "tailscale_status", lambda: TAILNET), \
+                patch.object(owner_mcp, "next_step", lambda _what: None), \
+                patch.object(owner_mcp, "call", lambda *a, **k: owner_mcp.Answer(200, {"db": "g1"}, b"{}", {})):
+            with self.assertRaisesRegex(owner_mcp.Refused, "claim_port and port must be one port"):
+                owner_mcp.claim_hub({"address": "127.0.0.1", "claim_code": SHOWN, "claim_port": port, "port": 8765})
+            self.assertEqual((server.owner, file.parent.exists()), (None, False))
+            owner_mcp.HUB_FILE.write_text(base + "\n")      # the hub that this computer names, whose key it holds
+            file.parent.mkdir(mode=0o700)
+            file.write_text(KEY + "\n", encoding="utf-8")
+            # a key that waits and is the key itself: the claim sends a new key, and the key stays
+            file.with_name(file.name + ".pending").write_text(KEY + "\n", encoding="utf-8")
+            claimed = owner_mcp.claim_hub({"address": "127.0.0.1", "claim_code": SHOWN, "claim_port": port})
+        waits = file.with_name(file.name + ".pending")
+        self.assertEqual((claimed["hub"], server.owner, file.read_text().strip()), (base, "127.0.0.1", KEY))
+        self.assertEqual(server.owner_key, sha(waits.read_text().strip()))
+        self.assertNotEqual(waits.read_text().strip(), KEY)
+
+    def test_a_key_that_another_host_took_at_the_hub_s_port_gives_way_when_the_hub_answers_again(self):
+        """**A second claim's key that a host other than the hub made this computer's key gives way when the hub
+        answers again** (`previous_keys`, `previous_after`; the Door area's read of bind-tools round 10, MUST 1, and the
+        Vault area's of rounds 10 and 11, SHOULD 1). Where no firewall rule keeps the hub's port for the hub, a program
+        of the hub's machine can take that port while the hub starts again: it answers "kept" to a second claim,
+        refuses the key for another one, and takes the new key, which becomes the key. The key that it replaced stays
+        in "<key file>.previous" (mode 600), and when the hub answers again and refuses the new key, the call goes
+        again with the keys of before, and the one that the hub takes is the key again: after one and four such
+        claims in a row. With no proof, five push the hub's own key out (the written limit: the oldest slot goes);
+        after a proof ("proven <key>", which the app writes), the proven key stays through five, and the hub's answer
+        heals to it (the Door and Vault areas' rule of bind-tools round 13). A key of before changes place with the
+        key, and a file of more than four keys gives four. A true second claim ends with the new key. Bug: the owner
+        tools are locked out of their own hub until sh hub.sh --reclaim, or a program at the hub's port pushes a
+        proven key out of the file."""
+        holds, sent = {"keys": set()}, []
+        made = ["f" * 42 + str(n) for n in range(1, 6)]         # the keys of five second claims, which a program took
+        waits = self.file.with_name(self.file.name + ".pending")
+        before = self.file.with_name(self.file.name + ".previous")
+
+        def answers(method, path, body, base, timeout, limit, mime, extra, total, into, key):
+            sent.append(key)
+            if key in holds["keys"]:
+                return owner_mcp.Answer(200, {"db": "test-generation"}, b"{}", {})
+            return owner_mcp.Answer(403, {"auth": "owner_key_mismatch"}, b"{}", {})
+
+        def start(key, earlier=()):
+            self.keep(key)
+            for path in (waits, before):
+                path.unlink(missing_ok=True)
+            if earlier:
+                before.write_text("\n".join(earlier) + "\n", encoding="utf-8")
+
+        def read():
+            return owner_mcp.call("GET", "/ui/state", base=self.base).status
+        with patch.object(owner_mcp, "_call", answers):
+            proven = f"proven {KEY}"
+            for claims, proof, lines, heals in (
+                    (1, (), [made[0]], True),
+                    (4, (), [made[2], made[1], made[0], made[3]], True),
+                    (5, (), [made[3], made[2], made[1], made[0]], False),
+                    (5, (proven,), [made[4], made[3], made[2], made[1], proven], True)):
+                start(KEY, proof)
+                for one in made[:claims]:
+                    waits.write_text(one + "\n", encoding="utf-8")      # the second claim's key, "kept"
+                    holds["keys"] = {one}               # the program at the hub's port takes the new key alone
+                    self.assertEqual(read(), 200, claims)
+                self.assertEqual((self.file.read_text().strip(), waits.exists()), (made[claims - 1], False), claims)
+                self.assertEqual(stat.S_IMODE(before.stat().st_mode), 0o600)
+                holds["keys"] = {KEY}                   # the hub answers again
+                self.assertEqual((read(), read()), (200, 200) if heals else (403, 403), (claims, proof))
+                self.assertEqual(self.file.read_text().strip(), KEY if heals else made[4], (claims, proof))
+                self.assertEqual(owner_mcp.previous_lines(self.file), lines, (claims, proof))
+            # A file of more than four lines gives its four newest
+            before.write_text("".join(c * 43 + "\n" for c in "uvwxyz"), encoding="utf-8")
+            self.assertEqual(owner_mcp.previous_keys(self.file), [c * 43 for c in "uvwx"])
+            # The second key of before is the one that the hub takes: it changes place with the key, and no key
+            # after it goes
+            start(OTHER_KEY, [made[0], made[1], made[2]])
+            holds["keys"] = {made[1]}
+            del sent[:]
+            self.assertEqual(read(), 200)
+            self.assertEqual(sent, [OTHER_KEY, made[0], made[1]])
+            self.assertEqual((self.file.read_text().strip(), owner_mcp.previous_keys(self.file)),
+                             (made[1], [made[0], OTHER_KEY, made[2]]))
+            # knows_owner_key tries the keys of before after the hub's refusal of the key, and only then
+            start(OTHER_KEY, [made[0], KEY])
+            holds["keys"] = {KEY}
+            self.assertIs(owner_mcp.knows_owner_key(self.base), True)
+            self.assertEqual((self.file.read_text().strip(), owner_mcp.previous_keys(self.file)),
+                             (KEY, [made[0], OTHER_KEY]))
+            del sent[:]
+            with patch.object(owner_mcp, "_call", lambda *a: sent.append(a[-1]) or owner_mcp.Answer(503, {}, b"", {})):
+                self.assertEqual(owner_mcp.knows_owner_key(self.base), "503")      # a hub that starts again: one read
+            self.assertEqual(sent, [KEY])
+            # A true second claim ends with the new key
+            start(KEY)
+            waits.write_text(OTHER_KEY + "\n", encoding="utf-8")
+            holds["keys"] = {OTHER_KEY}
+            self.assertEqual((read(), read()), (200, 200))
+            self.assertEqual((self.file.read_text().strip(), sent[-1], owner_mcp.previous_keys(self.file)),
+                             (OTHER_KEY, OTHER_KEY, [KEY]))
+        self.assertEqual(owner_mcp.owner_keys_held(self.file.name), [])    # its keys of before are no other hub's
+
+    def test_a_link_or_a_pipe_at_the_keys_of_before_is_replaced_and_a_folder_refused(self):
+        """**A link or a pipe where "<key file>.previous" goes holds no keys, and a promotion puts a file of its own in
+        its place; a folder there is refused, and nothing is written** (`previous_lines`, `keep_owner_key`,
+        `a_folder_at`, as the app writes it; the Door and Vault areas' reads of bind-tools round 14, D2 = V2, and the
+        validator's BT14-S1). Bugs: this server reads the keys of the file that a link names, or writes through the
+        link into that file; it waits for ever on a pipe; or it writes the key while its key of before cannot be
+        kept."""
+        new = "n" * 43
+        before = self.file.with_name(self.file.name + ".previous")
+        target, held = Path(self.tmp.name) / "elsewhere.previous", b"x" * 43 + b"\n"
+        target.write_bytes(held)
+        self.keep(KEY)
+        before.symlink_to(target)
+        self.assertEqual(owner_mcp.previous_lines(self.file), [])         # a link holds no keys
+        owner_mcp.keep_owner_key(self.base, new, self.file)
+        self.assertTrue(stat.S_ISREG(os.lstat(before).st_mode))           # a file of its own in the link's place
+        self.assertEqual(owner_mcp.previous_lines(self.file), [KEY])
+        self.assertEqual(target.read_bytes(), held)                        # and the link's file, byte for byte
+        before.unlink()
+        os.mkfifo(before)
+        self.assertEqual(owner_mcp.previous_lines(self.file), [])         # no read waits for a writer
+        owner_mcp.keep_owner_key(self.base, KEY, self.file)
+        self.assertTrue(stat.S_ISREG(os.lstat(before).st_mode))
+        self.assertEqual((self.file.read_text(encoding="utf-8").strip(), owner_mcp.previous_lines(self.file)),
+                         (KEY, [new]))
+        before.unlink()
+        aside = Path(self.tmp.name) / "a-folder"          # a link to a folder is a link, no folder (lstat, not stat)
+        aside.mkdir()
+        before.symlink_to(aside)
+        owner_mcp.keep_owner_key(self.base, new, self.file)
+        self.assertTrue(stat.S_ISREG(os.lstat(before).st_mode))
+        self.assertEqual((owner_mcp.previous_lines(self.file), os.listdir(aside)), ([KEY], []))
+        before.unlink()
+        before.mkdir()
+        with self.assertRaises(OSError):
+            owner_mcp.keep_owner_key(self.base, KEY, self.file)
+        self.assertEqual((self.file.read_text(encoding="utf-8").strip(), os.listdir(before)), (new, []))
+
+    def test_a_promotion_waits_for_the_lock_of_the_writers(self):
+        """**A promotion waits while another program holds the lock of the writers** (`keys_lock`, the file
+        owner-keys.write.lock, which the app and its owner program take too; the Door area's read of bind-tools rounds
+        12 and 13, SHOULD 3). Bug: this server stops taking the lock, and its write of "<key file>.previous" meets the
+        app's at one time, so one of them drops a key of before."""
+        import fcntl
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        self.file.write_text(KEY + "\n", encoding="utf-8")
+        lock = os.open(owner_mcp.HOME / (owner_mcp.OWNER_KEYS + ".write.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        new = "n" * 43
+        writer = threading.Thread(target=owner_mcp.keep_owner_key, args=(self.base, new, self.file), daemon=True)
+        writer.start()
+        writer.join(0.3)
+        self.assertTrue(writer.is_alive())                     # it waits for the lock
+        self.assertEqual(self.file.read_text(encoding="utf-8").strip(), KEY)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        writer.join(10)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual((self.file.read_text(encoding="utf-8").strip(), owner_mcp.previous_lines(self.file)),
+                         (new, [KEY]))
+
+    @unittest.skipUnless((Path(ROOT) / "app").is_dir(), "the apps' folder app/ is not in this tree")
+    def test_the_keys_of_before_follow_one_rule_in_both_programs(self):
+        """**The keys of "<key file>.previous" after a promotion follow one rule in this server and in the Mac app**
+        (`previous_after`, `OwnerMacKey.shifted`; app/Tests/FleetCoreTests/Fixtures/previous-keys.json, which the app's
+        tests read too), and each program reads the same lines, the mark of the proven key among them, from the same
+        text ("reads"). Bug: the app writes the file by another rule, and a key that one program keeps the other
+        drops; or one program reads a mark, or a key, that the other one does not see."""
+        shared = json.loads((Path(ROOT) / "app" / "Tests" / "FleetCoreTests" / "Fixtures" /
+                             "previous-keys.json").read_text())
+        self.assertGreater(len(shared["reads"]), 10)
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        for case in shared["reads"]:
+            (folder / "100.64.0.9_8765.previous").write_bytes(case["text"].encode())
+            self.assertEqual(owner_mcp.previous_lines(folder / "100.64.0.9_8765"), case["lines"], case["name"])
+        self.assertGreater(len(shared["cases"]), 10)
+        for case in shared["cases"]:
+            self.assertEqual(owner_mcp.previous_after(case["old"], case["new"], case["earlier"]), case["after"],
+                             case["name"])
+        for sequence in shared["sequences"]:
+            key, lines = sequence["key"], sequence["earlier"]
+            for step in sequence["steps"]:
+                if "to" in step:
+                    lines, key = owner_mcp.previous_after(key, step["to"], lines), step["to"]
+                else:                               # the rule of the app's proof (`OwnerMacKey.provenLines`)
+                    lines = owner_mcp.previous_proven(key, None, lines, step["proven"]) or lines
+                self.assertEqual((key, lines), (step["key"], step["earlier"]), sequence["name"])
+
+    def test_a_claim_listener_that_answers_slowly_ends_at_one_deadline(self):
+        """**The claim's answer has one deadline for the whole read** (`_claim_answer`, CLAIM_ANSWER_TIME; the Door
+        area's read of bind-tools round 9, SHOULD 3): a listener that sends one byte at a time, each one before the
+        time of one read ends, stops the claim at that deadline, and the key of the claim waits as pending. Bug: a
+        listener that sends one byte each 20 seconds holds the claim, and the lock of claims, for hours."""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(2)
+        self.addCleanup(listener.close)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+
+        def drip():
+            connection, _where = listener.accept()
+            with connection:
+                for byte in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 1000:
+                    if stop.wait(0.2):
+                        return
+                    try:
+                        connection.sendall(bytes([byte]))
+                    except OSError:
+                        return
+        base = "http://127.0.0.1:%d" % listener.getsockname()[1]
+        # The words say what makes the key that waits this Mac's key, by whether a call sends it next: with no hub
+        # named and no key, only a second claim; with this hub named, the next call (the Door area's read of round
+        # 11, SHOULD 3). Bug: the words of the one say the other, and the agent waits for a key that never comes.
+        for named, words in ((None, "No hub is named yet, and use_hub takes no key that waits"),
+                             (base, "If the hub took it, the next call to that hub makes it this Mac's key.")):
+            if named:
+                owner_mcp.HUB_FILE.write_text(named + "\n")
+            threading.Thread(target=drip, daemon=True).start()
+            started = time.monotonic()
+            with patch.dict(os.environ, {"FOUNDERIZER_HUB": ""}), \
+                    patch.object(owner_mcp, "next_step", lambda _what: None), \
+                    patch.object(owner_mcp, "CLAIM_ANSWER_TIME", 1), \
+                    self.assertRaisesRegex(owner_mcp.Refused, "did not give its whole answer in 1 seconds") as said:
+                owner_mcp._claim_post(base, CODE, base)
+            self.assertIn(words, str(said.exception))
+            self.assertLess(time.monotonic() - started, 4)
+            path = owner_mcp.owner_key_file(base)
+            self.assertEqual([p.name for p in path.parent.iterdir()], [path.name + ".pending"])
+
+    def test_two_claims_at_one_time_make_one_claim(self):
+        """**Two claims at one time make one claim** (`claim_lock`; the feedback coordinator's BT9-S1, and the Door
+        area's read of bind-tools round 9, SHOULD 3): while one claim runs, from the check of the keys to the write of
+        the hub file, a second claim_hub of another hub is refused with the lock's words and sends nothing. Here the
+        second claim comes while the first one writes the hub file. Bug: two owner MCP servers on this Mac both pass
+        the check of the keys and both claim, and this Mac becomes the owner of a second hub: with no lock, or with
+        the write of the hub file after the lock."""
+        posted, said, once, real_set = [], [], [], owner_mcp.set_hub
+        tailnet = {"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.2"]},
+                   "Peer": {"nodekey:a": {"TailscaleIPs": ["100.64.0.9"], "Online": True},
+                            "nodekey:b": {"TailscaleIPs": ["100.64.0.10"], "Online": True}}}
+        known = Path(self.tmp.name) / "known_hosts"     # a network step of this server reported both numbers
+        known.write_text("203.0.113.9@100.64.0.9 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXk\n"
+                         "203.0.113.10@100.64.0.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE90aGVyS2V5\n")
+
+        def claim(listener, code, base):
+            posted.append(listener)
+            return owner_mcp.Answer(200, None, b"claimed", {})
+
+        def second():
+            try:
+                owner_mcp.claim_hub({"address": "100.64.0.10", "claim_code": SHOWN})
+                said.append("claimed")
+            except owner_mcp.Refused as refused:
+                said.append(str(refused))
+
+        def set_hub(base):              # the second claim comes while the first one writes the hub file
+            if not once:
+                once.append(base)
+                other = threading.Thread(target=second, daemon=True)
+                other.start()
+                other.join(10)
+            real_set(base)
+        with patch.dict(os.environ, {"FOUNDERIZER_HUB": ""}), patch.object(owner_mcp, "KNOWN_HOSTS", known), \
+                patch.object(owner_mcp, "tailscale_status", lambda: tailnet), \
+                patch.object(owner_mcp, "_claim_post", claim), patch.object(owner_mcp, "set_hub", set_hub), \
+                patch.object(owner_mcp, "call", lambda *a, **k: owner_mcp.Answer(200, {"db": "g1"}, b"{}", {})):
+            owner_mcp.claim_hub({"address": "100.64.0.9", "claim_code": SHOWN})
+        self.assertEqual((posted, owner_mcp.HUB_FILE.read_text().strip()),
+                         (["http://100.64.0.9:8765"], "http://100.64.0.9:8765"))
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("another claim runs on this Mac now", said[0])
+
     def test_a_hub_with_no_key_gets_the_call_again_with_none(self):
         """A hub from before the key refuses a bearer before it does anything, so the second send is the first one
         that the hub acts on: one message, not two."""
@@ -847,7 +1366,10 @@ class Clients(WithKeyFolder):
         with patch.object(owner_mcp, "host_address", lookup):
             owner_mcp.keep_owner_key(by_name, "new-key-" + "c" * 35)
         self.assertEqual(self.file.read_text().strip(), "new-key-" + "c" * 35)
-        self.assertEqual(sorted(p.name for p in self.file.parent.iterdir()), [self.file.name])
+        # One key file, the number's; beside it only its .previous, which keeps the key that it replaced.
+        self.assertEqual(sorted(p.name for p in self.file.parent.iterdir()),
+                         [self.file.name, self.file.name + ".previous"])
+        self.assertEqual(owner_mcp.previous_keys(self.file), [KEY])
         # With no number for the name there is no place: nothing is written, and a claim sends nothing.
         with patch.object(owner_mcp, "host_address", lambda _host: None):
             with self.assertRaises(OSError):
@@ -860,7 +1382,8 @@ class Clients(WithKeyFolder):
         self.assertIn("no numeric address", str(said.exception))
         self.assertEqual(sent, [])
         self.assertEqual(self.file.read_text().strip(), "new-key-" + "c" * 35)
-        self.assertEqual(sorted(p.name for p in self.file.parent.iterdir()), [self.file.name])
+        self.assertEqual(sorted(p.name for p in self.file.parent.iterdir()),      # nothing new written
+                         [self.file.name, self.file.name + ".previous"])
 
     def test_a_call_with_the_key_goes_to_the_hub_s_number_and_never_to_its_name(self):
         """A connection looks a name up by itself, and that second answer can be another host than the first: a name
@@ -1723,8 +2246,10 @@ class Listener(http.server.BaseHTTPRequestHandler):
 class ClaimScript(unittest.TestCase):
     """The line that the installer prints for Terminal, run as it is, with a home folder of this test."""
 
-    def run_script(self, keeps, loses=0, runs=1, path=None, waits=None):
-        """waits: what a file of the key that waits holds before the line runs."""
+    def run_script(self, keeps, loses=0, runs=1, path=None, waits=None, files=None):
+        """waits: what a file of the key that waits holds before the line runs. files: what other files of that hub
+        hold before it runs, by the ending of their name after the key file's ("" for the key file itself); None for
+        a folder; a Path for a link to that path."""
         home = Path(tempfile.mkdtemp(prefix="fleet-claim-home-"))
         self.addCleanup(shutil.rmtree, str(home), True)
         server = http.server.HTTPServer(("127.0.0.1", 0), Listener)
@@ -1736,14 +2261,48 @@ class ClaimScript(unittest.TestCase):
         self.addCleanup(server.shutdown)
         port = server.server_address[1]
         if waits is not None:
-            (home / ".founderizer" / "owner-keys").mkdir(parents=True, mode=0o700)
-            (home / ".founderizer" / "owner-keys" / f"127.0.0.1_{port}.pending").write_text(waits)
+            files = dict(files or {}, **{".pending": waits})
+        for ending, text in (files or {}).items():
+            (home / ".founderizer" / "owner-keys").mkdir(parents=True, mode=0o700, exist_ok=True)
+            place = home / ".founderizer" / "owner-keys" / f"127.0.0.1_{port}{ending}"
+            if text is None:
+                place.mkdir()
+            elif isinstance(text, Path):
+                place.symlink_to(text)
+            else:
+                place.write_text(text)
         env = {"HOME": str(home), "PATH": path or os.environ.get("PATH", ""), "FLEET_CLAIM": SHOWN, "no_proxy": "*",
                "NO_PROXY": "*"}
         for _ in range(runs):
             done = subprocess.run([shutil.which("sh"), "-c", hubsetup.claim_script("127.0.0.1", port)], env=env,
                                   capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         return home, port, server.seen, done
+
+    def test_a_folder_where_the_keys_of_before_go_stops_the_line_before_it_sends(self):
+        """**The installer's claim line stops at a folder where "<key file>.previous" goes, before it writes or sends
+        anything**, as claim_hub and the app's own claim do (the Door area's NIT of bind-tools round 16): the new key
+        could not become this Mac's key there. Bug: the line sends the SHA-256 of a key that this Mac cannot keep, and
+        the hub holds it."""
+        home, port, seen, done = self.run_script(keeps=True, files={"": KEY + "\n", ".previous": None})
+        self.assertEqual(done.returncode, 1)
+        self.assertIn(".previous is a folder, so this Mac cannot keep the key of before", done.stderr)
+        self.assertEqual(seen, {})
+        folder = home / ".founderizer" / "owner-keys"
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), [f"127.0.0.1_{port}", f"127.0.0.1_{port}.previous"])
+
+    def test_a_link_to_a_folder_where_the_keys_of_before_go_does_not_stop_the_line(self):
+        """**A link at "<key file>.previous" is no folder for the claim line, also when it points at a folder**
+        (`[ ! -L ]` beside `[ -d ]`; the Door area's NIT of bind-tools round 17): each program replaces a link there
+        and does not follow it (`a_folder_at`), so the new key can become this Mac's key. Bug: the line follows the
+        link, stops, and this Mac cannot claim its hub again."""
+        elsewhere = Path(tempfile.mkdtemp(prefix="fleet-claim-elsewhere-"))
+        self.addCleanup(shutil.rmtree, str(elsewhere), True)
+        home, port, seen, done = self.run_script(keeps=True, files={"": KEY + "\n", ".previous": elsewhere})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(seen.get("shas", [])), 1)
+        self.assertNotIn("is a folder", done.stderr)
+        self.assertTrue((home / ".founderizer" / "owner-keys" / f"127.0.0.1_{port}.previous").is_symlink())
+        self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_a_claim_whose_answer_was_lost_keeps_its_key_and_the_next_claim_sends_the_same_one(self):
         """The listener holds the SHA-256 of the first call. A second run of the line must not make a new key: the
@@ -1778,6 +2337,27 @@ class ClaimScript(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(seen["shas"], [sha(whole)])                # a whole key that waits goes again
             self.assertEqual((home / ".founderizer" / "owner-keys" / f"127.0.0.1_{port}").read_text().strip(), whole)
+
+    def test_a_second_claim_keeps_the_key_that_works_and_the_new_key_waits(self):
+        """**The installer's claim line keeps this Mac's key on a second claim, and the new key waits beside it**, as
+        owner_mcp.py's claim keeps it (the Door and Vault areas' reads of bind-tools round 13): the app and the owner
+        tools make it the key when the hub takes a call with it, by their rule of the keys of before, and the line
+        itself writes no "<key file>.previous", so a mark of a proven key there stays as it is. Bug: the line writes
+        the new key over the one that works, and a program at the hub's port that took the claim locks the owner's
+        programs out; or it writes the keys of before by another rule than the app's and drops a proven key."""
+        before = "proven " + OTHER_KEY + "\n" + "w" * 43 + "\n"
+        home, port, seen, done = self.run_script(keeps=True, files={"": KEY + "\n", ".previous": before})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        folder = home / ".founderizer" / "owner-keys"
+        new = (folder / f"127.0.0.1_{port}.pending").read_text().strip()
+        self.assertNotEqual(new, KEY)
+        self.assertEqual(seen["shas"], [sha(new)])
+        self.assertEqual(seen["reads"], ["Bearer " + new])                 # the hub took it: the line reads with it
+        place = folder / f"127.0.0.1_{port}"
+        self.assertEqual((place.read_text(), place.with_name(place.name + ".previous").read_text()),
+                         (KEY + "\n", before))
+        self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                         [f"127.0.0.1_{port}", f"127.0.0.1_{port}.pending", f"127.0.0.1_{port}.previous"])
 
     def test_a_mac_that_cannot_make_a_key_sends_nothing(self):
         """With no `base64` the key would be empty: its SHA-256 would be the one of no text, which everybody knows."""

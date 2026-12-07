@@ -6586,7 +6586,9 @@ def claim_script(hub_ip, port):
     environment of that line and goes to curl's standard input, never in an argument and never in a URL. The key
     never leaves this Mac but as the bearer of a call to this hub: it goes to curl through its configuration on
     standard input, never in an argument, and it stays in a file that only this user reads, where Founderizer and
-    the owner's other programs find it (hub.py, owner feature owner_key)."""
+    the owner's other programs find it (hub.py, owner feature owner_key). On a second claim of a hub whose key this
+    Mac holds, the new key waits beside that key (`.pending`), and the app or the owner tools make it the key when the
+    hub takes a call with it, by their rule of the keys of before (owner_mcp.py `previous_after`)."""
     base = f"http://{hub_ip}:{port}"
     return f"""#!/bin/sh
 # Claim a new Founderizer hub for this Mac. The hub printed the line that runs this script; FLEET_CLAIM holds the one-time
@@ -6612,6 +6614,21 @@ case "$key" in *[!A-Za-z0-9_-]*) key= ;; esac
 if command -v shasum >/dev/null 2>&1; then sum=$(printf '%s' "$key" | shasum -a 256); else sum=$(printf '%s' "$key" | sha256sum); fi
 sum=${{sum%% *}}
 [ "${{#key}}" -ge 32 ] && [ "${{#sum}}" -eq 64 ] || {{ echo "Founderizer: this Mac could not make its key for the hub. Nothing was sent, and the code is not used." >&2; exit 1; }}
+# A second claim of a hub whose key this Mac holds keeps that key, and the new key waits beside it, as owner_mcp.py's
+# claim keeps it: the app and the owner tools make it the key when the hub takes a call with it, by their rule of the
+# keys of before (owner_mcp.py previous_after). This line writes no "$file.previous".
+old=
+[ -f "$file" ] && old=$(head -c 257 "$file" | tr -d ' \\t\\r\\n')
+case "$old" in *[!A-Za-z0-9_-]*) old= ;; esac
+[ "${{#old}}" -ge 32 ] && [ "${{#old}}" -le 128 ] || old=
+# A folder where the keys of before go makes the later promotion of the new key fail (a link or a pipe there is
+# replaced): so nothing is written and nothing is sent, as owner_mcp.py's claim_hub refuses it (the Door area's NIT of
+# bind-tools round 16).
+if [ -n "$old" ] && [ -d "$file.previous" ] && [ ! -L "$file.previous" ]; then
+    said="Founderizer: $file.previous is a folder, so this Mac cannot keep the key of before of this hub."
+    echo "$said Nothing was sent, and the code is not used. Remove that folder, then run this line again." >&2
+    exit 1
+fi
 printf '%s\\n' "$key" > "$file.pending"
 said="$folder/.claim.$$"
 trap 'rm -f "$said"' EXIT
@@ -6621,7 +6638,8 @@ printf '%s' "$code" | curl -fsS -m 20 -D "$said" -X POST -H "{OWNER_KEY_HEADER}:
 }}
 unset code
 if grep -qi '^{OWNER_KEY_KEPT}: kept' "$said"; then
-    mv -f "$file.pending" "$file"
+    # a first claim: the key is this Mac's key; a second one: it waits beside the key that works
+    [ -n "$old" ] && [ "$old" != "$key" ] || mv -f "$file.pending" "$file"
 else
     rm -f "$file.pending"
     key=
