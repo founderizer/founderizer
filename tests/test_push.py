@@ -150,11 +150,6 @@ class Seal(unittest.TestCase):
 class Token(PushCase):
     """POST /ui/owner/devices/<device>/push: the phone's own token and seal key, from the phone itself."""
 
-    def test_the_feature_is_announced(self):
-        features = self.call("/ui/state")[1]["ui_features"]
-        self.assertIn("push", features)
-        self.assertIn("sealed_push", features)
-
     def test_the_phone_gives_its_token_and_the_device_list_says_so(self):
         key = self.enrolled()
         status, got = self.give(key)
@@ -1123,7 +1118,6 @@ class Badge(PushCase):
         hub.PING_WAKE.clear()
         self.raise_item()
         self.assertTrue(hub.PING_WAKE.is_set())
-
 
 
 class MemberRoute(PushCase):

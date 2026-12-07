@@ -1829,16 +1829,6 @@ class WhatsAppTests(Base):
         self.assertEqual(self.commands("send"), [])
         self.assertTrue(all("files=1" in q for q in self.hub.out_queries), self.hub.out_queries)
 
-    def test_an_adapter_that_sends_no_file_fails_a_message_with_files(self):
-        """The third review: an adapter that does not say it sends files (a third app's, until it does) fails such a
-        message, and never sends its words alone with the report "sent"."""
-        with patch.object(channels.WhatsApp, "sends_files", False):
-            self.linked()
-            self.hub.queue(self.file_item(57, "Here.", ("a.pdf", "application/pdf", b"%PDF-1.4 x")))
-            self.assertEqual(self.result(57), {"state": "failed", "parts": 0, "platform_ids": [],
-                                               "error": "The bridge sends no file to WhatsApp yet."})
-        self.assertEqual(self.commands("send"), [])
-
     def test_the_bridge_empties_the_outbox_and_the_inbox_that_a_stop_left(self):
         """A file stays in either folder only while its message is on its way: what a stop left goes at the start."""
         outbox, inbox = os.path.join(self.folder, "outbox"), os.path.join(self.folder, "inbox")

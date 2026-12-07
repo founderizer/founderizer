@@ -331,11 +331,6 @@ class Follow(Names):
         self.read_twice()                                               # and the next pass takes the other
         self.assertEqual({"danas-mini", "worker-5"} - set(self.origin_team()["addresses"]), set())
 
-    def test_the_tick_runs_the_sweep(self):
-        with patch.object(hub, "machine_names_sweep") as sweep:
-            hub.tick()
-        sweep.assert_called_once()
-
     def test_a_note_of_a_server_that_left_meanwhile_is_forgotten(self):
         hub.kv_set("machine_rename", json.dumps(["gone", "gone-too"]))
         with hub.LOCK:

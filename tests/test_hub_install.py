@@ -1675,20 +1675,12 @@ class AgentUsers(unittest.TestCase):
             self.assertNotRegex(text, r"useradd --create-home[^\n]*fleet-",
                                 f"{script.name} makes an agent's user itself instead of through the one command")
 
-    def test_the_agents_session_runs_as_that_user_and_product_md_says_so(self):
+    def test_the_agents_session_runs_as_that_user(self):
         """From 17 October 2026 the service moves with the user: each agent's session runs as `fleet-<agent>`, so
-        its runtime credential and its vault token are in a home no other agent can open. PRODUCT.md P2 and 4.1
-        carry the decision."""
+        its runtime credential and its vault token are in a home no other agent can open. (PRODUCT.md P2 and 4.1
+        carried the decision; the file left the repository on 7 December 2026, so its half of this test went too.)"""
         self.assertIn("each agent of this machine, under its own OS user", SCRIPT.read_text())
         self.assertNotIn("leave every service as it is", SCRIPT.read_text())
-        if not (KIT / "PRODUCT.md").is_file():
-            self.skipTest("PRODUCT.md is not in a published copy")     # the installer's half has run
-        product = (KIT / "PRODUCT.md").read_text()
-        p2 = product.split("**P2 —")[1].split("**P3 —")[0]
-        self.assertIn("one OS user for each agent", p2)
-        self.assertIn("hub.sh", p2)
-        self.assertIn("join.sh", p2)
-        self.assertIn("every agent's session runs as `fleet-<agent>`", p2)
         self.assertIn("mode 700", hubsetup.agent_users.__doc__ or "")
 
     def test_an_agent_name_that_would_not_fit_is_refused(self):

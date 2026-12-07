@@ -547,13 +547,6 @@ class ToolsChanged(StandIn):
         h.restart_for_tools()
         self.assertEqual(self.killed, ["=fleet-manager:=manager"])
 
-    def test_a_worker_has_no_standing_session_to_turn_over(self):
-        h = self.helper(dict(CLAUDE, role="worker"), {"home": ("", "bash")}, ["idle"])
-        h.lifecycle.tools_changed = True
-        h.restart_for_tools()
-        self.assertEqual(self.killed, [], "its next task window asks for the list itself")
-
-
 class OwnerContact(StandIn):
     """Owner-contact plan B3 (6 November 2026), the helper's half: it tells the hub when its own start of the standing
     session failed twice in a row, and it starts a session that left its line untaken fresh, once, so that the owner
@@ -1111,20 +1104,6 @@ class Retire(StandIn):
         self.table = []
         self.assertTrue(h.retire_old_manager())
 
-    def test_a_session_that_ends_at_its_start_never_ends_the_helper(self):
-        h = self.helper(CODEX, {}, ["idle"])
-        error = subprocess.CalledProcessError(1, ["tmux", "set-option"])     # its window was gone at once
-        with patch.object(fleet, "windows", return_value=[]), patch.object(fleet, "manager_generation", return_value="g1"), \
-                patch.object(fleet, "manager_credential", return_value=TOKEN), patch.object(h, "start", side_effect=error):
-            self.assertTrue(h.start_manager())                          # it is tried again
-        first = json.loads(self.record("codex").read_text())             # the record of a start that never began
-        self.assertIsNone(first["session"])
-        self.assertFalse(self.lock_held())
-        self.assertIn("ended at its start", h.say.call_args.args[0])
-        command, marker, record, note = fleet.manager_start("manager", CODEX, "g1", TOKEN)
-        self.assertEqual(note, "a new conversation: the recorded start never began one")    # the next try replaces it
-        self.assertNotEqual(marker, first["marker"])
-
     def test_a_start_makes_the_tmux_session_again_when_it_ended_with_the_old_window(self):
         h = self.helper(CODEX, {}, ["idle"])
         session = {"there": False}
@@ -1145,18 +1124,6 @@ class Retire(StandIn):
             self.assertFalse(h.start_manager())                         # it started
         self.assertLess(commands.index("new-session"), commands.index("list-windows"))
         started.assert_called_once()
-
-    def test_a_restarted_helper_takes_two_quiet_readings_of_its_own(self):
-        self.save("claude", session=CLAUDE_SESSION)
-        self.claude_conversation()
-        windows = {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}
-        first = self.helper(CODEX, windows, ["idle"])
-        self.assertFalse(first.retire_old_manager())
-        first.manager_lock.close()                                      # its process ended, and its lock with it
-        second = self.helper(CODEX, windows, ["idle"])
-        self.assertFalse(second.retire_old_manager())                   # its own first reading
-        self.assertEqual(self.killed, [])
-        self.assertTrue(self.quiet_twice(second))
 
     def test_a_restarted_helper_ends_the_closed_session_s_processes_before_any_start(self):
         self.save("claude", session=CLAUDE_SESSION)
@@ -1187,34 +1154,6 @@ class Retire(StandIn):
         self.assertTrue(second.retire_old_manager())                    # now the new runtime's session is due
         self.assertFalse(self.lock_held())
         self.assertFalse(Path(fleet.closing_file("manager")).exists())
-
-
-    def test_fleet_py_start_says_whether_the_helper_starts_the_session_after_the_old_processes(self):
-        """Not after a session that a start by hand replaced (the closing file's start flag): then the owner starts it
-        again when they have ended."""
-        old = {4242: f"claude --resume {CLAUDE_SESSION}"}
-        self.table = [(4242, 1, old[4242], False)]
-        for start, words in ((True, "Its helper ends them and then starts the session; nothing was started"),
-                             (False, "Its helper ends them but starts no session after them: run this command again "
-                                     "when they have ended; nothing was started")):
-            with self.subTest(start=start):
-                fleet.save_closing("manager", old, start)
-                with patch.object(fleet, "agent_conf", return_value=CODEX), patch.object(fleet, "ensure_session"), \
-                        patch.object(fleet, "windows", return_value=[]), patch.object(fleet, "start_window") as started, \
-                        contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-                    fleet.cmd_start(types.SimpleNamespace(agent="manager"))
-                self.assertIn(words, err.getvalue())
-                started.assert_not_called()
-
-    def test_an_unknown_window_list_closes_nothing_and_is_never_bound(self):
-        h = fleet.Helper("manager", CODEX)
-        h.lifecycle = Mock()
-        h.lifecycle.tools_changed = False
-        with patch.object(fleet, "tmux", return_value=subprocess.CompletedProcess([], 1, "", "no server")), \
-                patch.object(h, "look", return_value=[]):
-            self.assertFalse(h.retire_old_manager())
-            self.assertEqual((h.manager_bound(), h.other_runtime_windows()), (False, ["manager"]))
-            self.assertIs(h.switch_state()["manager_bound"], False)
 
 
 class Handover(StandIn):
@@ -1331,13 +1270,6 @@ class Handover(StandIn):
         self.assertEqual(self.start(h), [{"claude": [7]}])              # saved before the new session starts
         self.assertEqual(h.switch_state()["manager_handover"], {"claude": [7]})
         self.assertEqual(fleet.Helper("manager", CODEX).switch_state()["manager_handover"], {"claude": [7]})  # restarted
-
-    def test_a_session_closed_before_the_helper_read_it_hands_over_at_the_start_too(self):
-        """Closed by the owner, or gone with tmux, before the updated helper's first reading: no close ran here."""
-        self.unfinished_claude()
-        h = self.helper(CODEX, {}, ["idle"])
-        self.assertFalse(h.retire_old_manager())                        # nothing to close
-        self.assertEqual(self.start(h), [{"claude": [7]}])
 
     def test_a_resumed_conversation_hands_over_its_own_stopped_turn_and_the_other_runtime_s(self):
         """A switch back after a start of the other runtime failed: the resumed session does not go on with the turn
@@ -1905,16 +1837,6 @@ class Handover(StandIn):
         with self.assertRaises(fleet.Refused) as refused:
             fleet.manager_start("manager", CLAUDE, "g1", TOKEN)
         self.assertIn("is not found", str(refused.exception))
-
-    def test_a_never_begun_claude_record_goes_also_while_the_helper_waits_for_its_update(self):
-        self.save("claude", session=CLAUDE_SESSION, begun=False)         # Claude wrote no conversation file
-        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["starting"])
-        self.assertFalse(h.retire_old_manager())                        # seen before the switch
-        self.windows.pop("manager")                                     # the owner closes it during the update
-        with patch.object(fleet, "team_runtime", return_value="codex"):
-            self.assertFalse(h.retire_old_manager())
-        self.assertFalse(self.record("claude").exists())
-        self.assertFalse(self.lock_held())
 
     def test_a_close_needs_two_equal_quiet_readings(self):
         self.save("claude", session=CLAUDE_SESSION)

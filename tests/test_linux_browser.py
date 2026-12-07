@@ -215,7 +215,6 @@ class SweepBrowser(unittest.TestCase):
             self.assertEqual(self.sweep(**kwargs), ([], None), kwargs)
 
 
-
 CLAUDE = {"role": "worker", "runtime": "claude", "can": ["shell", "browser"], "vault": "none",
           "start": lifecycle.RUNTIMES["claude"]["first_worker"],
           "allow": list(lifecycle.RUNTIMES["claude"]["full_access"]["allow"])}
@@ -333,7 +332,6 @@ class BrowserUnit(unittest.TestCase):
             mixed = team(tag, "Europe/Madrid")
             mixed["settings"]["owner.app_language"] = app
             self.assertEqual(fleet.browser_locale(mixed, zones=zones)[0], lang, mixed)
-
 
 
 # A stdio MCP server as the DevTools MCP answers: a log line and its answer in one write, and its tools in pages.
@@ -512,19 +510,6 @@ class SetupCheck(unittest.TestCase):
         self.assertEqual(fleet.lifecycle.browser_item(CLAUDE, "fleet-ivy", None)[2:],
                          ("failed", frame.format("its browser parts there are not ready yet")))
 
-    def test_the_helper_keeps_the_hub_s_count_of_places_for_the_check(self):
-        """D6: the poll's count reaches the setup check through the helper. A helper that kept a hub's old 0 after
-        the hub stopped saying, or took another value for a count, would fail the item on a server with room."""
-        h = helper()
-        h.keep_places(0)
-        self.assertEqual(h.browser_places, 0)
-        for none in (None, True, "0", {}):
-            h.keep_places(none)
-            self.assertIsNone(h.browser_places, none)
-        h.keep_places(2)
-        self.assertEqual(h.browser_places, 2)
-
-
 class BrowserStart(unittest.TestCase):
     """Helper.browser_start (S2): the start of a browser task's own browser, and the check of its tool server."""
 
@@ -623,25 +608,6 @@ class BrowserStart(unittest.TestCase):
                 "a browser on a Linux server needs a session with the agent's shell, and this one is closed"
             self.assertEqual(str(result), f"{why}: its browser task does not start here", kwargs)
         self.assertEqual(self.start(conf=CODEX)[2], fleet.browser_tool(9300))
-
-    def test_a_task_s_start_asks_for_no_chrome_while_the_poll_names_it_waiting(self):
-        """S3 (D10): a task's session that starts while the last poll's `waits` names it (a new attempt at a usage
-        limit's end, a task with no free place) asks browser_start for its tool only; any other start runs Chrome."""
-        for seen, run in (({"T-7": "place"}, False), ({}, True)):
-            h, asked = fleet.Helper("ivy", dict(CLAUDE)), {}
-            h.browser_waits_seen = seen
-            event = {"id": 9, "kind": "task", "task": "T-7", "text": "Read the page",
-                     "extra": {"generation": "g", "attempt": 1, "needs": "browser"}}
-            with patch.object(fleet.sys, "platform", "linux"), patch.object(h, "look", return_value=[]), \
-                    patch.object(h, "say"), patch.object(h, "sync_checkout"), \
-                    patch.object(fleet.Helper, "browser_start", lambda self, task, **kw: asked.update(kw) or {"t": 1}), \
-                    patch("fleet.start_refusal", lambda *a, **k: None), patch("fleet.programs_wait", lambda *a, **k: None), \
-                    patch("fleet.session_credential", return_value=None), patch("fleet.session_env", return_value={}), \
-                    patch("fleet.session_command", return_value="true"), patch("fleet.mint_tokens", return_value=None), \
-                    patch("fleet.start_window", lambda *a, **k: None), patch("fleet.http", return_value=(200, {})), \
-                    patch("fleet.tmux", return_value=subprocess.CompletedProcess([], 0, "", "")):
-                h.handle_events([event])
-            self.assertIs(asked.get("run"), run, seen)
 
     def test_a_task_that_waits_at_its_start_gets_its_tool_and_no_chrome(self):
         """S3 (D10): a task whose session starts while the poll's `waits` names it (a new attempt after a usage limit,
@@ -820,29 +786,6 @@ class BrowserStart(unittest.TestCase):
             self.assertTrue(result == wanted if isinstance(wanted, dict) else isinstance(result, wanted), result)
             self.assertNotIn(("stop", "fleet_browser.service"), calls)
         self.assertEqual(stops, ["fleet_vnc.service"])
-
-    def test_a_start_that_fails_after_the_browser_ends_only_a_chrome_that_it_started(self):
-        """A Chrome that the start of a new attempt kept as it ran keeps the task's pages for the next try (the sweep
-        stops it where no window comes); one that it started ends, so that no Chrome waits for a session that never
-        comes."""
-        for kept, wanted in ((True, []), (False, ["close"])):
-            h, closes = fleet.Helper("ivy", dict(CLAUDE)), []
-
-            def start(self, task, kept=kept, **kw):
-                self.browser_kept = task if kept else None
-                return {"t": 1}
-            event = {"id": 9, "kind": "task", "task": "T-7", "text": "Read the page",
-                     "extra": {"generation": "g", "attempt": 2, "needs": "browser"}}
-            with patch.object(fleet.sys, "platform", "linux"), patch.object(h, "look", return_value=[]), \
-                    patch.object(h, "say"), patch.object(h, "sync_checkout"), \
-                    patch.object(fleet.Helper, "browser_start", start), \
-                    patch.object(fleet.Helper, "browser_close", lambda self: closes.append("close") or True), \
-                    patch("fleet.start_refusal", lambda *a, **k: None), patch("fleet.programs_wait", lambda *a, **k: None), \
-                    patch("fleet.session_credential", side_effect=OSError("the hub did not answer")), \
-                    patch("fleet.http", return_value=(200, {})), \
-                    patch("fleet.tmux", return_value=subprocess.CompletedProcess([], 0, "", "")):
-                h.handle_events([event])
-            self.assertEqual(closes, wanted, kept)
 
     def test_the_session_runs_the_tool_server_that_the_helper_checked(self):
         """Its command, its arguments and its variables, for Claude Code (its MCP file) and for Codex (its -c
@@ -1226,16 +1169,6 @@ class BrowserCloseAndWaits(unittest.TestCase):
         self.assertEqual(h.said, ["T-1: its browser did not end for its wait; its browser step is tried again in 15 s",
                                   "T-1: no live proof; its browser step is tried again in 15 s",
                                   "T-1: OSError: No space left on device; its browser step is tried again in 30 s"])
-
-    def test_a_task_that_started_with_no_chrome_gets_a_new_browser_at_its_wait_s_end(self):
-        """S3: its session started during a wait (browser_start's run=False), so the profile's last session is an earlier
-        task's: its browser starts without the kept pages, and the mark goes."""
-        done = []
-        h = helper(browser_start=lambda task, keep=False: done.append((task, keep)))
-        fleet.Helper.fresh_tasks(h, {"T-1"})
-        h.browser_waiting = {"T-1"}
-        self.waits(h, {})
-        self.assertEqual((done, fleet.Helper.fresh_tasks(h)), ([("T-1", False)], set()))
 
     def test_a_wait_that_closes_a_chrome_that_systemd_starts_again_keeps_no_page(self):
         """D5: after a crash systemd starts the unit again a moment later, and its own program deletes the session

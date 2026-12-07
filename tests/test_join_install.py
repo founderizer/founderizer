@@ -498,7 +498,10 @@ class PatchPolicy(unittest.TestCase):
         self.assertIn("only Ubuntu takes the fleet patch policy", said)
         body = shell_function(SCRIPT, "linux")
         self.assertLess(body.index('server.py" join'), body.index("    hub_time\n"))
-        self.assertLess(body.index("    hub_time\n"), body.index("    updates\n"))
+        self.assertLess(body.index("    hub_time\n"),
+                        body.index('    [ "${FLEET_UPDATES_BACKGROUND:-}" = 1 ] || updates\n'))
+        self.assertLess(body.index("    hub_time\n"),
+                        body.index('    [ "${FLEET_UPDATES_BACKGROUND:-}" != 1 ] || updates\n'))
         self.assertIn('"/home/$WORKER/.fleet/server.json"', shell_function(SCRIPT, "hub_time"))
 
     def test_a_debian_join_with_a_time_from_the_hub_goes_on_without_the_policy(self):

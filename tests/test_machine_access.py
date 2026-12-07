@@ -262,9 +262,5 @@ class MachineAccess(OwnerAPI):
         self.assertNotIn("no_ssh", self.readiness("vps")["add_agent"]["missing"])
         self.assertEqual(self.row("vps")["access"]["ssh"], {"user": "root", "port": 22, "available": True})
 
-    def test_the_hub_announces_the_feature(self):
-        self.assertIn("machine_access", self.request("/ui/state")[1]["ui_features"])
-
-
 if __name__ == "__main__":
     unittest.main()

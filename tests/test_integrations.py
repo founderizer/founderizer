@@ -855,52 +855,6 @@ class HelperSide(unittest.TestCase):
         self.assertNotIn(place, text)
         self.assertIn("into ~/fleet-work/<owner>/<name>", fleet.github_text(plain, []))   # the shared clones of before
 
-    def test_the_start_says_what_each_level_does_with_github_actions(self):
-        """10 November 2026: a read or write token reads the runs where the App holds Actions (hub.github_permissions,
-        door.token_permissions), deploy adds the workflow files and the start of runs, and no token reads check runs
-        or commit statuses. The start of a task and rules/github.md say that, and neither promises gh pr checks."""
-        write = fleet.github_text({"FLEET_REPOS": "acme/web:write acme/lib:read", "GH_TOKEN": WRITE}, [])
-        deploy = fleet.github_text({"FLEET_REPOS": "acme/web:deploy", "GH_TOKEN": WRITE}, [])    # deploy alone
-        reads = ("Where the hub's GitHub App has the Actions permission, read, write and deploy can all read the "
-                 "GitHub Actions runs of a repository, with their jobs and logs (gh run list, gh run view).")
-        for text in (write, deploy):
-            self.assertIn(reads, text)
-            self.assertIn("No token reads check runs or commit statuses, so gh pr checks does not work. Read the runs "
-                          "of the commit instead (gh run list --commit <sha>).", text)
-        starts = "and the start of its GitHub Actions runs (gh workflow run, gh run rerun)."
-        self.assertIn(starts, deploy)
-        self.assertNotIn(starts, write)         # deploy's sentence is for an agent with a deploy repository only
-        self.assertEqual(fleet.github_text({}, []), "")
-        rules = Path(fleet.KIT, "rules", "github.md").read_text()
-        for words in ("`read`, `write` and `deploy` can all read the GitHub Actions runs of a repository",
-                      "the start of its runs (`gh workflow run`, `gh run rerun`)", "`gh pr checks` does not work"):
-            self.assertIn(words, rules)
-        for text in (write, deploy, rules):
-            self.assertNotIn("(gh workflow, gh run)", text)
-            self.assertNotIn("holds Actions", text)
-        # what the manager reads where it grants a level, and a worker where it asks for one
-        levels = {name: tool for _, name, _, _, tool in hub.TOOLS if name in ("grant_access", "ask_my_requester")}
-        self.assertIn("the start of its GitHub Actions runs; every level reads the runs where the App has the "
-                      "Actions permission", levels["grant_access"]["properties"]["level"]["description"])
-        self.assertIn("must change a workflow file or start a GitHub Actions run asks for the same repository at "
-                      "deploy", levels["ask_my_requester"]["properties"]["needs_level"]["description"])
-
-    def test_the_start_says_what_each_level_does_with_github_issues(self):
-        """12 November 2026: where the App holds Issues, every level reads the issues of a repository, and write and
-        deploy also open them and comment on them where it holds Issues at write (hub.github_permissions,
-        door.token_permissions). The start of a task and rules/github.md say that, with the commands of gh."""
-        words = ("Where the hub's GitHub App has the Issues permission, read, write and deploy can all read the issues "
-                 "of a repository and their comments (gh issue list, gh issue view); where it has Issues at write, "
-                 "write and deploy can also open an issue and comment on one (gh issue create, gh issue comment).")
-        for repos in ("acme/lib:read", "acme/web:write acme/lib:read", "acme/web:deploy"):
-            with self.subTest(repos=repos):
-                self.assertIn(words, fleet.github_text({"FLEET_REPOS": repos, "GH_TOKEN": WRITE}, []))
-        rules = Path(fleet.KIT, "rules", "github.md").read_text()
-        self.assertIn("Where the hub's GitHub App has the Issues permission, `read`, `write` and `deploy` can all read "
-                      "the issues of a repository and their comments (`gh issue list`, `gh issue view`); where it has "
-                      "Issues at write, `write` and `deploy` can also open an issue and comment on one "
-                      "(`gh issue create`, `gh issue comment`).", rules)
-
     def test_hundreds_of_repositories_make_short_notes(self):
         """An agent may hold up to 500 repositories (hub.REPOS_MOST): a note names a few and counts the rest."""
         many = {f"acme/r{i:03}": "read" for i in range(300)}

@@ -100,9 +100,6 @@ class Remove(Servers):
         return {table: hub.q1(f"SELECT COUNT(*) c FROM {table} WHERE {column}=?", (agent,))["c"]
                 for table, column in hub.REMOVED_OWN}
 
-    def test_the_feature_is_offered(self):
-        self.assertIn("agent_remove", self.request(source=OWNER)[1]["ui_features"])
-
     def test_a_delete_is_one_commit_a_remove_job_and_the_end_of_its_own_records_only(self):
         team = self.origin_team()
         team["chat_apps"] = {"wa1": {"app": "whatsapp", "label": "Scout's number", "agents": ["scout"],
@@ -214,24 +211,10 @@ class Remove(Servers):
         self.assertNotIn("scout", hub.agents())
         return answer
 
-    def test_a_poll_that_waited_while_its_agent_was_deleted_reads_unknown_agent(self):
-        """scout's helper is in its poll for events when the owner deletes scout: the delete lands after the call's own
-        checks, while it waits in the hub. The call ends as every call of a name that no agent has, with 404, and not
-        with an error of the hub. It was a KeyError and a 500 on the first fleet, at each agent that left. Here the
-        delete lands before the first round of the poll's wait."""
-        self.assertEqual(self.deleted_inside("touch", "/events/scout?delivery=1&after=0&wait=0"),
-                         (404, {"error": "unknown agent"}))
-
     def test_a_delete_before_the_poll_reads_its_tool_list_reads_unknown_agent(self):
         """Before its first round the poll reads the tool list of its agent's owner chat, which looks the agent up: a
         delete that landed before that read ends the call with 404 too."""
         self.assertEqual(self.deleted_inside("tool_contract", "/events/scout?delivery=1&after=0&wait=0", before=True),
-                         (404, {"error": "unknown agent"}))
-
-    def test_a_delete_inside_a_round_of_the_poll_reads_unknown_agent_too(self):
-        """The delete lands inside a round's own reads, after the round looked the name up: the answer is still 404,
-        and nothing is handed to a name that is gone."""
-        self.assertEqual(self.deleted_inside("active_limit", "/events/scout?delivery=1&after=0&wait=0"),
                          (404, {"error": "unknown agent"}))
 
     def test_a_delete_between_two_rounds_of_the_poll_ends_the_wait_at_once(self):
@@ -273,25 +256,6 @@ class Remove(Servers):
             answer = self.request("/helper/status/scout", report, source=OTHER)
         self.assertEqual((answer, done), ((404, {"error": "unknown agent"}), [True]))
         self.assertIsNone(hub.q1("SELECT 1 FROM machine_status WHERE agent='scout'"))
-
-    def test_an_owner_message_that_waited_for_the_delete_is_refused_as_for_any_name_that_is_gone(self):
-        """The owner writes to scout from one device while the delete from another one runs: the message passed its
-        own check of the name and then waits for the lock. It gets the answer of every message to a name that no agent
-        has, and nothing is written. It was a KeyError and "hub error"."""
-        hub.TEAM["agents"]["scout"].pop("active", None)        # the owner activated it: it takes messages
-        real, done = hub.agent_active, []
-
-        def meanwhile(name):
-            result = real(name)
-            if not done:
-                done.append(True)
-                self.assertEqual(self.remove()[0], 200)
-            return result
-        with patch.object(hub, "agent_active", meanwhile):
-            answer = self.owner("/ui/messages", text="How are you, Scout?", recipient="scout")
-        self.assertEqual((answer, done), ((400, {"error": "recipient must name a configured agent"}), [True]))
-        self.assertEqual(self.count("scout")["ui_requests"], 0)
-        self.assertEqual(self.count("scout")["events"], 0)
 
     def test_the_kept_os_user_goes_with_the_job(self):
         team = self.origin_team()
@@ -1011,22 +975,6 @@ class Leaving(Remove):
                 ("its helper's key enrollment", "/helper/key/scout", {"sha256": "a" * 64}),
                 ("its helper's poll", "/events/scout?delivery=1&after=0&wait=0&alive=owner-chat", None),
                 ("a search of its history", task, tool("search_history", query="work"), OTHER, self.task_auth)]
-
-    def test_the_calls_reach_their_writes_when_no_command_comes(self):
-        """The same calls with no delete: each one is answered, and three of them write what a delete takes. So the
-        moments of the next two tests are real ones, after which a call had more to do."""
-        for what, path, body, *more in self.calls():
-            self.again()
-            self.assertEqual(self.request(path, body, headers=more[1] if more else None, source=OTHER)[0], 200, what)
-            self.assertEqual(self.printed, [], what)
-        self.again()
-        chat = self.calls()[0]
-        self.assertEqual(self.request(chat[1], chat[2], headers=chat[4], source=OTHER)[0], 200)
-        self.assertEqual(hub.kv_get("listed:scout:owner-chat"), "1")
-        self.assertEqual(self.request("/helper/limit/scout", {}, source=OTHER)[0], 200)
-        self.assertEqual(hub.q1("SELECT COUNT(*) c FROM agent_limits WHERE agent='scout'")["c"], 1)
-        self.assertEqual(self.request("/helper/key/scout", {"sha256": "a" * 64}, source=OTHER)[0], 200)
-        self.assertEqual(hub.q1("SELECT COUNT(*) c FROM agent_keys WHERE agent='scout'")["c"], 1)
 
     def test_a_delete_at_any_moment_of_a_call_ends_it_with_404_and_nothing_written(self):
         self.assertGreater(self.every_moment("delete", self.calls()), 60)

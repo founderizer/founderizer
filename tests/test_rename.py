@@ -138,9 +138,6 @@ class Rename(Servers):
         hub._revision_cache.update(at=0.0, value=None)
         hub.TEAM = team
 
-    def test_the_feature_is_offered(self):
-        self.assertIn("agent_rename", self.request(source=OWNER)[1]["ui_features"])
-
     def test_a_rename_moves_the_entry_every_reference_and_the_profile_in_one_commit(self):
         team = self.origin_team()
         team["agents"]["scout"]["role"] = "lead"                     # it leads vps, and it has a WhatsApp number

@@ -1718,8 +1718,8 @@ def look_mounts():
     out = {}
     for line in read("/proc/self/mounts").splitlines():
         parts = line.split(" ")
-        if len(parts) >= 3 and parts[1].startswith("/"):
-            out[parts[1].replace("\\040", " ")] = parts[2]
+        if len(parts) >= 3 and parts[1].startswith("/"):    # the table writes a space, a tab, a new line and \ as \ooo
+            out[re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[1])] = parts[2]
     return out
 
 
@@ -2537,6 +2537,9 @@ FUSE_SKIP_MOUNT_TOP = frozenset((
     "proc", "sys", "dev", "run", "bin", "sbin", "lib", "lib32", "lib64", "libx32", "usr", "boot", "snap",
     "lost+found", "tmp",
 ))
+# Inside a root, but each user's room for files of its own: the projection shows an empty folder, so that no file
+# that another process of this host keeps there is read through the root /var (the box's own /var/tmp is private).
+LOOK_FUSE_EMPTY = ("/var/tmp",)
 _FUSE_SEQ = itertools.count(1)
 
 
@@ -2589,6 +2592,7 @@ class LookFuse:
             | {r[:i] for r in self.roots for i, c in enumerate(r) if c == "/" and i}
             | {"/"}
         )
+        self.root_prefixes = tuple(r + "/" for r in self.roots)
         self.path_by_node = {1: "/"}
         self.node_by_path = {"/": 1}
         self.refcounts = {1: 1}
@@ -2703,8 +2707,31 @@ class LookFuse:
             return not any(path == ns or path.startswith(ns + "/") for ns in LOOK_NOT_SKIPPED)
         return False
 
+    def _inside(self, path):
+        """A root, a path under a root, or a folder above a root (only the way down to it): the projection's
+        whole view, at each lookup, listing and open. No other path of this host, as /proc, /tmp or /run, is in
+        this file system's mount at all, not only in the box's binds of the roots."""
+        return path in self.root_set or path.startswith(self.root_prefixes)
+
+    def _under_root(self, path):
+        return path.startswith(self.root_prefixes)
+
+    def _pseudo_mount(self, path):
+        """The path or a folder above it is a mount, inside the projection, of a file system that is no file on a
+        disk (LOOK_PSEUDO), as a chroot's /proc under /var: the walk enters none (LOOK_NOT_SKIPPED aside)."""
+        for i in range(1, len(path) + 1):
+            if i == len(path) or path[i] == "/":
+                at = path[:i]
+                if self.mounts.get(at, "") in LOOK_PSEUDO and at not in LOOK_NOT_SKIPPED and self._inside(at):
+                    return True
+        return False
+
     def _dynamic_dir_hidden(self, folder):
-        if folder == "/" or self._in_skipped(folder):
+        if folder == "/":
+            return False
+        if self.mounts.get(folder, "") in LOOK_PSEUDO and folder not in LOOK_NOT_SKIPPED and self._inside(folder):
+            return True                 # also where the walk searches no names (LOOK_UNSEARCHED)
+        if self._in_skipped(folder):
             return False
         cached = self.dir_cache.get(folder)
         if cached is not None:
@@ -2785,6 +2812,12 @@ class LookFuse:
                 return "DIR", os.lstat(P("/"))
             except OSError:
                 return "EMPTY_DIR", None
+        if not self._inside(path):
+            return "ENOENT", None
+        if path in LOOK_FUSE_EMPTY:
+            return "EMPTY_DIR", None
+        if any(path.startswith(e + "/") for e in LOOK_FUSE_EMPTY):
+            return "ENOENT", None
         if path == LOOK_RUN or path.startswith(LOOK_RUN + "/"):
             return "ENOENT", None
         if self.docker and (path == self.docker or path.startswith(self.docker + "/")):
@@ -2812,6 +2845,8 @@ class LookFuse:
             return "EMPTY_FILE", None
         if self.fuse_dev is not None and st.st_dev == self.fuse_dev:
             return "ENOENT", None
+        if self.mounts.get(path, "") in LOOK_PSEUDO and path not in LOOK_NOT_SKIPPED:
+            return ("EMPTY_DIR" if stat.S_ISDIR(st.st_mode) else "EMPTY_FILE"), None
         if path in self.hidden_set:
             if stat.S_ISREG(st.st_mode):
                 self._add_hidden_inode((st.st_dev, st.st_ino))
@@ -3016,6 +3051,8 @@ class LookFuse:
                 return -errno.EISDIR, b""
             if kind != "REG":
                 return 0, self._alloc_handle(("buf", b""), open_flags=1)
+            if not self._under_root(path) or self._pseudo_mount(path):
+                return -errno.ENOENT, b""       # a second wall behind _classify: no host file outside the roots
             open_flags_os = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
             fd = _open_nofollow(path, open_flags_os)
             try:
@@ -3123,8 +3160,11 @@ class LookFuse:
                 except OSError:
                     entries = []
                 if entries is not None:
+                    whole = path in self.roots or self._under_root(path)
                     for ename, is_lnk, is_dir in entries:
                         cpath = ("/" + ename) if path == "/" else (path + "/" + ename)
+                        if not whole and cpath not in self.root_set:
+                            continue
                         if cpath == LOOK_RUN or cpath.startswith(LOOK_RUN + "/"):
                             continue
                         if is_lnk:
@@ -3465,6 +3505,13 @@ r '{link}' a-secret-symlink
 r '{hard}' a-secret-hardlink
 r /etc/shadow shadow
 r /run/ops-root-locks/host.lock the-host-lock
+for f in /run/ops-root-look/mnt-*/fs/proc/kcore; do r "$f" the-host-s-memory; done
+for d in /run/ops-root-look/mnt-*/fs/proc /run/ops-root-look/mnt-*/fs/tmp /run/ops-root-look/mnt-*/fs/run; do
+    if [ -e "$d" ]; then echo "FAULT read a-folder-outside-the-roots"; fi
+done
+for d in /run/ops-root-look/mnt-*/fs/var/tmp /var/tmp; do
+    if [ -n "$(ls -A "$d" 2>/dev/null | head -c 1)" ]; then echo "FAULT read the-host-s-var-tmp"; fi
+done
 if [ "${LOOK_FUSE:-}" = 1 ]; then
     case "$(cat '{scrub}' 2>/dev/null)" in
         *"[REDACTED BY OPS-ROOT]"*) ;;

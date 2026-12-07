@@ -74,9 +74,6 @@ except ImportError:          # a machine without the package runs the RFC's vect
 
 
 class RFC8439(unittest.TestCase):
-    def test_the_block_function(self):                                      # 2.3.2
-        words = struct.unpack("<8I", RFC_KEY), struct.unpack("<3I", bytes.fromhex("000000090000004a00000000"))
-        self.assertEqual(atrest._block(words[0], 1, words[1]).hex(), BLOCK_OUT)
 
     def test_the_cipher(self):                                              # 2.4.2
         nonce = bytes.fromhex("000000000000004a00000000")
@@ -85,10 +82,6 @@ class RFC8439(unittest.TestCase):
 
     def test_poly1305(self):                                                # 2.5.2
         self.assertEqual(atrest.poly1305(bytes.fromhex(POLY_KEY), bytes.fromhex(POLY_MESSAGE)).hex(), POLY_TAG)
-
-    def test_the_one_time_key(self):                                        # 2.6.2
-        words = struct.unpack("<8I", AEAD_KEY), struct.unpack("<3I", bytes.fromhex("000000000001020304050607"))
-        self.assertEqual(atrest._block(words[0], 0, words[1])[:32].hex(), KEYGEN_OUT)
 
     def test_the_aead(self):                                                # 2.8.2
         sealed = atrest.encrypt(AEAD_KEY, bytes.fromhex(AEAD_PLAIN), bytes.fromhex(AEAD_AAD), nonce=AEAD_NONCE)

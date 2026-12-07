@@ -864,9 +864,6 @@ class Devices(test_ui_api.OwnerAPI):
             return {"changed": True}
         return patch.object(hub, "save_integration", save)
 
-    def test_the_feature_of_a_code_alone_is_announced(self):
-        self.assertIn("device_by_code", self.call("/ui/state")[1]["ui_features"])
-
     def test_a_new_phone_enrolls_with_a_code_alone_from_its_own_address(self):
         with self.team_saves({}):
             status, made = self.new_code()

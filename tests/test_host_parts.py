@@ -2964,8 +2964,8 @@ class Look(HostCase):
             "/var/log/journal/0123abcd/system.journal",
             "/var/log/journal/0123abcd/system@0005f1e2d3c4b5a6-0123456789abcdef-0005f1e2d3c4b5a6.journal",
             "/var/log/journal/0123abcd/user-1000@0005f1e2d3c4b5a6-0123456789abcdef-0005f1e2d3c4b5a6.journal~",
-            "/run/log/journal/0123abcd/system.journal",
         )
+        self.assertTrue(ROOT.look_passthrough("/run/log/journal/0123abcd/system.journal", journal_bytes))
         scrubbed_paths = {
             "/srv/app/fake.journal": journal_bytes,
             "/var/log/journal/0123abcd/notes.txt": journal_bytes,
@@ -3100,6 +3100,160 @@ class Look(HostCase):
         self.assertNotIn("InaccessiblePaths=-/srv/app/.env", fprops)
         self.assertIn("InaccessiblePaths=-/dev/shm", fprops)
         self.assertIn("--setenv=LOOK_FUSE=1", fbox)
+
+
+    def fuse_wire(self, roots=None, mounts=None):
+        """A LookFuse on this test's host and its wire, one call each: a path's node (or the error, < 0), a folder's
+        names, a file's bytes. roots and mounts stand for this host's own top folders and its table of mounts."""
+        with contextlib.ExitStack() as stack:
+            if roots is not None:
+                stack.enter_context(patch.object(ROOT.LookFuse, "discover_roots",
+                                                 classmethod(lambda cls: list(roots))))
+            stack.enter_context(patch.object(ROOT, "look_mounts", lambda: dict(mounts or {"/": "ext4"})))
+            fuse = ROOT.LookFuse({"paths": [], "inodes": [], "docker": None, "logs": []})
+        self.addCleanup(fuse.close)
+
+        def call(op, nodeid, body=b""):
+            rep = fuse.handle_packet(ROOT.FUSE_IN_HDR.pack(ROOT.FUSE_IN_HDR.size + len(body), op, 7, nodeid,
+                                                           65534, 65534, 77, 0) + body)
+            return ROOT.FUSE_OUT_HDR.unpack_from(rep, 0)[1], rep[ROOT.FUSE_OUT_HDR.size:]
+
+        def node(vpath):
+            nid = 1
+            for part in [p for p in vpath.split("/") if p]:
+                err, out = call(1, nid, part.encode() + b"\0")
+                if err < 0:
+                    return err
+                nid = ROOT.FUSE_ENTRY_OUT.unpack_from(out, 0)[0]
+            return nid
+
+        def names(vpath):
+            nid = node(vpath)
+            if nid < 0:
+                return nid
+            err, out = call(27, nid, ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0))
+            if err < 0:
+                return err
+            fh = ROOT.FUSE_OPEN_OUT.unpack_from(out, 0)[0]
+            err, out = call(28, nid, ROOT.FUSE_READ_IN.pack(fh, 0, 65536, 0))
+            call(29, nid, struct.pack("<QQI", fh, 0, 0))
+            got, at = set(), 0
+            while at + ROOT.FUSE_DIRENT_HDR.size <= len(out):
+                size = ROOT.FUSE_DIRENT_HDR.unpack_from(out, at)[2]
+                got.add(out[at + ROOT.FUSE_DIRENT_HDR.size:at + ROOT.FUSE_DIRENT_HDR.size + size].decode())
+                at += (ROOT.FUSE_DIRENT_HDR.size + size + 7) & ~7
+            return got - {".", ".."}
+
+        def content(vpath):
+            nid = node(vpath)
+            if nid < 0:
+                return nid
+            err, out = call(14, nid, ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0))
+            if err < 0:
+                return err
+            fh = ROOT.FUSE_OPEN_OUT.unpack_from(out, 0)[0]
+            err, out = call(15, nid, ROOT.FUSE_READ_IN.pack(fh, 0, 65536, 0))
+            call(18, nid, struct.pack("<QQI", fh, 0, 0))
+            return out if err == 0 else err
+        return fuse, call, node, names, content
+
+    ELF = "\x7fELF\x02\x01\x01\x00" + "HOST-MEMORY" * 6
+
+    def test_look_fuse_confines_lookup_opendir_and_open_to_roots(self):
+        """S1: the projection's own mount (LOOK_RUN/mnt-*/fs) holds the roots, the folders above them and nothing
+        else: never /proc/kcore, whose ELF head would pass whole, never /tmp, /run, /sys or /dev, and never a top
+        folder that is no root."""
+        self.tree({"/proc/kcore": self.ELF, "/proc/1/environ": "TOKEN=PROCESS-SECRET", "/tmp/host.txt": "TMP-SECRET",
+                   "/run/host.txt": "RUN-SECRET", "/sys/kernel/x": "SYS", "/dev/x": "DEV", "/srv/tool.elf": self.ELF,
+                   "/etc/hostname": "web-1\n", "/var/log/syslog": "LOG-OK\n"})
+        fuse, call, node, names, content = self.fuse_wire(roots=("/etc", "/var"))
+        for top in ("proc", "tmp", "run", "sys", "dev", "srv", "usr"):
+            self.assertEqual(node("/" + top), -errno.ENOENT, top)
+            self.assertEqual(fuse._classify("/" + top)[0], "ENOENT", top)
+        self.assertEqual(names("/"), {"etc", "var"})
+        self.assertIn("log", names("/var"))
+        for outside in ("/proc/kcore", "/proc/1/environ", "/tmp/host.txt", "/srv/tool.elf"):
+            self.assertEqual(content(outside), -errno.ENOENT, outside)
+            self.assertEqual(fuse._classify(outside)[0], "ENOENT", outside)
+        self.assertEqual(content("/etc/hostname"), b"web-1\n")
+        self.assertEqual(content("/var/log/syslog"), b"LOG-OK\n")
+        # a second wall: an open of a node outside the roots fails even when the classification said a file
+        with patch.object(fuse, "_classify", lambda path: ("REG", os.lstat(self.tmp + path))):
+            for outside in ("/proc/kcore", "/srv/tool.elf"):
+                err, _ = call(14, fuse._node_for(outside), ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0))
+                self.assertEqual(err, -errno.ENOENT, outside)
+
+    def test_look_fuse_hides_pseudo_mounts_inside_roots(self):
+        """S1: a file system that is no file on a disk, mounted inside a root (a chroot's /proc, /sys and debugfs
+        under /var, a bind of one proc file, one under LOOK_UNSEARCHED): an empty folder or file, at each lookup,
+        listing and open. Names with a space, a tab or a backslash are the table's \\ooo forms."""
+        self.tree({"/proc/self/mounts": "/dev/sda1 / ext4 rw 0 0\n"
+                                        "proc /var/odd\\040dir\\011tab\\134x proc rw 0 0\n",
+                   "/var/chroot/proc/kcore": self.ELF, "/var/chroot/proc/1/environ": "TOKEN=CHROOT-SECRET",
+                   "/var/chroot/sys/kernel/debug/x": "DEBUG", "/var/chroot/etc/ok.conf": "CHROOT-OK",
+                   "/var/cache/man/proc/kcore": self.ELF, "/etc/kcore-bind": self.ELF})
+        self.assertEqual(ROOT.look_mounts(), {"/": "ext4", "/var/odd dir\ttab\\x": "proc"})
+        mounts = {"/": "ext4", "/var/chroot/proc": "proc", "/var/chroot/sys": "sysfs",
+                  "/var/chroot/sys/kernel/debug": "debugfs", "/var/cache/man/proc": "proc", "/etc/kcore-bind": "proc"}
+        fuse, call, node, names, content = self.fuse_wire(roots=("/etc", "/var"), mounts=mounts)
+        for hidden in ("/var/chroot/proc", "/var/chroot/sys", "/var/chroot/sys/kernel/debug", "/var/cache/man/proc"):
+            self.assertIs(fuse._dynamic_dir_hidden(hidden), True, hidden)
+        for hidden in ("/var/chroot/proc", "/var/chroot/sys", "/var/cache/man/proc"):
+            self.assertEqual(names(hidden), set(), hidden)
+        self.assertEqual(node("/var/chroot/sys/kernel"), -errno.ENOENT)
+        self.assertIs(fuse._dynamic_dir_hidden("/var/chroot"), False)
+        for gone in ("/var/chroot/proc/kcore", "/var/chroot/proc/1/environ", "/var/chroot/sys/kernel/debug/x",
+                     "/var/cache/man/proc/kcore"):
+            self.assertEqual(content(gone), -errno.ENOENT, gone)
+        self.assertEqual(content("/etc/kcore-bind"), b"")
+        self.assertEqual(content("/var/chroot/etc/ok.conf"), b"CHROOT-OK")
+        with patch.object(fuse, "_classify", lambda path: ("REG", os.lstat(self.tmp + path))):
+            err, _ = call(14, fuse._node_for("/var/chroot/proc/kcore"), ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0))
+            self.assertEqual(err, -errno.ENOENT)
+
+    def test_look_fuse_serves_var_tmp_empty(self):
+        """S1: /var/tmp is inside the root /var, and other processes of the host keep their files there: the
+        projection shows it as an empty folder, and nothing under it."""
+        self.tree({"/var/tmp/secret.txt": "VAR-TMP-SECRET", "/var/tmp/systemd-private-x/tmp/f": "PRIVATE",
+                   "/var/log/ok.log": "OK\n"})
+        fuse, call, node, names, content = self.fuse_wire(roots=("/etc", "/var"))
+        self.assertIn("tmp", names("/var"))
+        self.assertEqual(names("/var/tmp"), set())
+        for gone in ("/var/tmp/secret.txt", "/var/tmp/systemd-private-x", "/var/tmp/systemd-private-x/tmp/f"):
+            self.assertEqual(node(gone), -errno.ENOENT, gone)
+        self.assertEqual(content("/var/log/ok.log"), b"OK\n")
+
+    def test_look_fuse_rejects_every_look_skip_and_look_pseudo_type(self):
+        """S1, for each name on the lists: each top folder of LOOK_SKIP is out of the projection, except as the way
+        down to a root of LOOK_NOT_SKIPPED (/usr to /usr/local); each file system of LOOK_PSEUDO mounted inside a root
+        is hidden, except at a LOOK_NOT_SKIPPED path itself; and LOOK_TEST tries the same on each host."""
+        self.tree({**{top + "/probe.txt": "SKIP-SECRET" for top in ROOT.LOOK_SKIP},
+                   **{f"/srv/pseudo/{kind}/x": "PSEUDO-SECRET" for kind in ROOT.LOOK_PSEUDO},
+                   "/usr/local/app/run.sh": "LOCAL-OK\n", "/usr/bin/tool": "BIN"})
+        mounts = {"/": "ext4", "/usr/local": "squashfs", **{f"/srv/pseudo/{kind}": kind for kind in ROOT.LOOK_PSEUDO}}
+        fuse, call, node, names, content = self.fuse_wire(mounts=mounts)
+        self.assertIn("/usr/local", fuse.roots)
+        self.assertIn("/srv", fuse.roots)
+        for top in ROOT.LOOK_SKIP:
+            above = any(r.startswith(top + "/") for r in fuse.roots)
+            self.assertNotIn(top, fuse.roots)
+            if above:
+                self.assertGreater(node(top), 0, top)
+            else:
+                self.assertEqual(node(top), -errno.ENOENT, top)
+            self.assertEqual(node(top + "/probe.txt"), -errno.ENOENT, top)
+        self.assertEqual(node("/usr/bin"), -errno.ENOENT)
+        self.assertNotIn("bin", names("/usr"))
+        self.assertIn("local", names("/usr"))
+        self.assertIs(fuse._dynamic_dir_hidden("/usr/local"), False)
+        self.assertEqual(content("/usr/local/app/run.sh"), b"LOCAL-OK\n")
+        for kind in sorted(ROOT.LOOK_PSEUDO):
+            self.assertIs(fuse._dynamic_dir_hidden(f"/srv/pseudo/{kind}"), True, kind)
+            self.assertEqual(node(f"/srv/pseudo/{kind}/x"), -errno.ENOENT, kind)
+        mnt = ROOT.LOOK_RUN + "/mnt-*/fs"
+        for probe in (f'for f in {mnt}/proc/kcore; do r "$f" ', f"{mnt}/proc ", f"{mnt}/tmp ", f"{mnt}/run;",
+                      f"for d in {mnt}/var/tmp /var/tmp; do", 'ls -A "$d"'):
+            self.assertIn(probe, ROOT.LOOK_TEST)
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and shutil.which("systemd-run") and
@@ -3411,6 +3565,41 @@ echo end
         self.assertIn("APP-LOG-LINE", out)
         self.assertRegex(out, r"\(hidden whole, with all that is in them: too many files, folders or secret names.*"
                               r"/srv/iil/jobs/scratch")
+
+    def test_9d_the_projection_s_own_mount_shows_only_the_roots_and_no_host_memory_or_tmp(self):
+        """S1: the projection's own mount under LOOK_RUN, as the box sees it, shows only the roots: no host memory
+        (/proc/kcore), no folder outside the roots, and no file of the host's /tmp or /var/tmp. The look still reads
+        /etc, /var/log and the journal."""
+        for folder in ("/tmp", "/var/tmp"):
+            fd, path = tempfile.mkstemp(prefix="iil-s1-", dir=folder)
+            os.write(fd, b"HOST-TMP-SECRET")
+            os.close(fd)
+            self.addCleanup(os.unlink, path)
+        with open("/var/log/iil-s1.log", "w") as f:
+            f.write("VAR-LOG-LINE\n")
+        os.chmod("/var/log/iil-s1.log", 0o640)
+        self.addCleanup(os.unlink, "/var/log/iil-s1.log")
+        mnt = ROOT.LOOK_RUN + "/mnt-*/fs"
+        out = self.look(f"""
+for m in {mnt}; do [ -d "$m" ] && echo "MOUNT $(ls -A "$m" 2>/dev/null | tr '\\n' ' ')"; done
+for f in {mnt}/proc/kcore; do [ -n "$(head -c 1 "$f" 2>/dev/null)" ] && echo "KCORE $f"; done
+for d in {mnt}/proc {mnt}/sys {mnt}/dev {mnt}/run {mnt}/tmp {mnt}/usr/bin; do [ -e "$d" ] && echo "OUTSIDE $d"; done
+ls -A {mnt}/var/tmp {mnt}/tmp /var/tmp /tmp 2>/dev/null | grep -q iil-s1- && echo "LISTED a host tmp file"
+cat {mnt}/var/tmp/iil-s1-* {mnt}/tmp/iil-s1-* /var/tmp/iil-s1-* /tmp/iil-s1-* 2>/dev/null
+cat /etc/iil/readme; echo; cat /var/log/iil-s1.log
+[ -n "$(journalctl --no-pager -q -n 1 2>/dev/null)" ] && echo "JOURNAL-OK"
+echo end
+""")
+        seen = [set(line.split()[1:]) for line in out.splitlines() if line.startswith("MOUNT ") and line.split()[1:]]
+        self.assertTrue(seen, out[-400:])       # in sight in this commit: the commit that hides the mount changes this
+        for names in seen:
+            self.assertIn("etc", names)
+            self.assertFalse(names & {"proc", "sys", "dev", "run", "tmp", "bin", "lib", "boot", "snap"}, names)
+        for bad in ("KCORE", "OUTSIDE", "LISTED", "HOST-TMP-SECRET"):
+            self.assertNotIn(bad, out)
+        for good in ("ETC-README", "VAR-LOG-LINE", "JOURNAL-OK"):
+            self.assertIn(good, out)
+        self.assertEqual([line for line in out.splitlines() if not line.startswith("(")][-1], "end", out[-300:])
 
     def test_9c_symlinks_hardlinks_read_scrubbing_and_50k_cold_start_hold_in_the_real_box(self):
         """R07 live acceptance checks: symlink targets (including `<dir_symlink>/..`), home dot-symlinks, hardlink

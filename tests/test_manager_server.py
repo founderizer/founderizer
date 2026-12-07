@@ -47,9 +47,6 @@ class NewFleet(Servers):
                                       source=source)
         self.assertEqual(status, 200, answer)
 
-    def test_the_feature_is_offered(self):
-        self.assertIn("manager_server", self.request(source=OWNER)[1]["ui_features"])
-
     def test_the_manager_of_a_new_fleet_is_on_no_server(self):
         self.assertIs(self.state_of()["placed"], False)
         _, servers = self.servers()

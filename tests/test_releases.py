@@ -1997,11 +1997,6 @@ class HubRoutes(OwnerAPI):
 
     # ---- the state
 
-    def test_the_app_is_told_that_this_hub_has_releases_and_an_entitlement(self):
-        features = self.request()[1]["ui_features"]
-        self.assertIn("releases", features)
-        self.assertIn("entitlement", features)
-
     def test_the_whole_state_is_one_read(self):
         state = self.releases_state()
         self.assertEqual(state["revision"], git("rev-parse", "HEAD", cwd=self.kit))

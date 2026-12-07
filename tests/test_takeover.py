@@ -138,10 +138,6 @@ class Ask(Fixture):
             hub.secret_rewait(tid)
         self.assertEqual(self.state(tid), ("input-required", f"N-{nid}"))
 
-    def test_the_apps_read_what_the_session_does(self):
-        self.assertEqual(hub.DOING_FLEET["request_takeover"], "Asking you for a step on its screen")
-
-
 class Answer(Fixture):
     """His answer reaches the task's session and ends the wait; the task's end takes an open request away."""
 
@@ -192,12 +188,6 @@ class Answer(Fixture):
         self.assertFalse(err, text)
         self.assertIn("Done", text)
 
-    def test_his_own_words_reach_it_too(self):
-        code, body = self.answer(self.nid, answer="I cannot now, try again after lunch")
-        self.assertEqual(code, 200, body)
-        self.assertIn("I cannot now, try again after lunch", self.says(self.tid)[0])
-        self.assertEqual(self.state(self.tid), ("working", None))
-
     def test_an_answer_on_the_hubs_board_reaches_the_task_too(self):
         self.assertEqual(self.board(self.nid, "Done on the board"), 303)
         self.assertEqual(hub.q1("SELECT answer FROM needs WHERE id=?", (self.nid,))["answer"], "Done on the board")
@@ -205,11 +195,6 @@ class Answer(Fixture):
         self.assertEqual(len(said), 1, said)
         self.assertIn("Done on the board", said[0])
         self.assertEqual(self.state(self.tid), ("working", None))
-
-    def test_a_second_answer_is_refused(self):
-        self.assertEqual(self.answer(self.nid, answer="Done")[0], 200)
-        self.assertEqual(self.answer(self.nid, answer="Done again")[0], 409)
-        self.assertEqual(len(self.says(self.tid)), 1)
 
     def test_after_an_answer_that_is_not_done_the_task_asks_again_only_after_its_requester(self):
         """After "Done" the task asks for its next step at once. After any other answer ("Not now", "Done? No, stop

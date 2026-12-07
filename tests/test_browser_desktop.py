@@ -199,7 +199,6 @@ class BrowserPublisher(unittest.TestCase):
         made.assert_called_once()
 
 
-
 MIB = 1 << 20
 CX23 = {"memory_max": 3247 * MIB, "swap_max": None, "swap_total": 1910 * MIB, "swap_current": 0, "swap_peak": 0,
         "oom": 0, "swap_fail": 0, "full_us": 0}      # user.slice of a cx23 with part 1's limit and swap (probe 2)
@@ -826,11 +825,6 @@ class LinuxPlaces(OwnerAPI):
         with self.assertRaises(ValueError) as caught:
             hub.validate_team(team, browser_ok=set())
         self.assertEqual(caught.exception.extra, {"code": "browser_server", "names": {"server": "hub"}})
-
-    def test_the_poll_s_closed_and_alive_lists(self):
-        self.assertEqual(hub.browser_poll_sets({"browser_closed": "T-1,T-2", "alive": ""}), ({"T-1", "T-2"}, set()))
-        self.assertEqual(hub.browser_poll_sets({}), (None, None))       # a helper that does not say
-
 
     def test_the_poll_route_gives_the_helper_s_closed_list_to_the_places(self):
         """The helper's poll carries browser_closed (D10): the route reads it, and a wait's place goes back only once

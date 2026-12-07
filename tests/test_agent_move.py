@@ -108,11 +108,6 @@ class Move(Servers):
         self.assertEqual((status, answer.get("code")), (409, "hub_changed"))
         self.assertIn("agent_move_targets", self.request(source=OWNER)[1]["ui_features"])
 
-    def test_the_feature_is_offered(self):
-        features = self.request(source=OWNER)[1]["ui_features"]
-        self.assertIn("agent_move", features)
-        self.assertIn("agent_move_beside", features)     # 1.192: to the other kind, and beside other agents
-
     def test_the_read_names_an_agent_whose_logins_a_move_would_drop(self):
         """The validator's M4 (23 November 2026): until the logins follow a move (F1 P5), the Server menu offers no move
         of an agent that a move would leave without them, so one press drops nothing with no word. `logins`: the owner

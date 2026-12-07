@@ -86,8 +86,6 @@ def run_card(host="web-1", script="mv /srv/app/uploads /srv/app/uploads-old\n", 
 
 
 class ServerKind(Access):
-    def test_the_feature_is_offered(self):
-        self.assertIn("server_access", self.request(source=OWNER)[1]["ui_features"])
 
     def test_the_owner_s_mac_gets_a_new_mark_for_each_change_of_its_work_and_none_for_a_read(self):
         """GET /ui/state's owner_work (R22): the Mac starts its door round, its access key and its vault's work when a
@@ -3807,7 +3805,6 @@ class PhoneYes(Devices):
         self.assertIsNone(item["door_fleet"])
 
 
-
 class PhoneRecoveryCopy(Devices):
     """DevOps plan V12 (the coordinator, 6 November 2026): the recovery code gets a copy off the owner's Mac with no
     step of his. A newer phone sends a second key of its own with its enrollment, bound to the same one-time value of
@@ -3932,9 +3929,6 @@ class AppServers(Access):
     def told(self, words):
         return [r["text"] for r in hub.q("SELECT text FROM events WHERE agent='manager' AND text LIKE ?",
                                          (f"%{words}%",))]
-
-    def test_the_feature_is_offered(self):
-        self.assertIn("servers_for_apps", self.request(source=OWNER)[1]["ui_features"])
 
     def test_the_door_may_run_on_the_hub_s_server_and_on_no_other_machine_of_the_fleet(self):
         team = self.origin_team()

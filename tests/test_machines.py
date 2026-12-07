@@ -153,9 +153,6 @@ class Machines(test_ui_api.OwnerAPI):
         self.assertIn("A machine's address at 203.0.113.7 is new to this fleet", data["error"])
 
     # ---- read
-    def test_state_lists_the_machines_feature(self):
-        code, state = self.request()
-        self.assertIn("machines", state["ui_features"])
 
     def test_machines_need_the_current_generation(self):
         self.assertEqual(self.machines("old")[0], 409)
@@ -590,8 +587,6 @@ class Machines(test_ui_api.OwnerAPI):
         self.assertEqual(hub.q("SELECT * FROM events WHERE kind='update'"), [])
 
     # ---- start the manager session (owner feature manager_start)
-    def test_state_lists_the_manager_start_feature(self):
-        self.assertIn("manager_start", self.request()[1]["ui_features"])
 
     def test_the_owner_asks_the_manager_s_helper_to_start_its_session(self):
         """The manager_down warning carries this, so that a screen which reports the session is down also puts it

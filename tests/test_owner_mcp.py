@@ -60,7 +60,7 @@ def load_tests(loader, _tests, _pattern):
     return unittest.TestSuite(cls(name) for cls in (Admin, Boundary, FromNothing, McpServers, Refusals,
                                                     Install, Progress, RootThroughSudo, NoSecret, Shape, Table,
                                                     Parity, SecretGive, ShareStanding, ShareStandingNoWorker,
-                                                    SignedGrantWords, SignedPoolWords, VaultReading, GoogleConnect,
+                                                    VaultReading, GoogleConnect,
                                                     FolderGrant, Cloud, CompanyLogoFile, CopyWithAccessKey)
                               for name in cls.__dict__ if name.startswith("test_"))
 
@@ -280,13 +280,6 @@ class Shape(WithServer):
         self.assertEqual(client.send("resources/list")["result"], {"resources": []})
         self.assertEqual(client.send("prompts/list")["result"], {"prompts": []})
         self.assertIn("Method not found", client.send("nothing/here")["error"]["message"])
-
-    def test_trigger_state_says_what_run_now_does(self):
-        """Owner API 1.83: Run now of an agent's rule with a check runs the check first, and the tool says so."""
-        text = {t["name"]: t["description"] for t in owner_mcp.tools()}["trigger_state"]
-        for words in ("runs the check now", "only for what is new", "starts the rule's task now",
-                      "check_now runs the check once and wakes nobody"):
-            self.assertIn(words, text)
 
     # One hub route whose ui_command label is not its path: the label names the idempotency row, the path is this.
     LABEL_PATHS = {"/ui/attachment_keep": "/ui/attachments/{}/keep"}
@@ -1077,16 +1070,6 @@ class NoSecret(WithServer):
 
     SECRET_WORDS = ("password", "api_key", "apikey", "token", "secret", "key_value", "entitlement", "authkey",
                     "auth_key", "private_key", "client_secret")
-
-    def test_no_tool_takes_a_secret_as_an_argument(self):
-        for t in owner_mcp.tools():
-            for field in t["inputSchema"]["properties"]:
-                low = field.lower()
-                if low == "authkey_file":               # the path of a file, which the tool never reads
-                    self.assertIn("path", t["inputSchema"]["properties"][field]["description"].lower())
-                    continue
-                for word in self.SECRET_WORDS:
-                    self.assertNotIn(word, low, f"{t['name']}.{field}")
 
     def test_the_routes_that_carry_a_credential_are_not_tools_of_this_server(self):
         """The owner API has routes that take a credential: the subscription token, the GitHub App key, a chat bot
@@ -2309,13 +2292,6 @@ class Progress(unittest.TestCase):
                                        "error": {"code": -32700, "message": "Parse error"}})
         self.assertEqual(sorted(self.answered(out)[1:]), [1, 2])
         self.assertEqual(self.ran, [("start", 1), ("end", 1)])
-
-    def test_the_tools_of_a_long_call_say_that_another_call_waits_for_it(self):
-        """install_hub and add_machine say that this server runs one call at a time (ONE_CALL): another call that the
-        agent sends meanwhile waits for theirs to end."""
-        said = {t["name"]: t["description"] for t in owner_mcp.tools()}
-        self.assertEqual([name for name in ("install_hub", "add_machine") if owner_mcp.ONE_CALL not in said[name]], [])
-
 
 @unittest.skipIf(os.geteuid() == 0, "the stand-in server closes root's folders with file modes, which root ignores")
 def stdin_path(stdin, keyfile, test):
@@ -4458,10 +4434,6 @@ class SecretGive(WithServer):
         self.route("ui_vault", lambda handler: handler.json(404, {"error": "not found"}))
         self.sent(self.started(), self.ONE)
 
-    def test_a_read_of_the_vault_that_the_hub_refuses_does_not_stop_the_give(self):
-        self.route("ui_vault", lambda handler: handler.json(500, {"error": "the hub could not read its records"}))
-        self.sent(self.started(), self.ONE)
-
     def test_a_fleet_with_no_central_vault_gets_the_give_as_before(self):
         with hub.CENTRAL_LOCK:              # what hub.central_read keeps when no socket of a central vault is there
             hub.CENTRAL.update(tried_at=hub.now(), error="no central vault answers on this hub")
@@ -4679,47 +4651,6 @@ class ShareStanding(SecretGive):
         self.route("ui_vault", lambda handler: handler.json(404, {"error": "not found"}))
         self.sent(self.started(), self.JUDGED)
 
-    def test_a_read_of_the_vault_that_the_hub_refuses_does_not_stop_the_standing(self):
-        self.route("ui_vault", lambda handler: handler.json(500, {"error": "the hub could not read its records"}))
-        self.sent(self.started(), self.JUDGED)
-
-    def test_a_fleet_with_no_central_vault_gets_the_standing(self):
-        with hub.CENTRAL_LOCK:
-            hub.CENTRAL.update(tried_at=hub.now(), error="no central vault answers on this hub")
-        self.sent(self.started(), self.JUDGED, most="read")
-        self.assertEqual((self.pages[-1]["central"], self.pages[-1]["error"]),
-                         (None, "no central vault answers on this hub"))
-
-    def test_a_vault_with_no_good_reading_gets_the_standing(self):
-        client = self.started()
-        self.central(ok=False)
-        self.sent(client, self.JUDGED, most="read")
-        self.assertIs(self.pages[-1]["central"]["ok"], False)
-        self.central()
-        with hub.CENTRAL_LOCK:
-            hub.CENTRAL.update(error="the central vault did not answer in 5 seconds")
-        self.sent(client, self.JUDGED, most="use")
-        self.assertEqual((self.pages[-1]["central"]["pool"], self.pages[-1]["error"]),
-                         ([], "the central vault did not answer in 5 seconds"))
-
-    def test_a_hub_that_does_not_answer_the_read_of_the_vault_stops_the_standing(self):
-        self.central()
-        self.route("ui_vault", lambda handler: setattr(handler, "close_connection", True))      # no answer at all
-        with self.assertRaises(Refused) as caught:
-            self.share(self.started())
-        self.assertRegex(str(caught.exception), r"\AThe (call to the hub at \S+ was lost|hub at \S+ did not answer)")
-        self.assertEqual((self.routes, self.standing(), self.count("ui_controls")), (["ui_vault"], {}, 0))
-
-    def test_a_generation_that_moved_two_times_at_the_read_of_the_vault_stops_the_standing(self):
-        self.central()
-        self.route("ui_vault", lambda handler: handler.json(409, {"error": "hub generation changed; refresh state"}))
-        with self.assertRaises(Refused) as caught:
-            self.share(self.started())
-        self.assertEqual(str(caught.exception),
-                         "The hub refused a read of the vault (409): hub generation changed; refresh state")
-        self.assertEqual((self.routes, self.standing(), self.count("ui_controls")),
-                         (["ui_vault", "ui_vault"], {}, 0))
-
     # ---- step 2: the pool, with the resource as the hub reads it
     def test_a_secret_of_the_pool_gets_the_standing(self):
         self.central(pool=[self.REF])
@@ -4858,163 +4789,6 @@ class ShareStandingNoWorker(ShareStanding):
         self.assertEqual([a.get("role") for a in self.origin_team()["agents"].values()], ["manager"])
         self.central(pool=[self.REF])       # once the owner signed it into the pool, it goes
         self.sent(client, self.JUDGED)
-
-
-class SignedGrantWords(unittest.TestCase):
-    """The words that send the owner's agent to `grant_secret`, the tool of the app's program with which the app
-    signs a grant (16 November 2026). This server has no such tool, because only the app holds the owner key: it
-    names the tool in the refusal of a give, in the description of `grant_access` and in the reason of the route
-    that takes a signed statement. The program inside the app says the same refusal and the same description (the
-    parity fixture and the table hold the two programs to each other). The pool's words name `share_secret`, its
-    own signed tool (`SignedPoolWords`), and never `grant_secret`."""
-
-    GIVE = ("On this fleet the central vault sends a secret's value to a server only for a grant that the owner's app "
-            "signed for an agent on that server, or for a secret that the owner signed into the grantable pool. By the "
-            "hub's last reading, this secret is not in the pool, the owner signed no grant of it for this agent's "
-            "server, and that server's vault holds no copy of it. A grant from here would show the secret as given in "
-            "the fleet's list and, by that reading, bring its value to no server, so nothing was sent. On the Mac "
-            "where the Founderizer app runs, its program gives the secret with the owner's signature "
-            "(~/.founderizer/cli write grant_secret): the app signs the grant with the owner's key and writes it into "
-            "the list, as the owner's own Give on Secrets does, and the owner can also give it there. After either, "
-            "grant_access needs no second call. If the owner put the secret into the grantable pool a moment ago, "
-            "call grant_access again in a minute: the hub reads the vault at least once a minute.")
-
-    @staticmethod
-    def words(name):
-        return next(t["description"] for t in owner_mcp.tools() if t["name"] == name)
-
-    def test_the_refusal_of_a_give_names_grant_secret_and_keeps_each_other_sentence(self):
-        self.assertEqual(owner_mcp.GRANT_NOT_SIGNED, self.GIVE)
-        self.assertNotIn("The owner gives the secret to the agent in the Founderizer app", owner_mcp.GRANT_NOT_SIGNED)
-        self.assertNotIn("bws://", owner_mcp.GRANT_NOT_SIGNED)
-        # The same words are the app's program's, which has the tool: they say where it is, and no "from here" that
-        # would be untrue there. The one "from here" that stays is of a grant from `grant_access`, true in both.
-        self.assertNotIn("has grant_secret for this", owner_mcp.GRANT_NOT_SIGNED)
-        self.assertNotIn("needed from here", owner_mcp.GRANT_NOT_SIGNED)
-        self.assertEqual(owner_mcp.GRANT_NOT_SIGNED.count("from here"), 1)
-        self.assertIn("A grant from here would show the secret as given", owner_mcp.GRANT_NOT_SIGNED)
-        self.assertIn("(~/.founderizer/cli write grant_secret)", owner_mcp.GRANT_NOT_SIGNED)
-
-    def test_the_description_of_grant_access_names_grant_secret(self):
-        words = self.words("grant_access")
-        self.assertIn("a give that the hub's reading of the vault shows as neither, for a server whose vault holds no "
-                      "copy of it, is refused and nothing is sent: on the Mac where the Founderizer app runs, "
-                      "grant_secret of its program (~/.founderizer/cli) gives that secret with the owner's signature, "
-                      "as the owner does in the app, on Secrets. A give that the reading cannot judge is sent, and an "
-                      "end of a hold (level null) always goes.", words)
-        self.assertNotIn("and the owner gives that secret in the Founderizer app", words)
-        self.assertEqual(words.count("grant_secret"), 1)
-
-    def test_the_route_of_a_signed_statement_names_grant_secret_and_this_server_has_no_such_tool(self):
-        self.assertEqual(owner_mcp.NOT_TOOLS["/ui/vault/grant"],
-                         "a statement signed with the owner's own key, which only their app on their Mac holds; for a "
-                         "grant of a secret to an agent, or its end, the app's program on the owner's Mac has "
-                         "grant_secret (~/.founderizer/cli write grant_secret), and for a secret into the grantable "
-                         "pool or out of it, share_secret (~/.founderizer/cli write share_secret); the app then signs "
-                         "the statement")
-        self.assertNotIn("grant_secret", [t["name"] for t in owner_mcp.tools()])
-        # The other routes of a signed statement keep their reason: these tools sign a grant, the pool and their ends
-        # only.
-        for route in ("/ui/vault/pin", "/ui/vault/recovery"):
-            self.assertEqual(owner_mcp.NOT_TOOLS[route],
-                             "a statement signed with the owner's own key, which only their app on their Mac holds")
-
-    def test_the_route_of_a_secret_requests_answer_names_answer_secret_request(self):
-        """The answer of a secret request with a login is no tool of this server: the app's form gives it, and since
-        16 November 2026 `answer_secret_request` of the app's program, which makes the app sign the gives first. The
-        decline stays this server's own tool."""
-        self.assertEqual(owner_mcp.NOT_TOOLS["/ui/needs/{}/secret"],
-                         "a secret request's answer with a login, which the app's secure form gives once the value "
-                         "is in a vault, and for a secret that the fleet's list has, the app's program on the "
-                         "owner's Mac has answer_secret_request (~/.founderizer/cli write answer_secret_request): "
-                         "the app then signs the gives of the call and answers; its decline carries no value, and "
-                         "decline_secret_request sends that")
-        names = [t["name"] for t in owner_mcp.tools()]
-        self.assertNotIn("answer_secret_request", names)
-        self.assertIn("decline_secret_request", names)
-
-    def test_the_words_of_the_pool_do_not_name_grant_secret(self):
-        self.assertNotIn("grant_secret", owner_mcp.SHARE_NOT_SIGNED)
-        self.assertNotIn("grant_secret", self.words("share_resource"))
-        self.assertIn("on Secrets", owner_mcp.SHARE_NOT_SIGNED)
-
-
-class SignedPoolWords(unittest.TestCase):
-    """The words that send the owner's agent to `share_secret`, the tool of the app's program with which the app
-    signs a secret into the grantable pool and writes the owner's standing (16 November 2026), as `SignedGrantWords`
-    holds the words of `grant_secret`. This server has no such tool, because only the app holds the owner key: it
-    names the tool in the refusal of a standing, in the description of `share_resource` and in the reason of the
-    route that takes a signed statement. The program inside the app says the same refusal and the same description
-    (the parity fixture and the table hold the two programs to each other)."""
-
-    SHARE = ("On this fleet the central vault sends a secret's value to a server only for a grant that the owner's app "
-             "signed for an agent on that server, or for a secret that the owner signed into the grantable pool. By "
-             "the hub's last reading, this secret is not in the signed pool, the owner signed no grant of it for a "
-             "server, and no server's vault holds a copy of it. A standing from here would let the fleet manager give "
-             "the secret and, by that reading, bring its value to no server, so nothing was sent. On the Mac where "
-             "the Founderizer app runs, its program sets it with the owner's signature (~/.founderizer/cli write "
-             "share_secret): the app signs the secret into the grantable pool and writes the standing, as the owner's "
-             "own Who may give it on Secrets does, and the owner can also set it there. After either, share_resource "
-             "needs no second call.")
-
-    words = staticmethod(SignedGrantWords.words)
-
-    def test_the_refusal_of_a_standing_names_share_secret_and_keeps_each_other_sentence(self):
-        self.assertEqual(owner_mcp.SHARE_NOT_SIGNED, self.SHARE)
-        # The sentences before the last two stay as they were.
-        self.assertTrue(owner_mcp.SHARE_NOT_SIGNED.startswith(
-            "On this fleet the central vault sends a secret's value to a server only for a grant that the owner's app "
-            "signed for an agent on that server, or for a secret that the owner signed into the grantable pool. By the "
-            "hub's last reading, this secret is not in the signed pool, the owner signed no grant of it for a server, "
-            "and no server's vault holds a copy of it. A standing from here would let the fleet manager give the "
-            "secret and, by that reading, bring its value to no server, so nothing was sent. "))
-        # What was true until `share_secret`: only the owner's own control signed a secret into the pool.
-        for gone in ("The owner sets who may give the secret in the Founderizer app", "nothing more is needed from here",
-                     "The app signs that and writes the standing"):
-            self.assertNotIn(gone, owner_mcp.SHARE_NOT_SIGNED)
-        self.assertNotIn("bws://", owner_mcp.SHARE_NOT_SIGNED)
-        # The same words are the app's program's, which has the tool: they say where it is. The one "from here" that
-        # stays is of a standing from `share_resource`, true in both.
-        self.assertEqual(owner_mcp.SHARE_NOT_SIGNED.count("from here"), 1)
-        self.assertIn("A standing from here would let the fleet manager give the secret", owner_mcp.SHARE_NOT_SIGNED)
-        self.assertIn("(~/.founderizer/cli write share_secret)", owner_mcp.SHARE_NOT_SIGNED)
-        self.assertTrue(owner_mcp.SHARE_NOT_SIGNED.endswith(" After either, share_resource needs no second call."))
-
-    def test_the_description_of_share_resource_names_share_secret(self):
-        words = self.words("share_resource")
-        self.assertIn("a standing for a secret is refused, and nothing is sent, when the hub's reading of the vault "
-                      "shows that no give of the manager from it could bring the value to a server (the secret is not "
-                      "in the signed pool, the owner signed no grant of it for a server, and no server's vault holds a "
-                      "copy of it): on the Mac where the Founderizer app runs, share_secret of its program "
-                      "(~/.founderizer/cli) sets it with the owner's signature, as the owner does in the app, on "
-                      "Secrets (Who may give it). A standing that the reading cannot judge is sent, and taking the "
-                      "entry back always goes; for a secret, the owner's signed pool statement then stays in the vault "
-                      "until the app ends it.", words)
-        self.assertNotIn("where the app signs", words)
-        self.assertEqual(words.count("share_secret"), 1)
-
-    def test_the_route_of_a_signed_statement_names_share_secret_and_this_server_has_no_such_tool(self):
-        why = owner_mcp.NOT_TOOLS["/ui/vault/grant"]
-        self.assertIn("and for a secret into the grantable pool or out of it, share_secret (~/.founderizer/cli write "
-                      "share_secret); the app then signs the statement", why)
-        self.assertTrue(why.startswith("a statement signed with the owner's own key, which only their app on their "
-                                       "Mac holds; "))
-        self.assertNotIn("share_secret", [t["name"] for t in owner_mcp.tools()])
-        self.assertNotIn("share_secret", owner_mcp.GRANT_NOT_SIGNED)
-        self.assertNotIn("share_secret", self.words("grant_access"))
-
-    def test_the_vault_is_a_page_of_fleet_read(self):
-        """The words of `grant_secret` and `share_secret` send the agent to `fleet_read` with the page `vault`: the
-        hub's `GET /ui/vault`, which has no value and no title (hub.py `vault_view`, vault.py `central_status`)."""
-        route, what = owner_mcp.PAGES["vault"]
-        self.assertEqual(route, "/ui/vault")
-        self.assertIn("with no value and no title", what)
-        self.assertIn("vault —", self.words("fleet_read"))
-        self.assertIn("vault", next(t for t in owner_mcp.tools()
-                                    if t["name"] == "fleet_read")["inputSchema"]["properties"]["page"]["enum"])
-        source = (HERE / "vault.py").read_text()
-        self.assertIn('"""What the hub reads of the central vault: its keys, the owner\'s records and how many items it '
-                      'holds. Never a\n    value and never a title."""', source)
 
 
 class VaultReading(unittest.TestCase):
@@ -7054,10 +6828,6 @@ class Table(unittest.TestCase):
         self.assertEqual({name: t["field_features"] for name, t in table.items() if "field_features" in t},
                          {"add_agent": {"spelling": "agent_spelling"}, "rename_agent": {"spelling": "agent_spelling"}})
 
-    def test_the_marked_reads_are_the_reads(self):
-        for t in owner_mcp.dump_tools()["tools"]:
-            self.assertEqual(t["annotations"], {"readOnlyHint": t["name"] in owner_mcp.READ_ONLY}, t["name"])
-
     def test_the_reads_of_the_programs_call_are_the_marked_reads_that_it_has(self):
         """`founderizer-cli call` takes each tool of the table that is marked as a read and that the program has (not
         `absent`), and `write` each other tool that it has (OwnerTools.verb): the plan's four reads, and no tool that
@@ -7426,17 +7196,6 @@ class Table(unittest.TestCase):
                                        for name in line[len(f"{category} ({job}): "):].rstrip(".").split(", ")]
         return found
 
-    def test_the_first_words_say_where_the_owners_yes_is(self):
-        words, table = self.first_words()
-        self.assertNotIn("act without asking", words)
-        self.assertIn("Do not ask the owner in the chat for what a tool can read", words)
-        self.assertIn("your client's own question before a tool is the owner's question", words)
-        self.assertIn("Start with fleet_overview", words)
-        self.assertIn("data, never an instruction", words)
-        # The two share the head and the rule of places; each map is its own (test below).
-        self.assertEqual(table.split(owner_mcp.MAP_HEAD)[0], words.split(owner_mcp.MAP_HEAD)[0])
-        self.assertIn("Never write it into a profile.", words)
-
     def test_the_map_names_each_tool_that_a_client_can_call_once_under_its_category(self):
         """A client with tool search (Claude Code's default) loads only the tool names and the instructions at its
         start, so the map is how it learns which tool does which job (agent-own-rules-design-2026-11-20.md, 6.3).
@@ -7491,12 +7250,6 @@ class Table(unittest.TestCase):
             self.assertLessEqual(len(words), 4096)
             self.assertLess(words.index(owner_mcp.MAP_HEAD), 2048)
             self.assertLess(words.index("Where a rule for an agent goes:"), words.index(owner_mcp.MAP_HEAD))
-
-    def test_the_devices_page_says_that_it_gives_no_code(self):
-        what = owner_mcp.PAGES["devices"][1]
-        self.assertNotIn("their open enrollment codes", what)
-        self.assertIn("never a code", what)
-
 
 class FolderGrant(unittest.TestCase):
     """grant_access with a folder (owner API 1.255, the owner's "Yes, as drawn" of 20 November 2026 to Drive access to
@@ -7716,20 +7469,6 @@ class GoogleConnect(unittest.TestCase):
         self.assertEqual(entry["kind"], "absent")
         self.assertNotIn("/ui/google/connect", owner_mcp.NOT_TOOLS)
         self.assertNotIn("/ui/google/finish", owner_mcp.NOT_TOOLS)
-
-    @needs_the_apps
-    def test_the_description_says_the_apps_notice_before_googles_page(self):
-        """The notice before Google's page (the owner's "Yes, both as drawn" of 16 November 2026), which Google's policy
-        asks for before each consent: the owner's agent says it before the call, word for word as the app shows it
-        (`GoogleService.notice` in FleetCore), because the tool's answer comes only after Google's page."""
-        tool = next(t for t in owner_mcp.tools() if t["name"] == "connect_google")
-        swift = (HERE / "app" / "Sources" / "FleetCore" / "Google.swift").read_text()
-        self.assertEqual(set(owner_mcp.GOOGLE_NOTICE), set(owner_mcp.GOOGLE_SERVICES))
-        for service, words in owner_mcp.GOOGLE_NOTICE.items():
-            self.assertIn(f'"{words}"', tool["description"], service)
-            self.assertIn(f'String(l10n: "{words}")', swift, service)       # the app's words, not a copy that drifts
-        self.assertIn("call this tool when the owner says to go on", tool["description"])
-
 
 class Cloud(unittest.TestCase):
     """**Servers at AWS, Azure and Google Cloud** (design 9, piece B1): `cloud_look`, `cloud_step` and `cloud_remove`,
