@@ -1115,6 +1115,52 @@ class HelperConcurrencyTests(OwnerAPI):
         self.assertTrue(helper.wait_windows(timeout=3.0))
         self.assertIn(2, ran)
 
+    def test_an_item_that_raises_ends_no_window_worker(self):
+        """An item of a window's worker that raises is said in the journal with its window and its traceback, and the
+        next item of that window runs. An exception that left the worker's loop ended its thread while the next item
+        stayed in window_queues for good: has_inflight() and update_busy() stayed True, so no update ran again, and
+        manage() never started the manager's session again (worker-8, 7 December 2026: start_manager's read of the
+        hub timed out with a signal queued behind it). An item with none behind it was not said at all. The same fault
+        again gives one short line, so an item that fails at each round does not fill the journal."""
+        _, _, _, _, fake_tmux = self._fake_tmux_env()
+        for p in (patch.object(fleet, "tmux", fake_tmux), patch.object(fleet, "http", lambda *a, **k: (200, {}))):
+            p.start()
+            self.addCleanup(p.stop)
+        helper, _ = self._make_helper_with_lifecycle(fake_tmux)
+        said, ran, gate = [], [], threading.Event()
+        helper.say = said.append
+        helper.start_workers()
+        self.addCleanup(lambda: (gate.set(), helper.stop_workers(timeout=2.0)))
+
+        def times_out(text):
+            gate.wait(10)
+            raise TimeoutError(text)
+
+        def timing_out(text):                           # one call line, so both items fail on the same path
+            return lambda: times_out(text)
+
+        def exits():
+            raise SystemExit(1)                         # die(): in a worker thread it ends only that thread
+        helper.dispatch_window("manager", timing_out("timed out"), event_id=7)
+        helper.dispatch_window("manager", exits, event_id=8)                        # both wait behind the first
+        helper.dispatch_window("manager", lambda: ran.append("next"), event_id=9)
+        gate.set()
+        self.assertTrue(helper.wait_windows(timeout=3.0))
+        self.assertEqual(ran, ["next"])
+        self.assertEqual((helper.has_inflight(), helper.update_busy(), helper.inflight_events & {7, 8, 9}),
+                         (False, False, set()))
+        for fault in ("TimeoutError: timed out", "SystemExit: 1"):
+            self.assertTrue(any(line.startswith("manager: ") and "Traceback (most recent call last)" in line and
+                                fault in line for line in said), (fault, said))
+        helper.dispatch_window("manager", timing_out("alone"))                         # none behind it
+        self.assertTrue(helper.wait_windows(timeout=3.0))
+        self.assertIn("manager: an item of this window failed again: TimeoutError: alone", said)
+        helper.dispatch_window("manager", lambda: times_out("other call"))        # another path to the same raise
+        self.assertTrue(helper.wait_windows(timeout=3.0))
+        self.assertTrue(any(line.startswith("manager: ") and "Traceback (most recent call last)" in line and
+                            "TimeoutError: other call" in line for line in said), said)
+        self.assertFalse(helper.has_inflight())
+
     def test_the_socket_is_this_users_own(self):
         """The socket's folder in /tmp, used when ~/.fleet is too long a path, is used only when it is a real folder of
         this user's, mode 0700: another user can make a folder or a link of that name first (the second read of R17,

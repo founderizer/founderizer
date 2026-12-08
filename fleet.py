@@ -61,6 +61,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -1119,6 +1120,7 @@ LOOP_PAUSE, POLL_HELD = 2, 4
 ASYNC_POLL_PAUSE = 0.15
 TASK_WORKER_LIMIT = 16
 LIGHT_EVENTS = ("stop", "control", "chat_stop")     # a worker runs them outside TASK_WORKER_LIMIT (_run_window_queue)
+WINDOW_FAILURE_REPEAT = 300     # seconds before the same fault of a window's item says its traceback again
 INTERRUPT_FIRST_STEP, INTERRUPT_STEP = 0.05, 0.2
 RETIRE_QUIET = 10           # seconds that the previous runtime's chat must stay quiet before it closes (runtime_switch)
 RUNTIME_HELPERS = ("codex-code-mode",)     # a live Codex session's own helper process
@@ -9049,6 +9051,7 @@ class Helper:
         self.task_worker_sem = threading.BoundedSemaphore(TASK_WORKER_LIMIT)
         self.window_workers = {}        # {window: active worker Thread}, serialized per window, self-reaping when idle
         self.window_queues = {}         # {window: deque of (callable, event_id)}
+        self.window_failures = {}       # {(window, type, its frames): monotonic time of its last traceback}
         self.window_wakes = {}          # {window: threading.Event} for interruptible per-window waits
         self.inflight_events = set()    # event ids currently queued or running on window_workers
         self._signal_queued = set()     # windows with a coalesced signal queued on window_workers
@@ -11230,7 +11233,13 @@ class Helper:
         """The worker of one window: its items one after the other. A task window's heavy item (a start, an output
         send) runs inside task_worker_sem, so at most TASK_WORKER_LIMIT of them run at once; a light one (a stop, a
         control, a chat_stop, a signal: `light` on the item) takes no place there, so the stop of a task never waits
-        for the starts of sixteen others (the first read of R17, round 2)."""
+        for the starts of sixteen others (the first read of R17, round 2).
+
+        An item that raises is said in the journal with its window, and the next item runs. An exception that left
+        this loop ended the worker while the next item stayed in window_queues for good: has_inflight() and so
+        update_busy() stayed True, no update ran, and manage() never started the manager's session again (worker-8,
+        7 December 2026: start_manager's read of the hub timed out). The worker ends only at the top of the loop, when
+        its window holds no item."""
         is_task = bool(re.fullmatch(r"T-\d+", str(window)))
         sem = getattr(self, "task_worker_sem", None) if is_task else None
         while True:
@@ -11247,6 +11256,11 @@ class Helper:
             try:
                 with heavy if heavy is not None else contextlib.nullcontext():
                     fn()
+            # BaseException too: in this thread a SystemExit ends only the worker, and KeyboardInterrupt comes only
+            # to the main thread, so nothing that an item raises may end the worker while another item waits.
+            except BaseException:
+                with contextlib.suppress(Exception):        # a journal that takes no line ends no worker either
+                    self.say_window_failure(window)
             finally:
                 with self.window_lock:
                     queue = self.window_queues.get(window)
@@ -11254,14 +11268,27 @@ class Helper:
                         queue.popleft()
                     if event_id is not None:
                         self.inflight_events.discard(event_id)
-                    done = not queue
-                    if done:
-                        self.window_queues.pop(window, None)
-                        self.window_workers.pop(window, None)
-                        self.window_wakes.pop(window, None)
-                        self._interrupt_keys_by_window.pop(window, None)
-                if done:
-                    return
+
+    def say_window_failure(self, window):
+        """The journal line of an item of `window` that raised, from the except clause of _run_window_queue. A fault
+        (its window, its type, and each file and line of its traceback, so that two calls in fleet.py that fail in
+        one line of urllib are two faults) gives its traceback at most once in each WINDOW_FAILURE_REPEAT seconds, and
+        one short line at each other time, so an item that fails at each round (the manager's start while the hub
+        does not answer) does not fill the journal."""
+        kind, value, tb = sys.exc_info()
+        fault = (window, kind.__name__, tuple((f.filename, f.lineno) for f in traceback.extract_tb(tb)))
+        now = time.monotonic()
+        with self.window_lock:
+            said = self.window_failures.get(fault)
+            full = said is None or now - said > WINDOW_FAILURE_REPEAT
+            if full:
+                self.window_failures = {key: at for key, at in self.window_failures.items()
+                                        if now - at <= WINDOW_FAILURE_REPEAT}
+                self.window_failures[fault] = now
+        if full:
+            self.say(f"{window}: an item of this window failed:\n{traceback.format_exc().rstrip()}")
+        else:
+            self.say(f"{window}: an item of this window failed again: {kind.__name__}: {str(value)[:200]}")
 
     def _async_event_window(self, ev):
         """The window queue name when `ev` performs potentially blocking per-window work (`outputs`, `control`,
