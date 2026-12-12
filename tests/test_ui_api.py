@@ -1,5 +1,6 @@
 """Deterministic native-owner API checks. No real fleet or AI calls."""
 import ast
+import atexit
 import collections
 import concurrent.futures
 import contextlib
@@ -568,6 +569,186 @@ class LandingLock:
         return self.lock._is_owned()
 
 
+# ---- the template of a test's database. OwnerAPI.connect ran hub.SCHEMA and hub.migrate() for each test. The first
+# such connect of a process keeps the records that they made (_DB_TEMPLATE), and a test of a module in
+# TEMPLATE_MODULES gets a copy of them in place of both (_apply_db_template), with migrate()'s time cells, flags and
+# connection state. Not every module may: test_older_rows.RowsCase changes hub.ROWS_BLOCK in place before its setUp,
+# and row_schema puts those sizes into the SQL of its triggers (the review of 7 December 2026, P2). So a module comes
+# into the list only after a run with FLEET_DB_TEMPLATE=verify, in which each connect runs both paths and fails its
+# test on a difference (_verify_db_template), and a connect whose guard value differs from the template's runs
+# migrate().
+
+TEMPLATE_MODE = os.environ.get("FLEET_DB_TEMPLATE", "on").strip().lower()      # on, off or verify (template_mode)
+# The 160 OwnerAPI modules that passed FLEET_DB_TEMPLATE=verify on boat.dev with zero difference against
+# hub.SCHEMA + hub.migrate() (excluded: test_settings_check, where an earlier test leaves hub.TEAM malformed
+# so slot_fill() skips token_slots_from on the real path).
+TEMPLATE_MODULES = frozenset({
+    "test_access_refusals", "test_acp_runner", "test_agent_auth", "test_agent_avatar", "test_agent_move",
+    "test_agent_remove", "test_agent_roles", "test_api_helper", "test_asks", "test_atrest", "test_attachments",
+    "test_backup_restore", "test_blob_store", "test_blocked_access", "test_browser_desktop", "test_call_api",
+    "test_canvas_assistant", "test_capacity", "test_card_reasons", "test_central_e2e", "test_central_vault",
+    "test_channels", "test_chat_agents", "test_chat_apps", "test_chat_stop", "test_chat_warm", "test_checks_v2",
+    "test_ci_wait", "test_cloud_hub", "test_company_layout", "test_config_ref", "test_connected_apps",
+    "test_contacts_v2", "test_context_size", "test_costs", "test_crash_windows", "test_create_login",
+    "test_customer_action_jobs", "test_db_concurrency", "test_default_access", "test_default_models",
+    "test_deliveries", "test_diagnostics", "test_direct_chat", "test_door_name", "test_efficiency", "test_egress",
+    "test_email_safety", "test_ended_blocks", "test_error_reports", "test_event_wakeups", "test_frontdesk_gmail",
+    "test_github_app", "test_github_reach", "test_goals", "test_google", "test_grants", "test_handover",
+    "test_handover_e2e", "test_health", "test_helper_concurrency", "test_hidden", "test_history",
+    "test_hub_connections", "test_hub_keeps_port", "test_hub_shared", "test_integrations", "test_invariants",
+    "test_key_swap", "test_key_table", "test_knowledge", "test_knowledge_hierarchy", "test_knowledge_isolation",
+    "test_kpi_measures", "test_kpis", "test_lines", "test_live_changes", "test_login_cuts", "test_loose_ends",
+    "test_mac_setup", "test_mac_task_sandbox", "test_machine_access", "test_machine_names", "test_machine_signin",
+    "test_machines", "test_mail_choice", "test_manager_hand", "test_manager_name", "test_manager_server",
+    "test_manager_switch", "test_mcp", "test_memory", "test_mobile", "test_model_accounts", "test_need_pictures",
+    "test_need_run", "test_needs_options", "test_offline", "test_older_rows", "test_older_tasks", "test_os_users",
+    "test_outputs", "test_owner_key", "test_owner_key_rig", "test_owner_mcp", "test_page_kit", "test_page_routes",
+    "test_page_store", "test_page_tools", "test_people", "test_people_apart", "test_person_scope",
+    "test_provider_switch", "test_push", "test_question_chain", "test_raw_sweep", "test_read_checks",
+    "test_refusal_words", "test_release_turns", "test_releases", "test_rename", "test_report_up", "test_resources",
+    "test_responsibilities", "test_restart_task", "test_runtime_switch", "test_secret_notes", "test_send_rules",
+    "test_server_access", "test_server_watch", "test_servers", "test_setup", "test_shell_box", "test_signed_code",
+    "test_signed_out", "test_skills", "test_standing", "test_state_changes", "test_state_read", "test_state_stream",
+    "test_team_changes", "test_teams_company", "test_teams_person_links", "test_teams_role_sets", "test_telegram",
+    "test_triggers", "test_ui_api", "test_usage", "test_vault", "test_vault_create", "test_vault_default",
+    "test_vault_request", "test_vault_signin", "test_vault_store", "test_w1_runs", "test_wakeups", "test_warm_start",
+    "test_web_hosts", "test_withdraw_need", "test_write_atomic"
+})
+# hub's names of what migrate() runs or writes into SQL: the template holds for these same objects ...
+TEMPLATE_SAME = ("migrate", "now", "topics_wire", "memory_search_probe", "history_search_probe",
+                 "knowledge_search_probe", "older_schema", "row_schema", "state_cursor_schema", "SCHEMA",
+                 "STATE_CHANGE_LIMIT", "TASK_BLOCK")
+# ... and for these values, which a test changes in place (test_older_rows.RowsCase)
+TEMPLATE_SIZES = ("ROWS_BLOCK", "ROWS_KEEP")
+# migrate()'s five flags of the process: the hub's list or dict of each, and its key there
+TEMPLATE_FLAGS = {"memory_fts": ("MEMORY_FTS", 0), "history_fts": ("HISTORY_FTS", 0),
+                  "knowledge_fts": ("KNOWLEDGE_FTS", 0), "older_on": ("OLDER", "on"), "rows_on": ("ROWS", "on")}
+_DB_TEMPLATE = None     # {"conn": a :memory: copy, "flags": TEMPLATE_FLAGS' values, "guard": _template_guard()}
+
+
+def template_mode():
+    """TEMPLATE_MODE, and "off" for any word but "on" and "verify": a typo runs the real path."""
+    return TEMPLATE_MODE if TEMPLATE_MODE in ("on", "verify") else "off"
+
+
+def _owner_module(test):
+    """The module of the test's class, for TEMPLATE_MODULES: by its file's name when it runs as a script."""
+    name = type(test).__module__
+    if name == "__main__":
+        name = Path(getattr(sys.modules.get("__main__"), "__file__", None) or "").stem
+    return name
+
+
+def _template_guard():
+    """What a template holds for: the objects of TEMPLATE_SAME themselves, and the repr of TEMPLATE_SIZES. The guard
+    keeps the objects, and _template_matches compares them by identity: an id alone can be the id of a new object
+    after the old one was freed, such as a test's second clock."""
+    return (tuple(getattr(hub, name) for name in TEMPLATE_SAME),
+            tuple(repr(getattr(hub, name)) for name in TEMPLATE_SIZES))
+
+
+def _template_matches(kept, guard):
+    (kept_same, kept_sizes), (same, sizes) = kept, guard
+    return len(kept_same) == len(same) and all(a is b for a, b in zip(kept_same, same)) and kept_sizes == sizes
+
+
+def _flag_values():
+    return {key: getattr(hub, holder)[index] for key, (holder, index) in TEMPLATE_FLAGS.items()}
+
+
+def _set_flags(flags):
+    for key, (holder, index) in TEMPLATE_FLAGS.items():
+        getattr(hub, holder)[index] = flags[key]        # in place: hub's own list or dict
+
+
+def _apply_db_template(db, template):
+    """The fast path of OwnerAPI.connect on `db`, which is hub.DB, in this order: the template's records; the time
+    cells of migrate() at hub.now() and the process's boot, which no trigger journals (the clock of the comparison in
+    OwnerAPIDBTemplateGuardTest differs from the template's, so a cell left out fails it); the five flags; the
+    owner-state journal's connection (state_cursor_schema); and the TEMP triggers and function of the connection, which
+    no copy carries (topics_wire)."""
+    template["conn"].backup(db)
+    t = hub.now()
+    db.execute("UPDATE roles SET created=?, updated=?", (t, t))
+    db.execute("UPDATE kv SET v=? WHERE k IN ('roles_seeded', 'roles_reworded', ?, ?, ?)",
+               (str(t), hub.MEMORY_COUNT_FROM, hub.TOKEN_SLOTS_FROM, hub.PAGE_USAGE_FILLED))
+    db.execute("UPDATE state_changes SET updated_at=? WHERE entity_kind='reset' AND entity_key='state' AND op='reset'",
+               (t,))
+    db.execute("UPDATE state_cursor_meta SET boot=? WHERE id=1", (hub.CHANGE["boot"],))
+    db.commit()
+    _set_flags(template["flags"])
+    hub.CURSOR_DB = db
+    hub.CURSOR_RECORDED = hub.CURSOR_EXTERNAL
+    errors = hub.topics_wire(db, again=True)
+    if errors:
+        raise RuntimeError(f"topics_wire failed on template DB: {errors}")
+
+
+def _db_snapshot(db):
+    """What a connect leaves: each row of main's sqlite_master and of each of its tables, the connection's TEMP
+    schema, migrate()'s five flags, and the owner-state journal's and the topics' hold of the connection."""
+    tables = [r[0] for r in db.execute("SELECT name FROM main.sqlite_master WHERE type='table' ORDER BY name")]
+    return {"schema": [tuple(r) for r in db.execute("SELECT type, name, tbl_name, sql FROM main.sqlite_master "
+                                                    "ORDER BY type, name")],
+            "rows": {table: sorted((tuple(r) for r in db.execute(f"SELECT * FROM main.{hub.sql_name(table)}")),
+                                   key=repr) for table in tables},
+            "temp": [tuple(r) for r in db.execute("SELECT type, name, tbl_name, sql FROM temp.sqlite_master "
+                                                  "ORDER BY type, name")],
+            "flags": {key: bool(value) for key, value in _flag_values().items()},
+            "cursor_on": hub.cursor_on(), "recorded": hub.CURSOR_RECORDED,
+            "wired": hub.WIRED["db"] is db and not hub.WIRED["errors"]}
+
+
+def _snapshot_diff(real, copied):
+    """The lines on which two _db_snapshot()s differ."""
+    lines = []
+    for key in real:
+        if key == "rows":
+            for table in sorted(set(real["rows"]) | set(copied["rows"])):
+                a, b = real["rows"].get(table) or [], copied["rows"].get(table) or []
+                if a != b:
+                    only_a, only_b = [r for r in a if r not in b][:3], [r for r in b if r not in a][:3]
+                    lines.append(f"table {table}: only the real path's {only_a!r:.400}, the copy's {only_b!r:.400}")
+        elif real[key] != copied[key]:
+            lines.append(f"{key}: the real path's {real[key]!r:.400}, the copy's {copied[key]!r:.400}")
+    return lines
+
+
+def _verify_db_template(template):
+    """FLEET_DB_TEMPLATE=verify: the real path on hub.DB, and the fast path on a connection of its own, compared. One
+    clock for both: migrate() reads it several times, and a time cell of the copy that the fast path did not write
+    holds the template's. hub.DB stays the test's, with migrate()'s flags, journal and wiring. An AssertionError
+    names each difference."""
+    clock = hub.now
+    t = clock()
+    hub.now = lambda _t=t: _t
+    try:
+        hub.DB.executescript(hub.SCHEMA)
+        problems = hub.migrate()
+        real = _db_snapshot(hub.DB)
+        db, cursor_db, recorded, wired, flags = (hub.DB, hub.CURSOR_DB, hub.CURSOR_RECORDED, dict(hub.WIRED),
+                                                 _flag_values())
+        copied = quick(sqlite3.connect(":memory:", check_same_thread=False))
+        copied.row_factory = sqlite3.Row
+        try:
+            hub.DB = copied
+            _apply_db_template(copied, template)
+            made = _db_snapshot(copied)
+        finally:
+            hub.DB, hub.CURSOR_DB, hub.CURSOR_RECORDED = db, cursor_db, recorded
+            hub.WIRED.update(wired)
+            _set_flags(flags)
+            copied.close()
+    finally:
+        hub.now = clock
+    lines = _snapshot_diff(real, made)
+    if problems:
+        lines.insert(0, f"migrate() gave problems, and the template none: {problems}")
+    if lines:
+        raise AssertionError("FLEET_DB_TEMPLATE=verify: the template's copy differs from hub.SCHEMA and "
+                             "hub.migrate():\n" + "\n".join(lines))
+
+
 class OwnerAPI(unittest.TestCase):
     patience = PATIENCE     # a class whose one call runs a whole owner command waits longer (test_agent_remove)
 
@@ -593,10 +774,33 @@ class OwnerAPI(unittest.TestCase):
         self.base = "http://127.0.0.1:" + str(self.server.server_port)
 
     def connect(self):
+        """hub.DB at self.path, with hub.SCHEMA and hub.migrate(), or with a copy of the template for a new file of a
+        module of TEMPLATE_MODULES (_apply_db_template). A file with bytes always runs migrate(): nine modules call
+        connect() again on the test's own records, and no template is made from them."""
+        global _DB_TEMPLATE
+        existing = os.path.exists(self.path) and os.path.getsize(self.path) > 0
         hub.DB = quick(sqlite3.connect(self.path, check_same_thread=False))
         hub.DB.row_factory = sqlite3.Row
+        mode, listed, guard = template_mode(), _owner_module(self) in TEMPLATE_MODULES, _template_guard()
+        fits = (not existing and listed and _DB_TEMPLATE is not None
+                and _template_matches(_DB_TEMPLATE["guard"], guard))
+        if fits and mode == "on":
+            _apply_db_template(hub.DB, _DB_TEMPLATE)
+            return
+        if fits and mode == "verify":
+            _verify_db_template(_DB_TEMPLATE)
+            return
         hub.DB.executescript(hub.SCHEMA)
-        hub.migrate()
+        problems = hub.migrate()
+        # The first connect of a process makes the template, from a module of the list (the others are the modules
+        # that a verify run found with a difference), and not from records that lack a part of their schema.
+        if (not existing and listed and _DB_TEMPLATE is None and mode != "off" and not problems
+                and hub.MEMORY_FTS[0] and hub.HISTORY_FTS[0] and hub.KNOWLEDGE_FTS[0]):
+            memory = sqlite3.connect(":memory:", check_same_thread=False)
+            atexit.register(memory.close)
+            hub.DB.backup(memory)
+            _DB_TEMPLATE = {"conn": memory, "flags": {key: bool(value) for key, value in _flag_values().items()},
+                            "guard": guard}
 
     def tearDown(self):
         self.server.shutdown()
@@ -1836,6 +2040,253 @@ class LockedAnswers(unittest.TestCase):
         self.assertEqual((result.testsRun, result.errors, len(result.failures)), (1, [], 1))
         self.assertIn("GET /ui/health 200 (16,396 bytes)", result.failures[0][1])
         self.assertEqual(LOCKED_SENDS[since:], [])
+
+
+class TemplateConnect:
+    """OwnerAPI.connect alone, on a path of its own: no server, and none of OwnerAPI's tests."""
+    connect = OwnerAPI.connect
+
+    def __init__(self, path):
+        self.path = path
+
+
+class Unlisted(TemplateConnect):
+    """A test of a module that is not in TEMPLATE_MODULES."""
+
+
+Unlisted.__module__ = "test_not_listed"
+
+
+class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
+    """OwnerAPI.connect's copy of the template (_apply_db_template) leaves what hub.SCHEMA and hub.migrate() leave, and
+    a connect whose test, file or guard value the template does not fit runs them."""
+    FIXED = 1_500_000_000.25       # the clock of a comparison: years from the clock at which the template was made
+    PRAGMAS = ("journal_mode", "synchronous", "foreign_keys", "busy_timeout", "user_version", "page_size")
+
+    def setUp(self):
+        module = sys.modules[__name__]
+        for name, value in (("_DB_TEMPLATE", None), ("TEMPLATE_MODE", "on")):
+            kept = patch.object(module, name, value)
+            kept.start()
+            self.addCleanup(kept.stop)
+        state = (hub.DB, hub.CURSOR_DB, hub.CURSOR_RECORDED, dict(hub.WIRED), _flag_values(), hub.CHANGE["boot"])
+
+        def again():
+            hub.DB, hub.CURSOR_DB, hub.CURSOR_RECORDED = state[:3]
+            hub.WIRED.update(state[3])
+            _set_flags(state[4])
+            hub.CHANGE["boot"] = state[5]
+        self.addCleanup(again)
+        self.tmp = tempfile.TemporaryDirectory(prefix="fleet-template-test-")
+        self.addCleanup(self.tmp.cleanup)
+        removed_when_gone(self.tmp.name)
+        own_files(self, self.tmp.name)
+        self.dbs = []
+        self.addCleanup(lambda: [db.close() for db in self.dbs])
+        # before the patches end: the template that this test made
+        self.addCleanup(lambda: _DB_TEMPLATE and _DB_TEMPLATE["conn"].close())
+
+    def file(self, name):
+        return os.path.join(self.tmp.name, name)
+
+    def connected(self, name, kind=TemplateConnect):
+        """OwnerAPI.connect on the test's file `name`: hub.DB, closed at the test's end."""
+        try:
+            kind(self.file(name)).connect()
+        finally:
+            self.dbs.append(hub.DB)
+        return hub.DB
+
+    def migrated(self, name, kind=TemplateConnect):
+        """connected(), and whether hub.migrate() ran: a spy on page_usage_fill, which each migrate() calls, and which
+        is no name of the guard value, so that the spy changes no path."""
+        with patch.object(hub, "page_usage_fill", wraps=hub.page_usage_fill) as spy:
+            self.connected(name, kind)
+        return spy.call_count > 0
+
+    def built(self):
+        """The template, made by a connect at the real clock."""
+        self.assertTrue(self.migrated("built.db"))
+        if _DB_TEMPLATE is None and not (hub.MEMORY_FTS[0] and hub.HISTORY_FTS[0] and hub.KNOWLEDGE_FTS[0]):
+            self.skipTest("this sqlite3 has no FTS5, and a connect makes no template without it")
+        self.assertIsNotNone(_DB_TEMPLATE)
+        return _DB_TEMPLATE
+
+    def made(self, name, path):
+        """`path(db)` on a new file of the test as hub.DB: what it left, and what one write after it left."""
+        db = quick(sqlite3.connect(self.file(name), check_same_thread=False))
+        db.row_factory = sqlite3.Row
+        self.dbs.append(db)
+        hub.DB = db
+        path(db)
+        seen = _db_snapshot(db)
+        seen["pragmas"] = {pragma: db.execute(f"PRAGMA {pragma}").fetchone()[0] for pragma in self.PRAGMAS}
+        seen["external"] = hub.CURSOR_RECORDED == hub.CURSOR_EXTERNAL
+        changes, floor, bridge = hub.CHANGE["state"], hub.TOPICS.floor, hub.TOPICS.seq("bridge")
+        with hub.transaction():
+            hub.kv_set_rows("chat_apps_paused", "1")        # a trigger of the journal, and a topic's TEMP trigger
+        seen["write"] = {
+            "changes": hub.CHANGE["state"] - changes,
+            "every topic": hub.TOPICS.floor != floor,       # a commit on a connection that is not wired whole
+            "bridge": hub.TOPICS.seq("bridge") > bridge,
+            # the time of the write's row is SQLite's clock of its trigger
+            "journal": [tuple(r) for r in db.execute("SELECT seq, entity_kind, entity_key, op, payload_json "
+                                                     "FROM state_changes ORDER BY seq")]}
+        return seen
+
+    def real_path(self, db):
+        db.executescript(hub.SCHEMA)
+        self.assertEqual(hub.migrate(), [])
+
+    def test_the_copy_leaves_what_the_real_path_leaves_at_another_clock(self):
+        template = self.built()
+        made_at = float(template["conn"].execute("SELECT v FROM kv WHERE k='roles_seeded'").fetchone()[0])
+        self.assertGreater(abs(made_at - self.FIXED), 3600)
+        hub.CHANGE["boot"] = "testboot"         # another boot of the process than the template's
+        with patch.object(hub, "now", lambda: self.FIXED):
+            real = self.made("real.db", self.real_path)
+            # migrate()'s state of the process, wrong, which the copy sets again
+            _set_flags({key: not value for key, value in _flag_values().items()})
+            hub.CURSOR_DB, hub.CURSOR_RECORDED = None, -1
+            hub.WIRED.update(db=None, errors=())
+            fast = self.made("fast.db", lambda db: _apply_db_template(db, template))
+        tables = [r[0] for r in hub.DB.execute("SELECT name FROM main.sqlite_master WHERE type='table'")]
+        self.assertEqual(sorted(real["rows"]), sorted(tables))      # each table, also FTS5's and sqlite_sequence
+        self.assertIn("sqlite_sequence", tables)
+        self.assertIn((1, "reset", "state", "reset", None, self.FIXED), real["rows"]["state_changes"])
+        self.assertIn(("roles_seeded", str(self.FIXED)), real["rows"]["kv"])
+        self.assertEqual(real["rows"]["state_cursor_meta"], [(1, 1, "testboot", 0)])
+        self.assertEqual(real["flags"], dict.fromkeys(TEMPLATE_FLAGS, True))
+        self.assertTrue(real["cursor_on"] and real["external"] and real["wired"])
+        self.assertGreater(len(real["temp"]), 100)
+        self.assertEqual(real["pragmas"]["journal_mode"], "memory")
+        self.assertEqual(real["write"]["journal"], [(1, "reset", "state", "reset", None),
+                                                    (2, "header", "chat_apps", "upsert", None)])
+        self.assertEqual(real["write"], {**real["write"], "changes": 1, "every topic": False, "bridge": True})
+        self.maxDiff = None
+        self.assertEqual(real["schema"], fast["schema"])
+        self.assertEqual(sorted(real["rows"]), sorted(fast["rows"]))
+        for table in real["rows"]:
+            self.assertEqual(real["rows"][table], fast["rows"][table], table)
+        for key in ("temp", "flags", "cursor_on", "recorded", "wired", "pragmas", "external", "write"):
+            self.assertEqual(real[key], fast[key], key)
+        self.assertEqual(_snapshot_diff(real, fast), [])
+
+    def test_a_changed_guard_value_a_module_off_the_list_or_another_mode_runs_migrate(self):
+        template = self.built()
+        self.assertTrue(_template_matches(template["guard"], _template_guard()))
+        self.assertFalse(self.migrated("fast.db"))          # the spy sees the copy too
+        for name in TEMPLATE_SAME:
+            with self.subTest(name), patch.object(hub, name, object()):
+                self.assertFalse(_template_matches(template["guard"], _template_guard()))
+        for name in TEMPLATE_SIZES:
+            with self.subTest(name), patch.dict(getattr(hub, name), {"needs": 7}):
+                self.assertFalse(_template_matches(template["guard"], _template_guard()))
+        with patch.object(hub, "ROWS_BLOCK", dict(hub.ROWS_BLOCK)):         # the same sizes in a dict of its own
+            self.assertTrue(_template_matches(template["guard"], _template_guard()))
+        # what the real path made with each change, where the template would have given its own
+        changes = {"ROWS_BLOCK in place": (lambda: patch.dict(hub.ROWS_BLOCK, {"needs": 7}), "row_block_needs_insert"),
+                   "ROWS_KEEP in place": (lambda: patch.dict(hub.ROWS_KEEP, {"needs": 9}), None),
+                   "STATE_CHANGE_LIMIT": (lambda: patch.object(hub, "STATE_CHANGE_LIMIT", 7), "cursor_prune"),
+                   "a clock of the test": (lambda: patch.object(hub, "now", lambda: self.FIXED), None),
+                   "a migrate of the test": (lambda: patch.object(hub, "migrate", wraps=hub.migrate), None)}
+        for n, (label, (change, trigger)) in enumerate(changes.items()):
+            with self.subTest(label), change():
+                self.assertTrue(self.migrated(f"changed-{n}.db"))
+                if trigger:
+                    sql = "SELECT sql FROM sqlite_master WHERE name=?"
+                    self.assertNotEqual(hub.DB.execute(sql, (trigger,)).fetchone()[0],
+                                        template["conn"].execute(sql, (trigger,)).fetchone()[0])
+        self.assertTrue(self.migrated("unlisted.db", Unlisted))
+        for mode in ("off", "OFF", "verfy", ""):
+            with self.subTest(mode), patch.object(sys.modules[__name__], "TEMPLATE_MODE", mode):
+                self.assertEqual(template_mode(), "off")
+                self.assertTrue(self.migrated(f"mode-{mode}.db"))
+        self.assertFalse(self.migrated("fast-again.db"))
+        self.assertIs(_DB_TEMPLATE, template)
+        script, main = type("Script", (TemplateConnect,), {"__module__": "__main__"}), sys.modules["__main__"]
+        sys.modules["__main__"] = type("Main", (), {"__file__": "/kit/test_ui_api.py"})    # python3 test_ui_api.py
+        try:
+            self.assertEqual(_owner_module(script(self.file("script.db"))), "test_ui_api")
+        finally:
+            sys.modules["__main__"] = main
+
+    def test_a_second_connect_on_the_same_file_runs_migrate_and_keeps_its_rows(self):
+        template = self.built()
+        test = TemplateConnect(self.file("test.db"))
+        with patch.object(hub, "page_usage_fill", wraps=hub.page_usage_fill) as spy:
+            test.connect()
+            self.dbs.append(hub.DB)
+            self.assertEqual(spy.call_count, 0)
+            hub.DB.execute("INSERT INTO kv(k,v) VALUES('kept','the test row')")
+            hub.DB.commit()
+            hub.DB.close()
+            test.connect()
+            self.dbs.append(hub.DB)
+            self.assertEqual(spy.call_count, 1)
+        self.assertEqual(hub.kv_get("kept"), "the test row")
+        self.assertIs(_DB_TEMPLATE, template)
+        self.assertIsNone(template["conn"].execute("SELECT v FROM kv WHERE k='kept'").fetchone())
+        hub.DB.close()
+        with patch.object(sys.modules[__name__], "_DB_TEMPLATE", None):
+            test.connect()          # makes no template of a file with bytes
+            self.dbs.append(hub.DB)
+            self.assertIsNone(_DB_TEMPLATE)
+        self.assertEqual(hub.kv_get("kept"), "the test row")
+
+    def test_verify_mode_fails_a_connect_whose_copy_differs(self):
+        template = self.built()
+        clock = hub.now
+        with patch.object(sys.modules[__name__], "TEMPLATE_MODE", "verify"):
+            self.assertTrue(self.migrated("clean.db"))
+            self.assertIs(hub.now, clock)
+            self.assertTrue(hub.cursor_on())
+            self.assertIs(hub.WIRED["db"], hub.DB)
+            self.assertEqual(hub.WIRED["errors"], ())
+            self.assertEqual(hub.CURSOR_RECORDED, hub.CURSOR_EXTERNAL)
+            self.assertGreater(hub.DB.execute("SELECT count(*) FROM temp.sqlite_master").fetchone()[0], 100)
+            hub.kv_set("chat_apps_paused", "1")             # the test's hub writes as after migrate()
+            self.assertEqual(hub.DB.execute("SELECT max(seq) FROM state_changes").fetchone()[0], 2)
+            tampered = {"a cell": "UPDATE kv SET v='another shape' WHERE k='older_shape'",
+                        "a row": "DELETE FROM roles WHERE name='peer'",
+                        "a trigger": "DROP TRIGGER cursor_prune",
+                        "a flag": None}
+            for n, (label, sql) in enumerate(tampered.items()):
+                with self.subTest(label):
+                    copy_ = {"conn": sqlite3.connect(":memory:", check_same_thread=False),
+                             "flags": dict(template["flags"], rows_on=sql is not None), "guard": template["guard"]}
+                    self.addCleanup(copy_["conn"].close)
+                    template["conn"].backup(copy_["conn"])
+                    if sql:
+                        copy_["conn"].execute(sql)
+                        copy_["conn"].commit()
+                    with patch.object(sys.modules[__name__], "_DB_TEMPLATE", copy_), \
+                            self.assertRaisesRegex(AssertionError, "FLEET_DB_TEMPLATE=verify"):
+                        self.connected(f"tampered-{n}.db")
+                    self.assertIs(hub.now, clock)
+                    self.assertIs(hub.WIRED["db"], hub.DB)
+
+    def test_no_template_from_a_migrate_with_a_problem_or_without_fts5_or_off_the_list(self):
+        migrate, probe = hub.migrate, hub.knowledge_search_probe
+
+        def without_fts5():
+            probe()
+            hub.KNOWLEDGE_FTS[0] = False
+            return False
+        module = sys.modules[__name__]
+        for label, change, kind in (
+                ("a problem", lambda: patch.object(hub, "migrate", lambda: migrate() + ["a refused step"]),
+                 TemplateConnect),
+                ("no FTS5", lambda: patch.object(hub, "knowledge_search_probe", without_fts5), TemplateConnect),
+                ("off", lambda: patch.object(module, "TEMPLATE_MODE", "off"), TemplateConnect),
+                ("off the list", contextlib.nullcontext, Unlisted)):
+            with self.subTest(label), change():
+                self.assertTrue(self.migrated(f"{label}.db", kind))
+                self.assertIsNone(_DB_TEMPLATE)
+        with patch.object(module, "TEMPLATE_MODE", "verify"):
+            self.built()
+        self.assertEqual(_DB_TEMPLATE["flags"], dict.fromkeys(TEMPLATE_FLAGS, True))
+        self.assertTrue(_template_matches(_DB_TEMPLATE["guard"], _template_guard()))
 
 
 if __name__ == "__main__":

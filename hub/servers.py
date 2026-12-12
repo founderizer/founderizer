@@ -3547,16 +3547,25 @@ def install_key(row, digest):
     machine that other agents share (Handler.helper_key), and nobody else may: a second key stays the owner's."""
     if row["kind"] != "install":
         raise Refusal(409, "only an install job gives an agent its key")
+    if first_agent_key(row["agent"], row["server"], digest):
+        log("hub", f"server {row['server']} registered {row['agent']}'s agent key (job {row['id']})")
+
+
+def first_agent_key(agent, machine, digest):
+    """The agent's FIRST key from the server side of its own machine `machine` (source "server"), by its SHA-256: the
+    one rule of the hub's key store for it, which install_key and the root command reviewer-setup (reviewer_key) both
+    follow. The same key again changes nothing; another one is refused, because a second key stays the owner's. True
+    when it registered the key now (the caller logs who did), False when the hub held that key already."""
     # An agent that moved away during its install, or was removed: the key of this server is no longer its key.
-    if (agents().get(row["agent"]) or {}).get("machine") != row["server"]:
-        raise Refusal(409, f"{row['agent']} does not run on {row['server']} any more")
-    known = agent_key(row["agent"])
+    if (agents().get(agent) or {}).get("machine") != machine:
+        raise Refusal(409, f"{agent} does not run on {machine} any more")
+    known = agent_key(agent)
     if known:
         if not hmac.compare_digest(known["sha256"], digest):
-            raise Refusal(409, f"{row['agent']} already has another key; only the owner replaces it")
-        return
-    ins("INSERT INTO agent_keys(agent,sha256,created,source) VALUES(?,?,?,'server')", (row["agent"], digest, now()))
-    log("hub", f"server {row['server']} registered {row['agent']}'s agent key (job {row['id']})")
+            raise Refusal(409, f"{agent} already has another key; only the owner replaces it")
+        return False
+    ins("INSERT INTO agent_keys(agent,sha256,created,source) VALUES(?,?,?,'server')", (agent, digest, now()))
+    return True
 
 
 def start_server_login(server, agent, runtime):

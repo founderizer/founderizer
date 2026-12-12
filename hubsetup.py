@@ -7732,6 +7732,11 @@ REVIEWER_BUSY = "reviewer-setup or reviewer-readback runs on this host already: 
                 "changed."
 REVIEWER_RUNNING = ("active", "activating", "deactivating", "reloading", "refreshing")
 REVIEWER_STOPPED = ("inactive", "failed")
+REVIEWER_KEY_STEP = 60          # seconds for each of root's commands of the key step (systemctl, fleet.py key)
+REVIEWER_KEY_OUT_MOST = 4096    # bytes of fleet.py key's output that root reads at most: the agent's user writes it
+REVIEWER_MARK = "helper-stopped-"   # + role: root's mark in REVIEWER_TIPS that it stopped the helper of that role
+REVIEWER_KEY_READ = ("import hashlib, sys\nwith open(sys.argv[1], encoding='utf-8') as f:\n    key = f.read().strip()\n"
+                     "sys.exit('it holds no key') if not key else print(hashlib.sha256(key.encode()).hexdigest())\n")
 
 
 def reviewer_program_text(role, lib=REVIEWER_LIB):
@@ -7846,6 +7851,250 @@ def reviewer_service(word, hub_user=REVIEWER_HUB_USER):
     return code, hub.readback_text(said, 400)
 
 
+# The agent key of a reviewer (Door's D214): the hub's part asks for it after its own checks of the role
+# (hub.reviewer_key), and root answers with one line, the SHA-256 or "- <why>" (ReviewerKey). Root makes the key as the
+# agent's own OS user, never as root, and reads no byte of it: `fleet.py key` of root's own clone prints only its
+# SHA-256 (fleet.make_key: 256 random bits in ~/.fleet/agent-<role>.key, mode 600). The helper is stopped before the
+# key file exists, and it starts again only after the hub holds that key (reviewer_helper_after), so that no request
+# of it carries a key that the hub does not know (K4).
+
+def reviewer_helper(role, word):
+    """(exit status, what it said) of `systemctl --user <word> fleet-<role>.service` as fleet-<role>: the agent's
+    helper, a service of that user's own service manager (server.py's service step). It runs with only XDG_RUNTIME_DIR,
+    PATH and LANG of its own, so that nothing of root's environment goes to the agent's user, and in bounds of time and
+    size (reviewer_bounded: that user's own service manager says what it prints), with no control character. A
+    systemctl that gives no answer in its time or its size, or a user that is not there, is (1, why), never an
+    exception."""
+    user = f"fleet-{role}"
+    try:
+        uid = cloud_account(user)[0]
+        code, out = reviewer_bounded(["runuser", "-u", user, "--", "env", "-i", f"XDG_RUNTIME_DIR=/run/user/{uid}",
+                                      "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "systemctl", "--user", word,
+                                      f"fleet-{role}.service"], REVIEWER_KEY_STEP, REVIEWER_KEY_OUT_MOST)
+    except (OSError, Stop) as e:
+        return 1, f"no answer ({type(e).__name__})"
+    if code is None:
+        return 1, f"no answer in {REVIEWER_KEY_STEP} seconds and {REVIEWER_KEY_OUT_MOST} bytes"
+    return code, hub.readback_text(" ".join(out.decode("utf-8", "replace").split()), 400)
+
+
+def reviewer_key_file(role, info):
+    """("yes", "mode 600"), ("no", why) or ("other", why): the key file of the role's helper, ~/.fleet/agent-<role>.key
+    in the home of fleet-<role> (`info`, its pwd entry; fleet.key_file), by lstat of the home, its .fleet and the file,
+    so that no link of that user leads root anywhere. Root takes only a key file as fleet.py makes it (K1): a plain
+    file of the agent's own user, not empty, mode 600, in a .fleet of that user that no other user can write. Any other
+    file is "other": root does not take it, and makes no key over it. Root reads no byte of it."""
+    folder = os.path.join(info.pw_dir, ".fleet")
+    for path in (info.pw_dir, folder, os.path.join(folder, f"agent-{role}.key")):
+        try:
+            found = os.lstat(path)
+        except FileNotFoundError:
+            return "no", f"{path} is not there"
+        except OSError as e:
+            return "other", f"{path} cannot be read ({type(e).__name__})"
+        if stat.S_ISLNK(found.st_mode):
+            return "other", f"{path} is a link"
+        if path != info.pw_dir and found.st_uid != info.pw_uid:
+            return "other", f"{path} is not of {info.pw_name}"
+        if path != os.path.join(folder, f"agent-{role}.key"):
+            if not stat.S_ISDIR(found.st_mode):
+                return "other", f"{path} is no folder"
+            if path == folder and found.st_mode & 0o022:
+                return "other", f"{path} can be written by another user (mode {stat.S_IMODE(found.st_mode):03o})"
+            continue
+        if not stat.S_ISREG(found.st_mode):
+            return "other", f"{path} is no plain file"
+        if not found.st_size:
+            return "other", f"{path} is empty"
+        if stat.S_IMODE(found.st_mode) != 0o600:
+            return "other", f"{path} has mode {stat.S_IMODE(found.st_mode):03o}, not 600"
+        return "yes", "mode 600"
+
+
+def reviewer_mark(role, folder=REVIEWER_TIPS):
+    """Root's mark that it stopped the helper of `role`, and starts it again when the hub holds its key."""
+    return os.path.join(folder, REVIEWER_MARK + role)
+
+
+def reviewer_helper_stop(role, folder=REVIEWER_TIPS):
+    """None when the helper of `role` does not run now; else why it was not stopped. Root's mark comes before the stop,
+    so that a run that ends at any point after it leaves the mark for the next run (reviewer_helper_after)."""
+    found = reviewer_helper(role, "is-active")[1]
+    if found in REVIEWER_STOPPED:
+        return None
+    if found not in REVIEWER_RUNNING:
+        return f"systemd does not say whether the helper of {role} runs ({found[-200:] or 'no answer'})"
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    info = os.lstat(folder)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        return f"{folder} is not a folder of root's alone, so root keeps no mark of the helper there"
+    os.close(os.open(reviewer_mark(role, folder), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+    said = reviewer_helper(role, "stop")[1]
+    after = reviewer_helper(role, "is-active")[1]
+    if after not in REVIEWER_STOPPED:
+        return f"the helper of {role} did not stop ({(after or said)[-200:] or 'no answer'})"
+    return None
+
+
+def reviewer_bounded(argv, wait, most):
+    """(exit status, at most `most` bytes of its output) of `argv`, which runs as another user: in a session of its
+    own, with no terminal of root's, and stopped after `wait` seconds or `most` bytes (exit status None then)."""
+    child = subprocess.Popen(argv, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    out, deadline = bytearray(), time.monotonic() + wait
+    try:
+        while len(out) <= most:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([child.stdout], [], [], left)[0]:
+                break
+            part = os.read(child.stdout.fileno(), 4096)
+            if not part:
+                child.wait(max(0.1, deadline - time.monotonic()))
+                return child.returncode, bytes(out)
+            out += part
+        return None, bytes(out[:most])
+    except subprocess.TimeoutExpired:
+        return None, bytes(out[:most])
+    finally:
+        if child.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+        child.stdout.close()
+
+
+def reviewer_key_sha(role, info, what, argv, wait):
+    """The SHA-256 of the key of `role` that `argv` prints as its last line, run as the agent's own OS user (`info`,
+    its pwd entry) in bounds of time and size, or "- <why>", which holds no SHA-256."""
+    try:
+        code, out = reviewer_bounded(argv, wait, REVIEWER_KEY_OUT_MOST)
+    except OSError as e:
+        return f"- {what} did not start as {info.pw_name} ({e.strerror})"
+    lines = [line.strip() for line in out.decode("utf-8", "replace").splitlines() if line.strip()]
+    last = lines[-1] if lines else ""
+    if code == 0 and re.fullmatch(r"[0-9a-f]{64}", last):
+        return last
+    shown = "" if re.search(r"[0-9a-f]{64}", last) else hub.readback_text(last, 160)
+    return f"- {what} did not give the key of {role} as {info.pw_name} (exit " \
+           f"{'none, stopped' if code is None else code}{': ' + shown if shown else ''})"
+
+
+def reviewer_key_make(role, info, kit=KIT, wait=REVIEWER_KEY_STEP):
+    """The SHA-256 of the key of `role`, from `fleet.py key <role>` of root's own clone `kit`, run as the agent's own
+    OS user (`info`, its pwd entry) with only HOME, PATH and LANG of its own: it makes the key in that user's home when
+    it has none, and keeps a key file that is there. Or "- <why>", which holds no SHA-256."""
+    return reviewer_key_sha(role, info, "fleet.py key", [
+        "runuser", "-u", info.pw_name, "--", "env", "-i", f"HOME={info.pw_dir}", "PATH=/usr/local/bin:/usr/bin:/bin",
+        "LANG=C.UTF-8", REVIEWER_PYTHON, "-B", "-E", "-s", os.path.join(kit, "fleet.py"), "key", role], wait)
+
+
+def reviewer_key_read(role, info, wait=REVIEWER_KEY_STEP):
+    """The SHA-256 of the key in the key file of `role` as fleet.py reads it (fleet.load_agent_key: its text, with no
+    blank at its ends), read as the agent's own OS user by REVIEWER_KEY_READ, which writes nothing: "check" makes no
+    key and writes over no file (K2). Or "- <why>", which holds no SHA-256."""
+    return reviewer_key_sha(role, info, "the read of its key file", [
+        "runuser", "-u", info.pw_name, "--", "env", "-i", f"HOME={info.pw_dir}", "PATH=/usr/bin:/bin", "LANG=C.UTF-8",
+        REVIEWER_PYTHON, "-I", "-c", REVIEWER_KEY_READ, os.path.join(info.pw_dir, ".fleet", f"agent-{role}.key")], wait)
+
+
+def reviewer_key_answer(role, mode, folder=REVIEWER_TIPS, kit=KIT):
+    """Root's answer for the key of `role`, the SHA-256 or "- <why>": "new" (the hub holds no key of it) stops the
+    helper, then makes the first key as fleet-<role>, or takes the key file that is there; "check" (the hub holds one)
+    reads the SHA-256 of the key file that is there (reviewer_key_read): it makes no key, writes nothing and stops
+    nothing. A key file that is not one as fleet.py makes it is taken by neither (reviewer_key_file)."""
+    user = f"fleet-{role}"
+    try:
+        info = pwd.getpwnam(user)
+    except KeyError:
+        return f"- this host has no OS user {user}"
+    state, said = reviewer_key_file(role, info)
+    if state == "other":
+        return f"- the key file of {user} is not one that root takes: {said}"
+    if mode == "check":
+        if state != "yes":
+            return f"- {user} has no key file ({said}), and root makes no key for an agent that the hub holds a key of"
+        return reviewer_key_read(role, info)
+    try:
+        stopped = reviewer_helper_stop(role, folder)
+    except OSError as e:
+        stopped = f"root could not keep its mark of the helper of {role} ({e.strerror})"
+    if stopped:
+        return f"- {stopped}, so root made no key"
+    return reviewer_key_make(role, info, kit)
+
+
+class ReviewerKey:
+    """Root's side of the key step in one run of `reviewer-setup <role>`, as the hub's part prints its lines: one
+    answer, to the first REVIEWER_KEY_WANTED line, and only for the role of root's own argument, never for a role that
+    a line names (reviewer_key_answer); `held` when the hub's part then says that it holds that key."""
+
+    def __init__(self, role, folder=REVIEWER_TIPS, kit=KIT):
+        self.role, self.folder, self.kit = role, folder, kit
+        self.asked = self.given = self.held = False
+
+    def answer(self, line):
+        """The line to give the hub's part for its line `line`, or None."""
+        if line.startswith(hub.REVIEWER_KEY_WANTED) and not self.asked:
+            self.asked = True
+            asked = line[len(hub.REVIEWER_KEY_WANTED):]
+            if asked not in (f"{self.role} new", f"{self.role} check"):
+                return f"- root answers only for {self.role}, new or check"
+            reply = hub.readback_text(reviewer_key_answer(self.role, asked.split(" ")[1], self.folder, self.kit), 600)
+            self.given = bool(re.fullmatch(r"[0-9a-f]{64}", reply))
+            return reply
+        if self.given and line == hub.REVIEWER_KEY_HELD + self.role:
+            self.held = True
+        return None
+
+
+def reviewer_helper_after(role, held, folder=REVIEWER_TIPS):
+    """After the hub's part, and after its service started again: the helper of `role` that root stopped (its mark)
+    starts again when the hub said that it holds the key of the key file (held), or when there is no key file; a key
+    file that the hub may not hold keeps it stopped, with the mark, so that no request of it carries a key that the hub
+    does not know (K4), and the next run registers that key and starts it. One line says which."""
+    mark = reviewer_mark(role, folder)
+    if not os.path.lexists(mark):
+        return
+    user = f"fleet-{role}"
+    try:
+        info = pwd.getpwnam(user)
+    except KeyError:
+        return
+    if not held and reviewer_key_file(role, info)[0] != "no":
+        say(f"root does not start the helper of {role}: the home of {user} has a key file that the hub may not hold. "
+            f"Run this command again: it registers that key, then it starts the helper")
+        return
+    code, said = reviewer_helper(role, "start")
+    if code != 0:
+        say(f"the helper of {role} did not start again ({said[-200:] or code}): start it as {user} with systemctl "
+            f"--user start fleet-{role}.service")
+        return
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(mark)
+    say(f"the helper of {role} runs again, " + ("with the key that the hub holds" if held else
+                                                 "as before: no key file was made"))
+
+
+def reviewer_key_lines(folder=REVIEWER_TIPS, roles=None):
+    """Root's read-back of each reviewer's key on this host (Door's D214, K6): for each role of DUTY.md's table whose
+    OS user is here, whether its key file is there, with its mode, whether its helper runs, and root's mark of a helper
+    that it stopped. Never a byte or a hash of a key. The hub's read-back says whether the hub holds its key."""
+    for role in roles or hub.REVIEWER_ROLES:
+        user = f"fleet-{role}"
+        try:
+            info = pwd.getpwnam(user)
+        except KeyError:
+            continue
+        state, said = reviewer_key_file(role, info)
+        found = reviewer_helper(role, "is-active")[1]
+        runs = "runs" if found in REVIEWER_RUNNING else "does not run" if found in REVIEWER_STOPPED else \
+            f"unknown ({found[-100:]})"
+        mark = "; root stopped it in a run of reviewer-setup, and starts it when the hub holds its key" if \
+            os.path.lexists(reviewer_mark(role, folder)) else ""
+        say(f"{role} on this host: key file " + ("yes, " + said if state == "yes" else "no" if state == "no" else
+                                                 "not usable: " + said) + f"; its helper {runs}{mark}")
+
+
 class ReviewerPause(HubPause):
     """The hub's service, stopped by root for the time of the hub's part of reviewer-setup (which takes the records'
     lock that the service holds while it runs: hub.reviewer_hub_open), and started again in every case, in HubPause's
@@ -7932,13 +8181,16 @@ class ReviewerPause(HubPause):
         return False
 
 
-def reviewer_hub_run(args, hub_user=REVIEWER_HUB_USER, wait=REVIEWER_WAIT):
+def reviewer_hub_run(args, hub_user=REVIEWER_HUB_USER, wait=REVIEWER_WAIT, answer=None):
     """(exit status, its lines, the config commit of its last line or None) of `python3 -m hub <args>` in the hub's
     checkout, as the hub's user (runuser), with only HOME, XDG_RUNTIME_DIR, PATH and LANG of its own: the hub's own
     code, as its service runs it (no argument but these), never root's. It runs in a session of its own, with no
     terminal of root's that it could write into, and each line comes with no control character (hub.readback_text),
     so that nothing that the hub's user wrote acts on root's terminal. A run that is stopped (its time, or a signal to
-    root's command) ends its part too, so that the hub's lock is free when its service starts again."""
+    root's command) ends its part too, so that the hub's lock is free when its service starts again. `answer(line)`,
+    for each whole line as it comes, to the end of the run (also each line after its answer, which says what the hub
+    did with it): a line to give the hub's part on its standard input, or None; only the first such line goes, and
+    then that input closes. With no `answer` its input is empty."""
     try:
         info = pwd.getpwnam(hub_user)
     except KeyError:
@@ -7949,11 +8201,11 @@ def reviewer_hub_run(args, hub_user=REVIEWER_HUB_USER, wait=REVIEWER_WAIT):
             "LANG=C.UTF-8", "sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", checkout, REVIEWER_PYTHON, "-m", "hub",
             *args]
     try:
-        child = subprocess.Popen(argv, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, start_new_session=True)
+        child = subprocess.Popen(argv, cwd="/", stdin=subprocess.PIPE if answer else subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     except OSError as e:
         raise Stop(f"the hub's part did not start ({e.strerror}).") from None
-    out, deadline = bytearray(), time.monotonic() + wait
+    out, deadline, seen = bytearray(), time.monotonic() + wait, 0
     try:
         while True:             # at most REVIEWER_OUT_MOST bytes in root's memory, and only for `wait` seconds
             left = deadline - time.monotonic()
@@ -7967,6 +8219,16 @@ def reviewer_hub_run(args, hub_user=REVIEWER_HUB_USER, wait=REVIEWER_WAIT):
             out += part
             if len(out) > REVIEWER_OUT_MOST:
                 raise Stop(f"the hub's part wrote more than {REVIEWER_OUT_MOST} bytes, and it is stopped now.")
+            while answer and out.find(b"\n", seen) >= 0:      # each whole line, as it comes, to the end of the run
+                end = out.find(b"\n", seen)
+                line, seen = hub.readback_text(out[seen:end].decode("utf-8", "replace"), 4000), end + 1
+                reply = answer(line)
+                if reply is not None and child.stdin:       # one answer only: then its input ends
+                    stdin, child.stdin = child.stdin, None
+                    with contextlib.suppress(OSError):
+                        stdin.write(reply.encode() + b"\n")
+                    with contextlib.suppress(OSError):
+                        stdin.close()
         child.wait(max(1.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         raise Stop(f"the hub's part did not end in {wait} seconds, and it is stopped now.") from None
@@ -7977,6 +8239,9 @@ def reviewer_hub_run(args, hub_user=REVIEWER_HUB_USER, wait=REVIEWER_WAIT):
             with contextlib.suppress(subprocess.TimeoutExpired):
                 child.wait(30)
         child.stdout.close()
+        if child.stdin:
+            with contextlib.suppress(OSError):
+                child.stdin.close()
     lines = [hub.readback_text(line, 4000) for line in out.decode("utf-8", "replace").split("\n") if line.strip()]
     # the tip of a run that ended with 0 only, from its last tip line: a warning at its exit can follow that line
     tips = [line[len(hub.REVIEWER_TIP):] for line in lines if line.startswith(hub.REVIEWER_TIP)]
@@ -8014,22 +8279,29 @@ def reviewer_tip_keep(tip, folder=REVIEWER_TIPS):
 def cmd_reviewer_setup(args):
     """reviewer-setup <role>, as root on the hub's Linux host, from root's own clone: the role's program is checked
     here (reviewer_program_refusal); then the hub's service stops, the hub's own part runs as the hub's user under the
-    hub's lock (hub.reviewer_setup: the read-back, DUTY.md's apply steps 1, 3, 4 and 5, the read-back again), and the
-    service starts again in every case in which this run stopped it. Root keeps the config commit of the read-back
-    for the next one. Nothing on the owner's screen calls it."""
+    hub's lock (hub.reviewer_setup: the read-back, DUTY.md's apply steps 1, 3, 4, the agent key and step 5, the
+    read-back again), and the service starts again in every case in which this run stopped it. The agent key: root
+    answers the hub's part (ReviewerKey), and after the service starts again it starts the helper that it stopped
+    (reviewer_helper_after). Root keeps the config commit of the read-back for the next one. Nothing on the owner's
+    screen calls it."""
     reviewer_root(f"reviewer-setup {args.role}")
     with one_run(REVIEWER_LOCK, busy=REVIEWER_BUSY):
         refused = reviewer_program_refusal(args.role)
         if refused:
             raise Stop(f"{refused}. Nothing changed.")
         say(f"the program {REVIEWER_BIN}/founderizer-{args.role}-mcp and what it runs are root's alone")
-        since = reviewer_tip()
-        with ReviewerPause() as pause:
-            if pause.stop():
-                say("the hub's service is stopped for the time of this command; it starts again at its end")
-            code, lines, tip = reviewer_hub_run([hub.REVIEWER_SETUP_FLAG, args.role, since or "-"])
-            for line in lines:
-                print(line, flush=True)
+        since, key = reviewer_tip(), ReviewerKey(args.role)
+        try:
+            with ReviewerPause() as pause:
+                if pause.stop():
+                    say("the hub's service is stopped for the time of this command; it starts again at its end")
+                code, lines, tip = reviewer_hub_run([hub.REVIEWER_SETUP_FLAG, args.role, since or "-"],
+                                                    answer=key.answer)
+                for line in lines:
+                    print(line, flush=True)
+        finally:
+            reviewer_helper_after(args.role, key.held)
+        reviewer_key_lines(roles=(args.role,))
         if tip:
             reviewer_tip_keep(tip)
         if code != 0 or tip is None:
@@ -8039,12 +8311,14 @@ def cmd_reviewer_setup(args):
 def cmd_reviewer_readback(args):
     """reviewer-readback, as root on the hub's Linux host, from root's own clone: the hub's read-back alone
     (hub.reviewer_readback), as the hub's user, beside the hub that runs; root keeps its config commit for the next
-    one. It changes nothing of the hub's."""
+    one. Then root's own lines of each reviewer's key file and helper on this host (reviewer_key_lines). It changes
+    nothing of the hub's."""
     reviewer_root("reviewer-readback")
     with one_run(REVIEWER_LOCK, busy=REVIEWER_BUSY):
         code, lines, tip = reviewer_hub_run([hub.REVIEWER_READBACK_FLAG, reviewer_tip() or "-"])
         for line in lines:
             print(line, flush=True)
+        reviewer_key_lines()
         if tip:
             reviewer_tip_keep(tip)
         if code != 0 or tip is None:

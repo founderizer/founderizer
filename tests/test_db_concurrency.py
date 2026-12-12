@@ -14,6 +14,7 @@ import ast
 import collections
 import gc
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -358,6 +359,301 @@ class Reads(test_ui_api.OwnerAPI):
         hub.readers_for(self.path)
         self.assertIsNone(hub.READERS["path"])
         self.assertEqual(hub.db_read_one("SELECT v FROM kv WHERE k='r13'")["v"], "kept")
+
+    def test_integrity_check_stays_ok_after_fts5_writes_on_wal_readers(self):
+        """PRAGMA quick_check runs on a fresh read connection rather than a pooled WAL reader: FTS5 writes to
+        knowledge_fts, memory_fts and history_fts between two six-hourly checks never trigger SQLite's stale-cache
+        false positive 'malformed inverted index'."""
+        self.addCleanup(hub.INTEGRITY_CHECKED.__setitem__, 0, None)
+        self.assertTrue(hub.KNOWLEDGE_FTS[0])
+        self.assertTrue(hub.MEMORY_FTS[0])
+        self.assertTrue(hub.HISTORY_FTS[0])
+        with hub.write_tx():
+            hub.DB.execute("INSERT INTO knowledge_fts(path, blob, title, body) VALUES('knowledge/owner/a.md','1','A','alpha')")
+            mid = hub.DB.execute("INSERT INTO memories(agent,kind,text,prevents,about,created,request_id) "
+                                 "VALUES('manager','lesson','alpha','beta','gamma',1.0,'req-1')").lastrowid
+            hub.DB.execute("INSERT INTO memory_fts(rowid,text,prevents,about) VALUES(?,?,?,?)",
+                           (mid, "alpha", "beta", "gamma"))
+            hub.DB.execute("INSERT INTO history_fts(rowid,text,agent) VALUES(1,'alpha beta','a1')")
+        t0 = 1_800_000_000.0
+        hub.integrity_check(t0)
+        self.assertEqual(hub.kv_get("integrity"), "ok")
+        with hub.write_tx():
+            hub.DB.execute("INSERT INTO knowledge_fts(path, blob, title, body) VALUES('knowledge/owner/b.md','2','B','delta')")
+        hub.integrity_check(t0 + hub.INTEGRITY_EVERY + 1)
+        self.assertEqual(hub.kv_get("integrity"), "ok")
+        with hub.write_tx():
+            for i in range(2, 40):
+                hub.DB.execute("INSERT INTO knowledge_fts(path, blob, title, body) VALUES(?,?,?,?)",
+                               (f"knowledge/owner/f{i}.md", str(i), f"T{i}", f"word{i} common"))
+                mid = hub.DB.execute("INSERT INTO memories(agent,kind,text,prevents,about,created,request_id) "
+                                     "VALUES('manager','lesson',?,?,?,?,?)",
+                                     (f"mem {i} common", "p", "a", float(i), f"req-{i}")).lastrowid
+                hub.DB.execute("INSERT INTO memory_fts(rowid,text,prevents,about) VALUES(?,?,?,?)",
+                               (mid, f"mem {i} common", "p", "a"))
+                hub.DB.execute("INSERT INTO history_fts(rowid,text,agent) VALUES(?,?,?)",
+                               (i, f"hist {i} common", "a1"))
+            hub.DB.execute("INSERT INTO knowledge_fts(knowledge_fts) VALUES('optimize')")
+            hub.DB.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')")
+            hub.DB.execute("INSERT INTO history_fts(history_fts) VALUES('optimize')")
+        hub.integrity_check(t0 + 2 * hub.INTEGRITY_EVERY + 2)
+        self.assertEqual(hub.kv_get("integrity"), "ok")
+
+    def test_integrity_check_uses_a_fresh_closed_connection_and_never_touches_the_pool_or_snap(self):
+        """A pooled reader in READERS['idle'] and SNAP.conn never execute PRAGMA quick_check; integrity_check opens
+        one fresh read connection, leaves READERS['idle'] holding the same objects, and closes the fresh connection."""
+        self.addCleanup(hub.INTEGRITY_CHECKED.__setitem__, 0, None)
+        hub.db_read_one("SELECT 1")
+        self.assertTrue(hub.READERS["idle"])
+        pooled_ids = [id(c) for c in hub.READERS["idle"]]
+        pooled_sql = []
+        for conn in hub.READERS["idle"]:
+            conn.set_trace_callback(pooled_sql.append)
+            self.addCleanup(conn.set_trace_callback, None)
+        opened = []
+        real_connect = sqlite3.connect
+
+        def spy_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            opened.append(conn)
+            return conn
+
+        with patch.object(hub.sqlite3, "connect", side_effect=spy_connect):
+            hub.integrity_check(1_800_000_000.0)
+        self.assertEqual(hub.kv_get("integrity"), "ok")
+        self.assertEqual([s for s in pooled_sql if "quick_check" in s.lower()], [])
+        self.assertEqual([id(c) for c in hub.READERS["idle"]], pooled_ids)
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+        # Even if SNAP.conn holds a pooled reader, integrity_read never runs quick_check on SNAP.conn.
+        snap_sql = []
+        snap_conn = hub.READERS["idle"][0]
+        snap_conn.set_trace_callback(snap_sql.append)
+        hub.SNAP.conn = snap_conn
+        try:
+            self.assertEqual(hub.integrity_read(), ["ok"])
+        finally:
+            hub.SNAP.conn = None
+            snap_conn.set_trace_callback(None)
+        self.assertEqual([s for s in snap_sql if "quick_check" in s.lower()], [])
+
+    def test_integrity_check_runs_quick_check_without_holding_lock(self):
+        """PRAGMA quick_check reaches SQLite on its fresh connection while another thread holds LOCK in write_tx."""
+        self.addCleanup(hub.INTEGRITY_CHECKED.__setitem__, 0, None)
+        checked = threading.Event()
+        real_connect = sqlite3.connect
+
+        def spy_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(lambda s: checked.set() if "quick_check" in s.lower() else None)
+            return conn
+
+        done = []
+
+        def run():
+            with patch.object(hub.sqlite3, "connect", side_effect=spy_connect):
+                hub.integrity_check(1_800_000_000.0)
+            done.append(True)
+
+        with hub.write_tx():
+            hub.kv_set("r13", "holding")
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            self.addCleanup(worker.join, 10)
+            self.assertTrue(checked.wait(10))
+            self.assertEqual(done, [])          # quick_check ran without LOCK; write_tx waits for LOCK after it
+        worker.join(10)
+        self.assertEqual(done, [True])
+        self.assertEqual(hub.kv_get("integrity"), "ok")
+
+    def test_integrity_check_error_closes_connection_and_leaves_state_unchanged(self):
+        """A failure during PRAGMA quick_check closes its fresh connection, keeps READERS['idle'] and kv untouched,
+        and makes this process wait INTEGRITY_EVERY before its next try; an open failure falls back to DB under LOCK."""
+        self.addCleanup(hub.INTEGRITY_CHECKED.__setitem__, 0, None)
+        t0 = 1_800_000_000.0
+        old_at = t0 - hub.INTEGRITY_EVERY - 10
+        hub.kv_set("integrity", "ok")
+        hub.kv_set("integrity_at", old_at)
+        hub.INTEGRITY_CHECKED[0] = None
+        hub.db_read_one("SELECT 1")
+        pooled_ids = [id(c) for c in hub.READERS["idle"]]
+        real_connect = sqlite3.connect
+        raw_conns = []
+
+        class FailingConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, *args):
+                if "quick_check" in sql.lower():
+                    raise sqlite3.DatabaseError("simulated corruption")
+                return self._inner.execute(sql, *args)
+
+            def close(self):
+                self._inner.close()
+
+        def failing_connect(*args, **kwargs):
+            inner = real_connect(*args, **kwargs)
+            raw_conns.append(inner)
+            return FailingConn(inner)
+
+        with patch.object(hub.sqlite3, "connect", side_effect=failing_connect):
+            with self.assertRaises(sqlite3.DatabaseError):
+                hub.integrity_check(t0)
+        self.assertEqual(len(raw_conns), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            raw_conns[0].execute("SELECT 1")
+        self.assertEqual([id(c) for c in hub.READERS["idle"]], pooled_ids)
+        self.assertEqual(hub.kv_get("integrity"), "ok")
+        self.assertEqual(float(hub.kv_get("integrity_at")), old_at)
+        self.assertEqual(hub.INTEGRITY_CHECKED, [hub.DB, t0])
+        # The try that raised waits INTEGRITY_EVERY in this process: the next tick opens nothing, though the stored
+        # stamp is old.
+        with patch.object(hub.sqlite3, "connect", side_effect=failing_connect):
+            hub.integrity_check(t0 + 5)
+        self.assertEqual(len(raw_conns), 1)
+        # Open error falls back to DB under LOCK and completes cleanly.
+        t1 = t0 + hub.INTEGRITY_EVERY
+        with patch.object(hub.sqlite3, "connect", side_effect=sqlite3.OperationalError("cannot open")):
+            hub.integrity_check(t1)
+        self.assertEqual(hub.kv_get("integrity"), "ok")
+        self.assertEqual(float(hub.kv_get("integrity_at")), t1)
+        self.assertEqual(hub.INTEGRITY_CHECKED, [hub.DB, None])
+
+    def test_a_records_file_that_is_not_there_is_never_made_again_empty(self):
+        """When the readers' path names no file, the fresh read-only connection cannot open it: the check falls back
+        to DB under LOCK, gives DB's own answer, and no empty file appears at that path to pass the check."""
+        self.assertIs(hub.READERS["db"], hub.DB)
+        missing = os.path.join(os.path.dirname(self.path), "moved-away.db")
+        self.assertFalse(os.path.exists(missing))
+        with patch.dict(hub.READERS, {"path": missing}):
+            self.assertEqual(hub.integrity_read(), ["ok"])
+        self.assertFalse(os.path.exists(missing))
+
+    def test_a_check_that_keeps_raising_is_never_read_at_each_pass_whatever_the_stamp(self):
+        """A check that raises keeps the stored result and stamp, and this process tries again only INTEGRITY_EVERY
+        later: for a failure stored before start (the first-pass recheck), a stamp in the future (with "ok" or with a
+        failure), and an old stamp. The next ticks read nothing; a later pass tries again (a bound, not a stop)."""
+        self.addCleanup(hub.INTEGRITY_CHECKED.__setitem__, slice(None), [None, None])
+        t0 = 1_800_000_000.0
+        cases = (("row 3 missing from index", t0 - 60),
+                 ("ok", t0 + 3600),
+                 ("row 3 missing from index", t0 + 3600),
+                 ("ok", t0 - hub.INTEGRITY_EVERY - 10))
+        for stored, at in cases:
+            with self.subTest(stored=stored, at=at - t0):
+                calls = []
+
+                def failing_read():
+                    calls.append(True)
+                    raise sqlite3.DatabaseError("database disk image is malformed")
+
+                hub.INTEGRITY_CHECKED[:] = [None, None]
+                hub.kv_set("integrity", stored)
+                hub.kv_set("integrity_at", at)
+                with patch.object(hub, "integrity_read", side_effect=failing_read):
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        hub.integrity_check(t0)
+                    self.assertEqual(len(calls), 1)
+                    hub.integrity_check(t0 + 5)
+                    hub.integrity_check(t0 + 10)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(hub.kv_get("integrity"), stored)
+                    self.assertEqual(float(hub.kv_get("integrity_at")), at)
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        hub.integrity_check(t0 + 2 * hub.INTEGRITY_EVERY)
+                    self.assertEqual(len(calls), 2)
+
+    def test_integrity_check_fallback_without_wal_readers_and_in_memory(self):
+        """With WAL readers off or an in-memory database, integrity_check falls back to DB under LOCK."""
+        self.addCleanup(hub.INTEGRITY_CHECKED.__setitem__, 0, None)
+        t0 = 1_800_000_000.0
+        hub.readers_for(None)
+        hub.integrity_check(t0)
+        self.assertEqual(hub.kv_get("integrity"), "ok")
+        memory = sqlite3.connect(":memory:", check_same_thread=False)
+        memory.row_factory = sqlite3.Row
+        self.addCleanup(memory.close)
+        hub.DB.backup(memory)
+        with patch.object(hub, "DB", memory):
+            hub.readers_for(":memory:")
+            hub.kv_set("integrity", "stored error")
+            hub.kv_set("integrity_at", t0 - 60)
+            hub.integrity_check(t0)
+            self.assertEqual(hub.kv_get("integrity"), "ok")
+
+    def test_integrity_check_start_recheck_future_stamp_and_backward_clock(self):
+        """A failure stored before start or restore is rechecked on the first pass (waking apps via state), a stored
+        'ok' is not rechecked early, a future stamp runs once, and a backward clock after a failure never loops."""
+        self.addCleanup(hub.INTEGRITY_CHECKED.__setitem__, 0, None)
+        t0 = 1_800_000_000.0
+        calls = []
+        reply = [["ok"]]
+
+        def fake_read():
+            calls.append(True)
+            return list(reply[0])
+
+        with patch.object(hub, "integrity_read", side_effect=fake_read):
+            # Stored "ok" before this process checked DB: no early check.
+            hub.INTEGRITY_CHECKED[0] = None
+            hub.kv_set("integrity", "ok")
+            hub.kv_set("integrity_at", t0 - 60)
+            hub.integrity_check(t0)
+            self.assertEqual(len(calls), 0)
+
+            # Failure stored before start: first pass checks immediately, clears to "ok", and bumps state change token.
+            hub.INTEGRITY_CHECKED[0] = None
+            hub.kv_set("integrity", "malformed inverted index for FTS5 table main.knowledge_fts")
+            hub.kv_set("integrity_at", t0 - 60)
+            before_state = int(hub.change_token().split(".")[1])
+            hub.integrity_check(t0)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(hub.kv_get("integrity"), "ok")
+            self.assertEqual(float(hub.kv_get("integrity_at")), t0)
+            self.assertGreater(int(hub.change_token().split(".")[1]), before_state)
+
+            # Failure stored in a restored DB (new DB object while INTEGRITY_CHECKED holds the old DB): first pass clears.
+            restored = sqlite3.connect(":memory:", check_same_thread=False)
+            restored.row_factory = sqlite3.Row
+            self.addCleanup(restored.close)
+            hub.DB.backup(restored)
+            with patch.object(hub, "DB", restored):
+                hub.kv_set("integrity", "malformed inverted index")
+                hub.kv_set("integrity_at", t0 - 60)
+                hub.integrity_check(t0)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(hub.kv_get("integrity"), "ok")
+            # Restore hub.INTEGRITY_CHECKED to None before testing in-process failure on hub.DB.
+            hub.INTEGRITY_CHECKED[0] = None
+
+            # Failure found in this process: next pass inside INTEGRITY_EVERY does not recheck.
+            reply[0] = ["row 3 missing from index"]
+            hub.kv_set("integrity_at", t0 - hub.INTEGRITY_EVERY - 1)
+            hub.integrity_check(t0)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(hub.kv_get("integrity"), "row 3 missing from index")
+            self.assertIs(hub.INTEGRITY_CHECKED[0], hub.DB)
+            hub.integrity_check(t0 + 5)
+            self.assertEqual(len(calls), 3)
+
+            # Clock jumps backward after a failure: runs once to restamp, then skips on the next pass (no loop).
+            hub.integrity_check(t0 - 100)
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(float(hub.kv_get("integrity_at")), t0 - 100)
+            hub.integrity_check(t0 - 95)
+            self.assertEqual(len(calls), 4)
+
+            # Future stamp on "ok": runs once to restamp, then skips on the next pass.
+            reply[0] = ["ok"]
+            hub.kv_set("integrity", "ok")
+            hub.kv_set("integrity_at", t0 + 3600)
+            hub.integrity_check(t0)
+            self.assertEqual(len(calls), 5)
+            self.assertEqual(float(hub.kv_get("integrity_at")), t0)
+            hub.integrity_check(t0 + 5)
+            self.assertEqual(len(calls), 5)
 
 
 # ---------------------------------------------------------------- the timers' pass

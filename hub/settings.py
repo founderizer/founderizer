@@ -2,8 +2,8 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds the fleet's
 # settings.
 
-import contextlib, fcntl, hashlib, ipaddress, json, lifecycle, os, re, sqlite3, subprocess, time, unicodedata
-import urllib.error, urllib.parse, urllib.request
+import contextlib, fcntl, hashlib, ipaddress, json, lifecycle, os, re, select, sqlite3, subprocess, sys, time
+import unicodedata, urllib.error, urllib.parse, urllib.request
 
 
 # ---------------------------------------------------------------- the fleet's settings (AUTONOMY.md section 4)
@@ -2617,6 +2617,14 @@ REVIEWER_SETUP = "reviewer-setup"                   # the command, as each subje
 REVIEWER_SETUP_FLAG = "--reviewer-setup"            # python3 -m hub --reviewer-setup <role> <commit, or ->
 REVIEWER_READBACK_FLAG = "--reviewer-readback"      # python3 -m hub --reviewer-readback <commit, or ->
 REVIEWER_TIP = "reviewer-setup tip "                # the last line of both: the commit that root keeps
+# The agent key (Door's D214): the hub's part asks root for the SHA-256 of the role's key with one line,
+# REVIEWER_KEY_WANTED "<role> new" (the hub holds no key of it: root may make the first) or "<role> check" (it holds
+# one: root makes none), and reads root's one line on its standard input, the SHA-256 or "- <why>". REVIEWER_KEY_HELD
+# "<role>" says that the hub holds the key of the role's key file now, and root starts its helper again after it.
+REVIEWER_KEY_WANTED = "reviewer-setup key wanted "
+REVIEWER_KEY_HELD = "reviewer-setup key held "
+REVIEWER_KEY_WAIT = 300         # seconds that the hub's part waits for root's answer (root's part: REVIEWER_KEY_STEP)
+REVIEWER_KEY_BY = "the reviewer setup (root's reviewer-setup command)"     # who registered it, in the hub's log
 REVIEWER_MCP_TITLE = "Reviewer tools"
 # DUTY.md's "Server name" column where it is not the program's name (Release's answer of 7 December 2026): a server's
 # name has 31 characters at most (lifecycle.MCP_NAME), and founderizer-reviewer-security-mcp has 33. The name keeps
@@ -2843,11 +2851,13 @@ def setup_subjects(role):
         SETUP_SUBJECT[:] = []
 
 
-def reviewer_setup(role, say, since=None):
-    """DUTY.md's apply steps 1, 3, 4 and 5 for `role` on this hub, in their order, each through the hub's own function
-    and its checks, in the hub's turn and under LOCK (kit_lock) from the read-back before to the read-back after
-    (Door's needs; the brief's "What it does"). Before the first write: the server's name and entry of step 3
-    (lifecycle.mcp_server: a name of 1 to 31 characters), so that no run stops after the mark for them.
+def reviewer_setup(role, say, since=None, ask=None):
+    """DUTY.md's apply steps 1, 3, 4 and 5 for `role` on this hub, with the agent key between steps 4 and 5, in their
+    order, each through the hub's own function and its checks, in the hub's turn and under LOCK (kit_lock) from the
+    read-back before to the read-back after (Door's needs; the brief's "What it does"). Before the first write: the
+    server's name and entry of step 3 (lifecycle.mcp_server: a name of 1 to 31 characters), so that no run stops after
+    the mark for them. `ask(role, "new" or "check")` is root's answer for the key (reviewer_key): the key's SHA-256, or
+    "- <why>"; with no `ask` no key is given and the run is refused at that step.
     - Step 1: refused for an agent with other settings (reviewer_agent_refusals). An active agent with no mark is first
       taken out of activity (save_agent_settings, active false). Then each case of the step's list refuses
       (reviewer_list_refusals), every box goes off, `can` [] (Shell, web, browser and screen: save_agent_settings,
@@ -2859,6 +2869,8 @@ def reviewer_setup(role, say, since=None):
       which root's part checked on this host (hubsetup.reviewer_program_refusal, Door's need 2), so the entry is
       that constant (reviewer_mcp_entry) and nothing else is written here.
     - Step 4: the published profile (save_profile, reviewer_profile), whose SHA-256 it says.
+    - The agent key (reviewer_key, Door's D214): before step 5, so that a missing key is found and given before the
+      owner is asked for a sign-in (K7).
     - Step 5: the activation, only when the hub's own rule passes (activation_missing). Else it says what waits, and
       asks its server for a setup check at the helper's next report of the agent's settings of now, so that a run
       after the owner's sign-in finds one (start_machine_check). A check before the mark never passes that rule
@@ -2887,7 +2899,7 @@ def reviewer_setup(role, say, since=None):
     with kit_lock(), setup_subjects(role):
         tip = reviewer_readback(say, since)
         try:
-            reviewer_steps(role, program, sections, say, wrote, now_team)
+            reviewer_steps(role, program, sections, say, wrote, now_team, ask)
         except Refusal:
             if made:            # need 5: the read-back after the writes of this run, before its refusal's line
                 say(f"the read-back after this run's {len(made)} write(s), before its refusal:")
@@ -2897,7 +2909,7 @@ def reviewer_setup(role, say, since=None):
         return reviewer_readback(say, tip)
 
 
-def reviewer_steps(role, program, sections, say, wrote, now_team):
+def reviewer_steps(role, program, sections, say, wrote, now_team, ask=None):
     """The steps of reviewer_setup, in its turn: each check before the first write, then the writes in their order."""
     entry = reviewer_mcp_entry(role)
     try:            # the server's name and entry before any write, so that no run stops after the mark (step 3)
@@ -2941,6 +2953,7 @@ def reviewer_steps(role, program, sections, say, wrote, now_team):
           f"the profile of {role} is the published one, SHA-256 "
           f"{hashlib.sha256(render_profile(role, sections).encode()).hexdigest()}")
     team, sha = now_team()
+    reviewer_key(role, team, say, ask)
     if team["agents"][role].get("active", True) is not False:
         say(f"step 5: {role} is active already")
     else:
@@ -2957,6 +2970,49 @@ def reviewer_steps(role, program, sections, say, wrote, now_team):
             say("step 5: run this command again after the check, within 60 minutes of it")
         else:
             wrote(5, save_agent_settings(role, {"base_sha256": sha, "active": True}), f"{role} is active")
+
+
+def reviewer_key(role, team, say, ask):
+    """The agent key of `role` (Door's D214, K1 to K5): its FIRST key, which root's part makes as the agent's own OS
+    user fleet-<role>, in that user's home, with `fleet.py key` (mode 600; the key is never printed and on no command
+    line: hubsetup.reviewer_key_answer). This part gets only its SHA-256, on its standard input (`ask`), and registers
+    it through the hub's key store by install_key's own rule (first_agent_key: a first key only, the same key again
+    changes nothing, another one is refused, and the agent runs on this hub's own server, from `team`'s hub entry and
+    never from root's line), source "server", with a line in the hub's log that names the command and the agent,
+    never the hash. A first key only for an agent in setup (not active), as K1 says. When the hub holds a key of `role`
+    already, root makes none ("check"): it gives the SHA-256 of the key file of the agent's home, which must be the key
+    that the hub holds. REVIEWER_KEY_HELD then says that the hub holds the key of that file, and root starts the
+    agent's helper again (K4). Refusal when the key step fails (an active agent with no key, no SHA-256 from root, or a
+    key that the hub's key store refuses): then nothing of the key changed, and the hub's log has the fault, never a
+    hash (K7: before step 5, so no sign-in is asked for and no setup check goes out)."""
+    known = q1("SELECT source, created FROM agent_keys WHERE agent=?", (role,))
+    if not known and team["agents"][role].get("active", True) is not False:
+        log("hub", f"{REVIEWER_KEY_BY} gave {role} no agent key: it is active (a first key only for an agent in setup)")
+        raise Refusal(409, f"{role} is active and has no agent key: the reviewer setup gives a first key only to an "
+                           f"agent in setup (not active). Nothing of its key changed")
+    answer = ask(role, "check" if known else "new") if ask else "- no part of root answers for the key in this run"
+    if not isinstance(answer, str) or not re.fullmatch(r"[0-9a-f]{64}", answer):
+        why = readback_text(answer[2:] if isinstance(answer, str) and answer.startswith("- ") else
+                            "root gave no SHA-256 in time" if answer is None else "root gave no SHA-256", 300)
+        log("hub", f"{REVIEWER_KEY_BY} gave {role} no agent key: {why}")    # K7: a fault in the record, no question
+        if known:
+            raise Refusal(409, f"{role} has an agent key already (source {readback_text(known['source'], 20)}, since "
+                               f"{readback_time(known['created'])}), and root gave no SHA-256 of its key file: {why}. "
+                               f"Only the owner replaces a key. Nothing of its key changed")
+        raise Refusal(409, f"the agent key of {role} was not made: {why}. The hub registered no key")
+    try:
+        new = first_agent_key(role, (team.get("hub") or {}).get("machine"), answer)
+    except Refusal as e:            # K7; its words name the agent and the machine, never a hash
+        log("hub", f"{REVIEWER_KEY_BY} gave {role} no agent key: {readback_text(str(e), 300)}")
+        raise
+    if new:
+        log("hub", f"{REVIEWER_KEY_BY} registered {role}'s agent key")
+        say(f"agent key: the first key of {role} is registered (source server); fleet-{role} made it in its own home")
+    else:
+        row = dict(q1("SELECT source, created FROM agent_keys WHERE agent=?", (role,)) or {})
+        say(f"agent key: {role} has its key already (source {readback_text(row.get('source'), 20)}, since "
+            f"{readback_time(row.get('created'))}), and the key file of its home holds that key")
+    say(REVIEWER_KEY_HELD + role)
 
 
 _NO_VALUE = object()        # a key that one side of a comparison of team.json lacks (team_paths)
@@ -3057,10 +3113,11 @@ def reviewer_readback(say, since=None):
     """Door's read-back of this hub (its ruling, point 5; the brief's need 5), before and after the command's writes:
     addresses.owner, the owner devices, owner-key.json, and the owner device codes and device certificates that can
     still link one; each agent's team line (with active, the mark, the boxes, the Shell box, the tools, the right to
-    make logins, the OS user, the agent key and the grants); the MCP servers; the profiles; the open standing items,
-    the duties (responsibilities) and the wake-up rules; the secrets with their holders; the machines with their
-    server keys; the people's links to agents and the chat app accounts; the release track, automatic
-    releases and the control hold; and each config commit since `since` (reviewer_commits). Names, hashes, counts
+    make logins, the OS user, the agent key and the grants: the agent key as registered yes or no, with its source
+    and time, never a hash, Door's D214 K6); the MCP servers; the profiles; the open standing items, the duties
+    (responsibilities) and the wake-up rules; the secrets with their holders; the machines with their server keys; the
+    people's links to agents and the chat app accounts; the release track, automatic releases and the control hold;
+    and each config commit since `since` (reviewer_commits). Names, hashes, counts
     and yes or no only, never a secret: a credential or a text only as the first 12 characters of its SHA-256, an
     e-mail address only as its hash (readback_text), an MCP server's address only as its host, and no value of its
     env or its settings. It only reads. Returns the configuration commit that it read, which root keeps for the next
@@ -3107,8 +3164,10 @@ def reviewer_readback(say, since=None):
         say(f"  {t(r['device'], 60)} ({t(r['role'], 20)}): SHA-256 {t(str(r['tbs_sha256'])[:12])}, until "
             f"{readback_time(r['not_after'])}")
     say(f"agents: {len(agents_)}")
+    keys = {r["agent"]: r for r in q("SELECT agent, source, created FROM agent_keys")}
     for name, a in sorted(agents_.items()):
-        can, user, key = a.get("can"), agent_os_user(team, name), agent_key(name)
+        can, user, key = a.get("can"), agent_os_user(team, name), keys.get(name)
+        key = f"yes (source {t(key['source'], 20)}, {readback_time(key['created'])})" if key else "no"
         shell = "off" if a.get("role") in ("worker", "lead") and isinstance(can, list) and "shell" not in can else "on"
         grants = [f"{what} " + (", ".join(f"{t(k, 60)}:{t(v, 20)}" for k, v in sorted(a[field].items(), key=str))
                                 if isinstance(a[field], dict) else ", ".join(t(x, 60) for x in a[field])
@@ -3128,7 +3187,7 @@ def reviewer_readback(say, since=None):
             f"[{', '.join(t(c, 20) for c in can) if isinstance(can, list) else 'none listed'}], Shell box {shell}, "
             f"tools [{', '.join(t(x, 40) for x in a.get('tools') or [])}], vault {t(a.get('vault', 'none'))}, "
             f"vault create {'yes' if a.get('vault_create') is True else 'no'}, "
-            f"agent key SHA-256 {t(key['sha256'][:12]) if key else 'none'}, grants: {'; '.join(grants) or 'none'}")
+            f"agent key registered {key}, grants: {'; '.join(grants) or 'none'}")
     servers = team.get("mcp") or {}
     say(f"MCP servers: {len(servers)}")
     for name, e in sorted(servers.items()):
@@ -3232,9 +3291,17 @@ def reviewer_setup_main(argv):
     before the hub's own parser (main): root's part (hubsetup.py reviewer-setup and reviewer-readback) runs them as
     the hub's user, in the hub's checkout. The commit is the one of root's last read-back. Each line is the read-back
     and the command's steps; the last line is REVIEWER_TIP and the configuration commit that it read last, or
-    "reviewer-setup refused: <why>". Exit 0, or 1 for a refusal."""
+    "reviewer-setup refused: <why>". Exit 0, or 1 for a refusal. The setup asks root for the agent key on its standard
+    output (REVIEWER_KEY_WANTED) and reads root's one line on its standard input, for REVIEWER_KEY_WAIT seconds at
+    most: the SHA-256, which it prints nowhere, or "- <why>" (reviewer_key)."""
     def say(line):
         print(line, flush=True)
+
+    def ask(role, mode):
+        say(f"{REVIEWER_KEY_WANTED}{role} {mode}")
+        if not select.select([sys.stdin], [], [], REVIEWER_KEY_WAIT)[0]:
+            return None
+        return sys.stdin.readline(200).strip()
     setup = argv[0] == REVIEWER_SETUP_FLAG
     since = argv[-1] if argv[-1] != "-" else None
     try:
@@ -3245,7 +3312,7 @@ def reviewer_setup_main(argv):
             raise Refusal(400, f"{readback_text(argv[1], 40)} is no role of DUTY.md's table: "
                                f"{', '.join(REVIEWER_ROLES)}. Nothing changed")
         reviewer_hub_open(write=setup)
-        tip = reviewer_setup(argv[1], say, since) if setup else reviewer_readback(say, since)
+        tip = reviewer_setup(argv[1], say, since, ask) if setup else reviewer_readback(say, since)
     except (Refusal, KitUnread, ValueError, OSError, sqlite3.Error) as e:
         say(f"{REVIEWER_SETUP} refused: {readback_text(e, 2000)}")
         return 1

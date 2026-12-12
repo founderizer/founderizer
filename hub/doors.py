@@ -4211,15 +4211,72 @@ def restore_by_hand(path, db_path):
     return 0
 
 
+# integrity_check: [the DB connection whose integrity this process tried last, the tick time of that try while it has
+# not ended (it raised), else None]
+INTEGRITY_CHECKED = [None, None]
+
+
+def integrity_read():
+    """Run PRAGMA quick_check on a fresh read-only WAL connection closed at once, never on a pooled reader of
+    READERS. SQLite's FTS5 xIntegrity caches index structure on a reused read connection and reports a false
+    'malformed inverted index' after the writer updates knowledge_fts, memory_fts or history_fts (verified on
+    SQLite 3.45.1 and 3.49.1). The connection opens the file read-only (mode=ro, as history_unindex's own
+    connection does), so a records file that is not there is never made again, empty, to pass the check. Falls back
+    to DB under LOCK (holding LOCK for all of the check, as db_read does) when WAL readers are off, this thread holds
+    LOCK, or opening the read connection raises sqlite3.Error. Never reads through SNAP.conn, which is a pooled
+    reader."""
+    if not LOCK._is_owned():
+        with READERS_LOCK:
+            path = READERS["path"] if READERS["db"] is DB else None
+        if path is not None:
+            conn = None
+            try:
+                conn = sqlite3.connect(f"file://{urllib.parse.quote(os.path.abspath(path))}?mode=ro", uri=True,
+                                       isolation_level=None, check_same_thread=False)
+                conn.execute("PRAGMA query_only=ON")
+            except sqlite3.Error:
+                if conn is not None:
+                    conn.close()
+                conn = None
+            except BaseException:
+                if conn is not None:
+                    conn.close()
+                raise
+            if conn is not None:
+                try:
+                    return [str(r[0]) for r in conn.execute("PRAGMA quick_check").fetchall()]
+                finally:
+                    conn.close()
+    with LOCK:
+        return [str(r[0]) for r in DB.execute("PRAGMA quick_check").fetchall()]
+
+
 def integrity_check(t0):
-    """A quick SQLite integrity check every six hours, from the hub tick. Its check reads a read connection of the
-    records with no LOCK (db_read), so that the writers do not wait for it: it reads all of the records, which took
-    seconds under LOCK on a large file. tick runs it outside a slice of LOCK (step `free`)."""
-    if t0 - float(kv_get("integrity_at") or 0) < INTEGRITY_EVERY:
+    """A quick SQLite integrity check every six hours, from the hub tick. Runs PRAGMA quick_check on a fresh
+    read-only connection outside LOCK (integrity_read), so writers do not wait and SQLite's FTS5 check never reads
+    stale virtual-table state on a pooled reader. A failure stored before this process started (or on a restored DB)
+    is checked on the first pass instead of waiting six hours; a stamp in the future is checked once; a clock jump
+    backward after a failure runs once and records the new stamp without looping. A check that raises stores nothing
+    (the result and the stamp of the last check that ended stay), and this process tries DB again only
+    INTEGRITY_EVERY after it, whatever the stored stamp is (a stored failure, a stamp in the future or an old one), so
+    a check that keeps raising never runs at each tick; a new process tries at once. tick runs it outside a slice of
+    LOCK (step `free`)."""
+    db = DB
+    raw_at = kv_get("integrity_at")
+    last_at = None if raw_at in (None, "") else float(raw_at)
+    checked, raised_at = INTEGRITY_CHECKED[0] is db, INTEGRITY_CHECKED[1]
+    recheck = not checked and kv_get("integrity") not in (None, "ok")
+    if not recheck and last_at is not None and 0 <= t0 - last_at < INTEGRITY_EVERY:
         return
-    rows = [str(r[0]) for r in db_read("PRAGMA quick_check")]
-    kv_set("integrity", "ok" if rows == ["ok"] else "; ".join(rows[:5])[:500])
-    kv_set("integrity_at", t0)
+    if checked and raised_at is not None and 0 <= t0 - raised_at < INTEGRITY_EVERY:
+        return
+    INTEGRITY_CHECKED[:] = [db, t0]
+    rows = integrity_read()
+    result = "ok" if rows == ["ok"] else "; ".join(rows[:5])[:500]
+    with write_tx():
+        kv_set("integrity", result)
+        kv_set("integrity_at", t0)
+    INTEGRITY_CHECKED[1] = None
 
 
 def applied_release():
