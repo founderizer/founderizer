@@ -446,9 +446,19 @@ class HelperRoutes:
             if row["state"] not in JOB_OPEN:
                 return self.json(409, {"error": f"the job is {row['state']}"})
             prompt = update["prompt"] or {}
-            if prompt.get("kind") == "signin" and (prompt["agent"] != row["agent"] or not q1(
-                    "SELECT id FROM signin_jobs WHERE id=? AND agent=?", (prompt["login"], row["agent"]))):
-                return self.json(409, {"error": "that sign-in is not this job's agent's"})
+            if prompt.get("kind") == "signin":
+                login = q1("SELECT state, detail, timed_out FROM signin_jobs WHERE id=? AND agent=?",
+                           (prompt["login"], row["agent"])) if prompt["agent"] == row["agent"] else None
+                if not login:
+                    return self.json(409, {"error": "that sign-in is not this job's agent's"})
+                # **A sign-in that failed before its job named it.** The machine can end it within seconds now (a
+                # window that stopped, a code the provider refused), before this service posted the prompt that
+                # names it, and sign_in_job_failed then found no job to end: the job waited at needs_owner for the
+                # quarter of an hour. It ends here with the sign-in's own words, and the service's wait ends at once.
+                if login["state"] == "failed":
+                    fail_sign_in_job(row, prompt["login"], login["detail"], bool(login["timed_out"]),
+                                     step=update["step"])
+                    return self.json(409, {"error": f"sign-in L-{prompt['login']} already failed"})
             if update["key_sha256"]:
                 try:
                     install_key(row, update["key_sha256"])

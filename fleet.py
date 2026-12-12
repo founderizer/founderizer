@@ -12689,6 +12689,21 @@ class Helper:
                         code = LOGIN_SHOWN_CODE[runtime].search(screen)
                         shown = code.group(0) if code else None
                     break
+                # **A window that ended before its link.** Nothing more can come from it, so the owner hears at once
+                # and not after ninety seconds, unless the runtime is signed in now (another agent of this OS user
+                # made the sign-in meanwhile): then the job is done. A sign-in for another account asks nothing.
+                if login_window_gone(session):
+                    if not (extra.get("replace") or extra.get("another")):
+                        reading = self.signed_in_reading(runtime)
+                        if reading is not True:
+                            time.sleep(1)
+                            reading = self.signed_in_reading(runtime)
+                        if reading is True and not self.sign_in_ended(runtime):
+                            return done()
+                    detail = f"{label}'s sign-in stopped before showing a link. Try again."
+                    self.say(f"sign-in L-{lid}: {detail}")
+                    self.send_status()
+                    return report("failed", detail=detail, timed_out=False)
                 # **A first-run question of the runtime's own, standing in front of the provider's link.** Fleet
                 # takes the option the runtime itself has selected, which is what a person pressing through its
                 # first run would get, and it does so only while a question is really waiting: a window showing
@@ -12712,7 +12727,23 @@ class Helper:
             wants = runtime in LOGIN_WANTS_CODE
             link = {"url": url, "shows_code": shown, "wants_code": wants}     # sent again to a hub that lost it
             report("needs_owner", **link)
-            typed = self.await_login_code(lid, session, link) if wants else True
+            # A window that ended before the owner's code came, or that did not take it (type_login_code), is a
+            # sign-in that failed now, not a wait to the end of the hub's quarter of an hour: the owner can start
+            # again at once. The runtime is asked first, in case the sign-in was made all the same.
+            try:
+                typed = self.await_login_code(lid, session, link) if wants else True
+            except Refused as e:
+                if not (extra.get("replace") or extra.get("another")):
+                    reading = self.signed_in_reading(runtime)
+                    if reading is not True:
+                        time.sleep(1)
+                        reading = self.signed_in_reading(runtime)
+                    if reading is True and not self.sign_in_ended(runtime):
+                        return done()
+                self.say(f"sign-in L-{lid}: {e}")
+                self.send_status()
+                return report("failed", detail=f"{label}'s sign-in window did not take the code. Try again.",
+                              timed_out=False)
             if typed is not True:
                 self.send_status()          # whatever the owner did on the provider's page is the machine's to say
                 if typed is None:           # it waited for the owner and got nothing: no fault (UI-API.md, timed_out)
@@ -12725,10 +12756,34 @@ class Helper:
                 # a read is from before this sign-in, or the stored sign-in is still the dead one (a runtime that
                 # keeps it while a new sign-in waits): sign_in_ended reads the account again each time it says so,
                 # so the next look here has the word of a read that came after the owner's step.
-                if self.signed_in(runtime) and not self.sign_in_ended(runtime):
+                kept = self.signed_in_reading(runtime)
+                if kept is True and not self.sign_in_ended(runtime):
                     return done()
                 if time.monotonic() >= deadline:
                     break
+                # **A sign-in that ended after the code.** The provider's window exited, or it still stands and shows
+                # an error of the provider's sign-in (a code it refused, a sign-in service it could not reach), while
+                # the runtime says it is signed out: the owner hears it now, in Fleet's own words, and not after the
+                # quarter of an hour. One second and a second look first: a credential that lands in that second
+                # ends the sign-in done, and an error that the window has cleared keeps the wait. A runtime that
+                # cannot answer (None) fails nothing here.
+                if wants and kept is False:
+                    failed_detail = (f"{label}'s sign-in stopped before finishing. Try again."
+                                     if login_window_gone(session)
+                                     else login_screen_error(label, login_screen(session)))
+                    if failed_detail:
+                        time.sleep(1)
+                        rechecked = self.signed_in_reading(runtime)
+                        if rechecked is True and not self.sign_in_ended(runtime):
+                            return done()
+                        if rechecked is False:
+                            still = (login_screen_error(label, login_screen(session)) or
+                                     (f"{label}'s sign-in stopped before finishing. Try again."
+                                      if login_window_gone(session) else None))
+                            if still:
+                                self.say(f"sign-in L-{lid}: {still}")
+                                self.send_status()
+                                return report("failed", detail=still, timed_out=False)
                 if not wants:           # Codex waits here for the owner on its page: a restarted hub needs its link
                     status, data = self.login_look(lid, link, deadline)
                     if status is not None and (status != 200 or data.get("stop")):
@@ -13178,6 +13233,14 @@ class Helper:
         """What this machine's runtime says about itself now: the runtime's own status command, no AI turn. It is what
         the machine keeps: the account read's word on it is sign_in_ended."""
         return self.lifecycle.runtime(runtime, stored=True).get("signed_in") is True
+
+    _default_signed_in = signed_in
+
+    def signed_in_reading(self, runtime):
+        """True, False, or None when the status command could not answer. Calls `self.signed_in` when overridden."""
+        if getattr(self.signed_in, "__func__", None) is not Helper._default_signed_in:
+            return self.signed_in(runtime)
+        return self.lifecycle.runtime(runtime, stored=True).get("signed_in")
 
     def sign_in_ended(self, runtime):
         """True while this machine's newest account read says that the provider ended the sign-in that the machine
@@ -18936,11 +18999,74 @@ def login_screen(session):
     return SCREEN_CONTROL.sub(" ", r.stdout) if r.returncode == 0 else ""
 
 
+# **A sign-in that ended after the owner's code, while its window still stands.** Claude Code 2.1.339's `/login`
+# stays open (pane_dead 0) when the provider refuses the code or the sign-in service does not answer, and shows its
+# own error there (observed 9 December 2026). The machine read only the status command, which says "signed out" all
+# that time, so the owner waited the whole quarter of an hour for a sign-in that had already failed. These words
+# are read from the window after the code went, and only a fixed sentence of Fleet's own goes to the hub.
+LOGIN_CODE_REJECTED = re.compile(
+    r"that\s+code\s+wasn['\u2019]t\s+accepted|"
+    r"that\s+doesn['\u2019]t\s+look\s+like\s+the\s+full\s+code|\binvalid_grant\b",
+    re.I)
+LOGIN_ERROR_SCREEN = re.compile(
+    r"(?:^|\s)[\u2718\u2717\u2716\u2715\u00d7]\s*oauth\s+error:|press\s+enter\s+to\s+retry|"
+    r"couldn['\u2019]t\s+log\s+in:",
+    re.I)
+LOGIN_ERROR_LINE = re.compile(r"(?im)^[\u2502\u2503\u2551|\s]*oauth\s+error:")
+LOGIN_NETWORK_ERROR = re.compile(
+    r"\b(?:econnreset|etimedout|econnrefused|enotfound|eai_again|enetunreach|ehostunreach)\b|"
+    r"connection\s+reset|socket\s+hang\s+up|couldn['\u2019]t\s+get\s+an\s+answer\s+from\s+the\s+sign-in\s+service",
+    re.I)
+LOGIN_ERROR_HINT = re.compile(
+    r"oauth\s+error|couldn['\u2019]t\s+log\s+in|could\s+not\s+log\s+in|"
+    r"failed\s+to\s+log\s+in|press\s+enter\s+to\s+retry",
+    re.I)
+
+
+def login_window_gone(session):
+    """True when the sign-in window is no longer running: tmux reports its window, pane or session missing, or its
+    pane is dead (a user whose tmux configuration keeps exited panes). False while alive or when tmux cannot
+    answer."""
+    r = tmux("list-panes", "-t", f"={session}:=login", "-F", "#{pane_dead}")
+    if r.returncode == 0:
+        lines = [line.strip() for line in (getattr(r, "stdout", "") or "").splitlines() if line.strip()]
+        return bool(lines) and all(line == "1" for line in lines)
+    if r.returncode != 1:
+        return False
+    err = getattr(r, "stderr", "") or ""
+    return "can't find window" in err or "can't find pane" in err or any(w in err for w in NO_SESSION)
+
+
+def login_screen_error(label, screen):
+    """A fixed owner-facing failure sentence when a live post-code sign-in screen shows a definite error, else None.
+    Drops URL and query tokens first, then long code-like tokens, and never returns raw screen text."""
+    cleaned = []
+    for raw in (screen or "").splitlines():
+        raw = raw.strip(" \t\u2502\u2503\u2551|")
+        kept = " ".join(tok for tok in raw.split() if "://" not in tok and "=" not in tok)
+        kept = LOGIN_SECRETISH.sub(" ", kept)
+        line = " ".join(kept.split())
+        if line:
+            cleaned.append(line)
+    if not cleaned:
+        return None
+    text, flat = "\n".join(cleaned), " ".join(cleaned)
+    if LOGIN_CODE_REJECTED.search(flat):
+        return f"{label} did not accept that sign-in code. Try again."
+    if LOGIN_ERROR_HINT.search(flat) and LOGIN_NETWORK_ERROR.search(flat):
+        return f"{label}'s sign-in could not reach the sign-in service. Try again."
+    if LOGIN_ERROR_LINE.search(text) or LOGIN_ERROR_SCREEN.search(flat):
+        return f"{label}'s sign-in reported an error. Try again."
+    return None
+
+
 def type_login_code(session, code):
     """The one code the provider gave the owner, into the window that is waiting for it. Letters, digits and dashes
     only: anything else would act as keys in that terminal. The code is never printed or kept."""
     if not LOGIN_CODE.fullmatch(code or ""):
         raise Refused("that is not a sign-in code")
+    if login_window_gone(session):
+        raise Refused("the sign-in window did not take the code")
     target = f"={session}:=login"
     for keys in (("-l", "--", code), ("Enter",)):
         if keys == ("Enter",):

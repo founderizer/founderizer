@@ -880,6 +880,64 @@ class Servers(OwnerAPI):
                 self.assertEqual(status, 200, again)
                 job = again["job"]
 
+    def test_a_sign_in_that_failed_before_its_job_named_it_ends_that_job_at_once(self):
+        """The agent's helper ends a sign-in in seconds now (runtime_login: a window that stopped, a code
+        that the provider refused), and that can be before the server's service posts the prompt that names it. No
+        job named it then, sign_in_job_failed ended nothing, and the job waited at needs_owner for a quarter of an
+        hour. The job's route ends it with the sign-in's own words and timed_out, at the step that the post names, and
+        refuses the prompt, so the service's wait ends at once (server.py post: Gone). A sign-in that ended done is
+        no failure: its prompt is taken."""
+        self.joined()
+        job = self.add_agent()[1]["job"]
+        self.helper_reports()
+        hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES(?,?,?)", ("scout", json.dumps(
+            {"runtimes": {"claude": {"version": "2.1.287", "signed_in": False}}, "features": ["status_now"]}),
+            hub.now()))
+        for detail, timed_out in (("Claude Code did not accept that sign-in code. Try again.", False),
+                                  ("The sign-in was not finished in 15 minutes. Start it again.", True),
+                                  (None, False)):
+            with self.subTest(detail=detail, timed_out=timed_out):
+                status, started = self.ask_signin()
+                self.assertEqual(status, 200, started)
+                lid, path = started["login"]["id"], f"/server/mini/jobs/{job}"
+                self.assertEqual(self.service(path, {"state": "running", "step": "service",
+                                                     "detail": "Starting Scout."})[0], 200)
+                with hub.LOCK:
+                    hub.login_report("scout", lid, hub.login_input({"state": "failed", "detail": detail,
+                                                                    "timed_out": timed_out}))
+                self.assertEqual(hub.q1("SELECT state FROM server_jobs WHERE id=?", (job,))["state"], "running",
+                                 "no job named that sign-in yet")
+                hub.q("DELETE FROM events WHERE kind='status_now'")
+                prompt = {"kind": "signin", "purpose": "claude_login", "agent": "scout", "login": lid}
+                code, said = self.service(path, {"state": "needs_owner", "step": "sign_in", "detail": "Sign Scout in.",
+                                                 "prompt": prompt})
+                self.assertEqual((code, said.get("error")), (409, f"sign-in L-{lid} already failed"))
+                row = hub.q1("SELECT * FROM server_jobs WHERE id=?", (job,))
+                self.assertEqual((row["state"], row["step"], row["detail"], row["prompt"], row["timed_out"]),
+                                 ("failed", "sign_in", detail or "The sign-in did not finish. Try again.", None,
+                                  1 if timed_out else None))
+                shown = self.servers()[1]["mini"]["job"]
+                self.assertEqual((shown["id"], shown["state"], shown["step"], shown["timed_out"]),
+                                 (job, "failed", "sign_in", timed_out))
+                self.assertEqual([r["agent"] for r in hub.q("SELECT agent FROM events WHERE kind='status_now'")],
+                                 ["scout"])
+                self.assertEqual(self.service(path, {"state": "running", "step": "sign_in"})[0], 409)
+                status, again = self.add_agent()            # Try again: the install's job again
+                self.assertEqual(status, 200, again)
+                job = again["job"]
+        status, started = self.ask_signin()
+        self.assertEqual(status, 200, started)
+        lid = started["login"]["id"]
+        with hub.LOCK:
+            hub.login_report("scout", lid, hub.login_input({"state": "done",
+                                                            "detail": "Claude Code is signed in on this machine."}))
+        self.assertEqual(hub.q1("SELECT state FROM signin_jobs WHERE id=?", (lid,))["state"], "done")
+        prompt = {"kind": "signin", "purpose": "claude_login", "agent": "scout", "login": lid}
+        self.assertEqual(self.service(f"/server/mini/jobs/{job}", {"state": "needs_owner", "step": "sign_in",
+                                                                    "detail": "Sign Scout in.", "prompt": prompt})[0],
+                         200)
+        self.assertEqual(hub.q1("SELECT state FROM server_jobs WHERE id=?", (job,))["state"], "needs_owner")
+
     def test_a_new_agent_on_a_linux_server_gets_no_name_too_long_for_its_os_user(self):
         """On Linux an agent runs as its own OS user, fleet-<name>, of at most 32 characters, so its name has at most
         26 (hub.AGENT_OS_USER, as a move and a manager's rename have it), while an agent's name may have 31
@@ -2058,6 +2116,47 @@ class ServerService(Servers):
                          (job, "failed", "sign_in", "The code was not accepted.", False))
         self.assertTrue(ended)
         self.assertLess(svc.clock() - ended[0], self.mod.SIGN_IN_JOB_LOOK + self.mod.POLL + 5)
+
+    def test_a_sign_in_that_failed_before_the_job_named_it_ends_the_job_with_no_wait(self):
+        """The race of the machine's fast end: the agent's helper ends the sign-in in seconds, before this service
+        posts the prompt that names it. The hub ends the job with the sign-in's own words and refuses the prompt, the
+        service's post meets that 409 (Gone), and the service never waits at the sign-in step, nor writes words of
+        its own over the hub's."""
+        self.join_linux()
+        svc = self.service(life=FakeLife(signed_in=False, after=10 ** 6))
+        job = self.add_agent()[1]["job"]
+        self.helper_reports()
+        words = "Claude Code did not accept that sign-in code. Try again."
+        call, real_post, real_wait = svc.hub.call, svc.post, svc.wait_signed_in
+        posted, waited = [], []
+
+        def hub_call(method, path, body=None, timeout=30):
+            status, answer = call(method, path, body, timeout)
+            if method == "POST" and path.endswith("/signin") and status == 200:     # the machine ends it at once
+                with hub.LOCK:
+                    hub.login_report("scout", answer["login"]["id"],
+                                     hub.login_input({"state": "failed", "detail": words}))
+            return status, answer
+
+        def post(job_row, state, step, detail, prompt=None, quiet=False, timed_out=False):
+            try:
+                status = real_post(job_row, state, step, detail, prompt=prompt, quiet=quiet, timed_out=timed_out)
+            except self.mod.Gone:
+                posted.append((state, step, "gone"))
+                raise
+            posted.append((state, step, status))
+            return status
+
+        def wait(*args, **kwargs):
+            waited.append(args)
+            return real_wait(*args, **kwargs)
+        svc.hub.call, svc.post, svc.wait_signed_in = hub_call, post, wait
+        svc.loop(rounds=1)
+        shown = self.servers()[1]["mini"]["job"]
+        self.assertEqual((shown["id"], shown["state"], shown["step"], shown["detail"], shown["timed_out"]),
+                         (job, "failed", "sign_in", words, False))
+        self.assertEqual(posted[-1], ("needs_owner", "sign_in", "gone"), posted)
+        self.assertEqual(waited, [])
 
     def test_a_job_this_server_does_not_know_asks_for_an_update_in_his_words(self):
         """A job's kind is the hub's own id ("archive" here, which no server knows), never his word: a server too old

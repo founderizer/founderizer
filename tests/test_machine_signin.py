@@ -11,15 +11,17 @@ feature is that sentence turned into code, so the tests that matter here are the
   - a machine cannot send the owner to an address that is not the provider's own,
   - Grok has no sign-in path at all: it needs none, because it runs on the owner's xAI key.
 
-In-process hub, no machine, no tmux, no provider and no AI call. The helper side is checked against its own stand-ins:
-the exact `claude` invocation and what it prints cannot be checked here, because checking them means signing in with a
-real credential. That is the operator's first live step, and `runtime_login_command` keeps it to one line.
+In-process hub, no machine, no provider and no AI call; tmux only in one test, on a tmux server of its own (skipped
+where tmux is not installed). The helper side is checked against its own stand-ins: the exact `claude` invocation and
+what it prints cannot be checked here, because checking them means signing in with a real credential. That is the
+operator's first live step, and `runtime_login_command` keeps it to one line.
 """
 import hashlib
 import http.client
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -36,13 +38,86 @@ import lifecycle
 import hub
 from test_release_turns import helper_reports
 from test_ui_api import OwnerAPI, SourceHandler
-from leftovers import ROOT, hub_source, scratch_home
+from leftovers import ROOT, hub_source, removed_when_gone, scratch_home, when_gone
 
 CLAUDE_URL = "https://claude.ai/oauth/authorize?code=1&state=abc"
 CODEX_URL = "https://auth.openai.com/activate?user_code=WXYZ-1234"
 CODE = "AbCd-1234-EfGh"             # what the provider gives the owner, and the one thing that must leave no trace
 KIT = Path(ROOT)
 REAL_SLEEP = time.sleep             # the test's own waits, while a helper under test sleeps a stand-in
+FAKE_TOKEN = "fake-token-" + "Q7x" * 14      # a credential's shape on a screen: it reaches no row, line or word
+
+# The provider's window as the machine reads it: its link before the owner's code, and after the code the screens of
+# Claude Code 2.1.339's `/login`, which stays open (pane_dead 0) on its own error, with the code still in its input
+# line (9 December 2026).
+LINK_SCREEN = (f"  Browser didn't open? Use the url below to sign in:\n  {CLAUDE_URL}\n\n"
+               f"  Paste code here if prompted >\n  {FAKE_TOKEN}\n")
+FINISHING_SCREEN = f"  Paste code here if prompted > {CODE}\n\n  \u00b7 Finishing sign-in\u2026\n"
+RESET_SCREEN = (f"  Paste code here if prompted > {CODE}\n\n"
+                "  \u2718 OAuth error: Couldn't get an answer from the sign-in service (ECONNRESET)\n\n"
+                f"  Press Enter to retry\n  {FAKE_TOKEN}\n")
+REFUSED_SCREEN = (f"  Paste code here if prompted > {CODE}\n\n"
+                  "  \u2718 OAuth error: That code wasn\u2019t accepted.\n\n  Press Enter to retry\n")
+ERROR_SCREEN = (f"  Paste code here if prompted > {CODE}\n\n"
+                "  \u2718 OAuth error: Request failed with status code 500\n\n  Press Enter to retry\n")
+CODEX_PAGE = f"Open {CODEX_URL}\nEnter WXYZ-1234\n"
+
+
+class FleetClock:
+    """fleet's own `time` for one test (patch.object(fleet, "time", ...)): monotonic reads this clock and sleep moves
+    it on, so no wait of a sign-in takes a real second and none can run for its real quarter of an hour. Every other
+    name is the real module's, and the hub of a test and the test itself keep the real clock."""
+
+    def __init__(self, start=1000.0):
+        self.start = self.now = start
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+class FastTime:
+    """fleet's own `time` for a test with a real tmux: the real clock, and no wait longer than a tenth of a second."""
+
+    def sleep(self, seconds):
+        REAL_SLEEP(min(seconds, 0.1))
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+class Window:
+    """fleet.tmux's stand-in for the sign-in's own window: the screens before the owner's code, then `after` from the
+    Enter that follows the code, one at each read and the last one staying. A screen of None is a window whose program
+    ended: tmux has no such window any more. panes: what list-panes answers while the window runs, as (returncode,
+    stdout, stderr). It keeps which commands were asked, and no key that was sent."""
+
+    GONE = (1, "", "can't find window: login")
+
+    def __init__(self, before=(LINK_SCREEN,), after=(None,), panes=(0, "0\n", "")):
+        self.before, self.after, self.panes = list(before), list(after), panes
+        self.entered, self.asked = False, []
+
+    def shown(self, read):
+        screens = self.after if self.entered else self.before
+        return screens.pop(0) if read and len(screens) > 1 else screens[0]
+
+    def __call__(self, *args, **_):
+        self.asked.append(args[0])
+        answer = (0, "", "")
+        if args[0] == "capture-pane":
+            screen = self.shown(read=True)
+            answer = self.GONE if screen is None else (0, screen, "")
+        elif args[0] == "list-panes":
+            answer = self.GONE if self.shown(read=False) is None else self.panes
+        elif args[0] == "send-keys" and args[-1] == "Enter":
+            self.entered = True
+        return subprocess.CompletedProcess(["tmux", *args], *answer)
 
 
 def setUpModule():
@@ -120,6 +195,14 @@ class Machines(OwnerAPI):
 
     def job(self, jid):
         return hub.q1("SELECT * FROM server_jobs WHERE id=?", (jid,))
+
+    def everything_written(self):
+        """Every byte this hub kept: its whole records file, and the files beside it."""
+        rows = []
+        for (table,) in hub.DB.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+            for row in hub.DB.execute(f"SELECT * FROM {table}").fetchall():
+                rows.append(json.dumps({k: row[k] for k in row.keys()}, default=str))
+        return "\n".join(rows) + "\n" + Path(self.path).read_bytes().decode("utf-8", "replace")
 
     def open_one(self, runtime="claude", url=CLAUDE_URL, wants=True, shown=None):
         """A sign-in that waits for the owner, as the machine would leave it."""
@@ -507,6 +590,54 @@ class Signin(Machines):
         self.assertEqual(self.view()["id"], lid)
         self.assertIn("machine_signin", self.request("/ui/state")[1]["ui_features"])
 
+    def test_a_sign_in_whose_window_ended_after_the_code_fails_at_once_and_can_start_again(self):
+        """**Claude Code's `/login` can end after the owner's code** (9 December 2026). The machine read only the
+        status command, which says "signed out", so the owner waited a quarter of an hour, and the app refused a new
+        sign-in all that time. The machine's own helper against this hub, with nothing of runtime_login,
+        await_login_code or type_login_code replaced: the window that ended is read at the first look after the code,
+        the sign-in fails in seconds in Fleet's own words, the link, the code and a credential on the screen reach no
+        row, line or word, and the owner can start again at once."""
+        lid = self.start()[1]["login"]["id"]
+        order, said, sent, clock, window = [], [], [], FleetClock(), Window()
+        helper = fleet.Helper.__new__(fleet.Helper)
+        helper.agent, helper.conf, helper.say = "solo", {"role": "worker"}, said.append
+        helper.lifecycle = type("Lifecycle", (), {"report": lambda _self, **_: order.append("status") or True,
+                                                  "read_models": lambda _self, **_: None,
+                                                  "report_soon": lambda _self: order.append("soon")})()
+        helper.signed_in = lambda _runtime: False           # the runtime never says that it is signed in
+
+        def machine(method, path, data=None, timeout=40):    # solo's helper, from its own address
+            code, answer = self.request(path, data if method == "POST" else None, source="127.0.0.3")
+            if method == "POST":
+                order.append(data["state"])
+                if data["state"] == "needs_owner":
+                    sent.append(self.send_code()[0])        # the owner pastes the code at once
+            return code, answer
+
+        with patch.object(fleet, "http", machine), patch.object(fleet, "time", clock), \
+                patch.object(fleet, "tmux", window), \
+                patch.object(fleet, "exe", lambda *a, **k: "/home/solo/.local/bin/claude"), \
+                patch.object(fleet, "ensure_session", lambda *a, **k: None), \
+                patch.object(fleet, "ready_runtime_config", lambda *a, **k: False), \
+                patch.object(fleet, "start_window", lambda *a, **k: None):
+            helper.runtime_login({"login": lid, "runtime": "claude"})
+
+        self.assertEqual(sent, [200])
+        self.assertEqual(order, ["needs_owner", "status", "failed"])
+        self.assertEqual(window.asked.count("send-keys"), 2, "the code and its Enter, once")
+        self.assertLess(clock.now - clock.start, 5, "it failed at its first look after the code")
+        row = self.row(lid)
+        self.assertEqual((row["state"], row["detail"], row["timed_out"]),
+                         ("failed", "Claude Code's sign-in stopped before finishing. Try again.", None))
+        self.assertIs(self.view()["timed_out"], False)
+        self.assertNotIn(lid, hub.LIVE_LOGINS)
+        written = self.everything_written() + "\n".join(said)
+        for secret in (CODE, CLAUDE_URL, FAKE_TOKEN):
+            self.assertNotIn(secret, written)
+        code, again = self.start()
+        self.assertEqual((code, again["changed"]), (200, True), again)
+        self.assertNotEqual(again["login"]["id"], lid)
+
 
 class AnotherAccount(Machines):
     """**Using a DIFFERENT account of the same provider** (`replace`), which is the whole reason a sign-out exists.
@@ -731,14 +862,6 @@ class AnotherAccount(Machines):
 
 class NoCredentialKept(Machines):
     """The absences: nothing of a sign-in is written down. This is the class to read if the terms are ever argued."""
-
-    def everything_written(self):
-        """Every byte this hub kept: its whole records file, and the files beside it."""
-        rows = []
-        for (table,) in hub.DB.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
-            for row in hub.DB.execute(f"SELECT * FROM {table}").fetchall():
-                rows.append(json.dumps({k: row[k] for k in row.keys()}, default=str))
-        return "\n".join(rows) + "\n" + Path(self.path).read_bytes().decode("utf-8", "replace")
 
     def test_the_whole_flow_leaves_the_code_nowhere(self):
         lid = self.open_one()
@@ -1851,6 +1974,343 @@ class HelperSide(unittest.TestCase):
         posts = [body for method, body in steps if method == "POST"]
         self.assertEqual([body["state"] for body in posts], ["needs_owner", "done"])
         self.assertGreaterEqual(clock[0] - 1000.0, fleet.LOGIN_DONE_WAIT)
+
+    # ---- a sign-in that ended on the machine is said at once
+    #
+    # Claude Code 2.1.339's `/login` ends, or stays open on its own error, after the owner's code (9 December 2026),
+    # and the machine read only the status command: the owner waited the hub's whole quarter of an hour for a sign-in
+    # that had already failed, and the app refused a new one meanwhile.
+
+    def machine_signs_in(self, window, readings=None, extra=None, runtime="claude", reading=None, collector=None,
+                         look=None, await_code=None, done_wait=None):
+        """The machine's whole sign-in against `window` (tmux, a Window) and a stand-in hub, on a clock of fleet's own
+        (FleetClock): nothing of runtime_login, await_login_code or type_login_code is replaced, unless await_code
+        stands in for the wait for the owner's code. readings: a list of what the runtime's status command says at
+        each ask, from the question before the job starts (sign_in_works), taken from the list; False after them.
+        reading: the status command's whole answer (lifecycle.runtime) for a helper whose own signed_in stays. look:
+        the hub's answer at each look (login_look), else the owner's code at once. Returns (order, posts, said, clock):
+        the status reports and the states reported in their order, the bodies of the reports, what the helper said,
+        and its clock."""
+        order, posts, said, seq, clock = [], [], [], [] if readings is None else readings, FleetClock()
+        helper = fleet.Helper.__new__(fleet.Helper)
+        helper.agent, helper.conf, helper.say = "solo", {"role": "worker"}, said.append
+        life = {"report": lambda _self, **_: order.append("status") or True,
+                "read_models": lambda _self, **_: None,
+                "report_soon": lambda _self: order.append("soon")}
+        if reading is None:
+            helper.signed_in = lambda _runtime: seq.pop(0) if seq else False
+        else:
+            life["runtime"] = lambda _self, name, stored=False: dict(reading)
+        helper.lifecycle = type("Lifecycle", (), life)()
+        helper.login_look = look or (lambda _lid, _link, _until: (200, {"stop": False, "code": CODE}))
+        if await_code is not None:
+            helper.await_login_code = await_code
+        if collector is not None:
+            helper.collector = collector
+
+        def post(method, path, data=None, timeout=40):
+            order.append(data["state"])
+            posts.append(data)
+            return 200, {}
+
+        patches = [patch.object(fleet, "http", post), patch.object(fleet, "time", clock),
+                   patch.object(fleet, "tmux", window),
+                   patch.object(fleet, "exe", lambda *a, **k: "/home/solo/.local/bin/" + runtime),
+                   patch.object(fleet, "ensure_session", lambda *a, **k: None),
+                   patch.object(fleet, "ready_runtime_config", lambda *a, **k: False),
+                   patch.object(fleet, "start_window", lambda *a, **k: None)]
+        if done_wait is not None:
+            patches.append(patch.object(fleet, "LOGIN_DONE_WAIT", done_wait))
+        for one in patches:
+            one.start()
+        try:
+            helper.runtime_login(dict({"login": 7, "runtime": runtime}, **(extra or {})))
+        finally:
+            for one in patches:
+                one.stop()
+        return order, posts, said, clock
+
+    def test_each_fast_end_says_a_fixed_sentence_of_fleets_own(self):
+        """Six ways a sign-in ends on the machine before the hub's limit, each in seconds, each after the machine's
+        status, each a failure the owner hears of (timed_out false), and each in Fleet's own words: no error code of
+        the provider's, no text of its screen, and no link, code or credential."""
+        ends = {"gone before its link": Window(before=[None]),
+                "gone after the code": Window(),
+                "a dead pane before the code": Window(panes=(0, "1\n", "")),
+                "the service did not answer": Window(after=[RESET_SCREEN]),
+                "the code was refused": Window(after=[REFUSED_SCREEN]),
+                "another error": Window(after=[ERROR_SCREEN])}
+        ran = {what: self.machine_signs_in(window) for what, window in ends.items()}
+        self.assertEqual({what: posts[-1]["detail"] for what, (_order, posts, _said, _clock) in ran.items()}, {
+            "gone before its link": "Claude Code's sign-in stopped before showing a link. Try again.",
+            "gone after the code": "Claude Code's sign-in stopped before finishing. Try again.",
+            "a dead pane before the code": "Claude Code's sign-in window did not take the code. Try again.",
+            "the service did not answer": "Claude Code's sign-in could not reach the sign-in service. Try again.",
+            "the code was refused": "Claude Code did not accept that sign-in code. Try again.",
+            "another error": "Claude Code's sign-in reported an error. Try again."})
+        for what, (order, posts, said, clock) in ran.items():
+            with self.subTest(what):
+                failed = posts[-1]
+                self.assertEqual((failed["state"], failed["timed_out"]), ("failed", False))
+                self.assertEqual(order[-2:], ["status", "failed"])
+                self.assertLess(clock.now - clock.start, 5)
+                self.assertTrue(failed["detail"].endswith("Try again."))
+                for word in ("ETIMEDOUT", "ECONNRESET", "EAI_AGAIN", ": "):
+                    self.assertNotIn(word, failed["detail"])
+                for secret in (CODE, CLAUDE_URL, FAKE_TOKEN):
+                    self.assertNotIn(secret, json.dumps(failed) + "\n".join(said))
+        self.assertNotIn("send-keys", ends["a dead pane before the code"].asked, "nothing typed into a dead window")
+
+    def test_a_live_window_s_error_after_the_code_is_one_of_three_sentences(self):
+        """Claude Code 2.1.339's own errors after a code, as its window shows them: plain, in Ink's box at eighty
+        columns and wrapped there, with a straight or a curly apostrophe. Links and query words (`state=...`) go
+        before anything is read, so a link that carries `invalid_grant` or `oauth` matches nothing."""
+        reach = "Claude Code's sign-in could not reach the sign-in service. Try again."
+        refused = "Claude Code did not accept that sign-in code. Try again."
+        error = "Claude Code's sign-in reported an error. Try again."
+
+        def box(*lines):
+            return "\n".join(["\u256d" + "\u2500" * 78 + "\u256e"] +
+                             [f"\u2502 {line:<76} \u2502" for line in lines] +
+                             ["\u2570" + "\u2500" * 78 + "\u256f"])
+        for screen, said in (
+                (RESET_SCREEN, reach),
+                (box("\u2718 OAuth error: Couldn\u2019t get an answer from the sign-in service", "(ETIMEDOUT)",
+                     "Press Enter to retry"), reach),
+                ("  OAuth error: connect ECONNRESET 192.0.2.10:443\n", reach),
+                ("  Couldn't log in: getaddrinfo EAI_AGAIN platform.claude.com\n", reach),
+                (REFUSED_SCREEN, refused),
+                (box("\u2718 OAuth error: That doesn\u2019t look like the full code. Paste all of it.",
+                     "Press Enter to retry"), refused),
+                ("  \u2718 OAuth error: Request failed with status code 400 (invalid_grant)\n  Press Enter to retry\n",
+                 refused),
+                (box("\u2718 OAuth error: That code", "wasn't accepted."), refused),
+                (ERROR_SCREEN, error),
+                (box("OAuth error: the sign-in did not finish"), error),
+                (box("\u2718 OAuth error: Request failed with status code 502. Press Enter to", "retry"), error),
+                ("  Press Enter to retry\n", error),
+                ("  Couldn't log in: an answer it did not expect\n", error),
+                ("  \u00d7 oauth error: something else\n", error)):
+            self.assertEqual(fleet.login_screen_error("Claude Code", screen), said, screen)
+        for quiet in ("", LINK_SCREEN, FINISHING_SCREEN, FAKE_TOKEN, f"  Paste code here if prompted > {CODE}\n",
+                      "  Login successful. Press Enter to continue\u2026\n",
+                      "  https://claude.ai/oauth/code/callback?error=invalid_grant&error_description=oauth+error\n",
+                      "  state=abcinvalid_grant\n  code=oauth_error:retry\n",
+                      box("Browser didn't open? Use the url below to sign in:", CLAUDE_URL)):
+            self.assertIsNone(fleet.login_screen_error("Claude Code", quiet), quiet)
+
+    def test_a_second_look_keeps_a_sign_in_that_lands_or_an_error_that_clears(self):
+        """A failure is said only after one second and a second look: a credential that lands in that second ends the
+        sign-in done, and an error that the window has cleared keeps the wait, which then ends done too."""
+        done = ["needs_owner", "status", "done", "soon"]
+        for window in (Window(), Window(after=[RESET_SCREEN])):     # its window ended, or showed an error
+            readings = [False, False, True]     # before the job, at the first look after the code, at the second
+            self.assertEqual(self.machine_signs_in(window, readings)[0], done)
+            self.assertEqual(readings, [])
+        window = Window(after=[RESET_SCREEN, FINISHING_SCREEN])      # an error for a moment, then it went on
+        readings = [False, False, False, False, True]
+        self.assertEqual(self.machine_signs_in(window, readings)[0], done)
+        self.assertEqual(readings, [])
+
+    def test_a_status_command_that_cannot_answer_fails_no_sign_in_early(self):
+        """The helper's own question, with nothing replaced (signed_in_reading): a status command that gives no answer
+        (None) says nothing about the sign-in, so the machine waits to the end of the hub's time even when the window
+        has ended. Its False is a word, and the same window then ends the sign-in at once."""
+        order, posts, _said, clock = self.machine_signs_in(Window(), reading={"signed_in": None})
+        self.assertEqual(order, ["needs_owner", "status", "failed"])
+        self.assertEqual(posts[-1]["detail"], "Claude Code did not report itself signed in. Try again.")
+        self.assertGreaterEqual(clock.now - clock.start, fleet.LOGIN_DONE_WAIT)
+        order, posts, _said, clock = self.machine_signs_in(Window(), reading={"signed_in": False})
+        self.assertEqual(posts[-1]["detail"], "Claude Code's sign-in stopped before finishing. Try again.")
+        self.assertLess(clock.now - clock.start, 5)
+
+    def test_the_status_command_s_word_is_asked_of_the_signed_in_that_the_helper_has(self):
+        """signed_in_reading gives the status command's own answer, None included, and asks an overridden signed_in
+        instead: a stand-in of one helper, or one of the class (patch.object(fleet.Helper, "signed_in"))."""
+        asked = []
+        helper = fleet.Helper.__new__(fleet.Helper)
+        helper.lifecycle = type("Lifecycle", (), {"runtime": lambda _self, name, stored=False:
+                                                  asked.append((name, stored)) or {"signed_in": None}})()
+        self.assertIsNone(helper.signed_in_reading("claude"))
+        self.assertIs(helper.signed_in("claude"), False)        # the older question says only True or not
+        self.assertEqual(asked, [("claude", True), ("claude", True)])
+        with patch.object(fleet.Helper, "signed_in", lambda _self, runtime: f"the class's word for {runtime}"):
+            self.assertEqual(helper.signed_in_reading("claude"), "the class's word for claude")
+        helper.signed_in = lambda _runtime: False
+        self.assertIs(helper.signed_in_reading("claude"), False)
+        self.assertEqual(len(asked), 2, "an overridden signed_in is the one asked")
+
+    def test_a_slow_sign_in_after_the_code_is_waited_for(self):
+        """A window that still works on the sign-in, or one that tmux cannot say anything of, is no failure: the
+        machine waits, and the sign-in ends done. So does one whose account read says twice more that the provider
+        ended it (sign_in_ended, which reads the account again at each look)."""
+        done = ["needs_owner", "status", "done", "soon"]
+        for panes in ((0, "0\n", ""), (0, "", ""), (124, "", "timed out"),
+                      (1, "", "protocol version mismatch (client 8, server 7)")):
+            with self.subTest(panes=panes):
+                readings = [False, False, False, False, True]
+                self.assertEqual(self.machine_signs_in(Window(after=[FINISHING_SCREEN], panes=panes), readings)[0],
+                                 done)
+
+        class Collector:
+            def __init__(self, words):
+                self.words, self.asked = list(words), 0
+
+            def sign_in_ended(self, runtime):
+                self.asked += 1
+                return self.words.pop(0) if self.words else False
+
+            def account_again(self):
+                pass
+        collector = Collector([True, True, False])
+        order = self.machine_signs_in(Window(after=[FINISHING_SCREEN]), [False, True, True, True],
+                                      collector=collector)[0]
+        self.assertEqual((order, collector.asked), (done, 3))
+
+    def test_codex_waits_on_its_own_page_whatever_its_window_does(self):
+        """Codex takes no code back: the owner signs in on its page, and the machine waits for that whatever its
+        window does after the link. Its window is never asked, and its ends stay its own: the hub's stop, and a wait
+        to the end that is no fault of his (timed_out)."""
+        looks = []
+
+        def look(lid, link, until):
+            looks.append(lid)
+            return (200, {"stop": False, "state": "needs_owner"}) if len(looks) == 1 else \
+                (200, {"stop": True, "why": "canceled"})
+        window = Window(before=[CODEX_PAGE, None])          # its window ended after it printed the link and the code
+        order = self.machine_signs_in(window, runtime="codex", look=look)[0]
+        self.assertEqual((order, looks), (["needs_owner", "status"], [7, 7]))
+        self.assertNotIn("list-panes", window.asked)
+        window = Window(before=[CODEX_PAGE, None])
+        _order, posts, _said, _clock = self.machine_signs_in(window, runtime="codex", done_wait=0,
+                                                             look=lambda *_: (200, {"stop": False}))
+        self.assertEqual([(p["state"], p.get("timed_out")) for p in posts], [("needs_owner", None), ("failed", True)])
+        self.assertNotIn("list-panes", window.asked)
+
+    def test_a_window_that_cannot_take_the_code_is_never_typed_into(self):
+        """type_login_code asks tmux first: a window that is gone, or whose pane is dead (a tmux configuration that
+        keeps exited panes), gets no key. A window that runs, or one that tmux cannot say anything of, gets the code."""
+        for answer, refused in (((0, "1\n", ""), True), ((1, "", "can't find window: login"), True),
+                                ((1, "", "can't find pane: %3"), True),
+                                ((1, "", "can't find session: fleet-login-solo"), True),
+                                ((1, "", "no server running on /tmp/tmux-501/default"), True),
+                                ((0, "0\n", ""), False), ((0, "1\n0\n", ""), False), ((0, "", ""), False),
+                                ((124, "", "timed out"), False),
+                                ((1, "", "protocol version mismatch (client 8, server 7)"), False)):
+            with self.subTest(answer=answer):
+                asked = []
+
+                def tmux(*args, answer=answer, **_):
+                    asked.append(args[0])
+                    return subprocess.CompletedProcess(["tmux", *args],
+                                                       *(answer if args[0] == "list-panes" else (0, "", "")))
+                with patch.object(fleet, "tmux", tmux), patch.object(fleet, "time", FleetClock()):
+                    if refused:
+                        with self.assertRaises(fleet.Refused):
+                            fleet.type_login_code("fleet-login-solo", CODE)
+                        self.assertEqual(asked, ["list-panes"])
+                    else:
+                        fleet.type_login_code("fleet-login-solo", CODE)
+                        self.assertEqual(asked, ["list-panes", "send-keys", "send-keys"])
+
+    def test_a_window_that_did_not_take_the_code_fails_the_sign_in_at_once(self):
+        """The machine's status first, then the failure, in seconds and not at the hub's limit, and done where the
+        runtime says it is signed in all the same. "Use another account" asks the runtime nothing there: what it says
+        is about the account the owner is leaving, so it is never read as the new sign-in."""
+        window = Window(panes=(0, "1\n", ""))
+        readings = [False, False, False]        # before the job, and at the two looks of the failure
+        order, posts, said, clock = self.machine_signs_in(window, readings)
+        self.assertEqual(order, ["needs_owner", "status", "failed"])
+        self.assertEqual((posts[-1]["detail"], posts[-1]["timed_out"]),
+                         ("Claude Code's sign-in window did not take the code. Try again.", False))
+        self.assertEqual(readings, [])
+        self.assertLess(clock.now - clock.start, 5)
+        self.assertIn("sign-in L-7: the sign-in window did not take the code", said)
+        self.assertEqual(self.machine_signs_in(Window(panes=(0, "1\n", "")), [False, True])[0],
+                         ["needs_owner", "status", "done", "soon"])
+
+        def refuses(*_):                        # a wait for the code that ended so, whatever ended it
+            raise fleet.Refused("the sign-in window did not take the code")
+        order, posts, _said, _clock = self.machine_signs_in(Window(), [False, False, False], await_code=refuses)
+        self.assertEqual((order, posts[-1]["timed_out"]), (["needs_owner", "status", "failed"], False))
+        for extra, readings in (({"another": True}, [True, True]), ({"replace": True}, [False, True, True])):
+            with self.subTest(extra=extra):
+                order, posts, _said, _clock = self.machine_signs_in(Window(panes=(0, "1\n", "")), readings,
+                                                                    extra=extra)
+                self.assertEqual(order, ["needs_owner", "status", "failed"])
+                self.assertEqual(readings, [True, True], "nothing was asked after the window refused the code")
+
+    def test_a_window_that_ends_before_its_link_fails_the_sign_in_at_once(self):
+        """Not after the ninety seconds of a link that never came: nothing more comes from a window that ended. Done
+        where the runtime says it is signed in all the same (another agent of this OS user signed it in meanwhile),
+        and "Use another account" asks nothing there."""
+        readings = [False, False, False]        # before the job, and at the two looks of the failure
+        order, posts, _said, clock = self.machine_signs_in(Window(before=[None]), readings)
+        self.assertEqual(order, ["status", "failed"])
+        self.assertEqual((posts[-1]["detail"], posts[-1]["timed_out"]),
+                         ("Claude Code's sign-in stopped before showing a link. Try again.", False))
+        self.assertEqual(readings, [])
+        self.assertLess(clock.now - clock.start, 5)
+        self.assertEqual(self.machine_signs_in(Window(before=[None]), [False, True])[0], ["status", "done", "soon"])
+        for extra, readings in (({"another": True}, [True, True]), ({"replace": True}, [False, True, True])):
+            with self.subTest(extra=extra):
+                order = self.machine_signs_in(Window(before=[None]), readings, extra=extra)[0]
+                self.assertEqual(order, ["status", "failed"])
+                self.assertEqual(readings, [True, True], "nothing was asked after the window ended")
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+    def test_a_real_window_that_ends_or_shows_an_error_after_the_code_fails_at_once(self):
+        """The two ends after the code with a real tmux, and a stand-in `claude` that prints the link, reads the code
+        from its terminal, and then exits 1, or stays open on Claude Code 2.1.339's error of 9 December 2026. A tmux
+        server of this test alone (TMUX_TMPDIR in /tmp: a socket's path has at most 104 bytes on a Mac), which reads
+        no configuration of the person who runs the test, stopped by the test and by the guard should the test
+        process be killed (leftovers.when_gone)."""
+        tmp = removed_when_gone(tempfile.mkdtemp(dir="/tmp", prefix="fz-signin-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        socket = os.path.join(tmp, f"tmux-{os.getuid()}", "default")
+        when_gone(["tmux", "-S", socket, "kill-server"])
+        environment = patch.dict(os.environ, {"TMUX_TMPDIR": tmp})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("TMUX", None)            # inside a tmux session, tmux reaches that session's own server
+        self.addCleanup(subprocess.run, ["tmux", "-S", socket, "kill-server"], capture_output=True)
+        subprocess.run(["tmux", "-f", "/dev/null", "new-session", "-d", "-s", "fz-keep"], check=True,
+                       capture_output=True, timeout=15)
+        session = fleet.LOGIN_SESSION % "solo"
+        link = "\n".join(["Browser didn't open? Use the url below to sign in:", CLAUDE_URL, "",
+                          "Paste code here if prompted >"])
+        error = "\n".join(["\u2718 OAuth error: Couldn't get an answer from the sign-in service (ECONNRESET)", "",
+                           "Press Enter to retry"])
+        for then, detail in (("exit 1\n", "Claude Code's sign-in stopped before finishing. Try again."),
+                             (f"cat <<'EOF'\n{error}\nEOF\nexec sleep 600\n",
+                              "Claude Code's sign-in could not reach the sign-in service. Try again.")):
+            with self.subTest(detail=detail):
+                program = os.path.join(tmp, "claude")
+                with open(program, "w", encoding="utf-8") as f:
+                    f.write(f"#!/bin/sh\ncat <<'EOF'\n{link}\nEOF\nIFS= read -r code\n{then}")
+                os.chmod(program, 0o755)
+                posts, said = [], []
+                helper = fleet.Helper.__new__(fleet.Helper)
+                helper.agent, helper.conf, helper.say = "solo", {"role": "worker"}, said.append
+                helper.lifecycle = type("Lifecycle", (), {"report": lambda _self, **_: True,
+                                                          "read_models": lambda _self, **_: None,
+                                                          "report_soon": lambda _self: None})()
+                helper.signed_in = lambda _runtime: False
+                helper.login_look = lambda _lid, _link, _until: (200, {"stop": False, "code": CODE})
+                started = time.monotonic()
+                with patch.object(fleet, "http", lambda m, p, d=None, timeout=40: posts.append(d) or (200, {})), \
+                        patch.object(fleet, "exe", lambda *a, **k: program), \
+                        patch.object(fleet, "ready_runtime_config", lambda *a, **k: False), \
+                        patch.object(fleet, "time", FastTime()), \
+                        patch.multiple(fleet, LOGIN_URL_WAIT=30, LOGIN_CODE_WAIT=30, LOGIN_DONE_WAIT=30):
+                    helper.runtime_login({"login": 7, "runtime": "claude"})
+                self.assertEqual([p["state"] for p in posts], ["needs_owner", "failed"], said)
+                self.assertEqual((posts[-1]["detail"], posts[-1]["timed_out"]), (detail, False))
+                self.assertLess(time.monotonic() - started, 25, "not the wait to the end of LOGIN_DONE_WAIT")
+                for secret in (CODE, CLAUDE_URL):
+                    self.assertNotIn(secret, json.dumps(posts[-1]) + "\n".join(said))
+                self.assertNotEqual(subprocess.run(["tmux", "has-session", "-t", f"={session}:"], capture_output=True,
+                                                   timeout=15).returncode, 0, "the sign-in's window was taken down")
 
 
 class NoTokenPath(unittest.TestCase):

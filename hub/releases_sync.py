@@ -58,12 +58,27 @@ def login_view(row, live=True):
             "timed_out": bool(row["timed_out"])}
 
 
+def fail_sign_in_job(row, lid, detail, timed_out=False, t0=None, step=None):
+    """End one open server job whose hub sign-in L-<lid> failed, with that sign-in's words and timed_out flag."""
+    t0 = t0 or now()
+    words = detail or "The sign-in did not finish. Try again."
+    step = row["step"] if step is None else step
+    q("UPDATE server_jobs SET state='failed', step=?, detail=?, prompt=NULL, timed_out=?, updated=? WHERE id=?",
+      (step, words, 1 if timed_out else None, t0, row["id"]))
+    log("hub", f"server {row['server']}: job {row['id']} ({row['kind']} {row['agent']}) failed with its sign-in "
+               f"L-{lid}")
+    team_plan_job(row["id"], "failed", words)       # owner API 1.214: a plan's job, as a server's own report
+    if row["kind"] in ("install", "prepare"):
+        status_now(row["agent"])
+
+
 def sign_in_job_failed(lid, detail, timed_out=False, t0=None):
     """A sign-in of the hub that ended failed (login_report, expire_logins) ends the server job that waits for it at
     its sign-in step: an install or a preparation whose prompt names it (server.py claude_sign_in, a prompt of kind
     signin), failed with the sign-in's own words. Until 3 December 2026 that job stayed at needs_owner for a quarter of
     an hour after its sign-in had ended (a code that the provider refused, a login that stopped), while the app had no
-    sign-in to show; the server's service ends its wait when its job is no longer open (server.py wait_signed_in)."""
+    sign-in to show; the server's service ends its wait when its job is no longer open (server.py wait_signed_in).
+    A sign-in that failed before its job named it is the job route's to end (HelperRoutes.server_job)."""
     t0 = t0 or now()
     for row in q("SELECT * FROM server_jobs WHERE state='needs_owner' AND step='sign_in' AND prompt IS NOT NULL"):
         try:
@@ -72,14 +87,7 @@ def sign_in_job_failed(lid, detail, timed_out=False, t0=None):
             continue
         if not isinstance(prompt, dict) or prompt.get("kind") != "signin" or prompt.get("login") != lid:
             continue
-        words = detail or "The sign-in did not finish. Try again."
-        q("UPDATE server_jobs SET state='failed', detail=?, prompt=NULL, timed_out=?, updated=? WHERE id=?",
-          (words, 1 if timed_out else None, t0, row["id"]))
-        log("hub", f"server {row['server']}: job {row['id']} ({row['kind']} {row['agent']}) failed with its sign-in "
-                   f"L-{lid}")
-        team_plan_job(row["id"], "failed", words)       # owner API 1.214: a plan's job, as a server's own report
-        if row["kind"] in ("install", "prepare"):
-            status_now(row["agent"])
+        fail_sign_in_job(row, lid, detail, timed_out, t0)
 
 
 def expire_logins(t0=None):
