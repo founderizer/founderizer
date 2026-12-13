@@ -2168,8 +2168,8 @@ def t_set_reminder(agent, a):
             if t["state"] in TERMINAL:
                 raise ToolError(f"{tref(tid)} is already {t['state']}; there is nothing to come back to.")
             gate(agent, tid, "set_reminder", {})
-            # One task comes back once: a second call moves the time instead of making a second reminder, which is
-            # also what makes a retry of the same call harmless.
+            # One task comes back once: a second call marks the task's open reminder done and makes a new one with
+            # its own time and note, so only one waits, which is also what makes a retry of the same call harmless.
             q("UPDATE reminders SET done=1 WHERE task=? AND done=0", (tid,))
         rid = ins("INSERT INTO reminders(due,note,agent,task,created) VALUES(?,?,?,?,?)",
                   (due, note, agent, tid, now()))
