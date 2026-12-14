@@ -763,7 +763,7 @@ class HelperRoutes:
         data = self.body()
         if not data:            # a fault of the file and not of the call: the bridge says it as refused
             return self.json(415, {"db": db, "error": "the file is empty"})
-        raw = str(query.get("name") or "")[:200]
+        raw, mime = str(query.get("name") or "")[:200], inbound_picture_type(data, mime)
         name, key = inbound_file_name(raw, mime), bridge_file_key(account, msg_id, n)
         try:
             # the name goes to the agent as it is, in the one-time download line: the rule of a message's words is

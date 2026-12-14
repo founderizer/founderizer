@@ -2800,6 +2800,24 @@ class InboundSearch:
             raise costly
 
 
+# The raster pictures of ATTACH_TYPES, whose first bytes say their type: a chat app's own type of a picture can be wrong
+# (Discord names a screenshot image.png as image/webp and serves PNG bytes, 14 December 2026).
+INBOUND_RASTERS = ("image/png", "image/jpeg", "image/gif", "image/webp")
+
+
+def inbound_picture_type(data, mime):
+    """POST /bridge/files: the type of a picture's bytes, when its sender names a picture of another type and its bytes
+    are one of INBOUND_RASTERS; else the type that the sender names. Never into or out of SVG, XML or any type that is
+    not a picture's: those keep their sender's type and its checks."""
+    if not mime.startswith("image/") or "svg" in mime or "xml" in mime:
+        return mime
+    for kind in INBOUND_RASTERS:
+        if any(attachment_marked(data, m) for m in ATTACH_TYPES[kind][1]) and \
+                (kind != "image/webp" or data[8:12] == b"WEBP"):
+            return kind
+    return mime
+
+
 def inbound_file_name(name, mime):
     """A file's name as attachment_name makes it for a type that the owner's uploads take, and for any other type the
     same letters with the name's own extension: never a path, at most 80 characters. Then attachment_safe_name of it

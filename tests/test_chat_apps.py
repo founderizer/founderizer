@@ -2889,6 +2889,54 @@ class AgentFiles(ChatApps):
             self.assertEqual((code, headers["Content-Type"], headers["X-Content-Type-Options"]),
                              (200, served, "nosniff"), name)
 
+    def test_a_chat_app_s_picture_takes_the_type_of_its_bytes(self):
+        """Discord names a screenshot image.png as image/webp and serves PNG bytes (14 December 2026: Mia's and Iris's
+        bridges lost screenshots to a 415). POST /bridge/files takes a picture of one of the four raster types of
+        ATTACH_TYPES under the type of its bytes, for its name's ending, its row and read_attachment (attachment_name
+        adds the ending of the bytes' type to a name that has another: photo.png.jpg); the search for a login
+        still runs, and bytes of no raster type, SVG and XML among them, keep today's answer."""
+        self.own()
+        photo = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00" + bytes(64) + b"\xff\xd9"
+        webp = b"RIFF" + (40).to_bytes(4, "little") + b"WEBPVP8 " + bytes(32)
+        gif = b"GIF89a" + bytes(32)
+        cases = (("image.png", "image/webp", PICTURE, "image/png", "image.png"),
+                 ("photo.png", "image/png", photo, "image/jpeg", "photo.png.jpg"),
+                 ("anim.jpg", "image/jpeg", gif, "image/gif", "anim.jpg.gif"),
+                 ("still.png", "image/png", webp, "image/webp", "still.png.webp"),
+                 ("shot.heic", "image/heic", PICTURE, "image/png", "shot.heic.png"))
+        ids = {}
+        for n, (name, claimed, data, kept, stored) in enumerate(cases, 1):
+            code, up = self.bridge_upload(data, f"m-sniff-{n}", mime=claimed, name=name)
+            self.assertEqual(code, 200, (name, up))
+            row = hub.q1("SELECT name, mime FROM attachments WHERE id=?", (up["id"],))
+            self.assertEqual((row["mime"], row["name"]), (kept, stored), name)
+            ids[name] = up["id"]
+        self.assertEqual(self.inbound("Look at these.", kind="image", id="m-sniff-1")[0], "stored")
+        hub.CALL.picture = None
+        text, error = hub.call_tool("studio", "read_attachment", {"attachment_id": f"A-{ids['image.png']}"}, CHAT)
+        self.assertFalse(error, text)
+        self.assertIn("image.png (image/png,", text)
+        self.assertEqual(hub.CALL.picture["mimeType"], "image/png")
+        # the search for a login still runs on the bytes of the corrected type
+        value, salt = "SYNTHETICSNIFFLOGIN4471", "test-salt"
+        hub.ins("INSERT INTO secrets(label,salt,hash,len) VALUES(?,?,?,?)",
+                ("Synthetic", salt, hashlib.sha256((salt + value).encode()).hexdigest(), len(value)))
+        code, refused = self.bridge_upload(png_with((b"tEXt", f"Comment\x00KEY={value}".encode())), "m-sniff-key",
+                                           mime="image/webp", name="image.png")
+        self.assertEqual((code, refused.get("code")), (422, "login_as_file"))
+        # bytes of no raster type keep today's 415, and nothing is sniffed into or out of SVG or XML
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg"><text>hi</text></svg>'
+        for n, (claimed, data) in enumerate((("image/png", b"not a png"), ("image/png", svg),
+                                             ("image/webp", b'<?xml version="1.0"?><a/>'), ("image/gif", b"RIFFxxxxAVI ")),
+                                            1):
+            self.assertEqual(self.bridge_upload(data, f"m-no-{n}", mime=claimed)[0], 415, (claimed, data))
+        for n, (claimed, data) in enumerate((("image/svg+xml", PICTURE), ("image/svg+xml", svg),
+                                             ("application/xml", PICTURE), ("text/html", PICTURE)), 1):
+            code, up = self.bridge_upload(data, f"m-keep-{n}", mime=claimed, name="drawing")
+            self.assertEqual(code, 200, (claimed, up))
+            self.assertEqual(hub.q1("SELECT mime FROM attachments WHERE id=?", (up["id"],))["mime"], claimed,
+                             (claimed, data))
+
     def test_an_office_part_is_read_no_further_than_its_stated_size(self):
         """zipfile unpacks up to the size that a read asks and cuts the result to the part's stated size, so a part that
         states 0 bytes and holds MiB of zeros made the hub unpack up to all of CHAT_FILE_UNPACK for nothing, at each
