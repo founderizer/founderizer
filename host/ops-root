@@ -860,7 +860,9 @@ def install_verified_browser_helper():
                     with bundle.extractfile(item) as src, open(os.path.join(folder, item.name), "xb") as dst:
                         shutil.copyfileobj(src, dst)
         setup = "import sys; sys.path.insert(0,sys.argv[1]); import hubsetup; hubsetup.upgrade_browser_helper()"
-        return checked(run(["/usr/bin/python3", "-IS", "-c", setup, folder]), "Fleet's browser helper is current")
+        # what the upgrade says (a shared heavy-job lock that it could not put in place) goes on to the answer
+        said = checked(run(["/usr/bin/python3", "-IS", "-c", setup, folder]), None).strip()
+        return "Fleet's browser helper is current" + (f"\n{said}" if said else "")
 
 
 @form("fleet-helper", help="Fleet's root helper, from this machine's signed checkout")

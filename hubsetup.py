@@ -238,6 +238,8 @@ SWAP_STATE = "/var/lib/fleet-vault-swap"
 SWAP_PORT = 876                                     # below 1024: no user without the right can listen on it
 SWAP_LOW_PORTS = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
 ROOT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"   # a root command's own PATH
+SHARED_LOCKS = "/var/lib/fleet-shared"              # root's 0755 folder of locks that every agent user of a machine shares
+HEAVY_JOB_LOCK = "heavy-job.lock"                   # `flock -w <secs> /var/lib/fleet-shared/heavy-job.lock <cmd>`: one heavy job
 HELPER = "/usr/local/sbin/fleet-agent-user"         # one of the two root commands the server service may run
 VAULT_UPDATE = "/usr/local/sbin/fleet-vault-program"    # the other: the broker's program, and nothing else
 SUDOERS = "/etc/sudoers.d/fleet-agents"             # what that service may do, and nothing more
@@ -914,8 +916,58 @@ def sudoers_text(service_user):
                 "group": AGENT_GROUP, "user": service_user, "helper": HELPER, "vault": VAULT_UPDATE}
 
 
+def shared_job_lock(folder=None, owner=0):
+    """The one lock that every agent user of a shared machine takes for a heavy job (a build, a test run): root's
+    folder, 0755, and in it root's empty file, 0644. flock takes an exclusive lock on a descriptor open only to read,
+    so each user can take it and no user can delete, replace or rename it. It is a lock between agents only, which
+    root never waits on: an agent that holds it for ever stops only the other agents' heavy jobs, so they take it with
+    `flock -w <seconds>`. Safe to run again: it keeps the file that is in place (the same inode).
+    It never takes over what another user made: a folder at that path of another owner (`owner`, root outside the
+    tests) or that others can write in, a link at either path, or a file there that is not root's own plain file with
+    one name, is a Stop and is left as it is, because root's chmod of a hard link that a user put there would change the
+    file that it names. The file opens with O_NOFOLLOW and O_NONBLOCK, so a link or a FIFO that a user puts there
+    after the check above is refused too, and never waited on.
+    The lock is there only once root has run this on the machine (`ops-root --browser-upgrade`, or the door's
+    fleet-helper form): before that, `flock` cannot open it (no user but root can make it in root's folder)."""
+    folder = folder or SHARED_LOCKS
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(folder, 0o700)
+    try:
+        at = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as e:
+        raise Stop(f"{folder} is not a folder: {e.strerror}") from None
+    try:
+        held = os.fstat(at)
+        if held.st_uid != owner or held.st_mode & 0o022:
+            raise Stop(f"{folder} is not root's own folder that only root writes in: it is left as it is")
+        os.fchmod(at, 0o755)
+
+        def plain(st):
+            return stat.S_ISREG(st.st_mode) and st.st_uid == owner and st.st_nlink == 1
+        with contextlib.suppress(FileNotFoundError):
+            if not plain(os.stat(HEAVY_JOB_LOCK, dir_fd=at, follow_symlinks=False)):
+                raise Stop(f"{folder}/{HEAVY_JOB_LOCK} is not root's own plain file: it is left as it is")
+        try:
+            fd = os.open(HEAVY_JOB_LOCK, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         0o600, dir_fd=at)
+        except OSError as e:
+            raise Stop(f"{folder}/{HEAVY_JOB_LOCK} could not be opened: {e.strerror}") from None
+        try:
+            if not plain(os.fstat(fd)):
+                raise Stop(f"{folder}/{HEAVY_JOB_LOCK} is not root's own plain file: it is left as it is")
+            os.fchmod(fd, 0o644)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(at)
+    return os.path.join(folder, HEAVY_JOB_LOCK)
+
+
 def upgrade_browser_helper():
-    """The root sweep upgrades only the agent helper, browser guard and its service permissions."""
+    """The root sweep upgrades only the agent helper, browser guard and its service permissions, and then puts the
+    shared heavy-job lock in place (shared_job_lock), last. A path there that it refuses, or that the system refuses,
+    stops no upgrade: it says so in one line and the upgrade ends well, so the door's fleet-helper form goes on to the
+    guard's reload and `ops-root --browser-upgrade` reports the three files that it put."""
     import ports
     with ports.install_lock():          # root's own folder, a wait that ends (Door's lock fix of 3 December 2026)
         # Keep the service account of the original installation. It can differ from 'fleet'.
@@ -931,6 +983,10 @@ def upgrade_browser_helper():
                                  (HELPER, helper_script().encode(), 0o755), (SUDOERS, rights, 0o440)):
             if not ports.same(path, data, mode):
                 ports.put(path, data, mode)
+        try:
+            shared_job_lock()
+        except (Stop, OSError) as e:
+            print(f"the shared heavy-job lock was not put in place: {e}", file=sys.stderr)
 
 
 def helper_install_script(helper_from, vault_from, sudoers_from, check_from, keys_from, early_from, browser_from):

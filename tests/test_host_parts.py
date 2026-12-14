@@ -4127,13 +4127,16 @@ class FleetMachine(HostCase):
         takes out of the vault's source repository, and hubsetup imports hub. Since R16 the hub is the package hub/,
         and the small hub.py beside it binds none of the hub's names. Bugs: the form takes the top folder's files
         alone, and the upgrade fails at the import on every machine of the fleet (AttributeError); or it asks git for
-        the hub/ of a release from before the package, and git stops it."""
+        the hub/ of a release from before the package, and git stops it. What the upgrade writes, a shared heavy-job
+        lock that it could not put in place included, is in the form's answer."""
         self.put("/etc/ops-root/fleet", "")
         work, lib = os.path.join(self.tmp, "work"), self.tmp + "/usr/local/lib/fleet-vault"
         os.makedirs(work + "/hub")
         os.makedirs(lib)
         git("init", "-q", work)
-        hubsetup = "import hub\n\nTRIES = hub.JOIN_TRIES\n\n\ndef upgrade_browser_helper():\n    print(TRIES)\n"
+        hubsetup = ("import sys\n\nimport hub\n\nTRIES = hub.JOIN_TRIES\n\n\ndef upgrade_browser_helper():\n"
+                    "    print(TRIES, flush=True)\n"
+                    "    print('the shared heavy-job lock was not put in place: a test', file=sys.stderr)\n")
         revisions = []
         for files in ({"hub.py": "JOIN_TRIES = 3\n", "hubsetup.py": hubsetup, "team.json": "{}\n",
                        "release-key.pub": "# test\n"},
@@ -4153,7 +4156,9 @@ class FleetMachine(HostCase):
             for revision, form in zip(revisions, ("the one hub.py", "the hub package")):
                 with self.subTest(form=form):
                     self.put("/usr/local/lib/fleet-vault/release-floor", revision + "\n")
-                    self.assertEqual(self.call("fleet-helper"), "Fleet's browser helper is current")
+                    # what the upgrade says reaches the form's answer: a refused shared lock is never silent
+                    self.assertEqual(self.call("fleet-helper"), "Fleet's browser helper is current\n3\n"
+                                     "the shared heavy-job lock was not put in place: a test")
 
     def test_no_form_compares_or_deletes_a_file_or_places_a_key_there(self):
         """Two empty files are "the same", so on a host without the mark drop deletes one of them: on a machine of the

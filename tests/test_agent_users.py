@@ -10,6 +10,9 @@ test_servers.ServerService. A real Ubuntu with systemd is the only place the use
 note says what that run proved.
 """
 import ast
+import contextlib
+import fcntl
+import io
 import os
 from pathlib import Path
 import re
@@ -17,6 +20,7 @@ import shlex
 import stat
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -40,6 +44,29 @@ def load_tests(loader, _tests, _pattern):
                                *(InPlace(n) for n in InPlace.__dict__ if n.startswith("test_")),
                                *(OneName(n) for n in OneName.__dict__ if n.startswith("test_"))])
 
+
+
+def bounded(call, fifo=None, seconds=5):
+    """`call()` with a time limit: an open of a FIFO that waits for a writer fails the test, and never hangs it. The
+    open that waits is set free by a writer that opens the FIFO and goes."""
+    out = {}
+
+    def run():
+        try:
+            out["value"] = call()
+        except BaseException as e:      # handed to the test below
+            out["error"] = e
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        if fifo is not None:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            thread.join(seconds)
+        raise AssertionError(f"it waited more than {seconds} seconds (an open of a FIFO with no O_NONBLOCK)")
+    if "error" in out:
+        raise out["error"]
+    return out.get("value")
 
 class Helper(unittest.TestCase):
     """`/usr/local/sbin/fleet-agent-user <fleet-agent>`: the one root command of a machine, which the server service
@@ -510,6 +537,7 @@ class InPlace(unittest.TestCase):
                 Path(path).chmod(mode)
             with patch.object(hubsetup, "HELPER", str(helper)), patch.object(hubsetup, "SUDOERS", str(rights)), \
                     patch.object(hubsetup, "VAULT_LIB", str(base)), patch.object(ports, "BROWSER_LOCKS", str(base / "locks")), \
+                    patch.object(hubsetup, "shared_job_lock"), \
                     patch.object(hubsetup.subprocess, "run") as run, patch.object(ports, "put", side_effect=put):
                 hubsetup.upgrade_browser_helper()
             self.assertIn("--browser=", helper.read_text())
@@ -519,6 +547,166 @@ class InPlace(unittest.TestCase):
                                                                        "fleet-agents", "locks"])
             self.assertEqual(stat.S_IMODE((base / "locks" / "install.lock").stat().st_mode), 0o600)
             self.assertEqual(run.call_args_list[0].args[0], ["/usr/sbin/visudo", "-cqf", "-"])
+
+    def test_the_upgrade_puts_the_shared_heavy_job_lock_last_and_inside_the_install_lock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            helper, rights = base / "fleet-agent-user", base / "fleet-agents"
+            helper.write_text("old helper")
+            rights.write_text(f"worker ALL=(root) NOPASSWD: {helper}\n")
+            seen = []
+            real_lock = ports.install_lock
+
+            @contextlib.contextmanager
+            def install_lock(*a, **k):
+                with real_lock(*a, **k):
+                    seen.append("locked")
+                    yield
+                    seen.append("unlocked")
+
+            def put(path, data, mode):
+                seen.append(Path(path).name)
+            with patch.object(hubsetup, "HELPER", str(helper)), patch.object(hubsetup, "SUDOERS", str(rights)), \
+                    patch.object(hubsetup, "VAULT_LIB", str(base)), patch.object(ports, "BROWSER_LOCKS", str(base / "locks")), \
+                    patch.object(ports, "install_lock", install_lock), \
+                    patch.object(hubsetup, "shared_job_lock", side_effect=lambda *a, **k: seen.append(("shared", a, k))), \
+                    patch.object(hubsetup.subprocess, "run"), patch.object(ports, "put", side_effect=put):
+                hubsetup.upgrade_browser_helper()
+            self.assertEqual(seen, ["locked", "browser-ports.py", "fleet-agent-user", "fleet-agents", ("shared", (), {}),
+                                    "unlocked"])
+
+    def test_a_refused_shared_lock_path_ends_the_upgrade_well_after_its_three_files(self):
+        """A shared folder that others can write in (0777), or an error of the system there: the three files are put,
+        the upgrade says so in one line and returns, so the door's form reloads the guard and --browser-upgrade
+        reports the files that it put."""
+        for name, lock in (("0777", None), ("OSError", OSError(28, "No space left on device"))):
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                helper, rights, shared = base / "fleet-agent-user", base / "fleet-agents", base / "fleet-shared"
+                helper.write_text("old helper")
+                rights.write_text(f"worker ALL=(root) NOPASSWD: {helper}\n")
+                shared.mkdir()
+                shared.chmod(0o777)
+                put, said = [], io.StringIO()
+                with patch.object(hubsetup, "HELPER", str(helper)), patch.object(hubsetup, "SUDOERS", str(rights)), \
+                        patch.object(hubsetup, "VAULT_LIB", str(base)), \
+                        patch.object(ports, "BROWSER_LOCKS", str(base / "locks")), \
+                        patch.object(hubsetup, "SHARED_LOCKS", str(shared)), \
+                        patch.object(hubsetup.subprocess, "run"), \
+                        patch.object(ports, "put", side_effect=lambda path, data, mode: put.append(Path(path).name)), \
+                        patch.object(hubsetup.sys, "stderr", said), \
+                        (patch.object(hubsetup, "shared_job_lock", side_effect=lock) if lock else
+                         contextlib.nullcontext()):
+                    self.assertIsNone(hubsetup.upgrade_browser_helper())
+                self.assertEqual(put, ["browser-ports.py", "fleet-agent-user", "fleet-agents"])
+                self.assertEqual(said.getvalue().count("\n"), 1)
+                self.assertTrue(said.getvalue().startswith("the shared heavy-job lock was not put in place: "))
+                self.assertEqual((list(shared.iterdir()), stat.S_IMODE(shared.stat().st_mode)), ([], 0o777))
+
+    def test_the_shared_heavy_job_lock_is_a_0644_file_in_a_0755_folder_and_a_second_run_keeps_it(self):
+        self.assertEqual((hubsetup.SHARED_LOCKS, hubsetup.HEAVY_JOB_LOCK), ("/var/lib/fleet-shared", "heavy-job.lock"))
+        with tempfile.TemporaryDirectory() as folder:
+            shared = Path(folder) / "fleet-shared"
+            path = hubsetup.shared_job_lock(str(shared), owner=os.getuid())
+            self.assertEqual(path, str(shared / "heavy-job.lock"))
+            self.assertEqual(stat.S_IMODE(shared.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(Path(path).stat().st_mode), 0o644)
+            self.assertEqual(Path(path).read_bytes(), b"")
+            inode = Path(path).stat().st_ino
+            Path(path).chmod(0o600)
+            self.assertEqual(hubsetup.shared_job_lock(str(shared), owner=os.getuid()), path)
+            self.assertEqual(Path(path).stat().st_ino, inode)
+            self.assertEqual(stat.S_IMODE(Path(path).stat().st_mode), 0o644)
+            with open(path, "rb") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_the_shared_lock_takes_over_no_folder_of_another_owner_or_that_others_write_in(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shared = Path(folder) / "fleet-shared"
+            shared.mkdir(0o755)
+            with self.assertRaises(hubsetup.Stop):
+                hubsetup.shared_job_lock(str(shared), owner=os.getuid() + 1)
+            self.assertEqual(list(shared.iterdir()), [])
+            shared.chmod(0o777)
+            with self.assertRaises(hubsetup.Stop):
+                hubsetup.shared_job_lock(str(shared), owner=os.getuid())
+            self.assertEqual(list(shared.iterdir()), [])
+            self.assertEqual(stat.S_IMODE(shared.stat().st_mode), 0o777)
+
+    def test_the_shared_lock_follows_no_link_and_changes_no_file_that_it_did_not_make(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            other = base / "other"
+            other.write_text("someone's")
+            other.chmod(0o600)
+            (base / "elsewhere").mkdir(0o700)
+            (base / "link-folder").symlink_to(base / "elsewhere")
+            with self.assertRaises(hubsetup.Stop):
+                hubsetup.shared_job_lock(str(base / "link-folder"), owner=os.getuid())
+            self.assertEqual(list((base / "elsewhere").iterdir()), [])
+            self.assertEqual(stat.S_IMODE((base / "elsewhere").stat().st_mode), 0o700)
+            for name, plant in (("symlink", lambda p: p.symlink_to(other)), ("hardlink", lambda p: os.link(other, p)),
+                                ("fifo", os.mkfifo), ("folder", lambda p: p.mkdir())):
+                with self.subTest(name):
+                    shared = base / name
+                    shared.mkdir(0o755)
+                    plant(shared / "heavy-job.lock")
+                    with self.assertRaises(hubsetup.Stop):
+                        bounded(lambda: hubsetup.shared_job_lock(str(shared), owner=os.getuid()),
+                                fifo=str(shared / "heavy-job.lock") if name == "fifo" else None)
+                    self.assertEqual(stat.S_IMODE(other.stat().st_mode), 0o600)
+                    self.assertEqual(other.read_text(), "someone's")
+
+    def test_a_link_or_a_fifo_put_there_after_the_check_is_refused_at_the_open_and_never_waited_on(self):
+        """The race between the check and the open: a user puts a link or a FIFO at the file's path after root's
+        check found nothing there. O_NOFOLLOW refuses the link (else root's chmod changes the file that it names),
+        and O_NONBLOCK opens the FIFO at once (else root waits for a writer for ever)."""
+        real_stat = os.stat
+
+        def nothing_there_yet(path, *a, **k):
+            if path == hubsetup.HEAVY_JOB_LOCK and k.get("follow_symlinks") is False:
+                raise FileNotFoundError(path)
+            return real_stat(path, *a, **k)
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            other = base / "other"
+            other.write_text("someone's")
+            other.chmod(0o600)
+            for name, plant in (("symlink", lambda p: p.symlink_to(other)), ("fifo", os.mkfifo)):
+                with self.subTest(name):
+                    shared = base / name
+                    shared.mkdir(0o755)
+                    lock = shared / "heavy-job.lock"
+                    plant(lock)
+                    before = lock.lstat().st_mode
+                    with patch.object(hubsetup.os, "stat", nothing_there_yet), self.assertRaises(hubsetup.Stop):
+                        bounded(lambda: hubsetup.shared_job_lock(str(shared), owner=os.getuid()),
+                                fifo=str(lock) if name == "fifo" else None)
+                    self.assertEqual(stat.S_IMODE(other.stat().st_mode), 0o600)
+                    self.assertEqual(lock.lstat().st_mode, before)
+
+    def test_the_shared_lock_changes_no_file_of_another_owner_whether_it_reads_it_before_or_after_it_opens(self):
+        def foreign(read):
+            def wrapped(*a, **k):
+                st = read(*a, **k)
+                if not stat.S_ISREG(st.st_mode):
+                    return st
+                values = list(st)
+                values[stat.ST_UID] = st.st_uid + 1
+                return os.stat_result(values)
+            return wrapped
+        for name, there in (("stat", True), ("fstat", False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                shared = Path(folder) / "fleet-shared"
+                shared.mkdir(0o755)
+                lock = shared / "heavy-job.lock"
+                if there:
+                    lock.write_bytes(b"")
+                    lock.chmod(0o600)
+                with patch.object(hubsetup.os, name, foreign(getattr(os, name))):
+                    with self.assertRaises(hubsetup.Stop):
+                        hubsetup.shared_job_lock(str(shared), owner=os.getuid())
+                self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
 
     def test_a_file_from_another_version_is_written_again(self):
         self.there()
