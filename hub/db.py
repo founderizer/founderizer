@@ -525,6 +525,15 @@ CREATE TABLE IF NOT EXISTS history_unindexed(id INTEGER PRIMARY KEY);
 -- or in a release before it: task_person walks its links, and task_labels_rows writes its row at the start. A table
 -- of its own and not columns of tasks, so that GET /ui/state, which gives each column of a task, stays as it was.
 CREATE TABLE IF NOT EXISTS task_labels(task INTEGER PRIMARY KEY, label INTEGER NOT NULL, closed INTEGER);
+-- Local Work Bridge (DESIGN.md v3.1, section 2.1): the branch of a repository that a task works on ('in', a handoff,
+-- written only by admit_task) or that it delivered ('out'). repo is lowercase owner/name, branch a checked branch name
+-- (repo_ref_validate), sha 40 lowercase hex or NULL, pushed 1 only for an 'out' row whose origin branch held HEAD. No
+-- agent column, so a rename or a removal of an agent has nothing here to move. A table of its own, so that GET
+-- /ui/state, which gives each column of a task, stays as it was.
+CREATE TABLE IF NOT EXISTS task_repo_refs(task INTEGER NOT NULL, repo TEXT NOT NULL, direction TEXT NOT NULL,
+  branch TEXT NOT NULL, sha TEXT, pushed INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL,
+  PRIMARY KEY(task, repo, direction));
+CREATE INDEX IF NOT EXISTS idx_task_repo_refs_repo ON task_repo_refs(repo, direction);
 -- b5-privacy.md, R1: the same for each row of a conversation (CM-<cm>), which no task holds when the conversation is
 -- closed (a customer's): the conversation's person, and closed, the mark of that person's role when the row was
 -- written. The row's agent is its conversation's, which an agent's rename moves and its removal decides. The trigger

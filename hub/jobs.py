@@ -2,7 +2,7 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds jobs; B5: one
 # question up (the answer task).
 
-import contextlib, functools, hashlib, json, lifecycle, math, re, sqlite3, unicodedata, wakeups
+import contextlib, functools, hashlib, json, lifecycle, math, re, sqlite3, unicodedata, uuid, wakeups
 
 
 # ---------------------------------------------------------------- jobs (owner feature jobs)
@@ -344,6 +344,87 @@ def split_step(agent, value, goal_id, parent):
     return s["id"]
 
 
+# Local Work Bridge, Wave 1 (DESIGN.md v3.1, section 3.1): a branch of a repository that a person hands to the work,
+# {"repo", "branch", "sha"}. The same rules hold at the hub and at the helper.
+REPO_REF_NAME = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+")
+REPO_REF_BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,128}")
+REPO_REF_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def repo_ref_branch_ok(branch):
+    """True for a branch name that section 3.1 takes: its characters and length, and git's ref rules. The character
+    set leaves out `@`, so `@{` too, and each of `#`, `;`, `"`, a space and a control character."""
+    if not isinstance(branch, str) or not REPO_REF_BRANCH.fullmatch(branch) or branch == "HEAD":
+        return False
+    if branch.startswith(("-", ".", "/")) or branch.endswith((".", "/", ".lock")) or ".." in branch or \
+            "//" in branch:
+        return False
+    return not any(part.startswith(".") or part.endswith(".lock") for part in branch.split("/"))
+
+
+def repo_ref_validate(value, agent):
+    """The checked {"repo", "branch", "sha"} of a handed-off branch for `agent`, or a ToolError that says why not.
+    repo: owner/name, lowercase (REPO_NAME), which `agent` holds, or for the fleet manager any active agent of the
+    team; branch: repo_ref_branch_ok; sha: absent, or 40 lowercase hex. A person's list (person_scope) is the reader's
+    own check, in the routes of a person's words."""
+    if not isinstance(value, dict):
+        raise ToolError("repo_ref is {repo, branch, sha}: repo as owner/name, a branch name, and an optional sha.")
+    repo, branch, sha = value.get("repo"), value.get("branch"), value.get("sha")
+    repo = repo.lower() if isinstance(repo, str) else None
+    if repo is None or not REPO_REF_NAME.fullmatch(repo):
+        raise ToolError("repo_ref's repo is a GitHub repository as owner/name.")
+    if not repo_ref_branch_ok(branch):
+        raise ToolError("repo_ref's branch is a branch name of at most 128 letters, digits and . _ / -, as git takes "
+                        "it, and not HEAD.")
+    if sha is not None and (not isinstance(sha, str) or not REPO_REF_SHA.fullmatch(sha)):
+        raise ToolError("repo_ref's sha is a whole commit id: 40 lowercase hex characters.")
+    holders = [n for n in agents() if agent_active(n)] if agent == manager_name() else [agent]
+    if not any(repo in {str(r).lower() for r in (agents().get(n, {}).get("repos") or {})} for n in holders):
+        raise ToolError(f"{agent} does not hold {repo}." if agent != manager_name() else
+                        f"No active agent of the team holds {repo}.")
+    return {"repo": repo, "branch": branch, "sha": sha}
+
+
+def held_repo_ref(value, agent):
+    """repo_ref_validate's answer for a ref that the hub keeps (a dict, or the JSON of a ui_requests row), or None: a
+    value that does not pass for `agent` now is no handoff, and refuses nothing."""
+    try:
+        return repo_ref_validate(json.loads(value) if isinstance(value, str) else value, agent) if value else None
+    except (ToolError, ValueError, TypeError):
+        return None
+
+
+def create_task_repo_refs(agent, a, f):
+    """([refs], note) of the task that t_create_task admits for f["owner"] (section 3.1, item 4.2): the repo_ref of
+    the exact message that a["ask"] names, read before any walk of ask_message or task_ask, wins over the parent's
+    `in` refs for its own repository only (N5); the parent's `in` refs stay for each other repository that the new
+    task's agent holds. Nothing comes from the job, the task that it follows or the goal. A message's ref for a
+    repository that the agent does not hold is left out, and the note says so."""
+    owner, refs, note = f["owner"], {}, ""
+    if f.get("parent") is not None:
+        for r in q("SELECT repo, branch, sha FROM task_repo_refs WHERE task=? AND direction='in' ORDER BY repo",
+                   (f["parent"],)):
+            ref = held_repo_ref(dict(r), owner)
+            if ref:
+                refs[ref["repo"]] = ref
+    named, row = a.get("ask"), None
+    if f.get("ask") and named not in (None, "") and not ASK_NEED_REF.match(str(named)):
+        found = ASK_REF.match(str(named))
+        try:
+            row = q1("SELECT repo_ref, recipient FROM ui_requests WHERE " + ("event_id=?" if found else "request_id=?"),
+                     (int(found.group(1)),) if found else (str(uuid.UUID(str(named).strip())),))
+        except (ValueError, AttributeError, TypeError):
+            row = None
+    if row and row["recipient"] == agent and row["repo_ref"]:
+        ref = held_repo_ref(row["repo_ref"], owner)
+        if ref:
+            refs[ref["repo"]] = ref
+        else:
+            note = (f" Note: the owner's message hands over a branch of a repository that {owner} does not hold, so "
+                    f"this task carries no handoff.")
+    return list(refs.values()), note
+
+
 def admit_task(requester, f, trigger_id=None, trigger_run=None):
     """A new task, its first attempt and its start event, as plain statements inside the caller's transaction().
     Returns the task ID. Details that begin with an opening of start_task's are refused (ToolError) for every task that
@@ -367,6 +448,9 @@ def admit_task(requester, f, trigger_id=None, trigger_run=None):
                       f.get("duty_case"), f.get("ask"), f.get("job"), f.get("job_name"),
                       1 if f.get("peer") else None, f.get("source_conversation"))).lastrowid
     DB.execute("INSERT INTO task_labels(task,label,closed) VALUES(?,?,?)", (tid, label, closed))
+    for ref in f.get("repo_refs") or ():   # section 3.1: only admit_task writes direction 'in', checked by its caller
+        DB.execute("INSERT INTO task_repo_refs(task,repo,direction,branch,sha,pushed,updated_at) "
+                   "VALUES(?,?,'in',?,?,0,?)", (tid, ref["repo"], ref["branch"], ref["sha"], t0))
     if f.get("browser_step"):       # b5-privacy.md, R7b: a browser step, with its place of D6, before its start event
         step_rows(tid, f["owner"], t0)
     answer = f.get("answer_question")
@@ -411,6 +495,7 @@ def t_create_task(agent, a):
     held = first_task_refusal(agent, f, a.get("details"))   # P5 3.4: the first agent's task with the owner's files
     if held:
         raise ToolError(held)
+    f["repo_refs"], ref_note = create_task_repo_refs(agent, a, f)     # Local Work Bridge, section 3.1
     with transaction():             # the task, its first attempt and its start event: all three or none
         tid = admit_task(agent, f)
     owner = f["owner"]
@@ -465,7 +550,7 @@ def t_create_task(agent, a):
         said += ask_missed(agent, tid)      # not after a part of a job: the job has its ask, or is no message's work
     if f.get("job_named"):              # owner feature jobs. Not that task's title: it can be another team's task
         said += f" It is part of the same job as {tref(f['job'])}: the owner reads them as one card."
-    return said + f.get("job_note", "") + late
+    return said + f.get("job_note", "") + ref_note + late
 
 
 def t_cancel_task(agent, a):

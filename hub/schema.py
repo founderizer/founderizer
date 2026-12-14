@@ -251,7 +251,9 @@ def migrate(schema_stepped=False):
                                   # a person's press of an agent's option, whose text is the option's label, and
                                   # keeper_text the hub's line that the agent reads of it (act_press_take); NULL on
                                   # each other row. Design 10's prepared message takes "page". Plain nullable columns
-                                  "hand": "TEXT", "keeper_text": "TEXT"},
+                                  "hand": "TEXT", "keeper_text": "TEXT",
+                                  # Local Work Bridge: a person's handed-off branch, as ui_requests.repo_ref has it
+                                  "repo_ref": "TEXT"},
         # P1 T6 (p1-today.md section 5): a draft act's own record of the gmail_draft call that it offers, as JSON
         # (draft_record): the mailbox, the draft's ID, the thread and the headers of the email that it answers, which
         # the hub's send takes with the act's own text (acts.mail); NULL on each other act. W1 piece 2 (UI-API.md
@@ -326,6 +328,9 @@ def migrate(schema_stepped=False):
                         # the review of 20 November 2026, issue 4: the hand that sent it (request_hand) and the AI
                         # session that it names (X-Fleet-Session); null for a row of before
                         "hand": "TEXT", "session": "TEXT",
+                        # Local Work Bridge (DESIGN.md v3.1, section 2.1): the branch that the message hands to
+                        # the work, as JSON {"repo", "branch", "sha"} (repo_ref_validate); NULL for none
+                        "repo_ref": "TEXT",
                         # owner feature asks: the request id of the first message of the ask that this message goes
                         # on with (a follow-up), NULL for none; a first message that is gone is no ask (readers)
                         "ask": "TEXT"},                                 # and `device`: placeless, below

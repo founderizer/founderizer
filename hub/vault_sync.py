@@ -4256,7 +4256,9 @@ def t_start_task(agent, a):
         tid = admit_task(requester, {"owner": agent, "title": title, "details": details, "done_when": done_when,
                                      "needs": needs, "goal": "", "goal_id": None, "parent": parent, "step": None,
                                      "follows": follows, "case_id": None, "why": why, "ask": ask, "asked": asked,
-                                     "label": "owner"})        # b5-privacy.md, R1 (task_birth_label)
+                                     "label": "owner",         # b5-privacy.md, R1 (task_birth_label)
+                                     # Local Work Bridge, section 3.1: the message's own ref, with no walk of its ask
+                                     "repo_refs": [r for r in (held_repo_ref(source["repo_ref"], agent),) if r]})
         if first:
             ask_join_rows(ask, first)
         # **The sentence before the task becomes the reply now** (after_task_words; the chat's rules since 13
