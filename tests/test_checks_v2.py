@@ -235,6 +235,10 @@ class Lines(OwnerAPI):
         self.assertEqual((self.model_events(), self.new_tasks()), (before, []))
         rows = hub.q("SELECT runs FROM trigger_runs WHERE trigger_id=?", (t["id"],))
         self.assertEqual([r["runs"] for r in rows], [3])         # one row for the series, and how many runs it was
+        # T-7853: the run list says what the one row stands for, so a quiet series does not read as a gap
+        self.assertEqual(hub.run_view(hub.q1("SELECT * FROM trigger_runs WHERE trigger_id=?", (t["id"],)))["runs"], 3)
+        seen = self.tool("vps", "see_triggers", {"trigger_id": t["id"]})[0]
+        self.assertIn("quiet, 3 quiet runs in a row since", seen)
 
     def test_new_lines_wake_the_agent_once_with_the_lines_encoded(self):
         t = self.save("vps", "req-lines-01")

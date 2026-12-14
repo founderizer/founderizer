@@ -662,9 +662,9 @@ class HelperConcurrencyTests(OwnerAPI):
         """Claude Code runs the PreToolUse hook of deliver_result (settings_arg, stage_hook) with the session's
         variables: it asks the helper's mode-0600 socket, the helper sends the task's folder to the hub (R15: each
         file's bytes to the hub's store, then the list), which keeps it, and deliver_result then keeps nothing and waits
-        for no helper: under 15 ms, with no `outputs` event (the first read of R17, round 2: nothing called the stage).
-        Only the session of that task's window, in its attempt, with the token of its start, has a folder staged; a hub
-        that answers taken false staged nothing."""
+        for no helper: no second commit of the store, well under a helper's wait, with no `outputs` event (the first
+        read of R17, round 2: nothing called the stage). Only the session of that task's window, in its attempt, with
+        the token of its start, has a folder staged; a hub that answers taken false staged nothing."""
         _, wins, _, _, fake_tmux = self._fake_tmux_env()
         self._blobs_to_hub()
         for p in (patch.object(fleet, "tmux", fake_tmux), patch.object(fleet, "http", self._hub_http)):
@@ -714,16 +714,24 @@ class HelperConcurrencyTests(OwnerAPI):
         self.assertEqual(run_hook(ref), "")             # the hook prints nothing: the call goes on as it is
         self.assertIn(("vps", tid), hub.OUTPUTS_STAGED)
 
+        kept_again, commit_outputs = [], hub.commit_outputs
+
+        def counted_commit(*args, **kwargs):            # calls through: the delivery is the product's own
+            kept_again.append(args[:2])
+            return commit_outputs(*args, **kwargs)
         t0 = time.monotonic()
-        said = hub.call_tool("vps", "deliver_result", {
-            "task_id": ref, "outcome": "completed", "what_was_done": "Built manifest and summary.",
-            "where_output_is": f"outputs/{ref}/manifest.md", "how_checked": "Verified JSON and markdown."},
-            (db_gen, ref, 1))[0]
-        deliver_ms = (time.monotonic() - t0) * 1000.0
-        self.assertLess(deliver_ms, 15.0, f"deliver_result took {deliver_ms:.2f} ms after the stage")
+        with patch.object(hub, "commit_outputs", counted_commit):
+            said = hub.call_tool("vps", "deliver_result", {
+                "task_id": ref, "outcome": "completed", "what_was_done": "Built manifest and summary.",
+                "where_output_is": f"outputs/{ref}/manifest.md", "how_checked": "Verified JSON and markdown."},
+                (db_gen, ref, 1))[0]
+        deliver_s = time.monotonic() - t0
+        self.assertEqual(len(kept_again), 0, "check 2: deliver_result kept the files again after the stage")
+        self.assertEqual(hub.q("SELECT id FROM events WHERE agent='vps' AND kind='outputs'"), [])
+        self.assertLess(deliver_s, 5.0, f"check 3: deliver_result took {deliver_s:.2f} s after the stage "
+                                        f"(a helper's wait is up to OUTPUTS_WAIT, {hub.OUTPUTS_WAIT} s)")
         self.assertIn(f"outputs/{ref}/manifest.md", said)
         self.assertIn(f"outputs/{ref}/summary.json", said)
-        self.assertEqual(hub.q("SELECT id FROM events WHERE agent='vps' AND kind='outputs'"), [])
         self.assertEqual(self._stored(ref), {"manifest.md": "# Manifest\nReady.", "summary.json": '{"ok": true}'})
         self.assertNotIn(f"outputs/{ref}/", _git("ls-tree", "-r", "--name-only", hub.CONFIG_BRANCH,
                                                  cwd=str(self.root / "origin.git")))   # R15: never the ref's

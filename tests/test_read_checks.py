@@ -1124,13 +1124,22 @@ class Reads(OwnerAPI):
         self.minutes(t, 1)
         self.end(self.new_tasks()[0]["id"])
         self.box.mails.remove(mail)
-        quiet = 0
+        # Count the reads that Google answered (on a clean host, one in each turn). A reset of the local connection
+        # drops a read before it reaches the stand-in, and the hub does not count it. The third failed read in a row
+        # writes a failed run, and the count starts again; that turn must have no answered read. The first good read
+        # after a failed run writes a row with runs NULL, and the final row includes it.
+        turns, reads = 0, 0
         while hub.accepted_lines(hub.trigger_row(t["id"])):     # quiet reads, until the line leaves in one quiet run
+            calls, top = self.box.calls, max(r["id"] for r in self.runs(t))
             self.minutes(t, 1)
-            quiet += 1
+            turns += 1
+            reads += self.box.calls - calls
+            if any(r["state"] != "quiet" for r in self.runs(t) if r["id"] > top):
+                self.assertEqual(self.box.calls - calls, 0, "a failed run after a read that Google answered")
+                reads = 0
         last = self.runs(t)[-1]
-        self.assertGreater(quiet, 100)
-        self.assertEqual((last["state"], last["runs"]), ("quiet", quiet))
+        self.assertGreater(turns, 100)                          # the line's hour holds more than 100 due times
+        self.assertEqual((last["state"], last["runs"] or 1), ("quiet", reads))      # (NULL: the row's own read)
 
     def test_an_agent_reads_what_its_read_rule_is_and_when_it_was_read(self):
         t = self.save()

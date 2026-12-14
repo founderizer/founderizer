@@ -384,7 +384,10 @@ def run_fields(r):
             "created": r["created"], "attempts": r["attempts"], "retry_at": r["retry_at"], "value": r["value"],
             "summary": r["summary"], "error": r["error"], "detail": r["detail"],
             "finished": r["finished"] if r["finished"] is not None or r["state"] in OPEN_RUN else r["created"],
-            "event_id": r["event_id"], "parent_task": r["parent_task"], "sent": r["sent"]}
+            "event_id": r["event_id"], "parent_task": r["parent_task"], "sent": r["sent"],
+            # plan P8: a quiet row can stand for a series of quiet runs (check_result folds them); without its count
+            # and start, a series reads as a gap with no run (T-7853)
+            "runs": (r["runs"] or 1) if "runs" in r.keys() else 1}
 
 
 def trigger_view(t, t0):

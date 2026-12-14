@@ -884,6 +884,9 @@ def check_text(c, target):
 
 def run_text(r, when):
     out = f"run {r['id']} for {when(r['due'])}: {r['state']}"
+    if r.get("state") == "quiet" and (r.get("runs") or 1) > 1 and r.get("created"):
+        # one row for a series of quiet runs (plan P8): the series is no gap
+        out += f", {r['runs']} quiet runs in a row since {when(r['created'])}, kept as this one row"
     if r.get("state") == "sent" and r.get("sent"):
         out += f", in flight since {when(r['sent'])}"
     if r.get("value") is not None:
