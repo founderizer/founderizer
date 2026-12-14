@@ -1097,6 +1097,34 @@ class Losses(test_runtime.Runtime):
         hub.restart_continue(hold["id"])
         self.assertEqual(tuple(hub.q1("SELECT attempt, restarts FROM tasks WHERE id=?", (tid,))), (3, 0))
 
+    def test_each_attempt_that_cannot_start_is_told_once_for_each_reason(self):
+        """T-8943's fix 3: a start that its helper refused is told to the requester once for each attempt and reason,
+        not once for each task: a refused attempt 2 with the words of attempt 1 is told too. A helper that sends no
+        attempt is read at the task's current attempt, and a late word of an earlier attempt tells nobody."""
+        tid = self.task()
+        why = "its sign-in runs out within 60 minutes and the helper did not renew it (the stored token came only)"
+
+        def word(**body):
+            return self.call("POST", f"/helper/dialog/studio/T-{tid}", dict({"kind": "start_failed", "reason": why},
+                                                                           **body), client=None)[0]
+
+        def told():
+            return sum("cannot start on studio" in t for t in self.said("manager"))
+        self.assertEqual([word(attempt=1), word(attempt=1), word()], [200, 200, 200])
+        self.assertEqual(told(), 1)
+        self.alive("studio")
+        hub.liveness(hub.now())
+        self.started(tid)
+        self.alive("studio")
+        hub.liveness(hub.now())                                 # lost: attempt 2 starts
+        self.assertEqual(hub.q1("SELECT attempt FROM tasks WHERE id=?", (tid,))["attempt"], 2)
+        self.assertEqual([word(attempt=2), word(attempt=2), word(attempt=1)], [200, 200, 200])
+        self.assertEqual(told(), 2)                             # attempt 2 once; the late word of attempt 1 not
+        self.assertEqual(word(), 200)               # a helper with no attempt: the current one, already told
+        self.assertEqual(told(), 2)
+        self.assertEqual(word(reason="claude: command not found"), 200)     # another reason of the same attempt
+        self.assertEqual(told(), 3)
+
     def test_a_final_start_failure_ends_the_task_failed_once_and_only_from_its_own_helper(self):
         """The design "Only the hub's own commits steer a machine" (P4, owner API 1.402): a helper's final word that a
         task's start can never come (a steering file at the hub's tip fails its hash in the checkout's own objects, the

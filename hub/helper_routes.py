@@ -1312,8 +1312,13 @@ class HelperRoutes:
                     if body.get("tried") is True and seen == t["attempt"] and t["state"] not in TERMINAL and why:
                         answer_start_failed(t, why, now())
                 return self.json(200, {})
-            if t and t["state"] not in TERMINAL and why and why != kv_get(f"start_failed:{tid}"):
+            # once for each attempt and reason (T-8943's fix 3): a helper that names no attempt speaks of the current
+            # one, and a late word of an earlier attempt tells nobody. A word kept with no attempt is the current one's
+            told = t and (kv_get(f"start_failed:{tid}"), int(kv_get(f"start_failed:{tid}:attempt") or t["attempt"]))
+            if t and t["state"] not in TERMINAL and why and (seen or t["attempt"]) == t["attempt"] and \
+                    (why, t["attempt"]) != told:
                 kv_set(f"start_failed:{tid}", why)
+                kv_set(f"start_failed:{tid}:attempt", t["attempt"])
                 # the AI providers build, D24: a model server with no checked model asks for a check, which decides
                 if why != NO_CHECKED_MODEL or not lifecycle.model_account(team_read(), agents().get(agent)) or \
                         model_start_refused(agent):
