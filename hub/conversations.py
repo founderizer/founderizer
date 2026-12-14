@@ -3246,7 +3246,7 @@ def own_work_offer_check(form, fields, person, agent):
 def own_work_no():
     """The refusal that an agent reads where its offer cannot stand (3.1 step 4): the owner decides it, by the name of
     Settings, which is what the agents call them."""
-    owner = setting("owner.name") or "the owner of this fleet"
+    owner = setting("owner.name") or "the owner of this business"
     return f"Work on your own for this person is not possible here. Tell them that {owner} decides this."
 
 

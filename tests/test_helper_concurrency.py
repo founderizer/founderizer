@@ -1,6 +1,7 @@
 """R17: one session's slow work holds back no other window of its agent (per-window workers), each window's poll
 counts keep the loop's rhythm, a job's outside count ends, and a task's outputs go to the hub before its deliver_result
-(its hook), so the call waits for no helper. Real Helper, real Lifecycle, the real loop (poll_once) and a real hub."""
+(its hook), so the call waits for no helper. Real Helper, real Lifecycle, the real loop (poll_once) and a real hub.
+TheThreadsOfATestEndBeforeItsDatabaseCloses: a test's threads and Timers end before hub.DB closes, on every path."""
 import argparse
 import base64
 import contextlib
@@ -49,7 +50,8 @@ def setUpModule():
 def load_tests(loader, _tests, _pattern):
     """Run only this module's concurrency cases, not OwnerAPI's inherited suite."""
     return unittest.TestSuite(
-        HelperConcurrencyTests(name) for name in HelperConcurrencyTests.__dict__ if name.startswith("test_")
+        kind(name) for kind in (HelperConcurrencyTests, TheThreadsOfATestEndBeforeItsDatabaseCloses)
+        for name in kind.__dict__ if name.startswith("test_")
     )
 
 
@@ -75,8 +77,75 @@ def _make_kit_repo(root, files):
     return root / "kit"
 
 
+class _LeftOpen:
+    """hub.DB during OwnerAPI.tearDown while a thread of the test still runs: its close() closes nothing, so that thread
+    meets no closed connection (the connection ends with the process). Every other use goes to the connection."""
+
+    def __init__(self, db):
+        self._db = db
+
+    def close(self):
+        pass
+
+    def __enter__(self):                # `with hub.DB:` looks these up on the class, never through __getattr__
+        return self._db.__enter__()
+
+    def __exit__(self, *exc):
+        return self._db.__exit__(*exc)
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
 class HelperConcurrencyTests(OwnerAPI):
+    # A test's threads and Timers, and the release of what holds them, end in tearDown BEFORE OwnerAPI.tearDown stops
+    # the hub and closes hub.DB, on every path of the test: an addCleanup runs only after that close. A thread that ran
+    # on into the close crashed a run in sqlite3 (SIGSEGV), and a late Timer wrote to a closed database.
+    thread_patience = 40        # seconds for all of them: longer than hub.OUTPUTS_WAIT (30), a call's wait for files
+
+    def before_close(self, fn, *args, **kwargs):
+        """fn(*args, **kwargs) in tearDown, before the test's threads are joined and before hub.DB closes, on every
+        path of the test; the last one added runs first."""
+        self._before_close.callback(fn, *args, **kwargs)
+
+    def own_thread(self, thread):
+        """Starts `thread` (a Thread or a Timer), which ends before hub.DB closes: tearDown cancels a Timer, then joins
+        it, within thread_patience."""
+        self._own_threads.append(thread)
+        thread.start()
+        return thread
+
+    def _end_own_threads(self):
+        """The names of the test's threads that still run after the cancel of its Timers and the joins."""
+        for thread in self._own_threads:
+            if isinstance(thread, threading.Timer):
+                thread.cancel()
+        deadline = time.monotonic() + self.thread_patience
+        for thread in self._own_threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        return [thread.name for thread in self._own_threads if thread.is_alive()]
+
+    def tearDown(self):
+        db, alive = hub.DB, []
+        try:
+            try:
+                self._before_close.close()
+            finally:
+                alive = self._end_own_threads()
+        finally:
+            if not alive:
+                super().tearDown()              # hub.DB stays what OwnerAPI.tearDown leaves
+            else:
+                left = hub.DB = _LeftOpen(db)   # closing it under a running thread can crash the process
+                try:
+                    super().tearDown()
+                finally:
+                    if hub.DB is left:          # only the _LeftOpen goes
+                        hub.DB = db
+                raise RuntimeError(f"still running at tearDown, so hub.DB was left open: {', '.join(alive)}")
+
     def setUp(self):
+        self._before_close, self._own_threads = contextlib.ExitStack(), []
         super().setUp()
         self.db = "a1b2c3d4e5f6"
         hub.kv_set("db_id", self.db)
@@ -274,8 +343,7 @@ class HelperConcurrencyTests(OwnerAPI):
                     helper.poll_once(wait=0)
                 except Exception:
                     time.sleep(0.02)
-        loop_thread = threading.Thread(target=run_loop, daemon=True)
-        loop_thread.start()
+        loop_thread = self.own_thread(threading.Thread(target=run_loop, daemon=True))
 
         def cleanup_loop():
             stop_loop.set()
@@ -284,7 +352,7 @@ class HelperConcurrencyTests(OwnerAPI):
             helper.loop_wake.set()
             helper.stop_workers(timeout=2.0)
             loop_thread.join(timeout=2.0)
-        self.addCleanup(cleanup_loop)
+        self.before_close(cleanup_loop)
 
     def _task(self, title, state="working"):
         tid = hub.ins("INSERT INTO tasks(title,details,done_when,needs,owner,requester,state,created,attempt) "
@@ -688,7 +756,7 @@ class HelperConcurrencyTests(OwnerAPI):
 
         helper, _ = self._make_helper_with_lifecycle(fake_tmux)
         helper.start_workers()
-        self.addCleanup(helper.stop_workers, 2.0)
+        self.before_close(helper.stop_workers, 2.0)
         st = os.lstat(helper.ipc_sock_path)
         self.assertTrue(stat.S_ISSOCK(st.st_mode))
         self.assertEqual(st.st_mode & 0o777, 0o600)
@@ -760,7 +828,7 @@ class HelperConcurrencyTests(OwnerAPI):
         folder.mkdir(parents=True, exist_ok=True)
         helper, _ = self._make_helper_with_lifecycle(fake_tmux)
         helper.start_workers()
-        self.addCleanup(helper.stop_workers, 2.0)
+        self.before_close(helper.stop_workers, 2.0)
         env = {"FLEET_HELPER_SOCK": helper.ipc_sock_path, "FLEET_GENERATION": db_gen, "FLEET_ATTEMPT": "1",
                "FLEET_HELPER_TOKEN": fleet.ipc_token("vps", db_gen, ref, 1)}
 
@@ -776,8 +844,7 @@ class HelperConcurrencyTests(OwnerAPI):
             """`call` in a thread, which waits for the helper's files: its `outputs` event is answered by the real
             Helper.send_outputs, which reads the folder as it is now. The answer of the call."""
             got = []
-            caller = threading.Thread(target=lambda: got.append(call()))
-            caller.start()
+            caller = self.own_thread(threading.Thread(target=lambda: got.append(call())))
             event = None
             for _ in range(300):
                 event = hub.q1("SELECT * FROM events WHERE agent='vps' AND kind='outputs' AND helper_ack IS NULL "
@@ -916,11 +983,11 @@ class HelperConcurrencyTests(OwnerAPI):
                   patch.object(hub, "commit_outputs", keep), patch.object(hub, "deliver_outputs", held_outputs)):
             p.start()
             self.addCleanup(p.stop)
-        self.addCleanup(lambda: [pair[1].set() for pair in [*gates.values(), *bodies.values(), *uploads.values(),
+        self.before_close(lambda: [pair[1].set() for pair in [*gates.values(), *bodies.values(), *uploads.values(),
                                                             written[0]] if pair])
         helper, _ = self._make_helper_with_lifecycle(fake_tmux)
         helper.start_workers()
-        self.addCleanup(helper.stop_workers, 2.0)
+        self.before_close(helper.stop_workers, 2.0)
         env = patch.dict(os.environ, {"FLEET_HELPER_SOCK": helper.ipc_sock_path, "FLEET_GENERATION": db_gen,
                                       "FLEET_ATTEMPT": "1"})
         env.start()
@@ -928,8 +995,7 @@ class HelperConcurrencyTests(OwnerAPI):
 
         def in_thread(call):
             got = []
-            thread = threading.Thread(target=lambda: got.append(call()), daemon=True)
-            thread.start()
+            thread = self.own_thread(threading.Thread(target=lambda: got.append(call()), daemon=True))
             return thread, got
 
         for call_2 in ("waits", "takes v2", "had no hook", "is answered first", "follows v1's late body",
@@ -1103,7 +1169,7 @@ class HelperConcurrencyTests(OwnerAPI):
         helper.handle = recorded
         helper._async_event_window = lambda ev: ev.get("task")
         helper.start_workers()
-        self.addCleanup(lambda: (gate.set(), helper.stop_workers(timeout=2.0)))
+        self.before_close(lambda: (gate.set(), helper.stop_workers(timeout=2.0)))
         helper.handle_events([{"id": 1, "kind": "task", "task": "T-1", "extra": {}}])
         for _ in range(200):
             if 1 in ran:
@@ -1138,7 +1204,7 @@ class HelperConcurrencyTests(OwnerAPI):
         said, ran, gate = [], [], threading.Event()
         helper.say = said.append
         helper.start_workers()
-        self.addCleanup(lambda: (gate.set(), helper.stop_workers(timeout=2.0)))
+        self.before_close(lambda: (gate.set(), helper.stop_workers(timeout=2.0)))
 
         def times_out(text):
             gate.wait(10)
@@ -1225,7 +1291,7 @@ class HelperConcurrencyTests(OwnerAPI):
         self.assertGreaterEqual(took, 0.9)              # nothing new: held to its end
         self.assertIn(started, ids)
         later = []
-        threading.Timer(0.3, lambda: later.append(hub.emit("vps", "say", "News", task=tid))).start()
+        self.own_thread(threading.Timer(0.3, lambda: later.append(hub.emit("vps", "say", "News", task=tid))))
         took, ids = poll(f"&wait=3&seen={started}")
         self.assertLess(took, 1.5)                      # a new event ends the hold
         self.assertIn(later[0], ids)
@@ -1238,6 +1304,207 @@ class HelperConcurrencyTests(OwnerAPI):
             helper.inflight_events.add(started)
         self.assertEqual(helper.pause([{"id": 1}], 0.01), fleet.ASYNC_POLL_PAUSE)
         self.assertEqual(helper.pause([{"id": 1}], fleet.LOOP_PAUSE), 0)
+
+
+class TheThreadsOfATestEndBeforeItsDatabaseCloses(unittest.TestCase):
+    """HelperConcurrencyTests.tearDown on the early exits of a test: when OwnerAPI.tearDown begins, no thread or Timer
+    of the test runs, each did its database work on an open hub.DB or none, and the test's own failure is the one that
+    is reported. Their release, stop and join were addCleanups, which run only after OwnerAPI.tearDown closed hub.DB:
+    a thread that ran on into the close crashed a run in sqlite3 (SIGSEGV), and a late Timer wrote to a closed
+    database (sqlite3.ProgrammingError)."""
+
+    def run_case(self, body, patience=None):
+        """body(case) as the test of a HelperConcurrencyTests: its TestResult, and the names of the case's threads
+        that ran and hub.DB when OwnerAPI.tearDown began."""
+        at_close, close = {}, OwnerAPI.tearDown
+
+        def closing(case):
+            at_close.update(alive=[thread.name for thread in case._own_threads if thread.is_alive()], db=hub.DB)
+            close(case)
+
+        class Case(HelperConcurrencyTests):
+            def runTest(self):
+                body(self)
+        if patience is not None:
+            Case.thread_patience = patience
+        result = unittest.TestResult()
+        with patch.object(OwnerAPI, "tearDown", closing):
+            Case().run(result)
+        return result, at_close
+
+    @staticmethod
+    def db_work(done):
+        try:
+            hub.q("SELECT 1")
+            done.append("ok")
+        except Exception as error:      # a closed database: sqlite3.ProgrammingError
+            done.append(repr(error))
+
+    def test_a_failed_assertion_while_a_thread_waits_at_a_gate(self):
+        gate, done = threading.Event(), []
+
+        def body(case):
+            case.before_close(gate.set)
+            case.own_thread(threading.Thread(target=lambda: (gate.wait(10), self.db_work(done)), name="gated"))
+            case.fail("the test's own failure")
+        result, at_close = self.run_case(body, patience=2.0)        # the gate's own wait outlasts it
+        self.assertEqual((len(result.failures), result.errors), (1, []))
+        self.assertIn("AssertionError: the test's own failure", result.failures[0][1])
+        self.assertEqual(at_close["alive"], [])
+        self.assertEqual(done, ["ok"])
+
+    def test_a_release_that_raises_stops_neither_the_others_nor_the_joins(self):
+        gate, done = threading.Event(), []
+
+        def refuses():
+            raise OSError("a release failed")
+
+        def body(case):
+            case.before_close(gate.set)
+            case.before_close(refuses)              # runs first
+            case.own_thread(threading.Thread(target=lambda: (gate.wait(10), self.db_work(done)), name="gated"))
+        result, at_close = self.run_case(body, patience=2.0)
+        self.assertEqual((result.failures, len(result.errors)), ([], 1))
+        self.assertIn("OSError: a release failed", result.errors[0][1])
+        self.assertEqual(at_close["alive"], [])
+        self.assertEqual(done, ["ok"])
+
+    def test_an_exception_while_a_timer_waits(self):
+        timers, done = [], []
+
+        def body(case):
+            timers.append(case.own_thread(threading.Timer(30, lambda: self.db_work(done))))
+            raise KeyError("the test's own error")
+        result, at_close = self.run_case(body, patience=1.0)
+        self.assertEqual((result.failures, len(result.errors)), ([], 1))
+        self.assertIn("KeyError: \"the test's own error\"", result.errors[0][1])
+        self.assertEqual(at_close["alive"], [])
+        self.assertTrue(timers[0].finished.is_set())
+        self.assertEqual(done, [])                  # cancelled: it never ran
+
+    def test_a_failed_assertion_while_the_helpers_loop_runs(self):
+        """_run_loop: its loop, which polls on and on, is stopped and joined, and its helper's workers stopped, before
+        hub.DB closes."""
+        polled, failed, stopped, loops = threading.Event(), [], [], []
+
+        class Helper:
+            loop_wake = threading.Event()
+
+            def start_workers(self):
+                pass
+
+            def stop_workers(self, timeout=5.0):
+                stopped.append(timeout)
+
+            def poll_once(self, wait):
+                try:
+                    hub.q("SELECT 1")
+                except Exception as error:      # the loop says nothing of a raise: keep it here
+                    failed.append(repr(error))
+                    raise
+                polled.set()
+                time.sleep(0.01)
+
+        def body(case):
+            case._run_loop(Helper())
+            loops.extend(case._own_threads)
+            self.assertTrue(polled.wait(5), "the loop did not poll")
+            case.fail("the test's own failure")
+        result, at_close = self.run_case(body, patience=2.0)
+        self.assertEqual((len(result.failures), result.errors), (1, []))
+        self.assertIn("AssertionError: the test's own failure", result.failures[0][1])
+        self.assertEqual(len(loops), 1)
+        self.assertEqual(at_close["alive"], [])
+        self.assertEqual(stopped, [2.0])
+        self.assertEqual(failed, [])
+
+    def test_the_left_open_database_is_a_context_manager_as_the_connection_is(self):
+        calls = []
+
+        class Connection:
+            def __enter__(self):
+                calls.append("enter")
+                return self
+
+            def __exit__(self, *exc):
+                calls.append(("exit", exc[0]))
+                return False
+        conn = Connection()
+        with _LeftOpen(conn) as entered:
+            pass
+        with self.assertRaises(KeyError):
+            with _LeftOpen(conn):
+                raise KeyError("in the block")
+        self.assertIs(entered, conn)
+        self.assertEqual(calls, ["enter", ("exit", None), "enter", ("exit", KeyError)])
+
+    def test_with_a_thread_alive_hub_db_goes_back_only_if_it_is_still_the_left_open_one(self):
+        db, marker, close, late, seen = hub.DB, object(), OwnerAPI.tearDown, threading.Event(), {}
+
+        def closing(case):
+            seen["db"] = hub.DB
+            close(case)
+            hub.DB = marker
+
+        class Case(HelperConcurrencyTests):
+            thread_patience = 0.05
+
+            def runTest(self):
+                self.own_thread(threading.Thread(target=late.wait, args=(10,), name="stuck", daemon=True))
+        result = unittest.TestResult()
+        try:
+            with patch.object(OwnerAPI, "tearDown", closing):
+                Case().run(result)
+            after = hub.DB
+        finally:
+            late.set()
+            hub.DB = db
+        if isinstance(seen.get("db"), _LeftOpen):
+            self.addCleanup(seen["db"]._db.close)
+        self.assertEqual((result.failures, len(result.errors)), ([], 1))
+        self.assertIn("RuntimeError: still running at tearDown, so hub.DB was left open: stuck", result.errors[0][1])
+        self.assertIsInstance(seen["db"], _LeftOpen)
+        self.assertIs(after, marker)
+
+    def test_with_no_thread_alive_hub_db_is_what_the_hubs_teardown_left(self):
+        db, marker, close = hub.DB, object(), OwnerAPI.tearDown
+
+        def closing(case):
+            close(case)
+            hub.DB = marker
+
+        class Case(HelperConcurrencyTests):
+            def runTest(self):
+                self.own_thread(threading.Thread(target=lambda: None, name="quick"))
+        result = unittest.TestResult()
+        try:
+            with patch.object(OwnerAPI, "tearDown", closing):
+                Case().run(result)
+            after = hub.DB
+        finally:
+            hub.DB = db
+        self.assertEqual((result.failures, result.errors), ([], []))
+        self.assertIs(after, marker)
+
+    def test_a_thread_that_outlives_its_patience_keeps_the_database_open(self):
+        late, done, threads = threading.Event(), [], []
+
+        def body(case):
+            threads.append(case.own_thread(threading.Thread(target=lambda: (late.wait(10), self.db_work(done)),
+                                                            name="stuck", daemon=True)))
+        try:
+            result, at_close = self.run_case(body, patience=0.05)
+        finally:
+            late.set()
+        threads[0].join(10)
+        db = at_close.get("db")
+        if isinstance(db, _LeftOpen):
+            self.addCleanup(db._db.close)
+        self.assertEqual((result.failures, len(result.errors)), ([], 1))
+        self.assertIn("RuntimeError: still running at tearDown, so hub.DB was left open: stuck", result.errors[0][1])
+        self.assertEqual(at_close["alive"], ["stuck"])
+        self.assertIsInstance(db, _LeftOpen)
+        self.assertEqual(done, ["ok"])
 
 
 if __name__ == "__main__":

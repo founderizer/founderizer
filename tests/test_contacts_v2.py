@@ -2008,7 +2008,7 @@ class Conversations(Base):
                                       kind="image")[0], "stored")
         answer = hub.q1("SELECT * FROM events WHERE kind='say' AND task=? ORDER BY id DESC LIMIT 1", (tid,))
         self.assertIn("Kim answered your CM-", answer["text"])
-        self.assertIn(" · with a picture, which the fleet does not pass on yet\n", answer["text"])
+        self.assertIn(" · with a picture, which this chat does not pass on yet\n", answer["text"])
         self.assertIn('\n"Yes, refund it."', answer["text"])                   # one JSON string, as data
         # with what its session has not read before it: the other task's message, never its own
         # (conversation_since). An answer to another task's question went to the task that waited, which took it for
@@ -2104,8 +2104,8 @@ class Conversations(Base):
         self.assertEqual([says(None, forwarded=True), says("9001"), says("1000"), says("9101"), says("9005"),
                           says("9008")], [waiting] * 6)
         marks = ["forwarded, so not their own words", f"in reply to {hub.cm_ref(cm['Is the report ready for you?'])}",
-                 "in reply to a message that the fleet does not have",
-                 "in reply to a message that the fleet does not have",
+                 "in reply to a message that this chat does not have",
+                 "in reply to a message that this chat does not have",
                  f"in reply to {hub.cm_ref(cm['The invoice went out.'])}", f"in reply to {hub.cm_ref(reminder)}"]
         # a waiting session that writes to her again first reads them with what they were (bug: its lines gave the
         # forward as Kim's own yes)

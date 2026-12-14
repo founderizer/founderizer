@@ -1503,7 +1503,7 @@ def chat_command(m, person=None):
     word = words[0].lower() if m["kind"] == "text" and words else None
     if word == "/whoami":
         if person is not None:
-            return f"You are {person['name']}. The owner added you to this fleet as a {person['role']}."
+            return f"You are {person['name']}. The owner added you to Founderizer as a {person['role']}."
         return "You are the owner."
     if word == "/help" or (word == "/start" and telegram_account(m["account"])):    # Telegram's Start button (19.3)
         # W1 piece 2 (W1-E3): a person's list has /stop too, where such work can be (own_work_on)
@@ -1584,8 +1584,8 @@ def chat_unopened_line(kind, app, missed=(), got=0):
 
 # CHAT-APPS.md 8.1: why a file of a chat app's message did not come up, by the codes of POST /bridge/inbound's missed,
 # in the hub's own words. The bridge gives a code and never words, so no text of a person's reaches a hub line here.
-CHAT_MISSED = {"type": "its type is not one that the fleet takes", "size": "it is larger than 25 MiB",
-               "download": "the fleet could not fetch it from the chat app", "refused": "the hub did not take it",
+CHAT_MISSED = {"type": "its type is not one that can be passed on", "size": "it is larger than 25 MiB",
+               "download": "it could not be fetched from the chat app", "refused": "it was not accepted",
                "many": "a message brings at most 10 files"}        # CHAT_FILES_IN
 # The files of one chat app message that the hub takes: Discord's own most for one message (Telegram and WhatsApp
 # carry one), so that no file that the app lets a person send in one message is lost (the owner, 20 November 2026:
