@@ -2920,6 +2920,10 @@ class Look(HostCase):
         os.replace(self.tmp + "/srv/app/.env.new", self.tmp + "/srv/app/.env")
         self.assertEqual(read_fuse("/srv/app/.env"), "")
         self.put("/etc/iil/settings.new", "MID-LOOK-SETTINGS-NEW")
+        # The replace frees the old settings' hidden inode; on ext4 the next new file takes that number and is
+        # served empty (hidden_inodes never forgets a pair). Keep it open, so the files below get numbers of their own.
+        old_settings_fd = os.open(self.tmp + "/etc/iil/settings", os.O_RDONLY)
+        self.addCleanup(os.close, old_settings_fd)
         os.replace(self.tmp + "/etc/iil/settings.new", self.tmp + "/etc/iil/settings")
         self.assertEqual(read_fuse("/etc/iil/settings"), "")
 
@@ -2939,6 +2943,8 @@ class Look(HostCase):
 
         # AUD-11a: a NUL byte in a text/config file must NOT disable LookFuse credential scrubbing (buffered & windowed)
         self.put("/srv/app/nul_secret.log", f"\x00STRIPE={stripe_sk}\nOK=1\n")
+        nul_st = os.lstat(self.tmp + "/srv/app/nul_secret.log")
+        self.assertNotIn((nul_st.st_dev, nul_st.st_ino), fuse.hidden_inodes)
         nul_bytes, _ = read_fuse_bytes("/srv/app/nul_secret.log", chunk_size=64)
         self.assertIn(b"[REDACTED BY OPS-ROOT]", nul_bytes)
         self.assertNotIn(stripe_sk.encode(), nul_bytes)
@@ -3222,6 +3228,21 @@ class Look(HostCase):
         for gone in ("/var/tmp/secret.txt", "/var/tmp/systemd-private-x", "/var/tmp/systemd-private-x/tmp/f"):
             self.assertEqual(node(gone), -errno.ENOENT, gone)
         self.assertEqual(content("/var/log/ok.log"), b"OK\n")
+
+    def test_look_fuse_scrubs_a_nul_led_file_and_keeps_a_reused_hidden_inode_empty(self):
+        """AUD-11a: a text file whose first byte is NUL is scrubbed, not passed through. A (dev, ino) pair in
+        hidden_inodes stays hidden when a new file holds that number (an ext4 inode freed by a replace and reused):
+        empty, never the secret of the file that held it first."""
+        sk = "sk_live_" + "a1B2c3D4e5F6g7H8i9J0k1L2"
+        self.tree({"/etc/app/nul.log": f"\x00STRIPE={sk}\nOK=1\n"})
+        fuse, call, node, names, content = self.fuse_wire(roots=("/etc",))
+        served = content("/etc/app/nul.log")
+        self.assertIn(b"[REDACTED BY OPS-ROOT]", served)
+        self.assertNotIn(sk.encode(), served)
+        self.assertIn(b"OK=1\n", served)
+        st = os.lstat(self.tmp + "/etc/app/nul.log")
+        fuse.hidden_inodes.add((st.st_dev, st.st_ino))
+        self.assertEqual(content("/etc/app/nul.log"), b"")
 
     def test_look_fuse_rejects_every_look_skip_and_look_pseudo_type(self):
         """S1, for each name on the lists: each top folder of LOOK_SKIP is out of the projection, except as the way

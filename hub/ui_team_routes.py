@@ -144,6 +144,53 @@ class UiTeamRoutes:
                                    default_models=default_models(team),         # owner feature default_models
                                    **integrations_view(team, lines)), {"Cache-Control": "no-store"})
 
+    def ui_team_lines_read(self, query):
+        """GET /ui/team/lines (SPEC-V34 3.A4.1, the page team_lines): the reporting lines alone, as the base of
+        set_reporting_lines, {db, revision, sha256, lines, masked}. Each line is {agent, role, reports_to} and nothing
+        more: team_view's machine and runtime stay out, as do the settings, logins and accounts of GET /ui/team. The
+        revision and the SHA-256 of team.json are read together under LOCK, as GET /ui/team reads them. scrub() runs
+        on the lines for every caller; when it masked any value, `sha256` is null and `masked` true, so that no write
+        can take a masked roster as its base. Never cut or packed.
+
+        clean_hidden=1 (SPEC-V34 3.A1.3) adds `applied` and `_mcp_meta` {boot, hidden_detected?,
+        hidden_check_failed?, masked?}: the hidden characters of each value after scrub(), counted and never removed,
+        because the lines back a write. A `?` key is there only when it is above zero or true. Without it, none of
+        these keys is in the answer."""
+        if not self.ui_allowed():
+            return
+        generation = kv_get("db_id")
+        if query.get("db") != generation:
+            return self.json(409, refusal_words.answer("hub_changed"))
+        clean = query.get("clean_hidden")
+        if clean not in (None, "0", "1"):
+            return self.json(400, {"db": generation, "error": "clean_hidden must be 0 or 1"})
+        kit_reads_ahead(["team.json"])         # git outside LOCK
+        with LOCK:
+            rev = kit_revision(fresh=True)
+            try:
+                _, digest, lines = team_view(rev)
+            except Refusal as e:
+                return self.json(e.status, refusal_body(e))
+        lines = [{"agent": l["agent"], "role": l["role"], "reports_to": l["reports_to"]} for l in lines]
+        shown = scrub(lines)
+        masked = shown != lines
+        answer = dict(db=generation, revision=rev, sha256=None if masked else digest, lines=shown, masked=masked)
+        if clean == "1":
+            meta, detected = {"boot": CHANGE["boot"]}, 0
+            for line in shown:
+                for key in ("agent", "role", "reports_to"):
+                    if isinstance(line[key], str):
+                        _, removed, _, failed = hidden_counted(line[key], "the reporting lines")
+                        detected += removed
+                        if failed:
+                            meta["hidden_check_failed"] = True
+            if detected:
+                meta["hidden_detected"] = detected
+            if masked:
+                meta["masked"] = True
+            answer.update(applied=["clean_hidden"], _mcp_meta=meta)
+        return self.json(200, answer, {"Cache-Control": "no-store"})
+
     def ui_team_lines(self):
         def read(data):
             base, lines = data.get("base_sha256"), data.get("lines")

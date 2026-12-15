@@ -1279,6 +1279,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_error_reports(query)
         if parts == ["ui", "team"]:
             return self.ui_team(query)
+        if parts == ["ui", "team", "lines"]:            # SPEC-V34 3.A4.1, the page team_lines
+            return self.ui_team_lines_read(query)
         if parts == ["ui", "capacity"]:
             return self.ui_capacity(query)
         if parts == ["ui", "secrets", "salts"]:
