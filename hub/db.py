@@ -135,6 +135,7 @@ class TeamLock:
         self.lock = threading.RLock()
         self.waiting = 0                    # the threads that wait for the lock now (give_way)
         self.count_lock = threading.Lock()  # held only while `waiting` changes
+        self.freed = 0.0                    # the monotonic time of the last release that freed it (WatchdogPinger)
 
     def acquire(self, blocking=True, timeout=-1):
         agent = CALL.agent
@@ -174,11 +175,15 @@ class TeamLock:
 
     def release(self):
         self.lock.release()
+        if not self.lock._is_owned():       # a release from inside frees nothing: no progress
+            self.freed = time.monotonic()
 
     __enter__ = acquire
 
     def __exit__(self, *exc):
         self.lock.release()
+        if not self.lock._is_owned():
+            self.freed = time.monotonic()
 
     def _is_owned(self):
         return self.lock._is_owned()
@@ -1208,8 +1213,6 @@ class WaitTopics:
         self.waiters = {}                           # topic: the Events of the threads that wait on it now
         self.on_stop = set()                        # wakes waits parked before shutdown, once (wake_all)
         self.kept = kept
-        self.written_by_db = {}                     # id(connection): True once its triggers ran (pending)
-        self.written_lock = threading.Lock()
 
     def read(self, topics):
         return max((self.counts.get(t, self.floor) for t in topics), default=self.floor)
@@ -1291,30 +1294,15 @@ class WaitTopics:
             for event in self.on_stop:
                 event.set()
 
-    def write(self, topic, db):
-        """The function of the triggers (topics_wire): the connection's transaction may have rows in temp.hub_pending
-        now, and the topic goes back to the trigger's insert. One flag for each connection, whatever the number of its
-        topics and of its ROLLBACK TO."""
-        with self.written_lock:
-            self.written_by_db[id(db)] = True
-        return topic
-
     def pending(self, db):
-        """The topics in temp.hub_pending, read only on a connection whose triggers ran since its last commit or
-        rollback; else None. SQLite takes the rows back with their statement, its ROLLBACK TO or its rollback, also
-        when a caller caught the error inside a transaction: an empty set is a transaction whose writes were all
-        undone."""
-        with self.written_lock:
-            if not self.written_by_db.get(id(db)):
-                return None
+        """The topics in temp.hub_pending of this connection: what its triggers wrote since its last commit or
+        rollback. SQLite takes the rows back with their statement, its ROLLBACK TO or its rollback, also when a caller
+        caught the error inside a transaction: an empty set is a transaction whose writes were all undone. None on a
+        connection that has no such table (never wired)."""
         try:
             return {r[0] for r in db.execute("SELECT topic FROM temp.hub_pending")}
         except sqlite3.OperationalError:
-            return None         # a new connection with the id of one that closed while its flag stood: no such table
-
-    def undo(self, db):
-        with self.written_lock:
-            self.written_by_db.pop(id(db), None)
+            return None
 
 
 TOPICS = WaitTopics()
@@ -1371,7 +1359,6 @@ def topics_wire(db, again=False):
     try:
         tables = topic_tables(db)
         db.execute("CREATE TEMP TABLE IF NOT EXISTS hub_pending(topic TEXT PRIMARY KEY) WITHOUT ROWID")
-        db.create_function("hub_topic", 1, lambda topic, _db=db: TOPICS.write(topic, _db))
         steps = [(f"hub_wake_{i}", table, event, condition, topic)
                  for i, (table, event, condition, topic) in enumerate(TOPIC_TRIGGERS) if table in tables]
         # once in a transaction: the WHEN skips each later row while the mark is there
@@ -1382,7 +1369,7 @@ def topics_wire(db, again=False):
             try:
                 db.execute(f"CREATE TEMP TRIGGER IF NOT EXISTS {sql_name(name)} AFTER {event} ON "
                            f"main.{sql_name(table)} WHEN {condition} BEGIN INSERT INTO hub_pending(topic) "
-                           f"VALUES(hub_topic({topic})) ON CONFLICT(topic) DO NOTHING; END")
+                           f"VALUES({topic}) ON CONFLICT(topic) DO NOTHING; END")
             except sqlite3.Error as e:
                 refused.setdefault(table, []).append(f"{name}: {e}")
         errors = [f"topic triggers on {table}: {'; '.join(said)}" for table, said in refused.items()]
@@ -1490,7 +1477,6 @@ def commit():
     except sqlite3.Error:
         rollback()
         raise
-    TOPICS.undo(DB)
     if moved:
         TOPICS.bump(*(moved - {CHANGED_ROW}))
     if not exact and wrote:
@@ -1519,7 +1505,6 @@ def rollback():
         except sqlite3.OperationalError:
             TX.lost = True
     DB.rollback()
-    TOPICS.undo(DB)
 
 
 def committed():

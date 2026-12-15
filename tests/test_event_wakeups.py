@@ -527,7 +527,7 @@ class ConnectionTopics(unittest.TestCase):
     def test_a_transaction_whose_writes_were_all_undone_counts_no_change(self):
         """Every write of a transaction rolled back to its savepoint, and a multi-row statement that failed and was
         caught, leave no row: the commit wakes no delivery (EVERY_AGENT) and no app (CHANGE), and neither does a later
-        SELECT 1. A thousand ROLLBACK TO leave one flag for the connection, not a thousand topics."""
+        SELECT 1. A thousand ROLLBACK TO leave no pending topic of the connection, not a thousand."""
         hub.q("SELECT 1")
         state = lambda: (hub.TOPICS.seq(hub.EVERY_AGENT, "agent:gone-0", "agent:gone"), hub.CHANGE["state"])
         before = state()
@@ -539,11 +539,27 @@ class ConnectionTopics(unittest.TestCase):
             self.a.execute("RELEASE inner_write")
             with self.assertRaises(sqlite3.IntegrityError):
                 self.a.execute("INSERT INTO events VALUES(2,'gone'),(2,'duplicate')")
-            self.assertEqual(hub.TOPICS.written_by_db, {id(self.a): True})
+            self.assertEqual(hub.TOPICS.pending(self.a), set())
         hub.q("SELECT 1")
         self.assertEqual(state(), before)
-        self.assertEqual((hub.TOPICS.written_by_db, self.a.execute("SELECT COUNT(*) FROM events").fetchone()[0]),
-                         ({}, 0))
+        self.assertEqual((hub.TOPICS.pending(self.a), self.a.execute("SELECT COUNT(*) FROM events").fetchone()[0]),
+                         (set(), 0))
+
+    def test_a_commit_that_wrote_only_to_a_table_without_triggers_wakes_nothing_as_before(self):
+        """A table that has no trigger on this connection (one made after its wiring, until migrate wires it again;
+        a virtual table and the journal's own tables never have one): its write leaves no pending topic, an empty set
+        and not None, and its commit moves no topic and counts no change. A commit's broad wake-up comes from a
+        connection that is not wired whole (exact), never from the pending topics."""
+        hub.q("SELECT 1")                               # wires the writer: events has its triggers
+        hub.q("CREATE TABLE late(x)")                   # after the wiring: no trigger on this connection
+        self.assertEqual(hub.WIRED["db"], self.a)
+        state = lambda: (hub.TOPICS.seq(hub.EVERY_AGENT, "agent:any"), hub.CHANGE["state"])
+        before = state()
+        with hub.LOCK:
+            self.a.execute("INSERT INTO late VALUES(1)")
+            self.assertEqual(hub.TOPICS.pending(self.a), set())
+            hub.commit()
+        self.assertEqual((state(), self.a.execute("SELECT COUNT(*) FROM late").fetchone()[0]), (before, 1))
 
     def test_each_connection_counts_only_its_own_commit(self):
         """Two writers count apart: B's SELECT 1 while A's task update is open moves nothing, A's commit counts its

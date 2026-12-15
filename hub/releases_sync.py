@@ -3413,6 +3413,7 @@ def exec_again(server):
         environ[CHILDREN] = ",".join(str(pid) for pid in kids)
     sys.stdout.flush()
     sys.stderr.flush()
+    sd_before_exec()                # the new code's start has the start's time, not the watchdog's
     os.execve(sys.executable, list(sys.orig_argv), environ)
 
 
@@ -4688,6 +4689,13 @@ class HubServer(ThreadingHTTPServer):
         self.upload_slots = threading.BoundedSemaphore(self.upload_limit)   # a file's body that still comes
         self.full_said = -FULL_EVERY
         super().__init__(*args, **kwargs)
+
+    turned = None           # the monotonic time of the accept loop's last turn (service_actions): WatchdogPinger
+
+    def service_actions(self):
+        """serve_forever calls it after each turn of its loop, at least every half second when idle too."""
+        self.turned = time.monotonic()
+        super().service_actions()
 
     def get_request(self):
         try:

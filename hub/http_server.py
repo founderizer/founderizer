@@ -2,7 +2,8 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds Handler: its
 # plumbing, its checks and its dispatch; rpc and the serving; main().
 
-import argparse, cloud_hub, contextlib, diagnostics, fcntl, hashlib, io, json, os, re, secrets, signal, socket, sqlite3
+import argparse, cloud_hub, contextlib, diagnostics, faulthandler, fcntl, hashlib, io, json, os, re, secrets
+import signal, socket, sqlite3
 import sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 
 
@@ -3018,6 +3019,136 @@ def stop_with_parent(fd):
     os.kill(os.getpid(), signal.SIGTERM)        # the same stop as the test's own
 
 
+# The hub's word to systemd that it lives (sd_notify): READY=1 when it serves, and WATCHDOG=1 while it truly works.
+#
+# On 14 December 2026 the main hub stopped answering for 9.5 minutes: a deadlock of Python's interpreter lock with
+# SQLite's own lock of the writer stopped every thread, the stall watch among them, and no check inside the hub could
+# see it. systemd's watchdog sees it from outside: the unit's WatchdogSec restarts the service when the pings stop, and
+# WatchdogSignal=SIGABRT with faulthandler on writes every thread's stack to the journal first.
+#
+# So a ping must stop when the hub hangs, and only then. The pinger sends WATCHDOG=1 only when the accept loop turned
+# in the last WATCHDOG_TURN_MOST seconds and the hub's lock made progress in the last WATCHDOG_LOCK_MOST seconds: a
+# release that freed the lock (its `freed`), or a take of the pinger's own that does not wait. It never waits for
+# the lock itself, so a lock that is held for ever stops the pings, and a deadlock of the interpreter lock stops the
+# pinger with every other thread. Load alone stops neither: the loop turns, and the lock is let go between the writes.
+#
+# The words go to the socket that systemd names in NOTIFY_SOCKET (sd_notify). With no such socket, as under
+# Type=simple, by hand and in every test, each send is a no-op, and with no WATCHDOG_USEC there is no pinger. The
+# environment keeps both names: a restart in place (exec) gives them to the new code, in the same process.
+#
+# The contract with the unit (T-9118 with T-9119): READY=1 once for each start of the code, after its migrations and
+# before it serves, with WATCHDOG_USEC set again to the unit's value; and before an exec
+# WATCHDOG_USEC=WATCHDOG_EXEC_USEC, so that the new code's migrations have the start's time and not the watchdog's.
+
+NOTIFY_VAR = "NOTIFY_SOCKET"
+WATCHDOG_VAR = "WATCHDOG_USEC"
+WATCHDOG_PID_VAR = "WATCHDOG_PID"
+WATCHDOG_TURN_MOST = 20.0       # seconds since the accept loop's last turn (it turns every half second, idle too)
+WATCHDOG_LOCK_MOST = 60.0       # seconds since the lock's last progress (every legitimate hold is well under the 90 s)
+WATCHDOG_PINGS = 6              # pings in one watchdog period: every 15 s for WatchdogSec=90
+WATCHDOG_EXEC_USEC = 1_800_000_000      # the watchdog of the new code's start after an exec: the TimeoutStartSec
+
+
+def sd_notify(words, environ=None):
+    """sd_notify: send `words` to systemd's notify socket. True when sent; False with no socket named (no-op), with a
+    name that is neither a path nor an abstract name, or on any error of the send."""
+    environ = os.environ if environ is None else environ
+    path = environ.get(NOTIFY_VAR, "")
+    if path.startswith("@"):
+        path = "\0" + path[1:]
+    elif not path.startswith("/"):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | getattr(socket, "SOCK_CLOEXEC", 0)) as s:
+            s.connect(path)
+            s.sendall(words.encode("ascii"))
+        return True
+    except (OSError, UnicodeError):
+        return False
+
+
+def sd_watchdog_usec(environ=None):
+    """The unit's watchdog period in microseconds, which systemd gives in WATCHDOG_USEC (for this process: WATCHDOG_PID
+    when it is set); None when the unit has no watchdog."""
+    environ = os.environ if environ is None else environ
+    pid = environ.get(WATCHDOG_PID_VAR)
+    if pid and pid != str(os.getpid()):
+        return None
+    try:
+        usec = int(environ.get(WATCHDOG_VAR, ""))
+    except ValueError:
+        return None
+    return usec if usec > 0 else None
+
+
+def sd_ready(environ=None):
+    """The hub serves now: READY=1, with the unit's watchdog period set again (an exec set it to WATCHDOG_EXEC_USEC).
+    True when sent."""
+    usec = sd_watchdog_usec(environ)
+    return sd_notify("READY=1" + (f"\nWATCHDOG_USEC={usec}\nWATCHDOG=1" if usec else ""), environ)
+
+
+def sd_before_exec(environ=None):
+    """Just before the exec of the new code in this process: its start has WATCHDOG_EXEC_USEC, as a first start has
+    the unit's TimeoutStartSec. True when sent."""
+    if sd_watchdog_usec(environ) is None:
+        return False
+    return sd_notify(f"WATCHDOG_USEC={WATCHDOG_EXEC_USEC}\nWATCHDOG=1", environ)
+
+
+class WatchdogPinger:
+    """WATCHDOG=1 every `period` seconds while the hub works (alive). `turned`: a function that gives the monotonic
+    time of the accept loop's last turn, or None before the first. `lock`: the hub's lock, with acquire(blocking=False),
+    release() and the monotonic time of the last release that freed it in `freed` (0 before one)."""
+
+    def __init__(self, turned, lock, period, send=sd_notify, clock=time.monotonic):
+        self.turned, self.lock, self.period, self.send, self.clock = turned, lock, period, send, clock
+        self.taken = clock()        # the start counts as progress: the lock had no time yet to show one
+        self.stop = threading.Event()
+
+    def lock_moved(self, now):
+        """True when the lock made progress in the last WATCHDOG_LOCK_MOST seconds: a release that freed it, or a
+        take of the pinger's own, which never waits."""
+        if now - max(self.taken, getattr(self.lock, "freed", 0) or 0) <= WATCHDOG_LOCK_MOST:
+            return True
+        try:
+            if not self.lock.acquire(blocking=False):
+                return False
+        except Exception:
+            return False
+        try:
+            self.taken = self.clock()
+        finally:
+            self.lock.release()
+        return True
+
+    def alive(self):
+        now = self.clock()
+        turn = self.turned()
+        return turn is not None and now - turn <= WATCHDOG_TURN_MOST and self.lock_moved(now)
+
+    def run(self):
+        while not self.stop.wait(self.period):
+            try:
+                if self.alive():
+                    self.send("WATCHDOG=1")
+            except Exception:       # a ping missed is the watchdog's to judge; the pinger goes on
+                pass
+
+
+def sd_watchdog_start(turned, lock, environ=None):
+    """The pinger's thread, started; None when the unit has no watchdog or systemd named no socket."""
+    environ = os.environ if environ is None else environ
+    usec = sd_watchdog_usec(environ)
+    if usec is None or not environ.get(NOTIFY_VAR):
+        return None
+    pinger = WatchdogPinger(turned, lock, usec / 1e6 / WATCHDOG_PINGS, send=lambda words: sd_notify(words, environ))
+    thread = threading.Thread(target=pinger.run, name="watchdog-pings", daemon=True)
+    thread.pinger = pinger
+    thread.start()
+    return thread
+
+
 def main():
     global DB
     control_sign_take()     # first, before the hub starts any program: no program of the hub gets the signer's socket
@@ -3033,6 +3164,7 @@ def main():
         return 0
     if sys.argv[1:2] in ([REVIEWER_SETUP_FLAG], [REVIEWER_READBACK_FLAG]):     # root's hubsetup.py reviewer-setup
         return reviewer_setup_main(sys.argv[1:])        # and reviewer-readback, as the hub's user: no service starts
+    faulthandler.enable()       # SIGABRT (the watchdog's), SIGSEGV and the like: every thread's stack to the journal
     diagnostics.code_id()       # the lane "Bug reports": this code's id, before a thread or a release moves a file
     threading.excepthook = thread_fault     # and a thread that ends on an error is a fault of the hub too
     sys.setswitchinterval(SWITCH_INTERVAL)      # for every thread of the hub
@@ -3269,6 +3401,8 @@ def main():
     SERVING["server"] = server
     signal.signal(signal.SIGTERM, on_stop_signal)       # a stop of the service ends the open requests first
     error_reports_serving()     # W15: from here a stop is planned, and a start that finds the mark follows a crash
+    sd_ready()                  # systemd (Type=notify): the start's work is done, after an exec too
+    sd_watchdog_start(lambda: server.turned, LOCK)  # WATCHDOG=1 while the accept loop turns and LOCK moves
     try:
         server.serve_forever()
     except KeyboardInterrupt:

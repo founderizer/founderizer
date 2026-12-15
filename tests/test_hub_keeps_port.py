@@ -97,15 +97,29 @@ class Restart(unittest.TestCase):
         self.base = f"http://127.0.0.1:{self.port}"
         pipe, fds = parent_pipe(self.root)
         self.lines = []
+        # systemd's notify socket, as a unit of Type=notify with a watchdog of 0.6 s names it (sd_ready, WatchdogPinger)
+        self.notify = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.notify.bind(str(self.root / "notify"))
+        self.addCleanup(self.notify.close)
+        self.notes = []
+        threading.Thread(target=self.read_notes, daemon=True).start()
         self.proc = subprocess.Popen([sys.executable, str(wrapper), "--host", "127.0.0.1", "--port", str(self.port),
                                       "--db", str(self.root / "hub.db"), "--team", str(self.root / "team.json"),
                                       "--tick", "60", "--parent-pipe", str(pipe)],
                                      pass_fds=fds, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      stdin=subprocess.DEVNULL, text=True,
-                                     env=dict(os.environ, HOME=str(self.root), TEST_RESTARTS="1"))
+                                     env=dict(os.environ, HOME=str(self.root), TEST_RESTARTS="1",
+                                              NOTIFY_SOCKET=str(self.root / "notify"), WATCHDOG_USEC="600000"))
         self.addCleanup(self.stop)
         threading.Thread(target=lambda: self.lines.extend(iter(self.proc.stdout.readline, "")), daemon=True).start()
         self.wait_for(lambda: self.said("Founderizer hub on") == 1, "the hub did not start")
+
+    def read_notes(self):
+        while True:
+            try:
+                self.notes.append(self.notify.recv(4096).decode())
+            except OSError:
+                return
 
     def stop(self):
         if self.proc.poll() is None:
@@ -183,6 +197,27 @@ class Restart(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(len(waiting), 1, "the long wait did not answer before the process ended")
         self.assertEqual(waiting[0][0], 200)
+
+    def test_the_hub_tells_systemd_that_it_serves_and_lives_and_dumps_every_thread_on_abort(self):
+        """READY=1 with the unit's watchdog period when it serves, WATCHDOG=1 every sixth of that period while it
+        works, the start's long period just before a restart in place and READY=1 again after it, and on the
+        watchdog's SIGABRT the stack of each thread (faulthandler)."""
+        ready = "READY=1\nWATCHDOG_USEC=600000\nWATCHDOG=1"
+        self.wait_for(lambda: self.notes.count(ready) == 1 and self.notes[-1] == "WATCHDOG=1", "no READY and ping")
+        self.assertEqual(self.notes[0], ready)          # nothing before the start's work is done
+        self.go.touch()
+        self.wait_for(lambda: self.notes.count(ready) == 2, "no READY=1 from the new code")
+        exec_at = self.notes.index("WATCHDOG_USEC=1800000000\nWATCHDOG=1")
+        self.assertLess(exec_at, len(self.notes) - 1 - self.notes[::-1].index(ready))
+        pings = self.notes.count("WATCHDOG=1")
+        self.wait_for(lambda: self.notes.count("WATCHDOG=1") > pings + 2, "the new code does not ping")
+        self.assertEqual(set(self.notes) - {ready, "WATCHDOG=1", "WATCHDOG_USEC=1800000000\nWATCHDOG=1"}, set())
+        self.proc.send_signal(signal.SIGABRT)
+        self.assertEqual(self.proc.wait(30), -signal.SIGABRT)
+        time.sleep(0.3)                 # the reader thread takes the last lines
+        dump = "".join(self.lines)
+        self.assertIn("Fatal Python error: Aborted", dump)
+        self.assertGreater(dump.count("Thread 0x"), 3, dump[-3000:])
 
 
 class Pieces(unittest.TestCase):
