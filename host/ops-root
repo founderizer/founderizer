@@ -733,6 +733,7 @@ CHECKS = {
     "runner-new": lambda a: [check_app_name(one(a, "runner-new", "the app's name"))],
     "vhost-new": lambda a: [check_app_name(one(a, "vhost-new", "the app's name"))],
     "hide": lambda a: check_hide(a),
+    "user-memory": lambda a: check_user_memory(a),
 }
 
 
@@ -1219,10 +1220,12 @@ def do_inventory(req, data):
 # the kernel's log there, so it could not say whether the kernel ended a process, whether the host froze, or whether
 # somebody restarted it. This form reads that, as root, and changes nothing.
 #
-# What it never reads: a process's arguments or its environment, and no file's content, because each of them can hold
-# a key, and a machine of the fleet holds every agent's. It reads counters of /proc and /sys/fs/cgroup, a process's
+# What it never reads: a process's arguments or its environment, and no other file's content, because each of them can
+# hold a key, and a machine of the fleet holds every agent's. It reads counters of /proc and /sys/fs/cgroup, a process's
 # name (the kernel's 15 characters), the kernel's own lines of the journal, which only the kernel and root write, and
-# journald's and systemd-oomd's own lines, by the unit that journald itself names for them. A name and a line are what
+# journald's and systemd-oomd's own lines, by the unit that journald itself names for them. Of one kind of file alone it
+# reads the content, user-memory's own drop-ins, which only root writes, and gives only the digits of their two limits
+# (health_user_caps). A name and a line are what
 # the host says: every control character in them is replaced, and each line is cut.
 HEALTH_LINES = 20           # the newest lines of each kind and boot that the answer gives
 HEALTH_LINE = 300           # characters of one line of the journal in the answer
@@ -1491,8 +1494,193 @@ def do_health(req, data):
     if seen and seen[0]:
         part("the memory lines of the boot before", lambda: health_memory_lines(-1, "the boot before"))
     part("memory by user", users)
+    part("the memory caps of agent users", health_user_caps)   # its own part: a file it cannot read stops no other
     part("disk", disk)
     return "\n".join(out)
+
+
+# ---- user-memory: one agent's user gets a memory cap of its own (Miguel's yes, 14 December 2026)
+#
+# A fleet machine has one cap for all users together (hubsetup.py harden_memory: MemoryMax=85% of user.slice), so one
+# agent's job that leaks still takes the memory of every other agent of the machine. This form gives one agent's user
+# (fleet-<agent>) a cap of its own, through one drop-in of systemd's for that user's slice. Its bounds: at least
+# USER_MEMORY_MIN MiB, and at most the cap of all users together, as the kernel holds it now, less USER_MEMORY_SPARE
+# MiB for the other users. Only a plain whole number or `off` is taken, so no other text reaches the unit file.
+#
+# An agent's user is what the fleet itself calls one (ports.py, vault.py): a member of the agents' group and not of the
+# browsers' group. The vault's own users are in neither, and a browser's user (ports.browser_account) runs its browser
+# in user.slice itself (ports.py: Slice=user.slice), so a cap of its own slice would hold nothing: none of them takes a
+# cap. For the same reason an agent's cap does not hold its browser. A cap file whose uid is no agent's user (one of a
+# user removed while it had a cap, which a user made later with its uid would take) shows in health by its uid, and
+# `user-memory <uid> off` takes it away.
+ALL_USERS_MAX = "/sys/fs/cgroup/user.slice/memory.max"       # in bytes, or "max" for none
+SYSTEMD_UNITS = "/etc/systemd/system"
+USER_MEMORY_DIR = SYSTEMD_UNITS + "/user-{uid}.slice.d"
+USER_MEMORY_FILE = USER_MEMORY_DIR + "/50-fleet-user-memory.conf"
+USER_MEMORY_MIN = 256       # MiB
+USER_MEMORY_SPARE = 1024    # MiB of the cap of all users that no one user's cap takes
+USER_MEMORY_SWAP = "512M"
+AGENT_GROUP = "fleet-agents"        # hubsetup.AGENT_GROUP: every agent user of this machine, and nobody else
+BROWSER_GROUP = "fleet-browsers"    # ports.BROWSER_GROUP: the users of the agents' browsers
+FLEET_USER = re.compile(r"fleet-[a-z0-9][a-z0-9_-]{0,25}")     # 32 characters at most, as useradd allows
+MIB_VALUE = re.compile(r"[1-9][0-9]{0,7}")
+UID_VALUE = re.compile(r"[1-9][0-9]{0,9}")
+UID_MAX = 4294967294        # (uid_t) -1 is no uid
+
+
+def check_user_memory(args):
+    if len(args) != 2:
+        raise Refused("user-memory takes two arguments: an agent's user (fleet-<agent>) and the MiB of its cap, or "
+                      "off; or the uid of a cap whose user is no agent's, and off")
+    user, value = args
+    if UID_VALUE.fullmatch(user) and int(user) <= UID_MAX:
+        if value != "off":
+            raise Refused("a uid takes only off: a cap is set for an agent's user, by its name")
+        return [user, value]
+    if not FLEET_USER.fullmatch(user):
+        raise Refused(f"{user!r} is not a fleet user: user-memory caps only a user fleet-<agent>")
+    if value != "off" and not MIB_VALUE.fullmatch(value):
+        raise Refused(f"{value!r} is not a cap: a whole number of MiB with no unit, from {USER_MEMORY_MIN}, or off")
+    if value != "off" and int(value) < USER_MEMORY_MIN:
+        raise Refused(f"a cap of {value} MiB is below {USER_MEMORY_MIN} MiB")
+    return [user, value]
+
+
+def agent_groups():
+    "(the agents' group, the browsers' group), each None when this host has no such group."
+    found = []
+    for name in (AGENT_GROUP, BROWSER_GROUP):
+        try:
+            found.append(grp.getgrnam(name))
+        except KeyError:
+            found.append(None)
+    return tuple(found)
+
+
+def agent_user(entry, groups):
+    "True when a user of pwd is an agent's: in the agents' group, by its own group or as a member, and not a browser's."
+    def member(group):
+        return group is not None and (entry.pw_gid == group.gr_gid or entry.pw_name in group.gr_mem)
+    agents, browsers = groups
+    return entry.pw_uid != 0 and member(agents) and not member(browsers)
+
+
+def user_memory_bound():
+    """(the cap of all users together in MiB, the most that user-memory gives one user), or None when the kernel says
+    no cap of all users: its file is missing, says "max", or holds no plain number of bytes."""
+    text = health_read(ALL_USERS_MAX).strip()
+    if not re.fullmatch(r"[0-9]{1,20}", text):
+        return None
+    every = int(text) // MIB
+    return every, every - USER_MEMORY_SPARE
+
+
+def user_memory_text(mib):
+    "The drop-in's bytes for a cap of `mib` MiB: it slows at 90% of it (rounded down), stops at it."
+    return ("# Founderizer writes this file (ops-root user-memory): the most memory that this user's processes\n"
+            "# hold together, under the cap of all users together. To undo it: user-memory <user> off\n"
+            f"[Slice]\nMemoryHigh={mib * 9 // 10}M\nMemoryMax={mib}M\nMemorySwapMax={USER_MEMORY_SWAP}\n")
+
+
+@form("user-memory", help="a memory cap of one agent's user: user-memory <fleet-user> <MiB>|off, from "
+                          f"{USER_MEMORY_MIN} MiB to the cap of all users together less {USER_MEMORY_SPARE} MiB; "
+                          "the agent's browser is outside it; user-memory <uid> off takes away a cap whose user is "
+                          "no agent's")
+def do_user_memory(req, data):
+    user, value = req["args"]
+    if UID_VALUE.fullmatch(user):       # check_user_memory: only with off, and never uid 0
+        uid = int(user)
+        user = f"uid {uid}"
+    else:
+        try:
+            entry = pwd.getpwnam(user)
+        except KeyError:
+            raise Refused(f"there is no user {user} on this host") from None
+        uid = entry.pw_uid
+        if uid == 0:
+            raise Refused(f"{user} has root's own uid: user-memory caps no root")
+        if not agent_user(entry, agent_groups()):
+            raise Refused(f"{user} is no agent's user here (none in {AGENT_GROUP}, or a browser's user in "
+                          f"{BROWSER_GROUP}): a cap of its slice would hold no agent")
+    folder, path = USER_MEMORY_DIR.format(uid=uid), USER_MEMORY_FILE.format(uid=uid)
+    if os.path.islink(P(folder)) or (os.path.lexists(P(folder)) and not os.path.isdir(P(folder))):
+        raise Refused(f"{folder} is not a plain folder: user-memory writes nothing there")
+    if os.path.islink(P(path)) or (os.path.lexists(P(path)) and not os.path.isfile(P(path))):
+        raise Refused(f"{path} is not a plain file: user-memory changes nothing there")
+    if value == "off":
+        if not os.path.lexists(P(path)):
+            return f"{user} had no memory cap of its own: nothing changed"
+        os.remove(P(path))
+        with contextlib.suppress(OSError):
+            os.rmdir(P(folder))         # only when it is empty: another drop-in of the host's own stays
+        checked(systemctl("daemon-reload"), None)
+        return f"{user} has no memory cap of its own now: the cap of all users together holds it"
+    bound = user_memory_bound()
+    if bound is None:
+        raise Refused(f"the kernel says no memory cap of all users together ({ALL_USERS_MAX}): user-memory sets "
+                      f"a user's cap only under one")
+    every, top = bound
+    if top < USER_MEMORY_MIN:
+        raise Refused(f"the cap of all users together, {every} MiB, leaves no room for a cap of one user: it needs "
+                      f"at least {USER_MEMORY_MIN + USER_MEMORY_SPARE} MiB")
+    if int(value) > top:
+        raise Refused(f"a cap of one user is at most {top} MiB here: the cap of all users together, {every} MiB, "
+                      f"less {USER_MEMORY_SPARE}")
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(P(folder), 0o755)
+        os.chmod(P(folder), 0o755)      # sudo's umask does not narrow it
+    replace(path, user_memory_text(int(value)).encode(), 0o644)
+    checked(systemctl("daemon-reload"), None)
+    return (f"{user} has a memory cap of {value} MiB: it slows at {int(value) * 9 // 10} MiB, and the kernel ends "
+            f"its largest process at the cap")
+
+
+def user_cap_files():
+    "{uid: path} of each drop-in of user-memory on this host, whichever user holds its uid, or none."
+    try:
+        names = os.listdir(P(SYSTEMD_UNITS))
+    except OSError:
+        return {}
+    found = {}
+    for name in names:
+        number = re.fullmatch(r"user-([1-9][0-9]{0,9})\.slice\.d", name)
+        if number and os.path.lexists(P(USER_MEMORY_FILE.format(uid=number[1]))):
+            found[int(number[1])] = USER_MEMORY_FILE.format(uid=number[1])
+    return found
+
+
+def health_user_caps():
+    """Each cap of user-memory, read back from its drop-in with the bound that user-memory takes now: every agent's
+    user with a cap, then every cap file whose uid is no agent's user, then the agents' users with none, of which a
+    cut says how many it left out."""
+    bound = user_memory_bound()
+    head = (f"of at most {bound[1]} MiB now (the cap of all users together, {bound[0]} MiB, less {USER_MEMORY_SPARE})"
+            if bound else "none now: no memory cap of all users together")
+    groups, everyone, caps = agent_groups(), pwd.getpwall(), user_cap_files()
+    agents = sorted((entry.pw_name, entry.pw_uid) for entry in everyone if agent_user(entry, groups))
+    names = {}
+    for entry in everyone:
+        names.setdefault(entry.pw_uid, entry.pw_name)
+
+    def cap(uid):
+        # health_read: a byte that is no UTF-8, or a folder in the file's place, gives "?" and stops nothing
+        text = health_read(caps[uid])
+        top = re.search(r"(?m)^MemoryMax=([0-9]{1,8})M$", text)
+        high = re.search(r"(?m)^MemoryHigh=([0-9]{1,8})M$", text)
+        if not top:
+            return "?"
+        over = (f", above the {bound[1]} MiB that user-memory gives now" if bound and int(top[1]) > bound[1] else "")
+        return f"{top[1]} MiB" + (f", slows at {high[1]} MiB" if high else "") + over
+
+    rows = [f"  {clean(name, HEALTH_NAME)}: {cap(uid)}" for name, uid in agents if uid in caps]
+    held = {uid for _, uid in agents}
+    rows += [f"  uid {uid} ({'user ' + clean(names[uid], HEALTH_NAME) + ', no agent' if uid in names else 'no user'}"
+             f"): {cap(uid)}; user-memory {uid} off takes it away" for uid in sorted(caps) if uid not in held]
+    none = [name for name, uid in agents if uid not in caps]
+    rows += [f"  {clean(name, HEALTH_NAME)}: none" for name in none[:HEALTH_USERS]]
+    if len(none) > HEALTH_USERS:
+        rows.append(f"  and {len(none) - HEALTH_USERS} more agent users with none")
+    return [f"the memory cap of each agent's user (user-memory), {head}:"] + rows
 
 
 # ---- the agent's own forms: a host in fix mode only

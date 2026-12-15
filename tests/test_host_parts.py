@@ -42,7 +42,7 @@ def load_tests(loader, _tests, _pattern):
                                                      Accounts, SshdFolder, SshdCalls, SelfUpdate,
                                                      Reader, Scripts, NewApp, AppUnitAndSettings, AppRunner, AppVhost,
                                                      ReleaseHelper, ReleaseHealth, Look, LookBoxLive, FleetMachine,
-                                                     Health, HealthLive)
+                                                     Health, HealthLive, UserMemory, UserMemoryHealth)
                                for name in cls.__dict__ if name.startswith("test_"))
     # The release helper again where tarfile has no data filter, as on Debian 12
     suite.addTests(ReleaseHelperWithoutFilter(name) for name in ReleaseHelper.__dict__ if name.startswith("test_"))
@@ -4602,6 +4602,316 @@ class Health(HostCase):
         started = time.monotonic()
         self.assertEqual(real(["/bin/sh", "-c", "echo first; exec sleep 30"], timeout=0.5)[::2], (124, ["first\n"]))
         self.assertLess(time.monotonic() - started, 10)
+
+
+class UserMemory(HostCase):
+    """The form user-memory <fleet-user> <MiB>|off: one agent's user gets a memory cap of its own under the cap of all
+    users together, through one drop-in of systemd's for that user's slice. Every path is under the test's folder,
+    and systemctl and the user table are stand-ins."""
+    ALL = 8192 * 1024 * 1024            # the cap of all users together, in bytes, as the kernel says it
+    USERS = {"fleet-ada": 1001, "fleet-otto": 1002, "fleet-zero": 0, "www-data": 33, "fleet": 999, "root": 0,
+             "fleet-browser-ada": 1101, "fleet-vault": 998, "fleet-lone": 1004, "fleet-both": 1005, "fleet-sage": 1003}
+    # the fleet's own groups (hubsetup.AGENT_GROUP, ports.BROWSER_GROUP): name -> (gid, members); fleet-sage is an
+    # agent's user by its own group alone, fleet-both is in both groups
+    GROUPS = {"fleet-agents": (5000, ["fleet-ada", "fleet-otto", "fleet-zero", "fleet-both"]),
+              "fleet-browsers": (5001, ["fleet-browser-ada", "fleet-both"])}
+    GIDS = {"fleet-sage": 5000}
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(self.tmp + "/sys/fs/cgroup/user.slice")
+        self.put("/sys/fs/cgroup/user.slice/memory.max", f"{self.ALL}\n")
+        os.makedirs(self.tmp + "/etc/systemd/system")
+        self.reloads, self.reload_status = [], 0
+        self.GROUPS = dict(self.GROUPS)         # a test may take a group away
+
+        def systemctl(*words, timeout=900):
+            self.reloads.append(words)
+            return self.reload_status, "" if not self.reload_status else "Failed to reload"
+
+        def getpwnam(name):
+            if name not in self.USERS:
+                raise KeyError(name)
+            return type("U", (), {"pw_name": name, "pw_uid": self.USERS[name],
+                                  "pw_gid": self.GIDS.get(name, self.USERS[name])})()
+
+        def getgrnam(name):
+            if name not in self.GROUPS:
+                raise KeyError(name)
+            return type("G", (), {"gr_name": name, "gr_gid": self.GROUPS[name][0], "gr_mem": self.GROUPS[name][1]})()
+        for target, name, stand_in in ((ROOT, "systemctl", systemctl), (ROOT.pwd, "getpwnam", getpwnam),
+                                       (ROOT.grp, "getgrnam", getgrnam)):
+            patcher = patch.object(target, name, stand_in)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def path(self, uid=1001):
+        return f"/etc/systemd/system/user-{uid}.slice.d/50-fleet-user-memory.conf"
+
+    def text(self, high, top):
+        return ("# Founderizer writes this file (ops-root user-memory): the most memory that this user's processes\n"
+                "# hold together, under the cap of all users together. To undo it: user-memory <user> off\n"
+                f"[Slice]\nMemoryHigh={high}M\nMemoryMax={top}M\nMemorySwapMax=512M\n")
+
+    def test_it_is_a_rule_form_that_writes_and_the_door_lets_it_run_on_a_rule_only_machine_of_the_fleet(self):
+        f = ROOT.FORMS["user-memory"]
+        self.assertEqual((f["kind"], f["write"], f["window"], f["reboot"]), ("rule", True, None, False))
+        self.assertNotIn("user-memory", ROOT.FLEET_REFUSED)
+        d = door_targets.decide({"agents": {"ops-one": {"business": "shop", "servers": {"web-1": "fix"}}},
+                                 "hosts": {"web-1": {"business": "fleet", "mode": "rule-only", "kind": "fleet"}}},
+                                "ops-one", "web-1", "user-memory", ["fleet-ada", "2048"])
+        self.assertEqual((d.kind, d.write, d.form, d.args), ("rule", True, "user-memory", ["fleet-ada", "2048"]))
+        self.put("/etc/ops-root/fleet", "")         # ops-root itself runs it on a machine of the fleet
+        self.assertEqual(ROOT.mode(), "rule-only")
+        self.assertIn("2048 MiB", self.call("user-memory", "fleet-ada", "2048"))
+        with self.assertRaisesRegex(ROOT.Refused, "user-memory takes nothing on stdin"):
+            self.call("user-memory", "fleet-ada", "2048", data=b"x")
+
+    def test_a_cap_in_range_writes_the_drop_in_root_s_0644_and_reloads_once(self):
+        said = self.call("user-memory", "fleet-ada", "4096")
+        self.assertEqual(self.get(self.path()), self.text(3686, 4096))      # 90% of 4096 is 3686.4: down to 3686
+        self.assertEqual(stat.S_IMODE(os.stat(self.tmp + self.path()).st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(self.tmp + self.path())).st_mode), 0o755)
+        self.assertEqual(self.reloads, [("daemon-reload",)])
+        self.assertIn("fleet-ada", said)
+        self.assertIn("4096 MiB", said)
+        self.assertEqual([n for n in os.listdir(os.path.dirname(self.tmp + self.path()))], ["50-fleet-user-memory.conf"])
+        self.call("user-memory", "fleet-ada", "1001")                       # a new value takes the old one's place
+        self.assertEqual(self.get(self.path()), self.text(900, 1001))       # 900.9: down to 900, never up
+
+    def test_the_90_percent_rounds_down_for_each_value(self):
+        for mib in (256, 257, 1000, 1001, 1009, 1010, 7168):
+            with self.subTest(mib=mib):
+                self.call("user-memory", "fleet-ada", str(mib))
+                self.assertEqual(self.get(self.path()), self.text(mib * 9 // 10, mib))
+                self.assertLessEqual(mib * 9 // 10, mib * 0.9)
+
+    def test_the_lower_bound_is_256_mib(self):
+        with self.assertRaisesRegex(ROOT.Refused, "256"):
+            self.call("user-memory", "fleet-ada", "255")
+        self.assertFalse(os.path.lexists(self.tmp + self.path()))
+        self.assertEqual(self.reloads, [])
+        self.call("user-memory", "fleet-ada", "256")
+        self.assertIn("MemoryMax=256M\n", self.get(self.path()))
+
+    def test_the_upper_bound_is_the_live_cap_of_all_users_less_1024_mib(self):
+        top = self.ALL // (1024 * 1024) - 1024          # 7168
+        with self.assertRaisesRegex(ROOT.Refused, f"at most {top} MiB"):
+            self.call("user-memory", "fleet-ada", str(top + 1))         # the slice's max less 1023
+        self.assertFalse(os.path.lexists(self.tmp + self.path()))
+        self.assertEqual(self.reloads, [])
+        self.call("user-memory", "fleet-ada", str(top))
+        self.assertIn(f"MemoryMax={top}M\n", self.get(self.path()))
+        # a cap of all users that is not a whole number of MiB: its MiB down
+        self.put("/sys/fs/cgroup/user.slice/memory.max", f"{self.ALL + 1024 * 1024 - 1}\n")
+        with self.assertRaisesRegex(ROOT.Refused, f"at most {top} MiB"):
+            self.call("user-memory", "fleet-ada", str(top + 1))
+
+    def test_no_cap_of_all_users_or_one_too_small_refuses_and_writes_nothing(self):
+        for text in (None, "max\n", "", "8G\n", "-1\n", "8589934592 1\n", "١٢٣\n"):
+            with self.subTest(text=text):
+                path = self.tmp + "/sys/fs/cgroup/user.slice/memory.max"
+                if text is None:
+                    os.remove(path)
+                else:
+                    self.put("/sys/fs/cgroup/user.slice/memory.max", text)
+                with self.assertRaisesRegex(ROOT.Refused, "no memory cap of all users together"):
+                    self.call("user-memory", "fleet-ada", "512")
+        # a cap of all users so small that no value is in range (1279 MiB: at most 255)
+        self.put("/sys/fs/cgroup/user.slice/memory.max", f"{1279 * 1024 * 1024}\n")
+        with self.assertRaisesRegex(ROOT.Refused, "leaves no room"):
+            self.call("user-memory", "fleet-ada", "256")
+        self.assertFalse(os.path.lexists(os.path.dirname(self.tmp + self.path())))
+        self.assertEqual(self.reloads, [])
+
+    def test_only_an_existing_fleet_user_that_is_not_root_takes_a_cap(self):
+        for user in ("root", "fleet", "www-data", "ops-agent", "fleet-", "Fleet-ada", "fleet-ADA", "-fleet-ada",
+                     "fleet-ada/../x", "fleet-ada ", "fleet-" + "a" * 27, "fleet-ada\tx", "fleet-áda", "--x"):
+            with self.subTest(user=user), self.assertRaisesRegex(ROOT.Refused, "is not a fleet user"):
+                ROOT.check_args("user-memory", [user, "512"])
+        ROOT.check_args("user-memory", ["fleet-" + "a" * 26, "512"])       # 32 characters, the system's longest
+        with self.assertRaisesRegex(ROOT.Refused, "no user fleet-nobody on this host"):
+            self.call("user-memory", "fleet-nobody", "512")
+        with self.assertRaisesRegex(ROOT.Refused, "root's own uid"):
+            self.call("user-memory", "fleet-zero", "512")
+        with self.assertRaisesRegex(ROOT.Refused, "no user fleet-nobody on this host"):
+            self.call("user-memory", "fleet-nobody", "off")
+        self.assertFalse(os.listdir(self.tmp + "/etc/systemd/system"))
+        self.assertEqual(self.reloads, [])
+
+    def test_anything_but_a_plain_whole_number_or_off_is_refused_so_nothing_reaches_the_unit_file(self):
+        for value in ("", "1.5", "512.0", "1e3", "0x400", "+512", "-512", " 512", "512 ", "512M", "0512", "00",
+                      "512\r", "٥١٢", "５１２", "OFF", "Off", "none", "512\nMemoryMax=1",
+                      "1" * 12):
+            with self.subTest(value=value), self.assertRaises(ROOT.Refused):
+                ROOT.check_args("user-memory", ["fleet-ada", value])
+        for args in ([], ["fleet-ada"], ["fleet-ada", "512", "x"]):
+            with self.subTest(args=args), self.assertRaisesRegex(ROOT.Refused, "user-memory takes"):
+                ROOT.check_args("user-memory", args)
+        self.assertEqual(ROOT.check_args("user-memory", ["fleet-ada", "512"]), ["fleet-ada", "512"])
+        self.assertEqual(ROOT.check_args("user-memory", ["fleet-ada", "off"]), ["fleet-ada", "off"])
+
+    def test_off_removes_the_cap_and_reloads_and_an_absent_cap_changes_nothing(self):
+        self.call("user-memory", "fleet-ada", "2048")
+        self.call("user-memory", "fleet-otto", "1024")
+        self.reloads.clear()
+        said = self.call("user-memory", "fleet-ada", "off")
+        self.assertIn("no memory cap of its own", said)
+        self.assertFalse(os.path.lexists(self.tmp + self.path()))
+        self.assertEqual(self.get(self.path(1002)), self.text(921, 1024))   # another user's cap stays
+        self.assertEqual(self.reloads, [("daemon-reload",)])
+        self.reloads.clear()
+        self.assertIn("had no memory cap", self.call("user-memory", "fleet-ada", "off"))
+        self.assertEqual(self.reloads, [])
+        # off needs no cap of all users: a host that lost it can still take a cap away
+        os.remove(self.tmp + "/sys/fs/cgroup/user.slice/memory.max")
+        self.call("user-memory", "fleet-otto", "off")
+        self.assertFalse(os.path.lexists(self.tmp + self.path(1002)))
+
+    def test_a_reload_that_fails_is_a_failure_and_a_linked_folder_is_refused(self):
+        self.reload_status = 1
+        with self.assertRaisesRegex(ROOT.Failed, "Failed to reload"):
+            self.call("user-memory", "fleet-ada", "2048")
+        self.reload_status = 0
+        os.makedirs(self.tmp + "/elsewhere")
+        os.symlink(self.tmp + "/elsewhere", self.tmp + "/etc/systemd/system/user-1002.slice.d")
+        for value in ("2048", "off"):
+            with self.subTest(value=value), self.assertRaisesRegex(ROOT.Refused, "not a plain folder"):
+                self.call("user-memory", "fleet-otto", value)
+        self.assertEqual(os.listdir(self.tmp + "/elsewhere"), [])
+
+    def test_only_an_agent_s_user_takes_a_cap_never_a_browser_s_or_the_vault_s(self):
+        """An agent's user is a member of fleet-agents (by its own group or as a member) and not of fleet-browsers, as
+        the fleet tells them apart: a browser runs in user.slice itself, so a cap of its slice would hold nothing."""
+        for user in ("fleet-browser-ada", "fleet-vault", "fleet-lone", "fleet-both"):
+            for value in ("512", "off"):
+                with self.subTest(user=user, value=value), self.assertRaisesRegex(ROOT.Refused, "no agent's user"):
+                    self.call("user-memory", user, value)
+        self.assertEqual(os.listdir(self.tmp + "/etc/systemd/system"), [])
+        self.assertEqual(self.reloads, [])
+        self.call("user-memory", "fleet-sage", "512")                 # in the agents' group by its own group
+        self.assertIn("MemoryMax=512M\n", self.get(self.path(1003)))
+        self.assertIn("browser is outside it", ROOT.FORMS["user-memory"]["help"])
+        del self.GROUPS["fleet-agents"]                              # a host with no agents' group has no agent
+        with self.assertRaisesRegex(ROOT.Refused, "no agent's user"):
+            self.call("user-memory", "fleet-ada", "512")
+
+    def test_off_by_uid_takes_away_a_cap_whose_user_is_gone(self):
+        folder = "/etc/systemd/system/user-1077.slice.d"
+        os.makedirs(self.tmp + folder)
+        self.put(folder + "/50-fleet-user-memory.conf", self.text(460, 512))
+        said = self.call("user-memory", "1077", "off")
+        self.assertIn("uid 1077 has no memory cap of its own now", said)
+        self.assertFalse(os.path.lexists(self.tmp + folder))
+        self.assertEqual(self.reloads, [("daemon-reload",)])
+        self.assertIn("had no memory cap", self.call("user-memory", "1077", "off"))
+        self.assertEqual(self.reloads, [("daemon-reload",)])
+        with self.assertRaisesRegex(ROOT.Refused, "a uid takes only off"):
+            ROOT.check_args("user-memory", ["1077", "512"])
+        for uid in ("0", "01077", "-1", "4294967295", "1e3", "1077 "):
+            with self.subTest(uid=uid), self.assertRaises(ROOT.Refused):
+                ROOT.check_args("user-memory", [uid, "off"])
+        self.assertEqual(ROOT.check_args("user-memory", ["4294967294", "off"]), ["4294967294", "off"])
+
+    def test_a_folder_or_a_link_at_the_cap_s_path_is_refused_and_stays(self):
+        os.makedirs(self.tmp + self.path() + "/inside")
+        os.makedirs(self.tmp + "/elsewhere")
+        self.put("/elsewhere/kept", "x")
+        os.makedirs(os.path.dirname(self.tmp + self.path(1002)))
+        os.symlink(self.tmp + "/elsewhere/kept", self.tmp + self.path(1002))
+        for user in ("fleet-ada", "fleet-otto"):
+            for value in ("512", "off"):
+                with self.subTest(user=user, value=value), self.assertRaisesRegex(ROOT.Refused, "not a plain file"):
+                    self.call("user-memory", user, value)
+        self.assertTrue(os.path.isdir(self.tmp + self.path() + "/inside"))
+        self.assertEqual(self.get("/elsewhere/kept"), "x")
+        self.assertEqual(self.reloads, [])
+
+
+class UserMemoryHealth(Health):
+    """health reads back every cap of user-memory and the bound that user-memory takes now, in a part of its own: each
+    agent's user with a cap, each cap file whose uid is no agent's user, and the agents' users with none, with a line
+    for those that it cuts."""
+
+    def users(self, *entries):
+        """Stand-ins of pwd.getpwall and grp.getgrnam: (name, uid, groups) with groups out of agents and browsers."""
+        users = [type("U", (), {"pw_name": name, "pw_uid": uid, "pw_gid": uid})() for name, uid, _ in entries]
+        members = {group: [name for name, _, groups in entries if group in groups] for group in ("agents", "browsers")}
+
+        def getgrnam(name):
+            if name not in ("fleet-agents", "fleet-browsers"):
+                raise KeyError(name)
+            return type("G", (), {"gr_name": name, "gr_gid": 5000 + (name == "fleet-browsers"),
+                                  "gr_mem": members[name[6:]]})()
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(ROOT.pwd, "getpwall", lambda: users))
+        stack.enter_context(patch.object(ROOT.grp, "getgrnam", getgrnam))
+        self.addCleanup(stack.close)
+
+    def cap(self, uid, text):
+        folder = f"/etc/systemd/system/user-{uid}.slice.d"
+        os.makedirs(self.tmp + folder, exist_ok=True)
+        with open(f"{self.tmp}{folder}/50-fleet-user-memory.conf", "wb") as f:
+            f.write(text if isinstance(text, bytes) else text.encode())
+
+    def part(self, out):
+        head = out.index("the memory cap of each agent's user (user-memory)")
+        return out[head:out.index("\ndisk", head) + 1]
+
+    def test_only_agents_users_and_every_cap_with_a_line_for_the_rows_it_cuts(self):
+        names = [f"fleet-a{n:02}" for n in range(40)] + ["fleet-zed"]
+        self.users(("root", 0, ()), ("fleet-vault", 998, ()), ("www-data", 33, ()), ("fleet-zero", 0, ("agents",)),
+                   *[(name, 2000 + n, ("agents",)) for n, name in enumerate(names)],
+                   *[(f"fleet-browser-{name[6:]}", 3000 + n, ("browsers",)) for n, name in enumerate(names)])
+        self.cap(2040, "[Slice]\nMemoryHigh=1843M\nMemoryMax=2048M\n")           # fleet-zed, the last by name
+        self.cap(2005, "[Slice]\nMemoryHigh=460M\nMemoryMax=512M\n")
+        part = self.part(self.call("health"))
+        self.assertTrue(part.startswith("the memory cap of each agent's user (user-memory), of at most 2048 MiB now (the "
+                                        "cap of all users together, 3072 MiB, less 1024):\n  fleet-a05: 512 MiB, slows "
+                                        "at 460 MiB\n  fleet-zed: 2048 MiB, slows at 1843 MiB\n  fleet-a00: none\n"), part)
+        self.assertEqual(part.count(": none\n"), ROOT.HEALTH_USERS)
+        self.assertTrue(part.endswith(f"  and {39 - ROOT.HEALTH_USERS} more agent users with none\n"), part)
+        self.assertNotIn("browser", part)
+        self.assertNotIn("vault", part)
+        self.assertNotIn("www-data", part)
+        self.assertNotIn("fleet-zero", part)                     # root's uid, in the agents' group or not
+        # more caps than HEALTH_USERS: none of them is cut
+        for n in range(35):
+            self.cap(2000 + n, "[Slice]\nMemoryHigh=230M\nMemoryMax=256M\n")
+        part = self.part(self.call("health"))
+        self.assertEqual(part.count(": 256 MiB, slows at 230 MiB\n"), 35)
+        self.assertIn("  fleet-zed: 2048 MiB", part)
+        self.assertNotIn("more agent users", part)
+
+    def test_a_cap_whose_uid_is_no_agent_s_user_shows_by_its_uid(self):
+        self.users(("fleet-ada", 1001, ("agents",)), ("fleet-browser-ada", 1101, ("browsers",)))
+        self.cap(1077, "[Slice]\nMemoryHigh=460M\nMemoryMax=512M\n")
+        self.cap(1101, "[Slice]\nMemoryHigh=460M\nMemoryMax=512M\n")
+        part = self.part(self.call("health"))
+        self.assertIn("\n  uid 1077 (no user): 512 MiB, slows at 460 MiB; user-memory 1077 off takes it away\n"
+                      "  uid 1101 (user fleet-browser-ada, no agent): 512 MiB, slows at 460 MiB; user-memory 1101 off "
+                      "takes it away\n  fleet-ada: none", part)
+
+    def test_a_byte_that_is_no_utf8_or_a_folder_loses_no_other_part(self):
+        self.users(("fleet-ada", 1001, ("agents",)), ("fleet-otto", 1002, ("agents",)))
+        self.cap(1001, b"# \xff\xfe\n[Slice]\nMemoryHigh=1843M\nMemoryMax=2048M\n")
+        os.makedirs(self.tmp + "/etc/systemd/system/user-1002.slice.d/50-fleet-user-memory.conf")
+        out = self.call("health")
+        self.assertNotIn("not read", out)
+        for kept in ("memory by user, the sum of its processes:", "memory limits, of all users together",
+                     "the 10 largest processes", "\ndisk:"):
+            self.assertIn(kept, out)
+        self.assertIn("  fleet-ada: 2048 MiB, slows at 1843 MiB\n  fleet-otto: ?\n", self.part(out))
+
+    def test_a_cap_above_the_bound_of_now_is_marked(self):
+        self.users(("fleet-ada", 1001, ("agents",)), ("fleet-otto", 1002, ("agents",)))
+        self.cap(1001, "[Slice]\nMemoryHigh=2250M\nMemoryMax=2500M\n")
+        self.cap(1002, "[Slice]\nMemoryHigh=1843M\nMemoryMax=2048M\n")
+        part = self.part(self.call("health"))
+        self.assertIn("  fleet-ada: 2500 MiB, slows at 2250 MiB, above the 2048 MiB that user-memory gives now\n"
+                      "  fleet-otto: 2048 MiB, slows at 1843 MiB\n", part)
+        os.remove(self.tmp + "/sys/fs/cgroup/user.slice/memory.max")     # no bound: nothing to be above
+        self.assertNotIn("above", self.part(self.call("health")))
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.path.isdir("/proc/self"), "the real /proc of a Linux host")
