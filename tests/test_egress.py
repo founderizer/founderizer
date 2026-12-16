@@ -497,6 +497,146 @@ class Fallback(unittest.TestCase):
             self.assertEqual(vault.egress_dns_ttl(one), want, ttl)
 
 
+class LocalRemap(unittest.TestCase):
+    """A connection of an agent to its own listener on this machine whose source port the kernel's NAT changed (all
+    such connections come to one port of the gate, and a reply that would clash with an older connection of that port
+    to another port of this machine gets a new port), so the exact lookup finds no socket (T-10592: 'read 104' in
+    sequential runs). It goes through as the one agent user that holds a client's socket from the peer's address to the
+    original destination; with none, with two agents, with a caller that may have closed, out of this machine, with no
+    table or past its places, it is reset as before."""
+    V4, MAPPED = socket.inet_pton(socket.AF_INET, "127.0.0.1"), socket.inet_pton(socket.AF_INET6, "::ffff:127.0.0.1")
+
+    def setUp(self):
+        self.state = tempfile.mkdtemp(prefix="egress-remap-")
+        self.addCleanup(shutil.rmtree, self.state, True)
+        conf = {"user": "founderizer-egress", "service_user": "fleet", "swap_user": "founderizer-swap",
+                "group": "fleet-agents"}
+        patcher = patch.object(vault, "egress_uid_of", lambda name: {"fleet": 1100}.get(name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        up = types.SimpleNamespace(setsockopt=lambda *a: None, close=lambda: None,
+                                   getpeername=lambda: ("127.0.0.1", 8080))
+        self.dialed = []
+        self.gate = vault.Egress(conf, socks={}, program="a" * 64, state=self.state,
+                                 dial=lambda port, **kw: self.dialed.append((kw.get("first"), port)) or up)
+
+    def connection(self, tables, local=True, exact=None, dst="127.0.0.1", port=8080, state=1):
+        """(the uid that the relay got, or "reset"; the dumps and state reads asked) for one redirected connection from
+        port 40001 whose TCP state is `state` (1 ESTABLISHED, 7 CLOSE, 8 CLOSE_WAIT)."""
+        asked, got = [], []
+        conn = types.SimpleNamespace(getpeername=lambda: ("127.0.0.1", 40001), setsockopt=lambda *a: None,
+                                     close=lambda: None, getsockopt=lambda level, name, size: asked.append(
+                                         (level, name)) or bytes([state]) + bytes(size - 1))
+
+        def dump(family, remote, most=vault.EGRESS_PORT_ROWS):
+            asked.append((family, remote))
+            return tables.get(family, []) if isinstance(tables, dict) else tables
+        with patch.object(vault, "egress_original", lambda conn, six: (dst, port)), \
+                patch.object(vault, "egress_tcp_uid", lambda peer, dest: exact), \
+                patch.object(vault, "egress_tcp_to", dump, create=True), \
+                patch.object(vault, "egress_reset", lambda conn: got.append("reset")), \
+                patch.object(self.gate, "is_agent", lambda u: u in (2001, 2002)), \
+                patch.object(self.gate, "relay", lambda flow, *a, **kw: got.append(flow.uid)):
+            self.gate.outbound(conn, False, local)
+        return got, asked
+
+    def test_a_connection_whose_port_the_nat_changed_goes_to_its_own_listener_as_its_agent(self):
+        got, asked = self.connection({socket.AF_INET: [(self.V4, 2001), (self.V4, 2001)], socket.AF_INET6: []})
+        self.assertEqual(got, [2001])
+        self.assertEqual(self.dialed, [("127.0.0.1", 8080)])
+        self.assertEqual(asked, [(socket.AF_INET, ("127.0.0.1", 8080)), (socket.AF_INET6, ("::ffff:127.0.0.1", 8080)),
+                                 (socket.IPPROTO_TCP, socket.TCP_INFO)])     # the state after the dumps
+        # a dual-stack client (Java, .NET) holds an IPv6 socket with the mapped address
+        self.assertEqual(self.connection({socket.AF_INET6: [(self.MAPPED, 2002)]})[0], [2002])
+
+    def test_sockets_of_users_who_are_no_agent_are_never_the_caller(self):
+        # the gate's own dial to that listener (its own user) and a program of the service user: never redirected
+        self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 999), (self.V4, 1100), (self.V4, 2001)]})[0],
+                         [2001])
+        self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 999)]})[0], ["reset"])
+
+    def test_two_agents_with_a_socket_to_that_listener_are_reset(self):
+        self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 2001)], socket.AF_INET6: [(self.MAPPED, 2002)]})[0],
+                         ["reset"])
+        self.assertEqual(self.dialed, [])
+
+    def test_a_socket_from_another_address_of_this_machine_is_not_the_caller(self):
+        other = socket.inet_pton(socket.AF_INET, "127.0.0.2")
+        self.assertEqual(self.connection({socket.AF_INET: [(other, 2001)]})[0], ["reset"])
+        self.assertEqual(self.connection({socket.AF_INET: [(other, 2002), (self.V4, 2001)]})[0], [2001])
+
+    def test_no_table_or_a_table_too_large_is_the_reset_of_before(self):
+        for tables in (False, None):
+            self.assertEqual(self.connection(tables)[0], ["reset"], tables)
+        self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 2001)], socket.AF_INET6: None})[0], ["reset"])
+        self.assertEqual(self.dialed, [])
+
+    def test_only_a_miss_of_a_connection_to_this_machine_asks_the_table(self):
+        self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 2001)]}, local=False, dst="192.0.2.1"),
+                         (["reset"], []))
+        self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 2002)]}, exact=2001), ([2001], []))
+
+    def test_the_gates_own_ports_stay_refused(self):
+        self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 2001)]}, port=878)[0], ["reset"])
+        self.assertEqual(self.dialed, [])
+
+    def test_a_caller_that_closed_is_never_another_agent(self):
+        # a closed client's socket (FIN_WAIT) has uid 0: it can be the caller, so the one other agent is not taken
+        for tables in ({socket.AF_INET: [(self.V4, 0), (self.V4, 2002)]},
+                       {socket.AF_INET: [(self.V4, 2002)], socket.AF_INET6: [(self.MAPPED, 0)]}):
+            self.assertEqual(self.connection(tables)[0], ["reset"], tables)
+        self.assertEqual(self.dialed, [])
+        other = socket.inet_pton(socket.AF_INET, "127.0.0.2")
+        self.assertEqual(self.connection({socket.AF_INET: [(other, 0), (self.V4, 2001)]})[0], [2001])
+
+    def test_a_connection_whose_caller_ended_is_reset(self):
+        # CLOSE_WAIT (the caller's FIN) or CLOSE (its reset) after the dumps: the caller may be gone from the table
+        for state in (8, 7):
+            self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 2002)]}, state=state)[0], ["reset"], state)
+        with patch.object(vault, "egress_tcp_state", lambda sock: None):
+            self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 2002)]})[0], ["reset"])
+        self.assertEqual(self.dialed, [])
+
+    def test_past_its_places_a_connection_is_reset_without_a_dump(self):
+        for _ in range(vault.EGRESS_PLACES):
+            self.gate.places.acquire()
+        self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 2001)]}), (["reset"], []))
+        self.gate.places.release()
+        self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 2001)]})[0], [2001])
+        for _ in range(vault.EGRESS_PLACES - 1):
+            self.gate.places.release()
+        self.assertRaises(ValueError, self.gate.places.release)    # each place came back
+
+    def test_the_kernels_dump_gives_the_client_sockets_of_that_destination_alone(self):
+        listener, other, near = socket.socket(), socket.socket(), socket.socket()
+        for one in (listener, other, near):
+            self.addCleanup(one.close)
+        for one in (listener, other):
+            one.bind(("127.0.0.1", 0))
+            one.listen(8)
+        port = listener.getsockname()[1]
+        try:
+            near.bind(("127.0.0.2", port))      # the same port of another address: not this destination
+        except OSError:
+            self.skipTest("127.0.0.2:%d is taken" % port)
+        near.listen(8)
+        clients = [socket.create_connection(("127.0.0.1", port)) for _ in range(2)]
+        clients += [socket.create_connection(other.getsockname()), socket.create_connection(("127.0.0.2", port))]
+        for one in clients:
+            self.addCleanup(one.close)
+        self.assertEqual(vault.egress_tcp_state(clients[0]), vault.EGRESS_ESTABLISHED)
+        clients[0].shutdown(socket.SHUT_WR)
+        self.assertIn(vault.egress_tcp_state(clients[0]), (4, 5))     # FIN_WAIT1, FIN_WAIT2
+        self.assertIsNone(vault.egress_tcp_state(types.SimpleNamespace()))
+        rows = vault.egress_tcp_to(socket.AF_INET, ("127.0.0.1", port))
+        if rows is False:
+            self.skipTest("no inet_diag dump here")
+        # on a machine whose gate runs, this user's connections go through it, and its dial to the listener is a row too
+        self.assertEqual([row for row in rows if row[1] == os.getuid()], [(self.V4, os.getuid())] * 2)
+        self.assertEqual({address for address, uid in rows}, {self.V4})
+        self.assertIsNone(vault.egress_tcp_to(socket.AF_INET, ("127.0.0.1", port), most=1))
+
+
 class Control(unittest.TestCase):
     """The gate's control socket: the service user's word, its counts and its policy; the gate's own merge."""
 

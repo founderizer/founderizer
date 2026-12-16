@@ -10201,6 +10201,7 @@ EGRESS_ASK = 65536                          # bytes of one request of the servic
 EGRESS_CONTROLS = 16                        # requests on the control socket at one time
 EGRESS_THREADS = 8192                       # threads of the gate's connections and questions at one time; past it a
                                             # new connection gets a reset, so that the gate never fails to start one
+EGRESS_PLACES = 4                           # local connections that the gate places by the kernel's table at one time
 EGRESS_STREAM = 120                         # seconds of one connection of DNS over TCP
 EGRESS_NEW_RATE = "200/second burst 2000 packets"     # new TCP connections of one agent user, in the kernel
 EGRESS_DNS_RATE = "200/second burst 2000 packets"     # DNS questions over UDP of one agent user, in the kernel
@@ -11979,6 +11980,66 @@ def egress_tcp_uid(peer, dest):
     return None
 
 
+# The states of a TCP socket that made a connection and is not yet gone (idiag_states bits): SYN_SENT, ESTABLISHED,
+# FIN_WAIT1, FIN_WAIT2, CLOSE_WAIT, LAST_ACK, CLOSING. Not TIME_WAIT, CLOSE, LISTEN or SYN_RECV. A socket that its
+# program closed is in them with uid 0 (FIN_WAIT1, FIN_WAIT2), not with its owner.
+EGRESS_CLIENT_STATES = sum(1 << s for s in (1, 2, 4, 5, 8, 9, 11))
+EGRESS_ESTABLISHED = 1
+
+
+def egress_tcp_state(sock):
+    """The TCP state of `sock` (tcp_info's first byte), None when it cannot be read."""
+    try:
+        return sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 8)[0]
+    except (OSError, AttributeError, IndexError, TypeError):
+        return None
+
+
+def egress_tcp_to(family, remote, most=EGRESS_PORT_ROWS):
+    """(packed local address, uid) of each TCP socket of this family whose remote end is `remote` (an address and a
+    port), in EGRESS_CLIENT_STATES: one dump of the kernel's table, which the kernel itself filters to the port
+    (inet_diag bytecode, D_GE and D_LE), with no text of /proc. None when it has more than `most` sockets of that port
+    (a connection from it is not placed), False when the dump cannot run."""
+    if not EGRESS_LOOKUP.get(socket.IPPROTO_TCP, True):
+        return False
+    try:
+        want = socket.inet_pton(family, remote[0]).ljust(16, b"\0")
+    except (OSError, ValueError):
+        return False
+    port = remote[1]
+    code = struct.pack("=BBH", 4, 8, 20) + struct.pack("=BBH", 0, 0, port) \
+        + struct.pack("=BBH", 5, 8, 12) + struct.pack("=BBH", 0, 0, port)      # dport >= port, dport <= port
+    req = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 0, 0, EGRESS_CLIENT_STATES) + bytes(36) \
+        + struct.pack("=III", 0, 0xFFFFFFFF, 0xFFFFFFFF) + struct.pack("=HH", 4 + len(code), 1) + code
+    msg = struct.pack("=IHHII", 16 + len(req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 1, 0) + req
+    rows, seen = [], 0
+    try:
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_SOCK_DIAG) as nl:
+            nl.settimeout(2)
+            nl.sendto(msg, (0, 0))
+            while True:
+                data, i = nl.recv(65536), 0
+                if not data:
+                    return False
+                while i + 16 <= len(data):
+                    size, kind = struct.unpack_from("=IH", data, i)
+                    if kind == NLMSG_DONE:
+                        return rows
+                    if kind == NLMSG_ERROR or size < 16:
+                        return False
+                    if kind == SOCK_DIAG_BY_FAMILY and size >= 16 + 72 and i + 16 + 72 <= len(data):
+                        seen += 1
+                        if seen > most:
+                            return None
+                        wide = 16 if data[i + 16] == socket.AF_INET6 else 4      # idiag_family, then id.idiag_src
+                        dport = struct.unpack_from("!H", data, i + 22)[0]
+                        if dport == port and data[i + 40:i + 56] == want:     # id.idiag_dport, id.idiag_dst
+                            rows.append((data[i + 24:i + 24 + wide], struct.unpack_from("=I", data, i + 16 + 64)[0]))
+                    i += (size + 3) & ~3
+    except (OSError, AttributeError, struct.error):
+        return False
+
+
 def egress_udp_fast(peer, servers):
     """The UID of the socket that sent a DNS question from `peer`, by the kernel's exact lookup: a socket that did not
     connect (any remote end), or one that connected to one of this machine's name servers, as glibc's resolver does.
@@ -12586,6 +12647,7 @@ class Egress:
         self.threads = threading.BoundedSemaphore(EGRESS_THREADS)     # each handler's thread holds one
         self.handlers = 0                       # handlers that run now: a hand-over waits for them too
         self.slow = queue.Queue(maxsize=256)    # DNS questions that the kernel's exact lookup did not place
+        self.places = threading.BoundedSemaphore(EGRESS_PLACES)     # local_client's dumps; past it a reset
         self.controls = threading.BoundedSemaphore(EGRESS_CONTROLS)
         self.loops = []
         self.since, self.agents_at, self.agents = clock(), None, set()
@@ -12701,6 +12763,8 @@ class Egress:
         except OSError:
             return egress_reset(conn)
         uid = egress_tcp_uid(peer, (dst, dport))
+        if uid is None and local:
+            uid = self.local_client(conn, peer, (dst, dport))
         if uid is None or not self.is_agent(uid):
             return egress_reset(conn)       # only the kernel's redirect of an agent user's socket comes here
         if local and dport in self.ports.values():
@@ -12727,6 +12791,39 @@ class Egress:
             self.relay(flow, conn, up, dport, cls, known or dst, "dns" if known else "address")
         finally:
             self.end(flow)
+
+    def local_client(self, conn, peer, dest):
+        """The agent user of a connection to an address of this machine that the exact lookup did not place. All such
+        connections come to one port of the gate, so the kernel's NAT gives one another source port when its reply
+        would clash with an older connection of that port, still in TIME_WAIT or CLOSE, to another port of this
+        machine: then no socket has the peer that the gate sees (T-10592). The one agent user that holds a socket from
+        the peer's address to the original destination in a client's state, as both IP versions; None when there is
+        none, more than one, or the table cannot be read, which is the reset of before. The dial is the same for each
+        user (as the gate, the same checks): the user only names the record and the limit of its flows.
+        A client that closed has no user any more (uid 0), so its row cannot name it: any uid 0 row is None, and so is
+        `conn` when it is not ESTABLISHED after the dumps (it took the caller's FIN or reset). Left open: a reset still
+        on its way to `conn` (SO_LINGER 0). At most EGRESS_PLACES at one time; past it None."""
+        if not self.places.acquire(blocking=False):
+            return None
+        try:
+            six = ":" in peer[0]
+            forms = [(socket.AF_INET6, peer[0], dest[0])] if six else \
+                [(socket.AF_INET, peer[0], dest[0]), (socket.AF_INET6, "::ffff:" + peer[0], "::ffff:" + dest[0])]
+            owners = set()
+            for family, src, dst in forms:
+                rows = egress_tcp_to(family, (dst, dest[1]))
+                if not isinstance(rows, list):
+                    return None
+                want = socket.inet_pton(family, src)
+                uids = {uid for address, uid in rows if address == want}
+                if 0 in uids:
+                    return None
+                owners |= {uid for uid in uids if self.is_agent(uid)}
+            if len(owners) != 1 or egress_tcp_state(conn) != EGRESS_ESTABLISHED:
+                return None
+            return owners.pop()
+        finally:
+            self.places.release()
 
     def fallback(self, uid, name, dst, dport, cls):
         """The addresses that the dial may take when `dst` does not connect (egress_dial's fallback, RFC 8305): only of
