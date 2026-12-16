@@ -563,6 +563,20 @@ def file_type(mime, name):
     return guess if MIME_TOKEN.fullmatch(guess) else "application/octet-stream"
 
 
+def picture_type(data, mime):
+    """The type of a picture's bytes, when file_type names a picture and the bytes are a PNG, a JPEG, a GIF or a WebP,
+    the raster types whose first bytes the hub checks; else file_type's own. Discord names a screenshot image.png as
+    image/webp and serves PNG bytes, which the hub refused with a 415 (14 December 2026). Never into or out of SVG or
+    XML."""
+    if not mime.startswith("image/") or "svg" in mime or "xml" in mime:
+        return mime
+    for kind, marks in (("image/png", (b"\x89PNG\r\n\x1a\n",)), ("image/jpeg", (b"\xff\xd8\xff",)),
+                        ("image/gif", (b"GIF87a", b"GIF89a"))):
+        if data.startswith(marks):
+            return kind
+    return "image/webp" if data[:4] == b"RIFF" and data[8:12] == b"WEBP" else mime
+
+
 def file_name(name, mime):
     """A file's name for POST /bridge/files: no control character and no lone half of a surrogate pair (JSON can hold
     one, and no query can: urlencode raises), at most 200 characters, and never empty (the hub makes its own safe
@@ -2915,6 +2929,7 @@ class Bridge:
                         raise
                     except Exception as e:      # a fault of one fetch must not stop the journal
                         raise Missed("download", type(e).__name__) from None
+                mime = picture_type(data, mime)     # after the hub's yes: a fetch never comes before it
 
                 def send(n=n, f=f, mime=mime, data=data):
                     return self.hub.upload(upload_path(event, n, f, mime), data)

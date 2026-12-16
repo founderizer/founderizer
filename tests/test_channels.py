@@ -485,7 +485,7 @@ class CDNHandler(JSONHandler):
                 pass
             return
         self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Type", how[5:] if str(how).startswith("type:") else "application/octet-stream")
         if how not in ("no-length", "stream"):      # with no length, the answer ends with its connection (HTTP/1.0)
             self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -981,6 +981,40 @@ class DiscordTests(Base):
         self.wait_for(lambda: not self.journal_files(), "an empty journal")
         self.assertEqual((self.bridge.files_seen, self.bridge.file_held), ({}, None),
                          "the bridge keeps nothing of a message that left the journal")
+
+    def test_a_screenshot_that_discord_names_webp_goes_up_as_the_png_that_it_is(self):
+        """14 December 2026: Discord names a screenshot image.png as image/webp and its CDN serves PNG bytes (as
+        image/png), and the hub refused it with a 415 because its bytes are no WebP: Mia's and Iris's bridges lost
+        screenshots. After the fetch, a picture of one of the four raster types goes up under the type of its bytes,
+        under its own name; the hub's question still comes before any fetch."""
+        self.ready()
+        png = b"\x89PNG\r\n\x1a\n a screenshot"
+        upload = self.hub.upload
+
+        def strict(query, data, kind):     # the hub's own check of the first bytes of a WebP
+            if query.get("mime", [""])[-1] == "image/webp" and "check" not in query and data[8:12] != b"WEBP":
+                with self.hub.lock:
+                    self.hub.calls.append(("POST", "/bridge/files"))
+                    self.hub.uploads.append(({k: v[-1] for k, v in query.items()}, data, kind))
+                return 415, {"error": "the bytes are not of the type that the request names"}
+            return upload(query, data, kind)
+        self.hub.upload = strict
+        fetched = []
+        fetch = channels.Discord.fetch_media
+
+        def fetch_media(account, f, timeout):
+            fetched.append(list(self.order()))
+            return fetch(account, f, timeout)
+        with patch.object(channels.Discord, "fetch_media", fetch_media):
+            self.gw.latest().dispatch("MESSAGE_CREATE", dm(1611, "", attachments=[
+                self.attachment("31", "image.png", png, "image/webp", how="type:image/png")]))
+            self.wait_for(lambda: len(self.hub.inbound) == 1, "the message")
+        fields = {"account": "discord-studio", "n": "1", "sender": OWNER, "message": "1611", "name": "image.png"}
+        self.assertEqual(self.hub.uploads, [(dict(fields, mime="image/png"), png, "application/octet-stream")])
+        self.assertEqual(fetched, [["/bridge/files?check"]], "the hub's yes before the fetch")
+        self.assertEqual(self.order(), ["/bridge/files?check", "/bridge/files", "/bridge/inbound"])
+        self.assertEqual(self.hub.inbound[0]["kind"], "image")
+        self.assertNotIn("missed", self.hub.posted[0])
 
     def test_every_file_goes_up_with_the_type_that_the_rule_gives(self):
         """The owner, 20 November 2026: "does it accept multiple files, images etc? it should". Each file of a message
