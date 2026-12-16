@@ -826,6 +826,182 @@ class Health(OwnerAPI):
             self.assertEqual(len(ran), 3)              # the rest of the pass ran
             self.assertEqual(float(hub.kv_get("tick_ok")), second)
 
+    # ------------------------------------------------ stored values of a restored or hand-edited database (T-8123)
+
+    HUGE = 10 ** 400        # a whole number too large for a float: json.loads gives it back as an int (T-8161)
+    NO_TIME = ("abc", " ", "nan", "NaN", "inf", "-inf", "1e999", HUGE, -HUGE)   # stored_time reads each as none
+    MISSING = "None saved yet."
+    BARE = "Your copies hold your records, but none holds the key to your servers."
+
+    def strict_json(self, view):
+        """`view` as GET /ui/health writes it, with no NaN or Infinity, which the apps cannot read (json.dumps writes
+        both by default, and json.load reads both without a word). In process: each bad value is checked here, and the
+        route once per test, as the reset noise of an HTTP call at each value makes a test flaky."""
+        try:
+            return json.loads(json.dumps(view, allow_nan=False))
+        except ValueError as e:
+            raise AssertionError(f"no strict JSON: {e}") from None
+
+    def strict_health(self):
+        """GET /ui/health as the apps read it: 200, and JSON with no NaN or Infinity."""
+        def strict(constant):
+            raise AssertionError(f"{constant} in the health answer")
+        asked = urllib.request.Request(self.base + "/ui/health?db=test-generation",
+                                       headers={"X-Fleet-Client": "founderizer-swift/1/test"})
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(asked, timeout=self.patience) as r:
+                status, raw = r.status, r.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                status, raw = e.code, e.read()
+        self.assertEqual(status, 200, raw[:300])
+        return json.loads(raw, parse_constant=strict)
+
+    def good_backup(self, at=None):
+        hub.kv_set("backup_at", hub.now() - 60 if at is None else at)
+        hub.kv_set("backup_bytes", 4096)
+        hub.kv_set("backup_sha256", "ab" * 32)
+
+    def test_a_kept_copy_that_the_apps_refuse_reads_as_no_copy(self):
+        """health's `backup` is an object or null, and both apps' validate() throw the whole reading away for a backup
+        whose time is no finite number above 0, whose size is no whole number from 1 to Int64's top or whose digest is
+        no 64 lowercase hex. Such a kept record (a restored or hand-edited database) raised on the page or reached it as
+        NaN; now it is no copy, with backup_missing in its own words. The bugs that it catches: float() or int() on
+        text; a NaN or Infinity in the JSON; a record that the apps refuse, which takes the whole screen down."""
+        bad = [("backup_at", v) for v in self.NO_TIME + ("0", "-5")] + \
+              [("backup_bytes", v) for v in ("abc", " ", "1.5", "nan", "0", "-1", str(2 ** 63))] + \
+              [("backup_sha256", v) for v in ("abc", "AB" * 32, "ab" * 31, None)]
+        for key, value in bad:
+            with self.subTest(key=key, value=value):
+                self.good_backup()
+                hub.kv_set(key, value)
+                view = self.strict_json(hub.health_view())
+                self.assertIsNone(view["backup"])
+                missing = [w for w in view["warnings"] if w["kind"] == "backup_missing"]
+                self.assertEqual([(w["detail"], w["fix"]) for w in missing], [(self.MISSING, None)])
+        self.good_backup()
+        hub.kv_set("backup_at", "nan")
+        self.assertIsNone(self.strict_health()["backup"])                       # the route, once
+        at = hub.now() - hub.BACKUP_WARN - 3600                                 # a good record still reads, and ages
+        self.good_backup(at)
+        view = hub.health_view()
+        self.assertIsNotNone(view["backup"])
+        self.assertEqual({k: view["backup"][k] for k in ("at", "bytes", "sha256")}, {"at": at, "bytes": 4096,
+                                                                                    "sha256": "ab" * 32})
+        self.assertAlmostEqual(view["backup"]["age"], hub.now() - at, delta=60)
+        old = [w for w in view["warnings"] if w["kind"] == "backup_old"]
+        self.assertEqual(len(old), 1)
+        self.assertTrue(old[0]["detail"].startswith("The last copy with the key to your servers is "), old[0])
+        self.assertTrue(old[0]["detail"].endswith(" old."), old[0])
+        self.assertEqual(old[0]["fix"], "Save a new copy on your own Mac.")
+
+    def test_a_makers_copy_with_no_time_keeps_its_line(self):
+        """`copies` holds each maker's newest confirmed copy; a kept "at" that is no finite number (text, or NaN or
+        Infinity, which json.loads reads) raised on the page or reached it as NaN. Now that copy keeps its line with no
+        time and no age, and backup_missing says what it said. The bugs that it catches: float() on text; a NaN or
+        Infinity in the JSON; a maker that drops out of `copies` and turns the words into "None saved yet."."""
+        for at in self.NO_TIME + (float("nan"), float("inf"), None, True, False):
+            with self.subTest(at=at):
+                hub.kv_set("backup_makers", json.dumps({"mac": {"at": at, "bytes": 10, "sha256": "cd" * 32,
+                                                                "keyed": False}}))
+                view = self.strict_json(hub.health_view())
+                self.assertEqual(view["copies"], {"mac": {"at": None, "age": None, "bytes": 10, "sha256": "cd" * 32,
+                                                          "keyed": False}})
+                missing = [w for w in view["warnings"] if w["kind"] == "backup_missing"]
+                self.assertEqual([(w["detail"], w["fix"]) for w in missing], [(self.BARE, None)])
+        self.assertEqual(self.strict_health()["copies"]["mac"]["at"], None)    # the route, once (at None)
+        hub.kv_set("backup_makers", json.dumps({"mac": {"at": hub.now() - 30, "bytes": 10, "sha256": "cd" * 32}}))
+        self.assertAlmostEqual(hub.health_view()["copies"]["mac"]["age"], 30, delta=30)
+
+    def test_a_confirm_replaces_a_kept_time_that_is_no_finite_number(self):
+        """A confirm compares the served copy's time with the kept ones (its maker's, and `backup_at`), and a kept time
+        that was text raised there, so no copy could be confirmed again; a NaN one was never replaced, so the page
+        kept a copy that the apps refuse. Now such a time is none, and the confirmed copy takes its place. Each case
+        calls copy_confirmed with a receipt as the route does; the route itself once. The bugs that it catches:
+        float() on text at either kept time; a NaN that no copy replaces."""
+        def kept(which, at):
+            hub.kv_set("backup_at", at if which != "maker" else "")
+            hub.kv_set("backup_bytes", 4096)
+            hub.kv_set("backup_sha256", "ab" * 32)
+            hub.kv_set("backup_makers", json.dumps({"older": {"at": at if which != "backup_at" else 1.0,
+                                                              "bytes": 4096, "sha256": "ab" * 32}}))
+        for n, (which, at) in enumerate((w, a) for w in ("backup_at", "maker", "both") for a in self.NO_TIME):
+            with self.subTest(which=which, at=at):
+                kept(which, at)
+                receipt = {"sha256": f"{n + 1:064x}", "bytes": 500 + n, "at": hub.now()}
+                self.assertEqual(hub.copy_confirmed(receipt, None, None)["sha256"], receipt["sha256"])
+                self.assertEqual(hub.kv_get("backup_at"), str(receipt["at"]))
+                view = self.strict_json(hub.health_view())
+                self.assertEqual(((view["backup"] or {}).get("sha256"), view["copies"]["older"]["sha256"]),
+                                 (receipt["sha256"], receipt["sha256"]))
+        kept("both", "abc")
+        copy = self.served()
+        code, result = self.confirm(*copy)                                      # the route, once
+        self.assertEqual((code, result.get("backup", {}).get("sha256")), (200, copy[0]), result)
+        self.assertEqual(self.strict_health()["backup"]["sha256"], copy[0])
+
+    def test_a_served_receipt_with_no_time_is_no_receipt(self):
+        """The receipts of the served copies (kv backup_served) carry the time that a confirm compares and keeps; one
+        with no finite number there (a restored or hand-edited database) raised in the confirm, or confirmed a copy
+        that the page could not show. Now it is no receipt, so the confirm answers 409, as for a copy that was not
+        served lately, and the receipts with a time stay. The bugs that it catches: a 500 for the confirm; a NaN or
+        text time that reaches `backup_at`."""
+        good = {"sha256": "ee" * 32, "bytes": 77, "at": hub.now() - 5}
+        for at in ("abc", "1799999990", None, True, float("nan"), float("inf"), [], {}):
+            with self.subTest(at=at):
+                bad = {"sha256": "dd" * 32, "bytes": 66, "at": at}
+                hub.kv_set("backup_served", json.dumps([good, bad]))
+                self.assertEqual(hub.served_copies(), [good])
+        hub.kv_set("backup_served", json.dumps([good, {"sha256": "dd" * 32, "bytes": 66, "at": "abc"}]))
+        code, result = self.confirm("dd" * 32, 66)                              # the route, once for each
+        self.assertEqual(code, 409, result)
+        self.assertIsNone(hub.kv_get("backup_at"))
+        self.assertEqual(self.confirm("ee" * 32, 77)[0], 200)
+        self.assertEqual(hub.kv_get("backup_at"), str(good["at"]))
+
+    def test_a_served_receipt_whose_time_is_too_large_for_a_float_is_no_receipt(self):
+        """A receipt's `at` that is a JSON whole number too large for a float (1 and 400 zeros) comes back from
+        json.loads as an int, and math.isfinite raised OverflowError on it: one such receipt took down every download
+        (copy_served reads the receipts first) and every confirm with a 500. Now it is no receipt, as one with no
+        finite time: the confirm answers 409, a download answers and drops it, and the good receipts stay. The bugs
+        that it catches: a 500 for the download or the confirm; such a receipt kept or reaching `backup_at`."""
+        good = {"sha256": "ee" * 32, "bytes": 77, "at": hub.now() - 5}
+        for at in (self.HUGE, -self.HUGE, 2 * 10 ** 308):
+            with self.subTest(at=str(at)[:12]):
+                hub.kv_set("backup_served", json.dumps([good, {"sha256": "dd" * 32, "bytes": 66, "at": at}]))
+                self.assertEqual(hub.served_copies(), [good])
+                hub.copy_served("cc" * 32, 55, hub.now())
+                self.assertEqual([r["sha256"] for r in json.loads(hub.kv_get("backup_served"))],
+                                 ["ee" * 32, "cc" * 32])
+        hub.kv_set("backup_served", json.dumps([good, {"sha256": "dd" * 32, "bytes": 66, "at": self.HUGE}]))
+        code, result = self.confirm("dd" * 32, 66)                              # the routes, once each
+        self.assertEqual(code, 409, result)
+        self.assertIsNone(hub.kv_get("backup_at"))
+        digest, size = self.served()
+        self.assertEqual([r["sha256"] for r in json.loads(hub.kv_get("backup_served"))], ["ee" * 32, digest])
+        self.assertEqual(self.confirm("ee" * 32, 77)[0], 200)
+        self.assertEqual(hub.kv_get("backup_at"), str(good["at"]))
+
+    def test_a_heartbeat_before_any_clock_says_nothing(self):
+        """tick_ok is the time of the timers' last complete pass. A kept value below the clock's range ("-inf", a huge
+        negative number) passed the old test and raised in owner_clock, which took the page down; one at or below 0
+        is no time that the hub wrote. Now each reads as no beat, as text already did, and a real late beat keeps its
+        warning in its words. The bugs that it catches: owner_clock reached with such a beat; NaN or Infinity in the
+        JSON; a good beat that no longer warns."""
+        hub.TEAM["hub"] = {"machine": "hub", "port": 8765}
+        for beat in self.NO_TIME + ("-1e12", "-1e300", "-5", "0", "-0"):
+            with self.subTest(beat=beat):
+                hub.kv_set("tick_ok", beat)
+                view = self.strict_json(hub.health_view())
+                self.assertNotIn("timers_stalled", [w["kind"] for w in view["warnings"]])
+        hub.kv_set("tick_ok", "-inf")
+        self.assertNotIn("timers_stalled", [w["kind"] for w in self.strict_health()["warnings"]])    # the route, once
+        late = hub.now() - 20 * 60
+        hub.kv_set("tick_ok", repr(late))
+        stalled = [(w["detail"], w["fix"]) for w in hub.health_view()["warnings"] if w["kind"] == "timers_stalled"]
+        self.assertEqual(stalled, [(f"Since {hub.owner_clock(late)}, no stuck task or session is restarted.",
+                                    "Restart the hub's server, and tell us if this comes back.")])
+
 
 if __name__ == "__main__":
     unittest.main()

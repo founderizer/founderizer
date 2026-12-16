@@ -4,7 +4,7 @@
 
 import contextlib, diagnostics, fcntl, functools, google, hashlib, ipaddress, json, lifecycle, os, platform, re
 import refusal_words, releases, secrets, shutil, sqlite3, threading, time, urllib.error, urllib.parse, urllib.request
-import uuid, zlib
+import math, uuid, zlib
 
 
 # ---------------------------------------------------------------- the door and server access (DevOps plan C4)
@@ -2584,13 +2584,17 @@ BACKUP_MAKERS = ("mac", "command", "phone")
 
 def served_copies():
     """The receipts of the copies served last, oldest first. A hub before this version kept one receipt as a dict, which
-    reads as one; a value that is neither reads as none."""
+    reads as one; a value that is neither reads as none, and so does a receipt whose `at` is no JSON number that is a
+    finite float (stored_time: text, a bool, NaN, Infinity, or a whole number too large for a float, which json.loads
+    gives as an int; a restored or hand-edited database): copy_confirmed compares it, and its confirm answers
+    "download it again"."""
     try:
         kept = json.loads(kv_get("backup_served") or "[]")
     except ValueError:
         return []
     kept = [kept] if isinstance(kept, dict) else kept
-    return [r for r in kept if isinstance(r, dict)] if isinstance(kept, list) else []
+    return [r for r in kept if isinstance(r, dict) and isinstance(r.get("at"), (int, float)) and
+            stored_time(r["at"]) is not None] if isinstance(kept, list) else []
 
 
 def copy_served(digest, size, at):
@@ -2614,22 +2618,26 @@ def copy_confirmed(receipt, keyed, maker):
 
     A time ahead of the hub's clock (a clock that was put right, a server that booted before its time sync) is moved
     past as well: else no later copy would replace it, and "Your copy is old" could not come until the clock reached it.
-    The writes commit together, so a hub that stops between them leaves no `backup_at` without its size."""
+    The writes commit together, so a hub that stops between them leaves no `backup_at` without its size.
+
+    A kept time that is no finite number (stored_time: a restored or hand-edited database) is no time, so the confirmed
+    copy replaces it."""
     t0 = now()
     copy = {"at": receipt["at"], "bytes": receipt["bytes"], "sha256": receipt["sha256"]}
     makers = copy_makers()
     one = makers.get(maker or "older")
-    newer = not one or copy["at"] >= float(one.get("at") or 0) or float(one.get("at") or 0) > t0
+    one_at = stored_time(one.get("at")) if one else None
+    newer = one_at is None or copy["at"] >= one_at or one_at > t0
     if newer:
         makers[maker or "older"] = dict(copy, keyed=keyed)
     counts = keyed is True or (keyed is None and not kv_get("backup_mac_contract"))
-    kept_at = float(kv_get("backup_at") or 0)
+    kept_at = stored_time(kv_get("backup_at"))
     with transaction():
         if maker == "mac" and keyed is not None:
             kv_set_rows("backup_mac_contract", "1")
         if newer:
             kv_set_rows("backup_makers", json.dumps(makers, sort_keys=True))
-        if counts and (copy["at"] >= kept_at or kept_at > t0):
+        if counts and (kept_at is None or copy["at"] >= kept_at or kept_at > t0):
             kv_set_rows("backup_at", copy["at"])
             kv_set_rows("backup_bytes", copy["bytes"])
             kv_set_rows("backup_sha256", copy["sha256"])
@@ -4251,6 +4259,42 @@ def integrity_read():
         return [str(r[0]) for r in DB.execute("PRAGMA quick_check").fetchall()]
 
 
+def stored_time(raw):
+    """A time that the hub keeps in kv (text, as kv_set writes it) or in a JSON record as a float, or None for none: no
+    row, "", a bool, and a value that is no finite number ("abc", "nan", "inf", "1e999", a whole number too large for
+    a float, a value of a restored or hand-edited database), so a bad stamp reads as no stamp and raises nowhere."""
+    if isinstance(raw, bool):
+        return None
+    try:
+        at = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return at if math.isfinite(at) else None
+
+
+def stored_count(raw):
+    """A count that the hub keeps in kv (text, as kv_set writes it) as an int, or None for none: no row, "", and a value
+    that is no whole number ("abc", "1.5", "nan", a value of a restored or hand-edited database). stored_time's twin."""
+    if isinstance(raw, (bool, float)):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def stored_backup(t0):
+    """health's `backup`: the newest confirmed copy with the fleet's access key (copy_confirmed's kv `backup_at`,
+    `backup_bytes`, `backup_sha256`) with its `age`, or None for none. A record that both apps refuse (FleetHealth's
+    validate, in Swift and in C#: a time that is no finite number above 0, a size that is no whole number from 1 to
+    Int64's top, a digest that is no 64 lowercase hex) is no copy as well, so the page answers, with `backup_missing`."""
+    at, size, digest = stored_time(kv_get("backup_at")), stored_count(kv_get("backup_bytes")), kv_get("backup_sha256")
+    if at is None or at <= 0 or size is None or not 0 < size < 2 ** 63 or \
+            not (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+        return None
+    return {"at": at, "bytes": size, "sha256": digest, "age": t0 - at}
+
+
 def integrity_check(t0):
     """A quick SQLite integrity check every six hours, from the hub tick. Runs PRAGMA quick_check on a fresh
     read-only connection outside LOCK (integrity_read), so writers do not wait and SQLite's FTS5 check never reads
@@ -4259,11 +4303,11 @@ def integrity_check(t0):
     backward after a failure runs once and records the new stamp without looping. A check that raises stores nothing
     (the result and the stamp of the last check that ended stay), and this process tries DB again only
     INTEGRITY_EVERY after it, whatever the stored stamp is (a stored failure, a stamp in the future or an old one), so
-    a check that keeps raising never runs at each tick; a new process tries at once. tick runs it outside a slice of
-    LOCK (step `free`)."""
+    a check that keeps raising never runs at each tick; a new process tries at once. A stored stamp that is no finite
+    number (stored_time) is no stamp: the check runs once and stores a good one. tick runs it outside a slice of LOCK
+    (step `free`)."""
     db = DB
-    raw_at = kv_get("integrity_at")
-    last_at = None if raw_at in (None, "") else float(raw_at)
+    last_at = stored_time(kv_get("integrity_at"))
     checked, raised_at = INTEGRITY_CHECKED[0] is db, INTEGRITY_CHECKED[1]
     recheck = not checked and kv_get("integrity") not in (None, "ok")
     if not recheck and last_at is not None and 0 <= t0 - last_at < INTEGRITY_EVERY:
@@ -4372,11 +4416,13 @@ def health_view(kinds_seen=None):
     # `backup` is the newest copy that carries the fleet's access key (copy_confirmed), and only it answers the two
     # warnings (G7 H4, the audit's finding 1): a copy of the records alone cannot give a new Mac its servers back.
     # `copies` is the newest confirmed copy of each maker, with or without the key.
-    backup = None
-    if kv_get("backup_at"):
-        backup = {"at": float(kv_get("backup_at")), "bytes": int(kv_get("backup_bytes")), "sha256": kv_get("backup_sha256")}
-        backup["age"] = t0 - backup["at"]
-    copies = {maker: dict(one, age=t0 - float(one.get("at") or 0)) for maker, one in copy_makers().items()}
+    # A stored time that is no finite number is no time (stored_time): a maker's copy keeps its line with `at` and
+    # `age` None, and a `backup` that the apps would refuse is none (stored_backup).
+    backup = stored_backup(t0)
+    copies = {}
+    for maker, one in copy_makers().items():
+        at = stored_time(one.get("at"))
+        copies[maker] = dict(one, at=at, age=None if at is None else t0 - at)
     if backups_enabled() and not backup:
         # the title: No copy of your fleet; the button: Save a copy
         warn("backup_missing", "Your copies hold your records, but none holds the key to your servers." if copies
@@ -4384,7 +4430,7 @@ def health_view(kinds_seen=None):
     elif backups_enabled() and backup["age"] > BACKUP_WARN:
         warn("backup_old", f"The last copy with the key to your servers is {span(backup['age'])} old.",
              "Save a new copy on your own Mac.")
-    integrity = {"result": kv_get("integrity"), "at": float(kv_get("integrity_at")) if kv_get("integrity_at") else None}
+    integrity = {"result": kv_get("integrity"), "at": stored_time(kv_get("integrity_at"))}
     if integrity["result"] not in (None, "ok"):
         warn("integrity", "The database check found: " + integrity["result"],
              "Tell us. Nothing on your side repairs these records, and a copy of records that fail this check is "
@@ -4398,11 +4444,8 @@ def health_view(kinds_seen=None):
     # without this line the fleet looks well on every screen and nothing is nudged, restarted or reported. The key
     # is written at the hub's start and then at the end of each complete pass, so this reads as a question only
     # when a pass is genuinely overdue, and a hub with no timers thread at all (every test) is asked nothing.
-    try:
-        beat = float(kv_get("tick_ok"))
-    except (TypeError, ValueError):
-        beat = None
-    if beat and t0 - beat > TICK_WARN:
+    beat = stored_time(kv_get("tick_ok"))      # a beat that is no finite number above 0 is none: owner_clock raises
+    if beat is not None and beat > 0 and t0 - beat > TICK_WARN:
         # In his words (T-37): since when, and what it costs him. A restart of the hub's server frees a pass that is
         # stuck (its page, which the button opens, has Restart); a pass that fails on a record fails again after it,
         # and the hub's own log (journalctl --user -u fleet-hub) holds the error for whoever he tells.

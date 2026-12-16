@@ -19,6 +19,7 @@ import sqlite3
 import threading
 import time
 import unittest
+import urllib.request
 import uuid
 from unittest.mock import patch
 
@@ -654,6 +655,69 @@ class Reads(test_ui_api.OwnerAPI):
             self.assertEqual(float(hub.kv_get("integrity_at")), t0)
             hub.integrity_check(t0 + 5)
             self.assertEqual(len(calls), 5)
+
+    # Stored stamps that are no finite number: a restored or hand-edited database, or a write of another version.
+    BAD_STAMPS = ("abc", " ", "1.0.0", "12:00", "nan", "NaN", "inf", "-inf", "1e999", "-1e999")
+
+    def test_a_stored_stamp_that_is_no_finite_number_is_no_stamp(self):
+        """integrity_check reads a stamp that is no finite number as no stamp: it raises nothing, runs the check once
+        and stores a good stamp, so the next pass inside INTEGRITY_EVERY reads nothing. With a stored "ok", in a
+        process that checked DB already and in one that did not."""
+        self.addCleanup(hub.INTEGRITY_CHECKED.__setitem__, slice(None), [None, None])
+        t0 = 1_800_000_000.0
+        calls = []
+
+        def fake_read():
+            calls.append(True)
+            return ["ok"]
+
+        for bad in self.BAD_STAMPS:
+            for checked in (hub.DB, None):
+                with self.subTest(stamp=bad, checked=checked is not None):
+                    calls.clear()
+                    hub.INTEGRITY_CHECKED[:] = [checked, None]
+                    hub.kv_set("integrity", "ok")
+                    hub.kv_set("integrity_at", bad)
+                    with patch.object(hub, "integrity_read", side_effect=fake_read):
+                        hub.integrity_check(t0)
+                        self.assertEqual(len(calls), 1)
+                        self.assertEqual(hub.kv_get("integrity_at"), str(t0))
+                        self.assertEqual(hub.kv_get("integrity"), "ok")
+                        hub.integrity_check(t0 + 5)
+                        self.assertEqual(len(calls), 1)
+
+    def test_the_health_page_reads_a_stamp_that_is_no_finite_number_as_none(self):
+        """health_view and GET /ui/health answer with the check's result and no time for a stamp that is no finite
+        number: no exception, and no NaN or Infinity in the JSON, which the apps cannot read. The warning of a stored
+        failure keeps its words."""
+        def strict(constant):
+            raise AssertionError(f"{constant} in the health answer")
+
+        for bad in self.BAD_STAMPS:
+            for result in ("ok", "row 3 missing from index"):
+                with self.subTest(stamp=bad, result=result):
+                    hub.kv_set("integrity", result)
+                    hub.kv_set("integrity_at", bad)
+                    view = hub.health_view()
+                    self.assertEqual(view["hub"]["integrity"], {"result": result, "at": None})
+                    warned = [w for w in view["warnings"] if w["kind"] == "integrity"]
+                    if result == "ok":
+                        self.assertEqual(warned, [])
+                    else:
+                        self.assertEqual(len(warned), 1)
+                        self.assertEqual((warned[0]["detail"], warned[0]["fix"]),
+                                         ("The database check found: row 3 missing from index",
+                                          "Tell us. Nothing on your side repairs these records, and a copy of records "
+                                          "that fail this check is refused by a restore."))
+                    asked = urllib.request.Request(self.base + "/ui/health?db=test-generation",
+                                                   headers={"X-Fleet-Client": "founderizer-swift/1/test"})
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    with opener.open(asked, timeout=self.patience) as answer:     # as OwnerAPI.request, strict JSON
+                        self.assertEqual(answer.status, 200)
+                        body = json.loads(answer.read(), parse_constant=strict)
+                    self.assertEqual(body["hub"]["integrity"], {"result": result, "at": None})
+        hub.kv_set("integrity_at", "1799999990.5")              # a good stamp still reads as its time
+        self.assertEqual(hub.health_view()["hub"]["integrity"]["at"], 1799999990.5)
 
 
 # ---------------------------------------------------------------- the timers' pass

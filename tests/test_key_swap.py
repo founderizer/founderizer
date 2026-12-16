@@ -12,7 +12,9 @@ What no test here proves is in test_key_swap_e2e.py (the two OS users, the kerne
 first server (the units under systemd)."""
 import base64
 import contextlib
+import errno
 import hashlib
+import http.client
 import http.server
 import io
 import json
@@ -31,6 +33,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import uuid
 from unittest.mock import patch
 
@@ -66,6 +69,7 @@ def load_tests(loader, _tests, _pattern):
     suite.addTests(Delivery(name) for name in Delivery.__dict__ if name.startswith("test_"))
     suite.addTests(Fact(name) for name in Fact.__dict__ if name.startswith("test_"))
     suite.addTests(Wish(name) for name in Wish.__dict__ if name.startswith("test_"))
+    suite.addTests(loader.loadTestsFromTestCase(WishPressReset))
     suite.addTests(ChecksWait(name) for name in ChecksWait.__dict__ if name.startswith("test_"))
     suite.addTests(AnswerLines(name) for name in AnswerLines.__dict__ if name.startswith("test_"))
     return suite
@@ -3208,6 +3212,17 @@ class Wish(Fact):
     def press(self, nid, **body):
         return self.request(f"/ui/needs/{nid}", dict({"request_id": str(uuid.uuid4()), "db": "test-generation"}, **body))
 
+    @contextlib.contextmanager
+    def named_reset(self, press):
+        """A request that fails with an OSError (a reset while the answer is read, or urllib's URLError for a reset while
+        the request is sent) fails as an AssertionError that names the press, chained to the error. The queue excuses a
+        failure that main has with the same last exception line, and such an error has one line at every request of a
+        test, so a failure at one press could be excused by a failure at another (I-274)."""
+        try:
+            yield
+        except OSError as e:
+            raise AssertionError(f"the request failed at the press of {press}") from e
+
     def row(self, name="box"):
         return next(r for r in hub.servers_view()["servers"] if r["name"] == name)
 
@@ -3345,8 +3360,9 @@ class Wish(Fact):
                 raise hub.KitFault(502, "the write failed: fatal: unable to access the repository")
             return real_move(bare, branch, commit, old)
         with patch.object(hub, "kit_ref_move", push):
-            code, receipt = self.press(need["id"], choice=0)               # the owner presses Switch it on
-            self.assertEqual(code, 200, receipt)
+            with self.named_reset("Switch it on"):
+                code, receipt = self.press(need["id"], choice=0)           # the owner presses Switch it on
+            self.assertEqual(code, 200, f"Switch it on: {receipt}")
             self.assertEqual((len(failed), self.committed()["servers"]["box"].get("key_swap_wish")), (1, None))
             self.assertIsNotNone(hub.kv_get(hub.KEY_SWAP_ANSWERED + "box"))   # the fault keeps his press
             self.assertFalse(hub.key_swap_ask("box"))                      # and no second card asks him again
@@ -3358,14 +3374,20 @@ class Wish(Fact):
         self.assertIsNone(hub.kv_get(hub.KEY_SWAP_ANSWERED + "nowhere"))
         self.assertEqual(hub.q1("SELECT answer FROM needs WHERE id=?", (need["id"],))["answer"], "Switch it on")
         self.wish("box", "rule")
-        for answer, wish in (({"answer": "Ask me again next week"}, None), ({"choice": 1}, "off")):
+        for answer, wish, name in (({"answer": "Ask me again next week"}, None, "the answer in words"),
+                                   ({"choice": 1}, "off", "Leave it off")):
+            pressed = False
             with self.subTest(answer=answer):
                 hub.kv_set(hub.KEY_SWAP_ASKED + "box", None)
                 said, error = self.raise_item()
                 self.assertFalse(error, said)
                 nid = hub.q1("SELECT MAX(id) n FROM needs")["n"]
-                self.assertEqual(self.press(nid, **answer)[0], 200)
+                with self.named_reset(name):
+                    self.assertEqual(self.press(nid, **answer)[0], 200, name)
+                pressed = True
                 self.assertEqual(self.committed()["servers"]["box"].get("key_swap_wish"), wish)   # words set none
+            if not pressed:     # the subTest holds the failure before or at the press, and each step below needs it
+                return
         hub.kv_set(hub.KEY_SWAP_ANSWERED + "box", json.dumps({"wish": "on", "need": nid, "at": 1}))   # a kept press
         failed.clear()
         with patch.object(hub, "kit_ref_move", push):                      # his newer word, another way, fails too
@@ -3385,6 +3407,526 @@ class Wish(Fact):
         self.assertEqual([hub.kv_get(prefix + "box") for prefix in hub.KEY_SWAP_KV], [None] * 3)
         self.assertEqual([hub.kv_get(prefix + "box-two") for prefix in hub.KEY_SWAP_KV], ['{"at": 1}'] * 3)
         self.assertEqual([r["key_swap_server"] for r in hub.q("SELECT key_swap_server FROM needs")], ["box-two"])
+
+
+class WishPressReset(unittest.TestCase):
+    """A press of Wish's test of the item whose connection resets (ConnectionResetError, as in the queue's runs 1101,
+    1105 and 1109 of 14 December 2026): that test ends at the press and runs on to no later step that needs it (the
+    200 != 502 of run 1109, where the press of "off" never came). It fails with an AssertionError that names the
+    press, chained to the reset, so that the last exception line of a reset differs for each press. A reset while the
+    request is sent (urllib's URLError) and a press that answers 500 are named the same way."""
+    NAME = "test_the_item_has_the_hubs_title_answers_and_details_and_a_press_is_the_owners_wish"
+    PRESSES = (("Switch it on", lambda body: body.get("choice") == 0, False),
+               ("the answer in words", lambda body: "answer" in body, True),
+               ("Leave it off", lambda body: body.get("choice") == 1, True))
+    BODIES = {"Switch it on": {"choice": 0}, "the answer in words": {"answer": "Ask me again next week"},
+              "Leave it off": {"choice": 1}}                                    # the bodies of Wish's presses
+    TRIES = 3       # runs of Wish's test for one press, when a reset stops each before that press
+    RESETS = (f"ConnectionResetError: [Errno {errno.ECONNRESET}] Connection reset by peer",
+              f"urllib.error.URLError: <urlopen error [Errno {errno.ECONNRESET}] Connection reset by peer>")
+
+    class Kept(unittest.TestResult):
+        """A result that keeps each problem's exception itself (raised), and each OSError that a request of the test
+        raised before the press of reset, when the test's server accepted no connection from that request's start to
+        the run's end (resets, which run_once fills)."""
+        def __init__(self):
+            super().__init__()
+            self.raised, self.resets = [], []
+
+        def addError(self, test, err):
+            super().addError(test, err)
+            self.raised.append(err[1])
+
+        def addFailure(self, test, err):
+            super().addFailure(test, err)
+            self.raised.append(err[1])
+
+        def addSubTest(self, test, subtest, err):
+            super().addSubTest(test, subtest, err)
+            if err is not None:
+                self.raised.append(err[1])
+
+    class StandIn(Wish):
+        """Wish's test with no hub, no files and no connection: its body is steps(case), with Wish's own press and
+        named_reset. Its request reaches nothing: only run_once's reads answers it. Its server is a Desk, or None when
+        what it accepts is not known (known=False)."""
+        setUp = tearDown = lambda case: None
+
+        def __init__(self, steps, known=True):
+            super().__init__("test_stand_in")
+            self.steps, self.server = steps, WishPressReset.Desk() if known else None
+
+        def request(self, *args, **kwargs):
+            raise AssertionError("the stand-in reaches no hub")
+
+        def test_stand_in(self):
+            self.steps(self)
+
+    class Tee(io.StringIO):
+        """A stderr that keeps what it is given, and gives it on to the stream that was the stderr before (on)."""
+        def __init__(self, on):
+            super().__init__()
+            self.on = on
+
+        def write(self, text):
+            if self.on is not None:
+                self.on.write(text)
+                self.on.flush()
+            return super().write(text)
+
+    def run_reset(self, reset, fault=None, reads=None):
+        """run_once, made again only when a reset of the host stopped Wish's test before it came to the press of reset
+        (T-10202: at its first reading of the server) and the test's server accepted no connection after that request
+        began, at whatever point of the request the reset came (I-289). Each such run's trace is printed, and after
+        TRIES of them this test fails. A run that came to that press, or whose server accepted a connection or cannot
+        tell, is never made again, so such a reset still fails (T-10337)."""
+        for run in range(1, self.TRIES + 1):
+            result, presses = self.run_once(reset, fault, reads)
+            trace = self.reset_before_press(reset, result, presses)
+            if trace is None:
+                return result, presses
+            print(f"\nWishPressReset: run {run} of {self.TRIES} of Wish's test reset before the press:\n{trace}",
+                  file=sys.stderr)
+        self.fail(f"each of {self.TRIES} runs of Wish's test reset before the press; the last:\n{trace}")
+
+    @staticmethod
+    def is_reset(error):
+        """A reset of the connection: ConnectionResetError, or urllib's URLError for one while the request is sent."""
+        return isinstance(error, ConnectionResetError) or (
+            isinstance(error, urllib.error.URLError) and isinstance(error.reason, ConnectionResetError))
+
+    def reset_before_press(self, reset, result, presses):
+        """The trace of a run that made no press of reset and failed once, with the very reset that a request of the
+        test raised before that press and the server never took (result.resets), as it was raised; otherwise None. No
+        words of a trace are read: a failure chained to a reset, a reset that no request raised, or one of a request
+        that the server may have taken, is no reset before the press, and fails."""
+        problems = result.errors + result.failures
+        if any(reset(body) for body in presses) or len(problems) != 1 or len(result.raised) != 1:
+            return None
+        error = result.raised[0]
+        if not self.is_reset(error) or not any(error is kept for kept in result.resets):
+            return None
+        return problems[0][1]
+
+    def case(self):
+        """The test that run_once runs: Wish's test of the item."""
+        return Wish(self.NAME)
+
+    def run_once(self, reset, fault=None, reads=None):
+        """The test of case(), run whole, with each press for which reset(body) is true given to fault(real press, case,
+        nid, body) (by default: reset before it reaches the hub), and each request before that press given to
+        reads(real request, case, *args), when reads is given. Each OSError that such a request raised is kept, as it
+        was raised, in the result's resets only when the case's server (its get_request, the accept of socketserver)
+        accepted no connection from that request's start to the run's end, when the server is shut down: one that it
+        accepted, or a case whose server's accepts cannot be seen, may have had its request taken, and is not kept
+        (T-10337, I-289). Gives its result and the bodies of every press that it made."""
+        case = self.case()
+        kind, presses, result = type(case), [], self.Kept()
+        real_press, real_request = kind.press, kind.request
+        taken, sent, hooked, hooks = [], [], [], contextlib.ExitStack()
+
+        def seen(server):
+            """True when server's accepts are noted in taken from now on: its get_request is wrapped, once."""
+            accept = getattr(server, "get_request", None)
+            if not callable(accept):
+                return False
+            if not any(server is one for one in hooked):
+                def get_request(*args, **kwargs):
+                    got = accept(*args, **kwargs)
+                    taken.append(got)                   # only an accept that returned: the server has the connection
+                    return got
+                hooked.append(server)
+                hooks.enter_context(patch.object(server, "get_request", get_request))
+            return True
+
+        def press(case, nid, **body):
+            presses.append(body)
+            if reset(body):
+                if fault:
+                    return fault(real_press, case, nid, body)
+                raise ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+            return real_press(case, nid, **body)
+
+        def request(case, *args, **kwargs):
+            before = not any(reset(body) for body in presses)
+            mark = len(taken) if seen(getattr(case, "server", None)) else None     # None: not known
+            try:
+                if reads and before:
+                    return reads(real_request, case, *args, **kwargs)
+                return real_request(case, *args, **kwargs)
+            except OSError as e:
+                if before:
+                    sent.append((e, mark))
+                raise
+        with hooks, patch.object(kind, "press", press), patch.object(kind, "request", request):
+            case.run(result)                            # its tearDown shuts the server down: it accepts no more
+        result.resets.extend(e for e, mark in sent if mark is not None and len(taken) == mark)
+        return result, presses
+
+    def check_ends(self, reset, looped, result, presses):
+        """The run failed once, at the press of reset, and made no press after it. Gives that failure's trace. A check
+        here that fails gives the run's traces whole (I-274), also for a failure outside the loop, whose case is the
+        test itself and has no params."""
+        traces = "\n".join(f"{case}:\n{trace}" for case, trace in result.errors + result.failures)
+        self.assertEqual(result.errors, [], traces)     # no step after the press errs in its place
+        self.assertEqual(len(result.failures), 1, traces)
+        case, trace = result.failures[0]
+        if looped:                                                  # the failure is that press's subTest
+            self.assertIn("answer", getattr(case, "params", {}), f"{case}:\n{trace}")
+            self.assertTrue(reset(case.params["answer"]), f"{case}:\n{trace}")
+        else:
+            self.assertIsInstance(case, Wish, trace)                # the press before the loop: the test's
+        self.assertTrue(presses and reset(presses[-1]), f"{presses}\n{trace}")    # and no press came after it
+        return trace
+
+    def test_a_press_that_resets_ends_the_test_with_a_failure_that_names_the_press(self):
+        for name, reset, looped in self.PRESSES:
+            with self.subTest(press=name):
+                trace = self.check_ends(reset, looped, *self.run_reset(reset))
+                self.assertIn(f"ConnectionResetError: [Errno {errno.ECONNRESET}] Connection reset by peer", trace)
+                self.assertIn("The above exception was the direct cause of the following exception:", trace)
+                self.assertEqual(trace.rstrip("\n").splitlines()[-1],
+                                 f"AssertionError: the request failed at the press of {name}")
+
+    def test_a_press_whose_request_resets_while_it_is_sent_fails_with_the_name_of_the_press(self):
+        """The real request of the press, whose first send() on its socket resets: urllib wraps that reset in a
+        URLError, which is no ConnectionResetError."""
+        def sent_reset(real, case, nid, body):
+            caller, send = threading.get_ident(), http.client.HTTPConnection.send
+
+            def reset_send(conn, data):
+                if threading.get_ident() == caller:     # the press's own request, not one that the hub makes
+                    raise ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+                return send(conn, data)
+            with patch.object(http.client.HTTPConnection, "send", reset_send):
+                return real(case, nid, **body)
+        for name, reset, looped in self.PRESSES:
+            with self.subTest(press=name):
+                trace = self.check_ends(reset, looped, *self.run_reset(reset, sent_reset))
+                self.assertIn(f"urllib.error.URLError: <urlopen error [Errno {errno.ECONNRESET}] Connection reset by "
+                              "peer>", trace)
+                self.assertIn("The above exception was the direct cause of the following exception:", trace)
+                self.assertEqual(trace.rstrip("\n").splitlines()[-1],
+                                 f"AssertionError: the request failed at the press of {name}")
+
+    def test_a_press_that_answers_500_fails_with_a_line_of_its_own(self):
+        lines = {}
+        for name, reset, looped in self.PRESSES:
+            with self.subTest(press=name):
+                trace = self.check_ends(reset, looped, *self.run_reset(reset, lambda *_: (500, {"error": "x"})))
+                lines[name] = trace.rstrip("\n").splitlines()[-1]
+                self.assertTrue(lines[name].startswith(f"AssertionError: 500 != 200 : {name}"), lines[name])
+                if looped:
+                    self.assertEqual(lines[name], f"AssertionError: 500 != 200 : {name}")
+        self.assertEqual(len(set(lines.values())), len(self.PRESSES), lines)    # no press shares another's line
+
+    def runs(self, reads, reset, fault=None, tee=True):
+        """run_reset with each request before the press of reset given to reads(real request, case, number of its
+        call, *args), its stderr kept: gives what it gave (or the AssertionError that it raised), what each of its runs
+        gave, and the stderr. With tee, the stderr goes on to the test's own stderr too, so that the trace of a real
+        reset that was made again is never lost; a stand-in (tee=False) keeps its made-up traces to itself."""
+        calls, made, once = [], [], self.run_once
+
+        def counted(real, case, *args, **kwargs):
+            calls.append(None)
+            return reads(real, case, len(calls), *args, **kwargs)
+
+        def run_once(*args):
+            made.append(once(*args))
+            return made[-1]
+        err = self.Tee(sys.stderr if tee else None)
+        with patch.object(self, "run_once", run_once), contextlib.redirect_stderr(err):
+            try:
+                gave = self.run_reset(reset, fault, counted)
+            except AssertionError as e:
+                gave = e
+        return gave, made, err.getvalue()
+
+    def made_again_only_after_a_reset_before_the_press(self, reset, made, err):
+        """Each run but the last failed once, with a reset that its own request raised before the press of reset, and
+        was printed. (The host can reset a connection of any run by itself, so the number of runs is not fixed.)"""
+        self.assertLessEqual(len(made), self.TRIES)
+        for result, presses in made[:-1]:
+            problems = result.errors + result.failures
+            self.assertEqual([body for body in presses if reset(body)], [], presses)
+            self.assertEqual((len(problems), len(result.raised)), (1, 1), problems)
+            self.assertTrue(self.is_reset(result.raised[0]), problems)
+            self.assertTrue(any(result.raised[0] is kept for kept in result.resets), problems)
+        self.assertEqual(err.count("of Wish's test reset before the press:"), len(made) - 1, err)
+
+    def made_once(self, gave, made, err):
+        """One run, not made again and not printed: gives its result."""
+        self.assertNotIsInstance(gave, AssertionError, err)
+        self.assertEqual((len(made), err.count("of Wish's test reset before the press")), (1, 0), err)
+        return gave[0]
+
+    def test_a_reset_before_the_press_makes_the_run_again_and_is_printed(self):
+        """Wish's test is a stand-in here, with no hub and no connection, so no reset of the host can use up the tries
+        (T-10276: three real resets and this one used up 4). Its first run resets at its first reading of the server,
+        in run_once's request; its second makes the press, which resets through Wish's own press and named_reset, as
+        the real test's press does. Its made-up traces stay out of the test's own stderr."""
+        def first_resets(real, case, n, *args, **kwargs):
+            self.assertEqual(n, 1, "the stand-in reads the server once")
+            raise ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+
+        for name, reset, looped in self.PRESSES:
+            body, made_cases = self.BODIES[name], []
+
+            def steps(case):
+                made_cases.append(case)
+                if len(made_cases) == 1:
+                    case.request("/ui/servers/box/key-swap-reading", {})      # first_resets resets it
+                with case.subTest(answer=body) if looped else contextlib.nullcontext():
+                    with case.named_reset(name):
+                        case.press(1, **body)                                 # run_once's press resets it
+            outer = io.StringIO()
+            with self.subTest(press=name), patch.object(self, "case", lambda: self.StandIn(steps)), \
+                    contextlib.redirect_stderr(outer):
+                gave, made, err = self.runs(first_resets, reset, tee=False)
+                self.assertNotIsInstance(gave, AssertionError, err)          # it came to the press
+                self.assertEqual(len(made), 2, err)
+                self.made_again_only_after_a_reset_before_the_press(reset, made, err)
+                self.assertIn("in first_resets", (made[0][0].errors + made[0][0].failures)[0][1])
+                self.assertIn(f"run 1 of {self.TRIES} of Wish's test reset before the press", err)
+                self.assertIn("in first_resets", err)                         # printed with its trace
+                self.assertEqual(outer.getvalue(), "")                       # and only to its own stderr
+                trace = self.check_ends(reset, looped, *gave)
+                self.assertEqual(trace.rstrip("\n").splitlines()[-1],
+                                 f"AssertionError: the request failed at the press of {name}")
+
+    class Desk:
+        """A stand-in's server, with no socket: get_request is its accept, as socketserver's, which a step calls when
+        the server takes a connection. It takes none by itself."""
+        def get_request(self):
+            return None, ("127.0.0.1", 0)
+
+    class Wire(io.RawIOBase):
+        """A stand-in socket with no peer: it takes the whole request (took), gives the answer's first bytes (head),
+        and then resets; with no head (None), it resets while the request is sent."""
+        def __init__(self, head):
+            super().__init__()
+            self.took, self.head = [], head
+
+        def sendall(self, data):
+            if self.head is None:
+                raise ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+            self.took.append(bytes(data))
+
+        def makefile(self, mode):
+            return io.BufferedReader(self)
+
+        def close(self):        # as a real socket's close, which leaves the reader of its makefile open
+            pass
+
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            if not self.head:
+                raise ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+            n = min(len(buffer), len(self.head))
+            buffer[:n], self.head = self.head[:n], self.head[n:]
+            return n
+
+    ANSWER = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n"
+    POINTS = {"the request": None, "the status line": b"", "the body": ANSWER}  # where the client sees the reset
+
+    def wired(self, head, wires, takes):
+        """A first reading of the server through a real http.client connection on a Wire(head), kept in wires, after
+        the server accepts its connection (takes) or not. A second run's reading answers at once."""
+        def read(real, case, n, path="/ui/state", body=None, *args, **kwargs):
+            if n > 1:
+                return 200, {}                                      # a second run reads it whole
+            if takes:
+                case.server.get_request()                           # the server has the connection
+            wires.append(self.Wire(head))
+            conn = http.client.HTTPConnection("stand-in.invalid")
+            conn.sock = wires[-1]
+            try:
+                conn.request("POST", path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+                with conn.getresponse() as response:
+                    return response.status, json.load(response)
+            finally:
+                conn.close()
+        return read
+
+    @staticmethod
+    def first_read_then_press(case):
+        case.request("/ui/servers/box/key-swap-reading", {"swaps": False})
+        with case.named_reset("Switch it on"):
+            case.press(1, choice=0)
+
+    def failed_at_once(self, at, wires, gave, made, err):
+        """One run, not made again: it failed with the reset of its one Wire at at, itself and with its trace."""
+        result, presses = self.made_once(gave, made, err), gave[1]
+        self.assertEqual(len(wires), 1, err)
+        if at != "the request":
+            self.assertTrue(wires[0].took[0].startswith(b"POST /ui/servers/box/key-swap-reading "), wires[0].took)
+            self.assertIn(b'{"swaps": false}', b"".join(wires[0].took))             # sent whole
+        self.assertEqual((len(result.errors), len(result.failures), presses, result.resets), (1, 0, [], []))
+        self.assertIsInstance(result.raised[0], ConnectionResetError)
+        self.assertIn("in sendall" if at == "the request" else "in readinto", result.errors[0][1])
+        self.assertEqual(result.errors[0][1].rstrip("\n").splitlines()[-1], self.RESETS[0])
+
+    def test_a_reset_of_a_request_that_the_server_accepted_is_not_made_again(self):
+        """Ezra's case (T-10337): the server accepted the connection, so the hub may have taken the request and done
+        it (a write). Wherever the reset comes, while the request is sent or while the answer is read, that run fails
+        at once, with that reset, though a second run would come to the press."""
+        for at, head in self.POINTS.items():
+            wires = []
+            with self.subTest(reset_at=at), \
+                    patch.object(self, "case", lambda: self.StandIn(self.first_read_then_press)):
+                gave, made, err = self.runs(self.wired(head, wires, True), self.PRESSES[0][1], tee=False)
+                self.failed_at_once(at, wires, gave, made, err)
+
+    def test_a_reset_while_the_answer_is_read_of_a_request_that_the_server_never_accepted_is_made_again(self):
+        """Milo's finding (T-10345): on an agent host the egress gate sits between the client and the server, so a
+        connection that the server never accepted resets while the answer is read. That run is made again, and its
+        second run comes to the press."""
+        name, reset, looped = self.PRESSES[0]
+        for at in ("the status line", "the body"):
+            wires = []
+            with self.subTest(reset_at=at), \
+                    patch.object(self, "case", lambda: self.StandIn(self.first_read_then_press)):
+                gave, made, err = self.runs(self.wired(self.POINTS[at], wires, False), reset, tee=False)
+                self.assertNotIsInstance(gave, AssertionError, err)
+                self.assertEqual((len(made), len(wires)), (2, 1), err)
+                self.made_again_only_after_a_reset_before_the_press(reset, made, err)
+                self.assertIn("in readinto", (made[0][0].errors + made[0][0].failures)[0][1])
+                self.assertIn("in readinto", err)                               # printed with its trace
+                trace = self.check_ends(reset, looped, *gave)
+                self.assertEqual(trace.rstrip("\n").splitlines()[-1],
+                                 f"AssertionError: the request failed at the press of {name}")
+
+    def test_a_reset_of_a_request_whose_acceptance_is_not_known_is_not_made_again(self):
+        """A case whose server's accepts cannot be seen (no get_request): the server may have taken the request, so,
+        wherever the reset comes, that run fails at once, with that reset."""
+        for at, head in self.POINTS.items():
+            wires = []
+            with self.subTest(reset_at=at), \
+                    patch.object(self, "case", lambda: self.StandIn(self.first_read_then_press, known=False)):
+                gave, made, err = self.runs(self.wired(head, wires, False), self.PRESSES[0][1], tee=False)
+                self.failed_at_once(at, wires, gave, made, err)
+
+    def test_a_reset_before_the_press_in_every_run_fails_and_each_trace_reaches_the_tests_stderr(self):
+        def resets(real, case, n, *args, **kwargs):
+            raise ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+        outer = io.StringIO()
+        with contextlib.redirect_stderr(outer):
+            gave, made, err = self.runs(resets, self.PRESSES[0][1])
+        self.assertIsInstance(gave, AssertionError)
+        self.assertIn(f"each of {self.TRIES} runs of Wish's test reset before the press", str(gave))
+        self.assertIn(self.RESETS[0], str(gave))
+        self.assertEqual((len(made), err.count("of Wish's test reset before the press:")), (self.TRIES, self.TRIES))
+        self.assertEqual(outer.getvalue(), err)                              # the real retries, teed
+        self.assertEqual(outer.getvalue().count(f"\n{self.RESETS[0]}\n"), self.TRIES, outer.getvalue())
+
+    def test_a_named_failure_at_an_earlier_press_that_reset_is_not_made_again(self):
+        """Ezra's case (T-10298): for the press of Leave it off, the earlier press of Switch it on resets. That is the
+        AssertionError of named_reset, chained to the reset, whose trace holds the words of a reset: it fails, at once."""
+        def switch_resets(real, case, n, path="/ui/state", body=None, *args, **kwargs):
+            if path.startswith("/ui/needs/") and (body or {}).get("choice") == 0:
+                raise ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+            return real(case, path, body, *args, **kwargs)
+        name, reset, looped = self.PRESSES[2]
+        gave, made, err = self.runs(switch_resets, reset)
+        self.assertNotIsInstance(gave, AssertionError, err)
+        self.made_again_only_after_a_reset_before_the_press(reset, made, err)    # a host reset before it may, by itself
+        result, presses = gave
+        self.assertEqual((len(result.errors), len(result.failures), presses), (0, 1, [{"choice": 0}]), err)
+        trace = result.failures[0][1]
+        self.assertIn(self.RESETS[0], trace)                                 # the words that were read before
+        self.assertEqual(trace.rstrip("\n").splitlines()[-1],
+                         "AssertionError: the request failed at the press of Switch it on")
+        self.assertTrue(any(result.raised[0].__cause__ is kept for kept in result.resets))   # kept, and still no run
+
+    def test_a_kept_reset_chained_to_another_assertion_is_not_made_again(self):
+        """A reset that the request raised and kept, and an assertion of the test raised while it is handled, by
+        "from" or by an except: the run fails at once, with that assertion."""
+        def resets(real, case, n, *args, **kwargs):
+            raise ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+
+        def caused(case):
+            try:
+                case.request("/ui/servers/box/key-swap-reading", {})
+            except OSError as e:
+                raise AssertionError("another check failed") from e
+
+        def handled(case):
+            try:
+                case.request("/ui/servers/box/key-swap-reading", {})
+            except OSError:
+                case.fail("another check failed")
+        for steps in (caused, handled):
+            with self.subTest(chained=steps.__name__), patch.object(self, "case", lambda: self.StandIn(steps)):
+                result = self.made_once(*self.runs(resets, self.PRESSES[0][1], tee=False))
+                self.assertEqual((len(result.errors), len(result.failures), len(result.resets)), (0, 1, 1))
+                trace = result.failures[0][1]
+                self.assertIn(self.RESETS[0], trace)
+                self.assertEqual(trace.rstrip("\n").splitlines()[-1], "AssertionError: another check failed")
+
+    def test_a_reset_that_no_request_raised_before_the_press_is_not_made_again(self):
+        """A reset raised by the test itself, not by its request, also after a request reset and was kept: it fails at
+        once. Only the very exception that a request raised makes a run again."""
+        def resets(real, case, n, *args, **kwargs):
+            raise ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+
+        def raised(case):
+            raise ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+
+        def after_a_kept_one(case):
+            try:
+                case.request("/ui/servers/box/key-swap-reading", {})
+            except OSError:
+                pass
+            raise ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+        for steps, kept in ((raised, 0), (after_a_kept_one, 1)):
+            with self.subTest(steps=steps.__name__), patch.object(self, "case", lambda: self.StandIn(steps)):
+                result = self.made_once(*self.runs(resets, self.PRESSES[0][1], tee=False))
+                self.assertEqual((len(result.errors), len(result.failures), len(result.resets)), (1, 0, kept))
+                self.assertEqual(result.errors[0][1].rstrip("\n").splitlines()[-1], self.RESETS[0])
+
+    def test_a_reset_at_the_press_or_another_failure_before_it_is_not_made_again(self):
+        def plain(real, case, n, *args, **kwargs):
+            return real(case, *args, **kwargs)
+
+        def fails(real, case, n, *args, **kwargs):
+            raise AssertionError("the first reading failed")
+        for name, reset, looped in self.PRESSES:
+            with self.subTest(press=name, before="nothing"):          # the press resets: no run after it
+                gave, made, err = self.runs(plain, reset)
+                self.made_again_only_after_a_reset_before_the_press(reset, made, err)
+                self.check_ends(reset, looped, *gave)                  # the last run made the press, and failed there
+            with self.subTest(press=name, before="no reset"):         # a failure before it, no reset: no run after
+                gave, made, err = self.runs(fails, reset)
+                self.made_again_only_after_a_reset_before_the_press(reset, made, err)
+                result, presses = gave
+                self.assertEqual((len(result.errors), len(result.failures), presses), (0, 1, []))
+                self.assertIn("AssertionError: the first reading failed", result.failures[0][1])
+
+    def test_a_failure_where_check_ends_expects_none_fails_it_with_that_trace(self):
+        """Milo's case (T-10306): Wish's test fails outside its loop, so its case is the test itself, with no params.
+        check_ends fails with that trace whole, as it does for a failure in a subTest before the loop, a failure before
+        any press, and an error: never with an error of its own that hides the trace (I-274)."""
+        def outside(case):
+            case.fail("a failure outside the loop")
+
+        def in_a_subtest(case):
+            with case.subTest(answer=self.BODIES["Switch it on"]):
+                case.fail("a failure in a subTest")
+
+        def errs(case):
+            raise RuntimeError("an error before the press")
+        for steps, (name, reset, looped) in ((outside, self.PRESSES[2]), (in_a_subtest, self.PRESSES[0]),
+                                             (outside, self.PRESSES[0]), (errs, self.PRESSES[1])):
+            with self.subTest(steps=steps.__name__, press=name), \
+                    patch.object(self, "case", lambda: self.StandIn(steps)):
+                result, presses = self.run_once(reset)
+                (trace,) = [trace for _, trace in result.errors + result.failures]
+                self.assertEqual(presses, [])
+                with self.assertRaises(AssertionError) as caught:
+                    self.check_ends(reset, looped, result, presses)
+                self.assertIn(trace, str(caught.exception))
 
 
 class ChecksWait(Wish):
