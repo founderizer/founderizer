@@ -178,12 +178,14 @@ PROTECTED += RUNTIME_ETC
 # The host's own places where root runs what it finds, later and with no box: systemd's units, their drop-ins and links
 # and what it runs or gives each service at a reload or a boot, the boot's other scripts, cron's tables, logrotate's
 # scripts (the logrotate form runs them), sudo's rules, root's logins and home, root's programs and the libraries that
-# they load (ops-root's own Python, and the release helper that rollback runs), the linker's lists, the hooks of apt,
-# dpkg, a new kernel, the network and certbot (renew-certs runs them), and who may run what as root. No file install
-# writes in them, and the box sees them read-only: an app's unit comes by unit-new, its sudoers line and its release
-# helper by app-new, and the rest by the run form, with the owner's yes. Each box first makes every absent one
-# (hold_root_runs), as for RUNTIME_ETC. Unlike PROTECTED, an exec command names them, and same, covers and drop take
-# them. A root daemon's own settings stay the agent's to write, even where one can load code (nginx's load_module).
+# they load (ops-root's own Python, and the release helper that rollback runs), the linker's lists, the package
+# manager's settings, hooks, sources, keys, indexes, cache and database, ucf's settings and records, dpkg's alternatives
+# links, the certificates' hooks and Python's own settings (the next install or purge runs them), the hooks of a new
+# kernel, the network and certbot (renew-certs runs them), and who may run what as root. No file install writes in them,
+# and the box sees them read-only: an app's unit comes by unit-new, its sudoers line and its release helper by app-new,
+# and the rest by the run form, with the owner's yes. Each box first makes every absent one (hold_root_runs), as for
+# RUNTIME_ETC. Unlike PROTECTED, an exec command names them, and same, covers and drop take them. A root daemon's own
+# settings stay the agent's to write, even where one can load code (nginx's load_module).
 ROOT_RUNS = (
     "/etc/systemd/system/", "/etc/systemd/system.control/", "/etc/systemd/system.attached/", "/etc/systemd/user/",
     "/etc/systemd/system.conf", "/etc/systemd/system.conf.d/", "/etc/systemd/user.conf", "/etc/systemd/user.conf.d/",
@@ -196,9 +198,21 @@ ROOT_RUNS = (
     "/etc/sudoers.d/", "/etc/sudo.conf", "/etc/polkit-1/", "/etc/profile", "/etc/profile.d/", "/etc/bash.bashrc",
     "/etc/environment", "/etc/update-motd.d/", "/root/",
     "/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/boot/",
-    "/etc/ld.so.conf", "/etc/ld.so.conf.d/", "/etc/ld.so.cache", "/etc/apt/apt.conf", "/etc/apt/apt.conf.d/",
+    "/etc/ld.so.conf", "/etc/ld.so.conf.d/", "/etc/ld.so.cache",
+    "/etc/apt/", "/var/lib/apt/", "/var/cache/apt/", "/var/lib/dpkg/", "/etc/debconf.conf", "/var/cache/debconf/",
+    "/etc/ucf.conf", "/var/lib/ucf/", "/etc/alternatives/", "/etc/ca-certificates/update.d/",
+    "/etc/ca-certificates.conf", "/etc/python3/",
     "/etc/dpkg/", "/etc/kernel/", "/etc/initramfs-tools/", "/etc/needrestart/", "/etc/network/",
     "/etc/networkd-dispatcher/", "/etc/dhcp/", "/etc/letsencrypt/renewal/", "/etc/letsencrypt/renewal-hooks/", "/etc/letsencrypt/cli.ini")
+
+
+def python_etc(root):
+    "Each of Python's own settings folders, /etc/python3.N, that is there: each root Python run reads one at its start."
+    import glob
+    return tuple(sorted(p[len(root):] + "/" for p in glob.glob(glob.escape(root + "/etc") + "/python3.*")))
+
+
+ROOT_RUNS += python_etc(ROOT)
 # The app trees and secret paths of every host, beside the host's own list (HIDDEN_FILE). The door's keys and state
 # are in it (its code is under /opt), and the keys and the store of the central vault on a hub's server.
 HIDDEN = ("/var/www", "/srv", "/opt", "/home", "/root", "/etc/letsencrypt", "/etc/ssl/private", "/etc/credstore",
@@ -459,8 +473,9 @@ def check_exec(args):
                       f"script form runs a bash script in the same box")
     if any(a in REFUSED_ARGS or a.startswith("--exec") for a in args[1:]):
         raise Refused("an option that runs a command is never passed")
-    if program == "dpkg" and (len(args) < 2 or args[1] not in ("--configure", "--audit", "-l", "-L", "-s", "-S")):
-        raise Refused("dpkg runs here only to --configure, --audit, -l, -L, -s and -S: a package comes by install")
+    if program == "dpkg" and (len(args) < 2 or args[1] not in ("--audit", "-l", "-L", "-s", "-S")):
+        raise Refused("dpkg runs here only to --audit, -l, -L, -s and -S: a package comes by install, and a "
+                      "half-installed one is set up by the run form, with the owner's yes")
     if program == "find" and any(a == "-delete" or a.startswith("-fprint") for a in args[1:]):
         raise Refused("find runs here without -delete and without -fprint")
     if program == "nginx" and any(a in ("-T", "-c", "-g", "-p") or a.startswith(("-T", "-c", "-g", "-p"))
@@ -601,13 +616,20 @@ def hold_root_runs():
     which each daemon-reload runs. A folder is made 0755, and a file empty and 0644, which runs nothing; an install
     takes such an empty file away first, so that a package that comes later puts its own there (do_install). The host's
     top folders (/usr, /root) are always there, and the box never sees a hidden path: neither is made. One that appears
-    meanwhile is there, so its line holds, and one that root cannot make, the box cannot make either."""
+    meanwhile is there, so its line holds, and one that root cannot make, the box cannot make either. Two are never
+    made empty: debconf stops at an empty /etc/debconf.conf, so an absent one becomes a copy of debconf's own default
+    (DEBCONF_DEFAULT), and with no default the box does not run; an empty /etc/ca-certificates.conf would trust no
+    certificate, so an absent one stays absent: it is there wherever its package is."""
     old = os.umask(0o022)
     try:
         for entry in ROOT_RUNS:
             name = entry.rstrip("/")
             parent = os.path.dirname(name)
-            if parent == "/" or os.path.lexists(P(name)) or not os.path.isdir(P(parent)) or hidden(name):
+            if parent == "/" or os.path.lexists(P(name)) or not os.path.isdir(P(parent)) or hidden(name) or \
+                    name == "/etc/ca-certificates.conf":
+                continue
+            if name == "/etc/debconf.conf":
+                copy_debconf_default()
                 continue
             with contextlib.suppress(OSError):
                 if entry.endswith("/"):
@@ -616,6 +638,34 @@ def hold_root_runs():
                     os.close(os.open(P(name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644))
     finally:
         os.umask(old)
+
+
+DEBCONF_DEFAULT = "/usr/share/debconf/debconf.conf"
+
+
+def copy_debconf_default():
+    """/etc/debconf.conf is absent: it becomes root's 0644 copy of debconf's own default, the file that debconf reads
+    when there is none, so that the box's read-only line for it holds. With no default, the box does not run."""
+    way_out = "the box does not run; the run form, with the owner's yes, can put debconf's settings back"
+    try:
+        with open(P(DEBCONF_DEFAULT), "rb") as f:
+            data = f.read()
+    except OSError as error:
+        raise Refused(f"/etc/debconf.conf is absent and {DEBCONF_DEFAULT} could not be read ({error.strerror}): "
+                      f"{way_out}") from None
+    try:
+        fd = os.open(P("/etc/debconf.conf"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:
+        return                          # it appeared meanwhile: it is there, so its line holds
+    except OSError as error:
+        raise Refused(f"/etc/debconf.conf could not be made ({error.strerror}): {way_out}") from None
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            os.unlink(P("/etc/debconf.conf"))
+        raise Refused(f"/etc/debconf.conf could not be written ({error.strerror}): {way_out}") from None
 
 
 def pristine_path(path):

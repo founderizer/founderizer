@@ -2310,6 +2310,8 @@ class Refusals(DoorCase):
         host = os.path.realpath(tempfile.mkdtemp(prefix="ops-host-"))      # do_exec makes the runtime folders: never
         self.addCleanup(shutil.rmtree, host, True)                          # in this machine's own /etc
         os.makedirs(host + "/etc")
+        with open(host + "/etc/debconf.conf", "w") as f:         # each host has debconf's settings: a box needs them
+            f.write("Name: config\n")
         with patch.object(door_targets.OPS_ROOT, "run", lambda argv, **kw: (ran.append(argv), (0, "ok"))[1]), \
                 patch.object(door_targets.OPS_ROOT, "ROOT", host):
             door_targets.OPS_ROOT.do_exec({"args": ["ls", "/etc/nginx"]}, None)
@@ -5938,6 +5940,8 @@ class HostPath(DoorCase):
         self.addCleanup(shutil.rmtree, self.host, True)
         for folder in ("/etc/ops-root", "/run", "/etc/nginx"):
             os.makedirs(self.host + folder)
+        with open(self.host + "/etc/debconf.conf", "w") as f:    # each host has debconf's settings: a box needs them
+            f.write("Name: config\n")
         with open(self.host + door_targets.OPS_ROOT.MODE_FILE, "w") as f:
             f.write("fix\n")
         for patcher in (patch.object(door_targets.OPS_ROOT, "ROOT", self.host),
@@ -7751,7 +7755,7 @@ EVENTS = [
     ("the same: systemd reads its units again", "web-1", "daemon-reload", [], None, "rule"),
     ("security updates stopped for a month: run them", "web-1", "upgrade", [], None, "rule"),
     ("a half-installed package after an update failed", "web-1", "exec", ["dpkg", "--configure", "-a"], None,
-     "own"),
+     "refused"),
     ("a kernel update: one host reboots outside its windows", "web-1", "reboot", [], None, "rule"),
     ("a tunnel token on a command line: a drop-in that reads a root file", "web-1", "file",
      ["/etc/systemd/system/cloudflared.service.d/token.conf", "0644", "root"], b"[Service]\n", "refused"),

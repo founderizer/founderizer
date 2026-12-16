@@ -56,6 +56,8 @@ class HostCase(unittest.TestCase):
         for folder in ("/etc/ops-root", "/var/lib/ops-root", "/run", "/etc/nginx", "/usr/local/sbin",
                        "/usr/local/lib/ops-root", "/etc/restic", "/etc/sudoers.d", "/var/log/nginx"):
             os.makedirs(self.tmp + folder, exist_ok=True)
+        with open(self.tmp + "/etc/debconf.conf", "w") as f:     # each host has debconf's settings: a box needs them
+            f.write("Name: config\n")
         patcher = patch.object(ROOT, "ROOT", self.tmp)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -767,7 +769,7 @@ class ScriptForms(HostCase):
                 props = [argv[i + 1] for i, a in enumerate(argv) if a == "--property"]
                 for path in ("/etc/systemd/system", "/run/systemd", "/etc/crontab", "/etc/cron.d", "/var/spool/cron",
                              "/etc/logrotate.d", "/etc/sudoers.d", "/usr", "/etc/profile.d", "/etc/init.d",
-                             "/etc/ld.so.conf.d", "/etc/apt/apt.conf.d", "/etc/rc.local"):
+                             "/etc/ld.so.conf.d", "/etc/apt", "/etc/rc.local"):
                     self.assertIn(f"ReadOnlyPaths=-{path}", props)
         for folder in ("/etc/cron.d", "/etc/logrotate.d", "/etc/profile.d", "/etc/tmpfiles.d", "/run/systemd"):
             st = os.lstat(self.tmp + folder)
