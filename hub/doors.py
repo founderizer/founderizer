@@ -2279,7 +2279,8 @@ def door_full_waiting(host, t0):
         found.append(task)
     return sorted(found, key=lambda t: t["id"])
 
-DOOR_UNTAKEN_FRESH = 3600       # seconds after its arrival in which a statement that the door did not take is news
+DOOR_UNTAKEN_FRESH = 3600       # seconds after its arrival in which a statement that the door did not take is news with
+                                # no run that waits for it; while one waits for Full access, it is news at any age
 DOOR_MODE_NAMES = {"full": "Full access", "auto": "Auto"}      # the modes as the owner reads them
 
 
@@ -2316,9 +2317,18 @@ def door_modes_untaken(modes, t0):
     manager, and said again while it lasts. The door takes a statement only when the owner's key signed it and its time
     fits, and it honours Full access only for a server at Fix with an agent that holds it at Fix; the hub checks the
     form of a statement and the signature of none. So the test is the door's own word after it read what the hub
-    carries: its mode for the server is not the statement's. That word cannot say why. The first tell judges only a
-    statement of the last hour, for a server that an agent holds at Fix, and only at the second read in a row that
-    shows it: the first one can be the read of the very second in which the door fetched.
+    carries: its mode for the server is not the statement's. That word cannot say why. The first tell is for a server
+    that an agent holds at Fix, and only at the second read that shows it: the first one can be the read of the very
+    second in which the door fetched. The two reads need not be back to back: one between them that is no fault by the
+    two readings below leaves the mark of the first (door_untaken_seen). It judges a statement of the last hour, and a
+    Full access of any age while a run there waits for it (door_full_waiting): the door can lose a mode that it took
+    long ago (until the fix of 4 December 2026 a start of the door could end each Full access; four servers lost
+    theirs, each root script there asked the owner for a card again, and the hour hid it from the manager).
+
+    Two readings are no fault, and change no record and no count. A server that the door does not name: it names none
+    that its view leaves out (no reading of the tailnet's peers yet, or a hold at parts), so it said nothing of the
+    mode. And Auto while the manager holds the server, or ended a hold that the owner's Mac has not yet taken out of
+    the door's file (door_change_pending): the door says Auto for the hold alone, whatever the owner signed.
 
     Once told, the fault lasts, past DOOR_UNTAKEN_FRESH too, while that statement is the newest and the door's word
     for the server is not its mode, and the line comes again, quiet, on the count of the door's reads (told_again, the
@@ -2326,11 +2336,9 @@ def door_modes_untaken(modes, t0):
     line asks for no plain card, and a plain card that names the server can be about anything there. While no agent
     holds the server at Fix, the door honours no Full access there, and nothing counts; nor while no run there waits
     for Full access (door_full_waiting), as the line would ask for a step that cannot be taken: the count goes on when
-    one waits again; nor while the manager holds the server at rule-only for the owner's Auto and the door says Auto,
-    which it then says because of the hold alone: the record stays, so that the end of the hold is no new first tell
-    past the fresh hour. A hold reaches the door only at the owner's Mac's next door round, so while the door still
-    says Full access under it, the count goes on. A newer statement, or the door's word of the statement's mode, ends
-    the record.
+    one waits again. The record stays through a hold too, so that its end is no new first tell. The door reads a new
+    hold about each minute (door.peer_sweep), so while it still says Full access under one, the count goes on. A newer
+    statement, or the door's word of the statement's mode with no hold, ends the record.
     The door's reads run outside LOCK (door_sweep), so this takes LOCK for the records."""
     fetched = DOOR.get("approvals_at") or 0.0
     fix = door_mode_servers(TEAM)
@@ -2338,7 +2346,7 @@ def door_modes_untaken(modes, t0):
     with LOCK:
         for host, held in sorted(door_modes_held().items()):
             seen, key, fault = f"door_untaken_seen:{host}", f"door_untaken:{host}", str(held["at"])
-            says = (modes.get(host) or {}).get("mode") or "auto"
+            says = (modes.get(host) or {}).get("mode")      # None: the door does not name the server
             told = kv_get(key)
             if told == fault and told_record(key) is None:
                 # a record of before the lines said again holds the statement's time alone: its count starts at the
@@ -2349,11 +2357,11 @@ def door_modes_untaken(modes, t0):
             if told and (record is None or record["fault"] != fault):
                 kv_set(key, None)       # the mark of an older statement: this newer one is news of its own
                 record = None
+            if says is None or says == "auto" and (door_hold_of(host) or door_change_pending(f"hold:{host}")):
+                continue                # no word of its mode, or Auto for the manager's hold: no fault, no end of one
             if record is not None:
                 if host not in fix:
                     continue            # no agent holds it at Fix now: the door honours no Full access there
-                if held["mode"] == "auto" and door_hold_of(host) == "rule-only" and says == "auto":
-                    continue            # the manager's hold keeps the owner's Auto: the door says Auto for the hold
                 if says != held["mode"]:
                     waiting = door_full_waiting(host, t0) if held["mode"] == "full" else ()
                     if held["mode"] == "full" and not waiting:
@@ -2365,16 +2373,17 @@ def door_modes_untaken(modes, t0):
                         again.append(told_line(due, host, door_untaken_line(held["mode"], host, waiting), t0))
                     continue
                 kv_set(key, None)       # in effect now: the fault ended, and the rules below clear the first read
-            if host not in fix or held["received"] < t0 - DOOR_UNTAKEN_FRESH or held["received"] >= fetched \
-                    or fetched >= t0 or says == held["mode"]:
+            news = host in fix and held["received"] < fetched < t0 and says != held["mode"]
+            waiting = door_full_waiting(host, t0) if news and held["mode"] == "full" else ()
+            if not news or held["received"] < t0 - DOOR_UNTAKEN_FRESH and not waiting:
                 if kv_get(seen):
                     kv_set(seen, "")
-                continue                # an old statement, one that the door has not read yet, or one in effect
+                continue                # one that the door has not read yet, one in effect, or an old one with no run
             if kv_get(seen) != fault:
                 kv_set(seen, fault)     # the first read that shows it
                 continue
             # the record, then its line, in one commit, loud, as before (door_full_waiting reads with q, before it)
-            line = door_untaken_line(held["mode"], host, door_full_waiting(host, t0) if held["mode"] == "full" else ())
+            line = door_untaken_line(held["mode"], host, waiting)
             with transaction():
                 told_mark(key, fault, t0, t0, start=DOOR_TOLD_START)
                 event_rows([(manager_name(), "say", None, line, None)], t0)

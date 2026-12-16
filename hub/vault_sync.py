@@ -417,6 +417,9 @@ def t_note_secret(agent, a):
 # of Founderizer (door_round_errors). The words say when the Mac's last round started, so a reader sees a Mac that is
 # off. The agent that meets such a refusal often never reads the answer, so the manager says it in the task. Known and
 # written: a replay of the same request_id gives back the stored answer, with the time of its first call.
+# A new or a tighter hold waits for no such round (door_hold_tail): the door reads the hub's holds itself about each
+# minute (door.py peer_sweep, GET /door/peer-policy), and a hold that it reads only narrows what its access file gives
+# (door.peer_access). A hold that ends or loosens opens calls, which wait for the round that writes that file.
 DOOR_EARLY_REFUSAL = "A call that the door refuses before then is no defect."
 DOOR_EARLY_TASK = "Say so in a task that you give for it before then."
 
@@ -433,6 +436,14 @@ def door_round_tail(invites, tell=False):
     that the door refuses until then. tell: the reader gives that work to another agent, which never reads this."""
     return (f" The door acts on this from {door_round_due(' after the change')}; until then it acts as before." +
             (f" {DOOR_EARLY_REFUSAL}" if invites else "") + (f" {DOOR_EARLY_TASK}" if invites and tell else ""))
+
+
+def door_hold_tail():
+    """The last sentences of door_hold's answer for a hold that opens no calls: the door's own read of the holds brings
+    it, about each minute, and no round of the owner's Mac (door.py peer_sweep). True also when the hold was so
+    already."""
+    return (" The door reads the holds from the hub about every minute and acts on this from its next read, with no "
+            "door round of the owner's Mac; until then it acts as before.")
 
 
 # The answer of a change is read once, but a question about the server comes later, and access_route answers it from
@@ -570,7 +581,8 @@ def t_door_hold(agent, a):
             "rule-only": f"{host} gets its parts and its Operator, and only rule calls run there through the door "
                          f"until you end the hold.",
             "none": f"{host} has no hold."}[hold] + ("" if result["changed"] else " It was so already.") + \
-        (parts if from_parts and wider else door_round_tail(invites=wider, tell=True))
+        (parts if from_parts and wider else door_round_tail(invites=wider, tell=True) if
+         hold == "none" or hold == "rule-only" and from_parts else door_hold_tail())
     if result["changed"]:       # a later question about the server, until the door has it (door_hold_change_words)
         door_change_keep(f"hold:{host}", ({"parts": True} if from_parts else {}) if wider else None)
     with transaction():

@@ -1733,7 +1733,11 @@ class DoorCalls(Access):
         said = hub.t_door_hold("manager", {"request_id": "hold-test-1", "host": "app-1", "hold": "parts",
                                            "why": "plan 2.23: the signing keys are there"})
         self.assertIn("gets no door parts", said)
-        self.assertIn("until then it acts as before", said)     # agents still reach app-1 until the Mac's next round
+        # the door reads a new hold itself about each minute (door.py peer_sweep), so no word names a round of the Mac
+        self.assertTrue(said.endswith(hub.door_hold_tail()), said)
+        self.assertIn("about every minute", said)
+        self.assertNotIn("next door round", said)
+        self.assertIn("until then it acts as before", said)     # agents still reach app-1 until that read
         self.assertNotIn(hub.DOOR_EARLY_REFUSAL, said)          # and no word invites work on the server it keeps
         said = hub.t_door_hold("manager", {"request_id": "hold-test-2", "host": "Web-9", "hold": "rule-only",
                                            "why": "2.14\tof the plan"})  # a tab: the hub's commit takes no control
@@ -1750,6 +1754,10 @@ class DoorCalls(Access):
         with self.no_door_round():                          # no door round gives the door the change
             said = hub.t_door_hold("manager", {"request_id": "hold-test-3", "host": "web-9", "hold": "none",
                                                "why": "2.14 passed"})
+            # the same again before that round: the door's file may still have the hold, so its own read brings nothing
+            again = hub.t_door_hold("manager", {"request_id": "hold-test-7", "host": "web-9", "hold": "none",
+                                                "why": "2.14 passed"})
+            self.assertIn("It was so already. The door acts on this from the owner's Mac's next door round", again)
             # a later question about web-9 is answered from team.json, which has no hold now, while the door keeps the
             # old hold until its round: the line sent a restart, which met the same refusal, with no word of that round
             line = hub.access_route("vps", "server:web-9", "manager", "fix")
@@ -1760,6 +1768,7 @@ class DoorCalls(Access):
                           hub.DOOR_EARLY_REFUSAL + " " + hub.DOOR_HOLD_ANSWER, line)
         # the Operator's own calls there wait for the Mac's round, and its task says so; web-9 kept its parts
         self.assertIn(hub.DOOR_EARLY_REFUSAL + " " + hub.DOOR_EARLY_TASK, said)
+        self.assertIn("The door acts on this from the owner's Mac's next door round after the change", said)
         self.assertNotIn("door parts are in place", said)
         self.assertEqual(self.origin_team()["door"]["holds"], {"app-1": "parts"})
         # a parts hold kept the parts off, so the door takes the server only after the app put them there, one step a
@@ -1768,6 +1777,9 @@ class DoorCalls(Access):
             said = hub.t_door_hold("manager", {"request_id": "hold-test-5", "host": "app-1", "hold": "rule-only",
                                                "why": "plan 2.23 is done"})
             line = hub.access_route("vps", "server:app-1", "manager", "fix")     # the same, for a later question
+            again = hub.t_door_hold("manager", {"request_id": "hold-test-8", "host": "app-1", "hold": "rule-only",
+                                                "why": "plan 2.23 is done"})     # and for the same hold again
+            self.assertIn("The door acts on this from the owner's Mac's next door round", again)
             # and a second change before a round: the door may still have no parts there
             again = hub.t_door_hold("manager", {"request_id": "hold-test-6", "host": "app-1", "hold": "none",
                                                 "why": "and its rule calls are done"})
@@ -2692,8 +2704,8 @@ class DoorCalls(Access):
         self.assertIn("it still says Full access for that server, so a root script with no box still runs there with "
                       "no yes of the owner's. The door's own log says why. Hold web-1 at rule-only with door_hold",
                       told[0][1])
-        # The manager holds web-1 at rule-only, as the line asks. Until the owner's Mac's next door round brings the
-        # hold to the door, the door still says Full access, and the line comes again. Then the door says Auto for the
+        # The manager holds web-1 at rule-only, as the line asks. Until the door's next read of the holds brings it
+        # there, the door still says Full access, and the line comes again. Then the door says Auto for the
         # hold alone, and the record stays, so that the end of the hold is no new first tell past the fresh hour.
         self.assertIn("Keep the hold until the owner signs Auto again.", told[0][1])
         hub.t_door_hold("manager", {"request_id": "untaken-hold", "host": "web-1", "hold": "rule-only",
@@ -2818,6 +2830,106 @@ class DoorCalls(Access):
         before = len(said())
         read(1)
         self.assertEqual((len(said()), json.loads(hub.kv_get("door_untaken:web-1"))["first"]), (before, old))
+
+    def untaken(self, mode, age):
+        """web-1 at Fix for vps, with the owner's signed `mode` that the hub got `age` seconds ago and the door has read
+        since: (read, said, refuse). read(says, count): the door's word of web-1 in `count` reads, a minute apart (None:
+        it does not name the server). said(): the manager's lines of it. refuse(): the door refuses a root script of an
+        open task of vps there for want of the owner's yes."""
+        self.grant(agent="vps", server="web-1", level="fix")
+        t, reads = time.time(), iter(range(1, 10 ** 6))
+        statement = json.dumps({"v": 1, "kind": "door-mode", "fleet": hub.fleet_id(), "host": "web-1", "mode": mode,
+                                "at": int(t - age) - 5}, sort_keys=True, separators=(",", ":"))
+        hub.kv_set("door_mode:web-1", json.dumps([{"statement": statement, "signature": "c2ln", "received": t - age}]))
+        self.assertEqual(hub.door_modes_held()["web-1"]["mode"], mode)
+        fetched = patch.dict(hub.DOOR, approvals_at=t - 1)
+        fetched.start()
+        self.addCleanup(fetched.stop)
+
+        def read(says, count=1):
+            for _ in range(count):
+                hub.door_modes_said({"modes": {"web-1": {"mode": says, "at": None}} if says else {}},
+                                    t + 60 * next(reads))
+
+        def said():
+            return [r["text"] for r in hub.q("SELECT text FROM events WHERE agent='manager' AND kind='say' AND text "
+                                             "LIKE '%on web-1 is not in effect at the door%' ORDER BY id")]
+
+        def refuse():
+            task = hub.ins("INSERT INTO tasks(title,owner,state) VALUES('Renew the packages','vps','working')")
+            n = (hub.q1("SELECT MAX(n) n FROM door_record")["n"] or 0) + 1
+            hub.q("INSERT INTO door_record(n,ts,caller,target,action,kind,outcome,why,call,task) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                  (n, t, "vps", "web-1", "run", "refused", "refused", f"run {door_targets.NO_BOX}, which no grant on "
+                   f"web-1 covers.", "ab" * 32, f"T-{task}"))
+            return task
+        return read, said, refuse
+
+    def test_a_full_access_that_the_door_lost_long_ago_is_said_once_a_run_waits_for_it(self):
+        """December 2026: the door lost the Full access of four servers, signed weeks before, each root script there
+        asked the owner for a card again, and no line told the manager. The believable bugs: the first tell judges only
+        a statement of the last hour, also while a refused run waits for it; or it tells an old one with no run that
+        waits, which asks for a card that cannot be raised; or at the first read; or at each read."""
+        read, said, refuse = self.untaken("full", 30 * 86400)
+        read("auto", 3)
+        self.assertEqual(said(), [])                        # no run waits for it: no step to ask for
+        task = hub.q1("SELECT id, owner, state FROM tasks WHERE id=?", (refuse(),))
+        read("auto")
+        self.assertEqual(said(), [])                        # the first read that shows it
+        read("auto")
+        self.assertEqual(said(), [hub.door_untaken_line("full", "web-1", [task])])
+        self.assertIn(f"task T-{task['id']} there for want of that yes: raise the door's card", said()[0])
+        read("auto", 5)
+        self.assertEqual(len(said()), 1)
+        read("full")                                        # the owner's mode is in effect: the record goes
+        self.assertIsNone(hub.told_record("door_untaken:web-1"))
+
+    def test_a_server_that_the_door_does_not_name_is_no_untaken_mode(self):
+        """The door names no server that its view leaves out, for example before its first reading of the tailnet's
+        peers. The believable bugs: the hub reads that as Auto, and says that a Full access is not in effect, or counts
+        such a read for the line said again; or it takes it for the owner's Auto in effect, and ends the record."""
+        for mode, other in (("full", "auto"), ("auto", "full")):
+            with self.subTest(mode=mode):
+                hub.q("DELETE FROM events WHERE agent='manager'")
+                read, said, refuse = self.untaken(mode, 10)
+                hub.kv_set("door_untaken:web-1", None)
+                refuse()
+                read(None, 3)
+                self.assertEqual(said(), [])
+                read(other, 2)
+                self.assertEqual(len(said()), 1)            # the door names it: a true difference
+                record = hub.told_record("door_untaken:web-1")
+                read(None, 3)
+                self.assertEqual(hub.told_record("door_untaken:web-1"), record)
+                read(other)
+                self.assertEqual(hub.told_record("door_untaken:web-1")["seen"], record["seen"] + 1)
+                self.assertEqual(len(said()), 1)
+
+    def test_auto_under_the_manager_s_hold_is_no_untaken_full_access(self):
+        """Under a hold at rule-only the door says Auto, whatever the owner signed, and it still does after the hold's
+        end until the owner's Mac writes the door's file. The believable bugs: the manager hears that the owner's Full
+        access is not in effect, and raises a card that cannot help; or the record ends or counts under the hold; or
+        the hold hides a difference that lasts past it."""
+        read, said, refuse = self.untaken("full", 10)
+        refuse()
+
+        def hold(to):
+            hub.t_door_hold("manager", {"request_id": secrets.token_hex(8), "host": "web-1", "hold": to,
+                                        "why": "a test of the hold"})
+        with self.no_door_round():
+            hold("rule-only")
+            read("auto", 3)
+            self.assertEqual(said(), [])
+            hold("none")
+            read("auto", 3)                                 # the door's file still has the hold
+            self.assertEqual(said(), [])
+            hub.DOOR_HELD["at"] = hub.now() + 1             # the Mac's word: the file has the hub's view after it
+            read("auto", 2)
+            self.assertEqual(len(said()), 1)                # the hold is gone, and the door still says Auto
+            hold("rule-only")
+            record = hub.told_record("door_untaken:web-1")
+            read("auto", 3)
+            self.assertEqual(hub.told_record("door_untaken:web-1"), record)
 
     def test_full_access_reaches_each_task_that_waits_for_it_and_no_other(self):
         """door_full_waiting: the tasks that hear of Full access on a server beside the task of the card (20 November
