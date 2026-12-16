@@ -3192,6 +3192,15 @@ def unknown_fields(name, sent, role=None, agent=None):
     return []
 
 
+def wrong_task_field(name, tid):
+    """What a current task session reads when a call of a tool that does not take task_id names another task there,
+    the session's own field: often the task that it wants to read, which read_output takes as task. Not a STOP: the
+    session goes on."""
+    return (f"{name} was refused and nothing happened: task_id is this session's own task, {tref(tid)}, never another "
+            f"task. {name} does not take task_id: call it again with the fields that its description lists. This is "
+            f"not a STOP: go on with your task.")
+
+
 def task_started(t):
     """The first fleet call of a task's session that the hub carried out marks the task and its attempt started (plan
     P9.4), as list_my_tasks with its task_id does, so that no call is made for that alone. A session whose first prompt
@@ -3557,12 +3566,22 @@ def call_tool(agent, name, args, context=None):
             team = (role == "lead" and name in LEAD_TEAM_TOOLS) or (role == "worker" and name in PEER_TOOLS) or \
                 (name == "resolve_outcome" and outcome_above(agent, args, context))
             # these name subtasks; the fence is the session's task
-            tid = parse_task((None if team else args.get("task_id")) or (context[1] if context else ""))
+            # A tool that takes task_id is fenced by the task that it names, so another task there reads the fence's
+            # STOP. A tool that does not take it is fenced by the session's own task, so a stale attempt still reads
+            # STOP first; another task in task_id is then the caller's wrong field, refused in plain words
+            # (wrong_task_field), never a STOP that ends a current session.
+            named = None if team else args.get("task_id")
+            takes = "task_id" not in unknown_fields(name, {"task_id": ""}, role, agent)
+            tid = (None if takes else context_task(context)) or \
+                parse_task(named or (context[1] if context else ""))
             t = fence(agent, tid, context)
             attempt = t["attempt"]
             if not team:
                 args["task_id"] = tref(tid)
             gate(agent, tid, name, args)
+            # after gate: a held task reads its hold's STOP first, never "go on"
+            if not takes and named not in (None, "") and parse_task(named) != tid:
+                raise ToolError(wrong_task_field(name, tid))
             # task_id is the session's field and not the tool's: every call of a task session is fenced by it,
             # whether or not the tool's own schema lists it (message_agent does not). So it is never the caller's
             # mistake here, and the check below must not read it as one.

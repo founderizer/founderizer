@@ -1394,6 +1394,34 @@ class ReadOutput(Outputs):
             kept = hub.q1("SELECT detail FROM calls WHERE name='read_output' ORDER BY id DESC LIMIT 1")["detail"]
             self.assertNotIn("attachment/file", kept)
 
+    def test_another_task_in_task_id_is_a_plain_refusal_and_a_stale_attempt_still_stops(self):
+        """Bug: a current session that wrote task_id (the task it wanted to read) in place of task got STOP, and its
+        agent ended a good task. It reads a plain refusal now, and nothing is read; a stale attempt still reads STOP,
+        with the same wrong field; task_id with the session's own task still works."""
+        own = self.new_task(owner="studio")
+        for args in ({"task_id": self.ref}, {"task_id": self.ref, "task": self.ref}):
+            result = self.read("studio", own, **args)
+            self.assertTrue(result["isError"], result)
+            self.assertEqual(self.words(result), f"read_output was refused and nothing happened: task_id is this "
+                                                 f"session's own task, T-{own}, never another task. read_output does "
+                                                 f"not take task_id: call it again with the fields that its "
+                                                 f"description lists. This is not a STOP: go on with your task.")
+        noted = hub.rpc("studio", {"id": 1, "method": "tools/call", "params": {"name": "report_progress", "arguments": {
+            "task_id": self.ref, "note": "x"}}}, {}, ("test-generation", f"T-{own}", "1"))["result"]
+        self.assertTrue(noted["isError"], noted)
+        self.assertEqual(self.words(noted), "STOP: stale or wrong task attempt. Do not report, deliver, or continue work.")
+        listed = self.read("studio", own, task=self.ref, task_id=f"T-{own}")
+        self.assertFalse(listed["isError"], listed)
+        self.assertTrue(self.words(listed).startswith(f"The hub holds 6 files of {self.out}"), listed)
+        hold = hub.ins("INSERT INTO holds(task,kind,by,state,created,attempt) VALUES(?,'pause','owner','requested',100,1)",
+                       (own,))
+        self.assertTrue(self.words(self.read("studio", own, task_id=self.ref)).startswith(f"STOP: T-{own} is paused"))
+        hub.q("UPDATE holds SET state='released' WHERE id=?", (hold,))
+        hub.q("UPDATE tasks SET attempt=2 WHERE id=?", (own,))
+        for args in ({"task_id": self.ref}, {"task": self.ref}):
+            self.assertEqual(self.words(self.read("studio", own, **args)),
+                             "STOP: stale or wrong task attempt. Do not report, deliver, or continue work.")
+
     def test_a_long_text_a_large_picture_a_long_list_and_a_large_file_say_what_they_leave_out(self):
         """Bugs: the counts of a cut text are wrong, or its rest has no way to the session; a picture past the model's
         limit goes into the answer, and every later turn of the session fails; a long list ends with no word that it
