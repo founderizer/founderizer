@@ -4755,13 +4755,20 @@ STANDING_COMPACT = 200000
 # keeps the user's messages, but a task, its steers and the hub's answers came as tool results. A fixed text, so that it
 # reaches the session when the hub cannot. The same words stand in the core rules for a runtime with no such hook, and
 # the manager, which has no task, reads its own reads.
-COMPACTED_LINE = ("Your conversation was just summarized, and the summary keeps only part of what tools gave you. "
-                  "Before you go on, read your task again: list_my_tasks, and read_history with its ref (T-<id>), give "
-                  "the task, its done-when line, its steers and the answers; see_standing gives your standing items.")
-MANAGER_COMPACTED_LINE = ("Your conversation was just summarized, and the summary keeps only part of what tools gave "
-                          "you. Before you go on, read again what your work needs: read_messages for what came in, "
-                          "see_goals for the goals and their plans, see_standing for your standing items, and see_team "
-                          "for your team.")
+# The text is fixed, and a session's list is not: a task session's core list (hub.CORE_TOOLS) and the manager's lack
+# see_standing and hold enable_capabilities; a hub from before the packs gives see_standing and no
+# enable_capabilities; and a task of a conversation whose person's access is narrowed holds hub.SCOPE_TOOLS, with
+# neither of the two and no list_my_tasks, and gets this hook too. So each line sends a session without condition
+# only to reads that each of its lists holds, and to every other read in a part that starts "If you hold" that tool
+# (test_context_size). The task's line is in each task's window command, which test_window_size keeps under 8 KiB.
+COMPACTED_LINE = ("A summary cut much of what tools gave you. First read your task, steers and answers again: "
+                  "read_history with its ref (T-<id>). If you hold list_my_tasks, it gives the ref. If you "
+                  "hold see_standing, it gives standing items; if you hold enable_capabilities and not "
+                  "see_standing, its pack knowledge_memory gives it.")
+MANAGER_COMPACTED_LINE = ("A summary cut much of what tools gave you. First read again what your work needs: "
+                          "read_messages for what came in, see_goals for the goals and their plans, and see_team "
+                          "for your team. If you hold see_standing, it gives standing items; if you hold "
+                          "enable_capabilities and not see_standing, its pack knowledge_memory gives it.")
 # What the summary keeps (the PreCompact hook): the hub holds no record of what a session did through its shell, and
 # rule 9 asks it never to repeat a send, a post or a payment; no tool gives again what the session holds; and keeping
 # active file paths and verified decisions avoids redundant re-reads after compaction.
