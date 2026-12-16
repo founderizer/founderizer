@@ -306,8 +306,9 @@ TOOLS = [
      "A line two spaces in is part of the message above it, whatever it says; the spaces are the read's.",
      S({"task_id": TASK_ID})),
     ("worker", "list_my_tasks", t_list_my_tasks,
-     "List your open tasks with their details, done-when line, earlier results they follow, and questions. "
-     "Pass task_id to mark that task as started.",
+     "List this session's open task with its details, done-when line, questions and any earlier result you can "
+     "read. The count covers only this task. You can't use it to check for other open work. Each successful call "
+     "marks this task as started. Omit task_id. It cannot select another task.",
      S({"task_id": TASK_ID})),
     ("worker", "report_progress", t_report_progress,
      "Record one short progress note on a task. Call it at each meaningful step so nobody has to wonder.",
