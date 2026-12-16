@@ -125,6 +125,11 @@ class Refused(Exception):
     for_good = None             # True: no later try of the same start goes better (refusals_for_good)
 
 
+class Lingering(Refused):
+    """Processes of an earlier attempt still run, or the processes cannot be read or signalled: the event waits, and
+    a start fails for good at its longest wait (start_failed), never over them."""
+
+
 @contextlib.contextmanager
 def refusals_for_good(said=True):
     """Round the command of a task's start: the next try meets a refusal of its form again (Refused.for_good). With
@@ -1192,6 +1197,140 @@ def process_gone(pid):
             return True
     r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     return not r.stdout.strip() or r.stdout.strip().startswith("Z")
+
+
+def event_attempt(value):
+    """The attempt that an event names, as an int of 1 or more, or None: a bool, a string, 0 or a negative number is no
+    attempt (JSON true is not 1)."""
+    return value if type(value) is int and 0 < value < 10 ** 9 else None
+
+
+def pid_exited(fd, timeout=0.0):
+    """True when the process that the pidfd `fd` pins has ended (its pidfd reads as ready); a zombie has ended."""
+    p = select.poll()
+    p.register(fd, select.POLLIN)
+    return bool(p.poll(int(timeout * 1000)))
+
+
+def pinned_attempt(proc, pid, fd, task, generation):
+    """The attempt of process `pid`, which the pidfd `fd` pins, when it is this user's and of `task` in hub generation
+    `generation`: an int. False: another's, or gone. None: not known (unreadable, two values of a field, an attempt that
+    is no number of 1 or more). Read while pinned and taken only when it lives after the read, so the files were its."""
+    base = os.path.join(proc, str(pid))
+    try:
+        if os.stat(base).st_uid != os.getuid():
+            return False
+        with open(base + "/environ", "rb") as f:
+            env = f.read().decode("utf-8", "replace").split("\0")
+    except FileNotFoundError:
+        return False                    # gone while it was read
+    except OSError:
+        return False if pid_exited(fd) else None
+    values = {k: [e[len(k) + 1:] for e in env if e.startswith(k + "=")]
+              for k in ("FLEET_TASK", "FLEET_GENERATION", "FLEET_ATTEMPT")}
+    if task not in values["FLEET_TASK"] or generation not in values["FLEET_GENERATION"] or pid_exited(fd):
+        return False
+    if len(values["FLEET_TASK"]) != 1 or len(values["FLEET_GENERATION"]) != 1 or len(values["FLEET_ATTEMPT"]) != 1 \
+            or not re.fullmatch(r"[1-9][0-9]{0,8}", values["FLEET_ATTEMPT"][0]):
+        return None
+    return int(values["FLEET_ATTEMPT"][0])
+
+
+def task_attempts(task, generation, proc=PROC):
+    """This user's processes of `task` in hub generation `generation` (pinned_attempt): ({pid: (attempt, pidfd)},
+    unknown), where unknown counts those whose attempt is not known (never signalled). The caller closes each pidfd.
+    None where a process cannot be pinned or signalled through its pin (no such folder, or no pidfd_open or
+    pidfd_send_signal: a Mac, an old kernel or Python). Raises OSError when the processes cannot be listed or pinned,
+    and when the folder cannot be looked at (access, I/O)."""
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        return None
+    try:
+        if not stat.S_ISDIR(os.stat(proc).st_mode):
+            return None
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    found, unknown, me = {}, 0, os.getpid()
+    try:
+        for name in os.listdir(proc):
+            if not name.isdigit() or int(name) == me:
+                continue
+            try:
+                fd = os.pidfd_open(int(name))
+            except ProcessLookupError:
+                continue                # gone
+            except OSError as e:
+                if e.errno == errno.ENOSYS and not found and not unknown:
+                    return None
+                raise
+            attempt = pinned_attempt(proc, name, fd, task, generation)
+            if type(attempt) is int:
+                found[int(name)] = (attempt, fd)
+                continue
+            unknown += attempt is None
+            os.close(fd)
+    except BaseException:
+        for _, fd in found.values():
+            os.close(fd)
+        raise
+    return found, unknown
+
+
+def end_pinned(fds, still, grace=5):
+    """SIGTERM, then SIGKILL after a grace time, each through the process's own pidfd, to each process of `fds` for
+    which still(pid, fd) holds right before its signal; one for which it does not is left alone from then on. Waits on
+    them and closes each pidfd. Returns (ended, left, skipped): how many that it signalled ended, the PIDs that it
+    signalled and that still live, and how many it left alone. Raises OSError when a signal cannot be sent."""
+    signalled, skipped = set(), set()
+    try:
+        for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2)):
+            alive = [p for p, fd in fds.items() if p not in skipped and not pid_exited(fd)]
+            for p in alive:
+                if not still(p, fds[p]):
+                    skipped.add(p)
+                    continue
+                try:
+                    signal.pidfd_send_signal(fds[p], sig)
+                except ProcessLookupError:
+                    pass
+                signalled.add(p)
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline and not all(pid_exited(fds[p]) for p in signalled - skipped):
+                time.sleep(0.2)
+        left = sorted(p for p in signalled - skipped if not pid_exited(fds[p]))
+        return len(signalled - skipped) - len(left), left, len(skipped)
+    finally:
+        for fd in fds.values():
+            os.close(fd)
+
+
+def end_older_attempts(task, generation, below, proc=PROC, grace=5, rounds=3):
+    """End this user's processes of `task` in `generation` whose attempt is below `below` (task_attempts), each checked
+    again right before its signal, and scan again, at most `rounds` times, for a child that one of them forked
+    meanwhile. Returns (ended, left, unknown): left holds the PIDs of an older attempt still alive at the end, which the
+    caller does not take as ended. None where processes cannot be pinned: nothing is signalled. Raises OSError when
+    the processes cannot be listed or signalled."""
+    def still(pid, fd):
+        attempt = pinned_attempt(proc, pid, fd, task, generation)
+        return type(attempt) is int and attempt < below
+    ended = 0
+    for n in range(rounds + 1):
+        scan = task_attempts(task, generation, proc)
+        if scan is None:
+            return None
+        known, unknown = scan
+        for fd in [fd for a, fd in known.values() if a >= below]:
+            os.close(fd)
+        old = {p: fd for p, (a, fd) in known.items() if a < below}
+        if not old:
+            return ended, [], unknown
+        if n == rounds:
+            for fd in old.values():
+                os.close(fd)
+            return ended, sorted(old), unknown
+        done, left, skipped = end_pinned(old, still, grace)
+        ended += done
+        if left:
+            return ended, left, unknown + skipped
 
 
 def end_processes(pids, grace=5):
@@ -10241,13 +10380,17 @@ class Helper:
         (refusals_for_good), and at the longest wait any other failure, which can pass until then, as a slow hub or a
         sign-in that was not renewed. A start that waits for an install has not failed."""
         extra = ev.get("extra") or {}
+        if isinstance(error, Lingering) and wait >= 300 and event_attempt(extra.get("attempt", 1)):
+            # never a start over an earlier attempt that still runs: the hub ends this attempt (start_never_comes)
+            self.report_start(ev.get("task"), str(error)[:200], final=extra.get("attempt", 1))
+            return
         closed = extra.get("shell_off")
         tried = isinstance(closed, dict) and closed.get("answer") is True and not isinstance(error, Installing) and \
             (wait >= 300 or getattr(error, "for_good", False))
         self.report_start(ev.get("task"), str(error)[:200] if isinstance(error, Refused) else type(error).__name__,
                           *([extra.get("attempt", 1)] if tried else []))
 
-    def report_start(self, task, reason, tried=None):
+    def report_start(self, task, reason, tried=None, final=None):
         """Why the start of a task's session failed (plan C6), told to the hub once for each distinct reason: the hub
         keeps it for the loss it causes and tells the requester once. The reason is the class of an error, the
         helper's own words of a refusal (a Refused, cut at 200 characters), or for a conversation what its locked
@@ -10256,15 +10399,16 @@ class Helper:
         A conversation's window (C-<id>) says so with its own kind, conversation_failed (Chat and files' SHOULD 2 on the
         flip): a start that the helper refused before any window, or a window that ended before its read twice for one
         message. A hub of before that kind answers 400 and is not asked again, where start_failed would make it read
-        C-<id> as the task <id> (its parse_task)."""
+        C-<id> as the task <id> (its parse_task). final: the attempt whose start can never come, told at each try."""
         conversation = CONVERSATION_WINDOW.fullmatch(str(task))
         if not (re.fullmatch(r"T-\d+", str(task)) or conversation) or \
-                (tried is None and self.start_reports.get(task) == reason):
+                (tried is None and final is None and self.start_reports.get(task) == reason):
             return
         try:
             code, _ = http("POST", f"/helper/dialog/{self.agent}/{task}",
                            dict({"kind": "conversation_failed" if conversation else "start_failed", "reason": reason},
-                                **({"tried": True, "attempt": tried} if tried is not None else {})),
+                                **({"tried": True, "attempt": tried} if tried is not None else
+                                   {"final": True, "attempt": final} if final is not None else {})),
                            timeout=10)
         except (urllib.error.URLError, OSError, ValueError):
             return
@@ -12251,6 +12395,7 @@ class Helper:
                 self.report_start(task, "its window ended before its session read the task" +
                                   (f" (its runner said: {seen})" if seen else ""))
             elif task not in self.look_sure():
+                self.end_older(task, extra.get("generation"), event_attempt(extra.get("attempt", 1)))
                 session = str(uuid.uuid4())     # a new id for every start, so a repeated start never reuses one
                 # an app-server task's runner reads the account's list itself at its start (screen_runner
                 # default_model), which is fresher than this helper's reading of up to six hours
@@ -14573,6 +14718,40 @@ class Helper:
         found |= {pid for pid, args in (also or {}).items() if args_of.get(pid) == args}
         keep = self.runtime(target, rows) if keep_runtime and pane is not None else set()
         return {pid: args_of[pid] for pid in found - keep - {os.getpid()} if pid in args_of}
+
+    def end_older(self, task, generation, below):
+        """At a new start of attempt `below` of `task`: end the processes of its earlier attempts in the same hub
+        generation (end_older_attempts), a session that the old window's close did not end. Never `below`, a later
+        attempt or a process whose attempt is not known. Raises Lingering, so that the start waits and at its longest
+        wait fails for good (start_failed), when one of them still runs or the processes cannot be listed or
+        signalled. With no valid attempt or generation, or where processes cannot be pinned, it ends nothing; a first
+        attempt has none before it and reads nothing."""
+        if not generation or event_attempt(below) is None or below == 1:
+            return
+        try:
+            done = end_older_attempts(task, str(generation), below)
+        except OSError as e:
+            raise Lingering(f"{task}: the processes of its earlier attempts could not be read or ended "
+                            f"({type(e).__name__})")
+        if done is None:
+            self.say_seldom("unpinned", f"{task}: this machine cannot pin a process (no pidfd), so no process of "
+                                        f"an earlier attempt was ended; the start goes on")
+            return
+        ended, left, unknown = done
+        if ended:
+            self.say(f"{task}: ended {ended} process(es) of earlier attempts")
+        if unknown:     # a user's systemd and gpg-agent are never readable: not at each start
+            said = f"{task}: {unknown} process(es) of this user whose attempt could not be read were left alone"
+            self.say(said) if ended or left else self.say_seldom("unknown", said)
+        if left:
+            raise Lingering(f"{task}: processes of its earlier attempts still run: {', '.join(map(str, left))}")
+
+    def say_seldom(self, key, text, every=3600):
+        """say(text) at most once in `every` seconds for each key."""
+        last = self.__dict__.setdefault("said_at", {})
+        if key not in last or time.monotonic() - last[key] >= every:
+            last[key] = time.monotonic()
+            self.say(text)
 
     def quiesce(self, window, generation, keep_runtime, also=None):
         """End every process of this task (TERM, then KILL), except a paused session's own runtime.

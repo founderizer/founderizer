@@ -19,13 +19,17 @@ fleet.py when a test file calls it). test_ui_api.HubProcesses checks all of it.
 
 And no test reads or writes the home folder of the person who runs it: the helper's side with scratch_home, a hub's
 own files with hub_files."""
+import atexit
 import contextlib
+import functools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import uuid
 from unittest.mock import patch
@@ -232,3 +236,144 @@ def scratch_home():
     for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):        # the stop of patch.dict gives them back
         os.environ.pop(name, None)
     return folder
+
+
+# What the queue's sandbox allows a test step (T-10163): some steps there lost a local connection, and no log said what
+# the sandbox's limits are. Only a step of testrun_server/sandbox_run.py ("sandbox_run.py unit <its result file>")
+# prints these lines, so a run on a Mac, on a developer's machine or of a test's own child stays as it was. The log goes
+# to the queue, and its lines of tests are read as results: so each value here is a number or a word of this file.
+LIMITS_LINE = 150       # characters: the end of a failed step's log, of which the queue keeps little, holds two lines
+HIDDEN = ((ConnectionRefusedError, "refused"), (ConnectionResetError, "reset"), (ConnectionAbortedError, "aborted"),
+          (BrokenPipeError, "broken-pipe"), (TimeoutError, "timeout"), (json.JSONDecodeError, "not-json"),
+          (FileNotFoundError, "no-file"), (PermissionError, "no-access"), (OSError, "os-error"))
+
+
+def _limit(read, words=()):
+    """What `read` gives when it is a number of at most 10 digits or one of `words`, else "unreadable", also when it
+    fails: it never stops a run."""
+    try:
+        found = str(read()).strip()
+        return found if found in words or re.fullmatch("[0-9]{1,10}", found) else "unreadable"
+    except Exception:
+        return "unreadable"
+
+
+def _file(path):
+    with open(path, encoding="ascii", errors="replace") as f:
+        return f.read()
+
+
+def _pids():
+    """(pids.max, pids.current, level) of the cgroup with the least room left: this process's own ("own") or one above
+    it ("up1" is its parent), because the limit of each holds here. With no limit, those of the nearest one that can be
+    read. A "?" after the level: a cgroup on the way could not be read, so a tighter limit can be there. (The machine's
+    own top folder has no such files, which is no doubt.)"""
+    top, levels, doubt = "/sys/fs/cgroup", [], ""
+    try:
+        path = next(line[3:] for line in _file("/proc/self/cgroup").splitlines() if line.startswith("0::"))
+        folder = os.path.normpath(top + path)
+        if folder != top and not folder.startswith(top + "/"):
+            raise ValueError(folder)
+        for level in range(100):
+            absent = []
+
+            def read(name):
+                try:
+                    return _file(f"{folder}/{name}")
+                except FileNotFoundError:
+                    absent.append(name)
+                    raise
+            most, now = _limit(lambda: read("pids.max"), ("max",)), _limit(lambda: read("pids.current"))
+            if "unreadable" in (most, now) and not (folder == top and len(absent) == 2):
+                doubt = "?"
+            if most != "unreadable":
+                levels.append((most, now, f"up{level}" if level else "own"))
+            if folder == top:
+                break
+            folder = os.path.dirname(folder)
+        else:
+            doubt = "?"
+    except Exception:
+        doubt = "?"
+
+    def room(one):      # a limit whose count is not known comes after each whole one, and no limit comes last
+        most, now, _level = one
+        return (2, 0) if most == "max" else (1, int(most)) if now == "unreadable" else (0, int(most) - int(now))
+    most, now, level = min(levels, key=room) if levels else ("unreadable", "unreadable", "")
+    return most, now, level + doubt or "?"
+
+
+def _nproc():
+    import resource
+    soft = resource.getrlimit(resource.RLIMIT_NPROC)[0]
+    return "unlimited" if soft == resource.RLIM_INFINITY else soft
+
+
+@functools.lru_cache(maxsize=None)
+def _kernel():
+    """uname -r, read once: a test can put its own os.uname there later."""
+    try:
+        return re.fullmatch(r"[0-9A-Za-z.+_~-]{1,64}", os.uname().release)[0]
+    except Exception:
+        return "unreadable"
+
+
+def _hidden(error):
+    """The word of HIDDEN for the error that `error` hides (raise ... from None), "other" for each type that is not
+    there, None when it hides none. The type's own name is a test's text, so it is never printed."""
+    if not getattr(error, "__suppress_context__", False) or error.__context__ is None:
+        return None
+    return next((word for kind, word in HIDDEN if type(error.__context__) is kind), "other")
+
+
+def limits_line(attempt, when, error=None):
+    """One line: ulimit -u, the cgroup's pids.max and pids.current with their level (_pids), this process's threads as
+    Python and as the kernel count them, the type of an error that `error` hides (_hidden), and the kernel (uname
+    -r), which comes last: it alone gives way when the line is full."""
+    most, now, level = _pids()
+    hid = _hidden(error)
+    threads = _limit(lambda: next(one[8:] for one in _file("/proc/self/status").splitlines()
+                                  if one.startswith("Threads:")))
+    line = (f"limits try={attempt} {when}: nproc={_limit(_nproc, ('unlimited',))} pids.max={most} pids.current={now} "
+            f"level={level} active={_limit(threading.active_count)} Threads={threads}" + (f" hid={hid}" if hid else ""))
+    room = LIMITS_LINE - len(line) - len(" uname=")
+    return line + (f" uname={_kernel()[:room]}" if room > 0 else "")
+
+
+def report_limits(argv):
+    """In a step of the sandbox: a line now, one at the first error or failure, and both again as the last lines of the
+    log, because the queue keeps only a log's end. `try` is the sandbox's number of this try (its result folder's
+    name): a step's second try has a higher one."""
+    if os.path.basename(argv[0]) != "sandbox_run.py" or argv[1:2] != ["unit"] or len(argv) < 4:
+        return
+    attempt = os.path.basename(os.path.dirname(argv[2]))
+    attempt = attempt if re.fullmatch("[0-9]{1,6}", attempt) else "?"
+    start, first = limits_line(attempt, "start"), []
+
+    def say(text):      # from a new line: a test can leave its last one open
+        with contextlib.suppress(Exception):    # (python flushes stdout before atexit: no test's words come after)
+            sys.__stderr__.write("\n" + text + "\n")
+            sys.__stderr__.flush()
+
+    def look(args, kwargs):
+        """The line of the first error: `err`, by its name or as the last one, is (type, value, traceback), or None for
+        a subTest that passed. The step's own result is a class of sandbox_run.py: one that a test makes is not it."""
+        error = kwargs["err"] if "err" in kwargs else args[-1]
+        if error and not first and type(args[0]).__module__ == "__main__":
+            first.append(limits_line(attempt, "error", error[1]))
+            say(first[0])
+
+    def watched(was):
+        @functools.wraps(was)
+        def add(*args, **kwargs):
+            with contextlib.suppress(Exception):        # what this report cannot do is never the test's failure
+                look(args, kwargs)
+            return was(*args, **kwargs)
+        return add
+    for name in ("addError", "addFailure", "addSubTest"):
+        setattr(unittest.TestResult, name, watched(getattr(unittest.TestResult, name)))
+    say(start)
+    atexit.register(lambda: say(start + "\n" + (first[0] if first else f"limits try={attempt} error: missing")))
+
+
+report_limits(sys.argv)

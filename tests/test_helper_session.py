@@ -7,6 +7,7 @@ import ast
 import glob
 import json
 import os
+import pathlib
 import pwd
 import re
 import shlex
@@ -97,10 +98,10 @@ class HelperSession(unittest.TestCase):
         with patch.object(fleet, "KIT", kit):
             fleet.start_window("fleet-studio", "owner-chat", f"/bin/pwd > {shlex.quote(out)}")
         for _ in range(50):
-            if os.path.exists(out) and open(out).read().strip():
+            if os.path.exists(out) and pathlib.Path(out).read_text().strip():
                 break
             time.sleep(0.1)
-        self.assertIn(open(out).read().strip(), {kit, os.path.realpath(kit)})
+        self.assertIn(pathlib.Path(out).read_text().strip(), {kit, os.path.realpath(kit)})
 
     def test_a_session_that_is_there_is_left_alone_and_says_nothing(self):
         """One round per poll, so the round must cost one tmux reading and no line in the log when nothing is
@@ -409,7 +410,7 @@ class StartText(unittest.TestCase):
         for name, other in (("RULES.md", "Rules for every agent, with one more."),
                             ("rules/lead.md", "Rules for a lead, with one more."),
                             ("profiles/dev-lead.md", "Looks after the web app and its tests.")):
-            before = open(os.path.join(self.kit, name)).read()
+            before = pathlib.Path(self.kit, name).read_text()
             self.write(name, other)
             self.assertNotEqual(text(), first, name)
             self.write(name, before)
