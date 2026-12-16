@@ -14,8 +14,8 @@ import door_targets
 
 ROOT = door_targets.OPS_ROOT
 
-# apt's and dpkg's own files, debconf's, ucf's, dpkg's alternatives links, the certificates' hooks and list, and
-# Python's own settings.
+# apt's and dpkg's own files, debconf's, ucf's, dpkg's alternatives links, the certificates' hooks and list, OpenSSL's
+# settings, and Python's and Perl's own settings and modules.
 PACKAGE_STATE = (
     "/etc/apt/sources.list", "/etc/apt/sources.list.d/extra.list", "/etc/apt/sources.list.d/extra.sources",
     "/etc/apt/trusted.gpg", "/etc/apt/trusted.gpg.d/extra.gpg", "/etc/apt/keyrings/extra.gpg",
@@ -28,7 +28,8 @@ PACKAGE_STATE = (
     "/var/lib/dpkg/updates/0001", "/etc/dpkg/dpkg.cfg.d/extra", "/etc/debconf.conf",
     "/var/cache/debconf/config.dat", "/etc/needrestart/conf.d/extra.conf", "/etc/ucf.conf", "/var/lib/ucf/hashfile",
     "/var/lib/ucf/registry", "/etc/alternatives/awk", "/etc/alternatives/editor",
-    "/etc/ca-certificates/update.d/extra", "/etc/ca-certificates.conf", "/etc/python3/debian_config")
+    "/etc/ca-certificates/update.d/extra", "/etc/ca-certificates.conf", "/etc/python3/debian_config",
+    "/etc/ssl/openssl.cnf", "/etc/perl/sitecustomize.pl", "/etc/perl/Debconf/FrontEnd/Extra.pm")
 
 # apt's Dir::Etc, Dir::State and Dir::Cache defaults (apt-config dump, apt 2.8.4), each made absolute.
 APT_DIRS = (
@@ -81,7 +82,8 @@ class PackageState(unittest.TestCase):
         props = [a for a in ROOT.box("x") if a.startswith("ReadOnlyPaths=")]
         for path in ("/etc/apt", "/var/lib/apt", "/var/cache/apt", "/var/lib/dpkg", "/etc/debconf.conf",
                      "/var/cache/debconf", "/etc/ucf.conf", "/var/lib/ucf", "/etc/alternatives",
-                     "/etc/ca-certificates/update.d", "/etc/ca-certificates.conf", "/etc/python3"):
+                     "/etc/ca-certificates/update.d", "/etc/ca-certificates.conf", "/etc/python3",
+                     "/etc/ssl/openssl.cnf", "/etc/perl", "/etc/python3.8", "/etc/python3.20"):
             self.assertIn(f"ReadOnlyPaths=-{path}", props)
 
     def test_exec_never_runs_dpkg_s_configure(self):
@@ -102,19 +104,20 @@ class PackageState(unittest.TestCase):
                 self.assertTrue(ROOT.root_runs(path + "/extra"))
 
     def test_python_s_own_settings_folders_are_places_where_root_runs_what_it_finds(self):
-        """Each /etc/python3.N that is there when ops-root starts is in ROOT_RUNS: a file install refuses it by its
-        own name and through the link in /usr that Python loads it by."""
-        for version in ("3.12", "3.13"):
+        """Each /etc/python3.N from 3.8 to 3.20, and each other one that is there when ops-root starts, is in
+        ROOT_RUNS: a file install refuses it by its own name and through the link in /usr that Python loads it by."""
+        for version in ("3.12", "3.21"):
             os.makedirs(f"{self.tmp}/etc/python{version}")
             os.makedirs(f"{self.tmp}/usr/lib/python{version}")
             os.symlink(f"{self.tmp}/etc/python{version}/sitecustomize.py",
                        f"{self.tmp}/usr/lib/python{version}/sitecustomize.py")
-        self.assertEqual(ROOT.python_etc(self.tmp), ("/etc/python3.12/", "/etc/python3.13/"))
-        self.assertLessEqual(set(ROOT.python_etc("")), set(ROOT.ROOT_RUNS))
+        fixed = {f"/etc/python3.{minor}/" for minor in range(8, 21)}
+        self.assertEqual(ROOT.python_etc(self.tmp), tuple(sorted(fixed | {"/etc/python3.21/"})))
+        self.assertLessEqual(fixed, set(ROOT.ROOT_RUNS))
         data = b"x\n"
         digest = hashlib.sha256(data).hexdigest()
         with patch.object(ROOT, "ROOT_RUNS", ROOT.ROOT_RUNS + ROOT.python_etc(self.tmp)):
-            for version in ("3.12", "3.13"):
+            for version in ("3.12", "3.21"):
                 for name in (f"/etc/python{version}/sitecustomize.py", f"/usr/lib/python{version}/sitecustomize.py"):
                     with self.subTest(path=name):
                         with self.assertRaisesRegex(ROOT.Refused, "a place where root runs what it finds"):
@@ -124,6 +127,20 @@ class PackageState(unittest.TestCase):
                                                     if name.startswith("/etc/") else "is a link"):
                             ROOT.do_file({"args": [name, "0644", self.me], "sha256": digest}, data)
                         self.assertFalse(os.path.exists(f"{self.tmp}/etc/python{version}/sitecustomize.py"))
+
+    def test_a_box_holds_the_settings_folder_of_a_python_that_has_not_come(self):
+        """A Python that the install form brings later keeps a sitecustomize.py that it finds in its folder, so each
+        folder of the range that is absent is made before the box, and its file is no file install's."""
+        self.hold()
+        for version in ("3.8", "3.15", "3.20"):
+            folder = f"{self.tmp}/etc/python{version}"
+            with self.subTest(version=version):
+                self.assertTrue(os.path.isdir(folder) and not os.path.islink(folder))
+                with self.assertRaisesRegex(ROOT.Refused, "a place where root runs what it finds"):
+                    ROOT.do_file({"args": [f"/etc/python{version}/sitecustomize.py", "0644", self.me],
+                                  "sha256": hashlib.sha256(b"x\n").hexdigest()}, b"x\n")
+                self.assertEqual(os.listdir(folder), [])
+        self.assertTrue(os.path.isdir(self.tmp + "/etc/perl"))
 
     def hold(self, default=b"Name: config\nDriver: File\nFilename: /var/cache/debconf/config.dat\n"):
         for folder in ("/etc/ca-certificates", "/var/cache", "/usr/share/debconf"):

@@ -180,12 +180,13 @@ PROTECTED += RUNTIME_ETC
 # scripts (the logrotate form runs them), sudo's rules, root's logins and home, root's programs and the libraries that
 # they load (ops-root's own Python, and the release helper that rollback runs), the linker's lists, the package
 # manager's settings, hooks, sources, keys, indexes, cache and database, ucf's settings and records, dpkg's alternatives
-# links, the certificates' hooks and Python's own settings (the next install or purge runs them), the hooks of a new
-# kernel, the network and certbot (renew-certs runs them), and who may run what as root. No file install writes in them,
-# and the box sees them read-only: an app's unit comes by unit-new, its sudoers line and its release helper by app-new,
-# and the rest by the run form, with the owner's yes. Each box first makes every absent one (hold_root_runs), as for
-# RUNTIME_ETC. Unlike PROTECTED, an exec command names them, and same, covers and drop take them. A root daemon's own
-# settings stay the agent's to write, even where one can load code (nginx's load_module).
+# links, the certificates' hooks, OpenSSL's settings, and Python's and Perl's own settings and modules (the next install
+# or purge runs them), the hooks of a new kernel, the network and certbot (renew-certs runs them), and who may run what
+# as root. No file install writes in them, and the box sees them read-only: an app's unit comes by unit-new, its sudoers
+# line and its release helper by app-new, and the rest by the run form, with the owner's yes. Each box first makes every
+# absent one (hold_root_runs), as for RUNTIME_ETC. Unlike PROTECTED, an exec command names them, and same, covers and
+# drop take them. A root daemon's own settings stay the agent's to write, even where one can load code (nginx's
+# load_module).
 ROOT_RUNS = (
     "/etc/systemd/system/", "/etc/systemd/system.control/", "/etc/systemd/system.attached/", "/etc/systemd/user/",
     "/etc/systemd/system.conf", "/etc/systemd/system.conf.d/", "/etc/systemd/user.conf", "/etc/systemd/user.conf.d/",
@@ -201,15 +202,18 @@ ROOT_RUNS = (
     "/etc/ld.so.conf", "/etc/ld.so.conf.d/", "/etc/ld.so.cache",
     "/etc/apt/", "/var/lib/apt/", "/var/cache/apt/", "/var/lib/dpkg/", "/etc/debconf.conf", "/var/cache/debconf/",
     "/etc/ucf.conf", "/var/lib/ucf/", "/etc/alternatives/", "/etc/ca-certificates/update.d/",
-    "/etc/ca-certificates.conf", "/etc/python3/",
+    "/etc/ca-certificates.conf", "/etc/ssl/openssl.cnf", "/etc/python3/", "/etc/perl/",
     "/etc/dpkg/", "/etc/kernel/", "/etc/initramfs-tools/", "/etc/needrestart/", "/etc/network/",
     "/etc/networkd-dispatcher/", "/etc/dhcp/", "/etc/letsencrypt/renewal/", "/etc/letsencrypt/renewal-hooks/", "/etc/letsencrypt/cli.ini")
 
 
 def python_etc(root):
-    "Each of Python's own settings folders, /etc/python3.N, that is there: each root Python run reads one at its start."
+    """Python's own settings folders, /etc/python3.N, that each root Python run reads at its start: each one that is
+    there, and each from 3.8 to 3.20 also where it is absent, so that a box cannot put one there before its Python
+    comes (the hold makes the absent ones)."""
     import glob
-    return tuple(sorted(p[len(root):] + "/" for p in glob.glob(glob.escape(root + "/etc") + "/python3.*")))
+    there = {p[len(root):] + "/" for p in glob.glob(glob.escape(root + "/etc") + "/python3.*")}
+    return tuple(sorted(there | {f"/etc/python3.{minor}/" for minor in range(8, 21)}))
 
 
 ROOT_RUNS += python_etc(ROOT)
