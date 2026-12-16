@@ -680,7 +680,8 @@ READS_OFF = ("This fleet does not take a read as a check yet: it is still tested
              "often it looks.")
 # Only in the hub's memory. marks: {rule: {"times", "manual": [run ids]}} of the rules that wait for a read;
 # running: the rules whose read runs; fails: failed reads in a row; unread: marks in a row that no read took;
-# last: (the second, the count of items) of the last good read; quiet: good reads since the last quiet run; faults:
+# last: (the second, the count of items) of the last good read; quiet: (the rule's revision, its good reads since the
+# last quiet run), a count of one revision only, because an edit, a pause and a resume each end a series; faults:
 # reads in a row that a fault of the hub's own code ended with no decision, which count as times with no read;
 # manual: {rule: the run of its open Check now or Run task now}, which a rule has one of at most (check_now).
 READ = {"marks": {}, "running": set(), "fails": {}, "unread": {}, "last": {}, "quiet": {}, "faults": {}, "manual": {}}
@@ -971,6 +972,7 @@ def read_failed_run(t, code, said, t0, run=None):
     if r and (run is None or r["state"] == "waiting"):      # a manual run that ended meanwhile gets no result
         try:
             check_result(trigger_row(t["id"]), r, {"ok": False, "error": code, "said": said}, t0)
+            READ["quiet"].pop(t["id"], None)    # a failed run ends the quiet reads that wrote no row
         except Exception:
             if run is None:         # the row said "error" before its decision: with no decision it goes
                 with area("quiet"):
@@ -1036,7 +1038,10 @@ def read_good(t, spec, items, ident, t0, manual=None):
     if gap and not any(read_line_key(x)[0] == read_line_key(gap)[0] for x in printed):
         printed.append(gap)
     if manual is None and set(printed) == set(accepted) and not t["failures"] and not lost_lines(t)[1]:
-        READ["quiet"][tid] = READ["quiet"].get(tid, 0) + 1
+        # (revision, how many, the second of the first): the quiet reads since the rule's last row, of one revision
+        kept = READ["quiet"].get(tid)
+        READ["quiet"][tid] = (t["revision"], kept[1] + 1, kept[2]) if kept and kept[0] == t["revision"] else \
+            (t["revision"], 1, t0)
         if since is not None:       # a good read that adds no line ends the time with no good read
             with area("quiet"):
                 q("DELETE FROM kv WHERE k=?", (READ_GAP + str(tid),))
@@ -1045,6 +1050,8 @@ def read_good(t, spec, items, ident, t0, manual=None):
     r = q1("SELECT * FROM trigger_runs WHERE id=?", (run,))
     if not r or (manual is not None and r["state"] != "waiting"):       # a manual run that ended meanwhile
         return
+    # the row before it, which check_result folds into this run when both are quiet runs of one revision
+    prev = q1("SELECT id, reason FROM trigger_runs WHERE trigger_id=? AND id<? ORDER BY id DESC LIMIT 1", (tid, run))
     try:
         check_result(trigger_row(tid), r, {"ok": True, "lines": printed}, t0)
     except Exception:
@@ -1052,13 +1059,25 @@ def read_good(t, spec, items, ident, t0, manual=None):
             with area("quiet"):
                 q("DELETE FROM trigger_runs WHERE id=? AND finished IS NULL", (run,))
         raise
-    after = q1("SELECT state FROM trigger_runs WHERE id=?", (run,))
+    # the quiet reads that wrote no row belong only to the next row of the rule: a decision of any other kind, or a
+    # row that is no run of the series, ends them (also a run that waits, which check_result decides again later)
+    quiet = READ["quiet"].pop(tid, None)
+    after = q1("SELECT state, reason FROM trigger_runs WHERE id=?", (run,))
     if after and after["state"] in ("quiet", "started", "joined") and not r["check_now"]:
         with area("quiet"):         # the run is accepted: the run before it keeps no lines, and the gap is told
+            folded = prev is not None and not q1("SELECT 1 FROM trigger_runs WHERE id=?", (prev["id"],))
+            if after["state"] == "quiet" and folded and str(prev["reason"] or "").startswith(READ_BASE_SAID):
+                # the base row was folded into this run: the row stands for the base too, and keeps its reason
+                own = after["reason"]
+                q("UPDATE trigger_runs SET reason=? WHERE id=?",
+                  (READ_BASE_SAID + (" " + own if own and not own.startswith(READ_BASE_SAID) else ""), run))
             q("UPDATE trigger_runs SET lines=NULL WHERE trigger_id=? AND id<>? AND lines IS NOT NULL AND state IN "
               "('quiet','started','joined')", (tid, run))
-            if after["state"] == "quiet" and READ["quiet"].get(tid):
-                q("UPDATE trigger_runs SET runs=COALESCE(runs,1)+? WHERE id=?", (READ["quiet"].pop(tid), run))
+            if after["state"] == "quiet" and quiet and quiet[0] == r["revision"]:
+                # (the quiet reads of an older revision belong to no row of this one.) A row that folded keeps the
+                # time its series began; one that did not begins with the first of these reads
+                q("UPDATE trigger_runs SET runs=COALESCE(runs,1)+?, created=CASE WHEN ? THEN created ELSE ? END "
+                  "WHERE id=?", (quiet[1], int(folded), quiet[2], run))
             if since is not None:
                 q("DELETE FROM kv WHERE k=?", (READ_GAP + str(tid),))
 

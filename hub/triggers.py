@@ -1548,9 +1548,11 @@ def check_result(t, r, body, t0, stored=None, held=None):
                 state = "not_started"
     fold = None
     if state == "quiet" and not r["check_now"]:
-        prev = q1("SELECT id, state, check_now, created, runs FROM trigger_runs WHERE trigger_id=? AND id<? ORDER BY "
-                  "id DESC LIMIT 1", (t["id"], r["id"]))
-        fold = prev if prev and prev["state"] == "quiet" and not prev["check_now"] else None
+        prev = q1("SELECT id, state, check_now, created, runs, revision FROM trigger_runs WHERE trigger_id=? AND id<? "
+                  "ORDER BY id DESC LIMIT 1", (t["id"], r["id"]))
+        # an edit, a pause and a resume each raise the revision: a series counts the runs of one revision only
+        fold = prev if prev and prev["state"] == "quiet" and not prev["check_now"] and \
+            prev["revision"] == r["revision"] else None
     answer, event, parent = {"decision": state, "task": None}, None, None
     head, rest = wakeups.split_lines(new or [], WAKE_LINES_BUDGET)
     if cases is not None:       # the case lines go one by one below, never as one wake with more lines after it

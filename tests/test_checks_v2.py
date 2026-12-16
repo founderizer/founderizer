@@ -18,6 +18,7 @@ import fleet
 import hub
 import lifecycle
 import wakeups as w
+from test_read_checks import Reads
 from test_release_turns import helper_reports
 from test_ui_api import OwnerAPI
 from leftovers import scratch_home
@@ -40,7 +41,7 @@ def setUpModule():
 def load_tests(loader, _tests, _pattern):
     """Only the cases that each class of this file defines itself: Lines gets its server from OwnerAPI."""
     suite = unittest.TestSuite()
-    for cls in (Module, Lines, Runner):
+    for cls in (Module, Lines, ReadRuns, Runner):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -239,6 +240,37 @@ class Lines(OwnerAPI):
         self.assertEqual(hub.run_view(hub.q1("SELECT * FROM trigger_runs WHERE trigger_id=?", (t["id"],)))["runs"], 3)
         seen = self.tool("vps", "see_triggers", {"trigger_id": t["id"]})[0]
         self.assertIn("quiet, 3 quiet runs in a row since", seen)
+
+    def test_a_quiet_series_ends_when_the_rule_changes_or_is_paused(self):
+        # T-7879: a quiet run of the old revision never folds into a run of the new one, so a row never counts runs
+        # of a check that no longer exists, nor shows a start from before its own revision
+        t = self.save("vps", "req-quiet-21")
+        for _ in range(2):
+            self.assertEqual(self.once(t, [])[0]["decision"], "quiet")
+        t = hub.trigger_row(t["id"])
+        edited = self.clock
+        text, error = self.tool("vps", "save_trigger", {"request_id": "req-quiet-22", "trigger_id": t["id"],
+                                                        "base_revision": t["revision"],
+                                                        "task": dict(TASK, title="New and old tickets")})
+        self.assertFalse(error, text)
+        for _ in range(2):
+            self.assertEqual(self.once(t, [])[0]["decision"], "quiet")
+        t = hub.trigger_row(t["id"])
+        for i, action in enumerate(("pause", "resume")):
+            text, error = self.tool("vps", "change_trigger", {"request_id": f"req-quiet-2{3 + i}",
+                                                              "trigger_id": t["id"], "base_revision": t["revision"],
+                                                              "action": action})
+            self.assertFalse(error, text)
+            t = hub.trigger_row(t["id"])
+        self.assertEqual(self.once(t, [])[0]["decision"], "quiet")
+        rows = hub.q("SELECT revision, runs, created FROM trigger_runs WHERE trigger_id=? ORDER BY id", (t["id"],))
+        first = rows[0]["revision"]
+        # a row that folded nothing keeps runs NULL, which run_view reads as 1
+        self.assertEqual([(r["revision"] - first, r["runs"] or 1) for r in rows], [(0, 2), (1, 2), (3, 1)])
+        self.assertGreaterEqual(rows[1]["created"], edited)      # the series began after the edit, not before it
+        seen = self.tool("vps", "see_triggers", {"trigger_id": t["id"]})[0]
+        self.assertNotIn("4 quiet runs in a row", seen)
+        self.assertNotIn("5 quiet runs in a row", seen)
 
     def test_new_lines_wake_the_agent_once_with_the_lines_encoded(self):
         t = self.save("vps", "req-lines-01")
@@ -823,6 +855,122 @@ class Lines(OwnerAPI):
         later = self.open_session("seo")                   # a later session: the check is no longer new
         self.assertNotIn("NEW", hub.checks_start_text("seo", hub.parse_task(later[1])))
         self.assertEqual(hub.checks_start_text("vps", hub.parse_task(self.sessions["vps"][1])), "")
+
+
+class ReadRuns(Reads):
+    """The rows of a read rule's quiet runs (T-7884), on test_read_checks' stand-in Gmail: only this class's cases."""
+
+    def until_written(self, t):
+        """Due times of the rule, each with its read, until a read writes a row. Returns how many reads it took."""
+        written, calls = self.runs(t)[-1]["id"], self.box.calls     # (a fold keeps the count of rows)
+        while self.runs(t)[-1]["id"] == written:
+            self.minutes(t, 1)
+            self.assertLess(self.box.calls - calls, 20)
+        return self.box.calls - calls
+
+    def change(self, t, request_id, tool, **args):
+        text, error = self.tool("support", tool, dict(args, request_id=request_id, trigger_id=t["id"],
+                                                      base_revision=hub.trigger_row(t["id"])["revision"]))
+        self.assertFalse(error, text)
+
+    def test_quiet_reads_of_a_revision_are_never_counted_in_a_row_of_the_next(self):
+        # T-7884: the count of quiet reads that wrote no row is kept for one revision of the rule: after an edit, a
+        # pause or a resume, the first quiet row of the new revision counts its own reads only
+        # the second mail's date is in the future: Gmail gives it on, so its line stays until it is gone from the answer
+        mails = [self.box.add(self.clock - 300), self.box.add(self.clock + 10 ** 6)]
+        t = self.save(check={"read": "gmail_label", "args": {"hours": 1}}, schedule={"kind": "every", "minutes": 30})
+        self.minutes(t, 3)                                      # three quiet reads that write nothing
+        self.assertEqual(len(self.runs(t)), 1)
+        self.change(t, "req-read-0002", "save_trigger", task=dict(TASK, title="New mail for support now"))
+        self.box.mails.remove(mails[0])
+        n = self.until_written(t)                               # the line leaves when it is old: one quiet row
+        last = self.runs(t)[-1]
+        self.assertEqual((last["state"], last["revision"], last["runs"] or 1),
+                         ("quiet", hub.trigger_row(t["id"])["revision"], n))
+        self.minutes(t, 3)
+        self.change(t, "req-read-0003", "change_trigger", action="pause")
+        self.change(t, "req-read-0004", "change_trigger", action="resume")
+        self.box.mails.remove(mails[1])
+        n = self.until_written(t)
+        last = self.runs(t)[-1]
+        self.assertEqual((last["state"], last["revision"], last["runs"] or 1),
+                         ("quiet", hub.trigger_row(t["id"])["revision"], n))
+        self.assertEqual(self.new_tasks(), [])
+
+    def quiet_row_after(self, t, reads, folds=False):
+        """reads quiet reads that write nothing, then the first mail goes and the reads until its line leaves write
+        one quiet row. Returns that row, the second of the first of those reads and how many reads it took. folds: the
+        row folds into the row before it (else it is a row of its own)."""
+        before = self.runs(t)[-1]["id"]
+        first = self.minutes(t, 1)
+        self.minutes(t, reads - 1)
+        self.assertEqual(self.runs(t)[-1]["id"], before)        # nothing written yet
+        self.box.mails.remove(self.box.mails[0])
+        n = self.until_written(t)
+        rows = self.runs(t)
+        self.assertEqual(rows[-2]["id"] != before, folds)
+        return rows[-1], first, reads + n
+
+    def test_a_quiet_row_that_did_not_fold_begins_with_the_first_of_its_reads(self):
+        # T-7986: after a pause and a resume that keep the base, the first quiet row of the new revision does not fold
+        # into the base; it counts the reads held in memory and says the second of the first of them
+        self.box.add(self.clock + 10 ** 6)     # (a date in the future: its line stays until the mail is gone)
+        t = self.save(check={"read": "gmail_label", "args": {"hours": 1}}, schedule={"kind": "every", "minutes": 30})
+        self.change(t, "req-read-0002", "change_trigger", action="pause")
+        self.change(t, "req-read-0003", "change_trigger", action="resume")
+        self.assertEqual(len(self.runs(t)), 1)                  # the base is kept
+        last, first, n = self.quiet_row_after(t, 4)
+        self.assertEqual((last["state"], last["runs"] or 1, last["created"]), ("quiet", n, first))
+        self.assertEqual(self.new_tasks(), [])
+
+    def test_a_wake_up_ends_the_count_of_quiet_reads(self):
+        # T-7986: quiet reads before a wake-up are no part of the quiet row after it
+        self.box.add(self.clock + 10 ** 6)
+        t = self.save(check={"read": "gmail_label", "args": {"hours": 1}}, schedule={"kind": "every", "minutes": 30})
+        self.minutes(t, 5)
+        self.box.add(self.clock + 10 ** 6)                      # a new mail: one wake-up
+        self.minutes(t, 1)
+        self.assertEqual(self.runs(t)[-1]["state"], "started")
+        last, first, n = self.quiet_row_after(t, 2)
+        self.assertEqual((last["state"], last["runs"] or 1, last["created"]), ("quiet", n, first))
+        self.assertEqual(len(self.new_tasks()), 1)
+
+    def test_a_failed_read_run_ends_the_count_of_quiet_reads(self):
+        # T-7986: quiet reads before a failed run are no part of the quiet row after it
+        self.box.add(self.clock + 10 ** 6)
+        # (a window longer than the failures: the time with no good read is no line of its own)
+        t = self.save(check={"read": "gmail_label", "args": {"hours": 4}}, schedule={"kind": "every", "minutes": 30})
+        self.minutes(t, 5)
+        self.box.fail = 503                                     # the third failed read in a row writes its run
+        self.minutes(t, 3)
+        self.assertEqual(self.runs(t)[-1]["state"], "error")
+        self.box.fail = None
+        at = self.minutes(t, 1)                     # the good read after it ends the failures, with a row of its own
+        row = self.runs(t)[-1]
+        self.assertEqual((row["state"], row["runs"] or 1, row["created"]), ("quiet", 1, at))
+        last, first, n = self.quiet_row_after(t, 2, folds=True)     # the next quiet row folds into that one
+        self.assertEqual((last["state"], last["runs"] or 1, last["created"]), ("quiet", 1 + n, at))
+        self.assertEqual(self.new_tasks(), [])
+
+
+    def test_the_base_row_keeps_its_reason_when_quiet_runs_fold_into_it(self):
+        # T-7884: a quiet run that folds into the base row keeps the base's reason, so the row still says why what was
+        # there woke nobody, also after a second fold
+        mails = [self.box.add(self.clock - 300), self.box.add(self.clock + 10 ** 6)]
+        t = self.save(check={"read": "gmail_label", "args": {"hours": 1}}, schedule={"kind": "every", "minutes": 30})
+        base = self.runs(t)
+        self.assertEqual([(r["state"], r["reason"]) for r in base], [("quiet", hub.READ_BASE_SAID)])
+        total = 1
+        for mail in mails:
+            self.box.mails.remove(mail)
+            total += self.until_written(t)
+            rows = self.runs(t)
+            self.assertEqual([(r["state"], r["runs"] or 1, r["created"]) for r in rows],
+                             [("quiet", total, base[0]["created"])])     # one row for the base and its quiet runs
+            self.assertEqual(rows[0]["reason"], hub.READ_BASE_SAID)
+        seen = self.tool("support", "see_triggers", {"trigger_id": t["id"]})[0]
+        self.assertIn(hub.READ_BASE_SAID, seen)
+        self.assertEqual(self.new_tasks(), [])
 
 
 class Runner(unittest.TestCase):
