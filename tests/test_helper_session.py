@@ -4,6 +4,7 @@ Real tmux on a socket of this test, a stand-in command (`sleep`) in every window
 call. The helper's conf is this file's own, so no agent of the live team.json is read.
 """
 import ast
+import contextlib
 import glob
 import json
 import os
@@ -169,6 +170,77 @@ class HelperSession(unittest.TestCase):
         for _ in range(2):
             fleet.tmux("new-window", "-d", "-t", "=fleet-studio:", "-n", "zsh", "sleep 120", check=True)
         self.assertEqual((self.helper.one_window_each(), self.helper.look(), self.said[1:]), ([], ["zsh", "zsh"], []))
+
+    def ended_task_window(self, name, pid_file):
+        """A task window whose command leaves a process in the pane's process group that has no parent link to the
+        pane (a subshell started it and ended), that a window's close does not end (it ignores SIGHUP), and whose
+        environment does not name the task: as a macOS process whose environment ps does not show."""
+        self.helper.start(name, f"sh -c \"trap '' HUP; (sleep 300 & echo \\$! > {shlex.quote(pid_file)}); exec sleep 300\"",
+                          1, "g1", str(uuid.uuid4()), needs="none")
+        for _ in range(50):
+            child = ""
+            with contextlib.suppress(OSError), open(pid_file) as f:
+                child = f.read().strip()
+            if child.isdigit():
+                child = int(child)
+                self.addCleanup(subprocess.run, ["kill", "-9", str(child)], capture_output=True)
+                return child
+            time.sleep(0.1)
+        self.fail("the window's child did not start")
+
+    def test_the_window_of_a_task_that_is_not_open_closes_with_what_it_left_running(self):
+        """The hub's stop of a finished task is sent once, so a window that it did not reach stayed for good, and so
+        did what it ran (a task's window on the Mac Studio, 2 December 2026, idle with Chrome for days). At each round
+        a task window whose task the hub does not list as open closes, at the second round that reads it so, and its
+        pane's process group ends with it. Open tasks, the owner chat, the manager and a conversation stay."""
+        self.assertTrue(self.helper.keep_session())
+        self.task("T-1")
+        for name in ("owner-chat", "manager", "C-5"):
+            self.helper.start(name, "sleep 120", 1, "g1")
+        child = self.ended_task_window("T-2", os.path.join(self.tmp, "child.pid"))
+        self.helper.open_tasks = ["T-1"]
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform=platform), patch.object(fleet.sys, "platform", platform):
+                if platform == "linux":     # the same again, on Linux
+                    child = self.ended_task_window("T-2", os.path.join(self.tmp, "child-linux.pid"))
+                self.said.clear()
+                self.assertEqual((self.helper.close_ended(), self.said), ([], []))     # the first round only reads it
+                self.assertEqual(self.helper.close_ended(), ["T-2"])
+                self.assertEqual(self.helper.look(), ["T-1", "owner-chat", "manager", "C-5"])
+                self.assertEqual(len(self.said), 1)
+                self.assertTrue(self.said[0].startswith("T-2: its task is not open, so its window closed"), self.said)
+                for _ in range(30):
+                    if fleet.process_gone(child):
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(fleet.process_gone(child), "the ended task's child still runs")
+                self.assertEqual(self.helper.close_ended(), [])
+
+    def test_no_window_closes_on_a_list_that_is_not_known_or_that_names_its_task(self):
+        """The other side: nothing closes before the first poll (False), on a hub that names no open tasks (None),
+        on a tmux that gives no list, while the task is open, while work runs on the window's worker, or while a
+        delivered task's turn still runs; and a window
+        that a later round reads as a new window of the name counts from its own first round."""
+        self.assertTrue(self.helper.keep_session())
+        self.ended_task_window("T-2", os.path.join(self.tmp, "child.pid"))
+        for listed in (False, None, ["T-2"]):
+            self.helper.open_tasks = listed
+            self.assertEqual([self.helper.close_ended() for _ in range(3)], [[], [], []])
+        self.helper.open_tasks = []
+        refused = lambda *args, **kw: subprocess.CompletedProcess(args, 1, "", "no server running")
+        with patch.object(fleet, "tmux", refused):
+            self.assertEqual([self.helper.close_ended() for _ in range(3)], [[], [], []])
+        with patch.object(fleet.Helper, "window_busy", lambda self, name: name == "T-2"):
+            self.assertEqual([self.helper.close_ended() for _ in range(3)], [[], [], []])
+        with patch.object(fleet.Helper, "closing", lambda self, task: task == "T-2"):   # its turn after the delivery
+            self.assertEqual([self.helper.close_ended() for _ in range(3)], [[], [], []])
+        self.helper.ended_seen = {}
+        self.assertEqual(self.helper.close_ended(), [])         # its first round again
+        fleet.tmux("kill-window", "-t", "=fleet-studio:=T-2", check=True)      # a new window of the name
+        self.helper.start("T-2", "sleep 120", 2, "g1", str(uuid.uuid4()), needs="none")
+        self.assertEqual(self.helper.close_ended(), [])
+        self.assertEqual(self.helper.close_ended(), ["T-2"])
+        self.assertEqual(self.helper.look(), [])
 
     def test_a_tmux_that_cannot_be_reached_is_said_once_and_the_round_goes_on(self):
         """tmux itself refusing is not the same as a session that is gone. The round must not raise: the helper's

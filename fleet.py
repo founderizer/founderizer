@@ -9588,6 +9588,57 @@ class Helper:
                      f"helper closed {', '.join(closed) or 'none (tmux refused)'}, and one window of it starts again")
         return doubled
 
+    def close_ended(self):
+        """**No window outlives its task**, on Linux and on a Mac: a task window (T-<n>) whose task the hub does not
+        list as open (open_tasks) at two rounds in a row, as the same tmux window, closes, and what it left running
+        ends: its processes (quiesce, by the window's generation) and its pane's process group, whose members a macOS
+        close leaves with no parent link and no environment that names the task. The hub's stop is sent once; a
+        window that was not listed when it came, or that a stop of an older helper left, stayed for good (a task's
+        window on the Mac Studio, 2 December 2026). Never a window of an open task, a window with work on its worker,
+        a delivered task's turn that still runs (closing), the home window, the owner chat, the manager or a
+        conversation; nothing is decided on a list that the hub did not give (False, None) or that tmux did not
+        give. Returns the windows that closed."""
+        seen, self.ended_seen = self.__dict__.get("ended_seen") or {}, {}
+        if not isinstance(self.open_tasks, list):
+            return []
+        r = tmux("list-windows", "-t", f"={self.session}:", "-F",
+                 "#{window_id}\t#{window_name}\t#{@fleet_attempt}\t#{pane_pid}")
+        if r.returncode != 0:
+            return []
+        closed = []
+        for line in r.stdout.split("\n"):
+            wid, name, attempt, pid = (line.split("\t") + ["", "", ""])[:4]
+            if not re.fullmatch(r"T-\d+", name) or name in self.open_tasks or Helper.window_busy(self, name):
+                continue
+            self.ended_seen[name] = wid
+            if seen.get(name) != wid:       # the first round that reads it so: a task that the list did not have yet
+                continue
+            if self.closing(name):
+                continue
+            pane = int(pid) if pid.isdigit() else None
+            try:
+                group = os.getpgid(pane) if pane else None
+            except OSError:
+                group = None
+            if group in (None, 0, 1) or group == os.getpgrp():
+                group = None
+            generation = attempt.rpartition(":")[0]
+            before = self.task_work(name, generation, keep_runtime=False) if generation else {}
+            if tmux("kill-window", "-t", wid).returncode != 0:
+                continue
+            with contextlib.suppress(OSError, TypeError):           # TypeError: no group
+                os.killpg(group, signal.SIGTERM)
+            quiet, ended, left = self.quiesce(name, generation, keep_runtime=False, also=before) if generation \
+                else (True, 0, "")
+            if group is not None:
+                time.sleep(1)       # the group's grace after its TERM, then what is left of it ends
+                with contextlib.suppress(OSError):
+                    os.killpg(group, signal.SIGKILL)
+            closed.append(name)
+            self.say(f"{name}: its task is not open, so its window closed; {ended} process(es) of it ended"
+                     + ("" if quiet else f", and these still run: {left}"))
+        return closed
+
     def sweep_places(self):
         """At most every PLACES_EVERY seconds, the task clones of this agent that nothing holds (drop_place): those of
         another generation of the hub's database, of a task that is not open, and of a conversation that is not open.
@@ -11650,6 +11701,7 @@ class Helper:
             self.keep_places(data.get("browser_places"))    # D6: the setup check says a server with no room
             self.handle_events(events)
             if rhythm:
+                self.close_ended()      # after the events: a stop that came in this poll goes first
                 self.sweep_places()
                 self.doing("session watch")
                 self.watch_runners()
