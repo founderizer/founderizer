@@ -3104,6 +3104,36 @@ class ConfigRef(OwnerAPI):
             self.assertEqual((lock.exists(), direct()), (False, True))
             self.assertIn(f"removed the symbolic ref {hub.KIT_HEAD_REF}", said.getvalue())
 
+    def test_kit_files_held_skips_unreadable_non_git_daemon_and_fails_closed(self):
+        """A non-dumpable same-uid daemon (e.g. Runner.Worker) whose /proc/<pid>/fd/0 denies readlink is skipped when
+        comm proves it is neither git nor python; an unreadable git or unknown process still fails closed (None)."""
+        fake_proc = self.root / "fake-proc"
+        held_file = self.root / "held.lock"
+        held_file.write_text("")
+        # PID 100 holds held_file; PID 200 denies readlink on fd/0
+        (fake_proc / "100" / "fd").mkdir(parents=True)
+        (fake_proc / "100" / "fd" / "3").symlink_to(os.path.realpath(held_file))
+        (fake_proc / "200" / "fd").mkdir(parents=True)
+        (fake_proc / "200" / "fd" / "0").symlink_to("/dev/null")
+        real_readlink = os.readlink
+
+        def guarded_readlink(path):
+            if str(path).endswith("/200/fd/0"):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_readlink(path)
+
+        with mock.patch.object(hub, "KIT_PROC", str(fake_proc)), \
+                mock.patch.object(hub.os, "readlink", guarded_readlink):
+            # Non-git daemon comm -> skipped, held_file from PID 100 still detected
+            (fake_proc / "200" / "comm").write_text("Runner.Worker\n")
+            self.assertEqual(hub.kit_files_held([str(held_file)]), {str(held_file)})
+            # git comm -> fails closed (None)
+            (fake_proc / "200" / "comm").write_text("git-pack-objects\n")
+            self.assertIsNone(hub.kit_files_held([str(held_file)]))
+            # missing comm -> fails closed (None)
+            (fake_proc / "200" / "comm").unlink()
+            self.assertIsNone(hub.kit_files_held([str(held_file)]))
+
     def test_a_push_group_gets_sigterm_first_and_sigkill_after(self):
         """Door's rule for a push group's end (kit_group_end, at a fault and at the start alike): SIGTERM first, which
         lets git leave its ref transaction and remove its lock file, then SIGKILL for a member that still runs after

@@ -2093,6 +2093,16 @@ def kit_pack_gone(path):
     return True
 
 
+def _kit_unreadable_non_git(name):
+    """True when PID `name` in KIT_PROC has a readable comm that is neither git nor python (e.g. a non-dumpable
+    same-uid runner or daemon whose /proc/<pid>/fd denies readlink). Fails closed (False) if comm cannot be read."""
+    comm = ""
+    with contextlib.suppress(OSError):
+        with open(os.path.join(KIT_PROC, name, "comm"), "r", encoding="utf-8", errors="replace") as f:
+            comm = f.read().strip()
+    return bool(comm) and comm != "git" and not comm.startswith(("git-", "python"))
+
+
 def kit_files_held(paths):
     """The paths of `paths` that a live process of the hub's own user holds open (the links of KIT_PROC/<pid>/fd), or
     None where the system cannot tell: no KIT_PROC (macOS), or the folder of such a process that cannot be read for
@@ -2114,6 +2124,10 @@ def kit_files_held(paths):
             numbers = os.listdir(fds)
         except FileNotFoundError:           # it ended
             continue
+        except PermissionError:
+            if _kit_unreadable_non_git(name):
+                continue
+            return None
         except OSError:
             return None
         for number in numbers:
@@ -2121,6 +2135,12 @@ def kit_files_held(paths):
                 link = os.readlink(os.path.join(fds, number))
             except FileNotFoundError:       # a file that it closed meanwhile
                 continue
+            except PermissionError:
+                if _kit_unreadable_non_git(name):
+                    break
+                return None
+            except OSError:
+                return None
             if link in wanted:
                 held.add(wanted[link])
     return held

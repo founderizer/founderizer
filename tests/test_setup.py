@@ -541,6 +541,7 @@ class Helper(unittest.TestCase):
                 json.dump({"extensions": {"settings": {lifecycle.CLAUDE_EXTENSION: entry} if entry is not None else {}}}, f)
 
         life = self.life(conf={"runtime": "claude"})
+        life.exe = lambda name: os.path.join(self.tmp, name)
         self.assertEqual(browser(life), ("failed", "Claude's extension is not in Chrome on this Mac: restart Chrome, "
                                                    "then press Enable Extension."))
         self.connected = True           # a Mac that reads no extension stays failed: that Chrome may be another Mac's

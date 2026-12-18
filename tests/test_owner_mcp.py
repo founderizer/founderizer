@@ -6596,6 +6596,9 @@ class CompanyLogoFile(unittest.TestCase):
         def stopped(argv, **_kw):
             return subprocess.CompletedProcess(argv, -9, b"", b"")
 
+        def aborted_probe(argv, **_kw):
+            return subprocess.CompletedProcess(argv, -6, b"", b"")
+
         def full(**_kw):
             raise OSError(28, "No space left on device")
         tools = {t["name"]: t for t in owner_mcp.tools()}
@@ -6606,6 +6609,8 @@ class CompanyLogoFile(unittest.TestCase):
                                            owner_mcp.LOGO_SIPS_LATE),
                                           ("stopped", patch.object(owner_mcp.subprocess, "run", stopped),
                                            owner_mcp.LOGO_SIPS_STOPPED.format(9)),
+                                          ("probe_sigabrt", patch.object(owner_mcp.subprocess, "run", aborted_probe),
+                                           owner_mcp.LOGO_NOT_A_PICTURE),
                                           ("full", patch.object(owner_mcp.tempfile, "mkdtemp", full),
                                            owner_mcp.LOGO_NOT_COPIED.format("No space left on device"))):
                 with self.subTest(name), stand_in:

@@ -51,6 +51,7 @@ import secrets
 import select
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -2115,7 +2116,13 @@ def sips_fit(data, sides=lambda: (LOGO_SIDE,)):
                 copy.write(data)
         except OSError as e:
             raise Refused(LOGO_NOT_COPIED.format(e.strerror or "an error of the system")) from None
-        done = sips_run(["-g", "pixelWidth", "-g", "pixelHeight", source])
+        try:
+            done = sips_run(["-g", "pixelWidth", "-g", "pixelHeight", source])
+        except Refused as e:
+            # macOS 26 sips aborts with SIGABRT when probing non-image files (e.g. plain text or keys).
+            if str(e) == LOGO_SIPS_STOPPED.format(int(signal.SIGABRT)):
+                raise Refused(LOGO_NOT_A_PICTURE) from None
+            raise
         # A size with a fraction is how sips gives a document's (a PDF of 200 x 100 points: "200.000"): taken as a
         # size, so that no document stops here by its form, and not_a_picture_here alone keeps documents out.
         found = {name: round(float(value)) for name, value in re.findall(
