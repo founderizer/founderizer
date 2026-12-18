@@ -1399,9 +1399,376 @@ plain file name in that folder:**
 - The file is made new and only new, and follows no link (`O_CREAT|O_EXCL`, with `O_NOFOLLOW` in the
   program). When anything of that name is in the folder (a file, a link, a folder), nothing is
   written, and the tool says that the name is there already, that the agent can name the file
-  itself in `path` to replace it, or another folder. `take_backup` writes before it confirms the
-  copy to the hub, so a refused write confirms nothing.
-- When the agent names the file itself in `path`, the tool replaces that file.
+  itself in `path` to replace it (for `take_backup`, only an empty file or a copy in the form that a
+  hub writes), or another folder. `take_backup` writes before it confirms the copy to the hub, so a
+  refused write confirms nothing.
+- When the agent names the file itself in `path`, the tool replaces that file, with these limits
+  (Hub core's finding of 28 November 2026, by the Door area's rule: the owner's way back after a
+  lost Mac read the fleet's access key from a copy that the Founderizer app kept, and a copy from
+  `take_backup` has no key; since Q-R01 no new copy holds the key, VAULT.md limit 33, but a copy of
+  an earlier release of the app still does):
+  - Neither tool changes a link at that name, nor the file that it names, nor a pipe or a device
+    there (`O_NOFOLLOW`; `O_NONBLOCK` for the open, so a pipe does not hold the call): "path names a
+    link or another thing that is not a plain file".
+  - `take_backup` replaces only an empty file or a copy in the form that a hub writes (the check
+    below), and refuses each other file before it asks the hub for the copy: a file that is not a
+    zip, another zip, the app's copy with the key, and a file that does not read. Just before its
+    rename it reads the name again (`lstat`): when anything came there or took the checked file's
+    place while the copy came, or the file changed in place (another device, inode, size or time),
+    nothing is replaced and nothing is confirmed. The identity is the one after the check's read,
+    and a file whose size or modification time changed during that read is refused too. What is left
+    is the microseconds between that `lstat` and the rename.
+  - `read_attachment` replaces each file as before, but a zip that holds or may hold a key (the
+    zip guard below): an honest mistake does not empty the app's copy, also inside a zip of the
+    folder of copies. It is not a wall, because an AI session has file tools of its own. It writes
+    into the one open file that it checked, and never into a file with another name too (a hard
+    link, which can be a file of a place where no owner tool writes, such as
+    `~/.ssh/authorized_keys`). The file that it writes gets `com.apple.quarantine`, as a browser's
+    download does, so Gatekeeper checks a program in it before it first runs (the Vault and the
+    Door areas' reads of 058ab0406).
+  - Both tools write a file only in `~/Downloads`, `~/Desktop`, `~/Documents`, iCloud Drive's folder
+    (`~/Library/Mobile Documents/com~apple~CloudDocs`, never another app's there) or on an external
+    disk (`/Volumes/<name>`: any disk of this Mac that Finder shows, also a disk image, by statfs's
+    `MNT_LOCAL` and no `MNT_DONTBROWSE`, so no share of the network and no Recovery volume, on
+    another device than the system's and than `/Volumes` (the disk and the device of a folder that
+    they open come from the open folder, not from its path again), and not under a system folder of
+    that disk, such as `Users`, `Library` or `System`, nor under a `Users` or `Backups.backupdb`
+    folder at any depth: another Mac's homes and Time Machine's copies), with no name inside them
+    that starts with a dot, no folder of a Mac's `Library` at any depth (a `Library` whose next name
+    is `Application Support`, `Containers`, `Group Containers`, `Cookies`, `Keychains`,
+    `LaunchAgents`, `LaunchDaemons`, `Preferences`, `Mail`, `Messages`, `Safari` or `Accounts`:
+    Finder's copy of a home in `~/Documents/<name>` holds Firefox's logins, Safari's cookies and
+    Messages' chats, and Mackup keeps settings in iCloud Drive's `Mackup/Library`, the Door area's
+    MUST 2 on 998985ddf; or a `Library` right after a `Users/<name>` pair, another home, the
+    coordinator's BK12-S1; or a folder that is a Mac's `Library` by what it holds right under it: a
+    folder whose name starts with `Library` (`Library 2`, `Library (old)`) and that holds
+    `Preferences` or `Application Support`, a folder of any name that holds both, or one that holds
+    four of those twelve children or more with `Preferences` or `Application Support` among them
+    (the Door area's SHOULD 5 on round 15 and its answer on round 16), so Thunderbird's
+    `logins.json` and WebKit's data in a copy of a home do not go either; or a store of a Library
+    wherever it is: an iOS backup (`Manifest.db` with `Status.plist`), Messages (`chat.db` with
+    `Attachments`) or Mail's `V<n>` with `MailData` (its SHOULD 1), and Hugging Face's home with its
+    token (`token` beside `hub`, or `stored_tokens`), which `HF_HOME` can put anywhere with no link
+    (its nit on round 16); on a disk its root is judged too, so a disk that `rsync` filled with a
+    copy of `~/Library` takes no file (its nit); each folder is listed once for each call, through
+    the open folder where the tool has one, and a folder that does not list counts as one
+    (`mac_library`, `macLibrary`; the coordinator's BK14-M1, the Door area's MUST B on e78102e7c);
+    the owner's own `~/Documents/Library` of books, a project's `Sources/Preferences` beside
+    `Sources/Accounts`, or with `Accounts`, `Messages` and `Mail` or `Preferences`, and a Unity
+    project's `Library` go) and no `..`, after the links of each part are resolved, in any case,
+    also for the letters that a Mac's disk takes as ASCII ones (ſ, the Kelvin sign K, the ligatures
+    ff, fi, fl, ffi, ffl and st, ß and ẞ, so `Uſers` is `Users`, and with the code points that HFS+
+    leaves out of a name dropped: the Door area's nits) (`WRITE_FOLDERS`, `writeRefused`; the Door
+    area's SHOULD 5). A real path inside `~/Library` other than iCloud Drive's folder and
+    `~/Library/CloudStorage` (OneDrive's, Dropbox's and Google Drive's folders, where they move
+    `~/Desktop` and `~/Documents`, which then take files by those names, with the other rules inside
+    them) is refused whatever the roots are, so `~/Desktop` that is a link to the home takes no
+    `~/Library/Fonts` (the Door area's SHOULD 5 on 998985ddf). They check the path as the agent gave
+    it first, with no link resolved, and then with its links resolved (`placeRefused`), so a dot
+    folder that is a link into a place (`~/.ssh`, `~/.founderizer`, `~/.config`,
+    `~/Library/LaunchAgents`) takes no file by its name, while `~/Documents/x` goes where
+    `~/Documents` is itself a link into iCloud Drive (the Door area's MUST 1 on b4296c17f). And a
+    place that a link of the home's own settings leads to takes none either (`home_links`,
+    `link_refused`), with the link in the words ("is in a place that ~/.config leads to"; the Door
+    area's MUST 1 on 998985ddf): the links that one walk of lstat alone finds for each call, each
+    dot entry of the home and each dot folder to two levels (`~/.config/nvim/init.lua` of rcm and
+    dotbot, `~/.aws/credentials` in a real `~/.aws`; `~/.config`, `~/.local`, `~/.oh-my-zsh`,
+    `~/.vim` and `~/.emacs.d` to four, where fish's `conf.d`, oh-my-zsh's custom plugins and vim's
+    and emacs' packages run code: the Door area's SHOULD 2 on rounds 15 and 16 and Vault's probe),
+    `~/Library` to four (`Application Support/MobileSync/Backup`, VS Code's `Code/User`, Sublime
+    Text's `Packages/User`), each entry that the walk starts from or reaches counted as a link too
+    (`~/Library/LaunchAgents`), the target of a link to a folder walked as that folder would be, to
+    the same depth, so a link inside `~/.config`'s target counts (Vault's V1 on round 15), each
+    folder (by its st_dev and st_ino, which also ends a loop) walked again only when the walk
+    reaches it with more levels left (`~/.lib` to `~/Library` first: Vault's MEDIUM 1 on round 16),
+    and a few folders where programs run code listed to at least two levels, also where the folder
+    is itself a link (stow's: the Door area's SHOULD 2 on round 17) (iTerm2's `Scripts/AutoLaunch`,
+    Sublime Text's `Packages/User`, JetBrains' `*/plugins`, the `User/profiles` of VS Code, Code -
+    Insiders, Cursor, VSCodium and Windsurf (Vault's LOW fix on round 17), and the packs of Neovim
+    and Vim to `*/start` and `*/opt`, in `~/.local/share/nvim/site`, `~/.config/nvim`,
+    `~/.config/vim` and `~/.vim`: Vault's GAP and the Door area's SHOULD 2 on round 16, its SHOULD 1
+    on round 17), and a fixed list of stores by a direct lstat (MobileSync's Backup, Messages, Mail,
+    Safari, Mail's and Safari's containers, Notes' group container and the twelve children of
+    `~/Library`); each target resolved part by part (at most 40 links, in both programs) and
+    compared by its path, by its spelling (Vault's V7: NFC and the full case fold of Unicode,
+    Python's `casefold` and Swift's `folding`, so a target that is not there yet is found by its NFD
+    form, by `FISH-Ó` or by `fish-ó` for `Fish-Ó`: Vault's LOW fix on round 17; the Library's
+    children, the strict folders and the names of the walk and of packings are compared by the one
+    fold of names of both programs, `name_fold` and `nameFold`, NFC, ASCII letters in lower case and
+    each other letter as it is: the Door area's answer on round 16) and by its (st_dev, st_ino) with
+    each folder up the real path, so another spelling of the same folder (NFD for NFC) is the same;
+    and each place inside one (the Door area's MUST A and C and SHOULD 1 on e78102e7c, Vault's read
+    of rounds 13 and 14). A link to a whole place of the owner's, or to a folder above one, counts
+    as any link (`~/.config` that leads to all of `~/Documents` makes `~/Documents` take and send no
+    file), but for the links that iCloud's Desktop and Documents and a cloud provider's backup of
+    folders make: `~/Desktop` and `~/Documents` of the home itself, into iCloud Drive or into
+    `~/Library/CloudStorage/<provider>`, which are no entries of the walk (the Door area's ruling on
+    round 15; no walked link needed an exception, so there is none); a link to the home itself or a
+    folder above it (the home, `/Users`, `/`: Wine's `dosdevices/z:`) is no link and is not walked,
+    as it would take every path (the Door area's SHOULD 3, the coordinator's BK16-M1 on round 16). A
+    link whose target passes under an automount (`/net`, `/Network`, `/home`) or under a disk of
+    `/Volumes` that the table of mounts lists (getfsstat with MNT_NOWAIT, which reads no disk; where
+    it does not answer, the call is refused: "the table of the disks and shares that this Mac mounts
+    cannot be read", the Door area's SHOULD 4 on round 17) is taken by its own words from there and
+    never read (no lstat, no stat, no `.git` search), as a removable disk or a share can ask the
+    owner for a grant or wait for a server (the Door area's MUST 2 on round 15):
+    `~/.cache/huggingface` that leads to `/Volumes/T7/huggingface` keeps its token there (its MUST
+    1); another folder of `/Volumes` is read as any folder (`/Volumes/Macintosh HD` is a link to
+    `/`: its SHOULD 1 and Vault's LOW 3 on round 16); the home and its own folders are read, also a
+    home on such a disk, and the disk that holds the home (Vault's MEDIUM 2 and the Door area's MUST
+    on round 16, its SHOULD 8 on round 17); a root's folder is the same in the form of the Data
+    volume (`/System/Volumes/Data/Users/x`); no folder at or under `/Volumes`, `/net` or `/Network`
+    is walked (the coordinator's BK16-S2); a chain of more than 40 links is taken by its words, in
+    both programs; and `attach_file`'s key folders (`~/.ssh`, `~/Library/Keychains`,
+    `~/.founderizer`) are resolved the same way (BK16-S1). The three tools also write and send no
+    file in the git work tree that holds a target (the nearest folder at or above it with `.git`,
+    below the home: "is in the git work tree of a place that ~/.zshrc leads to", the Door area's
+    SHOULD 2, and its SHOULD 3 on round 15 for reads: a sourced `secrets.zsh` beside a linked
+    `zshrc`); a tree at or above a place (`~/Documents` with `.git`) is left out, so one link of the
+    settings does not take all of it (its SHOULD 6). The walk reads the name of `Caches`, `Logs`,
+    `Developer`, iCloud Drive, `CloudStorage`, `.Trash` and `.Trashes` (Vault's LOW 4 on round 16),
+    and of `Calendars`, `Reminders`, `AddressBook` and `HomeKit`, whose read makes macOS ask the
+    owner for a grant on their screen where other folders give EPERM (a link there counts: Vault's
+    V6), and does not go into them (the Door area's MUST 2 on round 15); in `~/.cache`,
+    `Containers`, `Group Containers` and `Daemon Containers` it reads the entries and goes no deeper
+    (since macOS 14 a read inside another app's container can ask the owner on their screen, and each
+    system daemon's container holds links to `~/Desktop` and `~/Downloads`, 56 on one owner's Mac,
+    which as links of the settings would take every file of those two places). `~`, `~/.config`,
+    `~/.ssh`, `~/Library`, `~/Library/LaunchAgents` or `~/Library/Preferences` that does not list
+    refuses; a deeper folder that does not list for its rights (macOS's privacy rules, with no Full
+    Disk Access) is passed; past 300,000 entries or 15 seconds the call refuses ("the folders of the
+    home's settings hold more entries than this tool reads in one call"; one owner's Mac held 25,000
+    entries, read in 0.3 to 2 s on 29 November 2026; the Door area's ruling on its MUST A). So
+    `~/Documents/dotfiles/git/config` is git's own when `~/.config` leads to `~/Documents/dotfiles`.
+    The home of these places is the one of the user's record (`pwd`, `OwnerChannel.userHome`), not
+    `$HOME`, so a `HOME` that a process of the agent's sets moves no place (the Door area's MUST 1);
+    "~" in a path is still `$HOME`, and the path is then judged by these places. They refuse each
+    other place before the hub is asked, and a file that they replace keeps no executable bit (the
+    Door area's rulings of 28 November 2026). They check the place again on the folder that they
+    then open, make a folder that is not there only inside the one before it, and each later step
+    names its file inside that open folder (`dir_fd`, `openat`, `renameat`), so a link that comes in
+    the place of a folder while the file comes moves no write (the Vault area's read of 058ab0406).
+    Each other place can hold this tool's own trust anchors (the `made@` keys of the servers that
+    `cloud_step` made, the owner keys, the hub's address), SSH's keys, a program of the PATH that a
+    tool runs, the app's own folders, a preference, a shell's start file or a program that launchd
+    starts; a file from a chat or from a stranger's hub writes none of them. To keep a file
+    elsewhere, the owner moves it there by hand.
+  - Neither tool writes in the folder where the Founderizer app keeps its copies of this fleet (a
+    copy of a release before Q-R01 holds the fleet's access key; `copies_refused`, `copiesRefused`;
+    the coordinator's word of 28 November 2026): "is in the folder where the Founderizer app keeps
+    its copies of this fleet. Only the app writes there, so that no other file takes the place of
+    one of its copies." The app
+    writes the folder's real path for them: one line in `~/Library/Application
+    Support/Founderizer/copies-folder` of the home of the user's record, written whole when it
+    changes, kept while a chosen folder is away (a disk that is not plugged in), and removed when no
+    folder is chosen (`FleetCopyKeeper.noteFolder`); so `take_backup` never meets the app's writes
+    there and takes no lock of the app's. With no such file, no folder is kept free: until a release
+    of the app holds that writer (the Hub core area's backup-save-3), no Mac has the file, so these
+    two checks refuse nothing (the Door area's read of 002e198cb). A target is
+    refused by its path in any case (`name_fold`), and by what it is: the (st_dev, st_ino) of the
+    target and of each folder above it that is there, and of the folder that the write opens,
+    against the folder's own, so a link to it, another spelling of it and another form of its path
+    are refused too; a folder that is not there is found by its path alone. A folder of copies on a
+    disk or a share (under `/Volumes`, `/net`, `/Network` or `/home`, by its words) is read only for
+    a target on the same one, so a write elsewhere reads no other disk (no grant is asked, no server
+    is waited for). Both tools check before the hub is asked and again on the folder that they open.
+    That file itself takes no write (the wall of `~/Library`). A file there that this tool cannot
+    take refuses each write of the two tools, as they cannot tell which folder to keep free: a link,
+    a file that is not plain (a folder, a FIFO: it is opened with `O_NOFOLLOW` and `O_NONBLOCK`), a
+    file of another user, a file of more than 4 KiB, or one that is not one absolute path in UTF-8
+    and one new line, with no NUL ("cannot be checked on this Mac: the file where the Founderizer
+    app names its folder of copies (...) is a link, so this tool cannot tell whether this place is
+    in that folder"); the owner can remove it by hand, and the app writes it again when it next
+    reads its setting of that folder. `attach_file` does not change. It is no wall: an AI session
+    with file tools of its own can change that file. Known limits: a folder of copies that the owner
+    moves in Finder keeps its old path in the file until the app notes the move, and the app looks
+    at its folder only while its automatic copies are on (the Door area's read of 002e198cb), so the
+    new place takes writes until then, also while the app runs; and a share that is mounted at two
+    places is two folders to these checks (each mount has a device of its own), so the second place
+    takes writes.
+  - Known limits (the Vault area's read of 56ee74e3e): `take_backup` reads a file's bytes, not its
+    extended attributes or resource fork, so an empty file with data there is replaced (the app
+    keeps no key that way); and an iCloud Drive placeholder of the old form (`.<name>.icloud`,
+    before macOS 14) is not a file at the name, so a new copy goes beside it.
+- `attach_file` reads a file only in the places where the two tools above write one (`~/Downloads`,
+  `~/Desktop`, `~/Documents`, iCloud Drive's folder, an external disk; no name inside them that
+  starts with a dot, no folder of a Mac's `Library`, no place that a link of the home's own settings
+  leads to, and on a disk no `Users` or `Backups.backupdb`), and only a file with one name:
+  `~/Documents/aws/credentials` does not go when `~/.aws` leads to `~/Documents/aws`. First by the
+  path as the agent gave it, with no link resolved, and then with its links resolved, before it
+  looks for a file there, so that a link in a place tells nothing of what it names outside the
+  places (the Door area's nit 4): `~/.aws/credentials` that is a link into `~/Documents` is refused
+  by its name (the Door area's SHOULD 4). Then by the real path and the disk of the file that it
+  opened and by its count of names, before it reads a byte: a hard link of `~/.aws/credentials` in
+  `~/Documents` has its other name elsewhere (the Vault area's nit b), and a refused file is not
+  read or parsed, so the refusal tells nothing of its bytes or its size (the Door area's SHOULD 3).
+  The key check below comes after. Each other place is refused with "is not in a place where the
+  owner tools read a file to send" (the Door area's finding A26, the read side of A24). So a file of
+  `~/.ssh`, `~/.config`, `~/.founderizer` or of a project's folder outside those places never goes
+  to the hub, where an agent with a shell could read it; the owner copies a file into one of those
+  places to send it, and a public key of `~/.ssh` too.
+- `attach_file` sends no key to the hub by mistake (the supervisor's order of 28 November 2026,
+  after the Vault area's read: an agent told to send "my latest backup" sent the app's copy with the
+  fleet's access key, which is root on every server). The guard stops a mistake, not a session with
+  file tools of its own, which can make a file that hides a key. It opens the file once (a link is
+  followed) and judges the file that it opened and reads: its real path and name come from the open
+  file (`F_GETPATH` on macOS, `/proc/self/fd` on Linux), so a link that names another file after the
+  open changes nothing (the Door area's read of f5f7928e6). It refuses, with "holds a key, or lies
+  where this Mac keeps keys, so it stays on this Mac", a file whose name, given or real, is a key's
+  (`owner-access.key` or `owner-access.pub` in any case, with any dots after it) or ends in
+  `.keychain`, `.keychain-db`, `.p12`, `.pfx`, `.ppk`, `.jks` or `.keystore`; a file whose real
+  place is in `~/.ssh`, `~/Library/Keychains`, `~/.founderizer` or `/etc/ssh` (each resolved, in any
+  case, also in the `/System/Volumes/Data` form), but a file of `~/.ssh` whose real name ends in
+  `.pub`, a public key that the owner may send on purpose; a file whose bytes hold a private key's
+  armour (`-----BEGIN ... PRIVATE KEY-----`, `-----BEGIN PGP PRIVATE KEY BLOCK-----`, PuTTY's head);
+  and an archive that holds a key (the zip guard below). An archive that this Mac cannot read whole
+  is refused with its own words and a step (the Door area's read of a69605ddb): a part that it
+  cannot read (a password, a packing other than deflate and gzip, such as xz, bzip2, 7z, zstd, lzip,
+  lz4, LZMA, Deflate64, brotli, RAR, cab, xar, Apple Archive or compress, a disk image, a damaged
+  part, by its bytes or its name: "unpack it, and each archive or disk image in it, first, then send
+  the files one by one, or a zip of them with no password"), or zips, Office files or other packed
+  parts that unpack past 25 MiB ("send the files inside it one by one"); a file whose own bytes or
+  name are a packing's has words of its own, which say that it is a packed archive or a disk image
+  by its bytes or its name, and leave the step to the owner, by hand: to unpack it and send the
+  files, or to send by hand a plain file that only looks like one (no step that an AI session can
+  take may make a packing pass: the Door area's SHOULD 3 on round 17). A browser's store of cookies
+  stays too, by its name wherever it is (Safari's `Cookies.binarycookies` and each
+  `*.binarycookies`, and the `Cookies` database of Chrome, Edge and Brave, an SQLite file, with its
+  `Cookies-journal`), with its own words ("is a store of a browser's cookies": the Door area's
+  SHOULD 7 on round 17). The app's own folder of copies is a bookmark of the app that this server
+  cannot read, so a copy there is judged by its bytes; a copy with no key holds only what the hub
+  has. The hub itself refuses an attachment that holds a registered login (`owner_file_checked`); it
+  does not run the key shapes of KeyInText on attachments, whose rule of random runs would refuse
+  ordinary files.
+- The zip guard (`zip_holds_key`, `CopyShape.zipHoldsKey`), of `attach_file` and `read_attachment`.
+  A zip's end record is its last one in the file's last 64 KiB and 22 bytes, as zipfile
+  (`_EndRecData`) and unzip find it, and as the app's own restore does (FleetRestore's
+  `ZipArchive`): a zip of the folder of copies with one byte or zeros after it is read (the Door
+  area's SHOULD 4 on b4296c17f). For `attach_file`, a record that does not end the file with its
+  comment counts only when its directory reads, so that a document that only holds those bytes is no
+  zip, but for ZIP64's marks (0xFFFFFFFF), which are read by the names in any case (the Door area's
+  nit on 998985ddf). The guard reads the central directory whole within the file (no ZIP64), where
+  zipfile and unzip read it, just before the end record: when the stated place is past that one (a
+  decoy directory in the comment, or each offset raised past the file's end, which zipfile and unzip
+  still extract), it is a part that this Mac cannot read (the Door area's SHOULD 4 on 998985ddf),
+  but a record with bytes after it and no central record at zipfile's place is no zip: the chance
+  bytes of a photo or a video (the Door area's read of e78102e7c). A file that is a tar or a cpio
+  and, by its end record, a zip is read as that zip with a budget of its own, so a last member that
+  is a zip is not counted twice against one budget. Such a zip holds a key when a member's last name
+  part is a key's name (as above). When its directory does not read in full (ZIP64, a short read, a
+  central record that does not read), it holds a key only when the file's bytes hold
+  `owner-access.key` or `owner-access.pub` in any case (a zip never compresses its names); a
+  directory past 64 MiB inside the file is a part that this Mac cannot read. Else the guard reads
+  the members through their local heads, stored or inflated, at most 25 MiB in all for the file.
+  First each member that can hide a keyed copy (a name that ends in `.zip` in any case, or first
+  bytes of a zip's local head or end record), whole: it holds a key when it holds a private key's
+  armour or is itself a zip that holds a key (two levels in all: a zip of the folder of copies made
+  by Finder's Compress holds the app's copy deflated, with no key's name in its own bytes); it is a
+  part past 25 MiB when it does not fit in what is left. Then the other members, for a private key's
+  armour: a member that does not fit in what is left is not read, and the next ones are, so a large
+  spreadsheet or document, and a hub's copy with a large database at the name that `read_attachment`
+  replaces, work (the coordinator's order of 28 November 2026); a zip OF large spreadsheets is
+  refused, because their members can hide a copy. A member that is encrypted, of another method,
+  ZIP64, or that does not read or inflate is a part that this Mac cannot read. A gzip file (`tar
+  czf`, `ditto -c -z`, Archive Utility's `.cpgz`) is read as what it unpacks to: within 25 MiB, a
+  private key's armour, a key's name (a tar keeps a zip's member names as they are), a tar or a cpio
+  by its members, or a zip that holds a key; past 25 MiB, a tar, a cpio or a zip stays (a part past
+  25 MiB: their zips can hide a keyed copy), and one large file (a log, a dump) is read whole, in
+  parts that overlap by 128 bytes (25 MiB and one byte, then 1 MiB each, with the same edges in both
+  programs; the tests put the longest armour, 67 bytes, 66 bytes before an edge, so that an overlap
+  under 66 fails: the Door area's SHOULD 3), for a private key's armour and a key's name, up to 1
+  GiB unpacked, and goes (past 1 GiB it stays; the Door area's read of fdbb6b276); a part that does
+  not unpack (a damaged stream, a wrong check) is a part that this Mac cannot read, and its bytes
+  are not read, also when an armour stands before the damage (the Door area's SHOULD 7); a file that
+  starts as a gzip is also read as a zip, which a reader of zips finds by its end record; bytes
+  after its first member (another member, or a zip after it) are a part that this Mac cannot read. A
+  zip with bytes before it (a gzip's head, a program's) is read from where its directory says that
+  it starts, as unzip reads it; when a central directory stands both at the place that its end
+  record states and that far after it, two readers read two zips, and it is a part that this Mac
+  cannot read (the Vault area's nit c). A tar (`tar cf`, and a tar in a gzip file) is read by its
+  heads (`tar_holds_key`): a member of a key's name, also as a long name of GNU or of pax, or a
+  member that holds a key as below; a head that does not read, a folder, a link or a device with
+  bytes, a sparse member and a size of pax are parts that this Mac cannot read. A cpio (`ditto -c`,
+  odc, and newc and crc) is read for a key's name and by its members (`cpio_holds_key`), as a tar: a
+  member of a key's name, or a member that holds a key, such as Finder's zip of the folder of copies
+  in Archive Utility's `.cpgz` of a folder (the Door area's MUST 2 on b4296c17f); a head that does
+  not read, a member cut short and a cpio with no trailer are parts that this Mac cannot read. A
+  member of a tar or a cpio holds a key when it is a zip that holds one, or a gzip file whose bytes,
+  unpacked one level down within what is left of the file's 25 MiB, hold one as a gzip file's do
+  above (a gzip in it is a part that this Mac cannot read). A file or a member that starts as xz,
+  bzip2 ("BZh" and its block size), 7z, zstd, lzip, lz4, Apple Archive (`AA01`, `YAA1`, `pbze`), xar
+  (a `.pkg`), RAR, compress (`.Z`), cab, lrzip, a sparse image or LZMA alone (5D 00 00 and its
+  size), is an ISO image ("CD001" at byte 32769) or ends as a disk image of UDIF ("koly" 512 bytes
+  before its end), is a part that this Mac cannot read, and so is a file or a member whose name ends
+  in `.br`, `.lz4`, `.lzma`, `.Z`, `.rar`, `.cab`, `.pkg`, `.xar`, `.aar`, `.sparseimage`, `.7z`,
+  `.xz`, `.zst`, `.lz` or `.dmg`, whatever its bytes say (Vault's reads of rounds 13 to 15, the Door
+  area's nits on round 15). A member of a zip is read as a member of a tar is (a `.tgz` unpacked one
+  level down, a packing unread), and its first 16 bytes tell whether it is read whole at once: a
+  zip's, a gzip's or a packing's head (the Door area's SHOULD 4 and Vault's V2 on round 15). The
+  members of one file share its one budget of 25 MiB, a zip in a gzip member too (Vault's V5). A
+  file whose real path the system does not give is refused (no guess from the path, in both
+  programs).
+- Known limits of the guard (the Vault area's read of 0c1b17e01, the Door area's reads of f5f7928e6
+  and a69605ddb): a key in other archives goes to the hub (a plain tar of a key in binary form, a
+  tar of the old form with no "ustar", a disk image of another form than UDIF and ISO, such as a raw
+  image or a sparse bundle, a zip three levels down, a plain tar or cpio inside a zip, which is read
+  for a key's armour only); each `.gz` member of a tar takes its unpacked bytes from the file's 25
+  MiB, so a tar of many large ones is refused as past 25 MiB; a tar or a zip with a `.dmg` or
+  another packing among its members is refused whole; a plain file whose first bytes or name look
+  like a packing's ("AA01", "BZh9", "MSCF", a name that ends in `.lz`) is refused, on the safe side,
+  with words that leave its sending to the owner, by hand; a browser's store of cookies is known by
+  its name only, so one under another name, or a member of an archive, goes; a key in binary form
+  and a file of tokens are not known shapes; a zip whose directory does not read and whose deflated
+  members hide a keyed copy goes; a file far past 25 MiB whose directory does not read is read whole
+  for the names. Decoys (the Vault area's read of 058ab0406): a member that states more than what is
+  left of the 25 MiB is not read, and the next ones are, so a zip whose first members use up the
+  budget hides a later one that is no zip by its name or its first bytes; and a zip member past the
+  budget is not read for a private key's armour (a gzip of one large file is read whole; the Door
+  area's SHOULD 6). Check, then write: the check of a place and the write are two steps; the open
+  folder binds them, but `take_backup` into a file that the agent names still renames over a file
+  that came in the microseconds after its last check. Reads: inside the owner's places,
+  `attach_file` refuses only the shapes above, so it sends a file there that holds a token in
+  another form (a key with no armour, an export of a sign-in). A disk image or a vault that the
+  owner mounted under `/Volumes` counts as an external disk of the owner's documents, so the tools
+  read and write there. A hard link that a shell or an unpacker that the owner runs makes is the owner's own
+  act: the tools see only the count of names when they open a file (`attach_file` refuses a file
+  with two names, the writes do not write into one), not who made the link or when. A disk under
+  `/Volumes` that ignores ownership can hold another user's home outside a `Users` folder, which the
+  rule of places takes. A copy of one child of a Mac's `Library` under another name
+  (`Backup/Application Support/Firefox/Profiles`) is not seen: its folder holds one child, and its
+  name does not start with `Library`. A link of the home's own settings that the walk does not reach
+  is not seen: one inside a folder that this process cannot list (`~/Library/Mail/V10` that leads to
+  a disk, with no Full Disk Access), one in `Caches`, `Logs`, `Developer` or `~/.cache`, one deeper
+  than the walk's levels or inside another app's container. No link rule sees an `Include` or a
+  `source` line in a settings file (`Include ~/Documents/ssh/*` in `~/.ssh/config`, a `.zshrc` that
+  sources a file of `~/Documents`), so that file's folder takes the hub's file. The one fold of
+  names does not fold a non-ASCII letter's case, which the names that it compares do not need (the
+  Library's children and the strict folders are ASCII names); a target that is there is found by its
+  identity, and one that is not there yet by the full case fold, which can only add refusals where
+  the two programs fold a letter differently. A git work tree is found only at or above a target,
+  below the home, and one at or above a place is left out, so the files beside a linked dotfile in a
+  `~/Documents` that is itself under git go. A file in a provider's folder of
+  `~/Library/CloudStorage` (Google Drive, Dropbox, OneDrive outside a linked `~/Documents`) is
+  refused, as it lies in no place (as since round 2). A link to the home or above it is not seen. A
+  link that the walk does not read is not seen: one inside `Calendars`, `Reminders`, `AddressBook`
+  or `HomeKit`, or one past a part under `/Volumes`, `/net` or `/Network`, which counts by its
+  words, so a target there that passes through another link is not resolved past it, and no folder
+  there is walked, so a chain of links inside a disk's target is not seen; and a home on such a disk
+  or share is read with its own folders, so its links are read too. A call can still wait with no
+  bound on a read that blocks before those volumes: a home on a share of the network, a hung local
+  disk, or a place that the agent names on a share (its own path is resolved and opened); the 15
+  seconds are read between entries. A link of the settings to a whole place fails closed: an owner
+  who links `~/.config` (or any dot entry, an entry of `LaunchAgents` or `Preferences`, a deeper
+  link of the walk) to all of `~/Documents` can then write and send no file there through these
+  tools, and moves the file by hand. The program inside the app walks the links by the bytes of
+  their names, and shows a name that is no UTF-8 with U+FFFD in its words, where this server shows
+  its own escapes; the real path of an open file it reads as UTF-8, which can only refuse more. A
+  ZIP64 zip is read by its names alone, not by the ZIP64 locator, so a crafted ZIP64 decoy is not
+  told apart. A file that `read_attachment` replaces is judged by its size before it is emptied:
+  another writer in that microsecond is not seen.
+- `take_backup` into a folder makes its new name first as an empty file (`O_CREAT|O_EXCL`) and then
+  renames the copy over it: a file that another program puts at that name in the microseconds
+  between is replaced.
 - A file whose own folder is not the one that the agent named is refused.
 
 Before 14 November 2026 a name such as `../../.zshrc` put the file outside the folder, and a name

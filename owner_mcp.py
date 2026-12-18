@@ -38,6 +38,7 @@ import argparse
 import base64
 import collections
 import contextlib
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -46,6 +47,7 @@ import ipaddress
 import json
 import os
 import pathlib
+import pwd
 import re
 import secrets
 import select
@@ -60,6 +62,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -146,6 +149,281 @@ COPY_WITH_KEY = ("The hub's copy holds a member named owner-access.key or owner-
 COPY_NOT_HUBS = ("The hub's copy is not a copy in the form that a hub writes (one zip with fleet.json, RESTORE.md and "
                  "fleet.sqlite3, each member once and under a plain name), so nothing was kept, and the hub was not "
                  "told that the copy is kept.")
+# A file that the agent names in path for a copy (take_backup) or a file (read_attachment): the owner's way back after a
+# lost Mac read the fleet's access key from a copy that the Founderizer app kept, so neither tool replaces such a copy
+# (Hub core's finding of 28 November 2026, by the Door area's rule). Since Q-R01 no new copy holds the key (VAULT.md,
+# limit 33), but a copy of an earlier release of the app still does.
+COPY_REPLACES = ("The file at path is not empty and not a copy in the form that a hub writes, so it can be a copy that "
+                 "the Founderizer app keeps, with the fleet's access key, which a copy from take_backup does not have. "
+                 "So nothing was written. Name a new file or a folder in path.")
+COPY_UNREAD = ("so this tool cannot tell whether it is a copy with the fleet's access key, and nothing was written. "
+               "Name a new file or a folder in path.")
+COPY_CHANGED = ("The file at path changed while this tool read it or while the copy came, so it can be a copy that the "
+                "Founderizer app keeps, with the fleet's access key. So nothing was replaced, and the hub was not told "
+                "that the copy is kept. Name a new file or a folder in path.")
+NOT_A_FILE = ("path names a link or another thing that is not a plain file. This tool changes neither it nor what it "
+              "names, so nothing was written. Name a file or a folder in path.")
+# What attach_file never sends to the hub (the supervisor's order of 28 November 2026, after the Vault area's read of
+# 56ee74e3e: an agent that sends "my latest backup" sends the app's copy with the fleet's access key, which is root on
+# every server and which no hub may hold). The folders where this Mac keeps keys, from its home (`user_home`), and the
+# system's; the owner tools' own folder (.founderizer of the home); the endings of the Keychain's files and exports and
+# of PuTTY's keys; and the armour of a private key in PEM, OpenSSH or PGP text, and PuTTY's head.
+KEY_FOLDERS = (".ssh", "Library/Keychains")
+# Where read_attachment and take_backup write a file (`write_refused`; the Door area's rulings of 28 November 2026): only
+# in these folders of the home, in iCloud Drive's folder (never another app's under Mobile Documents) and on an external
+# disk (/Volumes/<name>, on another device than the system's), with no name inside them that starts with a dot and no
+# Library of another home. Each other place can hold a trust anchor of the owner tools or a program that runs: ~/.founderizer's made@
+# keys, owner keys and hub address, ~/.ssh, a folder of the PATH (/opt/homebrew/bin/ssh, which add_machine runs), the
+# app's own folders, ~/Library/Preferences and LaunchAgents, a shell's start file. A file from a chat or a stranger's
+# hub writes none.
+WRITE_FOLDERS = ("Downloads", "Desktop", "Documents", "Library/Mobile Documents/com~apple~CloudDocs")
+WRITE_ROOTS_EXTRA = ()          # the tests' own folders, which only the tests set: the shipped program has none
+HOME_FOR_TESTS = None           # a test's own home for the places and the key folders: the shipped program has none
+# A test's own disks under /Volumes, {path: device}, which write_refused takes as local disks of those devices: the
+# shipped program has none (the parity cases of a disk's folders, which no test Mac has as a real disk).
+VOLUMES_FOR_TESTS = {}
+MOUNTS_FOR_TESTS = ()           # a test's stand-ins of a mounted disk (`mount_points`): the shipped program has none
+# The folders of a system on a disk under /Volumes (another Mac's disk, a Recovery or a backup volume): no write under
+# one of them, in any case, as the first folder of the disk (the Vault area's read of 058ab0406, S4).
+VOLUME_SYSTEM = (b"users", b"library", b"system", b"private", b"applications", b"bin", b"sbin", b"usr", b"etc", b"opt",
+                 b"var", b"cores")
+# The folders that no place takes below its root, in any case (`owners_part`): a Mac's Library, at any depth: a
+# Library folder whose next name is one of LIBRARY_CHILDREN (Finder's copy of a home in ~/Documents/<name> holds
+# Firefox's logins, Safari's cookies, Messages' chats; Mackup keeps settings in iCloud Drive's Mackup/Library: the
+# Door area's MUST 2 on 998985ddf), or one right after a Users/<name> pair (another home; the coordinator's BK12-S1),
+# so that the owner's own Library folder in ~/Documents and a Unity project's Library go; and below a disk under
+# /Volumes also Users (another Mac's homes) and Backups.backupdb (Time Machine's copies of a Mac) at any depth. A
+# disk's own Library and System are its first folders (VOLUME_SYSTEM).
+DEEP_LIBRARY = b"library"
+LIBRARY_CHILD_NAMES = ("Application Support", "Containers", "Group Containers", "Cookies", "Keychains", "LaunchAgents",
+                       "LaunchDaemons", "Preferences", "Mail", "Messages", "Safari", "Accounts")
+LIBRARY_CHILDREN = tuple(name.lower().encode() for name in LIBRARY_CHILD_NAMES)
+# A folder below a place's root (on a disk, its root too) is a Mac's Library by what it holds right under it
+# (`mac_store`, the coordinator's BK14-M1 and the Door area's MUST B on e78102e7c), whatever the next name of the path:
+# a name that starts with Library ("Library 2", "Library (old)") with Preferences or Application Support in it, both
+# of those under any name, or four of LIBRARY_CHILDREN or more with one of those two among them. An app's
+# Sources/Preferences beside Sources/Accounts, and a Unity project's Library (PackageCache, ScriptAssemblies), are
+# none. STORE_FILES: the names that make a folder a store of a Library wherever it is (an iOS backup, Messages), as a
+# Mail folder V<n> with MailData is one (the Door area's SHOULD 1 on round 15); and Hugging Face's home with its token
+# (token beside hub, or stored_tokens), which HF_HOME can put anywhere with no link (its nit on round 16).
+SETTINGS_CHILDREN = (b"preferences", b"application support")
+STORE_FILES = ((b"manifest.db", b"status.plist"), (b"chat.db", b"attachments"), (b"token", b"hub"),
+               (b"stored_tokens",))
+VOLUME_DEEP = (b"users", b"backups.backupdb")
+# The letters that a Mac's disk (APFS, in any case) takes as ASCII ones, as UTF-8, with the ASCII that they fold to:
+# ſ, the Kelvin sign K, the ligatures ff, fi, fl, ffi, ffl and st, and ß and ẞ (ss); and the code points that HFS+
+# leaves out of a name (U+200C-U+200F, U+202A-U+202E, U+206A-U+206F, U+FEFF), dropped, so that "Uſers",
+# "BacKups.backupdb" with a Kelvin sign or "Mes\u200csages" is the folder that the disk opens (the Door area's nit 3
+# on b4296c17f and its nits on 998985ddf; `folded`).
+FOLDS = ((b"\xc5\xbf", b"s"), (b"\xe2\x84\xaa", b"k"), (b"\xef\xac\x80", b"ff"), (b"\xef\xac\x81", b"fi"),
+         (b"\xef\xac\x82", b"fl"), (b"\xef\xac\x83", b"ffi"), (b"\xef\xac\x84", b"ffl"), (b"\xef\xac\x85", b"st"),
+         (b"\xef\xac\x86", b"st"), (b"\xc3\x9f", b"ss"), (b"\xe1\xba\x9e", b"ss")) + tuple(
+    (chr(point).encode(), b"") for point in (*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070),
+                                             0xFEFF))
+MNT_LOCAL = 0x1000              # statfs's flag of a disk of this Mac: no share of the network (SMB, AFP, NFS)
+MNT_DONTBROWSE = 0x100000       # statfs's flag of a volume that Finder does not show (Recovery, Preboot, VM)
+# What read_attachment puts on the file that it writes, as a browser does on a download: Gatekeeper then checks a
+# program in it, also one that Archive Utility unpacks from it, before it first runs (the Door area's read).
+QUARANTINE = b"com.apple.quarantine"
+NO_WRITE_HERE = ("is not in a place where the owner tools write a file: ~/Downloads, ~/Desktop, ~/Documents, iCloud "
+                 "Drive or an external disk, with no name inside it that starts with a dot and no folder of a Mac's "
+                 "Library (Library/Application Support, Library/Preferences and the like, or Users/<name>/Library; on "
+                 "a disk, no Users or Backups.backupdb either). So nothing was written. Name a place in one of them; "
+                 "to keep the file elsewhere, move it there by hand.")
+# attach_file reads a file only in those places too (the Door area's finding A26, the read side of A24), by the path
+# that the agent gave and by the real path of the open file, and only a file with one name (no hard link): a file of
+# ~/.ssh, ~/.config, ~/.founderizer or a project's folder outside those places never goes to the hub, where an agent
+# with a shell could read it. The owner copies a file into one of them to send it.
+NO_REAL_PATH = ("cannot be checked on this Mac: the system does not give the real path of the open file, so this tool "
+                "cannot tell its place. So nothing was sent or written.")
+NO_READ_HERE = ("is not in a place where the owner tools read a file to send: ~/Downloads, ~/Desktop, ~/Documents, "
+                "iCloud Drive or an external disk, with no name inside it that starts with a dot and no folder of a "
+                "Mac's Library (Library/Application Support, Library/Preferences and the like, or "
+                "Users/<name>/Library; on a disk, no Users or Backups.backupdb either); or it is a file with a second "
+                "name (a hard link). So nothing was sent. Ask the owner to copy the file into one of those places "
+                "first.")
+# A place that a link of the home's own settings leads to (`home_links`): ~/.config -> ~/Documents/dotfiles makes
+# ~/Documents/dotfiles git's and fish's settings, which no file from the hub replaces and which no file goes from
+# (the Door area's MUST 1 on 998985ddf).
+# The links are read by a walk of lstat alone (the Door area's MUST A and C on e78102e7c): each entry of the home that
+# starts with a dot, each such folder to LINK_DOT_DEPTH (LINK_DOT_DEEP to four: fish's conf.d, oh-my-zsh's custom
+# plugins, ~/.local's programs and vim's packages run code from there, the Door area's SHOULD 2 on round 15 and Vault's
+# probe A), and ~/Library to LINK_LIBRARY_DEPTH (that reaches Application Support/MobileSync/Backup and Sublime
+# Text/Packages/User), each entry that the walk reaches counted, with LINK_STORES read directly. The target of a link to
+# a folder is walked as that folder would be (Vault's V1 on round 15). A folder of LINK_STRICT that does not list
+# refuses (LINKS_UNREAD); another folder that the walk cannot list for its rights (EPERM, EACCES: macOS's privacy rules
+# keep Mail, Messages and Safari from a process with no Full Disk Access) is passed, and a link deeper inside it is not
+# seen. The walk reads each name of LINK_SKIP (a link there counts, Vault's V6) and does not go into it: caches and
+# logs, the largest trees, which hold no sign-in; the owner's own iCloud Drive and cloud folders, whose links are the owner's
+# documents'; and the folders whose read makes macOS ask the owner on their screen for a grant, where other folders give
+# EPERM: Calendars and Reminders (the Calendars and Reminders grants), Application Support/AddressBook (Contacts) and
+# HomeKit (Home) (the Door area's MUST 2 on round 15). In LINK_SHALLOW (~/.cache, whose folders a program moves to a
+# disk with its tokens: the Door area's MUST 1 on round 15; and the folders of other apps' and of the system's daemons'
+# data) it reads the entries and goes no deeper: since macOS 14 a read inside another app's container can ask the owner
+# on their screen, and each daemon's container holds a link to ~/Desktop and one to ~/Downloads (56 on one owner's Mac),
+# which as links of the settings would take every file of those two places. ~/Desktop and ~/Documents themselves are no
+# entries of the walk: iCloud's Desktop and Documents and a cloud provider's backup of folders make them links into
+# iCloud Drive or ~/Library/CloudStorage, and they are the owner's places, not settings. Each other link to a whole
+# place of the owner's, or to a folder above one, counts (the Door area's ruling on round 15). It stops with a refusal
+# past LINK_WALK_MOST entries or LINK_WALK_SECONDS (LINKS_TOO_MANY), about ten times what one owner's Mac holds (25,000
+# entries, read in 0.3 to 2 s, on 29 November 2026); the time is read between entries, so one lstat that blocks (a home
+# on a share of the network) is not cut.
+LINK_DOT_DEPTH, LINK_LIBRARY_DEPTH = 2, 4
+LINK_DOT_DEEP = {b".config": 4, b".local": 4, b".oh-my-zsh": 4, b".vim": 4, b".emacs.d": 4}
+LINK_STRICT = ("~", "~/.config", "~/.ssh", "~/Library", "~/Library/LaunchAgents", "~/Library/Preferences")
+LINK_SKIP = (b"caches", b"logs", b"developer", b"mobile documents", b"cloudstorage", b"calendars", b"reminders",
+             b"addressbook", b"homekit", b".trash", b".trashes")
+# The folders of the home that the walk lists LINK_DEEPER_LEVELS further, where programs run code from (Vault's GAP and
+# the Door area's SHOULD 2 on round 16): iTerm2's scripts, Sublime Text's packages, JetBrains' plugins, the profiles of
+# VS Code and of its forks (Vault's LOW fix on round 17), and the packages of Neovim and Vim to */start/* and */opt/*,
+# in their data and their settings (the Door area's SHOULD 1 on round 17).
+LINK_DEEPER = ("Library/Application Support/iTerm2/Scripts/AutoLaunch",
+               "Library/Application Support/Sublime Text*/Packages/User",
+               "Library/Application Support/JetBrains/*/plugins", "Library/Application Support/Code/User/profiles",
+               "Library/Application Support/Code - Insiders/User/profiles",
+               "Library/Application Support/Cursor/User/profiles", "Library/Application Support/VSCodium/User/profiles",
+               "Library/Application Support/Windsurf/User/profiles") + \
+    tuple(pack + end for pack in (".local/share/nvim/site/pack", ".config/nvim/pack", ".config/vim/pack", ".vim/pack")
+          for end in ("", "/*/start", "/*/opt"))
+LINK_DEEPER_LEVELS = 2
+LINK_SHALLOW = (b".cache", b"containers", b"group containers", b"daemon containers")
+LINK_STORES = ("Library/Application Support/MobileSync/Backup", "Library/Messages", "Library/Mail", "Library/Safari",
+               "Library/Containers/com.apple.mail", "Library/Containers/com.apple.Safari",
+               "Library/Group Containers/group.com.apple.notes") + \
+    tuple("Library/" + name for name in LIBRARY_CHILD_NAMES)
+LINK_WALK_MOST, LINK_WALK_SECONDS = 300_000, 15
+# The folders under which a link's target is never read, only taken by its words (`volume_free_path`): a removable
+# disk and a share of the network, whose read can ask the owner for a grant or wait for a server (the Door area's
+# MUST 2 on round 15).
+# AUTOMOUNT_ROOTS: whose children are mounts that a read makes; /home is one on a Mac only (the Door area's nit on
+# round 16), and a Linux home is there.
+AUTOMOUNT_ROOTS = (b"/net", b"/Network") + ((b"/home",) if sys.platform == "darwin" else ())
+VOLUME_ROOTS = (b"/Volumes",) + AUTOMOUNT_ROOTS
+MNT_NOWAIT, STATFS_SIZE = 2, 2168
+LINK_CHAIN_MOST = 40                                # the links that one target follows, as Linux; macOS's own is 32
+LINK_LEADS = ("is in a place that {link} leads to (a link of the home's own settings), which a program of this Mac "
+              "reads as its settings or keys. So nothing was sent or written. Name another place in path, or ask the "
+              "owner to copy the file to another folder first.")
+# A read or a write in the git work tree that holds a link's target (the nearest folder at or above it with .git,
+# below the home and below each place): ~/.zshrc -> ~/Documents/dotfiles/zshrc sources
+# ~/Documents/dotfiles/zsh/*.zsh (the Door area's SHOULD 2, and its SHOULD 3 on round 15 for reads).
+LINK_TREE = ("is in the git work tree of a place that {link} leads to (a link of the home's own settings), whose files "
+             "a program of this Mac can read or run as its settings. So nothing was sent or written. Name another "
+             "place in path.")
+LINKS_UNREAD = ("cannot be checked on this Mac: {folder} cannot be listed, so this tool cannot tell whether a link "
+                "there leads to this place. So nothing was sent or written.")
+MOUNTS_UNREAD = ("cannot be checked on this Mac: the table of the disks and shares that this Mac mounts cannot be read,"
+                 " so this tool cannot tell which links lead to one. So nothing was sent or written.")
+LINKS_TOO_MANY = ("cannot be checked on this Mac: the folders of the home's settings hold more entries than this tool "
+                  "reads in one call, so it cannot tell whether a link there leads to this place. So nothing was sent "
+                  "or written.")
+# The folder where the Founderizer app keeps its copies of this fleet (a copy of a release before Q-R01 holds the
+# fleet's access key; VAULT.md, limit 33). The app
+# writes the folder's real path for the owner tools: one line in COPIES_FILE of the home (`user_home`), the path after
+# its bookmark and each link are resolved, and a new line; written whole when it changes, kept while a chosen folder is
+# away (a disk that is not plugged in), and removed when no folder is chosen (`FleetCopyKeeper.noteFolder`).
+# read_attachment and take_backup write nothing in that folder (`copies_refused`), so that no file of theirs takes the
+# place of a copy of the app's or is taken for one, and take_backup takes no lock of the app's (the Setup area's change
+# to round 2's point 1, the coordinator's word of 28 November 2026). A file there that this tool cannot take refuses
+# each write of the two tools (COPIES_UNREAD): it cannot tell which folder to keep free.
+COPIES_FILE = "Library/Application Support/Founderizer/copies-folder"
+COPIES_FILE_MOST = 4096
+COPIES_INSIDE = ("is in the folder where the Founderizer app keeps its copies of this fleet. Only the app writes "
+                 "there, so that no other file takes the place of one of its copies. So nothing was written. Name a "
+                 "place outside that folder.")
+COPIES_UNREAD = ("cannot be checked on this Mac: the file where the Founderizer app names its folder of copies "
+                 "(~/Library/Application Support/Founderizer/copies-folder) {why}, so this tool cannot tell whether "
+                 "this place is in that folder. So nothing was written. The owner can remove that file by hand: the "
+                 "app writes it again when it next reads its setting of that folder.")
+COPIES_LINK = "is a link"
+COPIES_NOT_FILE = "is not a plain file"
+COPIES_NOT_OWN = "belongs to another user of this Mac"
+COPIES_LARGE = "is larger than 4 KiB"
+COPIES_NOT_PATH = "does not hold one absolute path on one line"
+COPIES_NO_READ = "cannot be read ({reason})"
+KEY_SYSTEM_FOLDERS = ("/etc/ssh",)
+DATA_VOLUME = b"/System/Volumes/Data"   # a Mac's other form of a path on its disk, which F_GETPATH can give
+KEY_ENDINGS = (".keychain", ".keychain-db", ".p12", ".pfx", ".ppk", ".jks", ".keystore")
+KEY_ARMOUR = re.compile(rb"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----|-----BEGIN PGP PRIVATE KEY BLOCK-----|"
+                        rb"PuTTY-User-Key-File-")
+# The names of the fleet's access key in a file's bytes, in any case of ASCII: whether a zip whose directory does not
+# read (`zip_holds_key`) may hold the app's copy, because a zip's member names are never compressed.
+KEY_NAMES = re.compile(b"|".join(re.escape(name.encode()) for name in COPY_KEY_NAMES), re.IGNORECASE)
+# The levels of zips that the guard reads: a zip, and a zip in it, as Finder's Compress of the folder of copies makes
+# one (`zip_holds_key`, with a budget of ATTACH_MAX inflated bytes in all for one file).
+KEY_ZIP_LEVELS = 2
+# The packed bytes that give a member's first bytes (`hides_zip`): the head of a deflate block is far smaller.
+KEY_HEAD_READ = 4096
+BUDGET_OUT = object()       # `member_bytes`: a member whose bytes do not fit in what is left of the budget
+# The most bytes of a zip's central directory that the guard reads into memory (the Vault area's read of 058ab0406): a
+# larger one is a member that this Mac cannot read (HOLDS_UNREAD), not 4 GiB that an end record states.
+DIRECTORY_MOST = 64 << 20
+# A gzip of one large file (a log, a dump, a cpio of `ditto -c -z`, a tar of the old form) is read whole, in parts with
+# KEY_OVERLAP bytes of the one before, for a private key's armour and a key's name, up to GZIP_STREAM_MOST unpacked
+# bytes; past that it stays (the Door area's read of fdbb6b276, MUST 1).
+GZIP_STREAM_MOST = 1 << 30
+KEY_OVERLAP = 128
+# The kinds of a tar's member that the guard reads (`tar_holds_key`): a file, a link, a device, a folder, a pipe, and
+# the heads of a long name (GNU's L and K) and of pax (x, g). Any other kind (a sparse file) is HOLDS_UNREAD.
+TAR_FILES = (b"0", b"\0", b"7")
+TAR_KINDS = TAR_FILES + (b"1", b"2", b"3", b"4", b"5", b"6", b"L", b"K", b"x", b"g")
+# The heads of a cpio that the guard reads (`cpio_holds_key`): odc, as `ditto -c` and Archive Utility's .cpgz make it,
+# and newc and crc; and the name of the member that ends one.
+CPIO_ODC, CPIO_NEW = b"070707", (b"070701", b"070702")
+CPIO_MAGICS = (CPIO_ODC,) + CPIO_NEW
+CPIO_TRAILER = b"TRAILER!!!"
+# Why `zip_holds_key` keeps a file: each has its own words, with what the owner can do (the Door area's read of
+# a69605ddb: "holds a key" was false for a zip with a password or of large spreadsheets, and gave no step).
+HOLDS_KEY, HOLDS_UNREAD, HOLDS_LARGE, HOLDS_PACKED = "key", "unread", "large", "packed"
+HOLDS_COOKIES = "cookies"
+# A browser's store of cookies, by its name wherever it is (the Door area's SHOULD 7 on round 17): Safari's
+# Cookies.binarycookies (and each *.binarycookies), and the Cookies database of Chrome, Edge and Brave (SQLite) with
+# its journal.
+ATTACH_COOKIES = ("is a store of a browser's cookies (Safari's .binarycookies, or the Cookies database of Chrome, Edge "
+                  "or Brave and its journal), which signs the owner in to web sites, so it stays on this Mac: nothing "
+                  "was sent.")
+SQLITE_HEAD = b"SQLite format 3\0"
+KEY_STAYS = ("holds a key, or lies where this Mac keeps keys, so it stays on this Mac: nothing was sent. The fleet's "
+             "access key, a key of ~/.ssh and the Keychain's files never go to the hub.")
+ATTACH_WITH_KEY = ("The file at path is a zip that holds or may hold a key: a member named owner-access.key or "
+                   "owner-access.pub, as a copy that the Founderizer app keeps has (the fleet's access key), also in a "
+                   "zip inside it, or a private key. So nothing was written. Name a new file or a folder in path.")
+# The other two reasons of `zip_holds_key`, after the path in attach_file's refusal, and as read_attachment's whole
+# refusal for a file that it would replace.
+ATTACH_UNREAD = ("is an archive with a part that this Mac cannot read (a password, a packing other than deflate and "
+                 "gzip, such as xz, bzip2, 7z, zstd, lzip, LZMA or Deflate64, a disk image, or a damaged part), so "
+                 "this tool cannot tell whether it hides a key, and it stays on this Mac: nothing was sent. Unpack it, "
+                 "and each archive or disk image in it, first, then send the files one by one, or a zip of them with "
+                 "no password, such as one of Finder's Compress.")
+# The heads of the packings that the guard does not unpack (`packed`): xz, 7z, zstd, lzip, lz4, Apple Archive (AA01,
+# YAA1, pbze), xar (a .pkg), RAR, compress (.Z), cab, lrzip and a sparse image; bzip2 ("BZh" and its block size) and
+# LZMA alone (5D 00 00, its properties and its size); and an ISO image ("CD001" at byte 32769) and a disk image of
+# UDIF by its "koly" trailer, 512 bytes before its end (Vault's read of rounds 13 and 14, and of round 15; the Door
+# area's nits on round 15). PACKED_ENDINGS: the names of those (and of brotli, which has no head), unread whatever
+# their bytes say (Vault's V4 on round 15).
+PACKED_HEADS = (b"\xfd7zXZ\x00", b"7z\xbc\xaf\x27\x1c", b"\x28\xb5\x2f\xfd", b"LZIP", b"\x04\x22\x4d\x18", b"AA01",
+                b"YAA1", b"pbze", b"xar!", b"Rar!", b"\x1f\x9d", b"MSCF", b"LRZI", b"sprs")
+PACKED_ENDINGS = (b".br", b".lz4", b".lzma", b".z", b".rar", b".cab", b".pkg", b".xar", b".aar", b".sparseimage",
+                  b".7z", b".xz", b".zst", b".lz", b".dmg")
+# A file whose own bytes or name are a packing's (`packed`, `packed_name`): on the safe side, also a plain file that
+# only looks like one ("AA01", "MSCF", "BZh9" at its start); the step is the owner's own, by hand, as no step of an AI
+# session's may make a packing pass (the Door area's answer on round 16 and its SHOULD 3 on round 17).
+ATTACH_PACKED = ("is a packed archive or a disk image by its bytes or its name (such as xz, bzip2, 7z, zstd, lzip, "
+                 "LZMA, RAR, cab, xar or Apple Archive), which this tool cannot unpack, so this tool cannot tell "
+                 "whether it hides a key, and it stays on this Mac: nothing was sent. The owner unpacks it by hand and "
+                 "sends the files, or sends by hand a plain file that only looks like a packed archive.")
+ATTACH_LARGE = ("is a zip or a gzip file whose zips, Office files or other packed parts unpack past 25 MiB, so this "
+                "tool cannot read them all to see whether one hides a key, and it stays on this Mac: nothing was sent. "
+                "Send the files inside it one by one.")
+REPLACE_KEY = ("The file at path holds a key: its name is a key's (owner-access.key or owner-access.pub, a "
+               "Keychain's, PuTTY's, Java's or a .p12 or .pfx file), or it holds a private key's text. So nothing was "
+               "written. Name a new file or a folder in path.")
+REPLACE_UNREAD = ("The file at path is a zip with a member that this Mac cannot read (a password, a packing other than "
+                  "deflate, or a damaged member), so it can be a copy that the Founderizer app keeps, with the fleet's "
+                  "access key. So nothing was written. Name a new file or a folder in path.")
+REPLACE_LARGE = ("The file at path is a zip whose zips inside unpack past 25 MiB, so this tool cannot read them all, "
+                 "and one can be a copy that the Founderizer app keeps, with the fleet's access key. So nothing was "
+                 "written. Name a new file or a folder in path.")
 # The media type of a file that the agent attaches with no `mime`, by its ending in lower case: the hub's own types
 # (hub.py ATTACH_TYPES and, since owner API 1.251, ATTACH_OFFICE, Word, Excel and PowerPoint) and the other endings of
 # the same types. Every other file is application/octet-stream, which the hub keeps as text/plain under its own name
@@ -1780,17 +2058,56 @@ def attach_file(args):
     if not isinstance(where, str) or not where.strip():
         raise Refused("path must be the file on this Mac to send.")
     place = local_place(where)              # a NUL first, before "~" is expanded
+    # The places of the writes (the Door area's finding A26), first by the path as the agent gave it, with no link
+    # resolved: ~/.aws/credentials that is a link into ~/Documents is refused by its name (the Door area's SHOULD 4)
+    # and then with its links resolved, before the checks whose words tell whether a file is there and of what kind,
+    # so that a link in a place tells nothing of what it names outside the places (the Door area's nit 4)
+    libraries = {}                                  # the folders of the path judged by what they hold, once
+    if write_refused(place, given_path(place)) or write_refused(place, libraries=libraries):
+        raise Refused(f"{place} {NO_READ_HERE}")
+    # and a place that a link of the home's own settings leads to (~/.aws -> ~/Documents/aws), read once for the call
+    links = home_links(place)
+    why = link_refused(place, os.fsencode(os.path.realpath(place)), links)
+    if why:
+        raise Refused(why)
     if not place.is_file():
         raise Refused(f"{place} is not a file on this Mac.")
-    try:                                    # the size first: a file far above the limit is never read whole
-        size = place.stat().st_size
-        if size > ATTACH_MAX:
-            raise Refused(f"{place} is {size} bytes; an attachment is at most {ATTACH_MAX // (1024 * 1024)} MiB.")
-        data = place.read_bytes()
+    # One open file (a link is followed, as before), whose bytes are sent and whose own real path and name are judged
+    # (`opened_path`): a link that names another file after the open changes neither (the Door area's read of
+    # f5f7928e6). O_NONBLOCK so that a pipe that came at the name does not hold the call, turned off for the read.
+    try:
+        handle = os.open(place, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
     except OSError as e:
         raise Refused(f"{place} could not be read on this Mac: {e.strerror or e}.") from None
+    try:
+        info = os.fstat(handle)
+        if not stat.S_ISREG(info.st_mode):
+            raise Refused(f"{place} is not a file on this Mac.")
+        real = opened_path(handle, place)
+        # Then by the real path of the open file, before a byte of it is read: a refused file is not read or parsed,
+        # and its refusal tells nothing of its bytes or its size (the Door area's SHOULD 3). A file with a second name
+        # (a hard link of ~/.aws/credentials in ~/Documents) is refused too: its other name can be anywhere (the
+        # Vault area's nit b, the coordinator's BK10-S1).
+        if info.st_nlink > 1 or write_refused(place, real, open_disk(handle), libraries):
+            raise Refused(f"{place} {NO_READ_HERE}")
+        why = link_refused(place, real, links)
+        if why:
+            raise Refused(why)
+        if info.st_size > ATTACH_MAX:       # the size first: a file far above the limit is never read whole
+            raise Refused(f"{place} is {info.st_size} bytes; an attachment is at most {ATTACH_MAX // (1024 * 1024)} "
+                          f"MiB.")
+        fcntl.fcntl(handle, fcntl.F_SETFL, fcntl.fcntl(handle, fcntl.F_GETFL) & ~os.O_NONBLOCK)
+        data = read_at(handle, ATTACH_MAX + 1, 0)
+    except OSError as e:
+        raise Refused(f"{place} could not be read on this Mac: {e.strerror or e}.") from None
+    finally:
+        os.close(handle)
     if len(data) > ATTACH_MAX:              # it grew between the two reads
         raise Refused(f"{place} is {len(data)} bytes; an attachment is at most {ATTACH_MAX // (1024 * 1024)} MiB.")
+    why = holds_key(place, real, data)
+    if why:
+        raise Refused(f"{place} " + {HOLDS_UNREAD: ATTACH_UNREAD, HOLDS_LARGE: ATTACH_LARGE,
+                                     HOLDS_PACKED: ATTACH_PACKED, HOLDS_COOKIES: ATTACH_COOKIES}.get(why, KEY_STAYS))
     rid = str(args.get("request_id") or uuid.uuid4()).lower()
     mime = str(args.get("mime") or "").strip() or media_type(place.name)
     # A header carries Latin-1 only, and a character outside it stopped the upload before 14 November 2026. The hub
@@ -1811,6 +2128,337 @@ def attach_file(args):
     if answer.status != 200:
         raise refusal(answer, f"the upload of {place.name}")
     return dict(answer.data or {}, path=str(place))
+
+
+def holds_key(place, real, data):
+    """Why attach_file keeps a file on this Mac, or None: HOLDS_KEY (KEY_STAYS), HOLDS_PACKED for a file whose own
+    first bytes or name are a packing's (ATTACH_PACKED), or the reason of a zip or a gzip file that this Mac cannot
+    read whole (HOLDS_UNREAD, HOLDS_LARGE). By its name, given or real (`real`, the open file's
+    path from `opened_path`), one of the fleet's access key (`key_member`) or of the Keychain's and PuTTY's files
+    (KEY_ENDINGS, in any case of ASCII); by its real place, inside a folder where this Mac keeps keys (KEY_FOLDERS of
+    the home of `user_home`, its .founderizer, and KEY_SYSTEM_FOLDERS, each with its links resolved, in any case, as a
+    Mac's disk names them, also in the form of the Data volume); and by its bytes, the armour of a private key
+    (KEY_ARMOUR) or a zip that holds or may hold a key (`zip_holds_key`), such as the app's copy with the key in any
+    folder, also inside a zip, a tar, a cpio or a gzip file (`tar_holds_key`, `cpio_holds_key`, `gzip_holds_key`). A
+    file of ~/.ssh whose real name ends in ".pub" may go, as a public key that the owner
+    sends on purpose, unless its bytes say a key. The app's own folder of copies is a bookmark of the app that this
+    server cannot read, so a copy there is judged by its bytes too; one with no key holds only what the hub has. The
+    rule of places runs before this one in attach_file, and it takes each of those folders too: this rule stays for
+    a test's own places and as a second wall."""
+    for name in (os.fsencode(place.name), os.path.basename(real)):
+        if key_member(name) or name.lower().endswith(tuple(map(os.fsencode, KEY_ENDINGS))):
+            return HOLDS_KEY
+    home = user_home()
+    # each folder resolved as the walk resolves a link's target, never read past a part on a removable disk or a share
+    # (an automount: the coordinator's BK16-S1)
+    mounts = mount_points(place)
+    folders = [volume_free_path(os.fsencode(os.path.join(home, folder)), home, mounts)[0]
+               for folder in KEY_FOLDERS + (".founderizer",) + KEY_SYSTEM_FOLDERS]
+    ssh = folders[0]
+    public = os.path.basename(real).lower().endswith(b".pub")
+    for folder in folders:
+        if inside(real, folder) and not (public and folder == ssh):
+            return HOLDS_KEY
+    if KEY_ARMOUR.search(data):
+        return HOLDS_KEY
+    if any(cookie_store(name, data) for name in (os.fsencode(place.name), os.path.basename(real))):
+        return HOLDS_COOKIES
+    if packed(data) or any(packed_name(name) for name in (os.fsencode(place.name), os.path.basename(real))):
+        return HOLDS_PACKED                         # xz, bzip2, 7z, zstd, lzip, a disk image: not unpacked here
+    budget = [ATTACH_MAX]
+    if data[:2] == b"\x1f\x8b":                   # gzip, as tar czf and ditto -c -z make it
+        found = gzip_holds_key(data)
+        if found:
+            return found                            # and else as a zip too, which a reader finds by its end record
+    elif data[:6] in CPIO_MAGICS:                 # a cpio, as ditto -c makes it: its names stand as they are
+        if KEY_NAMES.search(data):
+            return HOLDS_KEY
+        found = cpio_holds_key(data, budget)        # and its members, a zip of the folder of copies among them
+        if found:
+            return found
+    elif data[257:262] == b"ustar":               # a tar, as tar cf makes it (the Vault area's read of 058ab0406, S5)
+        found = tar_holds_key(data, budget)
+        if found:
+            return found
+    # the file as a zip by its end record, with a budget of its own: a tar's or a cpio's last member that is a zip is
+    # this zip too, and one budget for both reads would refuse an ordinary archive of half of it (the Door area's nit)
+    return zip_holds_key(lambda count, at: data[at:at + count], len(data))
+
+
+def gzip_holds_key(data):
+    """Why a gzip file (`tar czf`, `ditto -c -z`, the next try after a refused zip: the Door area's read of a69605ddb)
+    holds or may hold a key, or None: its bytes unpacked within ATTACH_MAX (HOLDS_LARGE past it, HOLDS_UNREAD for a
+    stream that does not unpack to its end), then a private key's armour or a key's name in them (a tar keeps a file's
+    name and a zip's member names as they are, so a tar of the folder of copies shows them), and a zip in them
+    (`zip_holds_key`)."""
+    inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        made = inflate.decompress(data, ATTACH_MAX + 1)
+    except zlib.error:
+        return HOLDS_UNREAD
+    if len(made) > ATTACH_MAX:
+        # a tar (ustar at byte 257), a cpio (Archive Utility's .cpgz, `ditto -c -z`) or a zip of many files is past
+        # what can be read, as its zips are (the Door area's MUST 2 on b4296c17f); one large file (a log, a dump) is
+        # read whole for a private key's armour and a key's name, and goes, as a large member does (Door's MUST 3)
+        if made[257:262] == b"ustar" or made[:4] == b"PK\x03\x04" or made[:6] in CPIO_MAGICS:
+            return HOLDS_LARGE
+        if packed(made[:16]):
+            return HOLDS_UNREAD
+        return gzip_stream_holds_key(inflate, made)
+    if not inflate.eof:
+        return HOLDS_UNREAD
+    if inflate.unused_data.strip(b"\0"):
+        # another gzip member, or a zip after the gzip, which a reader of zips reads by its end record: not read here
+        # (the Vault area's read of 058ab0406, and the Door area's)
+        return HOLDS_UNREAD
+    if KEY_ARMOUR.search(made) or KEY_NAMES.search(made):
+        return HOLDS_KEY
+    if packed(made):
+        return HOLDS_UNREAD
+    budget = [ATTACH_MAX]
+    if made[257:262] == b"ustar":
+        found = tar_holds_key(made, budget)
+        if found:
+            return found
+    elif made[:6] in CPIO_MAGICS:
+        found = cpio_holds_key(made, budget)
+        if found:
+            return found
+    return zip_holds_key(lambda count, at: made[at:at + count], len(made))     # a budget of its own, as holds_key
+
+
+def gzip_stream_holds_key(inflate, made):
+    """The rest of a large gzip stream after `made` (its first ATTACH_MAX + 1 unpacked bytes), read in parts of 1 MiB
+    with KEY_OVERLAP bytes of the part before, so that a name or an armour across two parts counts: HOLDS_KEY for a
+    private key's armour or a key's name (the app keeps the key member as it is, so a tar or a cpio of the folder of
+    copies shows both), HOLDS_LARGE past GZIP_STREAM_MOST unpacked bytes, HOLDS_UNREAD for a stream that does not unpack
+    to its end or has bytes after it, else None (the Door area's read of fdbb6b276, MUST 1). A part that does not
+    unpack (zlib.error: a damaged stream, a wrong check) is HOLDS_UNREAD before its bytes are read, also when a key's
+    armour stands before the damage (the Door area's SHOULD 7). The program inside the app reads the same parts, with
+    the same edges (`CopyShape.gzipHoldsKey`)."""
+    total, window = len(made), made
+    while True:
+        if KEY_ARMOUR.search(window) or KEY_NAMES.search(window):
+            return HOLDS_KEY
+        if inflate.eof:
+            return HOLDS_UNREAD if inflate.unused_data.strip(b"\0") else None
+        keep = window[max(0, len(window) - KEY_OVERLAP):]
+        try:
+            part = inflate.decompress(inflate.unconsumed_tail, 1 << 20)
+        except zlib.error:
+            return HOLDS_UNREAD
+        if not part and not inflate.eof:
+            return HOLDS_UNREAD                     # the stream ends before its end
+        total += len(part)
+        if total > GZIP_STREAM_MOST:
+            return HOLDS_LARGE
+        window = keep + part
+
+
+def tar_holds_key(data, budget, nested=False):
+    """Why a tar (`data`, at most ATTACH_MAX bytes) holds or may hold a key, or None, by its heads (the Vault area's
+    read of 058ab0406, S5): a member of a key's name (`key_member`, KEY_ENDINGS), also a long name of GNU (L) or of pax
+    (x, its path), and a member that is a zip (`zip_holds_key`, as the app's restore reads one, with the budget of the
+    whole file). HOLDS_UNREAD for a head whose sum, size or kind (TAR_KINDS) does not read, a member cut short, or a
+    pax record that does not read. A tar ends at its first empty head; bytes after it are the zip check's."""
+    at, long_name = 0, None
+    while at + 512 <= len(data):
+        head = data[at:at + 512]
+        if not head.strip(b"\0"):
+            return None
+        said, size, kind = tar_number(head[148:156], -1), tar_number(head[124:136], 0), head[156:157]
+        if size is None or said != sum(head[:148]) + 256 + sum(head[156:]) or kind not in TAR_KINDS:
+            return HOLDS_UNREAD                     # also a size in base 256, which no tar of these files needs
+        body = data[at + 512:at + 512 + size]
+        if len(body) != size:
+            return HOLDS_UNREAD
+        at += 512 + (size + 511) // 512 * 512
+        if kind == b"L":
+            long_name = body.split(b"\0", 1)[0]
+            continue
+        if kind == b"x":
+            try:
+                long_name = pax_path(body, long_name)
+            except ValueError:
+                return HOLDS_UNREAD
+            continue
+        if kind in (b"K", b"g"):
+            continue
+        if kind not in TAR_FILES and size:
+            return HOLDS_UNREAD                     # a link, a device, a folder or a pipe with bytes: not read
+        name = head[:100].split(b"\0", 1)[0]
+        prefix = head[345:500].split(b"\0", 1)[0]
+        name, long_name = long_name or (prefix + b"/" + name if prefix else name), None
+        if key_member(name) or name.lower().endswith(tuple(map(os.fsencode, KEY_ENDINGS))):
+            return HOLDS_KEY
+        if packed_name(name):
+            return HOLDS_UNREAD
+        if kind in TAR_FILES:
+            found = member_holds_key(body, budget, nested)
+            if found:
+                return found
+    return None
+
+
+def cpio_holds_key(data, budget, nested=False):
+    """Why a cpio (`data`, at most ATTACH_MAX bytes: `ditto -c`, and inside Archive Utility's .cpgz) holds or may hold
+    a key, or None, by its members, as `tar_holds_key` reads a tar (the Door area's MUST 2 on b4296c17f): a member of a
+    key's name (`key_member`, KEY_ENDINGS), and a member that is a zip that holds a key (`zip_holds_key`, as the app's
+    restore reads one, with the budget of the whole file), such as Finder's zip of the folder of copies, whose keyed
+    copy is deflated, so its name is not in the cpio's bytes. The heads of odc (CPIO_ODC: 76 bytes, octal fields) and
+    of newc and crc (CPIO_NEW: 110 bytes, hex fields, the head with its name and each member padded to 4 bytes); a cpio
+    ends at the member CPIO_TRAILER. A head that does not read (also a cpio that ends with no trailer) or a member cut
+    short is HOLDS_UNREAD."""
+    at = 0
+    while True:
+        odc = data[at:at + 6] == CPIO_ODC
+        if not odc and data[at:at + 6] not in CPIO_NEW:
+            return HOLDS_UNREAD
+        start, pad = (76, 1) if odc else (110, 4)
+        head = data[at:at + start]
+        fields = (head[59:65], head[65:76]) if odc else (head[94:102], head[54:62])
+        digits = rb"[0-7]+" if odc else rb"[0-9A-Fa-f]+"
+        if len(head) != start or not all(re.fullmatch(digits, field) for field in fields):
+            return HOLDS_UNREAD
+        name_size, size = (int(field, 8 if odc else 16) for field in fields)
+        name_end = at + start + name_size
+        body = (name_end + pad - 1) // pad * pad
+        if name_size < 1 or body + size > len(data):
+            return HOLDS_UNREAD
+        name = data[at + start:name_end].split(b"\0", 1)[0]
+        if name == CPIO_TRAILER:
+            return None
+        if key_member(name) or name.lower().endswith(tuple(map(os.fsencode, KEY_ENDINGS))):
+            return HOLDS_KEY
+        if packed_name(name):
+            return HOLDS_UNREAD
+        member = data[body:body + size]
+        found = member_holds_key(member, budget, nested)
+        if found:
+            return found
+        at = (body + size + pad - 1) // pad * pad
+
+
+def packed(data):
+    """Whether `data` starts as a packing that the guard does not unpack (PACKED_HEADS, bzip2's "BZh" and its block
+    size 1-9, LZMA alone's 5D 00 00 and the 13 bytes of its head), is an ISO image ("CD001" at byte 32769), or ends as
+    a disk image of UDIF (its "koly" trailer 512 bytes before the end)."""
+    return data.startswith(PACKED_HEADS) or re.match(rb"BZh[1-9]", data) is not None or \
+        (data[:3] == b"\x5d\x00\x00" and len(data) >= 13) or data[32769:32774] == b"CD001" or \
+        (len(data) >= 512 and data[-512:-508] == b"koly")
+
+
+def cookie_store(name, data):
+    """Whether a file of the name `name` (bytes, `name_fold`) and the bytes `data` is a browser's store of cookies: a
+    name that ends in .binarycookies, a Cookies-journal, or a Cookies that is an SQLite database (SQLITE_HEAD), so a
+    recipe named Cookies goes."""
+    folded_name = name_fold(name)
+    return folded_name.endswith(b".binarycookies") or folded_name == b"cookies-journal" or \
+        (folded_name == b"cookies" and data.startswith(SQLITE_HEAD))
+
+
+def packed_name(name):
+    """Whether the name `name` (bytes, a path's last part or a member's) ends as a packing that the guard does not
+    unpack (PACKED_ENDINGS, `name_fold`), whatever its bytes say (Vault's V4 on round 15)."""
+    return name_fold(name).endswith(PACKED_ENDINGS)
+
+
+def member_holds_key(body, budget, nested):
+    """Why a member of a tar or a cpio (`body`) holds or may hold a key, or None: a gzip file is unpacked one level
+    down within what is left of the file's budget (`gzip_member_holds_key`; in a member's own gzip, `nested`, it is
+    HOLDS_UNREAD), a packing that the guard does not unpack (`packed`) is HOLDS_UNREAD, and a zip in it is read as the
+    app's restore reads one (`zip_holds_key`) (Vault's read of rounds 13 and 14: a .tgz inside a tar went)."""
+    if body[:2] == b"\x1f\x8b":
+        return HOLDS_UNREAD if nested else gzip_member_holds_key(body, budget)
+    if packed(body):
+        return HOLDS_UNREAD
+    if b"PK\x05\x06" in body:
+        return zip_holds_key(lambda count, where: body[where:where + count], len(body), app_end=True, budget=budget)
+    return None
+
+
+def gzip_member_holds_key(data, budget):
+    """Why a gzip file that is a member of a tar or a cpio holds or may hold a key, or None: its bytes unpacked within
+    what is left of the file's budget (`budget`, which they take: HOLDS_LARGE past it, HOLDS_UNREAD for a stream that
+    does not unpack to its end or has bytes after it), then as `gzip_holds_key` reads what a small gzip file unpacks
+    to, its own members' gzip files HOLDS_UNREAD (one level down only), all within the one budget of the file (Vault's
+    V5 on round 15: a copy of it for each member let a tar of many members unpack far past it)."""
+    inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        made = inflate.decompress(data, budget[0] + 1)
+    except zlib.error:
+        return HOLDS_UNREAD
+    if len(made) > budget[0]:
+        return HOLDS_LARGE
+    if not inflate.eof or inflate.unused_data.strip(b"\0"):
+        return HOLDS_UNREAD
+    budget[0] -= len(made)
+    if KEY_ARMOUR.search(made) or KEY_NAMES.search(made):
+        return HOLDS_KEY
+    if packed(made):
+        return HOLDS_UNREAD
+    if made[257:262] == b"ustar":
+        found = tar_holds_key(made, budget, nested=True)
+        if found:
+            return found
+    elif made[:6] in CPIO_MAGICS:
+        found = cpio_holds_key(made, budget, nested=True)
+        if found:
+            return found
+    return zip_holds_key(lambda count, at: made[at:at + count], len(made), budget=budget)
+
+
+def tar_number(field, empty):
+    """The number of a tar head's field in octal digits, NULs and spaces around it; `empty` for a field with none, and
+    None for any other field (a sign, base 256), in both programs alike."""
+    text = field.strip(b"\0 ")
+    return empty if not text else int(text, 8) if re.fullmatch(rb"[0-7]{1,12}", text) else None
+
+
+def pax_path(body, before):
+    """The path of a pax head's records ("<length> path=<name>" and a line's end), or `before` when it has none;
+    ValueError when a record does not read."""
+    at, path = 0, before
+    while at < len(body):
+        space = body.find(b" ", at)
+        digits = body[at:space] if space > at else b""
+        if not re.fullmatch(rb"[0-9]{1,10}", digits):
+            raise ValueError("the length of a pax record")
+        length = int(digits)
+        if length <= space - at or at + length > len(body) or body[at + length - 1] != 0x0A:
+            raise ValueError("a pax record")
+        key, _, value = body[space + 1:at + length - 1].partition(b"=")
+        if key == b"path":
+            path = value
+        elif key == b"size":
+            # a size of pax replaces the head's (a file past 8 GiB): no file that is read here needs one, and a size
+            # that the guard does not read could hide a member (the Vault area's nit 3 on 602f74818)
+            raise ValueError("a size of pax")
+        at += length
+    return path
+
+
+def inside(real, folder):
+    """Whether the real path `real` (bytes) lies in `folder` (resolved), in any case of ASCII, as a Mac's disk names
+    them, also when one of the two is in the form of the Data volume (its path starts with DATA_VOLUME, which the
+    system can give for an open file) and the other is not."""
+    def forms(path):
+        path = path.lower().rstrip(b"/")
+        data = DATA_VOLUME.lower()
+        return {path, path[len(data):]} if path.startswith(data + b"/") else {path, data + path}
+    return any(path.startswith(start + b"/") for path in forms(real) for start in forms(os.fsencode(folder)))
+
+
+def opened_path(handle, place):
+    """The real path (bytes) of an open file, as the system names the file that is open, not the path that named it:
+    F_GETPATH on macOS (MAXPATHLEN, 1024 bytes), /proc/self/fd on Linux, each with its links resolved. Refused where
+    the system gives none, in both programs: a guess from the path would open the race again (the Vault area's nit 4
+    on 602f74818)."""
+    with contextlib.suppress(OSError):
+        if hasattr(fcntl, "F_GETPATH"):
+            return os.path.realpath(fcntl.fcntl(handle, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0])
+        return os.path.realpath(os.fsencode(os.readlink(f"/proc/self/fd/{handle}")))
+    raise Refused(f"{place} {NO_REAL_PATH}")
 
 
 def hub_file_name(answer, fallback):
@@ -1835,6 +2483,659 @@ def into_folder(folder, name):
     return place
 
 
+def home_part(real, home):
+    """The part of the real path `real` (bytes) inside the folder `home` (bytes, resolved), in lower case ASCII, as
+    `inside` compares them (also in the form of the Data volume), or None when `real` is not inside it."""
+    for path in path_forms(real):
+        for start in path_forms(home):
+            if path.startswith(start + b"/"):
+                return path[len(start) + 1:]
+    return None
+
+
+def part_under(real, root):
+    """The part of the real path `real` (bytes) under the folder `root` (bytes, resolved), b"" for that folder itself
+    (also in the form of the Data volume: the Door area's nit on round 17), in lower case ASCII (`home_part`), or None
+    outside it."""
+    if set(path_forms(real)) & set(path_forms(root)):
+        return b""
+    return home_part(real, root)
+
+
+def path_forms(path):
+    """A path (bytes) in lower case ASCII with no "/" at its end, and its form with or without the Data volume."""
+    path, data = path.lower().rstrip(b"/"), DATA_VOLUME.lower()
+    return [path, path[len(data):]] if path.startswith(data + b"/") else [path, data + path]
+
+
+def device_of(path):
+    """The device of the nearest folder or file of `path` that exists, or None."""
+    while True:
+        try:
+            return os.stat(path).st_dev
+        except OSError:
+            if path == os.path.dirname(path):
+                return None
+            path = os.path.dirname(path)
+
+
+def user_home():
+    """The home folder of this process's user, as the user database names it and not from $HOME, as the program inside
+    the app takes it (`OwnerChannel.userHome`): a $HOME that a process of the agent's sets moves no place where the
+    owner tools read or write a file, and no folder where this Mac keeps keys (the Door area's MUST 1). A test gives
+    its own (HOME_FOR_TESTS). Its callers read it as it is named and with its links resolved. "~" in a path that the
+    agent names is still $HOME (`local_place`), as the client starts this server, and such a path is then judged by
+    these places."""
+    if HOME_FOR_TESTS is not None:
+        return str(HOME_FOR_TESTS)
+    with contextlib.suppress(KeyError):
+        home = pwd.getpwuid(os.getuid()).pw_dir
+        if home:
+            return home
+    return str(pathlib.Path.home())
+
+
+def given_path(place):
+    """The path that the agent named (`place`, after "~") from the root, with no link resolved, in bytes, as
+    `write_refused` reads a real path (`os.path.abspath`; a path with ".." is refused before). The program inside the
+    app makes the same (`LocalFile.absolute`)."""
+    return os.fsencode(os.path.abspath(place))
+
+
+def folded(word):
+    """`word` (in lower case ASCII) with each letter of FOLDS made the ASCII that a Mac's disk takes it as. The
+    sequences are whole UTF-8 letters and what they become is ASCII, so the order of the replacements does not
+    matter."""
+    for letter, ascii_form in FOLDS:
+        word = word.replace(letter, ascii_form)
+    return word
+
+
+def name_fold(name):
+    """`name` (bytes, a name or a path) as the file tools compare names by their text, the same in both programs: in
+    NFC, its ASCII letters in lower case and each other letter as it is, then `folded` (FOLDS, the Door area's nits of
+    round 13). A non-ASCII letter's case is not folded (É is not é); a target that is there is found by its identity
+    too (the Door area's answer on round 16)."""
+    return folded(os.fsencode(unicodedata.normalize("NFC", os.fsdecode(name))).lower())
+
+
+def case_spelling(path):
+    """`path` (bytes) in NFC and in the full case fold of Unicode (str.casefold; Swift's folding with
+    .caseInsensitive), then `folded`: the spelling compare of a link's target that is not there yet, which only adds
+    refusals, so a letter that the two programs fold differently opens no hole (Vault's LOW fix on round 17: Ó, Ä, Σ,
+    ẞ, İ, ǅ, ﬁ and the full-width letters fold the same in both)."""
+    return folded(os.fsencode(unicodedata.normalize("NFC", os.fsdecode(path)).casefold()))
+
+
+def owners_part(words):
+    """Whether the names of a path below the root of a place (`words`, in lower case ASCII) are all the owner's, each
+    `name_fold`: none starts with a dot, and no Library folder (DEEP_LIBRARY) is a Mac's: one whose next name is one of
+    LIBRARY_CHILDREN, or one right after a Users/<name> pair (the home of another Mac or disk)."""
+    names = [name_fold(word) for word in words]
+    return not any(name.startswith(b".") for name in names) and \
+        not any(name == DEEP_LIBRARY and names[at + 1] in LIBRARY_CHILDREN for at, name in enumerate(names[:-1])) and \
+        not any(names[at] == b"users" and names[at + 2] == DEEP_LIBRARY for at in range(len(names) - 2))
+
+
+def write_refused(place, real=None, disk=None, libraries=None, opened=None):
+    """The refusal's words when read_attachment or take_backup would write at `place` (a file, or the folder of it)
+    outside the places of WRITE_FOLDERS of the home (`user_home`), iCloud Drive and an external disk (and the tests'
+    WRITE_ROOTS_EXTRA), or with a name inside them that is not the owner's (`owners_part`: a dot name, another home's
+    Library), after the links of each part are resolved, in any case; else None. A name that the hub gives in a
+    folder never starts with a dot (`hub_file_name`), so the place that the agent named is the one to check. `real`:
+    the real path (bytes) as the system names an open folder with the file's name after it (`open_folder`) or an open
+    file (attach_file), or the path as the agent gave it (`given_path`), in place of the path's own. Each root is read
+    as it is named and with its links resolved: a real path is under the second form only. A path with ".." in it is
+    refused, in both programs alike (the Vault area's read of 058ab0406). An external disk is a disk of this Mac
+    (`local_disk`: no share of the network), on another device than the system's and than /Volumes, and not under one
+    of its system folders (VOLUME_SYSTEM, as its first folder) or under a folder of VOLUME_DEEP at any depth, each name
+    `folded`. `disk`: the disk of the open file or folder at `real` (`open_disk`), in place of the one that its path
+    names now; a test's own disk (VOLUMES_FOR_TESTS, a folder taken as a disk's root) stands in for the latter. A
+    real path inside ~/Library other than iCloud Drive's folder and ~/Library/CloudStorage (OneDrive's, Dropbox's and
+    Google Drive's, where they move ~/Desktop and ~/Documents) is refused whatever the roots are, so ~/Desktop that is
+    a link to the home takes no LaunchAgents (the Door area's SHOULD 5 on 998985ddf). `libraries`: the folders of
+    the call already listed (`mac_library`), for a real path; with none, no folder is judged by what it holds (the path
+    as the agent gave it). `opened`: the real path and the handle of the open folder, which `mac_library` lists."""
+    if ".." in pathlib.PurePath(place).parts:
+        return f"{place} {NO_WRITE_HERE}"
+    real = real if real is not None else os.fsencode(os.path.realpath(place))
+    home = user_home()
+
+    def under(folder):                              # inside `folder` of the home, as it is named or resolved
+        path = os.path.join(home, folder)
+        return any(part_under(real, os.fsencode(form)) is not None
+                   for form in dict.fromkeys((path, os.path.realpath(path))))
+    if under("Library") and not under(WRITE_FOLDERS[3]) and not under("Library/CloudStorage"):
+        return f"{place} {NO_WRITE_HERE}"
+    roots = [os.path.join(home, folder) for folder in WRITE_FOLDERS] + list(WRITE_ROOTS_EXTRA)
+    for root in roots:
+        for start in dict.fromkeys((os.fsencode(root), os.fsencode(os.path.realpath(root)))):
+            part = part_under(real, start)
+            if part is not None:
+                if not owners_part(part.split(b"/")) or \
+                        libraries is not None and mac_library(real, part, libraries, opened):
+                    return f"{place} {NO_WRITE_HERE}"
+                return None
+    # an external disk, never the system's own: under /Volumes, or a test's own disk (its folder as the disk's root)
+    test = next(((os.fsencode(volume), device) for volume, device in VOLUMES_FOR_TESTS.items()
+                 if part_under(real, os.fsencode(volume)) is not None), None)
+    if test is not None:
+        below = part_under(real, test[0])
+        part = os.path.basename(test[0].rstrip(b"/")).lower() + (b"/" + below if below else b"")
+    else:
+        part = part_under(real, b"/Volumes")
+    words = part.split(b"/") if part else []
+    names = [name_fold(word) for word in words]
+    system = len(names) > 1 and names[1] in VOLUME_SYSTEM or any(name in VOLUME_DEEP for name in names)
+    if words and not system and owners_part(words) and \
+            all(part_under(real, os.fsencode(form)) is None for form in (home, os.path.realpath(home))) and \
+            not (libraries is not None and mac_library(real, part, libraries, opened)):
+        facts = disk if disk is not None else (True, test[1]) if test is not None else None
+        local = facts[0] if facts is not None else local_disk(os.fsdecode(real))
+        device = (facts[1] if facts is not None else device_of(os.fsdecode(real))) if local else None
+        if local and device not in (None, device_of("/"), device_of("/Volumes")):
+            return None                             # a home on such a disk has only the folders above (Door's MUST 1)
+    return f"{place} {NO_WRITE_HERE}"
+
+
+def home_links(place):
+    """The links of the home's own settings, [(the link as "~/..." names it, its target in bytes, the target's (st_dev,
+    st_ino) or None, the git work tree that holds the target or None, its (st_dev, st_ino) or None)], in the order of a
+    walk of lstat alone, sorted by name in each folder (LINK_DOT_DEPTH, LINK_DOT_DEEP, LINK_LIBRARY_DEPTH, LINK_SKIP,
+    LINK_SHALLOW, LINK_STORES; the Door area's MUST A and C on e78102e7c): the home's own entries that start with a dot,
+    each such folder, ~/Library itself and its folders, and LINK_STORES, each entry that the walk reaches counted as a
+    link when it is one, a name of LINK_SKIP too. The target of a link to a folder is walked as the folder would be, to
+    the same depth, and never on a volume (`link_facts`; Vault's V1 on round 15); each folder (by its (st_dev, st_ino))
+    is walked again when the walk reaches it with more levels left than before (~/.lib -> ~/Library, first: Vault's
+    MEDIUM 1 on round 16); a folder of LINK_DEEPER gets LINK_DEEPER_LEVELS more. One walk for each call of a tool. A
+    folder that is not there has none; one of LINK_STRICT (in any case, `folded`) that does not list refuses
+    (LINKS_UNREAD), another that does not list for its rights is passed; past LINK_WALK_MOST entries or
+    LINK_WALK_SECONDS the call refuses (LINKS_TOO_MANY). `place`: the path of the call, for the words."""
+    home, found, seen, count, walked, mounts = user_home(), [], set(), [0], {}, mount_points(place)
+    started = time.monotonic()
+    strict = {name_fold(os.fsencode(name)) for name in LINK_STRICT}
+    deep = [name_fold(os.fsencode(pattern)).split(b"/") for pattern in LINK_DEEPER]
+    homes = [os.fsencode(form) for form in dict.fromkeys((home, os.path.realpath(home)))]
+
+    def note(shown, entry):
+        if shown in seen:
+            return None
+        seen.add(shown)
+        facts = link_facts(entry, home, mounts)
+        if facts is not None:
+            found.append((shown,) + facts)
+        return facts
+
+    def entries(folder, shown):
+        """The names in `folder` (sorted bytes), [] for one that is not there or (outside LINK_STRICT) not open to
+        this process."""
+        try:
+            return sorted(os.listdir(folder))
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        except PermissionError:
+            if name_fold(os.fsencode(shown)) not in strict:
+                return []
+            raise Refused(f"{place} {LINKS_UNREAD.format(folder=shown)}") from None
+        except OSError:
+            raise Refused(f"{place} {LINKS_UNREAD.format(folder=shown)}") from None
+
+    def inside(folder, name, shown, levels):
+        """The entries of `folder` (a folder of the walk, or a link's target), each to `levels` less one; none in
+        LINK_SHALLOW deeper than its entries, and none of LINK_SKIP deeper than itself."""
+        below = 0 if name_fold(name) in LINK_SHALLOW else levels - 1
+        for child in entries(folder, shown):
+            visit(os.path.join(folder, child), child, shown + "/" + os.fsdecode(child),
+                  0 if name_fold(child) in LINK_SKIP else below)
+
+    def deeper(shown):
+        """Whether the folder `shown` ("~/...") is one of LINK_DEEPER, each part matched (`name_fold`, a "*" in a part
+        for any letters)."""
+        parts = name_fold(os.fsencode(shown)).split(b"/")
+        return any(len(parts) == 1 + len(pattern) and parts[0] == b"~" and
+                   all(part_matches(want, have) for want, have in zip(pattern, parts[1:])) for pattern in deep)
+
+    def away(target):
+        """Whether a link's target lies at or under a folder of VOLUME_ROOTS, out of the home: no folder there is
+        walked (the coordinator's BK16-S2)."""
+        return any(part_under(target, root) is not None for root in VOLUME_ROOTS) and \
+            all(part_under(target, form) is None for form in homes)
+
+    def visit(entry, name, shown, levels):
+        count[0] += 1
+        if count[0] > LINK_WALK_MOST or time.monotonic() - started > LINK_WALK_SECONDS:
+            raise Refused(f"{place} {LINKS_TOO_MANY}")
+        try:
+            info = os.lstat(entry)
+        except OSError:
+            return                                  # gone since the list, or not open to this process
+        levels = max(levels, LINK_DEEPER_LEVELS if deeper(shown) else 0)   # also for a link (the Door area's SHOULD 2)
+        if stat.S_ISLNK(info.st_mode):
+            facts = note(shown, entry)
+            # its target, as the folder would be: only one that is there and on no volume has its (st_dev, st_ino)
+            if levels > 0 and facts is not None and facts[1] is not None and walked.get(facts[1], 0) < levels and \
+                    not away(facts[0]) and os.path.isdir(facts[0]):
+                walked[facts[1]] = levels
+                inside(facts[0], name, shown, levels)
+        elif stat.S_ISDIR(info.st_mode):
+            if levels > 0 and walked.get((info.st_dev, info.st_ino), 0) < levels:
+                walked[(info.st_dev, info.st_ino)] = levels
+                inside(entry, name, shown, levels)
+    where = os.fsencode(home)
+    for name in entries(where, "~"):
+        if name.startswith(b"."):
+            key = name_fold(name)
+            visit(os.path.join(where, name), name, "~/" + os.fsdecode(name),
+                  0 if key in LINK_SKIP else LINK_DOT_DEEP.get(key, LINK_DOT_DEPTH))
+    visit(os.path.join(where, b"Library"), b"Library", "~/Library", LINK_LIBRARY_DEPTH)
+    for store in LINK_STORES:
+        entry = os.path.join(where, os.fsencode(store))
+        with contextlib.suppress(OSError):
+            if stat.S_ISLNK(os.lstat(entry).st_mode):
+                note("~/" + store, entry)
+    return found
+
+
+def part_matches(pattern, name):
+    """Whether one part of a name `name` (bytes) matches one part of a pattern of LINK_DEEPER: the same, or with its one
+    "*" for any letters, in both programs alike."""
+    if b"*" not in pattern:
+        return pattern == name
+    before, after = pattern.split(b"*", 1)
+    return len(name) >= len(before) + len(after) and name.startswith(before) and name.endswith(after)
+
+
+def link_facts(entry, home, mounts):
+    """(the target in bytes, its (st_dev, st_ino) or None, the git work tree that holds it or None, the tree's
+    (st_dev, st_ino) or None) of the link `entry`, or None where it is no link any more. A link to a whole place of
+    the owner's (a root of WRITE_FOLDERS, or a folder above one) counts as any link: its target takes no file (the
+    Door area's ruling on round 15), but a link to the home or a folder above it (the home, /Users, /: Wine's
+    dosdevices/z:) is no link, as it would take every path (the Door area's SHOULD 3 on round 16). The target is
+    resolved part by part, and a part on a removable disk or a share is never read: from there the target is its
+    words, with no identity and no tree (`volume_free_path`, with the table of mounts `mounts`). The tree: the
+    nearest folder at or above the target (its folder, for a file) that holds .git, below the home and below the root
+    (LINK_TREE), and none at or above a place of the owner's, so that one link of the settings does not take all of
+    ~/Documents (the Door area's SHOULD 6 on round 15)."""
+    if not os.path.islink(entry):
+        return None
+    target, outside = volume_free_path(entry, home, mounts)
+    if outside:
+        return target, None, None, None
+    if any(part_under(os.fsencode(form), target) is not None for form in dict.fromkeys((home, os.path.realpath(home)))):
+        return None                                 # the home, /Users or / itself (Wine's dosdevices/z:): no link
+    tree, folder = None, target if os.path.isdir(target) else os.path.dirname(target)
+    homes = [os.fsencode(form) for form in dict.fromkeys((home, os.path.realpath(home)))]
+    while folder != os.path.dirname(folder) and all(part_under(folder, form) != b"" for form in homes):
+        if os.path.lexists(os.path.join(folder, b".git")):
+            tree = folder
+            break
+        folder = os.path.dirname(folder)
+    roots = [os.fsencode(form) for root in WRITE_FOLDERS
+             for form in dict.fromkeys((os.path.join(home, root), os.path.realpath(os.path.join(home, root))))]
+    if tree is not None and any(part_under(root, tree) is not None for root in roots):
+        tree = None
+    return target, identity(target), tree, identity(tree) if tree is not None else None
+
+
+def volume_free_path(path, home, mounts):
+    """`os.path.realpath` of the absolute path `path` (bytes), resolved part by part as it resolves one, but a part on a
+    removable disk or a share is never read (no lstat, no readlink, no stat): one under an automount (AUTOMOUNT_ROOTS:
+    /net, /Network, /home), and one under /Volumes at or below a folder that the table of mounts lists (`mounts`, from
+    `mount_points`); from there the rest is the link's words (`os.path.normpath`), so that a link to such a disk asks
+    for no access and waits for no server (the Door area's MUST 2 on round 15). Another folder of /Volumes is read as
+    any folder: /Volumes/Macintosh HD is a link to / (the Door area's SHOULD 1 and Vault's LOW 3 on round 16). The home
+    `home`, the folders above it and those in it are read, a home on such a disk too (Vault's MEDIUM 2, the Door area's
+    MUST on round 16). At LINK_CHAIN_MOST links the rest is its words too, and where a link is gone before its
+    readlink, the rest stands as it is. (the path, whether it is judged by its words)."""
+    resolved, rest, links = b"/", [part for part in path.split(b"/") if part not in (b"", b".")], 0
+    homes = [os.fsencode(form) for form in dict.fromkeys((home, os.path.realpath(home)))]
+    folds = [name_fold(mount) for mount in mounts]
+    # the disk that holds the home is the home's own (the Door area's SHOULD 8 on round 17): a mount under a root of
+    # VOLUME_ROOTS at or above the home
+    own_disks = [mount for mount in folds if any(part_under(mount, name_fold(root)) not in (None, b"")
+                                                 for root in VOLUME_ROOTS) and
+                 any(part_under(name_fold(form), mount) is not None for form in homes)]
+    while rest:
+        name = rest.pop(0)
+        if name == b"..":
+            resolved = os.path.dirname(resolved)
+            continue
+        candidate = os.path.join(resolved, name)
+        roots = [root for root in VOLUME_ROOTS if part_under(candidate, root) not in (None, b"")]
+        folded_candidate = name_fold(candidate)
+        own = any(part_under(form, candidate) is not None or part_under(candidate, form) is not None
+                  for form in homes) or any(part_under(folded_candidate, disk) is not None for disk in own_disks)
+        if roots and not own and any(root in AUTOMOUNT_ROOTS or
+                                     any(part_under(mount, name_fold(root)) not in (None, b"") and
+                                         part_under(folded_candidate, mount) is not None for mount in folds)
+                                     for root in roots):
+            return os.path.normpath(os.path.join(candidate, *rest)), True
+        try:
+            info = os.lstat(candidate)
+        except OSError:
+            resolved = candidate                    # not there: the rest as it stands, as realpath takes it
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            if links == LINK_CHAIN_MOST:             # a loop or a long chain: by its words, in both programs (BK16-S2)
+                return os.path.normpath(os.path.join(candidate, *rest)), True
+            links += 1
+            try:
+                written = os.readlink(candidate)
+            except OSError:
+                resolved = candidate                # gone since its lstat (the Door area's nit on round 16)
+                continue
+            rest = [part for part in written.split(b"/") if part not in (b"", b".")] + rest
+            if written.startswith(b"/"):
+                resolved = b"/"
+            continue
+        resolved = candidate
+    return resolved, False
+
+
+def mount_points(place):
+    """The folders where a file system is mounted now, as getfsstat lists them with MNT_NOWAIT, which reads no disk, in
+    bytes (`mount_table`); where it does not answer, the call is refused (MOUNTS_UNREAD, with `place` in its words:
+    the Door area's SHOULD 4 on round 17). A test adds its own (MOUNTS_FOR_TESTS)."""
+    table = mount_table()
+    if table is None:
+        raise Refused(f"{place} {MOUNTS_UNREAD}")
+    return [os.fsencode(path) for path in MOUNTS_FOR_TESTS] + table
+
+
+def mount_table():
+    """The table of mounts from getfsstat with MNT_NOWAIT, in bytes, or None where it does not answer; on a system
+    that is no Mac, none."""
+    if sys.platform != "darwin":
+        return []
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        call = libc["getfsstat$INODE64"]            # the form of struct statfs of 2,168 bytes, f_mntonname at byte 88
+    except AttributeError:
+        call = libc["getfsstat"]                    # Apple silicon has only that form
+    call.argtypes, call.restype = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_int
+    count = call(None, 0, MNT_NOWAIT)
+    if count <= 0:
+        return None
+    size = STATFS_SIZE
+    table = ctypes.create_string_buffer(size * (count + 8))
+    count = call(table, len(table), MNT_NOWAIT)
+    if count <= 0:
+        return None
+    raw = table.raw
+    return [raw[at * size + 88:at * size + 88 + 1024].split(b"\0", 1)[0] for at in range(count)]
+
+
+def identity(path):
+    """(st_dev, st_ino) of the file or folder at `path`, its links followed, or None where it is not there."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def identities(real):
+    """The (st_dev, st_ino) of the real path `real` (bytes) and of each folder above it that is there: a link's
+    target is found by what it is, not by how its path is spelled (NFC and NFD, Ó and ó; the Door area's SHOULD 1)."""
+    found, path = set(), real
+    while True:
+        known = identity(path)
+        if known is not None:
+            found.add(known)
+        parent = os.path.dirname(path)
+        if parent == path:
+            return found
+        path = parent
+
+
+def link_refused(place, real, links):
+    """The refusal's words when the real path `real` (bytes) is a target of one of `links` (`home_links`) or lies
+    inside one, by its path in any case of ASCII (`part_under`), by its spelling (`case_spelling`: NFC and the full
+    case fold, so a target that is not there yet is found by its NFD form and in another case too: Vault's V7 on round
+    15 and its LOW fix on round 17) or by what it is
+    (`identities`), naming the first such link (LINK_LEADS); and when it lies in the git work tree of a target
+    (LINK_TREE, for a read and a write: a sourced file beside a linked zshrc; the Door area's SHOULD 3 on round 15);
+    else None."""
+    known, spelling = identities(real), case_spelling(real)
+    for shown, target, target_is, tree, tree_is in links:
+        if part_under(real, target) is not None or target_is in known or \
+                part_under(spelling, case_spelling(target)) is not None:
+            return f"{place} {LINK_LEADS.format(link=shown)}"
+        if tree is not None and (part_under(real, tree) is not None or tree_is in known):
+            return f"{place} {LINK_TREE.format(link=shown)}"
+    return None
+
+
+def copies_folder(place, user=None):
+    """The real path (bytes) of the folder where the Founderizer app keeps its copies of this fleet, as the app names
+    it in COPIES_FILE of the home (`user_home`), or None when that file is not there: then no folder is kept free. A
+    file there that this tool cannot take refuses the write (COPIES_UNREAD, with `place` in its words): a link, a file
+    that is not plain (a folder, a FIFO), a file of another user than `user` (this process's user; a test's own), one
+    of more than COPIES_FILE_MOST bytes, or one that is not one path (`copies_path`). Opened with no link followed and
+    with no wait for a writer, so a FIFO there stops no call."""
+    try:
+        handle = os.open(os.path.join(user_home(), COPIES_FILE), os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY |
+                         os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        why = COPIES_LINK if e.errno == errno.ELOOP else COPIES_NO_READ.format(reason=e.strerror or e)
+        raise Refused(f"{place} {COPIES_UNREAD.format(why=why)}") from None
+    try:
+        info, path = os.fstat(handle), None
+        if not stat.S_ISREG(info.st_mode):
+            why = COPIES_NOT_FILE
+        elif info.st_uid != (os.getuid() if user is None else user):
+            why = COPIES_NOT_OWN
+        elif info.st_size > COPIES_FILE_MOST:
+            why = COPIES_LARGE
+        else:
+            data = b""
+            while len(data) <= COPIES_FILE_MOST:
+                part = os.read(handle, COPIES_FILE_MOST + 1 - len(data))
+                if not part:
+                    break
+                data += part
+            path = copies_path(data) if len(data) <= COPIES_FILE_MOST else None
+            why = COPIES_LARGE if len(data) > COPIES_FILE_MOST else COPIES_NOT_PATH
+    except OSError as e:
+        path, why = None, COPIES_NO_READ.format(reason=e.strerror or e)
+    finally:
+        os.close(handle)
+    if path is None:
+        raise Refused(f"{place} {COPIES_UNREAD.format(why=why)}")
+    return path
+
+
+def copies_path(data):
+    """The path in the bytes `data` of COPIES_FILE, or None when they are not one absolute path and one new line: a
+    "/" first, a "\n" last and no other, no NUL, and UTF-8 as a whole."""
+    if len(data) < 2 or data[:1] != b"/" or data[-1:] != b"\n" or data.count(b"\n") != 1 or b"\0" in data:
+        return None
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return data[:-1]
+
+
+def volume_of(path):
+    """The disk or the share that the path `path` (bytes, `name_fold`) is on by its words: a root of VOLUME_ROOTS and
+    the next name after it (b"/volumes/t7"), or None for a path of this Mac's own disks."""
+    for root in VOLUME_ROOTS:
+        part = part_under(path, name_fold(root))
+        if part:
+            return name_fold(root) + b"/" + part.split(b"/", 1)[0]
+    return None
+
+
+def copies_refused(place, real, opened=None):
+    """The refusal's words (COPIES_INSIDE) when the real path `real` (bytes) is the folder where the Founderizer app
+    keeps its copies (`copies_folder`) or lies in it; else None. By its path in any case (`part_under` after
+    `name_fold`), and by what it is: the (st_dev, st_ino) of `real` and of each folder above it that is there
+    (`identities`), and of the open folder (`opened`: its real path and its handle, from `open_folder`), against the
+    folder's own, so that a link to it, another spelling of it or another form of its path is found too. A folder that
+    is not there (a disk that is not plugged in) is found by its path alone. A folder on a disk or a share (under a root
+    of VOLUME_ROOTS, by its words) is read only for a target on the same one (`volume_of`), so that a write elsewhere
+    reads no other disk: no access is asked and no server is waited for (as the walk of links, the Door area's MUST 2
+    on round 15)."""
+    copies = copies_folder(place)
+    if copies is None:
+        return None
+    words, folded_real, folded_copies = f"{place} {COPIES_INSIDE}", name_fold(real), name_fold(copies)
+    if part_under(folded_real, folded_copies) is not None:
+        return words
+    disk = volume_of(folded_copies)
+    if disk is not None and volume_of(folded_real) != disk:
+        return None
+    copies_is = identity(copies)
+    if copies_is is None:
+        return None
+    known = identities(real)
+    if opened is not None:
+        with contextlib.suppress(OSError):
+            info = os.fstat(opened[1])
+            known.add((info.st_dev, info.st_ino))
+    return words if copies_is in known else None
+
+
+def mac_library(real, part, libraries, opened=None):
+    """Whether a folder of the real path `real` (bytes) below the root of its place (on a disk, its root too) is a
+    Mac's Library or a store of one by what it holds right under it (`mac_store`; the coordinator's BK14-M1, the Door
+    area's MUST B on e78102e7c): `part`, the path below the root in lower case ASCII (a tail of `real`). Each folder is
+    listed once for each call (`libraries`: {its path: the answer}), through `opened` (the real path and the handle of
+    the open folder) where that is the folder; one that is not there or is no folder holds nothing, and one that does
+    not list counts as one (it cannot be judged)."""
+    start, at = len(real) - len(part), 0
+    for word in part.split(b"/"):
+        at += len(word)
+        folder = real[:start + at]
+        at += 1
+        if folder not in libraries:
+            try:
+                names = os.listdir(opened[1] if opened is not None and opened[0] == folder else folder)
+            except (FileNotFoundError, NotADirectoryError):
+                names = []
+            except OSError:
+                names = None
+            libraries[folder] = names is None or mac_store(word, {name_fold(os.fsencode(name)) for name in names})
+        if libraries[folder]:
+            return True
+    return False
+
+
+def mac_store(word, held):
+    """Whether a folder named `word` (lower case ASCII) that holds the names `held` (each `name_fold`) is a Mac's
+    Library: a name that starts with Library with Preferences or Application Support in it, both of those under any
+    name, or four of LIBRARY_CHILDREN with one of those two among them (the Door area's SHOULD 5 on round 15 and its
+    answer on round 16: a project's Sources with Accounts, Messages and Preferences is none); or
+    a store of one (STORE_FILES: an iOS backup's Manifest.db with Status.plist, Messages' chat.db with Attachments, and
+    Mail's V<n> folder with MailData; the Door area's SHOULD 1)."""
+    name, settings = name_fold(word), held & set(SETTINGS_CHILDREN)
+    return (name.startswith(DEEP_LIBRARY) and bool(settings)) or set(SETTINGS_CHILDREN) <= held or \
+        (len(held & set(LIBRARY_CHILDREN)) >= 4 and bool(settings)) or \
+        any(set(both) <= held for both in STORE_FILES) or \
+        (re.fullmatch(rb"v[0-9]+", name) is not None and b"maildata" in held)
+
+
+def open_disk(handle):
+    """(local, device) of an open file or folder, as `local_disk` and `device_of` read them for a path, but from the
+    open one (fstatfs, fstat) and not by its path again (the Door area's nit 2 on b4296c17f); no device where fstat
+    does not answer, which `write_refused` refuses."""
+    try:
+        device = os.fstat(handle).st_dev
+    except OSError:
+        device = None
+    if sys.platform != "darwin":
+        return False, device
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        call = libc["fstatfs$INODE64"]              # the form of struct statfs that has f_flags at byte 64
+    except AttributeError:
+        call = libc["fstatfs"]                      # Apple silicon has only that form
+    call.argtypes, call.restype = [ctypes.c_int, ctypes.c_void_p], ctypes.c_int
+    found = ctypes.create_string_buffer(4096)
+    if call(handle, found) != 0:
+        return False, device
+    return struct.unpack_from("<I", found.raw, 64)[0] & (MNT_LOCAL | MNT_DONTBROWSE) == MNT_LOCAL, device
+
+
+def local_disk(path):
+    """Whether the nearest folder or file of `path` that exists lies on a disk of this Mac (statfs's MNT_LOCAL), not on
+    a share of the network (SMB, AFP, NFS), which another computer's owner writes too, and on a volume that Finder
+    shows (no MNT_DONTBROWSE: Recovery is one) (the Vault area's read of 058ab0406, S4). False where statfs does not
+    answer, and on a system that is no Mac."""
+    if sys.platform != "darwin":
+        return False
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        call = libc["statfs$INODE64"]               # the form of struct statfs that has f_flags at byte 64
+    except AttributeError:
+        call = libc["statfs"]                       # Apple silicon has only that form
+    call.argtypes, call.restype = [ctypes.c_char_p, ctypes.c_void_p], ctypes.c_int
+    found = ctypes.create_string_buffer(4096)
+    while True:
+        if call(os.fsencode(path), found) == 0:
+            return struct.unpack_from("<I", found.raw, 64)[0] & (MNT_LOCAL | MNT_DONTBROWSE) == MNT_LOCAL
+        if ctypes.get_errno() not in (errno.ENOENT, errno.ENOTDIR) or path == os.path.dirname(path):
+            return False
+        path = os.path.dirname(path)
+
+
+def open_folder(folder, name, links=None, libraries=None):
+    """An open handle of `folder`, once `write_refused` takes `name` in it by the real path of the open folder
+    (`opened_path`): each later step names its file inside that handle (dir_fd), so a link that comes in the place of
+    a folder after the check moves no write (the Vault area's read of 058ab0406, S2). The folders that are not there
+    yet are checked first, as names after the nearest folder that is, and then made one by one inside the folder
+    before them (mkdir and an open with no link, by dir_fd), so a link that comes in their place makes no folder
+    elsewhere (the Vault area's nit 5 on 602f74818). A place that a link of the home's settings leads to is refused
+    too (`link_refused`, with `links` of the call, or the home's links read now), a folder of the path that is a
+    Mac's Library by what it holds (`mac_library`, with `libraries` of the call, the open folder listed through its
+    handle), and a place in the folder of the app's copies (`copies_refused`, the open folder by its handle too). The
+    caller closes the handle."""
+    missing, here = [], folder
+    while not os.path.isdir(here) and here != here.parent:
+        missing.append(here.name)
+        here = here.parent
+    handle = os.open(here, os.O_RDONLY | os.O_DIRECTORY | os.O_NOCTTY)
+    try:
+        here_real = opened_path(handle, here)
+        real = os.path.join(here_real, *map(os.fsencode, reversed(missing)), os.fsencode(name))
+        why = write_refused(folder / name, real, open_disk(handle), {} if libraries is None else libraries,
+                            (here_real, handle)) or \
+            link_refused(folder / name, real, links if links is not None else home_links(folder / name)) or \
+            copies_refused(folder / name, real, (here_real, handle))
+        if why:
+            raise Refused(why)
+        for part in reversed(missing):
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o777, dir_fd=handle)
+            inner = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOCTTY, dir_fd=handle)
+            os.close(handle)
+            handle = inner
+    except BaseException:
+        os.close(handle)
+        raise
+    return handle
+
+
+def quarantine(handle):
+    """Puts QUARANTINE on the open file, as a browser does on a download, so that Gatekeeper checks a program in it
+    before it first runs. Only on a Mac; a file system that keeps no extended attribute keeps none, and the file is
+    still written."""
+    if sys.platform != "darwin":
+        return
+    with contextlib.suppress(Exception):
+        import ctypes
+        call = ctypes.CDLL(None, use_errno=True).fsetxattr
+        call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+        value = b"0081;%08x;Founderizer;" % int(time.time())
+        call(handle, QUARANTINE, value, len(value), 0, 0)
+
+
 def local_place(where):
     """The path that the agent named, as a path of this Mac. A NUL is refused: no system call can take it, and the
     program inside the app would cut the path there."""
@@ -1843,28 +3144,41 @@ def local_place(where):
     return pathlib.Path(os.path.expanduser(where.strip()))
 
 
-def write_here(place, data, folder=None):
+def write_here(place, data, folder=None, links=None, libraries=None):
     """The bytes into a file on this Mac, its folders made. A file that cannot be written is the agent's to read in
     words, with the reason of the system (before 14 November 2026 it was an error of the protocol).
 
     `folder`: the agent named that folder, and the file's name is the hub's or the fallback. Then the file is made new
     and only new (`open(..., "xb")`, which is O_CREAT|O_EXCL and so follows no link at its last part): a file, a link or
     a folder of that name stays as it is, and nothing is written. When the agent named the file itself, it replaces
-    that file, as it did before."""
+    that file (`write_named`), unless it is a link, not a plain file, or a zip that holds or may hold a key."""
     try:
-        place.parent.mkdir(parents=True, exist_ok=True)
-        if folder is None:
-            place.write_bytes(data)
-            return
+        where = open_folder(place.parent, place.name, links, libraries)
         try:
-            made = open(place, "xb")
-        except FileExistsError:             # only the create's own: a folder in the way above is the words below
-            raise Refused(f"{place.name} is there already in {folder}, so nothing was written. Name the file itself "
-                          f"in path to replace it, or name another folder.") from None
-        with made:
-            made.write(data)
+            if folder is None:
+                write_named(place, data, where)
+                return
+            try:
+                made = os.open(place.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOCTTY, 0o666, dir_fd=where)
+            except FileExistsError:         # only the create's own: a folder in the way above is the words below
+                raise Refused(f"{place.name} is there already in {folder}, so nothing was written. Name the file "
+                              f"itself in path to replace it, or name another folder.") from None
+            try:
+                quarantine(made)
+                write_all(made, data)
+            finally:
+                os.close(made)
+        finally:
+            os.close(where)
     except OSError as e:
         raise Refused(f"{place} could not be written on this Mac: {e.strerror or e}.") from None
+
+
+def write_all(handle, data):
+    """All of `data` into the open file, in as many writes as the system takes."""
+    done = memoryview(data)
+    while done:
+        done = done[os.write(handle, done):]
 
 
 def read_attachment(args):
@@ -1877,6 +3191,18 @@ def read_attachment(args):
     if not isinstance(where, str) or not where.strip():
         raise Refused("path must be where on this Mac the file is written.")
     place = local_place(where)
+    # the path as the agent gave it, with no link resolved, and then with its links: a dot folder that is a link into
+    # a place (~/.ssh, ~/.config, ~/Library/LaunchAgents) takes no write by its name (the Door area's MUST 1)
+    libraries = {}                                  # the folders of the path judged by what they hold, once
+    why = write_refused(place, given_path(place)) or write_refused(place, libraries=libraries)
+    if why:
+        raise Refused(why)
+    links = home_links(place)                       # the home's links, read once for the call
+    real = os.fsencode(os.path.realpath(place))
+    # and the folder of the app's copies (`copies_refused`), before the hub is asked
+    why = link_refused(place, real, links) or copies_refused(place, real)
+    if why:
+        raise Refused(why)
     answer = wire_read(operation("download", attachment=number), f"attachment A-{number}", transfer=ATTACH_MAX)
     digest = hashlib.sha256(answer.raw).hexdigest()
     said = answer.headers.get("X-Fleet-SHA256")
@@ -1885,7 +3211,7 @@ def read_attachment(args):
     folder = None
     if place.is_dir():
         folder, place = place, into_folder(place, hub_file_name(answer, f"attachment-{number}"))
-    write_here(place, answer.raw, folder)
+    write_here(place, answer.raw, folder, links, libraries)
     return {"attachment": number, "path": str(place), "bytes": len(answer.raw), "sha256": digest,
             "mime": (answer.headers.get("Content-Type") or "").split(";")[0].strip()}
 
@@ -2631,45 +3957,71 @@ def take_backup(args):
     The copy goes into a new file of mode 600 in the folder where it is kept, as it comes (`Into`), so a copy of any
     size takes no more of this Mac's memory than one part; the file gets its name only once its SHA-256 is the hub's,
     and goes on every other way out. Its name, as the rules of `write_here` say: in a folder that the agent named, the
-    hub's name, made new and only new; a file that the agent named is replaced."""
+    hub's name, made new and only new; a file that the agent named is replaced only when it holds no key of the
+    fleet (`named_copy_place`, before the hub is asked, and `same_as_seen` just before the rename)."""
     where = args.get("path")
     if not isinstance(where, str) or not where.strip():
         raise Refused("path must be where on this Mac the copy is written.")
     place = local_place(where)
+    # the path as the agent gave it, with no link resolved, and then with its links: a dot folder that is a link into
+    # a place (~/.ssh, ~/.config, ~/Library/LaunchAgents) takes no write by its name (the Door area's MUST 1)
+    libraries = {}                                  # the folders of the path judged by what they hold, once
+    why = write_refused(place, given_path(place)) or write_refused(place, libraries=libraries)
+    if why:
+        raise Refused(why)
+    links = home_links(place)                       # the home's links, read once for the call
+    real = os.fsencode(os.path.realpath(place))
+    # and the folder of the app's copies (`copies_refused`), before the hub is asked
+    why = link_refused(place, real, links) or copies_refused(place, real)
+    if why:
+        raise Refused(why)
     folder = place if place.is_dir() else None
+    seen = named_copy_place(place) if folder is None else None
+    coming = f"founderizer-copy-{secrets.token_hex(8)}.part"
     try:
-        (folder or place.parent).mkdir(parents=True, exist_ok=True)
-        handle, coming = tempfile.mkstemp(prefix="founderizer-copy-", suffix=".part", dir=folder or place.parent)
+        # the copy's folder, checked once and then named by its open handle (the Vault area's read of 058ab0406, S2)
+        where = open_folder(folder or place.parent, coming if folder is not None else place.name, links,
+                            libraries)
     except OSError as e:
         raise Refused(f"{place} could not be written on this Mac: {e.strerror or e}.") from None
     aside = False
     try:
-        with os.fdopen(handle, "wb") as f:
-            into, started = Into(f), time.monotonic()
-            try:
-                answer = wire_read(operation("backup"), "a copy of this fleet", into=into)
-            except Refused:
-                if time.monotonic() - started >= COPY_TOTAL:
-                    raise Refused(COPY_SLOW) from None
-                raise
-        digest = into.digest.hexdigest()
-        said = answer.headers.get("X-Fleet-Backup-SHA256")
-        if said and said != digest:
-            raise Refused("the copy did not arrive whole: the hub's SHA-256 is not the one of the bytes received.")
-        fault = copy_fault(coming)
-        if fault:
-            raise Refused(fault)
-        if folder is not None:
-            place = into_folder(folder, hub_file_name(answer, f"founderizer-{int(time.time())}.zip"))
         try:
-            kept_as(coming, place, folder)      # before the confirmation: a write refused confirms nothing
-        except KeptAside:
-            aside = True
-            raise
+            handle = os.open(coming, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NOCTTY, 0o600,
+                             dir_fd=where)
+        except OSError as e:
+            raise Refused(f"{place} could not be written on this Mac: {e.strerror or e}.") from None
+        try:
+            with os.fdopen(handle, "w+b") as f:
+                into, started = Into(f), time.monotonic()
+                try:
+                    answer = wire_read(operation("backup"), "a copy of this fleet", into=into)
+                except Refused:
+                    if time.monotonic() - started >= COPY_TOTAL:
+                        raise Refused(COPY_SLOW) from None
+                    raise
+                f.flush()
+                digest = into.digest.hexdigest()
+                said = answer.headers.get("X-Fleet-Backup-SHA256")
+                if said and said != digest:
+                    raise Refused("the copy did not arrive whole: the hub's SHA-256 is not the one of the bytes "
+                                  "received.")
+                fault = copy_fault(f.fileno())
+                if fault:
+                    raise Refused(fault)
+            if folder is not None:
+                place = into_folder(folder, hub_file_name(answer, f"founderizer-{int(time.time())}.zip"))
+            try:
+                kept_as(coming, place, where, folder, seen)  # before the confirmation: a write refused confirms nothing
+            except KeptAside:
+                aside = True
+                raise
+        finally:
+            if not aside:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(coming, dir_fd=where)
     finally:
-        if not aside:
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(coming)
+        os.close(where)
     # No copy holds the fleet's access key since Q-R01 (VAULT.md, limit 33). The hub counts only a Mac app's confirm
     # (`keyed: true`) for "Your copy is old" (UI-API.md 1.346), so this program's copy is one of an owner command.
     receipt = wire_command(operation("confirm_backup"), {"sha256": digest, "bytes": into.size, "keyed": False, "maker": "command"},
@@ -2678,15 +4030,16 @@ def take_backup(args):
 
 
 def copy_fault(path):
-    """None for a file in the one form of a hub's copy (the comment above ACCESS_MEMBER), else the words of the
-    refusal: COPY_WITH_KEY for a member whose last path part is one of COPY_KEY_NAMES in any case of ASCII, in any
-    folder, also with dots after it; COPY_NOT_HUBS for each other difference, a member with a mode (such as a link) or
-    a name that is not plain (`copy_member`) among them. It reads the end record at the file's very end, the central
-    directory that it names, and the head of each local member, which must stand where the directory says, one after
-    the other from the file's first byte to the directory, with the directory's name, flags, method, sizes and check:
-    so a reader that reads the local members, not the directory, finds the same members and no other."""
+    """None for a file (a path, or an open handle, which it leaves open) in the one form of a hub's copy (the comment
+    above ACCESS_MEMBER), else the words of the refusal: COPY_WITH_KEY for a member whose last path part is one of
+    COPY_KEY_NAMES in any case of ASCII, in any folder, also with dots after it; COPY_NOT_HUBS for each other
+    difference, a member with a mode (such as a link) or a name that is not plain (`copy_member`) among them. It reads
+    the end record at the file's very end, the central directory that it names, and the head of each local member, which
+    must stand where the directory says, one after the other from the file's first byte to the directory, with the
+    directory's name, flags, method, sizes and check: so a reader that reads the local members, not the directory, finds
+    the same members and no other."""
     try:
-        with open(path, "rb") as f:
+        with open(path, "rb", closefd=not isinstance(path, int)) as f:
             size = f.seek(0, os.SEEK_END)
             if size < 22:
                 return COPY_NOT_HUBS
@@ -2728,10 +4081,7 @@ def copy_fault(path):
                 at, local = at + 46 + size_name, offset + 30 + size_name + packed
             if at != length or local != start or sum(whole for _at, _packed, whole, _check in streams) > COPY_UNPACK_MAX:
                 return COPY_NOT_HUBS            # what a restore unpacks, which bounds the inflating below too
-            keys = {name.encode() for name in COPY_KEY_NAMES}
-            # in any folder: no file of the fleet takes either name (lifecycle); and with dots after it, which Windows
-            # drops when it writes a file (the Door area's read of 390dae8ee)
-            if any(re.split(rb"[/\\]", raw)[-1].rstrip(b".").lower() in keys for raw in names):
+            if any(map(key_member, names)):
                 return COPY_WITH_KEY
             if not all(map(copy_member, names)) or len(set(names)) != len(names) or \
                     not {name.encode() for name in COPY_NEEDED} <= set(names):
@@ -2740,9 +4090,17 @@ def copy_fault(path):
                 f.seek(place)
                 if not inflates_whole(f, packed, whole, check):
                     return COPY_NOT_HUBS
-    except OSError:
+    except (OSError, struct.error):     # struct.error: a file that got shorter while it was read
         return COPY_NOT_HUBS
     return None
+
+
+def key_member(raw):
+    """Whether a member's name is one of the fleet's access key (COPY_KEY_NAMES): its last part, split at "/" and "\\",
+    in any case of ASCII and with any dots and spaces after it. In any folder, because no file of the fleet takes either
+    name (lifecycle); with dots and spaces after it, because Windows drops both when it writes a file (the Door area's
+    read of 390dae8ee; the coordinator's validator, BK-S2)."""
+    return re.split(rb"[/\\]", raw)[-1].rstrip(b". ").lower() in {name.encode() for name in COPY_KEY_NAMES}
 
 
 def inflates_whole(f, packed, whole, check):
@@ -2781,51 +4139,407 @@ def copy_member(raw):
     return all(part not in (b"", b".", b"..") for part in raw.split(b"/"))
 
 
-def kept_as(coming, place, folder=None):
-    """The file `coming` under its name `place`, in one step (`os.replace`), as `write_here` writes a file: in a folder
-    that the agent named (`folder`), the name is made new and only new first (O_CREAT|O_EXCL, which follows no link at
-    its last part), so a file, a link or a folder of that name stays as it is and nothing is kept; a file that the agent
-    named is replaced. When a step fails after the name was made new, that empty file goes again, if it is still the
-    one made here (`made_gone`): until then it stayed with a copy's name and no bytes, and the Mac app's retention
-    counted it as one of the seven copies (the audit's finding 2, 24 November 2026). When the replace fails after the
-    disk took the old file away (an SMB share removes it before it asks the server for the rename, and FAT replaces
-    no file in one step: the reader A's M1 of 3 December 2026), `coming` is the only copy left: it stays where it is,
-    and the refusal (`KeptAside`) names it. Its limits (the reader B's N4 of 3 December 2026), as the app's own program
-    has them: the name stands empty for the moment between its making and the replace; `coming` is not flushed before
-    it gets its name; a quit or a crash leaves `coming` (`founderizer-copy-*.part`) in that folder; and an `os.fstat`
-    that fails after the name was made leaves the empty file after a failed replace."""
+def kept_as(coming, place, where, folder=None, seen=None):
+    """The file `coming` under its name `place`, in one step (`os.replace`), both names inside the open folder `where`
+    (`open_folder`): in a folder that the agent named (`folder`), the name is made new and only new first
+    (O_CREAT|O_EXCL, which follows no link at its last part), so a file, a link or a folder of that name stays as it is
+    and nothing is kept; a file that the agent named is replaced only while the name holds what `named_copy_place` saw
+    (`seen`), and else stays as it is (COPY_CHANGED). When a step fails after the name was made new, that empty file
+    goes again, if it is still the one made here (`made_gone`): until then it stayed with a copy's name and no bytes,
+    and the Mac app's retention counted it as one of the seven copies (the audit's finding 2, 24 November 2026). When
+    the replace fails after the disk took the old file away (an SMB share removes it before it asks the server for the
+    rename, and FAT replaces no file in one step: the reader A's M1 of 3 December 2026), `coming` is the only copy
+    left: it stays where it is, and the refusal (`KeptAside`) names it. Its limits (the reader B's N4 of 3 December
+    2026), as the app's own program has them: the name stands empty for the moment between its making and the replace;
+    `coming` is not flushed before it gets its name; a quit or a crash leaves `coming` (`founderizer-copy-*.part`) in
+    that folder; and an `os.fstat` that fails after the name was made leaves the empty file after a failed replace."""
     made = None
-    had = folder is None and os.path.lexists(place)
+    had = folder is None and name_there(place.name, where)
     try:
         if folder is not None:
             try:
-                handle = os.open(place, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                handle = os.open(place.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=where)
             except FileExistsError:
                 raise Refused(f"{place.name} is there already in {folder}, so nothing was written. Name the file "
-                              f"itself in path to replace it, or name another folder.") from None
+                              f"itself in path to replace it (only an empty file or a copy in the form that a hub "
+                              f"writes is replaced), or name another folder.") from None
             try:
                 made = os.fstat(handle)
             finally:
                 os.close(handle)
-        os.replace(coming, place)
+        elif not same_as_seen(place.name, seen, where):
+            raise Refused(COPY_CHANGED)
+        os.replace(coming, place.name, src_dir_fd=where, dst_dir_fd=where)
     except BaseException as e:
         if made is not None:
-            made_gone(place, made)
+            made_gone(place.name, made, where)
         if isinstance(e, OSError):
-            if had and not os.path.lexists(place):
-                raise KeptAside(f"{place} could not be written on this Mac: {e.strerror or e} ({coming}).") from None
+            if had and not name_there(place.name, where):
+                raise KeptAside(f"{place} could not be written on this Mac: {e.strerror or e} "
+                                f"({place.parent / coming}).") from None
             raise Refused(f"{place} could not be written on this Mac: {e.strerror or e}.") from None
         raise
 
 
-def made_gone(place, made):
-    """The empty file that `kept_as` made new at `place` goes, and only that one: the same file (device and inode, read
-    with no link followed) with no bytes. A file that another program put there since stays. Its limit: the system
-    removes by name only, so a file put there between the check and the removal goes."""
+def name_there(name, where):
+    """`os.path.lexists` of the name `name` in the open folder `where`: whether a file, a link or a folder has that name
+    (no link followed). A name that cannot be read counts as one with no file, as `os.path.lexists` reads it: before
+    the replace (so the copy is not kept aside), and after a failed one (so it is: a share that stops answering between
+    its two requests, the readers' A2 M1 and B2 N1 of 3 December 2026)."""
+    try:
+        os.stat(name, dir_fd=where, follow_symlinks=False)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def made_gone(name, made, where):
+    """The empty file that `kept_as` made new at `name` in the open folder `where` goes, and only that one: the same
+    file (device and inode, read with no link followed) with no bytes. A file that another program put there since
+    stays. Its limit: the system removes by name only, so a file put there between the check and the removal goes."""
     with contextlib.suppress(OSError):
-        now = os.lstat(place)
+        now = os.stat(name, dir_fd=where, follow_symlinks=False)
         if (now.st_dev, now.st_ino, now.st_size) == (made.st_dev, made.st_ino, 0):
-            os.remove(place)
+            os.remove(name, dir_fd=where)
+
+
+def file_identity(info):
+    """What tells one file from another that comes to its name later: its device, inode, size and times."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def named_copy_place(place):
+    """take_backup into a file that the agent names: None when nothing is at that name, the file's identity
+    (`file_identity`) when it holds no key of the fleet, and else a refusal. A copy from take_backup has no key, and the
+    owner's way back after a lost Mac reads the key from a copy that the Founderizer app keeps (Hub core's finding of 28
+    November 2026, by the Door area's rule): so only an empty file (by its bytes: an extended attribute is not read) and
+    a copy in a hub's own form (`copy_fault`, in which no reader reads a key member) are replaced. A file that is not a
+    zip and another zip (COPY_REPLACES), a link (NOT_A_FILE: rename would replace only the link, but a link at that name
+    is the owner's own setup, which the tool does not change in silence), a pipe or a device (NOT_A_FILE) and a file
+    that does not read (COPY_UNREAD) stay. Called before the hub is asked for the copy, so that a refused path costs no
+    download; `kept_as` holds the name to this identity just before its rename. The bytes checked are those of the one
+    open file: O_NOFOLLOW, and O_NONBLOCK so that a pipe does not hold the call, turned off again for the read (a cloud
+    or FUSE file system can give EAGAIN)."""
+    try:
+        handle = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    except (FileNotFoundError, NotADirectoryError):
+        return None                             # nothing at that name; a parent that is a file is mkdir's to say
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise Refused(NOT_A_FILE) from None
+        raise Refused(f"{place} could not be read on this Mac: {e.strerror or e}, {COPY_UNREAD}") from None
+    try:
+        info = os.fstat(handle)
+        if not stat.S_ISREG(info.st_mode):
+            raise Refused(NOT_A_FILE)
+        fcntl.fcntl(handle, fcntl.F_SETFL, fcntl.fcntl(handle, fcntl.F_GETFL) & ~os.O_NONBLOCK)
+        if info.st_size and copy_fault(handle) is not None:
+            raise Refused(COPY_REPLACES)
+        # the identity after the read, which may download an iCloud file and change its ctime; a file whose size or
+        # mtime changed during the read is not the one checked (the Door area's read of aa4b4b7f0)
+        after = os.fstat(handle)
+        if (after.st_size, after.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+            raise Refused(COPY_CHANGED)
+        return file_identity(after)
+    except OSError as e:
+        raise Refused(f"{place} could not be read on this Mac: {e.strerror or e}, {COPY_UNREAD}") from None
+    finally:
+        os.close(handle)
+
+
+def same_as_seen(name, seen, where):
+    """Whether the name in the open folder `where` holds what `named_copy_place` saw: nothing, or the same file
+    (`file_identity`, by lstat, so a link that came is no such file). A file that came to the name while the copy came,
+    such as the app's own copy with the key, is not replaced. What is left: the microseconds between this lstat and
+    the rename."""
+    try:
+        info = os.stat(name, dir_fd=where, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return seen is None
+    return seen is not None and stat.S_ISREG(info.st_mode) and file_identity(info) == seen
+
+
+def zip_holds_key(read, size, app_end=False, budget=None):
+    """Why a file of `size` bytes, which `read(count, offset)` reads, is a zip that holds or may hold a key, or None:
+    HOLDS_KEY (a member of a key's name, a private key's armour, also in a zip inside it), HOLDS_UNREAD (a member that
+    this Mac cannot read: encrypted, packed in another way than stored or deflated, or damaged, so it can hide one) or
+    HOLDS_LARGE (members that can hide a keyed copy, zips or Office files, that unpack past the budget together). The
+    guard of read_attachment, for a file that the agent names, and of attach_file: it stops a mistake, not a session
+    with file tools of its own, which can make a file that hides a key. No honest mistake replaces the app's copy with
+    the fleet's access key or sends it to the hub, also inside a zip of the folder of copies (Finder's Compress, the
+    Door area's read of f5f7928e6).
+
+    It reads the zip and each zip in it (`zip_level`) with a budget of ATTACH_MAX inflated bytes in all for the file:
+    first each member that can hide a keyed copy (`hides_zip`), whole; then the other members (`later`), for a private
+    key's armour (KEY_ARMOUR), each one that still fits in the budget: a member that does not fit in what is left is
+    not read, and the next ones are, so one large member hides nothing behind it (the Door area's read of a69605ddb).
+    A spreadsheet, a document or a hub's copy whose members inflate past the budget goes (the coordinator's order of
+    28 November 2026); a zip of large spreadsheets is refused, because their members can hide a copy. `app_end`: the
+    zip as the app's own restore reads it, by its last end record wherever it stands (FleetRestore's ZipArchive), for
+    the file that read_attachment would replace; else an end record that does not end the file with its comment
+    counts only when its directory reads (`zip_level`), so that a document that only holds those bytes is no zip.
+    `budget`: what is left of the file's budget, when the zip is a member of a tar or a cpio (`tar_holds_key`,
+    `cpio_holds_key`)."""
+    budget, later = budget if budget is not None else [ATTACH_MAX], []
+    found = zip_level(read, size, budget, 1, later, app_end)
+    if found:
+        return found
+    taken = 0
+    while taken < len(later):                       # the list grows while it is read (a zip in a later member)
+        read_one, record = later[taken]
+        taken += 1
+        data = member_bytes(read_one, record, budget)
+        if data is BUDGET_OUT:
+            continue                                # not read: the next ones still are
+        if data is None:
+            return HOLDS_UNREAD
+        if KEY_ARMOUR.search(data):
+            return HOLDS_KEY
+        if data[:2] == b"\x1f\x8b" or packed(data):
+            # a .tgz, a .tar.xz or a disk image in the zip, as a member of a tar is read (the Door area's SHOULD 4 and
+            # Vault's V2 on round 15), within the file's budget
+            found = member_holds_key(data, budget, False)
+            if found:
+                return found
+        elif b"PK\x05\x06" in data:
+            # A zip with bytes before it, under a name that is no .zip (the coordinator's validator, BK-S1): read by its
+            # last end record, as the app's restore reads it, with no deeper level; its members join `later`.
+            found = zip_level(lambda count, at, data=data: data[at:at + count], len(data), budget, KEY_ZIP_LEVELS,
+                              later, app_end=True)
+            if found:
+                return found
+    return None
+
+
+def zip_level(read, size, budget, level, later, app_end=False):
+    """One zip of `zip_holds_key`: why it holds or may hold a key by what is read now (as zip_holds_key says), or None,
+    with the members that wait for their read put in `later`. A zip as the app's own reader reads one (FleetCore's
+    `ZipArchive.names`: the central directory, with no ZIP64), by its last end record in the file's last 64 KiB and 22
+    bytes, as zipfile (`_EndRecData`) and unzip find it; a file with none is no zip. A record that does not end the
+    file with its comment (bytes after the zip: padding, one byte) counts only when its directory reads, so a document
+    that only holds those bytes is no zip, unless `app_end`. The directory is read where zipfile and unzip read it,
+    just before the end record: bytes before the zip move it (`shift`), and a stated place past that one is a part
+    that this Mac cannot read (the Door area's SHOULD 4 on b4296c17f). Then:
+    - a member of a key's name (`key_member`), as the app's copy has, holds a key;
+    - a directory that does not read in full within the file (ZIP64, a short read, a record that does not read) may
+      be the app's copy, so it holds a key when the file's bytes hold a key's name (`names_key`: member names are
+      never compressed); the directory is read whole, whatever its size within the file and its at most 0xFFFF
+      members;
+    - a member that can hide a keyed copy (`hides_zip`, on the levels before the last of KEY_ZIP_LEVELS) is read now,
+      within the budget: HOLDS_UNREAD when it does not read, HOLDS_LARGE when it is past what is left of the budget,
+      HOLDS_KEY for a private key's armour, and what it holds itself as a zip; a member that the guard does not read
+      (`member_place`) is HOLDS_UNREAD; each other member waits in `later`."""
+    if size < 22:
+        return None
+    span = min(size, 22 + 65535)
+    tail = read(span, size - span)
+    if len(tail) != span:
+        return HOLDS_KEY if names_key(read, size) else None      # a short read
+    end = tail.rfind(b"PK\x05\x06", 0, span - 18)
+    if end < 0:
+        return None                                 # no end record: no zip
+    count, length, offset, note = struct.unpack("<HIIH", tail[end + 10:end + 22])
+    loose = not app_end and end + 22 + note != span
+
+    def by_names():                                 # a directory that does not read in full
+        return None if loose else HOLDS_KEY if names_key(read, size) else None
+    # bytes before the zip (a gzip's head, a program's), which unzip skips by the end record's place: the zip is read
+    # from where its directory says that it starts, as unzip reads it (the Door area's reads of 058ab0406 and
+    # fdbb6b276). When a central directory stands both at the stated place and that far after it, two readers can
+    # read two zips: a decoy, which this Mac does not read (the Vault area's nit c)
+    shift = size - span + end - (offset + length)
+    if 0 < shift < size:
+        stated, moved = read(4, offset) == b"PK\x01\x02", read(4, offset + shift) == b"PK\x01\x02"
+        if stated and moved:
+            return HOLDS_UNREAD
+        if moved:
+            return zip_level(lambda count, at: read(count, at + shift), size - shift, budget, level, later, app_end)
+    if 0xFFFFFFFF in (length, offset):
+        # ZIP64, or its marks: by the names in the file's bytes, also for a record with bytes after it (the Door
+        # area's nit on 998985ddf), as zipfile reads a ZIP64 zip with bytes after it too
+        return HOLDS_KEY if names_key(read, size) else None
+    if shift < 0:
+        # the stated directory runs into the end record or past it, or past the file: zipfile and unzip read the one
+        # just before the end record, so the two places can hold two directories (a decoy in the comment, or each
+        # offset raised past the file's end; the Door area's SHOULD 4 on b4296c17f and on 998985ddf). A loose record
+        # with no central record at zipfile's place is no zip for any reader: the chance bytes of a photo or a video,
+        # in about one of 65,536 (the Door area's read of e78102e7c)
+        start = size - span + end - length
+        if loose and not (start >= 0 and read(4, start) == b"PK\x01\x02"):
+            return None
+        return HOLDS_UNREAD
+    if length > DIRECTORY_MOST:
+        return HOLDS_UNREAD
+    directory, at, members = read(length, offset), 0, []
+    if len(directory) != length:
+        return by_names()
+    for _ in range(count):
+        if at + 46 > length or directory[at:at + 4] != b"PK\x01\x02":
+            return by_names()
+        size_name, extra, remark = struct.unpack("<HHH", directory[at + 28:at + 34])
+        if at + 46 + size_name > length:
+            return by_names()
+        name = directory[at + 46:at + 46 + size_name]
+        if key_member(name):
+            return HOLDS_KEY
+        members.append((directory[at:at + 46], name))
+        at += 46 + size_name + extra + remark
+    for record, name in members:
+        if packed_name(name) and not name.endswith(b"/"):
+            return HOLDS_UNREAD                     # a .dmg, a .7z, a .pkg in the zip (Vault's V4 on round 15)
+    for record, name in members:
+        hides = hides_zip(read, record, name) if level < KEY_ZIP_LEVELS else False
+        if hides is None:
+            return HOLDS_UNREAD
+        if not hides:
+            later.append((read, record))
+            continue
+        data = member_bytes(read, record, budget)
+        if data is None:
+            return HOLDS_UNREAD
+        if data is BUDGET_OUT:
+            return HOLDS_LARGE
+        if KEY_ARMOUR.search(data):
+            return HOLDS_KEY
+        if data[:2] == b"\x1f\x8b" or packed(data):
+            found = member_holds_key(data, budget, False)  # a gzip file or a packing by its head (`hides_zip`)
+        else:
+            found = zip_level(lambda count, at, data=data: data[at:at + count], len(data), budget, level + 1, later)
+        if found:
+            return found
+    return None
+
+
+def hides_zip(read, record, name):
+    """Whether one member can hide a keyed copy, so that the guard reads it whole now: a name that ends in ".zip" in any
+    case of ASCII, or first bytes that are a zip's local head or end record, a gzip's head or a packing's (`packed`;
+    Vault's V2 on round 15), stored or inflated from at most KEY_HEAD_READ of its packed bytes (where its first 16
+    bytes do not come from them, it counts as one). None for a member that the guard does not read
+    (`member_place`)."""
+    start = member_place(read, record)
+    if start is None:
+        return None
+    if name.lower().endswith(b".zip"):
+        return True
+    method, stored = struct.unpack("<H", record[10:12])[0], struct.unpack("<I", record[20:24])[0]
+    first = read(min(stored, KEY_HEAD_READ), start)
+    if method == 8 and first:
+        inflate = zlib.decompressobj(-15)
+        try:
+            first = inflate.decompress(first, 16)
+        except zlib.error:
+            return True                             # its whole read says
+        if len(first) < 16 and not inflate.eof:
+            return True
+    return first[:4] in (b"PK\x03\x04", b"PK\x05\x06") or first[:2] == b"\x1f\x8b" or packed(first)
+
+
+def names_key(read, size):
+    """Whether the bytes of a file of `size` bytes hold a name of the fleet's access key (KEY_NAMES, in any case of
+    ASCII): read in parts of 1 MiB, each with the last bytes of the one before it, so a name across two parts counts."""
+    keep, at = b"", 0
+    while at < size:
+        part = read(min(1 << 20, size - at), at)
+        if not part:
+            break
+        if KEY_NAMES.search(keep + part):
+            return True
+        keep, at = (keep + part)[-(max(map(len, COPY_KEY_NAMES)) - 1):], at + len(part)
+    return False
+
+
+def member_place(read, record):
+    """Where one member's data start, by its record of the central directory: after its local head's own name and extra
+    field, as the app reads a member. None for a member that the guard does not read: encrypted, of another method
+    than stored (0) or deflated (8), ZIP64, or with a local head that does not read."""
+    flags, method = struct.unpack("<HH", record[8:12])
+    packed, local = struct.unpack("<I", record[20:24])[0], struct.unpack("<I", record[42:46])[0]
+    if flags & 1 or method not in (0, 8) or 0xFFFFFFFF in (packed, local):
+        return None
+    head = read(30, local)
+    if len(head) != 30 or head[:4] != b"PK\x03\x04":
+        return None
+    return local + 30 + sum(struct.unpack("<HH", head[26:30]))
+
+
+def member_bytes(read, record, budget):
+    """The bytes of one member of a zip, stored or inflated (raw deflate), within `budget[0]`, which it lowers by the
+    larger of the packed and the made bytes. None for a member that does not read (`member_place`, bytes that do not
+    read, a stream that does not inflate to its end); BUDGET_OUT for one whose packed or made bytes are more than what
+    is left of the budget."""
+    start = member_place(read, record)
+    if start is None:
+        return None
+    method, packed = struct.unpack("<H", record[10:12])[0], struct.unpack("<I", record[20:24])[0]
+    whole, left = struct.unpack("<I", record[24:28])[0], budget[0]
+    if packed > left or whole > left:
+        return BUDGET_OUT                           # not read and not inflated: what it states does not fit
+    data = read(packed, start)
+    if len(data) != packed:
+        return None
+    if method == 8 and data:                        # no bytes at all hold no key, whatever the method says
+        # at most what it states: a stream that makes more is damaged, so that one stream that many records name
+        # costs no more work than the budget (the Door area's read of 058ab0406, MUST 2)
+        inflate = zlib.decompressobj(-15)
+        try:
+            data = inflate.decompress(data, whole + 1)
+        except zlib.error:
+            return None
+        if len(data) > whole or not inflate.eof:
+            return None
+    budget[0] = left - max(packed, len(data))
+    return data
+
+
+def read_at(handle, count, offset):
+    """`count` bytes at `offset` of an open file, fewer only at its end: a read in parts, as a network or a FUSE file
+    system gives it (the Door area's read of aa4b4b7f0)."""
+    parts, done = [], 0
+    while done < count:
+        part = os.pread(handle, count - done, offset + done)
+        if not part:
+            break
+        parts.append(part)
+        done += len(part)
+    return b"".join(parts)
+
+
+def write_named(place, data, where):
+    """read_attachment's bytes into a file that the agent named: made, or emptied and written, as `Path.write_bytes`
+    did, but in one open file that follows no link at its last part (O_NOFOLLOW: a link there is NOT_A_FILE), is a plain
+    file (a pipe or a device is NOT_A_FILE), and is not a zip that holds or may hold a key (`zip_holds_key`:
+    ATTACH_WITH_KEY, the Door area's read of 28 November 2026), such as the app's copy, also in a zip of the folder of
+    copies. Every other file is replaced, as before. `where`: the open folder of the file (`open_folder`). A file with
+    another name too (a hard link, which can be a file of a place where no owner tool writes, such as
+    ~/.ssh/authorized_keys) is NOT_A_FILE (the Vault area's read of 058ab0406, S3)."""
+    try:
+        handle = os.open(place.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY, 0o666,
+                         dir_fd=where)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise Refused(NOT_A_FILE) from None
+        raise
+    try:
+        info = os.fstat(handle)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise Refused(NOT_A_FILE)
+        fcntl.fcntl(handle, fcntl.F_SETFL, fcntl.fcntl(handle, fcntl.F_GETFL) & ~os.O_NONBLOCK)
+        # A key that is no zip (the coordinator's validator, BK-M1): attach_file's checks of a name and of a private
+        # key's text, on the file that would be replaced
+        name = os.fsencode(os.path.basename(place))
+        if info.st_size and (key_member(name) or name.lower().endswith(tuple(map(os.fsencode, KEY_ENDINGS))) or
+                             KEY_ARMOUR.search(read_at(handle, ATTACH_MAX, 0))):
+            raise Refused(REPLACE_KEY)
+        why = zip_holds_key(lambda count, at: read_at(handle, count, at), info.st_size, app_end=True)
+        if why:
+            raise Refused({HOLDS_UNREAD: REPLACE_UNREAD, HOLDS_LARGE: REPLACE_LARGE}.get(why, ATTACH_WITH_KEY))
+        os.ftruncate(handle, 0)
+        if info.st_mode & 0o111:                    # a file that was a program is no program after this write
+            os.fchmod(handle, stat.S_IMODE(info.st_mode) & ~0o111)
+        quarantine(handle)
+        write_all(handle, data)
+    finally:
+        os.close(handle)
 
 
 # ---- the install, over the owner's own SSH, and the claim from this Mac

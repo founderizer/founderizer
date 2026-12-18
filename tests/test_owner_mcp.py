@@ -9,8 +9,12 @@ stand-in server of test_hub_install, also as a user who is not root. `Refusals` 
 must not do.
 """
 import base64
+import bz2
 import contextlib
+import errno
+import gzip
 import io
+import lzma
 import warnings
 import zipfile
 import zlib
@@ -25,11 +29,13 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import tracemalloc
 import types
+import unicodedata
 import unittest
 import urllib.error
 import urllib.parse
@@ -82,11 +88,13 @@ LOOPBACK_TAILNET = {"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64
 
 class Client:
     """One MCP client of `owner_mcp.py`, over standard input and output, as the owner's agent is. Its home is this
-    test's own, so the server's saved hub address and client label are the test's and not this Mac's. A thread reads
-    the server's output all the time, as Claude Code's client does, so that a test can send a request while a call
-    runs: each message that came is in `said`, in its order, the notifications are in `notices` too, and `answer` takes
-    the answer to one request. `every`: the seconds between two progress notifications of the server
-    (owner_mcp.PROGRESS_EVERY), for a test that cannot wait 30 seconds."""
+    test's own, so the server's saved hub address and client label are the test's and not this Mac's, and so are the
+    places of the file tools (owner_mcp.HOME_FOR_TESTS: they take the home of the user's record, not $HOME, so the
+    server runs with its own main and that setting). A thread reads the server's output all the time, as Claude Code's
+    client does, so that a test can send a request while a call runs: each message that came is in `said`, in its
+    order, the notifications are in `notices` too, and `answer` takes the answer to one request. `every`: the seconds
+    between two progress notifications of the server (owner_mcp.PROGRESS_EVERY), for a test that cannot wait 30
+    seconds."""
 
     def __init__(self, test, hub_base=None, path=None, every=None, session=None, loopback_hub=False):
         self.home = pathlib.Path(tempfile.mkdtemp(prefix="fleet-owner-mcp-"))
@@ -103,15 +111,17 @@ class Client:
             env["FOUNDERIZER_HUB"] = hub_base
         if path:
             env["PATH"] = path + os.pathsep + env.get("PATH", "")
-        server = [sys.executable, str(HERE / "owner_mcp.py")]
-        if every is not None or loopback_hub:       # the same server, with its own main
+        # the same server, with its own main and the test's home for the places of the file tools
+        # (`owner_mcp.HOME_FOR_TESTS`, which the home of the user's record gives otherwise)
+        setup = f"owner_mcp.PROGRESS_EVERY = {every!r}; " if every is not None else ""
+        if loopback_hub:
             # loopback_hub: the fixture hub listens on 127.0.0.1, which claim_hub and use_hub take only here, and only
             # as an online peer of this Mac's tailnet (`tailnet_peer`): a status of the test's, never this Mac's own
-            server = [sys.executable, "-c", f"import sys, ipaddress; sys.path.insert(0, {str(HERE)!r}); import owner_mcp; "
-                                            f"owner_mcp.PROGRESS_EVERY = {every or owner_mcp.PROGRESS_EVERY!r}; "
-                                            + ("owner_mcp.HUB_NETWORKS += (ipaddress.ip_network('127.0.0.0/8'),); "
-                                               f"owner_mcp.tailscale_status = lambda: {LOOPBACK_TAILNET!r}; "
-                                               if loopback_hub else "") + "sys.exit(owner_mcp.main())"]
+            setup += ("owner_mcp.HUB_NETWORKS += (ipaddress.ip_network('127.0.0.0/8'),); "
+                      f"owner_mcp.tailscale_status = lambda: {LOOPBACK_TAILNET!r}; ")
+        server = [sys.executable, "-c", f"import sys, ipaddress; sys.path.insert(0, {str(HERE)!r}); import owner_mcp; "
+                                        f"{setup}owner_mcp.HOME_FOR_TESTS = {str(self.home)!r}; "
+                                        "sys.exit(owner_mcp.main())"]
         self.proc = subprocess.Popen(server, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, env=env, cwd=str(HERE))
         self.number = 0
@@ -735,8 +745,8 @@ class FromNothing(WithServer):
                              owner_mcp.SESSION_CLIENTS)
 
         # The answer carries a file, as a file that the owner drops on the item in the app does.
-        source = pathlib.Path(tempfile.mkdtemp(prefix="fleet-answer-")) / "card.txt"
-        self.addCleanup(shutil.rmtree, str(source.parent), True)
+        source = client.home / "Documents" / "card.txt"     # attach_file reads only the owner's places (A26)
+        source.parent.mkdir(parents=True, exist_ok=True)
         source.write_bytes(b"Notes for the answer.\n")
         sent = client.call("attach_file", path=str(source))
         answered = client.call("answer_needs_you", need=need, answer="The company card.", attachments=[sent["id"]])
@@ -842,8 +852,8 @@ class FromNothing(WithServer):
         the copy removed when the replace of a file that the agent named fails after the disk took that file away (an
         SMB share removes it first), so no copy is left (the reader A's M1 and S4 of 3 December 2026)."""
         client = self.started()
-        where = pathlib.Path(tempfile.mkdtemp(prefix="fleet-copy-"))
-        self.addCleanup(shutil.rmtree, str(where), True)
+        where = client.home / "Downloads" / "copies"            # a place of the owner's for a file
+        where.mkdir(parents=True)
         confirmed = lambda: json.loads(hub.kv_get("backup_makers"))["command"]["sha256"]     # noqa: E731
         taken = client.call("take_backup", path=str(where))
         first = pathlib.Path(taken["path"])
@@ -891,8 +901,14 @@ class FromNothing(WithServer):
         again.mkdir()
         replace = os.replace
 
+        def renamed_in(folder, named):      # whether the rename is in `folder`, which `kept_as` names by its open handle
+            if named.get("dst_dir_fd") is None:
+                return False
+            there, here = os.fstat(named["dst_dir_fd"]), os.stat(folder)
+            return (there.st_dev, there.st_ino) == (here.st_dev, here.st_ino)
+
         def refused(coming, place, *rest, **named):     # the rename of the copy onto its new name in `again` fails
-            if pathlib.Path(place).parent.resolve() == again.resolve():
+            if renamed_in(again, named):
                 raise OSError(5, "Input/output error")
             return replace(coming, place, *rest, **named)
         with patch.object(owner_mcp.os, "replace", refused), self.assertRaises(Refused) as failed:
@@ -904,9 +920,9 @@ class FromNothing(WithServer):
         other.mkdir()
 
         def taken_meanwhile(coming, place, *rest, **named):
-            if pathlib.Path(place).parent.resolve() == other.resolve():
-                os.remove(place)
-                pathlib.Path(place).write_bytes(b"another program's file")
+            if renamed_in(other, named):
+                os.remove(other / place)
+                (other / place).write_bytes(b"another program's file")
                 raise OSError(5, "Input/output error")
             return replace(coming, place, *rest, **named)
         with patch.object(owner_mcp.os, "replace", taken_meanwhile), self.assertRaises(Refused):
@@ -917,8 +933,8 @@ class FromNothing(WithServer):
         self.assertEqual(sorted(path.name for path in where.iterdir()), sorted([first.name, "larger.zip"]))
 
         def taken_first(coming, place, *rest, **named):     # an SMB share removes the old file, then its rename fails
-            if pathlib.Path(place).resolve() == saved.resolve():
-                os.remove(place)
+            if renamed_in(where, named) and place == saved.name:
+                os.remove(saved)
                 raise OSError(5, "Input/output error")
             return replace(coming, place, *rest, **named)
         with patch.object(owner_mcp.os, "replace", taken_first), self.assertRaises(Refused) as aside:
@@ -4144,14 +4160,14 @@ class Admin(WithServer):
 
     def test_a_file_goes_to_the_hub_comes_back_whole_and_is_kept(self):
         client = self.started()
-        source = pathlib.Path(tempfile.mkdtemp(prefix="fleet-attach-")) / "note.txt"
-        self.addCleanup(shutil.rmtree, str(source.parent), True)
+        source = client.home / "Desktop" / "note.txt"       # attach_file reads only the owner's places (A26)
+        source.parent.mkdir(parents=True, exist_ok=True)
         source.write_bytes(b"One page of notes.\n")
         sent = client.call("attach_file", path=str(source))
         self.assertEqual((sent["name"], sent["size"]), ("note.txt", 19))
         self.assertEqual(sent["sha256"], hashlib.sha256(b"One page of notes.\n").hexdigest())
 
-        back = source.parent / "came-back.txt"
+        back = client.home / "Documents" / "came-back.txt"     # a place of the owner's for a file
         got = client.call("read_attachment", attachment=sent["id"], path=str(back))
         self.assertEqual(back.read_bytes(), b"One page of notes.\n")
         self.assertEqual(got["sha256"], sent["sha256"])
@@ -4898,6 +4914,24 @@ _CORE = ["fleet.json", "RESTORE.md", "fleet.sqlite3"]   # the members of each co
 PARITY_COPY = hub_zip(_CORE)
 _HUB = hub_zip(_CORE + ["config/team.json", "config/knowledge/a/notes.md", "config/skills/ab/cd/SKILL.md",
                         "vault/central.json"])
+# The tests' own temporary folders are a place where read_attachment and take_backup write: the shipped program
+# writes only in the owner's folders (WRITE_FOLDERS), and only the tests widen this setting. As it is named, which is
+# the form of a test's paths, as attach_file reads the path that it is given; write_refused also reads it resolved.
+owner_mcp.WRITE_ROOTS_EXTRA = (tempfile.gettempdir(),)
+# A home of the tests' own, empty, for each test that does not give one: the file tools read the home's links and its
+# Library (owner_mcp.home_links, write_refused), and no test reads this Mac's own home for them.
+owner_mcp.HOME_FOR_TESTS = tempfile.mkdtemp(prefix="owner-mcp-home-")
+__import__("atexit").register(shutil.rmtree, owner_mcp.HOME_FOR_TESTS, True)
+# The stand-in disk of the parity cases (VOLUMES_FOR_TESTS): a local disk on its own device, so that a case of a
+# disk's folders is refused by their rule and not because the disk is not there.
+PARITY_DISK = ("/Volumes/ExampleDisk", 1 << 62)
+# The full case fold of the spelling compare (`case_spelling`, Swift's `caseSpelling`): one table for both programs,
+# in the parity fixture's "case_spelling" (the Door area's SHOULD 6 on round 17).
+PARITY_CASE_FOLDS = (("CONFIGURACI\u00d3N", "configuraci\u00f3n"), ("\u00c4RGER", "\u00e4rger"),
+                     ("\u03a3\u039f\u03a6\u039f\u03a3", "\u03c3\u03bf\u03c6\u03bf\u03c3"), ("STRA\u1e9eE", "strasse"),
+                     ("\u0130STANBUL", "i\u0307stanbul"), ("\u01c5", "\u01c6"), ("\ufb01le", "file"),
+                     ("\uff26\uff55\uff4c\uff4c", "\uff46\uff55\uff4c\uff4c"), ("Pref\u200cerences", "preferences"),
+                     ("Fish-\u00d3", "fish-\u00f3"))
 # Copies that take_backup refuses, with the words of each, and copies that it keeps (both programs: the parity cases).
 # A key's name in any case and in any folder (lifecycle.COPY_KEY_NAMES), also behind "." or ".." or from the root, says
 # COPY_WITH_KEY; a name that is not plain says COPY_NOT_HUBS; any other name is kept (the validation of 26 November).
@@ -4955,9 +4989,43 @@ def raw_zip(members, local_extra=b""):
                                                        len(body), 0)
 
 
+def stored_deflate(data):
+    """A raw deflate stream of stored blocks: the same bytes on every computer, as no zlib packs them its own way."""
+    pack = zlib.compressobj(0, zlib.DEFLATED, -15)
+    return pack.compress(data) + pack.flush()
+
+
+def gzip_and_zip(zipped):
+    """One gzip of `zipped` in one stored block, whose end record's comment is the gzip's own tail (CRC-32 and size):
+    a file that gunzip reads as a gzip and zipfile or unzip reads, from its end, as that zip."""
+    body = zipped[:-2] + struct.pack("<H", 8)
+    assert len(body) < 65536 and body[-22:-18] == b"PK\x05\x06"
+    return (b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x01" + struct.pack("<HH", len(body), len(body) ^ 0xFFFF) + body
+            + struct.pack("<II", zlib.crc32(body), len(body)))
+
+
 def deflated(data):
     pack = zlib.compressobj(6, zlib.DEFLATED, -15)
     return pack.compress(data) + pack.flush()
+
+
+def folder_zip(members, method=zipfile.ZIP_DEFLATED):
+    """A zip of a folder as Finder's Compress makes one (each member deflated, under the folder's name), with no time of
+    now in it: `members` maps each name to its bytes."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        for name, body in members.items():
+            z.writestr(zipfile.ZipInfo(name, date_time=(2026, 11, 28, 0, 0, 0)), body, compress_type=method)
+    return out.getvalue()
+
+
+def broken_record(body, at_most=None):
+    """A zip whose central directory does not read: its first central record with a wrong signature, or (at_most) the
+    end record's length of the directory cut to that many bytes, so the first record's name runs past its end."""
+    if at_most is None:
+        return body.replace(b"PK\x01\x02", b"PK\x01\x09", 1)
+    end = body.rindex(b"PK\x05\x06")
+    return body[:end + 12] + struct.pack("<I", at_most) + body[end + 16:]
 
 
 def hidden_member():
@@ -5106,6 +5174,290 @@ PARITY_SERVERS = {
 # reading cannot judge the give, and sends the grant. So the program inside the app adds no sentence of an older hub
 # for it (`parity_older`).
 PARITY_NO_REFUSAL = ("/ui/vault",)
+
+
+def app_keyed_copy():
+    """The app's copy with the fleet's access key, in the form that the app writes it (FleetRestore.swift's
+    `ZipArchive.add`: a hub's copy and one more member, its name in UTF-8, flag 0x800, stored, method 0), not a hub's
+    form with a key member (the Vault area's NIT 7 on 56ee74e3e)."""
+    out = io.BytesIO(_HUB)
+    with zipfile.ZipFile(out, "a") as copy:
+        member = zipfile.ZipInfo("owner-access.key", (2026, 11, 28, 0, 0, 0))
+        member.compress_type = zipfile.ZIP_STORED
+        copy.writestr(member, hidden_member()[46:])
+    data = bytearray(out.getvalue())        # zipfile writes the flag 0x800 only for a name that is not ASCII
+    for head, flag, size_name in ((b"PK\x03\x04", 6, 26), (b"PK\x01\x02", 8, 28)):
+        at = data.find(head)
+        while at >= 0:
+            name = at + size_name + (4 if head == b"PK\x03\x04" else 18)
+            if data[name:name + 16] == b"owner-access.key":
+                data[at + flag:at + flag + 2] = (0x800).to_bytes(2, "little")
+            at = data.find(head, at + 4)
+    return bytes(data)
+
+
+APP_KEYED = app_keyed_copy()
+PGP_KEY = b"-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nexample\n-----END PGP PRIVATE KEY BLOCK-----\n"
+
+
+def two_directories():
+    """A zip of the folder of copies (the app's keyed copy, deflated) after bytes that hold, at the place that its end
+    record states, the directory of an ordinary file: a reader that takes the directory at the stated place reads a
+    note, and unzip, which skips the bytes before the zip, reads the keyed copy (the Vault area's nit c)."""
+    real = folder_zip({"Backups/founderizer-1.zip": APP_KEYED})
+    end = real.rindex(b"PK\x05\x06")
+    length, offset = struct.unpack("<II", real[end + 12:end + 20])
+    note = raw_zip([("notes.txt", b"hello\n", zlib.crc32(b"hello\n"), 6, 0, 0)])
+    head, table = note[:note.index(b"PK\x01\x02")], note[note.index(b"PK\x01\x02"):note.rindex(b"PK\x05\x06")]
+    assert len(head) <= offset and len(table) <= length
+    decoy = head + bytes(offset - len(head)) + table
+    return decoy + bytes(offset + length - len(decoy)) + real
+
+
+def comment_decoy():
+    """A zip of the folder of copies (the app's keyed copy, deflated) whose end record states a directory in its own
+    comment, one of an ordinary file whose member is in the comment too, while zipfile and unzip read the directory
+    just before the end record, the keyed copy's (the Door area's SHOULD 4 on b4296c17f)."""
+    real = folder_zip({"Backups/founderizer-1.zip": APP_KEYED})
+    end = real.rindex(b"PK\x05\x06")
+    count, length = struct.unpack("<HI", real[end + 10:end + 16])
+    note = raw_zip([("notes.txt", b"hello\n", zlib.crc32(b"hello\n"), 6, 0, 0)])
+    local, record = note[:note.index(b"PK\x01\x02")], note[note.index(b"PK\x01\x02"):note.rindex(b"PK\x05\x06")]
+    record = record[:42] + struct.pack("<I", end + 22) + record[46:]          # its member at the comment's start
+    comment = local + record + bytes(length - len(record))
+    return real[:end] + b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, count, count, length, end + 22 + len(local),
+                                                      len(comment)) + comment
+
+
+def raised_offsets(body, by):
+    """The zip with its end record's offset of the directory and each central record's offset of its local head raised
+    by `by` bytes: past the file's end, while zipfile and unzip read the directory just before the end record and
+    take each member at its offset less `by` (the Door area's SHOULD 4 on 998985ddf)."""
+    end = body.rindex(b"PK\x05\x06")
+    count, length, offset = struct.unpack("<HII", body[end + 10:end + 20])
+    directory = bytearray(body[offset:offset + length])
+    at = 0
+    for _ in range(count):
+        local = struct.unpack("<I", directory[at + 42:at + 46])[0]
+        directory[at + 42:at + 46] = struct.pack("<I", local + by)
+        at += 46 + sum(struct.unpack("<HHH", directory[at + 28:at + 34]))
+    return body[:offset] + bytes(directory) + body[end:end + 16] + struct.pack("<I", offset + by) + body[end + 20:]
+
+
+# Zips that attach_file reads to their members (both programs: the parity cases), by the words of each case: the first
+# ones stay on this Mac, the last ones go.
+ATTACH_ZIPS = {
+    "a zip of the folder of copies with the app's keyed copy": folder_zip({"Backups/": b"",
+                                                                           "Backups/founderizer-1.zip": APP_KEYED}),
+    "a zip with a deflated zip that names the key": folder_zip({"a.zip": PARITY_KEYED["a member of the access key"]}),
+    # the coordinator's validator: a key's name with spaces after it, which Windows drops (BK-S2), and a keyed copy with
+    # bytes before it under a name that is no .zip, read in the later members by its last end record (BK-S1)
+    "a zip with a member of the key's name and a space after it": folder_zip({"Backups/owner-access.key ": b"x"}),
+    "a keyed copy with bytes before it, under a name that is no .zip": folder_zip({"c/copy.dat": b"MZ" * 9 + hub_zip(
+        _CORE + ["owner-access.key"])}),
+    # a .ZIP name in another case, with bytes before its zip, so that only the name rule reads it (both programs)
+    "a keyed copy with bytes before it, under a .ZIP name": folder_zip({"c/INNER.ZIP": b"MZ" * 9 + hub_zip(
+        _CORE + ["owner-access.key"])}),
+    "a zip of a folder with a private key": folder_zip({"ssh/config": b"Host example\n",
+                                                        "ssh/id": hidden_member()[46:]}),
+    "a zip with a member of another method": raw_zip([("a.txt", b"BZh91AY", zlib.crc32(b"x"), 1, 12, 0)]),
+    "a zip with a member that does not inflate": raw_zip([("a.txt", b"\x07\x00\x00", zlib.crc32(b"x"), 1, 8, 0)]),
+    "a zip with a broken central record and a key's name": broken_record(PARITY_KEYED["a member of the access key"]),
+    "a zip whose first name runs past its directory, a key's name": broken_record(
+        hub_zip(["Owner-Access.Key"]), at_most=48),
+    # the budget of 25 MiB inflated (the coordinator's order of 28 November 2026): a member that can hide a keyed copy
+    # and does not fit stays; an ordinary file whose other members do not fit goes
+    "a zip whose .zip member is past the budget": folder_zip({"Backups/big.zip": folder_zip(
+        {"zeros.bin": bytes(owner_mcp.ATTACH_MAX)}, zipfile.ZIP_STORED)}),
+    "a zip with a large XML member past the budget goes": folder_zip({"xl/worksheets/sheet1.xml": b"<row/>" * (
+        owner_mcp.ATTACH_MAX // 6 + 1)}),
+    # a member that makes more than it states is damaged, and one stated past the budget is skipped with no inflate
+    # while the next is read (the Door area's read of fdbb6b276, MUST 2, for both programs)
+    "a zip with a member that makes more than it states": raw_zip([("m.txt", stored_deflate(bytes(4096)), 0, 10, 8,
+                                                                     0)]),
+    "a zip with a member stated past the budget, before a private key": raw_zip([
+        ("big.txt", stored_deflate(b""), 0, owner_mcp.ATTACH_MAX + 1, 8, 0),
+        ("deploy_key", b"-----BEGIN RSA PRIVATE KEY-----\n", 0, 32, 0, 0)]),
+    # a gzip whose stored bytes are a zip that reads from the file's end, its end record's comment the gzip's tail: a
+    # reader of zips (zipfile, unzip) reads it, so the guard reads it as a zip too, past the gzip's head
+    "a file that is a gzip and, by its end, a zip of the folder of copies": gzip_and_zip(folder_zip(
+        {"Backups/founderizer-1.zip": APP_KEYED})),
+    # a directory both at the place that the end record states and as far after it as the bytes before the zip: two
+    # readers read two zips, so this Mac reads neither (the Vault area's nit c)
+    "a zip with a decoy directory in the bytes before it": two_directories(),
+    # zipfile and unzip find the last end record, also with bytes after it, and read the directory just before it
+    # (the Door area's SHOULD 4 on b4296c17f)
+    "a zip of the folder of copies with one byte after it": folder_zip(
+        {"Backups/": b"", "Backups/founderizer-1.zip": APP_KEYED}) + b"x",
+    "a zip of the folder of copies with zeros after it": folder_zip(
+        {"Backups/": b"", "Backups/founderizer-1.zip": APP_KEYED}) + bytes(512),
+    "a zip with a decoy directory in its comment": comment_decoy(),
+    "a zip of the folder of copies with its offsets raised past its end": raised_offsets(folder_zip(
+        {"Backups/": b"", "Backups/founderizer-1.zip": APP_KEYED}), 4096),
+    # a record with bytes after it (loose) whose stated directory is past the file: unread when zipfile's place holds
+    # a central record, and no zip when it holds none, as in the chance bytes of a photo (the Door area's read of
+    # e78102e7c)
+    "a loose zip of the folder of copies with its offsets raised past its end": raised_offsets(folder_zip(
+        {"Backups/": b"", "Backups/founderizer-1.zip": APP_KEYED}), 4096) + b"x",
+    "a photo with the chance bytes of a loose end record goes": b"\xff\xd8\xff\xe0" + bytes(2000) + b"PK\x05\x06"
+        + struct.pack("<HHHHIIH", 0, 0, 1, 1, 46, 1 << 30, 0) + bytes(300) + b"\xff\xd9",
+    # an end record's bytes in a member before the zip's own one: the last one in the tail is the zip's (a guard that
+    # took the first would read none of its members)
+    "a zip with an end record's bytes in a member before its own": folder_zip(
+        {"a.bin": b"PK\x05\x06" + bytes(18), "Backups/founderizer-1.zip": APP_KEYED}, zipfile.ZIP_STORED),
+    "a zip of ordinary files goes": folder_zip({"notes/": b"", "notes/a.txt": b"hello\n", "notes/b.md": b"# b\n"}),
+    "a zip of a hub's copy with no key goes": folder_zip({"Backups/founderizer-1.zip": _HUB}),
+    "a zip with bytes after its end goes": folder_zip({"notes/a.txt": b"hello\n"}) + b"\nmore bytes\n",
+    "a zip with a broken central record goes": broken_record(hub_zip(["notes.txt"])),
+    "a zip whose first name runs past its directory goes": broken_record(hub_zip(["notes.txt"]), at_most=48)}
+# A tar of the folder of copies with a keyed copy (a tar keeps the zip's member names as they are), for attach_file's
+# gzip case of both programs.
+def tar_of(files):
+    """A tar of these files {name: bytes}, with no time of now in it, so a fixture made twice is the same."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as packed:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mtime = len(data), 0
+            packed.addfile(info, io.BytesIO(data))
+    return out.getvalue()
+
+
+def tar_named(name, form):
+    """A tar of one file of four bytes under `name`, in the form `form` of tarfile (GNU: a long name in an L head; PAX:
+    in an x head's path), with no time of now in it."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=form) as made:
+        info = tarfile.TarInfo(name)
+        info.size, info.mtime = 4, 0
+        made.addfile(info, io.BytesIO(b"text"))
+    return out.getvalue()
+
+
+LONG_KEY_NAME = "a/" + "b" * 120 + "/owner-access.key"
+
+
+def retyped(tar, kind):
+    """The tar with its first head's kind changed to `kind`, and the head's sum made again."""
+    head = bytearray(tar[:512])
+    head[156:157], head[148:156] = kind, b" " * 8
+    head[148:156] = b"%06o\0 " % sum(head)
+    return bytes(head) + tar[512:]
+
+
+def pax_sized(name):
+    """A tar of one file whose pax head also gives its size, which replaces the size of the file's own head."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as made:
+        info = tarfile.TarInfo(name)
+        info.size, info.mtime, info.pax_headers = 4, 0, {"size": "4"}
+        made.addfile(info, io.BytesIO(b"text"))
+    return out.getvalue()
+
+
+def gzip_of(data):
+    """A gzip file of `data` that is the same on every computer: a fixed header (no time, OS 255) and stored deflate
+    blocks, which no zlib version packs in its own way (gzip.compress takes the OS byte and the deflate of the zlib
+    of the computer, so the fixture of a Mac and of Linux differed)."""
+    packer = zlib.compressobj(0, zlib.DEFLATED, -15)
+    return (b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff" + packer.compress(data) + packer.flush()
+            + struct.pack("<II", zlib.crc32(data), len(data) & 0xFFFFFFFF))
+
+
+def cpio_of(files, form=b"070707", trailer=True):
+    """A cpio of these files {name: bytes}, with no time of now in it: in the form odc (070707) of `ditto -c` and of
+    Archive Utility's .cpgz, or newc (070701) or crc (070702), whose head with its name and each member are padded to
+    4 bytes; with no member TRAILER!!! at its end where `trailer` is false."""
+    out = b""
+    for number, (name, data) in enumerate(list(files.items()) + [("TRAILER!!!", b"")] * trailer, 1):
+        raw, mode = name.encode() + b"\0", 0o100644 if name != "TRAILER!!!" else 0
+        if form == b"070707":
+            out += b"070707" + b"%06o%06o%06o%06o%06o%06o%06o%011o%06o%011o" % (
+                0, number, mode, 0, 0, 1, 0, 0, len(raw), len(data)) + raw + data
+        else:
+            head = form + b"%08X" * 13 % (number, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(raw), 0) + raw
+            out += head + bytes(-len(head) % 4) + data + bytes(-len(data) % 4)
+    return out
+
+
+def copies_cpio(form=b"070707"):
+    """A cpio of a folder with Finder's zip of the folder of copies and a photo of 80 KiB of fixed bytes after it, so
+    that no end record of the zip stands in the file's last 64 KiB and 22 bytes (the Door area's MUST 3 on
+    998985ddf)."""
+    return cpio_of({"Stuff/notes.txt": b"hi\n",
+                    "Stuff/copies.zip": ATTACH_ZIPS["a zip of the folder of copies with the app's keyed copy"],
+                    "Stuff/photo.jpg": bytes(80 << 10)}, form)
+
+
+def fixed_gzip_of(data, damaged=False):
+    """`fixed_gzip` of `data`, each run of 1,024 zeros or more as a run: small for a file of large runs."""
+    parts, at = [], 0
+    for run in re.finditer(rb"\0{1024,}", data):
+        parts += [data[at:run.start()], run.end() - run.start()]
+        at = run.end()
+    return fixed_gzip(parts + [data[at:]], damaged)
+
+
+def fixed_gzip(parts, damaged=False):
+    """A gzip file of `parts` (each a number of zero bytes, or bytes) that is the same on every computer and small for
+    a large stream: one deflate block of fixed codes (zeros as one literal and copies of 258 bytes at distance 1, other
+    bytes as literals), no time, OS 255. `gzip_of` would be as large as the stream, and zlib's own deflate is not the
+    same on every computer. `damaged`: its check (CRC-32) is wrong."""
+    out, bits, count, crc, size = bytearray(), 0, 0, 0, 0
+
+    def put(value, width, code=False):
+        nonlocal bits, count
+        if code:                                    # a code of Huffman goes in from its first bit
+            value = int(format(value, f"0{width}b")[::-1], 2)
+        bits |= value << count
+        count += width
+        while count >= 8:
+            out.append(bits & 0xFF)
+            bits, count = bits >> 8, count - 8
+
+    def literal(byte):
+        if byte < 144:
+            put(0x30 + byte, 8, True)
+        else:
+            put(0x190 + byte - 144, 9, True)
+    put(1, 1)                                       # the last block
+    put(1, 2)                                       # of fixed codes
+    for part in parts:
+        if isinstance(part, int):
+            if part:
+                literal(0)
+                for _ in range((part - 1) // 258):
+                    put(0xC5, 8, True)              # the length 258 (code 285)
+                    put(0, 5, True)                 # the distance 1
+                for _ in range((part - 1) % 258):
+                    literal(0)
+            crc, size = zlib.crc32(bytes(part), crc), size + part
+        else:
+            for byte in part:
+                literal(byte)
+            crc, size = zlib.crc32(part, crc), size + len(part)
+    put(0, 7, True)                                 # the end of the block
+    if count:
+        out.append(bits & 0xFF)
+    return (b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff" + bytes(out)
+            + struct.pack("<II", crc ^ (1 if damaged else 0), size & 0xFFFFFFFF))
+
+
+# A key of a Google service account as Google gives it, with example values: JSON, whose private key has "\\n" (a
+# backslash and an n) in place of each line's end.
+SERVICE_ACCOUNT_JSON = json.dumps({
+    "type": "service_account", "project_id": "example-project",
+    "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEexample\n-----END PRIVATE KEY-----\n",
+    "client_email": "example@example-project.iam.gserviceaccount.com"}).encode()
+# A private key's armour of 67 bytes, the longest that KEY_ARMOUR takes (40 letters and spaces between its words): a
+# part of a large gzip keeps KEY_OVERLAP bytes of the one before, so this armour across an edge counts only with an
+# overlap of 66 bytes or more (the Door area's SHOULD 3 on b4296c17f).
+LONG_ARMOUR = b"-----BEGIN " + b"A" * 39 + b" PRIVATE KEY-----"
+assert len(LONG_ARMOUR) == 67 and owner_mcp.KEY_ARMOUR.fullmatch(LONG_ARMOUR)
+PARITY_TAR = tar_of({"Backups/founderizer-1.zip": hub_zip(_CORE + ["owner-access.key"])})
+# A hub's copy whose database inflates past the budget: no member can hide a keyed copy, so read_attachment replaces it.
+LARGE_HUB_COPY = folder_zip({"fleet.json": b"{}", "RESTORE.md": b"# Restore\n",
+                             "fleet.sqlite3": b"SQLite format 3\0" + bytes(owner_mcp.ATTACH_MAX)})
 
 
 def parity_state(db):
@@ -5692,6 +6044,194 @@ def parity_cases():
     case("attach_file: too large", "attach_file", {"path": "<tmp>/big.bin"},
          files={"big.bin": {"sparse": owner_mcp.ATTACH_MAX + 1}})
     case("attach_file: no path", "attach_file", {"path": "  "})
+    # attach_file never sends a key to the hub (the supervisor's order of 28 November 2026): by its name, by a link's
+    # end, by its bytes; the folders of the home are in CopyWithAccessKey and OwnerNamedFileTests. Base64, so that the
+    # fixture holds no key's armour as text.
+    armour = {"base64": base64.b64encode(hidden_member()[46:]).decode()}
+    case("attach_file: the fleet's access key by its name", "attach_file", {"path": "<tmp>/keys/OWNER-ACCESS.KEY"},
+         files={"keys/OWNER-ACCESS.KEY": "x"})
+    case("attach_file: a Keychain export", "attach_file", {"path": "<tmp>/login.p12"}, files={"login.p12": "x"})
+    case("attach_file: a private key's armour", "attach_file", {"path": "<tmp>/notes.txt"}, files={"notes.txt": armour})
+    case("attach_file: the app's copy with the key", "attach_file", {"path": "<tmp>/latest.zip"},
+         files={"latest.zip": {"base64": base64.b64encode(APP_KEYED).decode()}})
+    case("attach_file: a link to a key's name", "attach_file", {"path": "<tmp>/mine.txt"},
+         files={"keys/owner-access.pub": "ssh-ed25519 AAAA example"}, links={"mine.txt": "keys/owner-access.pub"})
+    case("attach_file: a zip with a deflated key member", "attach_file", {"path": "<tmp>/keyed.zip"},
+         files={"keyed.zip": {"base64": base64.b64encode(PARITY_KEYED["a member of the access key"]).decode()}})
+    case("attach_file: a hub's copy with no key goes", "attach_file", {"path": "<tmp>/copy.zip"},
+         files={"copy.zip": {"base64": base64.b64encode(_HUB).decode()}})
+    case("attach_file: a public key's armour goes", "attach_file", {"path": "<tmp>/public.pem"},
+         files={"public.pem": "-----BEGIN PUBLIC KEY-----\nexample\n-----END PUBLIC KEY-----\n"})
+    for name in ("login.keychain", "cert.PFX", "server.ppk", "release.JKS", "app.keystore"):
+        case(f"attach_file: a key file by its ending, {name}", "attach_file", {"path": f"<tmp>/{name}"},
+             files={name: "x"})
+    case("attach_file: a PGP private key's armour", "attach_file", {"path": "<tmp>/secret.asc"},
+         files={"secret.asc": {"base64": base64.b64encode(PGP_KEY).decode()}})
+    # A zip is read to its members, a zip in it included (the Door area's read of f5f7928e6: Finder's Compress of the
+    # folder of copies holds the app's keyed copy deflated, with no key's name and no armour in its bytes).
+    for words, body in ATTACH_ZIPS.items():
+        case(f"attach_file: {words}", "attach_file", {"path": "<tmp>/sent.zip"},
+             files={"sent.zip": {"base64": base64.b64encode(body).decode()}})
+    for words, body in (("a tar.gz of the folder of copies", gzip_of(PARITY_TAR)),
+                        ("a cut gzip file", gzip_of(b"hello world\n" * 99)[:-12]),
+                        ("two gzip members, the second a tar of the folder of copies",
+                         gzip_of(b"hi") + gzip_of(PARITY_TAR)),
+                        ("a tar.gz of ordinary files", gzip_of(tar_of({"notes/a.txt": b"hello\n"}))),
+                        # Archive Utility's .cpgz of a folder with Finder's zip of the folder of copies and a photo
+                        # after it (the Door area's MUST 2 on b4296c17f and MUST 3 on 998985ddf), also of newc and crc
+                        ("a .cpgz of a folder with a zip of the folder of copies", fixed_gzip_of(copies_cpio())),
+                        ("a .cpgz of newc of the same", fixed_gzip_of(copies_cpio(b"070701"))),
+                        ("a .cpgz of crc of the same", fixed_gzip_of(copies_cpio(b"070702"))),
+                        # a large stream, in the gzip of fixed codes that is the same on every computer: the longest
+                        # armour across the edge of two parts, and a stream damaged after an armour (the Door area's
+                        # SHOULD 3 and nit 5)
+                        ("a large gzip with the longest armour across the edge of two parts",
+                         fixed_gzip([owner_mcp.ATTACH_MAX + 1 + (1 << 20) - 66, LONG_ARMOUR, 9])),
+                        ("a large gzip damaged after a key's armour",
+                         fixed_gzip([owner_mcp.ATTACH_MAX + 9, LONG_ARMOUR], damaged=True))):
+        case(f"attach_file: {words}", "attach_file", {"path": "<tmp>/sent.tar.gz"},
+             files={"sent.tar.gz": {"base64": base64.b64encode(body).decode()}})
+    # A plain tar, by its heads (the Vault area's read of 058ab0406, S5)
+    for words, body in (("a tar of the folder of copies", PARITY_TAR),
+                        ("a tar with a long name of GNU of the key", tar_named(LONG_KEY_NAME, tarfile.GNU_FORMAT)),
+                        ("a tar with a long name of pax of the key", tar_named(LONG_KEY_NAME, tarfile.PAX_FORMAT)),
+                        ("a tar with a size of pax", pax_sized("notes/a.txt")),
+                        ("a tar with a folder that has bytes", retyped(tar_of({"copies/x": b"PK\x03\x04"}), b"5")),
+                        ("a cpio with the key's name", b"070707" + bytes(70) + b"Backups/x/owner-access.key\0"),
+                        ("a cpio of ordinary files", cpio_of({"notes/a.txt": b"hello\n"})),
+                        ("a cpio of newc of ordinary files", cpio_of({"notes/a.txt": b"hello\n"}, b"070701")),
+                        ("a cpio of crc of ordinary files", cpio_of({"notes/a.txt": b"hello\n"}, b"070702")),
+                        ("a cpio cut short", cpio_of({"notes/a.txt": b"hello\n"})[:-30]),
+                        ("a cpio whose head does not read", b"070707" + bytes(70) + b"notes/a.txt\0hello\n"),
+                        ("a cpio of a Java key store", cpio_of({"release.jks": b"k"})),
+                        ("a cpio with a zip of the folder of copies", copies_cpio()),
+                        ("a cpio that ends with no trailer", cpio_of({"notes/a.txt": b"hello\n"}, trailer=False)),
+                        ("a tar of ordinary files", tar_of({"notes/a.txt": b"hello\n"})),
+                        # the packings that this Mac does not unpack, by their heads, and a .tgz in a tar one level
+                        # down, in the gzip of fixed codes, which shows no name (Vault's read of rounds 13 and 14)
+                        ("a .tar.bz2 of the folder of copies", bz2.compress(PARITY_TAR)),
+                        ("the head of a .tar.xz of the folder of copies", b"\xfd7zXZ\x00" + PARITY_TAR),
+                        ("the head of a .7z of the folder of copies", b"7z\xbc\xaf\x27\x1c" + PARITY_TAR),
+                        ("a tar with a .tgz of the folder of copies",
+                         tar_of({"b/copies.tgz": fixed_gzip_of(PARITY_TAR)})),
+                        ("a .tgz in a .tgz in a tar", tar_of({"a.tgz": fixed_gzip_of(tar_of({
+                            "b.tgz": fixed_gzip_of(PARITY_TAR)}))})),
+                        ("a tar with a .tgz past the file's budget", tar_of({"big.tgz": fixed_gzip_of(
+                            bytes(owner_mcp.ATTACH_MAX + 1))})),
+                        ("a tar with an ordinary .gz photo", tar_of({"p/photo.jpg.gz": fixed_gzip_of(
+                            b"\xff\xd8\xff\xe0" + bytes(5000))})),
+                        # zstd, lzip and UDIF (Vault's V8), lz4 and LZMA alone by their heads, a member by its name,
+                        # and a .tgz and a disk image in a zip (the Door area's SHOULD 4 on round 15)
+                        ("the head of a .zst", b"\x28\xb5\x2f\xfd" + bytes(24)),
+                        ("the head of a .lz", b"LZIP\x01" + bytes(24)),
+                        ("a UDIF disk image by its trailer", bytes(4096) + b"koly" + bytes(508)),
+                        ("the head of an .lz4", b"\x04\x22\x4d\x18" + bytes(24)),
+                        ("the head of an .lzma", b"\x5d\x00\x00\x80\x00" + bytes(24)),
+                        ("a tar with a .dmg member by its name", tar_of({"b/disk.dmg": b"plain"})),
+                        ("a zip with a .tgz of the folder of copies", folder_zip({"b/copies.tgz": fixed_gzip_of(
+                            PARITY_TAR)})),
+                        ("a zip with a disk image under another name", folder_zip({"b/disk.bin": bytes(4096) + b"koly"
+                                                                                  + bytes(508)}))):
+        case(f"attach_file: {words}", "attach_file", {"path": "<tmp>/sent.tar"},
+             files={"sent.tar": {"base64": base64.b64encode(body).decode()}})
+    # attach_file reads a file only in the owner's places (the Door area's finding A26, its SHOULD 4, 5 and 7): by the
+    # path as the agent gave it, before it looks for a file there, and by the real path of the open file, before it
+    # reads a byte. The files of the home are made through the work folder ("../home"), which both runners take.
+    case("attach_file: a link out of a place", "attach_file", {"path": "<tmp>/mine.txt"},
+         files={"../home/notes/a.txt": "notes\n"}, links={"mine.txt": "../home/notes/a.txt"})
+    case("attach_file: a file of the home outside the places", "attach_file", {"path": "~/notes/a.txt"},
+         files={"../home/notes/a.txt": "notes\n"})
+    case("attach_file: a link with a dot folder in its own path", "attach_file", {"path": "<tmp>/.aws/credentials"},
+         files={"notes.txt": "notes\n"}, folders=[".aws"], links={".aws/credentials": "notes.txt"})
+    # a Library folder only after a Users/<name> pair (another home), and the owner's own and a Unity project's go (the
+    # coordinator's BK12-S1); a key of a Google service account in JSON (Vault)
+    case("attach_file: another home's Library folder in a place", "attach_file",
+         {"path": "<tmp>/old-mac/Users/someone/Library/a.plist"}, files={"old-mac/Users/someone/Library/a.plist": "x"})
+    case("attach_file: the owner's own Library folder in ~/Documents goes", "attach_file",
+         {"path": "~/Documents/Library/x.txt"}, files={"../home/Documents/Library/x.txt": "notes\n"})
+    case("attach_file: a Unity project's Library folder goes", "attach_file",
+         {"path": "~/Documents/Game/Library/x.txt"}, files={"../home/Documents/Game/Library/x.txt": "notes\n"})
+    # a Mac's Library, by its next name: Finder's copy of a home in ~/Documents/<name> (the Door area's MUST 2 on
+    # 998985ddf); a Unity project's Library goes
+    for words, name in (("Firefox's logins", "Application Support/Firefox/Profiles/x/logins.json"),
+                        ("Safari's cookies", "Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"),
+                        ("Messages' chats", "Messages/chat.db")):
+        case(f"attach_file: {words} in a copy of a home", "attach_file",
+             {"path": f"~/Documents/old-home/Library/{name}"},
+             files={f"../home/Documents/old-home/Library/{name}": "x"})
+    case("attach_file: a Unity project's package in its Library goes", "attach_file",
+         {"path": "~/Documents/Game/Library/PackageCache/x.txt"},
+         files={"../home/Documents/Game/Library/PackageCache/x.txt": "notes\n"})
+    # the other children of a Mac's Library by the next name, and a dot name after a code point that the disk leaves
+    # out of a name (the coordinator's mutant of round 15)
+    for child in ("LaunchAgents", "Keychains", "Cookies", "Safari", "Mail", "Accounts", "Group Containers",
+                  "LaunchDaemons"):
+        case(f"attach_file: Library/{child} in a copy of a home", "attach_file",
+             {"path": f"~/Documents/old-home/Library/{child}/a"})
+    case("attach_file: a dot folder after a code point that the disk leaves out", "attach_file",
+         {"path": "~/Documents/\u200c.ssh/id_ed25519"})
+    # a Mac's Library by what it holds (the coordinator's BK14-M1, the Door area's MUST B on e78102e7c): a copy of a
+    # home whose next name after Library is none of the twelve, "Library 2" and "Library (old)", a renamed copy that
+    # holds Preferences and Application Support, three children; a project's Sources and a Unity project's go
+    for words, name, beside in (
+            ("Thunderbird's logins in a copy of a home", "old-home/Library/Thunderbird/Profiles/x/logins.json",
+             ["old-home/Library/Preferences/com.example.plist"]),
+            ("WebKit's data in a copy of a home", "old-home/Library/WebKit/x/data.db",
+             ["old-home/Library/Preferences/com.example.plist"]),
+            ("a folder named Library 2 with Application Support", "Library 2/Firefox/places.sqlite",
+             ["Library 2/Application Support/keep"]),
+            ("a folder named Library (old) with Preferences", "Library (old)/Thunderbird/x.db",
+             ["Library (old)/Preferences/keep"]),
+            ("a renamed copy with Preferences and Application Support", "settings-copy/Thunderbird/x.db",
+             ["settings-copy/Preferences/keep", "settings-copy/Application Support/keep"]),
+            ("a folder with four of a Library's children, Preferences among them", "stuff/notes.txt",
+             ["stuff/Cookies/keep", "stuff/Safari/keep", "stuff/Mail/keep", "stuff/Preferences/keep"]),
+            ("a project's Sources with Accounts, Messages and Preferences goes", "Proj/Sources/Accounts/a.swift",
+             ["Proj/Sources/Messages/b.swift", "Proj/Sources/Preferences/c.swift"]),
+            ("a project's Sources with Accounts, Messages and Mail goes", "Proj/Sources/Accounts/a.swift",
+             ["Proj/Sources/Messages/b.swift", "Proj/Sources/Mail/c.swift"]),
+            ("an iOS backup in a folder of ~/Documents", "phone/x/Manifest.db", ["phone/x/Status.plist"]),
+            ("Messages' chats in a folder of ~/Documents", "chats/chat.db", ["chats/Attachments/a.jpg"]),
+            ("Mail's V10 in a folder of ~/Documents", "mail-copy/V10/MailData/x", []),
+            ("Hugging Face's token beside its hub", "hf/token", ["hf/hub/keep"]),
+            ("a project's Sources with Preferences and Accounts goes", "App/Sources/Preferences/View.swift",
+             ["App/Sources/Accounts/Login.swift"]),
+            ("a Unity project's ScriptAssemblies goes", "Game/Library/ScriptAssemblies/Game.dll",
+             ["Game/Library/PackageCache/keep"])):
+        case(f"attach_file: {words}", "attach_file", {"path": f"~/Documents/{name}"},
+             files={f"../home/Documents/{one}": "x\n" for one in [name] + beside})
+    # a place that a link of the home's own settings leads to, by a file link and a folder link, for a read and a
+    # write (the Door area's MUST 1 on 998985ddf)
+    case("attach_file: the target of a file link of the home's settings", "attach_file",
+         {"path": "<tmp>/dotfiles/zshrc"}, files={"dotfiles/zshrc": "x"}, links={"../home/.zshrc": "dotfiles/zshrc"})
+    case("attach_file: a file in a folder that a link of the home leads to", "attach_file",
+         {"path": "<tmp>/aws/credentials"}, files={"aws/credentials": "x"}, links={"../home/.aws": "aws"})
+    # the links of the home's settings by a walk (the Door area's MUST A and C on e78102e7c, Vault's read of rounds
+    # 13 and 14): MobileSync's Backup at depth in ~/Library, ~/.aws/credentials in a real ~/.aws
+    case("attach_file: a file that MobileSync's Backup leads to", "attach_file", {"path": "<tmp>/backup/Manifest.db"},
+         files={"backup/Manifest.db": "x", "../home/Library/Application Support/MobileSync/keep.txt": "x"},
+         links={"../home/Library/Application Support/MobileSync/Backup": "backup"})
+    case("attach_file: the target of ~/.aws/credentials in a real ~/.aws", "attach_file",
+         {"path": "<tmp>/secrets/aws"}, files={"secrets/aws": "x", "../home/.aws/config": "x"},
+         links={"../home/.aws/credentials": "secrets/aws"})
+    case("attach_file: a service account's key in JSON", "attach_file",
+         {"path": "~/Downloads/example-project-123456.json"},
+         files={"../home/Downloads/example-project-123456.json": {
+             "base64": base64.b64encode(SERVICE_ACCOUNT_JSON).decode()}})
+    case("attach_file: a .pkg by its name, whatever its bytes", "attach_file", {"path": "<tmp>/Installer.pkg"},
+         files={"Installer.pkg": "plain text\n"})
+    # a browser's store of cookies by its name (the Door area's SHOULD 7 on round 17); a recipe named Cookies goes
+    case("attach_file: Safari's Cookies.binarycookies", "attach_file", {"path": "<tmp>/Cookies.binarycookies"},
+         files={"Cookies.binarycookies": "cook"})
+    case("attach_file: a browser's Cookies database", "attach_file", {"path": "<tmp>/old/Cookies"},
+         files={"old/Cookies": {"base64": base64.b64encode(owner_mcp.SQLITE_HEAD + bytes(84)).decode()}})
+    case("attach_file: a recipe named Cookies goes", "attach_file", {"path": "<tmp>/recipes/Cookies"},
+         files={"recipes/Cookies": "Two cups of flour\n"})
+    case("attach_file: a disk's Users folder at depth", "attach_file",
+         {"path": "/Volumes/ExampleDisk/old-mac/Users/someone/notes.txt"})
+    case("attach_file: a file of iCloud Drive goes", "attach_file",
+         {"path": "~/Library/Mobile Documents/com~apple~CloudDocs/a.txt"},
+         files={"../home/Library/Mobile Documents/com~apple~CloudDocs/a.txt": "notes\n"})
     case("attach_file: the hub refuses the type", "attach_file", {"path": "<tmp>/k.qqq"},
          lambda s, r: parity_json(415, {"error": "this type cannot be attached"}) if r["method"] == "POST" else None,
          files=files)
@@ -5729,7 +6269,137 @@ def parity_cases():
     case("read_attachment: into a folder", "read_attachment", {"attachment": 3, "path": "<tmp>/dl/"}, folders=["dl"])
     case("read_attachment: into a folder, no name", "read_attachment", {"attachment": 4, "path": "<tmp>/dl"},
          folders=["dl"])
-    case("read_attachment: under the home", "read_attachment", {"attachment": 3, "path": "~/dl/./a.txt"})
+    case("read_attachment: under the home", "read_attachment", {"attachment": 3, "path": "~/Downloads/./a.txt"})
+    case("read_attachment: in a dot folder of ~/Documents", "read_attachment",
+         {"attachment": 3, "path": "~/Documents/.config/a.txt"})
+    case("read_attachment: in another folder of the home", "read_attachment", {"attachment": 3, "path": "~/dl/a.txt"})
+    case("read_attachment: into ~/.ssh", "read_attachment", {"attachment": 3, "path": "~/.ssh/authorized_keys"})
+    case("read_attachment: into ~/Library/LaunchAgents", "read_attachment",
+         {"attachment": 3, "path": "~/Library/LaunchAgents/a.plist"})
+    case("take_backup: into the tool's own folder", "take_backup", {"path": "~/.founderizer/copy.zip"})
+    # by the path as the agent gave it, before a link is followed: a dot folder that is a link into a place, by a file's
+    # path and by a folder's (the Door area's MUST 1 on b4296c17f; each link names an empty folder, which both runners
+    # list alike)
+    case("read_attachment: into ~/.ssh that is a link into a place", "read_attachment",
+         {"attachment": 3, "path": "~/.ssh/authorized_keys"}, folders=["keys"], links={"../home/.ssh": "keys"})
+    case("read_attachment: a dot folder that is a link into a place", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/.config/git/config"}, folders=["dotfiles"], links={".config": "dotfiles"})
+    case("read_attachment: a dot folder that is a link into a place, as a folder", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/.config"}, folders=["dotfiles"], links={".config": "dotfiles"})
+    case("take_backup: a dot folder that is a link into a place", "take_backup", {"path": "<tmp>/.config/copy.zip"},
+         folders=["dotfiles"], links={".config": "dotfiles"})
+    case("take_backup: into ~/Library/LaunchAgents that is a link into a place", "take_backup",
+         {"path": "~/Library/LaunchAgents/com.example.plist"}, files={"../home/Library/keep.txt": "x"},
+         folders=["agents"], links={"../home/Library/LaunchAgents": "agents"})
+    case("read_attachment: the target of a file link of the home's settings", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/dotfiles/zshrc"}, files={"dotfiles/zshrc": "x"},
+         links={"../home/.zshrc": "dotfiles/zshrc"})
+    case("read_attachment: a folder that a link of ~/.config leads to", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/dotfiles/fish/conf.d/x.fish"}, files={"../home/.config/keep": "x"},
+         folders=["dotfiles/fish"], links={"../home/.config/fish": "dotfiles/fish"})
+    # ~/Library/LaunchAgents as a link, by its target's real path; fish's conf.d at depth 2; Sublime Text's
+    # Packages/User into iCloud Drive at depth 4; the git work tree of a target; ~/Documents in OneDrive's folder of
+    # ~/Library/CloudStorage, which goes (the Door area's MUST C, SHOULD 2 and its read on e78102e7c; Vault's cases)
+    case("read_attachment: into the target of ~/Library/LaunchAgents by its real path", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/agents/com.example.x.plist"}, files={"../home/Library/keep.txt": "x"},
+         folders=["agents"], links={"../home/Library/LaunchAgents": "agents"})
+    case("read_attachment: into the target of ~/.config/fish/conf.d", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/dotfiles/fish/conf.d/x.fish"}, files={"../home/.config/fish/keep": "x"},
+         folders=["dotfiles/fish/conf.d"], links={"../home/.config/fish/conf.d": "dotfiles/fish/conf.d"})
+    case("read_attachment: into iCloud Drive that Sublime Text's Packages/User leads to", "read_attachment",
+         {"attachment": 3, "path": "~/Library/Mobile Documents/com~apple~CloudDocs/Sublime/User/a.sublime-settings"},
+         files={"../home/Library/Mobile Documents/com~apple~CloudDocs/Sublime/User/keep": "x",
+                "../home/Library/Application Support/Sublime Text/Packages/keep": "x"},
+         links={"../home/Library/Application Support/Sublime Text/Packages/User":
+                "../home/Library/Mobile Documents/com~apple~CloudDocs/Sublime/User"})
+    case("read_attachment: into the git work tree of a link's target", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/zsh-config/zsh/aliases.zsh"},
+         files={"zsh-config/zshrc": "x", "zsh-config/.git/HEAD": "ref: refs/heads/main\n"},
+         links={"../home/.zshrc": "zsh-config/zshrc"})
+    case("read_attachment: into ~/Documents in OneDrive's folder of ~/Library/CloudStorage", "read_attachment",
+         {"attachment": 3, "path": "~/Documents/notes.txt"},
+         files={"../home/Library/CloudStorage/OneDrive-Example/Documents/keep.txt": "x"},
+         links={"../home/Documents": "../home/Library/CloudStorage/OneDrive-Example/Documents"})
+    # a link to a whole place counts as no link only as iCloud's Desktop and Documents or a cloud provider makes it,
+    # ~/Documents of the home itself, and a daemon's container is read by its entries only; ~/.config that leads to
+    # all of ~/Documents still counts (the Door area's ruling on round 15)
+    case("read_attachment: into ~/Documents that iCloud's Desktop and Documents keep", "read_attachment",
+         {"attachment": 3, "path": "~/Documents/notes.txt"},
+         files={"../home/Library/Mobile Documents/com~apple~CloudDocs/Documents/keep.txt": "x"},
+         links={"../home/Documents": "../home/Library/Mobile Documents/com~apple~CloudDocs/Documents"})
+    case("read_attachment: into ~/Downloads that a daemon's container links to", "read_attachment",
+         {"attachment": 3, "path": "~/Downloads/notes.txt"},
+         files={"../home/Downloads/keep.txt": "x", "../home/Library/Daemon Containers/0A1B2C3D/Data/keep": "x"},
+         links={"../home/Library/Daemon Containers/0A1B2C3D/Data/Downloads": "../home/Downloads"})
+    case("read_attachment: into ~/Documents/git/config where ~/.config leads to all of ~/Documents",
+         "read_attachment", {"attachment": 3, "path": "~/Documents/git/config"},
+         files={"../home/Documents/git/config": "[core]\n"}, links={"../home/.config": "../home/Documents"})
+    case("attach_file: ~/Documents/git/config where ~/.config leads to all of ~/Documents", "attach_file",
+         {"path": "~/Documents/git/config"}, files={"../home/Documents/git/config": "[core]\n"},
+         links={"../home/.config": "../home/Documents"})
+    # a folder that a short link reaches first is walked again with more levels (Vault's MEDIUM 1 on round 16), and a
+    # link in the Trash is not walked (its LOW 4)
+    case("read_attachment: into Sublime Text's target where ~/.lib leads to ~/Library", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/sublime/a.sublime-settings"},
+         files={"../home/Library/Application Support/Sublime Text/Packages/keep": "x"}, folders=["sublime"],
+         links={"../home/.lib": "../home/Library",
+                "../home/Library/Application Support/Sublime Text/Packages/User": "sublime"})
+    case("read_attachment: into ~/Documents with a link to it in the Trash", "read_attachment",
+         {"attachment": 3, "path": "~/Documents/notes.txt"},
+         files={"../home/.Trash/keep": "x", "../home/Documents/keep.txt": "x"},
+         links={"../home/.Trash/docs": "../home/Documents"})
+    case("read_attachment: Mackup's settings in iCloud Drive", "read_attachment",
+         {"attachment": 3, "path": "~/Library/Mobile Documents/com~apple~CloudDocs/Mackup/Library/Application Support/"
+                                   "Code/User/settings.json"})
+    # the dot folders as links into a place, by a folder's path too, and ~/Documents as a link into iCloud Drive, which
+    # goes (the Door area's SHOULD 6 on 998985ddf)
+    case("read_attachment: into ~/.founderizer that is a link into a place", "read_attachment",
+         {"attachment": 3, "path": "~/.founderizer/known_hosts"}, folders=["keys"],
+         links={"../home/.founderizer": "keys"})
+    case("take_backup: into ~/.founderizer that is a link into a place, as a folder", "take_backup",
+         {"path": "~/.founderizer"}, folders=["keys"], links={"../home/.founderizer": "keys"})
+    case("read_attachment: into ~/.ssh that is a link into a place, as a folder", "read_attachment",
+         {"attachment": 3, "path": "~/.ssh"}, folders=["keys"], links={"../home/.ssh": "keys"})
+    case("take_backup: into ~/Library/LaunchAgents that is a link into a place, as a folder", "take_backup",
+         {"path": "~/Library/LaunchAgents"}, files={"../home/Library/keep.txt": "x"}, folders=["agents"],
+         links={"../home/Library/LaunchAgents": "agents"})
+    case("read_attachment: into ~/Documents that is a link into iCloud Drive goes", "read_attachment",
+         {"attachment": 3, "path": "~/Documents/a.txt"},
+         files={"../home/Library/Mobile Documents/com~apple~CloudDocs/Documents/keep.txt": "x"},
+         links={"../home/Documents": "../home/Library/Mobile Documents/com~apple~CloudDocs/Documents"})
+    # a disk's own Library and System, also with the ligature st, and another home's on it, also with a letter that
+    # the disk folds to ASCII, on the stand-in disk PARITY_DISK, so that each folder's own rule refuses (the
+    # coordinator's BK12-S1, the Door area's nit 3 and its SHOULD 6 on 998985ddf)
+    # the folder where the app keeps its copies of this fleet, by the real path that the app writes for the owner tools
+    # (COPIES_FILE; "<real-tmp>" is the work folder's real path, and the file is left out of the files after the call):
+    # no write there by its path, through a link, in another case, as the folder, or on a disk that is not plugged in;
+    # that file itself takes none; and a file there that is no path or is a link refuses each write
+    note = "../home/" + owner_mcp.COPIES_FILE
+    case("read_attachment: into the folder of the app's copies", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/copies/a.txt"}, files={note: "<real-tmp>/copies\n"}, folders=["copies"])
+    case("take_backup: into the folder of the app's copies, as a folder", "take_backup", {"path": "<tmp>/copies"},
+         files={note: "<real-tmp>/copies\n"}, folders=["copies"])
+    case("read_attachment: into the folder of the app's copies through a link", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/to-copies/a.txt"}, files={note: "<real-tmp>/copies\n"}, folders=["copies"],
+         links={"to-copies": "copies"})
+    case("take_backup: into the folder of the app's copies in another case", "take_backup",
+         {"path": "<tmp>/COPIES/c.zip"}, files={note: "<real-tmp>/copies\n"}, folders=["copies"])
+    case("take_backup: into the folder of the app's copies on a disk that is not plugged in", "take_backup",
+         {"path": "<tmp>/gone/copies/c.zip"}, files={note: "<real-tmp>/gone/copies\n"})
+    case("read_attachment: the file where the app names its folder of copies", "read_attachment",
+         {"attachment": 3, "path": "~/" + owner_mcp.COPIES_FILE}, files={note: "<real-tmp>/copies\n"})
+    case("read_attachment: the app's file of its folder of copies holds no path", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/a.txt"}, files={note: "copies\n"})
+    case("take_backup: the app's file of its folder of copies is a link", "take_backup", {"path": "<tmp>/c.zip"},
+         files={"line": "/nowhere/copies\n", note.rsplit("/", 1)[0] + "/keep": "x"}, links={note: "line"})
+    case("read_attachment: a disk's System folder with the ligature st", "read_attachment",
+         {"attachment": 3, "path": "/Volumes/ExampleDisk/Sy\ufb06em/x.txt"})
+    case("read_attachment: a disk's own Library folder", "read_attachment",
+         {"attachment": 3, "path": "/Volumes/ExampleDisk/Library/x.txt"})
+    case("read_attachment: another home's Library folder on a disk", "read_attachment",
+         {"attachment": 3, "path": "/Volumes/ExampleDisk/Users/someone/Library/x.txt"})
+    case("read_attachment: a disk's Users folder with a long s", "read_attachment",
+         {"attachment": 3, "path": "/Volumes/ExampleDisk/old-mac/U\u017fers/someone/a.txt"})
     case("read_attachment: a digest that does not match", "read_attachment", {"attachment": 5, "path": "<tmp>/x.txt"})
     case("read_attachment: not there", "read_attachment", {"attachment": 9, "path": "<tmp>/x.txt"})
     case("read_attachment: no number", "read_attachment", {"attachment": 0, "path": "<tmp>/x.txt"})
@@ -5791,12 +6461,55 @@ def parity_cases():
          {"attachment": 3, "path": "<tmp>/dl"}, folders=["dl/notes.txt"])
     case("read_attachment: the agent's own file is replaced", "read_attachment",
          {"attachment": 3, "path": "<tmp>/dl/notes.txt"}, files={"dl/notes.txt": "the old text"})
+    # ... but not the app's copy with the fleet's access key, and not a link (the Door area's read of 56ee74e3e)
+    case("read_attachment: a file with the access key stays", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/dl/notes.zip"},
+         files={"dl/notes.zip": {"base64": base64.b64encode(APP_KEYED).decode()}})
+    case("read_attachment: a zip of the folder of copies with the app's keyed copy stays", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/dl/copies.zip"},
+         files={"dl/copies.zip": {"base64": base64.b64encode(ATTACH_ZIPS[
+             "a zip of the folder of copies with the app's keyed copy"]).decode()}})
+    # a key that is no zip is not replaced either: by its name, or by a private key's text (the validator's BK-M1)
+    case("read_attachment: a file of the access key's name stays", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/dl/owner-access.key"}, files={"dl/owner-access.key": "a key\n"})
+    case("read_attachment: a private key's file stays", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/dl/id_ed25519"},
+         files={"dl/id_ed25519": "-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic\n"})
+    case("read_attachment: a new file of the access key's name is written", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/dl/new/owner-access.key"})
+    case("read_attachment: a Keychain's file stays", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/dl/login.keychain-db"}, files={"dl/login.keychain-db": "x"})
+    # the app's restore reads a copy by its last end record, also with bytes after it (FleetRestore's ZipArchive)
+    case("read_attachment: the app's copy with bytes after its end stays", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/dl/notes.zip"},
+         files={"dl/notes.zip": {"base64": base64.b64encode(APP_KEYED + b"\nmore bytes\n").decode()}})
+    case("read_attachment: a hub's copy with a database past the budget is replaced", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/dl/notes.zip"},
+         files={"dl/notes.zip": {"base64": base64.b64encode(LARGE_HUB_COPY).decode()}})
+    case("read_attachment: a copy of a hub's own form is replaced", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/dl/notes.zip"},
+         files={"dl/notes.zip": {"base64": base64.b64encode(_HUB).decode()}})
+    case("read_attachment: a link at the name stays", "read_attachment",
+         {"attachment": 3, "path": "<tmp>/dl/notes.txt"}, files={"outside/target.txt": "keep me"}, folders=["dl"],
+         links={"dl/notes.txt": "outside/target.txt"})
     case("take_backup: the hub's name is there already, so no confirmation", "take_backup",
          {"path": "<tmp>/copies"},
          lambda s, r: (200, dict({"Content-Type": "application/zip"}, **notes), PARITY_COPY)
          if r["path"] == "/ui/backup" else None, files={"copies/notes.txt": "an old copy"})
-    case("take_backup: the agent's own file is replaced", "take_backup", {"path": "<tmp>/copies/one.zip"},
+    # A file that the agent named is replaced only when it holds no key of the fleet: an empty file, a hub's copy.
+    case("take_backup: the agent's own copy of a hub's form is replaced", "take_backup",
+         {"path": "<tmp>/copies/one.zip"}, files={"copies/one.zip": {"base64": base64.b64encode(_HUB).decode()}})
+    case("take_backup: the agent's own empty file is replaced", "take_backup", {"path": "<tmp>/copies/one.zip"},
+         files={"copies/one.zip": ""})
+    case("take_backup: a file with the access key stays", "take_backup", {"path": "<tmp>/copies/one.zip"},
+         files={"copies/one.zip": {"base64": base64.b64encode(APP_KEYED).decode()}})
+    case("take_backup: a text file stays", "take_backup", {"path": "<tmp>/copies/one.zip"},
          files={"copies/one.zip": "an old copy"})
+    case("take_backup: another zip stays", "take_backup", {"path": "<tmp>/copies/one.zip"},
+         files={"copies/one.zip": {"base64": base64.b64encode(PARITY_NOT_HUBS["bytes before the zip"]).decode()}})
+    case("take_backup: a link to a hub's copy stays", "take_backup", {"path": "<tmp>/copies/one.zip"},
+         files={"outside/c.zip": {"base64": base64.b64encode(_HUB).decode()}}, folders=["copies"],
+         links={"copies/one.zip": "outside/c.zip"})
     # A root as the folder (K3): the name "tmp" is there in "/", so nothing is written into it.
     for root in ("/", "//", "///"):
         case(f"read_attachment: the folder {root}", "read_attachment", {"attachment": 3, "path": root},
@@ -6049,7 +6762,7 @@ def parity_requests(requests, given):
 # (the Swift test gives the same time to OwnerContext.now).
 PARITY_NOW = 1763078400
 # The files of a home that the comparison leaves out, each by its name: the lock, and each program's own label.
-PARITY_OWN = (".founderizer/lock", ".founderizer/client", ".founderizer/cli-client")
+PARITY_OWN = (".founderizer/lock", ".founderizer/client", ".founderizer/cli-client", owner_mcp.COPIES_FILE)
 
 
 def parity_places(value, places):
@@ -6340,8 +7053,9 @@ def shared_parity_fixture():
                     elif isinstance(content, dict):
                         with open(work / name, "wb") as f:
                             f.truncate(content["sparse"])
-                    else:
-                        (work / name).write_text(content, encoding="utf-8")
+                    else:                   # "<real-tmp>": the work folder's real path (the app's copies file)
+                        (work / name).write_text(content.replace("<real-tmp>", os.path.realpath(work)),
+                                                 encoding="utf-8")
                 for name, target in c["setup"]["links"].items():
                     os.symlink(work / target, work / name)
                 state = {"db": "g1"}
@@ -6357,6 +7071,9 @@ def shared_parity_fixture():
                         patch.object(owner_mcp, "CLIENT_FILE", home / ".founderizer" / "client"), \
                         patch.object(owner_mcp, "HUB_FILE", home / ".founderizer" / "hub"), \
                         patch.object(owner_mcp.time, "time", lambda: float(PARITY_NOW)), \
+                        patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", (str(work),)), \
+                        patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                        patch.object(owner_mcp, "VOLUMES_FOR_TESTS", dict([PARITY_DISK])), \
                         parity_programs(c["programs"], scratch, work) as commands:
                     text, bad = owner_mcp.call_tool(c["tool"], args)
                     called = commands() if commands else None
@@ -6414,7 +7131,7 @@ def shared_parity_fixture():
                      "choice of 0 or 1 the first request is the app's program's read of the state with its lists, "
                      "where owner_mcp.py reads the head. The Swift test OwnerParityTests replays it. Remake it "
                      "with: " + PARITY_REMAKE,
-            "now": PARITY_NOW, "cases": out}
+            "now": PARITY_NOW, "cases": out, "case_spelling": [list(pair) for pair in PARITY_CASE_FOLDS]}
 
 
 def parity_text():
@@ -6497,6 +7214,1740 @@ class CopyWithAccessKey(unittest.TestCase):
         self.assertEqual(str(refused.exception), owner_mcp.COPY_WITH_KEY)
         self.assertEqual((said, list(folder.iterdir())), ([], []))
 
+    def test_a_file_that_the_agent_names_is_replaced_only_when_it_holds_no_key(self):
+        """A copy from take_backup has no access key, and the owner's way back after a lost Mac reads the key from a
+        copy that the app keeps: so take_backup into a file that the agent names replaces only a file with no key, and
+        only while the name holds the file that it checked (Hub core's finding of 28 November 2026; the Door area's
+        read of 56ee74e3e). A bug here replaces the app's copy with the key (also one that comes to the name while the
+        copy comes), follows a link to its file, waits on a pipe, takes a file that does not read for one with no key,
+        or refuses to replace an empty file or a copy of the hub's own form. The check comes before the download, so a
+        refused path asks the hub for nothing."""
+        folder = pathlib.Path(tempfile.mkdtemp(prefix="named-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        body, said, asked = PARITY_COPY, [], []
+        place, outside = folder / "one.zip", folder / "outside.zip"
+        outside.write_bytes(_HUB)
+        during = {}                                     # what comes to the name while the copy comes
+
+        class Answer:
+            headers = {"X-Fleet-Backup-SHA256": hashlib.sha256(body).hexdigest()}
+
+        def get(path, what, into=None):
+            asked.append(path)
+            into.write(body)
+            if during:
+                during.pop("now")()
+            return Answer()
+        real_open = os.open
+
+        def unreadable(path, flags, *rest):             # mode 000, as root would read it all the same
+            if str(path) == str(place):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+            return real_open(path, flags, *rest)
+        kept = {"the access key": (PARITY_KEYED["a member of the access key"], owner_mcp.COPY_REPLACES),
+                "the app's copy with the key": (APP_KEYED, owner_mcp.COPY_REPLACES),
+                "a text file": (b"an old copy\n", owner_mcp.COPY_REPLACES),
+                "another zip": (PARITY_NOT_HUBS["bytes before the zip"], owner_mcp.COPY_REPLACES),
+                "a link to a hub's copy": ("link", owner_mcp.NOT_A_FILE),
+                "a file that does not read": (b"", f"{place} could not be read on this Mac: "
+                                                   f"{os.strerror(errno.EACCES)}, {owner_mcp.COPY_UNREAD}")}
+        with patch.object(owner_mcp, "get", get), \
+                patch.object(owner_mcp, "command", lambda *a, **k: said.append(a) or {"ok": True}):
+            for words, (old, refusal) in kept.items():
+                with self.subTest(words):
+                    if old == "link":
+                        place.symlink_to(outside)
+                    else:
+                        place.write_bytes(old)
+                    with patch.object(owner_mcp.os, "open", unreadable) if words.endswith("not read") else \
+                            contextlib.nullcontext(), self.assertRaises(owner_mcp.Refused) as refused:
+                        owner_mcp.take_backup({"path": str(place)})
+                    self.assertEqual(str(refused.exception), refusal)
+                    if old == "link":
+                        self.assertEqual((place.is_symlink(), outside.read_bytes()), (True, _HUB))
+                    else:
+                        self.assertEqual(place.read_bytes(), old)
+                    self.assertEqual((said, asked), ([], []))
+                    self.assertEqual(sorted(p.name for p in folder.iterdir()), ["one.zip", "outside.zip"])
+                    place.unlink()
+            # a pipe: refused, and the call does not wait for a writer (else the test opens one, and fails)
+            os.mkfifo(place)
+            pipe = []
+            check = threading.Thread(target=lambda: pipe.append(self.refusal(place)), daemon=True)
+            check.start()
+            check.join(10)
+            if check.is_alive():
+                os.close(os.open(place, os.O_WRONLY | os.O_NONBLOCK))
+                check.join(10)
+                self.fail("take_backup waited on a pipe")
+            self.assertEqual((pipe, said, asked), ([owner_mcp.NOT_A_FILE], [], []))
+            place.unlink()
+            # a file that comes to the name, or takes the place of the file checked, while the copy comes
+            app_copy = PARITY_KEYED["a member of the access key"]
+            changes = {"came": None, "took the place of an empty file": b"", "was written in place": b""}
+            for words, old in changes.items():
+                with self.subTest(words):
+                    if old is not None:
+                        place.write_bytes(old)
+                    during["now"] = (lambda: place.write_bytes(app_copy)) if words.endswith("in place") else \
+                        (lambda: ((folder / "app.zip").write_bytes(app_copy), os.replace(folder / "app.zip", place)))
+                    with self.assertRaises(owner_mcp.Refused) as refused:
+                        owner_mcp.take_backup({"path": str(place)})
+                    self.assertEqual((str(refused.exception), place.read_bytes(), said),
+                                     (owner_mcp.COPY_CHANGED, app_copy, []))
+                    self.assertEqual(sorted(p.name for p in folder.iterdir()), ["one.zip", "outside.zip"])
+                    place.unlink()
+            for words, old in {"an empty file": b"", "a copy of a hub's own form": _HUB}.items():
+                with self.subTest(words):
+                    place.write_bytes(old)
+                    self.assertEqual(owner_mcp.take_backup({"path": str(place)})["path"], str(place))
+                    self.assertEqual(place.read_bytes(), body)
+                    place.unlink()
+        self.assertEqual(len(said), 2)
+
+    def test_attach_file_keeps_a_key_on_this_mac(self):
+        """attach_file never sends a key to the hub: the app's copy with the fleet's access key (root on every server,
+        which no hub may hold), the key files by their names, a file in a folder where this Mac keeps keys, also
+        through a link, and a private key's armour in any file (the supervisor's order of 28 November 2026, after the
+        Vault area's read of 56ee74e3e: "send my latest backup to the DevOps agent" sent the keyed copy). A bug here
+        sends one of them (a Keychain's file, a .pfx or a .ppk, a PGP key, a host key of the system's folder, a file of
+        ~/.ssh behind a public key's name, a zip of the folder of copies), or keeps on this Mac an ordinary file, a
+        zip of them, a hub's copy with no key or a public key, also the one of ~/.ssh that the owner sends on purpose.
+        The folders of the home are here; the parity cases hold the names and the bytes to the app's program. A file of
+        the home's dot folders and of its Library, also through a link, is refused by the rule of places first, before
+        a byte of it is read (the Door area's SHOULD 3 on b4296c17f and SHOULD 5 on 998985ddf), and the rule of key
+        folders still holds it, as a second wall."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="attach-key-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, work, sent = scratch / "home", scratch / "work", []
+        for folder in (home / ".ssh", home / ".founderizer", home / "Library" / "Keychains", work):
+            folder.mkdir(parents=True)
+        system = scratch / "private" / "etc" / "ssh"       # the system's folder, by a link as macOS's /etc is
+        system.mkdir(parents=True)
+        (scratch / "etc").symlink_to(scratch / "private" / "etc")
+        files = {home / ".ssh" / "config": b"Host example\n", home / ".founderizer" / "client": b"a label\n",
+                 home / "Library" / "Keychains" / "notes.txt": b"x\n", work / "OWNER-ACCESS.KEY.": b"x\n",
+                 work / "login.Keychain-DB": b"x\n", work / "mine.P12": b"x\n", work / "login.keychain": b"x\n",
+                 work / "cert.PFX": b"x\n", work / "server.ppk": b"x\n",
+                 work / "putty.txt": b"PuTTY-User-Key-File-3: ssh-ed25519\n",
+                 work / "notes.txt": hidden_member()[46:], work / "secret.asc": PGP_KEY,
+                 work / "rsa.txt": b"-----BEGIN RSA PRIVATE KEY-----\nexample\n",
+                 work / "latest.zip": APP_KEYED, work / "deflated.zip": PARITY_KEYED["a member of the access key"],
+                 work / "copies.zip": ATTACH_ZIPS["a zip of the folder of copies with the app's keyed copy"],
+                 system / "ssh_host_ed25519_key": b"x\n", home / ".ssh" / "id_ed25519": b"x\n",
+                 home / ".ssh" / "armoured.pub": hidden_member()[46:]}
+        for place, body in files.items():
+            place.write_bytes(body)
+        (work / "ssh-config").symlink_to(home / ".ssh" / "config")
+        (work / "keys").symlink_to(home / ".ssh")
+        (work / "id.pub").symlink_to(home / ".ssh" / "id_ed25519")        # a public key's name, a private key's file
+        kept = [place for place in sorted(files) if home not in place.parents]
+        by_place = [place for place in sorted(files) if home in place.parents]
+        by_place += [work / "ssh-config", work / "keys" / "config", work / "id.pub"]
+        goes = {work / "plain.txt": b"my private key is elsewhere\n", work / "copy.zip": _HUB,
+                work / "public.pem": b"-----BEGIN PUBLIC KEY-----\nexample\n-----END PUBLIC KEY-----\n",
+                work / "notes.zip": ATTACH_ZIPS["a zip of ordinary files goes"]}
+        (home / ".ssh" / "id_ed25519.pub").write_bytes(b"ssh-ed25519 AAAA example\n")
+        for place, body in goes.items():
+            place.write_bytes(body)
+
+        def call(method, path, **_):
+            sent.append((method, path.split("?")[0]))
+            return owner_mcp.Answer(200, {"db": "g1"} if path == owner_mcp.STATE_HEAD else {"attachment": 1}, b"", {})
+        owner_mcp.GENERATION["db"] = None
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                patch.object(owner_mcp, "KEY_SYSTEM_FOLDERS", (str(scratch / "etc" / "ssh"),)), \
+                patch.object(owner_mcp, "call", call):
+            for place in kept:
+                with self.subTest(str(place.relative_to(scratch))), self.assertRaises(owner_mcp.Refused) as refused:
+                    owner_mcp.attach_file({"path": str(place)})
+                self.assertEqual(str(refused.exception), f"{place} {owner_mcp.KEY_STAYS}")
+            for place in by_place:
+                with self.subTest(str(place.relative_to(scratch))), self.assertRaises(owner_mcp.Refused) as refused:
+                    owner_mcp.attach_file({"path": str(place)})
+                self.assertEqual(str(refused.exception), f"{place} {owner_mcp.NO_READ_HERE}")
+                self.assertEqual(owner_mcp.holds_key(place, os.fsencode(os.path.realpath(place)), place.read_bytes()),
+                                 owner_mcp.HOLDS_KEY, str(place))
+            self.assertEqual(sent, [])
+            for place in goes:
+                with self.subTest(place.name):
+                    self.assertEqual(owner_mcp.attach_file({"path": str(place)})["path"], str(place))
+            # the public key of ~/.ssh holds no key, but it lies in a dot folder, where attach_file reads nothing (A26)
+            public = home / ".ssh" / "id_ed25519.pub"
+            with self.assertRaises(owner_mcp.Refused) as refused:
+                owner_mcp.attach_file({"path": str(public)})
+            self.assertEqual(str(refused.exception), f"{public} {owner_mcp.NO_READ_HERE}")
+            self.assertIsNone(owner_mcp.holds_key(public, os.fsencode(os.path.realpath(public)), public.read_bytes()))
+        owner_mcp.GENERATION["db"] = None
+        self.assertEqual(sent.count(("POST", "/ui/attachments")), len(goes))
+
+    def test_attach_file_keeps_a_service_accounts_key_in_json_on_this_mac(self):
+        """attach_file refuses a key of a Google service account as Google gives it, a JSON file in ~/Downloads whose
+        private key stands with "\\n" (a backslash and an n) after its armour's head, not a line's end (Vault, a
+        condition of the Door area's on a later route for keys). A bug here: an armour rule that needs a real line's
+        end after the head misses the JSON form, and the key goes to the hub."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="attach-json-key-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, sent = scratch / "home", []
+        (home / "Downloads").mkdir(parents=True)
+        place = home / "Downloads" / "example-project-123456.json"
+        place.write_bytes(SERVICE_ACCOUNT_JSON)
+        self.assertNotIn(b"KEY-----\n", SERVICE_ACCOUNT_JSON)
+
+        def call(method, path, **_):
+            sent.append((method, path.split("?")[0]))
+            return owner_mcp.Answer(200, {"db": "g1"} if path == owner_mcp.STATE_HEAD else {"attachment": 1}, b"", {})
+        owner_mcp.GENERATION["db"] = None
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()), \
+                patch.object(owner_mcp, "call", call), self.assertRaises(owner_mcp.Refused) as refused:
+            owner_mcp.attach_file({"path": str(place)})
+        owner_mcp.GENERATION["db"] = None
+        self.assertEqual((str(refused.exception), sent), (f"{place} {owner_mcp.KEY_STAYS}", []))
+
+    def test_attach_file_reads_only_the_owners_places(self):
+        """**attach_file reads a file only in ~/Downloads, ~/Desktop, ~/Documents, iCloud Drive's folder or an external
+        disk, with no name inside them that starts with a dot (also after a code point that the disk leaves out of a
+        name) and no Library of another home (after Users/<name>)**,
+        by the path as the agent gave it, then with its links resolved, and by the real path of the file that it
+        opened, before it reads a byte, and only a file with one name (the Door area's finding A26, the read side of
+        A24, its SHOULD 3, 4 and 5 and nit 4; the Vault area's nit b; the coordinator's BK12-S1). A bug here lets a
+        steered session with only the owner tools send ~/.ssh/founderizer_ed25519 (root on the hub and every server),
+        ~/.config/hcloud/cli.toml, a project's .env or ~/.founderizer's files to the hub, where send_message hands it to
+        an agent with a shell; or ~/.aws/credentials that is a link into ~/Documents, a hard link of it there, another
+        Mac's home copied into ~/Documents; or tells by its refusal that a file outside the places holds a key, how
+        large it is or that it is not there; or refuses the owner's own Library folder or a Unity project's."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="attach-places-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, sent = scratch / "home", []
+        files = {".ssh/founderizer_ed25519": b"x\n", ".founderizer/hub": b"http://100.64.0.9:8765\n",
+                 ".config/hcloud/cli.toml": b'token = "example"\n', "dev/project/notes.txt": b"notes\n",
+                 "Documents/.env": b"TOKEN=example\n", "Documents/a.pdf": b"%PDF-1.7\n",
+                 "Desktop/shot.png": b"\x89PNG\r\n", "Downloads/x.txt": b"hello\n",
+                 "Library/Mobile Documents/com~apple~CloudDocs/y.txt": b"hello\n",
+                 "Documents/aws.txt": b"[default]\naws_secret_access_key = example\n", ".aws/config": b"[default]\n",
+                 "Documents/old-mac/Users/u/Library/LaunchAgents/a.plist": b"<plist/>\n",
+                 "Documents/Library/x.txt": b"mine\n", "Documents/Game/Library/x.txt": b"a Unity project's\n",
+                 # Finder's copy of a home in ~/Documents/<name>: a Mac's Library, by its next name (the Door area's
+                 # MUST 2 on 998985ddf), also with ß for ss and a code point that HFS+ leaves out (its nits)
+                 "Documents/old-home/Library/Application Support/Firefox/Profiles/x/logins.json": b"{}\n",
+                 "Documents/old-home/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies":
+                     b"cook\n",
+                 "Documents/old-home/Library/Messages/chat.db": b"SQLite format 3\0",
+                 "Documents/Game/Library/PackageCache/x.txt": b"a Unity package\n",
+                 "Documents/Library/Books/a.epub": b"a book\n"}
+        for name, body in files.items():
+            (home / name).parent.mkdir(parents=True, exist_ok=True)
+            (home / name).write_bytes(body)
+        (home / "Documents" / "config").symlink_to(home / ".config" / "hcloud" / "cli.toml")
+        (home / ".aws" / "credentials").symlink_to(home / "Documents" / "aws.txt")     # refused by its own name
+        os.link(home / ".aws" / "config", home / "Documents" / "aws-config.txt")       # one file with two names
+        # links out of the places to a file past the limit and to a key of ~/.ssh: their refusal tells neither
+        with open(home / ".config" / "big.bin", "wb") as big:
+            big.truncate(owner_mcp.ATTACH_MAX + 1)
+        (home / "Documents" / "big.bin").symlink_to(home / ".config" / "big.bin")
+        (home / "Documents" / "id").symlink_to(home / ".ssh" / "founderizer_ed25519")
+        (home / "Documents" / "gone").symlink_to(home / ".config" / "gone.txt")        # a link to no file outside
+        refused = (".ssh/founderizer_ed25519", ".founderizer/hub", ".config/hcloud/cli.toml", "dev/project/notes.txt",
+                   "Documents/.env", "Documents/config", ".aws/credentials", "Documents/aws-config.txt",
+                   "Documents/old-mac/Users/u/Library/LaunchAgents/a.plist", "Documents/old-mac/USERS/u/LIBRARY/x.txt",
+                   "Documents/old-mac/U\u017fers/u/Library/x.txt", "Documents/big.bin", "Documents/id",
+                   "Documents/gone", "Documents/old-home/Library/Application Support/Firefox/Profiles/x/logins.json",
+                   "Documents/old-home/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+                   "Documents/old-home/Library/Messages/chat.db", "Documents/old-home/Library/Me\u00dfages/chat.db",
+                   "Documents/old-home/Library/Pref\u200cerences/com.example.plist", "Documents/\u200c.ssh/id_ed25519")
+
+        def call(method, path, **_):
+            sent.append((method, path.split("?")[0]))
+            return owner_mcp.Answer(200, {"db": "g1"} if path == owner_mcp.STATE_HEAD else {"attachment": 1}, b"", {})
+        owner_mcp.GENERATION["db"] = None
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()), \
+                patch.object(owner_mcp, "call", call):
+            for name in refused:
+                with self.subTest(name), self.assertRaises(owner_mcp.Refused) as said:
+                    owner_mcp.attach_file({"path": str(home / name)})
+                self.assertEqual(str(said.exception), f"{home / name} {owner_mcp.NO_READ_HERE}")
+            self.assertEqual(sent, [])
+            for name in ("Documents/a.pdf", "Desktop/shot.png", "Downloads/x.txt",
+                         "Library/Mobile Documents/com~apple~CloudDocs/y.txt", "Documents/Library/x.txt",
+                         "Documents/Game/Library/x.txt", "Documents/Game/Library/PackageCache/x.txt",
+                         "Documents/Library/Books/a.epub"):
+                with self.subTest(name):
+                    owner_mcp.attach_file({"path": str(home / name)})
+        owner_mcp.GENERATION["db"] = None
+        self.assertEqual(sent.count(("POST", "/ui/attachments")), 8)
+
+    def test_the_places_take_the_home_of_the_users_record_and_not_HOME(self):
+        """The places where the file tools read and write take the home of the user's record (pwd, as the program
+        inside the app takes OwnerChannel.userHome), not $HOME (the Door area's MUST 1). A bug here lets a process of
+        the agent's that sets HOME to a folder of its own, with a Documents folder in it, send or write a file in any
+        folder."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="home-record-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        fake, sent = scratch / "fake-home", []
+        (fake / "Documents").mkdir(parents=True)
+        (fake / "Documents" / "a.txt").write_bytes(b"hello\n")
+
+        def call(method, path, **_):
+            sent.append((method, path.split("?")[0]))
+            return owner_mcp.Answer(200, {"db": "g1"} if path == owner_mcp.STATE_HEAD else {"attachment": 1}, b"", {})
+        owner_mcp.GENERATION["db"] = None
+        with patch.dict(os.environ, {"HOME": str(fake)}), patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()), \
+                patch.object(owner_mcp, "HOME_FOR_TESTS", None), \
+                patch.object(owner_mcp, "call", call):
+            self.assertEqual(owner_mcp.user_home(), owner_mcp.pwd.getpwuid(os.getuid()).pw_dir)
+            for path in (str(fake / "Documents" / "a.txt"), "~/Documents/a.txt"):
+                with self.subTest(path=path), self.assertRaises(owner_mcp.Refused) as said:
+                    owner_mcp.attach_file({"path": path})
+                self.assertEqual(str(said.exception), f"{fake / 'Documents' / 'a.txt'} {owner_mcp.NO_READ_HERE}")
+            self.assertIsNotNone(owner_mcp.write_refused(fake / "Documents" / "b.txt"))
+        owner_mcp.GENERATION["db"] = None
+        self.assertEqual(sent, [])
+
+    def test_read_attachment_and_take_backup_write_no_file_where_the_owner_tools_keep_anchors(self):
+        """**read_attachment and take_backup write a file only in ~/Downloads, ~/Desktop, ~/Documents, iCloud Drive's
+        folder or on an external disk, with no name inside them that starts with a dot and no Library of another home
+        (after Users/<name>; on a disk, no Users or Backups.backupdb either)**, with the links of each part resolved
+        and in any case (also the letters that the disk folds to ASCII), refuse before the hub is asked, and leave no
+        executable bit on a file that they replace (the Door area's rulings of 28 November 2026, its SHOULD 5 and nit
+        3; the coordinator's BK12-S1). A bug here lets a text file from a chat or a stranger's hub write a made@ line
+        into ~/.founderizer/known_hosts (the auth key then goes to a stranger's server), a stranger's private key into
+        ~/.ssh, an owner key, a program in a folder of the PATH, a preference, a shell's start file or a program that
+        launchd starts, also in another Mac's home on a disk or in ~/Documents, or in a Time Machine copy; or it
+        refuses the owner's own Library folder in ~/Documents or a Unity project's."""
+        home = pathlib.Path(tempfile.mkdtemp(prefix="write-never-"))
+        self.addCleanup(shutil.rmtree, str(home), True)
+        for folder in (home / ".ssh", home / "Library" / "LaunchAgents", home / "Documents"):
+            folder.mkdir(parents=True)
+        (home / "Documents" / "keys").symlink_to(home / ".ssh")
+        asked, body = [], b"made@203.0.113.9 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEV4YW1wbGU\n"
+
+        def get(path, what, transfer=None, into=None):
+            asked.append(path)
+            return owner_mcp.Answer(200, None, body, {"X-Fleet-SHA256": hashlib.sha256(body).hexdigest()})
+        never = ("~/.ssh/authorized_keys", "~/.founderizer/known_hosts", "~/.founderizer/owner-keys/100.64.0.9_8765",
+                 "~/.zshrc", "~/Library/LaunchAgents/a.plist", "~/.SSH/id_ed25519", "~/library/launchagents/b.plist",
+                 "~/Documents/keys/id_ed25519", "~/.config", "~/Library/Preferences/com.example.plist",
+                 "~/Downloads/.hidden/a.txt", "~/Library/Mobile Documents/iCloud~com~example~app/a.txt",
+                 "~/notes/a.txt", f"{tempfile.gettempdir()}/a.txt", "~/Downloads/new/../a.txt",
+                 "~/Documents/old-mac/Users/u/Library/LaunchAgents/a.plist", "~/Desktop/a/users/u/LIBRARY/b.plist",
+                 # Mackup's settings in iCloud Drive, a Mac's Library by its next name (the Door area's MUST 2)
+                 "~/Library/Mobile Documents/com~apple~CloudDocs/Mackup/Library/Application Support/Code/User/a.json")
+        with patch.dict(os.environ, {"HOME": str(home)}), patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                patch.object(owner_mcp, "get", get), patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()):
+            for path in never:
+                for tool, args in (("read_attachment", {"attachment": 3, "path": path}), ("take_backup", {"path": path})):
+                    with self.subTest(tool=tool, path=path), self.assertRaises(owner_mcp.Refused) as refused:
+                        getattr(owner_mcp, tool)(args)
+                    self.assertEqual(str(refused.exception), f"{os.path.expanduser(path)} {owner_mcp.NO_WRITE_HERE}")
+            self.assertEqual(asked, [])
+            self.assertEqual(sorted(p.name for p in home.rglob("*") if p.is_file()), [])
+            for path in ("~/Documents/a.txt", "~/Downloads/b.txt", "~/Desktop/c.txt",
+                         "~/Library/Mobile Documents/com~apple~CloudDocs/d.txt", "~/Documents/Library/e.txt",
+                         "~/Documents/Game/Library/f.txt", "~/Documents/Game/Library/PackageCache/g.txt"):
+                self.assertEqual(owner_mcp.read_attachment({"attachment": 3, "path": path})["bytes"], len(body), path)
+            # a file that was a program there is no program after the write
+            tool = home / "Documents" / "run.sh"
+            tool.write_bytes(b"#!/bin/sh\n")
+            tool.chmod(0o755)
+            owner_mcp.read_attachment({"attachment": 3, "path": "~/Documents/run.sh"})
+            self.assertEqual((tool.read_bytes(), stat.S_IMODE(tool.stat().st_mode) & 0o111), (body, 0))
+        self.assertEqual((home / "Documents" / "a.txt").read_bytes(), body)
+        # a home on an external disk (Door's MUST 1): the /Volumes rule never takes a place inside the home
+        disk, share = "/Volumes/ExampleDisk", "/Volumes/ExampleShare"
+        # another Mac's disk, a Recovery volume and a share of the network (the Vault area's read of 058ab0406, S4): a
+        # system folder of a disk, a volume on the system's own device or on /Volumes's, and a disk that is no disk of
+        # this Mac (statfs: MNT_LOCAL off, or MNT_DONTBROWSE on) take no file
+        devices = {disk: 2, "/Volumes/SameAsSystem": 1, "/Volumes/SameAsVolumes": 3, share: 4}
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", f"{disk}/Users/u"), \
+                patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()), \
+                patch.object(owner_mcp, "device_of", lambda path: next(
+                    (n for d, n in devices.items() if str(path).startswith(d)), 3 if str(path) == "/Volumes" else 1)), \
+                patch.object(owner_mcp, "local_disk", lambda path: not str(path).startswith(share)):
+            for place, refused in ((f"{disk}/Users/u/Library/LaunchAgents/a.plist", True),
+                                   (f"{disk}/Users/u/bin/ssh", True), (f"{disk}/Users/u/Documents/a.txt", False),
+                                   (f"{disk}/Backups/a.zip", False), (f"{disk}/a.zip", False), (disk, False),
+                                   (f"{disk}/Users/bob/Library/LaunchAgents/x.plist", True),
+                                   (f"{disk}/Library/LaunchDaemons/x.plist", True), (f"{disk}/USR/local/bin/x", True),
+                                   (f"{disk}/private/etc/x", True), ("/Volumes/SameAsSystem/a.zip", True),
+                                   ("/Volumes/SameAsVolumes/a.zip", True), (f"{share}/Backups/a.zip", True),
+                                   # another Mac's home and a Time Machine copy deeper in the disk (the Door area's
+                                   # SHOULD 5), also in the letters that the disk folds to ASCII (its nit 3), and an
+                                   # ordinary deep folder and a Library of a project, which go (BK12-S1)
+                                   (f"{disk}/old-mac/Users/u/Documents/a.txt", True),
+                                   (f"{disk}/old-mac/U\u017fers/u/Documents/a.txt", True),
+                                   (f"{disk}/Users/u/Library/x", True),
+                                   (f"{disk}/Backups.backupdb/mac/2026-11-28-120000/Macintosh HD/a.txt", True),
+                                   (f"{disk}/Bac\u212aups.backupdb/mac/a.txt", True),
+                                   (f"{disk}/Game/Library/x", False), (f"{disk}/Backups/old-mac/notes/a.txt", False),
+                                   # the only ligature in a rule's name: st, in System (the Door area's SHOULD 6)
+                                   (f"{disk}/Sy\ufb06em/Library/x", True), (f"{disk}/Sy\ufb06em2/x", False)):
+                with self.subTest(place=place):
+                    self.assertEqual(owner_mcp.write_refused(place) is not None, refused)
+            # a home elsewhere on the disk, where no system folder's rule stands in for the home's (BK9-S1)
+            with patch.object(owner_mcp, "HOME_FOR_TESTS", f"{disk}/Homes/u"):
+                for place, refused in ((f"{disk}/Homes/u/Library/LaunchAgents/a.plist", True),
+                                       (f"{disk}/Homes/u/bin/ssh", True), (f"{disk}/Homes/u/Documents/a.txt", False),
+                                       (f"{disk}/Homes/x/a.zip", False)):
+                    with self.subTest(home="Homes", place=place):
+                        self.assertEqual(owner_mcp.write_refused(place) is not None, refused)
+
+    def test_the_homes_library_takes_no_file_whatever_the_roots_are(self):
+        """A real path inside ~/Library other than iCloud Drive's folder takes no file, also where ~/Desktop is a link
+        to the home, so that its resolved form, a root, holds ~/Library (the Door area's SHOULD 5 on 998985ddf). A bug
+        here writes a font that the system loads, or a file of a Library folder that no other rule names, through the
+        link."""
+        home = pathlib.Path(tempfile.mkdtemp(prefix="library-wall-"))
+        self.addCleanup(shutil.rmtree, str(home), True)
+        for folder in ("Library/Fonts", "Library/Mobile Documents/com~apple~CloudDocs"):
+            (home / folder).mkdir(parents=True)
+        (home / "Desktop").symlink_to(home)
+        body = b"x\n"
+
+        def get(path, what, transfer=None, into=None):
+            return owner_mcp.Answer(200, None, body, {"X-Fleet-SHA256": hashlib.sha256(body).hexdigest()})
+        with patch.dict(os.environ, {"HOME": str(home)}), patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                patch.object(owner_mcp, "get", get), patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()):
+            for path in ("~/Desktop/Library/Fonts/x.ttf", "~/Desktop/Library"):
+                with self.subTest(path=path), self.assertRaises(owner_mcp.Refused) as refused:
+                    owner_mcp.read_attachment({"attachment": 3, "path": path})
+                self.assertEqual(str(refused.exception), f"{os.path.expanduser(path)} {owner_mcp.NO_WRITE_HERE}")
+            self.assertEqual(list((home / "Library" / "Fonts").iterdir()), [])
+            cloud = "~/Desktop/Library/Mobile Documents/com~apple~CloudDocs/a.txt"     # iCloud Drive still goes
+            owner_mcp.read_attachment({"attachment": 3, "path": cloud})
+        self.assertEqual((home / "Library" / "Mobile Documents" / "com~apple~CloudDocs" / "a.txt").read_bytes(), body)
+
+    def test_the_file_tools_take_no_place_that_a_link_of_the_homes_settings_leads_to(self):
+        """attach_file, read_attachment and take_backup refuse a real path that a link of the home's own settings leads
+        to or lies in, with the link in the words: the home's dot entries (~/.config, ~/.zshrc, ~/.aws), the entries of
+        ~/.ssh and of ~/Library/LaunchAgents, by a file's path and by a folder's; and a folder of them that does not
+        list refuses each call (the Door area's MUST 1 on 998985ddf). A bug here judges only the names of the path, so
+        ~/Documents/dotfiles/git/config replaces git's config (core.fsmonitor runs code at the next git status), a new
+        file in fish's conf.d runs at the next shell, ~/.zshrc's target is replaced, and ~/Documents/aws/credentials or
+        the target of ~/.ssh/config goes to the hub."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="home-links-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, asked, sent, body = scratch / "home", [], [], b"x\n"
+        docs = home / "Documents"
+        for folder in ("dotfiles/git", "dotfiles/fish/conf.d", "aws", "agents", "other", home / ".ssh",
+                       home / "Library" / "LaunchAgents"):
+            (docs / folder).mkdir(parents=True)
+        for name in ("dotfiles/git/config", "zshrc", "aws/credentials", "ssh-config", "agents/com.example.plist",
+                     "notes.txt"):
+            (docs / name).write_bytes(b"[core]\n")
+        for link, target in ((".config", "dotfiles"), (".zshrc", "zshrc"), (".aws", "aws"),
+                             (".ssh/config", "ssh-config"), ("Library/LaunchAgents/com.example.plist",
+                                                             "agents/com.example.plist")):
+            (home / link).symlink_to(docs / target)
+
+        def get(path, what, transfer=None, into=None):
+            asked.append(path)
+            return owner_mcp.Answer(200, None, body, {"X-Fleet-SHA256": hashlib.sha256(body).hexdigest()})
+
+        def call(method, path, **_):
+            sent.append((method, path.split("?")[0]))
+            return owner_mcp.Answer(200, {"db": "g1"} if path == owner_mcp.STATE_HEAD else {"attachment": 1}, b"", {})
+        refused = {("read_attachment", "~/Documents/dotfiles/git/config"): "~/.config",
+                   ("read_attachment", "~/Documents/dotfiles/fish/conf.d"): "~/.config",
+                   ("take_backup", "~/Documents/zshrc"): "~/.zshrc",
+                   ("take_backup", "~/Documents/agents/com.example.plist"): "~/Library/LaunchAgents/com.example.plist",
+                   ("attach_file", "~/Documents/aws/credentials"): "~/.aws",
+                   ("attach_file", "~/Documents/ssh-config"): "~/.ssh/config"}
+        owner_mcp.GENERATION["db"] = None
+        with patch.dict(os.environ, {"HOME": str(home)}), patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()), patch.object(owner_mcp, "get", get), \
+                patch.object(owner_mcp, "call", call):
+            for (tool, path), link in refused.items():
+                args = {"path": path, "attachment": 3} if tool == "read_attachment" else {"path": path}
+                with self.subTest(tool=tool, path=path), self.assertRaises(owner_mcp.Refused) as said:
+                    getattr(owner_mcp, tool)(args)
+                self.assertEqual(str(said.exception),
+                                 f"{os.path.expanduser(path)} {owner_mcp.LINK_LEADS.format(link=link)}")
+            self.assertEqual((asked, sent), ([], []))
+            self.assertEqual(sorted(p.name for p in (docs / "dotfiles" / "fish" / "conf.d").iterdir()), [])
+            self.assertEqual((docs / "dotfiles" / "git" / "config").read_bytes(), b"[core]\n")
+            owner_mcp.read_attachment({"attachment": 3, "path": "~/Documents/other/a.txt"})
+            owner_mcp.attach_file({"path": "~/Documents/notes.txt"})
+            # a folder of them that does not list: each call is refused, with the folder in the words
+            (home / ".ssh").chmod(0)
+            self.addCleanup((home / ".ssh").chmod, 0o700)
+            with self.assertRaises(owner_mcp.Refused) as said:
+                owner_mcp.attach_file({"path": "~/Documents/notes.txt"})
+            self.assertEqual(str(said.exception),
+                             f"{docs / 'notes.txt'} {owner_mcp.LINKS_UNREAD.format(folder='~/.ssh')}")
+        owner_mcp.GENERATION["db"] = None
+        self.assertEqual(sent.count(("POST", "/ui/attachments")), 1)
+
+    def test_read_attachment_and_take_backup_take_no_dot_folder_that_links_into_a_place(self):
+        """read_attachment and take_backup judge the path as the agent gave it before they follow a link, as
+        attach_file does (the Door area's MUST 1 on b4296c17f, which the coordinator's validator saw write a key line
+        into ~/.ssh/authorized_keys): ~/.ssh, ~/.founderizer, ~/Library/LaunchAgents and ~/.config that are links into
+        ~/Documents take no file, by a file's path or by a folder's, while ~/Documents/a.txt still goes where
+        ~/Documents is itself a link into iCloud Drive (Desktop and Documents in iCloud). A bug here checks only the
+        real path, so the hub's file replaces SSH's keys, the owner tools' known hosts, a program that launchd starts or
+        git's config (core.fsmonitor runs code at the next git status)."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="write-by-name-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, asked, body = scratch / "home", [], b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEV4YW1wbGU stranger\n"
+        cloud = home / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
+        for folder in ("ssh", "founderizer", "agents", "dotfiles/git"):
+            (cloud / "Documents" / folder).mkdir(parents=True)
+        (home / "Documents").symlink_to(cloud / "Documents")            # Desktop and Documents in iCloud
+        for name, target in ((".ssh", "ssh"), (".founderizer", "founderizer"), ("Library/LaunchAgents", "agents"),
+                             (".config", "dotfiles")):
+            (home / name).symlink_to(home / "Documents" / target)
+
+        def get(path, what, transfer=None, into=None):
+            asked.append(path)
+            return owner_mcp.Answer(200, None, body, {"X-Fleet-SHA256": hashlib.sha256(body).hexdigest()})
+        never = ("~/.ssh/authorized_keys", "~/.ssh", "~/.founderizer/known_hosts", "~/.founderizer",
+                 "~/Library/LaunchAgents/com.example.plist", "~/Library/LaunchAgents", "~/.config/git/config",
+                 "~/.config/fish/conf.d/x.fish")
+        with patch.dict(os.environ, {"HOME": str(home)}), patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                patch.object(owner_mcp, "get", get), patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()):
+            for path in never:
+                for tool, args in (("read_attachment", {"attachment": 3, "path": path}),
+                                   ("take_backup", {"path": path})):
+                    with self.subTest(tool=tool, path=path), self.assertRaises(owner_mcp.Refused) as refused:
+                        getattr(owner_mcp, tool)(args)
+                    self.assertEqual(str(refused.exception), f"{os.path.expanduser(path)} {owner_mcp.NO_WRITE_HERE}")
+            self.assertEqual((asked, sorted(p.name for p in cloud.rglob("*") if p.is_file())), ([], []))
+            self.assertEqual(owner_mcp.read_attachment({"attachment": 3, "path": "~/Documents/a.txt"})["bytes"],
+                             len(body))
+        self.assertEqual((cloud / "Documents" / "a.txt").read_bytes(), body)
+
+    def test_read_attachment_and_take_backup_write_nothing_in_the_folder_of_the_apps_copies(self):
+        """read_attachment and take_backup write no file in the folder where the Founderizer app keeps its copies of
+        this fleet, which the app names in ~/Library/Application Support/Founderizer/copies-folder (the coordinator's
+        word of 28 November 2026): not by its path, in another case, through a link, as the folder itself, by a path of
+        that file that goes through a link (by what the folder is), nor on a disk that is not plugged in (by its path),
+        and the hub is not asked; the check of the open folder refuses it too; that file itself takes no write; a file
+        there that this tool cannot take refuses each write; with none, the writes go; and a folder of copies on
+        another disk is not read for a write elsewhere. A bug here lets the hub's file take the place of one of the
+        app's copies with the fleet's access key, or lets a link, a folder or a broken line there open the writes."""
+        scratch = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix="write-copies-")))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, work, asked, body = scratch / "home", scratch / "work", [], b"a file\n"
+        copies, note = work / "copies", home / owner_mcp.COPIES_FILE
+        copies.mkdir(parents=True)
+        note.parent.mkdir(parents=True)
+        (work / "to-copies").symlink_to(copies)
+
+        def get(path, what, transfer=None, into=None):
+            asked.append(path)
+            return owner_mcp.Answer(200, None, body, {"X-Fleet-SHA256": hashlib.sha256(body).hexdigest()})
+
+        def said(tool, path):
+            try:
+                getattr(owner_mcp, tool)({"attachment": 3, "path": str(path)} if tool == "read_attachment" else
+                                         {"path": str(path)})
+            except owner_mcp.Refused as refused:
+                return str(refused)
+            return None
+        tools = ("read_attachment", "take_backup")
+        with patch.dict(os.environ, {"HOME": str(home)}), patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                patch.object(owner_mcp, "get", get), patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", (str(work),)):
+            # no file of the app's: no folder is kept free, and both tools write there or ask the hub
+            self.assertIsNone(said("read_attachment", copies / "a.txt"))
+            said("take_backup", copies / "c.zip")
+            self.assertEqual(asked, ["/ui/attachments/3", "/ui/backup"])
+            (copies / "a.txt").unlink()
+            asked.clear()
+            inside = [copies / "b.txt", pathlib.Path(str(copies).upper()) / "B.TXT", work / "to-copies" / "b.txt",
+                      copies, work / "copies" / "new" / "b.txt"]
+            for line, places in ((str(copies), inside), (str(work / "to-copies"), [copies / "b.txt", copies]),
+                                 (str(work / "gone" / "copies"), [work / "gone" / "copies" / "b.txt"])):
+                note.write_text(line + "\n")
+                for tool in tools:
+                    for place in places:
+                        with self.subTest(line=line, tool=tool, place=place):
+                            self.assertEqual(said(tool, place), f"{place} {owner_mcp.COPIES_INSIDE}")
+            if sys.platform == "darwin":              # a disk of the Mac keeps no case: Ó is ó, by what the folder is
+                (work / "Cópias").mkdir()
+                note.write_text(str(work / "Cópias") + "\n")
+                place = work / "CÓPIAS" / "b.txt"
+                self.assertEqual(said("read_attachment", place), f"{place} {owner_mcp.COPIES_INSIDE}")
+            note.write_text(str(copies) + "\n")
+            with self.assertRaises(owner_mcp.Refused) as refused:     # the write's own check of the open folder
+                owner_mcp.write_here(work / "to-copies" / "b.txt", body)
+            self.assertEqual(str(refused.exception), f"{work / 'to-copies' / 'b.txt'} {owner_mcp.COPIES_INSIDE}")
+            self.assertEqual((asked, sorted(p.name for p in copies.rglob("*"))), ([], []))
+            for tool in tools:                        # the app's file itself, behind the wall of ~/Library
+                self.assertEqual(said(tool, "~/" + owner_mcp.COPIES_FILE), f"{note} {owner_mcp.NO_WRITE_HERE}")
+            self.assertEqual(note.read_text(), str(copies) + "\n")
+            self.assertIsNone(said("read_attachment", work / "a.txt"))
+            # a file there that this tool cannot take refuses each write, also one outside the folder
+            broken = {"a link": owner_mcp.COPIES_LINK, "a folder": owner_mcp.COPIES_NOT_FILE,
+                      "a FIFO": owner_mcp.COPIES_NOT_FILE, "large": owner_mcp.COPIES_LARGE}
+            lines = (b"copies\n", b"/a\n/b\n", b"/a", b"/a\0b\n", b"/\xff\n", b"\n", b"//\n\n")
+            for kind in list(broken) + list(lines):
+                note.unlink() if note.is_symlink() or note.is_file() or note.is_fifo() else note.rmdir()
+                if kind == "a link":
+                    (work / "line").write_text(str(copies) + "\n")
+                    note.symlink_to(work / "line")
+                elif kind == "a folder":
+                    note.mkdir()
+                elif kind == "a FIFO":
+                    os.mkfifo(note)
+                elif kind == "large":
+                    note.write_bytes(b"/" + b"a" * owner_mcp.COPIES_FILE_MOST + b"\n")
+                else:
+                    note.write_bytes(kind)
+                why = broken.get(kind, owner_mcp.COPIES_NOT_PATH)
+                for tool in tools:
+                    with self.subTest(kind=kind, tool=tool):
+                        self.assertEqual(said(tool, work / "a.txt"),
+                                         f"{work / 'a.txt'} {owner_mcp.COPIES_UNREAD.format(why=why)}")
+            note.unlink()
+            note.write_text(str(copies) + "\n")
+            with self.assertRaises(owner_mcp.Refused) as refused:
+                owner_mcp.copies_folder("x", user=os.getuid() + 1)
+            self.assertEqual(str(refused.exception),
+                             f"x {owner_mcp.COPIES_UNREAD.format(why=owner_mcp.COPIES_NOT_OWN)}")
+            self.assertEqual(asked, ["/ui/attachments/3"])
+            # a folder of copies on another disk is not read for a write on this Mac's own disk
+            note.write_text("/Volumes/ExampleDisk/Copies\n")
+            seen, real_identity = [], owner_mcp.identity
+            with patch.object(owner_mcp, "identity", lambda path: seen.append(path) or real_identity(path)):
+                self.assertIsNone(owner_mcp.copies_refused("x", os.fsencode(work / "b.txt")))
+                self.assertEqual(owner_mcp.copies_refused("x", b"/Volumes/exampledisk/copies/b.txt"),
+                                 f"x {owner_mcp.COPIES_INSIDE}")
+            self.assertEqual(seen, [])
+
+    def test_the_file_tools_leave_no_descriptor_open(self):
+        """A walk of the home's links, a refused write, a write that goes, a refused read and a refused copy leave as
+        many descriptors open as before (the coordinator's read of round 18's ship run). A bug here leaks a folder's or
+        a file's descriptor on a path that raises or returns early, so that after enough calls the process opens no
+        file, starts no program and makes no request. 40 rounds against a margin of 20 find one descriptor a round."""
+        scratch = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix="descriptors-")))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, body = scratch / "home", b"a file\n"
+        for folder in ("Documents/dotfiles/git", "Documents/plain", ".ssh"):
+            (home / folder).mkdir(parents=True)
+        (home / ".config").symlink_to(home / "Documents" / "dotfiles")
+        (home / "Documents" / "plain" / "a.txt").write_bytes(body)
+        os.mkfifo(home / "Documents" / "pipe")
+
+        def get(path, what, transfer=None, into=None):
+            return owner_mcp.Answer(200, None, body, {"X-Fleet-SHA256": hashlib.sha256(body).hexdigest()})
+
+        def one_round():
+            owner_mcp.home_links(home / "Documents" / "x.txt")
+            for tool, args in (("read_attachment", {"attachment": 3, "path": str(home / ".ssh" / "authorized_keys")}),
+                               ("read_attachment", {"attachment": 3,
+                                                    "path": str(home / "Documents" / "dotfiles" / "git" / "config")}),
+                               ("read_attachment", {"attachment": 3, "path": str(home / "Documents" / "pipe")}),
+                               ("attach_file", {"path": str(home / "Documents" / "dotfiles" / "git" / "x")}),
+                               ("attach_file", {"path": str(home / "Documents" / "pipe")}),
+                               ("take_backup", {"path": str(home / "Documents" / "c.zip")})):
+                with contextlib.suppress(owner_mcp.Refused):
+                    getattr(owner_mcp, tool)(args)
+            owner_mcp.read_attachment({"attachment": 3, "path": str(home / "Documents" / "plain" / "b.txt")})
+        with patch.dict(os.environ, {"HOME": str(home)}), patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                patch.object(owner_mcp, "get", get), patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()):
+            one_round()
+            before = len(os.listdir("/dev/fd"))
+            for _ in range(40):
+                one_round()
+            self.assertLess(len(os.listdir("/dev/fd")) - before, 20)
+
+    def test_attach_file_judges_the_file_that_it_opened(self):
+        """attach_file judges the place and the name of the file that it opened and reads, from that open file (the
+        Door area's read of f5f7928e6): a link that names an ordinary file at the checks of the path, a key of ~/.ssh
+        at the open, and the ordinary file again just after it, sends nothing. A bug here judges the path again after
+        the open (its real path), so the key's bytes go to the hub under the place of the other file."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="attach-opened-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, work, sent = scratch / "home", scratch / "work", []
+        (home / ".ssh").mkdir(parents=True)
+        work.mkdir()
+        (home / ".ssh" / "config").write_bytes(b"Host example\n")
+        (work / "plain.txt").write_bytes(b"an ordinary file\n")
+        link = work / "mine.txt"
+        link.symlink_to(work / "plain.txt")
+        real_open = os.open
+
+        def opened(path, flags, *rest):                 # the link names the key for the open alone
+            if str(path) == str(link):
+                link.unlink()
+                link.symlink_to(home / ".ssh" / "config")
+            handle = real_open(path, flags, *rest)
+            if str(path) == str(link):
+                link.unlink()
+                link.symlink_to(work / "plain.txt")
+            return handle
+
+        def call(method, path, **_):
+            sent.append((method, path.split("?")[0]))
+            return owner_mcp.Answer(200, {"db": "g1"} if path == owner_mcp.STATE_HEAD else {"attachment": 1}, b"", {})
+        owner_mcp.GENERATION["db"] = None
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                patch.object(owner_mcp, "call", call), patch.object(owner_mcp.os, "open", opened), \
+                self.assertRaises(owner_mcp.Refused) as refused:
+            owner_mcp.attach_file({"path": str(link)})
+        owner_mcp.GENERATION["db"] = None
+        # the open file lies in a dot folder of the home: the rule of places refuses it, before its bytes are read
+        self.assertEqual((str(refused.exception), sent), (f"{link} {owner_mcp.NO_READ_HERE}", []))
+        self.assertEqual(os.readlink(link), str(work / "plain.txt"))
+
+    @contextlib.contextmanager
+    def file_tools(self, home, body=b"x\n"):
+        """The file tools on the places of `home` alone, with a stand-in hub that serves `body` and takes attach_file's
+        upload: the list of the hub's calls."""
+        sent = []
+
+        def get(path, what, transfer=None, into=None):
+            sent.append(("GET", path))
+            return owner_mcp.Answer(200, None, body, {"X-Fleet-SHA256": hashlib.sha256(body).hexdigest()})
+
+        def call(method, path, **_):
+            sent.append((method, path.split("?")[0]))
+            return owner_mcp.Answer(200, {"db": "g1"} if path == owner_mcp.STATE_HEAD else {"attachment": 1}, b"", {})
+        owner_mcp.GENERATION["db"] = None
+        try:
+            with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                    patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()), patch.object(owner_mcp, "get", get), \
+                    patch.object(owner_mcp, "call", call):
+                yield sent
+        finally:
+            owner_mcp.GENERATION["db"] = None
+
+    @staticmethod
+    def said(tool, place):
+        """The words of the refusal of the file tool `tool` for `place`, or None when it went."""
+        args = {"path": str(place), "attachment": 3} if tool == "read_attachment" else {"path": str(place)}
+        try:
+            getattr(owner_mcp, tool)(args)
+        except owner_mcp.Refused as refused:
+            return str(refused)
+        return None
+
+    def test_a_folder_of_a_place_is_a_macs_library_by_what_it_holds(self):
+        """attach_file, read_attachment and take_backup take no file below a folder of a place that is a Mac's Library
+        by what it holds right under it, whatever the next name of the path (the coordinator's BK14-M1, the Door area's
+        MUST B on e78102e7c): a name that starts with Library ("Library 2", "Library (old)") with Preferences or
+        Application Support in it, both of those under any name, or four of a Library's own children with Preferences or
+        Application Support among them (the Door area's SHOULD 5 on round 15 and its answer on round 16); a folder that
+        does not list counts as one. A store of a Library is one wherever it is: an iOS backup (Manifest.db with
+        Status.plist), Messages (chat.db with Attachments), Mail's V<n> with MailData (its SHOULD 1), Hugging Face's
+        token beside its hub, or stored_tokens (its nit on round 16). A project's Sources/Preferences beside
+        Sources/Accounts, or with Accounts, Messages and Mail, or with Accounts, Messages and Preferences, a Unity
+        project's Library and a folder of books named Library go. A bug here sends Thunderbird's logins.json or WebKit's
+        data from a copy of a home in ~/Documents, whose next name after Library is none of the twelve, or writes the
+        hub's file there."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="library-form-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, body = scratch / "home", b"x\n"
+        docs = home / "Documents"
+        for name in ("old-home/Library/Thunderbird/Profiles/x/logins.json", "old-home/Library/WebKit/x/data.db",
+                     "old-home/Library/Preferences/com.example.plist", "Library 2/Firefox/places.sqlite",
+                     "Library 2/Application Support/keep", "Library (old)/Thunderbird/x.db",
+                     "Library (old)/Preferences/keep", "settings-copy/Thunderbird/x.db",
+                     "settings-copy/Preferences/keep", "settings-copy/Application Support/keep", "stuff/notes.txt",
+                     "stuff/Cookies/keep", "stuff/Safari/keep", "stuff/Mail/keep", "stuff/Preferences/keep",
+                     "Proj2/Sources/Accounts/a", "Proj2/Sources/Messages/b", "Proj2/Sources/Preferences/c",
+                     "Proj/Sources/Accounts/a",
+                     "Proj/Sources/Messages/b", "Proj/Sources/Mail/c", "phone/x/Manifest.db", "phone/x/Status.plist",
+                     "chats/chat.db", "chats/Attachments/a.jpg", "mail-copy/V10/MailData/x", "hf/token",
+                     "hf/hub/keep", "hf2/stored_tokens",
+                     "App/Sources/Preferences/View.swift",
+                     "App/Sources/Accounts/Login.swift", "Game/Library/ScriptAssemblies/Game.dll",
+                     "Game/Library/PackageCache/keep", "Library/Books/a.epub", "shut/Library/x.txt"):
+            (docs / name).parent.mkdir(parents=True, exist_ok=True)
+            (docs / name).write_bytes(body)
+        (docs / "shut").chmod(0)                        # a folder that does not list (this runs as no root)
+        self.addCleanup((docs / "shut").chmod, 0o700)
+        with self.file_tools(home, body) as sent:
+            for name in ("old-home/Library/Thunderbird/Profiles/x/logins.json", "old-home/Library/WebKit/x/data.db",
+                         "Library 2/Firefox/places.sqlite", "Library (old)/Thunderbird/x.db",
+                         "settings-copy/Thunderbird/x.db", "stuff/notes.txt", "shut/Library/x.txt",
+                         "phone/x/Manifest.db", "chats/chat.db", "mail-copy/V10/MailData/x", "hf/token",
+                         "hf2/stored_tokens"):
+                with self.subTest(name):
+                    self.assertEqual(self.said("attach_file", docs / name), f"{docs / name} {owner_mcp.NO_READ_HERE}")
+            for tool, name in (("read_attachment", "old-home/Library/WebKit/x/new.db"),
+                               ("take_backup", "settings-copy/copy.zip")):
+                with self.subTest(name):
+                    self.assertEqual(self.said(tool, docs / name), f"{docs / name} {owner_mcp.NO_WRITE_HERE}")
+            self.assertEqual(sent, [])
+            for name in ("App/Sources/Preferences/View.swift", "Game/Library/ScriptAssemblies/Game.dll",
+                         "Library/Books/a.epub", "Proj/Sources/Accounts/a", "Proj2/Sources/Accounts/a"):
+                with self.subTest(name):
+                    self.assertIsNone(self.said("attach_file", docs / name))
+            self.assertIsNone(self.said("read_attachment", docs / "App" / "Sources" / "Accounts" / "x.txt"))
+        self.assertEqual(sent.count(("POST", "/ui/attachments")), 5)
+        self.assertEqual((docs / "App" / "Sources" / "Accounts" / "x.txt").read_bytes(), body)
+
+    def test_the_links_of_the_homes_settings_are_found_by_a_walk(self):
+        """The file tools find the links of the home's settings by a walk of lstat alone (the Door area's MUST A and C
+        on e78102e7c, and Vault's read of rounds 13 and 14): each dot folder of the home to two levels (rcm's and
+        dotbot's ~/.config/nvim/init.lua, fish's conf.d, ~/.aws/credentials in a real ~/.aws), ~/Library to four
+        (VS Code's Code/User, Sublime Text's Packages/User), a folder that the walk lists as a link itself
+        (~/Library/LaunchAgents), Messages, and MobileSync's Backup by a direct lstat in a folder that does not list.
+        Each refuses a real path in its target, by the target's own path, with the link in the words; a deeper folder
+        that does not list is passed. A bug here reads only the first level, so the hub's file lands in a folder that
+        launchd, fish, VS Code or Sublime Text reads as settings, or an iPhone's backup, Messages' chats or AWS's keys
+        go to the hub."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="link-walk-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, body = scratch / "home", b"x\n"
+        docs, support = home / "Documents", home / "Library" / "Application Support"
+        cloud = home / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
+        for folder in (docs / "agents", docs / "iphone-backup", docs / "messages",
+                       docs / "dotfiles" / "fish" / "conf.d", docs / "dotfiles" / "nvim", docs / "secrets",
+                       docs / "other", cloud / "vscode", cloud / "Sublime" / "User", support / "MobileSync",
+                       support / "Code",
+                       support / "Sublime Text" / "Packages", home / ".aws", home / ".config" / "fish",
+                       home / ".config" / "nvim"):
+            folder.mkdir(parents=True, exist_ok=True)
+        for name in ("iphone-backup/Manifest.db", "messages/chat.db", "dotfiles/nvim/init.lua", "secrets/aws",
+                     "notes.txt"):
+            (docs / name).write_bytes(body)
+        (home / ".aws" / "config").write_bytes(b"[default]\n")
+        for link, target in ((home / "Library" / "LaunchAgents", docs / "agents"),
+                             (support / "MobileSync" / "Backup", docs / "iphone-backup"),
+                             (home / "Library" / "Messages", docs / "messages"),
+                             (support / "Code" / "User", cloud / "vscode"),
+                             (support / "Sublime Text" / "Packages" / "User", cloud / "Sublime" / "User"),
+                             (home / ".config" / "fish" / "conf.d", docs / "dotfiles" / "fish" / "conf.d"),
+                             (home / ".config" / "nvim" / "init.lua", docs / "dotfiles" / "nvim" / "init.lua"),
+                             (home / ".aws" / "credentials", docs / "secrets" / "aws")):
+            link.symlink_to(target)
+        (support / "MobileSync").chmod(0o100)          # lstat of an entry goes, a list does not (this runs as no root)
+        self.addCleanup((support / "MobileSync").chmod, 0o700)
+        refused = {("read_attachment", docs / "agents" / "com.example.x.plist"): "~/Library/LaunchAgents",
+                   ("read_attachment", cloud / "vscode" / "settings.json"): "~/Library/Application Support/Code/User",
+                   ("read_attachment", cloud / "Sublime" / "User" / "Preferences.sublime-settings"):
+                       "~/Library/Application Support/Sublime Text/Packages/User",
+                   ("read_attachment", docs / "dotfiles" / "fish" / "conf.d" / "x.fish"): "~/.config/fish/conf.d",
+                   ("attach_file", docs / "iphone-backup" / "Manifest.db"):
+                       "~/Library/Application Support/MobileSync/Backup",
+                   ("attach_file", docs / "messages" / "chat.db"): "~/Library/Messages",
+                   ("attach_file", docs / "dotfiles" / "nvim" / "init.lua"): "~/.config/nvim/init.lua",
+                   ("attach_file", docs / "secrets" / "aws"): "~/.aws/credentials"}
+        with self.file_tools(home, body) as sent:
+            for (tool, place), link in refused.items():
+                with self.subTest(place=str(place)):
+                    self.assertEqual(self.said(tool, place), f"{place} {owner_mcp.LINK_LEADS.format(link=link)}")
+            self.assertEqual(sent, [])
+            self.assertIsNone(self.said("read_attachment", docs / "other" / "a.txt"))
+            self.assertIsNone(self.said("attach_file", docs / "notes.txt"))
+        self.assertEqual(sent.count(("POST", "/ui/attachments")), 1)
+        self.assertEqual([list(folder.iterdir()) for folder in (docs / "agents", cloud / "vscode")], [[], []])
+
+    def test_only_icloud_and_a_cloud_folder_make_a_link_to_a_whole_place_no_link(self):
+        """A link to a whole place of the owner's counts as no link of the home's settings only where iCloud's Desktop
+        and Documents or a cloud provider's backup of folders makes it: ~/Desktop and ~/Documents of the home itself,
+        into iCloud Drive or into ~/Library/CloudStorage, which the walk does not read, so a file of ~/Documents goes;
+        and a system daemon's container, whose Desktop and Downloads links the walk does not reach (read by its entries
+        only). Each other link to a whole place still counts, and no walked link needs an exception (the Door area's
+        ruling and the coordinator's on round 15): ~/.config (and ~/.ssh) that leads to all of ~/Documents makes
+        ~/Documents take and send no file through these tools, as ~/.gnupg to ~/Documents, ~/.config to iCloud Drive's
+        root and ~/Library/LaunchAgents to ~/Desktop do (Vault's V3). A bug here takes such a target for the owner's
+        own place, so the hub's file replaces git's config in ~/Documents/git/config, fish's start file or SSH's
+        authorized_keys, or gh's token goes to the hub, or a plist that launchd runs lands in ~/Desktop; or it refuses
+        every file of a Mac whose ~/Documents iCloud or OneDrive keeps, or every file of ~/Desktop and ~/Downloads of
+        a Mac with daemons' containers."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="link-to-a-place-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        for name, cloud in (("icloud", "Library/Mobile Documents/com~apple~CloudDocs"),
+                            ("onedrive", "Library/CloudStorage/OneDrive-Example")):
+            home = scratch / name
+            for folder in ("Desktop", "Documents"):
+                (home / cloud / folder).mkdir(parents=True)
+                (home / folder).symlink_to(home / cloud / folder)
+            daemon = home / "Library" / "Daemon Containers" / "0A1B2C3D" / "Data"
+            (home / "Downloads").mkdir()
+            daemon.mkdir(parents=True)
+            for folder in ("Desktop", "Downloads"):
+                (daemon / folder).symlink_to(home / folder)
+            with self.subTest(name), self.file_tools(home) as sent:
+                self.assertEqual(owner_mcp.home_links(home / "Documents" / "a.txt"), [])
+                for folder in ("Documents", "Desktop", "Downloads"):
+                    self.assertIsNone(self.said("read_attachment", home / folder / "a.txt"))
+                self.assertIsNone(self.said("attach_file", home / "Documents" / "a.txt"))
+            self.assertEqual(sent.count(("POST", "/ui/attachments")), 1)
+            self.assertEqual((home / cloud / "Documents" / "a.txt").read_bytes(), b"x\n")
+        # each other link to a whole place counts: ~/.config and ~/.ssh to all of ~/Documents (git's config, fish's
+        # start file, SSH's authorized_keys, gh's token: the coordinator's probe), ~/.gnupg to ~/Documents, ~/.config
+        # to iCloud Drive's root, ~/Library/LaunchAgents to ~/Desktop (Vault's V3)
+        cloud = "Library/Mobile Documents/com~apple~CloudDocs"
+        for name, links, refused in (
+                ("config", {".config": "Documents", ".ssh": "Documents"},
+                 [("read_attachment", "Documents/git/config", "~/.config"),
+                  ("attach_file", "Documents/git/config", "~/.config"),
+                  ("read_attachment", "Documents/fish/config.fish", "~/.config"),
+                  ("read_attachment", "Documents/authorized_keys", "~/.config"),
+                  ("attach_file", "Documents/gh/hosts.yml", "~/.config")]),
+                ("gnupg", {".gnupg": "Documents"}, [("read_attachment", "Documents/gpg.conf", "~/.gnupg")]),
+                ("icloud-config", {".config": cloud}, [("read_attachment", cloud + "/git/config", "~/.config")]),
+                ("agents", {"Library/LaunchAgents": "Desktop"},
+                 [("read_attachment", "Desktop/com.example.x.plist", "~/Library/LaunchAgents")])):
+            home = scratch / name
+            for folder in ("Documents/git", "Documents/gh", "Desktop", cloud + "/git", "Library"):
+                (home / folder).mkdir(parents=True, exist_ok=True)
+            for file in ("Documents/git/config", "Documents/gh/hosts.yml"):
+                (home / file).write_bytes(b"[core]\n" if file.endswith("config") else b"oauth_token: gho_example\n")
+            for link, target in links.items():
+                (home / link).symlink_to(home / target)
+            with self.file_tools(home) as sent:
+                for tool, place, link in refused:
+                    with self.subTest(name=name, tool=tool, place=place):
+                        self.assertEqual(self.said(tool, home / place),
+                                         f"{home / place} {owner_mcp.LINK_LEADS.format(link=link)}")
+            self.assertEqual(((home / "Documents" / "git" / "config").read_bytes(), sent), (b"[core]\n", []))
+            self.assertEqual(sorted(p.name for p in (home / "Documents").iterdir()), ["gh", "git"])
+
+    def test_the_walk_of_the_links_refuses_what_it_cannot_read_whole(self):
+        """The walk of the links of the home's settings refuses a call, with words, past its most entries or seconds
+        (LINKS_TOO_MANY, so a home too large to read is no home with no link) and when a folder of LINK_STRICT does not
+        list (~/Library/Preferences, ~/.config), while a deeper folder that does not list is passed (the Door area's
+        ruling on its MUST A for e78102e7c). A bug here sends or writes a file with the links half read, or refuses
+        each call of a Mac where one folder of an app's own settings is closed to this process."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="link-budget-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home = scratch / "home"
+        for folder in ("Documents", ".local/share", ".config/git", "Library/Preferences", "Library/LaunchAgents",
+                       ".vim", ".zsh"):
+            (home / folder).mkdir(parents=True)
+        (home / "Documents" / "a.txt").write_bytes(b"x\n")
+        place = home / "Documents" / "a.txt"
+        with self.file_tools(home) as sent:
+            with patch.object(owner_mcp, "LINK_WALK_MOST", 3):
+                self.assertEqual(self.said("attach_file", place), f"{place} {owner_mcp.LINKS_TOO_MANY}")
+            with patch.object(owner_mcp, "LINK_WALK_SECONDS", -1):
+                self.assertEqual(self.said("read_attachment", place), f"{place} {owner_mcp.LINKS_TOO_MANY}")
+            (home / ".local" / "share").chmod(0)       # deeper: passed (this runs as no root)
+            self.addCleanup((home / ".local" / "share").chmod, 0o700)
+            self.assertIsNone(self.said("attach_file", place))
+            # each folder of LINK_STRICT, the home itself too (no read, its folders still open to this process)
+            for strict in ("Library/Preferences", ".config", "Library/LaunchAgents", "Library", ""):
+                (home / strict).chmod(0o300)
+                self.addCleanup((home / strict).chmod, 0o700)
+                with self.subTest(strict):
+                    self.assertEqual(self.said("attach_file", place),
+                                     f"{place} {owner_mcp.LINKS_UNREAD.format(folder=('~/' + strict).rstrip('/'))}")
+                (home / strict).chmod(0o700)
+            # a strict folder in another case (~/.CONFIG): strict by `name_fold` (the coordinator's mutant on round 16)
+            other = scratch / "upper"
+            (other / ".CONFIG").mkdir(parents=True)
+            (other / "Documents").mkdir()
+            (other / "Documents" / "a.txt").write_bytes(b"x\n")
+            (other / ".CONFIG").chmod(0o300)
+            self.addCleanup((other / ".CONFIG").chmod, 0o700)
+            with patch.object(owner_mcp, "HOME_FOR_TESTS", str(other)):
+                self.assertEqual(self.said("attach_file", other / "Documents" / "a.txt"),
+                                 f"{other / 'Documents' / 'a.txt'} {owner_mcp.LINKS_UNREAD.format(folder='~/.CONFIG')}")
+        self.assertEqual(sent.count(("POST", "/ui/attachments")), 1)
+
+    def test_the_walk_reads_link_targets_and_deep_settings_and_no_volume(self):
+        """The walk reads the target of a link to a folder as that folder (~/.config -> ~/Documents/cfg, and
+        cfg/fish -> ~/Documents/fishshared: Vault's V1 on round 15), once for each folder (a loop ends); lstats each
+        name of LINK_SKIP, so a link there counts (~/.config/developer: Vault's V6); reads ~/.config, ~/.local and
+        ~/.oh-my-zsh to four levels (the Door area's SHOULD 2) and ~/.cache's entries (its MUST 1: Hugging Face's
+        cache moved to a disk with its token); never reads a target under /Volumes, /net or /Network (a stand-in here),
+        which counts by its words; and never lists ~/Library/Calendars or Application Support/AddressBook, whose read
+        asks the owner for a grant on his screen (its MUST 2). A bug here writes fish's start file in
+        ~/Documents/fishshared, sends the token of /Volumes/T7/huggingface, or asks the owner for Contacts, Calendars or
+        a disk at each call; or a link to /Volumes (~/.volumes) walks the disks there (the coordinator's BK16-S2); or
+        the walk goes into another app's container (Containers, read by its entries only)."""
+        scratch = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix="link-deep-")))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, volumes = scratch / "home", scratch / "Volumes"
+        docs = home / "Documents"
+        for folder in (docs / "cfg", docs / "fishshared", docs / "devlink", docs / "omz", docs / "localbin",
+                       home / ".oh-my-zsh" / "custom" / "plugins", home / ".local" / "share" / "app", home / ".cache",
+                       home / "Library" / "Calendars" / "x",
+                       home / "Library" / "Application Support" / "AddressBook" / "x",
+                       home / "Library" / "Containers" / "com.example" / "Data", volumes / "T7" / "huggingface",
+                       volumes / "T7" / "real", volumes / "Recovery" / "x"):
+            folder.mkdir(parents=True, exist_ok=True)
+        (volumes / "T7" / "huggingface" / "token").write_bytes(b"hf_example\n")
+        (volumes / "T7" / "alias").symlink_to(volumes / "T7" / "real")
+        for link, target in ((home / ".config", docs / "cfg"), (docs / "cfg" / "fish", docs / "fishshared"),
+                             (docs / "cfg" / "loop", docs / "cfg"), (docs / "cfg" / "developer", docs / "devlink"),
+                             (home / ".oh-my-zsh" / "custom" / "plugins" / "p", docs / "omz"),
+                             (home / ".local" / "share" / "app" / "bin", docs / "localbin"),
+                             (home / ".cache" / "huggingface", volumes / "T7" / "huggingface"),
+                             (home / ".cache" / "alias", volumes / "T7" / "alias"), (home / ".volumes", volumes),
+                             (home / "Library" / "Containers" / "com.example" / "Data" / "l", docs / "cfg"),
+                             (volumes / "Recovery" / "l", docs / "cfg")):
+            link.symlink_to(target)
+        read, listed = [], []
+
+        def watched(call):
+            def one(path, *args, **kwargs):
+                read.append(os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else "")
+                return call(path, *args, **kwargs)
+            return one
+        def watched_list(path):
+            listed.append(os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else "")
+            return real_list(path)
+        real_list, mounted = os.listdir, (str(volumes / "T7"),)  # T7 is a mounted disk; Recovery is a folder
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                patch.object(owner_mcp, "VOLUME_ROOTS", owner_mcp.VOLUME_ROOTS + (os.fsencode(volumes),)), \
+                patch.object(owner_mcp, "MOUNTS_FOR_TESTS", mounted), \
+                patch.object(owner_mcp.os, "listdir", watched_list), \
+                patch.object(owner_mcp.os, "lstat", watched(os.lstat)), \
+                patch.object(owner_mcp.os, "stat", watched(os.stat)):
+            links = {shown: target for shown, target, *_ in owner_mcp.home_links(docs / "a.txt")}
+        self.assertEqual(sorted(links), ["~/.cache/alias", "~/.cache/huggingface", "~/.config", "~/.config/developer",
+                                         "~/.config/fish", "~/.config/loop", "~/.local/share/app/bin",
+                                         "~/.oh-my-zsh/custom/plugins/p", "~/.volumes"])
+        self.assertEqual([path for path in listed if path == str(volumes) or path.startswith(str(volumes) + "/") or
+                          "/Containers/com.example" in path], [])
+        self.assertEqual((links["~/.cache/huggingface"], links["~/.cache/alias"]),
+                         (os.fsencode(volumes / "T7" / "huggingface"), os.fsencode(volumes / "T7" / "alias")))
+        self.assertEqual([path for path in read if path.startswith(str(volumes / "T7")) or
+                          "/Calendars/" in path + "/" or "/AddressBook/" in path + "/"],
+                         [str(home / "Library" / "Application Support" / "AddressBook"),
+                          str(home / "Library" / "Calendars")])        # each by its lstat alone
+        with self.file_tools(home) as sent, \
+                patch.object(owner_mcp, "VOLUME_ROOTS", owner_mcp.VOLUME_ROOTS + (os.fsencode(volumes),)), \
+                patch.object(owner_mcp, "MOUNTS_FOR_TESTS", mounted), \
+                patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", (str(volumes),)):
+            for tool, place, link in (
+                    ("read_attachment", docs / "fishshared" / "conf.d.fish", "~/.config/fish"),
+                    ("read_attachment", docs / "devlink" / "a", "~/.config/developer"),
+                    ("read_attachment", docs / "omz" / "p.plugin.zsh", "~/.oh-my-zsh/custom/plugins/p"),
+                    ("read_attachment", docs / "localbin" / "tool", "~/.local/share/app/bin"),
+                    ("attach_file", volumes / "T7" / "huggingface" / "token", "~/.cache/huggingface")):
+                with self.subTest(place=str(place)):
+                    self.assertEqual(self.said(tool, place), f"{place} {owner_mcp.LINK_LEADS.format(link=link)}")
+        self.assertEqual(sent, [])
+
+    def test_the_walk_reaches_each_folder_with_its_most_levels(self):
+        """A folder that a short link of the home reaches first (~/.lib -> ~/Library, ~/.appsupport -> ~/Library/
+        Application Support) is walked again when ~/Library reaches it with more levels left, so the links of VS Code's
+        Code/User and Sublime Text's Packages/User are still found (Vault's MEDIUM 1 on round 16). A bug here keeps
+        each folder by its first visit, and the hub's file lands in both targets."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="link-levels-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        for short, target in ((".lib", "Library"), (".appsupport", "Library/Application Support")):
+            home = scratch / short.strip(".")
+            docs, support = home / "Documents", home / "Library" / "Application Support"
+            for folder in (docs / "vscode", docs / "sublime", support / "Code", support / "Sublime Text" / "Packages"):
+                folder.mkdir(parents=True)
+            (support / "Code" / "User").symlink_to(docs / "vscode")
+            (support / "Sublime Text" / "Packages" / "User").symlink_to(docs / "sublime")
+            (home / short).symlink_to(home / target)
+            with self.file_tools(home) as sent:
+                for place in (docs / "vscode" / "settings.json", docs / "sublime" / "Preferences.sublime-settings"):
+                    with self.subTest(short=short, place=place.name):
+                        self.assertTrue((self.said("read_attachment", place) or "").startswith(
+                            f"{place} is in a place that ~/"))
+            self.assertEqual((sent, [list((docs / name).iterdir()) for name in ("vscode", "sublime")]), ([], [[], []]))
+
+    def test_a_home_on_a_disk_and_links_through_volumes_are_judged(self):
+        """A home on an external disk (/Volumes/<disk>/Users/x, a stand-in here) keeps its links read (Vault's MEDIUM 2
+        and the Door area's MUST on round 16): ~/Library/LaunchAgents -> ~/Documents/agents refuses the plist there. A
+        folder of /Volumes that the table of mounts does not list is read as any folder (/Volumes/Macintosh HD is a link
+        to /: its SHOULD 1, Vault's LOW 3), so ~/.config through it to ~/Documents/dotfiles refuses git's config there;
+        and a link to the home or above it (Wine's ~/.wine/dosdevices/z: -> /) is no link (its SHOULD 3, the
+        coordinator's BK16-M1). A bug here writes the plist that launchd runs, or git's config, or refuses every
+        file."""
+        scratch = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix="link-volume-home-")))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        volumes = scratch / "Volumes"
+        home = volumes / "Disk" / "Users" / "someone"
+        for folder in (home / "Documents" / "agents", home / "Documents" / "dotfiles", home / "Library",
+                       home / ".wine" / "dosdevices", volumes / "Disk" / "dotfiles" / ".git"):
+            folder.mkdir(parents=True)
+        (volumes / "Disk" / "dotfiles" / "zshrc").write_bytes(b"source ~/dotfiles/zsh/aliases.zsh\n")
+        (home / ".zshrc").symlink_to(volumes / "Disk" / "dotfiles" / "zshrc")   # on the home's own disk
+        (home / "Library" / "LaunchAgents").symlink_to(home / "Documents" / "agents")
+        (volumes / "HD").symlink_to("/")                # a link of /Volumes, as Macintosh HD is
+        (home / ".config").symlink_to(volumes / "HD" / str(home / "Documents" / "dotfiles").lstrip("/"))
+        (home / ".wine" / "dosdevices" / "z:").symlink_to("/")
+        with self.file_tools(home) as sent, \
+                patch.object(owner_mcp, "VOLUME_ROOTS", owner_mcp.VOLUME_ROOTS + (os.fsencode(volumes),)), \
+                patch.object(owner_mcp, "MOUNTS_FOR_TESTS", (str(volumes / "Disk"),)):
+            for place, link in ((home / "Documents" / "agents" / "com.example.x.plist", "~/Library/LaunchAgents"),
+                                (home / "Documents" / "dotfiles" / "git" / "config", "~/.config")):
+                with self.subTest(link):
+                    self.assertEqual(self.said("read_attachment", place),
+                                     f"{place} {owner_mcp.LINK_LEADS.format(link=link)}")
+            self.assertIsNone(self.said("read_attachment", home / "Documents" / "notes.txt"))
+            links = owner_mcp.home_links(home / "Documents" / "a.txt")
+            # the disk that holds the home is the home's own: the zshrc's git tree there is found (the Door area's
+            # SHOULD 8 on round 17)
+            aliases = os.fsencode(volumes / "Disk" / "dotfiles" / "zsh" / "aliases.zsh")
+            self.assertEqual(owner_mcp.link_refused("x", aliases, links),
+                             f"x {owner_mcp.LINK_TREE.format(link='~/.zshrc')}")
+        self.assertEqual(([link[0] for link in links], sent.count(("GET", "/ui/attachments/3"))),
+                         (["~/.config", "~/.zshrc", "~/Library/LaunchAgents"], 1))
+
+    def test_the_walk_reads_the_folders_where_programs_run_code_and_not_the_trash(self):
+        """The walk lists, past ~/Library's four levels, iTerm2's AutoLaunch scripts, Sublime Text's packages,
+        JetBrains' plugins and the profiles of VS Code and its forks (Cursor: Vault's LOW fix on round 17), and the
+        packages of Neovim and Vim to */start/* and */opt/*, in their data and their settings (Vault's GAP and the Door
+        area's SHOULD 2 on round 16, its SHOULD 1 and 2 on round 17: also a linked folder of them), ~/.emacs.d to four
+        levels, and the Trash by its name alone (Vault's LOW 4). A bug here lets a link of iTerm2's AutoLaunch or of an
+        nvim plugin lead the hub's file into code that runs, or refuses every file of ~/Documents for a link to it in
+        the Trash."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="link-code-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home = scratch / "home"
+        docs = home / "Documents"
+        support = home / "Library" / "Application Support"
+        for folder in (docs / "iterm", docs / "nvim", docs / "emacs", docs / "jet", docs / "cursor", home / ".Trash",
+                       docs / "code" / "myplugin", home / ".config" / "nvim" / "pack" / "dev" / "start",
+                       support / "Cursor" / "User" / "profiles" / "a1b2",
+                       support / "iTerm2" / "Scripts" / "AutoLaunch" / "mine",
+                       support / "JetBrains" / "IdeaIC2026.1" / "plugins" / "p",
+                       home / ".local" / "share" / "nvim" / "site" / "pack" / "me" / "start",
+                       home / ".emacs.d" / "straight" / "repos"):
+            folder.mkdir(parents=True)
+        for link, target in ((support / "iTerm2" / "Scripts" / "AutoLaunch" / "mine" / "run.py", docs / "iterm"),
+                             (support / "JetBrains" / "IdeaIC2026.1" / "plugins" / "p" / "lib", docs / "jet"),
+                             (home / ".local" / "share" / "nvim" / "site" / "pack" / "me" / "start" / "plug",
+                              docs / "nvim"),
+                             (home / ".emacs.d" / "straight" / "repos" / "x", docs / "emacs"),
+                             (support / "Cursor" / "User" / "profiles" / "a1b2" / "settings.json", docs / "cursor"),
+                             (home / ".config" / "nvim" / "pack" / "dev" / "start" / "myplugin",
+                              docs / "code" / "myplugin"),
+                             (home / ".Trash" / "docs", docs)):
+            link.symlink_to(target)
+        with self.file_tools(home):
+            shown = sorted(link[0] for link in owner_mcp.home_links(docs / "a.txt"))
+            self.assertIsNone(self.said("read_attachment", docs / "notes.txt"))
+        self.assertEqual(shown, ["~/.config/nvim/pack/dev/start/myplugin", "~/.emacs.d/straight/repos/x",
+                                 "~/.local/share/nvim/site/pack/me/start/plug",
+                                 "~/Library/Application Support/Cursor/User/profiles/a1b2/settings.json",
+                                 "~/Library/Application Support/JetBrains/IdeaIC2026.1/plugins/p/lib",
+                                 "~/Library/Application Support/iTerm2/Scripts/AutoLaunch/mine/run.py"])
+        # a folder of LINK_DEEPER that is itself a link (stow's AutoLaunch), walked with the same levels (the Door
+        # area's SHOULD 2 on round 17)
+        other = scratch / "stow"
+        (other / "Library" / "Application Support" / "iTerm2" / "Scripts").mkdir(parents=True)
+        (scratch / "dotfiles" / "AutoLaunch").mkdir(parents=True)
+        (scratch / "dotfiles" / "AutoLaunch" / "run.py").symlink_to(docs / "iterm" / "run.py")
+        (other / "Library" / "Application Support" / "iTerm2" / "Scripts" / "AutoLaunch").symlink_to(
+            scratch / "dotfiles" / "AutoLaunch")
+        with self.file_tools(other):
+            shown = sorted(link[0] for link in owner_mcp.home_links(other / "a.txt"))
+        self.assertEqual(shown, ["~/Library/Application Support/iTerm2/Scripts/AutoLaunch",
+                                 "~/Library/Application Support/iTerm2/Scripts/AutoLaunch/run.py"])
+
+    def test_a_browsers_cookie_store_stays_on_this_mac(self):
+        """attach_file keeps a browser's store of cookies on this Mac by its name wherever it is: Safari's
+        Cookies.binarycookies (and each *.binarycookies), the Cookies database of Chrome, Edge and Brave (SQLite) and
+        its journal (the Door area's SHOULD 7 on round 17); a recipe named Cookies goes. A bug here sends a copy of
+        ~/Library's cookies from ~/Documents, which signs in to the owner's web sites."""
+        sqlite = owner_mcp.SQLITE_HEAD + bytes(84)
+        for name, data, why in (("Cookies.binarycookies", b"cook", owner_mcp.HOLDS_COOKIES),
+                                ("old.BinaryCookies", b"cook", owner_mcp.HOLDS_COOKIES),
+                                ("Cookies", sqlite, owner_mcp.HOLDS_COOKIES),
+                                ("Cookies-journal", b"\xd9\xd5\x05\xf9", owner_mcp.HOLDS_COOKIES),
+                                ("Cookies", b"Two cups of flour\n", None)):
+            with self.subTest(name):
+                self.assertEqual(owner_mcp.holds_key(pathlib.Path("/nowhere") / name, os.fsencode("/nowhere/" + name),
+                                                     data), why)
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="cookies-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home = scratch / "home"
+        (home / "Documents" / "old").mkdir(parents=True)
+        (home / "Documents" / "old" / "Cookies").write_bytes(sqlite)
+        with self.file_tools(home) as sent:
+            place = home / "Documents" / "old" / "Cookies"
+            self.assertEqual(self.said("attach_file", place), f"{place} {owner_mcp.ATTACH_COOKIES}")
+        self.assertEqual(sent, [])
+
+    def test_the_walks_rules_of_names_chains_and_data_forms(self):
+        """Three rules under the walk (the Door area's nits on round 17): a pattern of LINK_DEEPER with a "*" matches
+        by its start and its end, with no overlap; a chain of more than LINK_CHAIN_MOST links is judged by its words
+        (no identity, not walked); and a root's own folder in the form of the Data volume is that folder. A bug here
+        lets a pattern match a name too short for it, walks a chain past its limit, or takes
+        /System/Volumes/Data/Users/x for no part of /Users/x."""
+        for pattern, name, matches in ((b"sublime text*", b"sublime text 3", True),
+                                       (b"*-insiders", b"code-insiders", True), (b"a*z", b"az", True),
+                                       (b"a*z", b"a", False), (b"ab*ba", b"aba", False), (b"code", b"code", True),
+                                       (b"code", b"cod", False)):
+            with self.subTest(pattern=pattern, name=name):
+                self.assertEqual(owner_mcp.part_matches(pattern, name), matches)
+        self.assertEqual((owner_mcp.part_under(b"/System/Volumes/Data/Users/x", b"/Users/x"),
+                          owner_mcp.part_under(b"/Users/x", b"/System/Volumes/Data/Users/x/")), (b"", b""))
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="link-chain-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home = scratch / "home"
+        (home / "Documents" / "c").mkdir(parents=True)
+        (home / "Documents" / "c" / "l").symlink_to(home / "Documents" / "deep")
+        last = home / "Documents" / "c"
+        for number in range(owner_mcp.LINK_CHAIN_MOST + 1):
+            link = scratch / f"chain{number}"
+            link.symlink_to(last)
+            last = link
+        (home / ".chain").symlink_to(last)
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)):
+            links = owner_mcp.home_links(home / "Documents" / "a.txt")
+        self.assertEqual([(link[0], link[2]) for link in links], [("~/.chain", None)])
+
+    def test_a_table_of_mounts_that_does_not_answer_refuses_the_call(self):
+        """Where getfsstat does not answer, the call is refused with words (the Door area's SHOULD 4 on round 17), and
+        on a Mac the real table holds / and only paths from the root. A bug here takes no table for a table with no
+        disk and reads each disk of /Volumes, or takes /Volumes/Macintosh HD by its words."""
+        with patch.object(owner_mcp, "mount_table", lambda: None), self.assertRaises(owner_mcp.Refused) as said:
+            owner_mcp.mount_points("x")
+        self.assertEqual(str(said.exception), f"x {owner_mcp.MOUNTS_UNREAD}")
+        if sys.platform == "darwin":
+            table = owner_mcp.mount_table()
+            self.assertIn(b"/", table)
+            self.assertTrue(all(path.startswith(b"/") for path in table))
+
+    def test_the_key_folders_are_resolved_with_no_read_of_a_share(self):
+        """attach_file's rule of the key folders resolves ~/.ssh, ~/Library/Keychains and ~/.founderizer as the walk
+        resolves a link's target, so a ~/.ssh that leads onto /net is judged by its words and no part of the share is
+        read (the coordinator's BK16-S1 on round 16). A bug here resolves it with realpath, and each call waits for the
+        automounter."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="key-folders-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, read = scratch / "home", []
+        home.mkdir()
+        (home / ".ssh").symlink_to("/net/example-host/ssh")
+
+        def watched(call):
+            def one(path, *args, **kwargs):
+                read.append(os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else "")
+                return call(path, *args, **kwargs)
+            return one
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                patch.object(owner_mcp.os, "lstat", watched(os.lstat)), \
+                patch.object(owner_mcp.os, "stat", watched(os.stat)):
+            why = owner_mcp.holds_key(pathlib.Path("/net/example-host/ssh/id"), b"/net/example-host/ssh/id", b"x\n")
+        self.assertEqual((why, [path for path in read if path.startswith("/net/example-host")]),
+                         (owner_mcp.HOLDS_KEY, []))
+
+    def test_a_link_to_a_folder_that_is_not_there_is_found_by_its_spelling(self):
+        """A link of the home's settings whose target is not there yet (no identity) is found by the spelling of a place
+        as the file tools compare names (`name_fold`: NFC, and ASCII letters in lower case; Vault's V7 on round 15, the
+        Door area's answer on round 16, Vault's LOW fix on round 17: the full case fold): a write to the NFD form of
+        ~/Documents/Fish-Ó, to FISH-Ó or to fish-ó is refused where ~/.config/fish leads to ~/Documents/Fish-Ó. A bug
+        here makes the folder by another spelling, and the link then leads to the hub's file."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="link-spelling-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home = scratch / "home"
+        for folder in (home / ".config", home / "Documents"):
+            folder.mkdir(parents=True)
+        (home / ".config" / "fish").symlink_to(home / "Documents" / "Fish-Ó")
+        with self.file_tools(home):
+            for spelling in (unicodedata.normalize("NFD", "Fish-Ó"), "FISH-Ó", "fish-ó"):
+                place = home / "Documents" / spelling / "config.fish"
+                with self.subTest(spelling):
+                    self.assertEqual(self.said("read_attachment", place),
+                                     f"{place} {owner_mcp.LINK_LEADS.format(link='~/.config/fish')}")
+        self.assertEqual(list((home / "Documents").iterdir()), [])
+
+    def test_names_are_compared_by_one_fold_in_both_programs(self):
+        """The file tools compare names by their text with one fold, the same in both programs (`name_fold`,
+        `OwnerTools.nameFold`, with this table in OwnerNamedFileTests): NFC, ASCII letters in lower case, each other
+        letter as it is, then the fold table of round 13 (the Door area's answer on round 16); and the spelling of a
+        target that is not there yet with the full case fold (`case_spelling`, `caseSpelling`: Vault's LOW fix on
+        round 17). A bug here folds a
+        non-ASCII letter's case in one program (Swift's lowercased, Python's lower) and not in the other, so one
+        program refuses a place that the other takes."""
+        for name, fold in (("Cafe\u0301", "caf\u00e9"), ("\u00c9COLE", "\u00c9cole"), ("U\u017fers", "users"),
+                           ("\u212Aeychains", "keychains"), ("Pref\u200cerences", "preferences"),
+                           ("STRA\u00dfE", "strasse"), ("\u039f\u03a3", "\u039f\u03a3"), ("Library 2", "library 2")):
+            with self.subTest(name):
+                self.assertEqual(owner_mcp.name_fold(name.encode()), fold.encode())
+        # the spelling compare of a target that is not there yet: the full case fold, one table for both programs in
+        # the parity fixture (PARITY_CASE_FOLDS, its "case_spelling": the Door area's SHOULD 6 on round 17)
+        for name, fold in PARITY_CASE_FOLDS:
+            with self.subTest(name):
+                self.assertEqual(owner_mcp.case_spelling(name.encode()), fold.encode())
+
+    def test_no_file_is_written_in_the_git_work_tree_of_a_links_target(self):
+        """read_attachment, take_backup and attach_file write and send no file in the git work tree that holds a target
+        of a link of the home's settings (the nearest folder at or above it with .git; the Door area's SHOULD 2 on
+        e78102e7c, and its SHOULD 3 on round 15 for reads), and a tree at or above a place (~/Documents with .git) is
+        left out (its SHOULD 6); write_here and open_folder judge the open folder by the links themselves, with no
+        check before them. A bug here lets the hub's file land in ~/Documents/zsh-config/zsh/, which ~/.zshrc (a link
+        to ~/Documents/zsh-config/zshrc) sources at the next shell, or sends the secrets.zsh beside it, or one link
+        of the settings blocks every file of a ~/Documents under git, or a write that skips the tool's first check
+        lands in ~/Documents/agents, which ~/Library/LaunchAgents leads to."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="link-tree-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home = scratch / "home"
+        docs, tree = home / "Documents", home / "Documents" / "zsh-config"
+        for folder in (tree / ".git", docs / "agents", home / "Library"):
+            folder.mkdir(parents=True)
+        for name in ("zshrc", "README.md"):
+            (tree / name).write_bytes(b"x\n")
+        (home / ".zshrc").symlink_to(tree / "zshrc")
+        (home / "Library" / "LaunchAgents").symlink_to(docs / "agents")
+        with self.file_tools(home) as sent:
+            for tool, place in (("read_attachment", tree / "zsh" / "aliases.zsh"), ("take_backup", tree / "copy.zip")):
+                with self.subTest(tool):
+                    self.assertEqual(self.said(tool, place), f"{place} {owner_mcp.LINK_TREE.format(link='~/.zshrc')}")
+            with self.assertRaises(owner_mcp.Refused) as said:
+                owner_mcp.open_folder(tree / "zsh", "aliases.zsh")
+            self.assertEqual(str(said.exception),
+                             f"{tree / 'zsh' / 'aliases.zsh'} {owner_mcp.LINK_TREE.format(link='~/.zshrc')}")
+            with self.assertRaises(owner_mcp.Refused) as said:
+                owner_mcp.write_here(docs / "agents" / "com.example.x.plist", b"<plist/>\n")
+            self.assertEqual(str(said.exception), f"{docs / 'agents' / 'com.example.x.plist'} "
+                                                  f"{owner_mcp.LINK_LEADS.format(link='~/Library/LaunchAgents')}")
+            self.assertEqual(self.said("attach_file", tree / "README.md"),
+                             f"{tree / 'README.md'} {owner_mcp.LINK_TREE.format(link='~/.zshrc')}")
+        self.assertEqual(sent, [])
+        self.assertEqual((sorted(p.name for p in tree.iterdir()), list((docs / "agents").iterdir())),
+                         ([".git", "README.md", "zshrc"], []))
+        # ~/Documents under git (and the dotfiles in it with no .git of their own): the tree is left out, and only
+        # the target itself is refused
+        shutil.rmtree(tree / ".git")
+        (docs / ".git").mkdir()
+        (docs / "other").mkdir()
+        with self.file_tools(home) as sent:
+            self.assertIsNone(self.said("read_attachment", docs / "other" / "a.txt"))
+            self.assertIsNone(self.said("attach_file", tree / "README.md"))
+            self.assertEqual(self.said("attach_file", tree / "zshrc"),
+                             f"{tree / 'zshrc'} {owner_mcp.LINK_LEADS.format(link='~/.zshrc')}")
+        self.assertEqual(sent.count(("POST", "/ui/attachments")), 1)
+
+    def test_a_links_target_is_found_by_what_it_is_and_not_by_its_spelling(self):
+        """A place that a link of the home's settings leads to is refused also under another spelling of its path that
+        the disk takes as the same folder (NFD for NFC, as an APFS disk takes them), by its (st_dev, st_ino) (the Door
+        area's SHOULD 1 on e78102e7c). A bug here compares only the bytes of the paths, so ~/Documents/Café in NFD
+        takes the hub's file where ~/.config leads to ~/Documents/Café in NFC."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="link-identity-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home = scratch / "home"
+        nfc, nfd = unicodedata.normalize("NFC", "Café"), unicodedata.normalize("NFD", "Café")
+        (home / "Documents" / nfc).mkdir(parents=True)
+        (home / ".config").symlink_to(home / "Documents" / nfc)
+        original = owner_mcp.identity
+        same, real = original, None
+        if not (home / "Documents" / nfd).is_dir():     # a disk that keeps two names (the test server's): a second
+            (home / "Documents" / nfd).mkdir()          # folder that the stand-in gives the first one's identity, as
+            real = os.fsencode(home / "Documents" / nfd)    # an APFS disk gives one folder for both spellings
+
+            def same(path):
+                return original(home / "Documents" / nfc) if os.fsencode(path) == real else original(path)
+        place = home / "Documents" / nfd / "config.fish"
+        with self.file_tools(home), patch.object(owner_mcp, "identity", same):
+            self.assertEqual(self.said("read_attachment", place),
+                             f"{place} {owner_mcp.LINK_LEADS.format(link='~/.config')}")
+        self.assertEqual(list((home / "Documents" / nfc).iterdir()), [])
+        self.assertEqual(list((home / "Documents" / nfd).iterdir()), [])
+
+    def test_a_link_into_an_automount_is_taken_by_its_words(self):
+        """The walk takes a link of the home's settings into /net or /Network by its own words and does not resolve it
+        (the Door area's nit on e78102e7c). A bug here resolves it, and each call of a file tool waits for the
+        automounter to reach a share of the network."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="link-automount-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, resolved, real = scratch / "home", [], os.path.realpath
+        home.mkdir()
+        (home / ".shared").symlink_to("/net/example-host/share")
+
+        def watched(path, *args, **kwargs):
+            resolved.append(os.fsdecode(path))
+            return real(path, *args, **kwargs)
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), patch.object(owner_mcp.os.path, "realpath", watched):
+            links = owner_mcp.home_links(home / "Documents" / "a.txt")
+        self.assertEqual([link[:2] for link in links], [("~/.shared", b"/net/example-host/share")])
+        self.assertEqual([path for path in resolved if path.endswith(".shared")], [])
+
+    def test_documents_in_a_cloud_folder_of_library_takes_files(self):
+        """read_attachment writes into ~/Documents and attach_file reads from it where ~/Documents is a link into
+        ~/Library/CloudStorage (OneDrive's, Dropbox's and Google Drive's folders, where they move ~/Desktop and
+        ~/Documents), while the cloud folder's own files outside ~/Documents, a dot folder in it and ~/Library's other
+        folders stay refused (the Door area's read of e78102e7c). A bug here refuses every file of such a Mac's
+        ~/Documents, because its real path is in ~/Library, or takes a file into a cloud folder's own settings."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="cloud-storage-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, body = scratch / "home", b"x\n"
+        onedrive = home / "Library" / "CloudStorage" / "OneDrive-Example"
+        for folder in (onedrive / "Documents", home / "Library" / "Fonts"):
+            folder.mkdir(parents=True)
+        (home / "Documents").symlink_to(onedrive / "Documents")
+        (onedrive / "Documents" / "a.pdf").write_bytes(b"%PDF-1.7\n")
+        with self.file_tools(home, body) as sent:
+            self.assertIsNone(self.said("read_attachment", home / "Documents" / "notes.txt"))
+            self.assertIsNone(self.said("attach_file", home / "Documents" / "a.pdf"))
+            for place in (onedrive / "x.txt", onedrive / "Documents" / ".hidden" / "x.txt",
+                          home / "Library" / "Fonts" / "x.ttf"):
+                with self.subTest(str(place)):
+                    self.assertEqual(self.said("read_attachment", place), f"{place} {owner_mcp.NO_WRITE_HERE}")
+        self.assertEqual(sent.count(("POST", "/ui/attachments")), 1)
+        self.assertEqual(sorted(p.name for p in onedrive.rglob("*")), ["Documents", "a.pdf", "notes.txt"])
+
+    def test_attach_file_judges_the_open_file_by_the_links_of_the_homes_settings(self):
+        """attach_file judges the file that it opened by its real path against the links of the home's settings too,
+        and not only the path before the open (the Door area's read of e78102e7c): a file of ~/Documents that becomes
+        a link to the target of ~/.aws/credentials after the first check stays on this Mac. A bug here checks the links
+        once, before the open, so a swap in that moment sends AWS's keys to the hub."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="link-at-open-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home = scratch / "home"
+        docs = home / "Documents"
+        for folder in (docs / "secrets", home / ".aws"):
+            folder.mkdir(parents=True)
+        (docs / "secrets" / "aws").write_bytes(b"[default]\naws_secret_access_key = example\n")
+        (docs / "a.txt").write_bytes(b"x\n")
+        (home / ".aws" / "credentials").symlink_to(docs / "secrets" / "aws")
+        first, checks = owner_mcp.link_refused, []
+
+        def swapped(*args):
+            words = first(*args)
+            if not checks:                              # after the first check: the place becomes a link
+                (docs / "a.txt").unlink()
+                (docs / "a.txt").symlink_to(docs / "secrets" / "aws")
+            checks.append(words)
+            return words
+        with self.file_tools(home) as sent, patch.object(owner_mcp, "link_refused", swapped):
+            self.assertEqual(self.said("attach_file", docs / "a.txt"),
+                             f"{docs / 'a.txt'} {owner_mcp.LINK_LEADS.format(link='~/.aws/credentials')}")
+        self.assertEqual((checks[0], len(checks), sent), (None, 2, []))
+
+    def test_open_folder_judges_the_disk_of_the_open_folder(self):
+        """open_folder judges a disk by the folder that it opened (open_disk), and not by what its path names or a
+        test's stand-in for it (the Door area's nit 2 on b4296c17f; the coordinator's mutant of round 15): a folder
+        that a test takes as an external disk's root, but which lies on this Mac's own disk, takes no file. A bug here
+        passes no disk to write_refused, which then trusts what the path names, so a link that came in the place of
+        the disk after the check moves the write onto the system's disk; or attach_file reads a file there by the same
+        trust; or a disk that holds a copy of ~/Library at its root takes a file of Firefox's logins (the Door area's
+        nit on round 15)."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="open-disk-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        disk, copy = scratch / "ExampleDisk", scratch / "CopyDisk"
+        (disk / "notes").mkdir(parents=True)
+        (disk / "notes" / "b.txt").write_bytes(b"x\n")
+        for folder in ("Preferences", "Application Support/Firefox"):
+            (copy / folder).mkdir(parents=True)
+        stand_ins = {os.path.realpath(disk): 1 << 62, os.path.realpath(copy): 1 << 62}
+        with patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()), patch.object(owner_mcp, "VOLUMES_FOR_TESTS", stand_ins):
+            self.assertIsNone(owner_mcp.write_refused(disk / "notes" / "a.txt"))    # by its path: the stand-in disk
+            with self.assertRaises(owner_mcp.Refused) as said:
+                os.close(owner_mcp.open_folder(disk / "notes", "a.txt"))
+            self.assertEqual(str(said.exception), f"{disk / 'notes' / 'a.txt'} {owner_mcp.NO_WRITE_HERE}")
+            # attach_file judges the open file's disk the same way (its first check, by the path, takes the stand-in)
+            sent = pathlib.Path(os.path.realpath(disk)) / "notes" / "b.txt"
+            self.assertIsNone(owner_mcp.write_refused(sent, owner_mcp.given_path(sent)))
+            with self.assertRaises(owner_mcp.Refused) as said:
+                owner_mcp.attach_file({"path": str(sent)})
+            self.assertEqual(str(said.exception), f"{sent} {owner_mcp.NO_READ_HERE}")
+            # a disk's own root is judged by what it holds too (rsync -a ~/Library/ /Volumes/T7/: the Door area's nit)
+            place = copy / "Application Support" / "Firefox" / "logins.json"
+            self.assertEqual(owner_mcp.write_refused(place, libraries={}), f"{place} {owner_mcp.NO_WRITE_HERE}")
+
+    def test_a_zip_whose_directory_does_not_read_holds_a_key_by_its_names_alone(self):
+        """A zip whose directory the guard cannot read in full (past a copy's limits, ZIP64, a directory that is not
+        there, a short read, a central record with a wrong signature or with a name past the directory's end) may be
+        the app's copy at those limits, whose key member's name is never compressed: so it holds a key when its bytes
+        hold owner-access.key or owner-access.pub in any case of ASCII, and else none (the Door area's read of
+        f5f7928e6), also with bytes after its end record (ZIP64's marks: the Door area's nit on 998985ddf). A directory
+        that the end record states past the place just before it, also past the file, is a part that this Mac cannot
+        read: zipfile and unzip read the one just before it (the Door area's SHOULD 4 on 998985ddf). A bug here takes
+        such a zip with a key's name for one with none, misses a name across two parts of the read, misses the end
+        record of a zip with a comment, or refuses a file that only holds an end record's bytes and names no key, such
+        as a PDF about zips."""
+        def end(count, length, offset):
+            return b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, count, count, length, offset, 0)
+        named = b"a/OWNER-ACCESS.Pub\n"
+        broken = {"more members than a hub writes": end(20001, 0, 0), "ZIP64": end(1, 0xFFFFFFFF, 0)}
+        cases = [(f"{words}, a key's name", named + body, True) for words, body in broken.items()]
+        cases += [(words, body, False) for words, body in broken.items()]
+        for words, body in (("a directory that is not there", end(1, 46, 0)),
+                            ("a directory that is not there, a key's name", named + end(1, 46, 0))):
+            with self.subTest(words):
+                self.assertEqual(owner_mcp.zip_holds_key(lambda count, at: body[at:at + count], len(body)),
+                                 owner_mcp.HOLDS_UNREAD)
+        cases += [("a wrong central signature, a key's name", broken_record(PARITY_KEYED["a member of the access "
+                                                                                          "key"]), True),
+                  ("a wrong central signature", broken_record(hub_zip(["notes.txt"])), False),
+                  ("a name past the directory, a key's name", broken_record(hub_zip(["Owner-Access.Key"]), 48), True),
+                  ("a name past the directory", broken_record(hub_zip(["notes.txt"]), 48), False),
+                  ("a key's name across two parts of the read", b"x" * ((1 << 20) - 8) + b"owner-access.key" +
+                   end(1, 0xFFFFFFFF, 0), True),
+                  ("a comment after the end record", hub_zip(_CORE + ["owner-access.key"], comment=b"a note"), True),
+                  ("an end record in a PDF that names the key", b"%PDF-1.7\nowner-access.key stays on the Mac\n" +
+                   end(0xFFFF, 0xFFFFFFFF, 0) + b"\n%%EOF\n", True),
+                  ("an end record in a PDF", b"%PDF-1.7\nthe end record of a zip\n" + end(0xFFFF, 0xFFFFFFFF, 0) +
+                   b"\n%%EOF\n", False),
+                  ("an empty zip", end(0, 0, 0), False),
+                  ("no zip", b"no zip at all, only text that is long enough", False)]
+        for words, body, holds in cases:
+            with self.subTest(words):
+                self.assertEqual(owner_mcp.zip_holds_key(lambda count, at: body[at:at + count], len(body)),
+                                 owner_mcp.HOLDS_KEY if holds else None)
+        # a directory past 64 MiB inside the file is not read into memory (the Vault area's read of 058ab0406): a file
+        # of zeros with that end record, read without the 64 MiB
+        size, last = (64 << 20) + 23, end(1, (64 << 20) + 1, 0)
+
+        def zeros(count, at):
+            got = bytearray(max(0, min(count, size - at)))
+            for place, byte in enumerate(last, size - 22 - at):
+                if 0 <= place < len(got):
+                    got[place] = byte
+            return bytes(got)
+        self.assertEqual(owner_mcp.zip_holds_key(zeros, size), owner_mcp.HOLDS_UNREAD)
+        # a short read: the file got shorter than its size while it was read
+        body = named + end(1, 0, 0)
+        self.assertEqual(owner_mcp.zip_holds_key(lambda count, at: body[at:at + count], len(body) + 9),
+                         owner_mcp.HOLDS_KEY)
+        body = b"a file that got shorter, " + end(1, 0, 0)
+        self.assertIsNone(owner_mcp.zip_holds_key(lambda count, at: body[at:at + count], len(body) + 9))
+        # a short read of the directory alone, after a whole read of the end: the file changed between the two
+        body = hub_zip(_CORE + ["owner-access.key"])
+        length, offset = struct.unpack("<II", body[-10:-2])
+        self.assertEqual(owner_mcp.zip_holds_key(
+            lambda count, at: body[at:at + count - (count == length and at == offset)], len(body)), owner_mcp.HOLDS_KEY)
+
+    def test_a_zip_in_a_zip_is_read_to_its_members(self):
+        """Finder's Compress of the folder of copies makes a zip whose deflated member is the app's copy with the
+        fleet's access key: no member of the key's name and no armour show in its bytes, so a guard of names alone sends
+        it to the hub (the Door area's read of f5f7928e6). The guard reads, with 25 MiB inflated in all for one file,
+        first each member that can hide a keyed copy (a ".zip" name, or first bytes of a zip), whole and as a zip, two
+        levels in all; then the other members for a private key's armour while the budget lasts, and an ordinary file
+        whose members inflate past the budget goes (the coordinator's order of 28 November 2026). A bug here sends such
+        a zip (also under a name that is no ".zip", or after a member past the budget, or with bytes before it under a
+        ".ZIP" name), a zip of a folder with a key, a zip whose member it cannot read (encrypted, of another method, a
+        broken or cut stream, a local head that is not there) or with two directories for two readers (the Vault area's
+        nit c, and a decoy in the comment), or with bytes after it, which zipfile and unzip still read (the Door area's
+        SHOULD 4 on b4296c17f), or one whose members that can hide a copy do not fit in
+        the budget, one by one or together; or it refuses a zip of ordinary files, of a hub's copy with no key or with a
+        large database, a spreadsheet or document whose XML inflates past the budget, also in a zip, a zip that
+        inflates to the budget exactly, or a photo whose bytes hold a loose end record by chance (the Door area's read
+        of e78102e7c)."""
+        most, stored = owner_mcp.ATTACH_MAX, zipfile.ZIP_STORED
+        keyed = hub_zip(_CORE + ["owner-access.key"])       # deflated members: only the key's name in the directory
+        stays = {words: body for words, body in ATTACH_ZIPS.items() if not words.endswith(" goes")}
+        stays.update({
+            "a stored zip of the folder of copies": folder_zip({"c/founderizer-1.zip": APP_KEYED}, stored),
+            "the app's copy under a name that is no .zip": folder_zip({"c/copy.dat": APP_KEYED}),
+            "the app's copy after a member past the budget": folder_zip({"a.xml": bytes(most + 1),
+                                                                         "c/founderizer-1.zip": APP_KEYED}),
+            "a zip of a folder with a PGP key": folder_zip({"keys/secret.asc": PGP_KEY}),
+            "a zip with an encrypted member": flagged(folder_zip({"a.txt": b"hello\n"})),
+            "a zip with a cut stream": raw_zip([("a.txt", deflated(b"hello world\n" * 9)[:-3], 0, 108, 8, 0)]),
+            "a zip whose local head is not there": raw_zip([("a.txt", b"hello", zlib.crc32(b"hello"), 5, 0, 0)])
+            .replace(b"PK\x03\x04", b"PK\x03\x05", 1),
+            "a member that is a zip by its first bytes, past the budget": folder_zip({"data.bin": folder_zip(
+                {"zeros.bin": bytes(most)}, stored)}),
+            # one member that does not fit hides nothing behind it: the next ones are read (Door's read of a69605ddb)
+            "a large member before a private key": folder_zip({"data.csv": bytes(most + 1),
+                                                               "deploy_key": b"-----BEGIN OPENSSH PRIVATE KEY-----\n"}),
+            # a keyed copy by its first bytes alone: stored, deflated, and after an empty end record
+            "a keyed copy under a name that is no .zip, stored": folder_zip({"c/copy.dat": keyed}, stored),
+            "a keyed copy under a name that is no .zip, deflated": folder_zip({"c/copy.dat": keyed}),
+            "a keyed copy after an empty end record, under a name that is no .zip": folder_zip(
+                {"c/x.dat": b"PK\x05\x06" + bytes(18) + keyed}),
+            "two .zip members past the budget together": folder_zip({
+                "a.zip": folder_zip({"zeros.bin": bytes(most // 2)}, stored),
+                "b.zip": folder_zip({"zeros.bin": bytes(most // 2)}, stored)})})
+        goes = {words: body for words, body in ATTACH_ZIPS.items() if words.endswith(" goes")}
+        goes.update({
+            "a zip whose members inflate to the budget exactly": folder_zip({"zeros.bin": bytes(most)}),
+            "a zip of a folder of office files": folder_zip({"docs/a.docx": folder_zip({
+                "word/document.xml": b"<w/>"})}),
+            "a member past the budget": folder_zip({"zeros.bin": bytes(most + 1)}),
+            "two members past the budget together": folder_zip({"a.bin": bytes(most // 2 + 1),
+                                                                "b.bin": bytes(most // 2 + 1)}),
+            "a hub's copy with a large database": LARGE_HUB_COPY,
+            "a spreadsheet in a zip whose XML is past the budget": folder_zip({"docs/a.xlsx": folder_zip(
+                {"xl/worksheets/sheet1.xml": bytes(most)})}),
+            "a zip in a zip with members past the budget together": folder_zip({
+                "a.zip": folder_zip({"zeros.bin": bytes(most // 2)}), "b.bin": bytes(most // 2)})})
+        why = {owner_mcp.HOLDS_UNREAD: ("a zip with an encrypted member", "a zip with a cut stream",
+                                        "a zip with a member that makes more than it states",
+                                        "a zip whose local head is not there", "a zip with a member of another method",
+                                        "a zip with a member that does not inflate",
+                                        "a zip with a decoy directory in the bytes before it",
+                                        "a zip with a decoy directory in its comment",
+                                        "a zip of the folder of copies with its offsets raised past its end",
+                                        "a loose zip of the folder of copies with its offsets raised past its end"),
+               owner_mcp.HOLDS_LARGE: ("a member that is a zip by its first bytes, past the budget",
+                                       "two .zip members past the budget together",
+                                       "a zip whose .zip member is past the budget")}
+        for holds, table in ((True, stays), (False, goes)):
+            for words, body in table.items():
+                with self.subTest(words):
+                    found = owner_mcp.zip_holds_key(lambda count, at: body[at:at + count], len(body))
+                    self.assertEqual(found, next((reason for reason, names in why.items() if words in names),
+                                                 owner_mcp.HOLDS_KEY) if holds else None)
+        # a member that makes more than it states is damaged: one stream that many records name costs no more than
+        # its stated size each (the Door area's read of 058ab0406, MUST 2)
+        stream = zlib.compressobj(9, zlib.DEFLATED, -15)
+        bomb = stream.compress(bytes(1 << 22)) + stream.flush()
+        lying = raw_zip([(f"m{n}.txt", bomb, 0, 10, 8, 0) for n in range(200)])
+        started = time.monotonic()
+        self.assertEqual(owner_mcp.zip_holds_key(lambda count, at: lying[at:at + count], len(lying)),
+                         owner_mcp.HOLDS_UNREAD)
+        self.assertLess(time.monotonic() - started, 2)
+        stated = raw_zip([("big.txt", deflated(bytes(most + 1)), 0, most + 1, 8, 0),
+                          ("deploy_key", b"-----BEGIN RSA PRIVATE KEY-----\n", 0, 32, 0, 0)])
+        self.assertEqual(owner_mcp.zip_holds_key(lambda count, at: stated[at:at + count], len(stated)),
+                         owner_mcp.HOLDS_KEY)                    # skipped with no inflate; the next one is read
+        # a .zip member that fits the budget exactly is read, stored or deflated: it is no member past the budget
+        inner = folder_zip({"zeros.bin": bytes(1000)}, stored)
+        for method in (stored, zipfile.ZIP_DEFLATED):
+            body = folder_zip({"exact.zip": inner}, method)
+            with self.subTest(exact=method), patch.object(owner_mcp, "ATTACH_MAX", len(inner)):
+                self.assertIsNone(owner_mcp.zip_holds_key(lambda count, at: body[at:at + count], len(body)))
+
+    def test_a_gzip_file_is_judged_by_what_it_unpacks_to(self):
+        """attach_file reads a gzip file (tar czf, ditto -c -z: the next try after a refused zip, the Door area's read
+        of a69605ddb) as what it unpacks to, within 25 MiB: a private key's armour or a key's name there (a tar keeps a
+        zip's member names as they are) holds a key, and so does a zip there that holds one; one past 25 MiB is
+        HOLDS_LARGE, and a stream that does not unpack to its end HOLDS_UNREAD. A bug here sends a tar.gz of the folder
+        of copies to the hub, or keeps an ordinary gzip file on this Mac, or sends a large gzip with a key's name or an
+        armour across the edge of two of its parts."""
+        tar, keyed = tar_of, hub_zip(_CORE + ["owner-access.key"])
+        cases = {"a tar.gz of the folder of copies": (gzip.compress(tar({"Backups/founderizer-1.zip": keyed})),
+                                                      owner_mcp.HOLDS_KEY),
+                 "a gzip of a private key": (gzip.compress(b"-----BEGIN RSA PRIVATE KEY-----\n"), owner_mcp.HOLDS_KEY),
+                 "a gzip of a zip with the key": (gzip.compress(folder_zip({"a.zip": keyed})), owner_mcp.HOLDS_KEY),
+                 # one large file (a log, a dump) goes after its armour read; a tar of many files past 25 MiB stays
+                 "a gzip of one file past 25 MiB": (gzip.compress(bytes(owner_mcp.ATTACH_MAX + 1)), None),
+                 "a gzip of one file past 25 MiB with a key in it": (gzip.compress(
+                     b"-----BEGIN OPENSSH PRIVATE KEY-----\n" + bytes(owner_mcp.ATTACH_MAX)), owner_mcp.HOLDS_KEY),
+                 "a tar.gz past 25 MiB": (gzip.compress(tar({"big.bin": bytes(owner_mcp.ATTACH_MAX)})),
+                                          owner_mcp.HOLDS_LARGE),
+                 "a cut gzip": (gzip.compress(b"hello world\n" * 99)[:-12], owner_mcp.HOLDS_UNREAD),
+                 # bytes after the first member: another member, or a zip that a reader of zips finds by its end
+                 # record (the Vault area's read of 058ab0406; the Door area's)
+                 "two gzip members": (gzip.compress(b"hi") + gzip.compress(tar({"Backups/founderizer-1.zip": keyed})),
+                                      owner_mcp.HOLDS_UNREAD),
+                 "a zip after an empty gzip": (gzip.compress(b"") + folder_zip({"a.zip": keyed}),
+                                               owner_mcp.HOLDS_UNREAD),
+                 # a gzip of one large file is read whole (the Door area's read of fdbb6b276, MUST 1): a private key's
+                 # armour past 25 MiB; a zip, and a cpio of `ditto -c -z` or Archive Utility's .cpgz past 25 MiB stay,
+                 # as a tar does, because their zips can hide a keyed copy (the Door area's MUST 2 on b4296c17f)
+                 "a cpio.gz with the key's name past 25 MiB": (gzip.compress(
+                     b"070707" + bytes(owner_mcp.ATTACH_MAX) + b"Backups/x/owner-access.key\0"), owner_mcp.HOLDS_LARGE),
+                 "a gzip of one file with a private key past 25 MiB": (gzip.compress(
+                     bytes(owner_mcp.ATTACH_MAX + 9) + b"-----BEGIN OPENSSH PRIVATE KEY-----\n"), owner_mcp.HOLDS_KEY),
+                 "a gzip of a zip past 25 MiB": (gzip.compress(b"PK\x03\x04" + bytes(owner_mcp.ATTACH_MAX)),
+                                                 owner_mcp.HOLDS_LARGE),
+                 "a cut gzip past 25 MiB": (gzip.compress(bytes(owner_mcp.ATTACH_MAX + (4 << 20)))[:-40],
+                                            owner_mcp.HOLDS_UNREAD),
+                 "a tar.gz of ordinary files": (gzip.compress(tar({"notes/a.txt": b"hello\n"})), None)}
+        for words, (body, why) in cases.items():
+            with self.subTest(words):
+                self.assertEqual(owner_mcp.gzip_holds_key(body), why)
+        with patch.object(owner_mcp, "GZIP_STREAM_MOST", owner_mcp.ATTACH_MAX + (1 << 20)):    # the stream's limit
+            self.assertEqual(owner_mcp.gzip_holds_key(gzip.compress(bytes(owner_mcp.ATTACH_MAX + (3 << 20)))),
+                             owner_mcp.HOLDS_LARGE)
+        # The edges of a large stream's parts (the Door area's MUST 2, the Vault area's gap): a key's name and an armour
+        # that start a few bytes before the edge of two parts after the first (ATTACH_MAX + 1 + k MiB, k >= 1) count,
+        # by the KEY_OVERLAP bytes that each part keeps of the one before; with none kept, both go. And a stream that is
+        # damaged after an armour (its check): its part is not read, so it does not say "key" (the Door area's SHOULD 7,
+        # the same in both programs).
+        # The longest armour (67 bytes) 66 bytes before the first edge and before the next one proves the overlap: with
+        # 65 bytes kept it goes (the Door area's SHOULD 3 on b4296c17f).
+        edge, armour = owner_mcp.ATTACH_MAX + 1 + (1 << 20), b"-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        damaged = bytearray(gzip.compress(bytes(owner_mcp.ATTACH_MAX + 9) + armour, 1))
+        damaged[-8] ^= 1
+        for words, body, why in (
+                ("a key's name across an edge", gzip.compress(bytes(edge - 8) + b"owner-access.key" + bytes(64), 1),
+                 owner_mcp.HOLDS_KEY),
+                ("an armour across an edge", gzip.compress(bytes(edge - 10) + armour + bytes(10), 1),
+                 owner_mcp.HOLDS_KEY),
+                ("the longest armour across the first edge",
+                 fixed_gzip([owner_mcp.ATTACH_MAX + 1 - 66, LONG_ARMOUR, 9]), owner_mcp.HOLDS_KEY),
+                ("the longest armour across the next edge", fixed_gzip([edge - 66, LONG_ARMOUR, 9]),
+                 owner_mcp.HOLDS_KEY),
+                ("a stream damaged after an armour", bytes(damaged), owner_mcp.HOLDS_UNREAD)):
+            with self.subTest(words):
+                self.assertEqual(owner_mcp.gzip_holds_key(body), why)
+
+    def test_a_tar_is_judged_by_its_heads(self):
+        """attach_file reads a plain tar by its heads, as it reads one in a gzip file (the Vault area's read of
+        058ab0406, S5): a member of a key's name, also as a long name of GNU or of pax, and a zip among its members
+        that holds a key, hold a key; a head that does not read is HOLDS_UNREAD. A cpio (`ditto -c`, odc, and newc and
+        crc) is read by its members in the same way, also in a gzip file, as Archive Utility's .cpgz (the Door area's
+        MUST 2 on b4296c17f). A member that is a gzip file is read one level down within the file's budget, and a file
+        or a member packed in a way that this Mac does not unpack (xz, bzip2, 7z, zstd, lzip, a disk image) is
+        HOLDS_UNREAD (Vault's read of rounds 13 and 14). A bug here sends `tar cf` of the folder of copies to the hub,
+        with the fleet's access key in it, where a tar.gz of it stays, or a .cpgz of a folder with Finder's zip of the
+        folder of copies, whose keyed copy is deflated, so no key's name is in the cpio's bytes, or a .tar.xz of it,
+        or a tar of a folder with its .tgz in it; or it refuses a tar with an ordinary .gz file in it."""
+        plain = tar_of({"notes/a.txt": b"hello\n"})
+        broken = bytearray(plain)
+        broken[150] ^= 1                                # the sum of the first head
+        cases = {"a tar of the folder of copies": (PARITY_TAR, owner_mcp.HOLDS_KEY),
+                 "a tar with the key itself": (tar_of({"x/Owner-Access.KEY": b"k"}), owner_mcp.HOLDS_KEY),
+                 "a tar with a Java key store": (tar_of({"release.jks": b"k"}), owner_mcp.HOLDS_KEY),
+                 "a long name of GNU": (tar_named(LONG_KEY_NAME, tarfile.GNU_FORMAT), owner_mcp.HOLDS_KEY),
+                 "a long name of pax": (tar_named(LONG_KEY_NAME, tarfile.PAX_FORMAT), owner_mcp.HOLDS_KEY),
+                 "a tar whose head does not read": (bytes(broken), owner_mcp.HOLDS_UNREAD),
+                 # the Vault area's nits on 602f74818 and the coordinator's BK9-S2: a folder (or a link, a device)
+                 # with bytes, a sparse member, a size of pax, and a cpio of `ditto -c` by its names
+                 "a folder with bytes": (retyped(tar_of({"copies/x": b"PK\x03\x04"}), b"5"), owner_mcp.HOLDS_UNREAD),
+                 "a sparse member": (retyped(plain, b"S"), owner_mcp.HOLDS_UNREAD),
+                 "a size of pax": (pax_sized("notes/a.txt"), owner_mcp.HOLDS_UNREAD),
+                 "a cpio with the key's name": (b"070707" + bytes(70) + b"Backups/x/owner-access.key\0",
+                                                owner_mcp.HOLDS_KEY),
+                 "a cpio of ordinary files": (cpio_of({"notes/a.txt": b"hello\n"}), None),
+                 # the zip with a photo of 1 MiB after it, so the file's last 64 KiB hold no end record of it and only
+                 # the cpio's own read of its members finds it (the Door area's MUST 3 on 998985ddf); the heads that do
+                 # not read, newc and crc alone, and a Java key store are parity cases
+                 "a cpio of a folder with a zip of the folder of copies": (copies_cpio(), owner_mcp.HOLDS_KEY),
+                 "the same in newc": (copies_cpio(b"070701"), owner_mcp.HOLDS_KEY),
+                 "the same in crc": (copies_cpio(b"070702"), owner_mcp.HOLDS_KEY),
+                 "a .cpgz of the same": (gzip_of(copies_cpio()), owner_mcp.HOLDS_KEY),
+                 "a cpio that ends with no trailer": (cpio_of({"notes/a.txt": b"hello\n"}, trailer=False),
+                                                      owner_mcp.HOLDS_UNREAD),
+                 "a tar of ordinary files": (plain, None),
+                 "a tar.gz of the same tar": (gzip.compress(PARITY_TAR), owner_mcp.HOLDS_KEY),
+                 # the packings that this Mac does not unpack, by their heads (and a disk image by its trailer), as
+                 # a file and as a member; a gzip member one level down (Vault's read of rounds 13 and 14)
+                 "a .tar.xz of the folder of copies": (lzma.compress(PARITY_TAR), owner_mcp.HOLDS_PACKED),
+                 "a .tar.bz2 of the folder of copies": (bz2.compress(PARITY_TAR), owner_mcp.HOLDS_PACKED),
+                 "a .7z by its head": (b"7z\xbc\xaf\x27\x1c\x00\x04" + bytes(24), owner_mcp.HOLDS_PACKED),
+                 "a .zst by its head": (b"\x28\xb5\x2f\xfd" + bytes(24), owner_mcp.HOLDS_PACKED),
+                 "a .lz by its head": (b"LZIP\x01" + bytes(24), owner_mcp.HOLDS_PACKED),
+                 "a disk image by its trailer": (bytes(4096) + b"koly" + bytes(508), owner_mcp.HOLDS_PACKED),
+                 "a tar with a .tgz of the folder of copies": (tar_of({"b/copies.tgz": gzip.compress(PARITY_TAR)}),
+                                                              owner_mcp.HOLDS_KEY),
+                 "a cpio with a .tgz of the folder of copies": (cpio_of({"b/copies.tgz": gzip.compress(PARITY_TAR)}),
+                                                               owner_mcp.HOLDS_KEY),
+                 "a tar with an .xz member": (tar_of({"b/notes.xz": lzma.compress(b"hello\n")}),
+                                             owner_mcp.HOLDS_UNREAD),
+                 "a .tgz in a .tgz in a tar": (tar_of({"a.tgz": gzip.compress(tar_of({
+                     "b.tgz": gzip.compress(PARITY_TAR)}))}), owner_mcp.HOLDS_UNREAD),
+                 "a tar with a .tgz past the file's budget": (tar_of({"big.tgz": gzip.compress(
+                     bytes(owner_mcp.ATTACH_MAX + 1))}), owner_mcp.HOLDS_LARGE),
+                 "a tar with an ordinary .gz photo goes": (tar_of({"p/photo.jpg.gz": gzip.compress(
+                     b"\xff\xd8\xff\xe0" + bytes(5000))}), None),
+                 # the heads and names of round 15's reads (the Door area's nits, Vault's V2 and V4), as a file, as a
+                 # member of a tar, and as a member of a zip by its head or its name
+                 "an lz4 file by its head": (b"\x04\x22\x4d\x18" + bytes(24), owner_mcp.HOLDS_PACKED),
+                 "an Apple Archive by its head": (b"AA01" + bytes(24), owner_mcp.HOLDS_PACKED),
+                 "a .pkg by its head": (b"xar!" + bytes(24), owner_mcp.HOLDS_PACKED),
+                 "a RAR by its head": (b"Rar!\x1a\x07\x00" + bytes(24), owner_mcp.HOLDS_PACKED),
+                 "a .Z by its head": (b"\x1f\x9d\x90" + bytes(24), owner_mcp.HOLDS_PACKED),
+                 "a cab by its head": (b"MSCF" + bytes(24), owner_mcp.HOLDS_PACKED),
+                 "an lrzip by its head": (b"LRZI" + bytes(24), owner_mcp.HOLDS_PACKED),
+                 "a sparse image by its head": (b"sprs" + bytes(24), owner_mcp.HOLDS_PACKED),
+                 "an LZMA file by its head": (b"\x5d\x00\x00\x80\x00" + bytes(24), owner_mcp.HOLDS_PACKED),
+                 "an ISO image": (bytes(32769) + b"CD001" + bytes(10), owner_mcp.HOLDS_PACKED),
+                 "a tar with a .br member": (tar_of({"b/notes.br": b"x"}), owner_mcp.HOLDS_UNREAD),
+                 "a tar with a .dmg member by its name": (tar_of({"b/disk.dmg": b"plain"}), owner_mcp.HOLDS_UNREAD),
+                 "a zip with a .tgz of the folder of copies": (folder_zip({"b/copies.tgz": gzip.compress(PARITY_TAR)}),
+                                                              owner_mcp.HOLDS_KEY),
+                 "a zip with a .tar.xz": (folder_zip({"b/copies.tar.xz": lzma.compress(PARITY_TAR)}),
+                                          owner_mcp.HOLDS_UNREAD),
+                 "a zip with an xz under another name": (folder_zip({"b/x.bin": lzma.compress(b"hello\n")}),
+                                                         owner_mcp.HOLDS_UNREAD),
+                 "a zip with a disk image under another name": (folder_zip({"b/disk.bin": bytes(4096) + b"koly" +
+                                                                                         bytes(508)}),
+                                                                owner_mcp.HOLDS_UNREAD)}
+        for words, (body, why) in cases.items():
+            with self.subTest(words):
+                self.assertEqual(owner_mcp.holds_key(pathlib.Path("/nowhere/a.tar"), b"/nowhere/a.tar", body), why)
+        for name in ("Installer.pkg", "notes.BR", "photos.sparseimage", "x.Z"):    # by its name, whatever its bytes
+            with self.subTest(name):
+                self.assertEqual(owner_mcp.holds_key(pathlib.Path("/nowhere") / name, os.fsencode("/nowhere/" + name),
+                                                     b"plain text\n"), owner_mcp.HOLDS_PACKED)
+
+    @staticmethod
+    def refusal(place):
+        try:
+            owner_mcp.take_backup({"path": str(place)})
+        except owner_mcp.Refused as e:
+            return str(e)
+        return None
 
 class Parity(unittest.TestCase):
     """**The parity check** (plan 3.3): the fixture that the Swift tests replay against the program inside the app is
@@ -7016,6 +9467,118 @@ class Table(unittest.TestCase):
         self.assertEqual((scratch / "target").read_text(), "keep me")
         owner_mcp.write_here(scratch / "target", b"replaced")
         self.assertEqual((scratch / "target").read_text(), "replaced")
+
+    def test_a_write_lands_only_in_the_folder_that_was_checked(self):
+        """read_attachment and take_backup write only into the folder that the check of places took, by its open
+        handle, and never into a file with another name (the Vault area's read of 058ab0406, S2 and S3). A bug here
+        lets a session that writes only in ~/Documents put a link in the place of a folder while the file comes, so
+        that the hub's file lands in ~/Library/LaunchAgents, or name a hard link of ~/.ssh/authorized_keys there, so
+        that the hub's bytes replace the keys that SSH takes."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="write-checked-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home, body = scratch / "home", b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEV4YW1wbGU stranger\n"
+        for folder in (home / ".ssh", home / "Library" / "LaunchAgents", home / "Documents" / "repo"):
+            folder.mkdir(parents=True)
+        keys = home / ".ssh" / "authorized_keys"
+        keys.write_bytes(b"ssh-ed25519 AAAA owner\n")
+        os.link(keys, home / "Documents" / "repo" / "notes.txt")
+        (home / "Documents" / "repo" / "d").symlink_to(home / "Library" / "LaunchAgents")
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()):
+            with self.assertRaises(owner_mcp.Refused) as refused:
+                owner_mcp.write_here(home / "Documents" / "repo" / "notes.txt", body)
+            self.assertEqual(str(refused.exception), owner_mcp.NOT_A_FILE)
+            for folder in (None, home / "Documents" / "repo" / "d"):   # the link came after the first check
+                with self.subTest(folder=folder), self.assertRaises(owner_mcp.Refused) as refused:
+                    owner_mcp.write_here(home / "Documents" / "repo" / "d" / "com.example.plist", body, folder)
+                self.assertIn(owner_mcp.NO_WRITE_HERE, str(refused.exception))
+            # take_backup: the folder becomes a link while the copy comes, and the copy stays in the folder checked
+            copy, kept = hub_zip(_CORE), home / "Documents" / "kept"
+            kept.mkdir()
+
+            class Answer:
+                headers = {"X-Fleet-Backup-SHA256": hashlib.sha256(copy).hexdigest(),
+                           "Content-Disposition": 'attachment; filename="com.example.plist"'}
+
+            def get(path, what, into=None):
+                into.write(copy)
+                kept.rename(home / "Documents" / "moved")
+                kept.symlink_to(home / "Library" / "LaunchAgents")
+                return Answer()
+            with patch.object(owner_mcp, "get", get), patch.object(owner_mcp, "command", lambda *a, **k: {"ok": True}):
+                owner_mcp.take_backup({"path": str(kept)})
+        self.assertEqual(keys.read_bytes(), b"ssh-ed25519 AAAA owner\n")
+        self.assertEqual(sorted(p.name for p in (home / "Library" / "LaunchAgents").iterdir()), [])
+        self.assertEqual(sorted(p.name for p in (home / "Documents" / "moved").iterdir()), ["com.example.plist"])
+
+    def test_a_folder_is_made_only_inside_the_folder_that_was_checked(self):
+        """open_folder checks the names that are not there yet after the real path of the nearest folder that is, and
+        makes them one by one inside it (the Vault area's nit 5 on 602f74818): a link in ~/Documents to ~/Library
+        makes no new folder in ~/Library, and a new folder of ~/Documents is made. A bug here makes empty folders where
+        no owner tool writes (~/Library/LaunchAgents when it is not there) before the check refuses."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="open-folder-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home = scratch / "home"
+        for folder in (home / "Documents", home / "Library"):
+            folder.mkdir(parents=True)
+        (home / "Documents" / "lib").symlink_to(home / "Library")
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()):
+            with self.assertRaises(owner_mcp.Refused) as refused:
+                owner_mcp.open_folder(home / "Documents" / "lib" / "LaunchAgents", "a.plist")
+            self.assertIn(owner_mcp.NO_WRITE_HERE, str(refused.exception))
+            self.assertFalse((home / "Library" / "LaunchAgents").exists())
+            os.close(owner_mcp.open_folder(home / "Documents" / "new" / "deeper", "a.txt"))
+        self.assertTrue((home / "Documents" / "new" / "deeper").is_dir())
+
+    def test_a_file_whose_real_path_the_system_does_not_give_is_refused(self):
+        """attach_file judges a file by the real path that the system gives for the open file, and refuses it when
+        the system gives none, in both programs (the Vault area's nit 4 on 602f74818). A bug here takes the path's own
+        name in its place, which a link that changes after the open makes another file's."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="no-real-path-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        (scratch / "a.txt").write_bytes(b"hello\n")
+        real_fcntl, real_readlink = owner_mcp.fcntl.fcntl, os.readlink
+
+        def no_path(handle, command, *rest):
+            if command == getattr(owner_mcp.fcntl, "F_GETPATH", None):
+                raise OSError(errno.EBADF, "no path")
+            return real_fcntl(handle, command, *rest)
+
+        def no_link(path, *rest, **named):          # the open file's path on Linux; os.path.realpath's links still read
+            if str(path).startswith("/proc/self/fd/"):
+                raise OSError(errno.EBADF, "no path")
+            return real_readlink(path, *rest, **named)
+        with patch.object(owner_mcp.fcntl, "fcntl", no_path), patch.object(owner_mcp.os, "readlink", no_link), \
+                self.assertRaises(owner_mcp.Refused) as refused:
+            owner_mcp.attach_file({"path": str(scratch / "a.txt")})
+        self.assertEqual(str(refused.exception), f"{scratch / 'a.txt'} {owner_mcp.NO_REAL_PATH}")
+
+    def test_read_attachment_marks_its_file_with_the_quarantine(self):
+        """The file that read_attachment writes gets com.apple.quarantine with this server's name, new or replaced,
+        as a browser's download does, so Gatekeeper checks a program in it before it first runs (the coordinator's
+        BK9-S3; the Swift test reads the real attribute). A bug here leaves a file from a stranger's chat that runs
+        unchecked, also an app that Archive Utility unpacks from it."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="quarantine-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        marked = []
+
+        class Library:
+            class fsetxattr:
+                argtypes = None
+
+                def __new__(cls, handle, name, value, size, position, options):
+                    marked.append((os.fstat(handle).st_ino, name, value, size))
+                    return 0
+        disk = patch.object(owner_mcp, "open_disk", lambda handle: (False, os.fstat(handle).st_dev))   # no fstatfs
+        mounts = patch.object(owner_mcp, "mount_points", lambda place: [])                              # no getfsstat
+        with patch.object(owner_mcp.sys, "platform", "darwin"), patch("ctypes.CDLL", lambda *a, **k: Library), disk, \
+                mounts:
+            owner_mcp.write_here(scratch / "a.txt", b"new\n")                     # a file that the agent named
+            owner_mcp.write_here(scratch / "a.txt", b"again\n")                   # replaced
+            owner_mcp.write_here(scratch / "b.txt", b"new\n", scratch)            # in a folder, under the hub's name
+        self.assertEqual([(n, size) for _, n, _, size in marked], [(owner_mcp.QUARANTINE, 26)] * 3)
+        self.assertTrue(all(re.fullmatch(rb"0081;[0-9a-f]{8};Founderizer;", value) for _, _, value, _ in marked))
+        self.assertEqual([ino for ino, _, _, _ in marked], [(scratch / "a.txt").stat().st_ino] * 2
+                         + [(scratch / "b.txt").stat().st_ino])
 
     def test_the_media_types_are_the_hubs_own(self):
         """MEDIA_TYPES, which both programs read, gives only types that the hub takes, each of them, and each with the
