@@ -7255,6 +7255,11 @@ MAC_SIGNIN_LEFT = 3600
 # seconds that a token which the renewal has just changed lasts at least: one that lasts less than MAC_SIGNIN_LEFT is
 # still given then, so that no start is refused while the provider gives tokens that last less than an hour
 MAC_SIGNIN_RENEWED_LEFT = 300
+# seconds that a token which the renewal left as it was (a renewal that failed, or a program that kept the token) lasts
+# at least for the start to go on with it: Claude Code itself renews only in a token's last 5 minutes, so a renewal that
+# failed or gave back the still valid token refused each Mac start for up to 55 minutes, twice a day (T-8943). The
+# renewal still runs first at each start under MAC_SIGNIN_LEFT; with less than this left, or none, the start is refused.
+MAC_SIGNIN_KEPT_LEFT = 600
 # The variables of the helper's own environment that decide where the renewal's requests go and which certificates
 # they trust: the run's --settings give each again (empty where the helper has none), over an `env` map in
 # ~/.claude.json, which a session writes (mac_renew_sign_in)
@@ -7612,7 +7617,7 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
     return "\n".join(lines) + "\n"
 
 
-def mac_sign_in(runtime, environ=None, run=subprocess.run, clock=time.time):
+def mac_sign_in(runtime, environ=None, run=subprocess.run, clock=time.time, say=None):
     """{variable: access token} for a task session of `runtime` in its Mac box: the sign-in that the runtime keeps in
     the login Keychain (lifecycle fact keychain_sign_in), which the box closes. The helper reads the item outside every
     box, with the runtime's own command (SECURITY find-generic-password -w) for its own item (its service, with the
@@ -7623,17 +7628,26 @@ def mac_sign_in(runtime, environ=None, run=subprocess.run, clock=time.time):
 
     An access token that lasts less than MAC_SIGNIN_LEFT seconds more, or that has run out, is renewed first: once,
     here, outside every box, by the runtime's own program under its own lock (mac_renew_sign_in), and the item is read
-    again; a new token there is given when it lasts MAC_SIGNIN_RENEWED_LEFT seconds more. A session in a box cannot
-    renew it, and without this nothing renewed it until a person used the agent.
+    again; a new token there is given when it lasts MAC_SIGNIN_RENEWED_LEFT seconds more. When the renewal left the
+    item's token as it was (it failed, or the program kept a token that is still valid), that token is given while it
+    lasts MAC_SIGNIN_KEPT_LEFT seconds more, so a renewal that fails does not stop each start for the last hour of a
+    token. A session in a box cannot renew it, and without this nothing renewed it until a person used the agent.
+    After each renewal, `say` (the helper's log, as Helper.say, by default) gets one line of fixed words, which says
+    how it ended ("renewed", or "kept" with the renewal's own words: mac_renew_sign_in) and never a token, the
+    program's output or the provider's answer.
 
     {} for a runtime without the fact, and for an item that is not there or that cannot be read, or that holds no
     access token (an API key in place of a sign-in, a locked Keychain, a helper outside the login session, a sign-in
     that the program ended and cleared): the session then starts with what else it has, and its own read in the box
     finds nothing, as such a read finds nothing outside it. A token with no end is given as it is. Raises Refused,
     with why, for a token that runs out within MAC_SIGNIN_LEFT when the item has no refresh token, when its refresh
-    token has ended (then only a new sign-in helps), and when the renewal left the same token, or a new one that runs
-    out within MAC_SIGNIN_RENEWED_LEFT: the helper tries the start again later (Helper.handle_events), and the hub hears
-    why (report_start)."""
+    token has ended (then only a new sign-in helps), when the renewal left no token in the item, when it left the same
+    token with less than MAC_SIGNIN_KEPT_LEFT seconds (or none) left, and when it gave a new one that runs out within
+    MAC_SIGNIN_RENEWED_LEFT: the helper tries the start again later (Helper.handle_events), and the hub hears why
+    (report_start)."""
+    if say is None:
+        def say(text):
+            print(time.strftime("%H:%M:%S"), text, flush=True)
     fact = runtime_fact(runtime, "keychain_sign_in")
     if not fact:
         return {}
@@ -7685,11 +7699,17 @@ def mac_sign_in(runtime, environ=None, run=subprocess.run, clock=time.time):
             renewed = read()
             fresh = renewed["token"] not in (None, item["token"])
             least = MAC_SIGNIN_RENEWED_LEFT if fresh else MAC_SIGNIN_LEFT
-            if renewed["token"] is None or left(renewed["ends"]) is not None and left(renewed["ends"]) < least:
+            # the same token still in the item, as the renewal left it: given while it lasts MAC_SIGNIN_KEPT_LEFT more
+            lasts = left(renewed["ends"])
+            kept = renewed["token"] == item["token"] and (lasts is None or lasts >= MAC_SIGNIN_KEPT_LEFT)
+            if not kept and (renewed["token"] is None or lasts is not None and lasts < least):
                 why = "the new token of its renewal outside the sandbox runs out as soon" if fresh else \
                     f"its renewal outside the sandbox did not renew it ({said})"
                 raise Refused(f"the agent's {label} sign-in on this Mac runs out within {least // 60} minutes, and "
                               f"{why}: the next start of the task tries again")
+            say(f"{label} sign-in renewal outside the sandbox: renewed" if fresh else
+                f"{label} sign-in renewal outside the sandbox: kept ({said}); the start goes on with its token" +
+                ("" if lasts is None else f", which lasts {int(lasts // 60)} more minutes"))
             item = renewed
     return {fact["env"]: item["token"]}
 

@@ -3796,8 +3796,9 @@ def conversation_closed_rules(agent, person):
         "- You have no shell, no files, no browser, no logins and no keys in this window, and you cannot do work "
         "here. Promise no date, no price and no result.",
         (f"- Work goes to your team with ask_team, as {person['name']}'s own words, with the ids of their messages in "
-         f"messages, and you tell them that you asked. A question about one record goes with that record's id in "
-         f"record, as a message of theirs or yours here names it, one record for each ask." +
+         f"messages, and you tell them that you asked. A request or a question about one record (to read it, "
+         f"draft on it, note it, or what else its tools allow) goes with that record's id in record, as a message "
+         f"of theirs or yours here names it, one record for each ask." +
          (f" A lasting wish of theirs (\"from now on\", \"for next time\") goes in an ask of its own, with no "
           f"record, so that it is kept."
           if person_scope(person["id"], agent) is None else "") if staff else

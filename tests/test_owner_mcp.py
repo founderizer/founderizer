@@ -59,7 +59,7 @@ needs_the_apps = unittest.skipUnless((HERE / "app").is_dir(),
 def load_tests(loader, _tests, _pattern):
     return unittest.TestSuite(cls(name) for cls in (Admin, Boundary, FromNothing, McpServers, Refusals,
                                                     Install, Progress, RootThroughSudo, NoSecret, Shape, Table,
-                                                    Parity, SecretGive, ShareStanding, ShareStandingNoWorker,
+                                                    Parity, Connect, SecretGive, ShareStanding, ShareStandingNoWorker,
                                                     VaultReading, GoogleConnect,
                                                     FolderGrant, Cloud, CompanyLogoFile, CopyWithAccessKey)
                               for name in cls.__dict__ if name.startswith("test_"))
@@ -6530,6 +6530,75 @@ class Parity(unittest.TestCase):
         self.assertTrue(parity_older((400, {}, b'{"error": "unknown field foo"}')))
         self.assertFalse(parity_older((404, {}, b'{"error": "no such attachment"}')))
         self.assertFalse(parity_older((409, {}, b'{"error": "unknown field foo"}')))
+
+
+class Connect(unittest.TestCase):
+    """`owner_mcp.py --connect` (owner decision D5): the setup text of five clients for this server, as
+    `founderizer-cli connect` gives it for the program inside the app. A shell line for Claude Code and Codex, and a
+    JSON for the clients that read a file of their own: Antigravity, Cursor and Claude Desktop. Each one names the
+    whole path, never `~`. It gives no allow rule, because this server has no `call` verb."""
+
+    PYTHON, SCRIPT = "/Applications/Test Copy.app/python3", "/Users/owner/fleet-pilot/owner_mcp.py"
+    ENTRY = ('{"mcpServers": {"founderizer": {"args": ["/Users/owner/fleet-pilot/owner_mcp.py"], '
+             '"command": "/Applications/Test Copy.app/python3"}}}')
+
+    def test_each_client_gets_its_line_or_its_json_with_the_whole_path(self):
+        lines = owner_mcp.connect_lines([self.PYTHON, self.SCRIPT], "/Users/owner")
+        words = "'/Applications/Test Copy.app/python3' /Users/owner/fleet-pilot/owner_mcp.py"
+        self.assertEqual(lines, [
+            "Claude Code:",
+            "  claude mcp add --scope user founderizer -- " + words,
+            "Codex:",
+            "  codex mcp add founderizer -- " + words,
+            "Antigravity, merge this into /Users/owner/.gemini/antigravity/mcp_config.json and keep its other "
+            "servers:",
+            "  " + self.ENTRY,
+            "Cursor, merge this into /Users/owner/.cursor/mcp.json and keep its other servers:",
+            "  " + self.ENTRY,
+            "Claude Desktop, merge this into /Users/owner/Library/Application Support/Claude/"
+            "claude_desktop_config.json and keep its other servers:",
+            "  " + self.ENTRY])
+        self.assertFalse(any("Bash(" in line or "~" in line for line in lines))
+
+    def test_a_path_with_quotes_reads_back_whole_in_the_shell_and_in_json(self):
+        """A path with an apostrophe, a double quote, a backslash or a space: the shell line splits back into the same
+        words and each JSON reads back as the same command. A bug here gives a line that starts another program."""
+        command = ["/Users/owner/O'Brien/My \"Tools\"\\/python3", "/Users/owner/O'Brien/fleet pilot/owner_mcp.py"]
+        lines = owner_mcp.connect_lines(command, "/Users/owner/O'Brien")
+        for place, start in ((1, "claude mcp add --scope user founderizer -- "), (3, "codex mcp add founderizer -- ")):
+            self.assertTrue(lines[place].startswith("  " + start), lines[place])
+            self.assertEqual(shlex.split(lines[place][len("  " + start):]), command)
+        entries = [json.loads(line[2:]) for line in lines[5::2]]
+        self.assertEqual(len(entries), 3)
+        for entry in entries:
+            self.assertEqual(entry, {"mcpServers": {"founderizer": {"command": command[0], "args": command[1:]}}})
+        # the same words as the app's program: plain when it needs no quotes, else single quotes
+        self.assertEqual(owner_mcp.shell_word("/a/b-c_d.e+f@g"), "/a/b-c_d.e+f@g")
+        self.assertEqual(owner_mcp.shell_word("/a b/é"), "'/a b/é'")
+        self.assertEqual(owner_mcp.shell_word("/O'Brien"), "'/O'\\''Brien'")
+
+    def test_the_flag_prints_this_python_and_this_files_whole_path(self):
+        home = tempfile.mkdtemp(prefix="fleet-connect-")
+        self.addCleanup(shutil.rmtree, home, True)
+        printed = subprocess.run([sys.executable, "-B", str(HERE / "owner_mcp.py"), "--connect"], cwd=home,
+                                 env=dict(os.environ, HOME=home), capture_output=True, text=True, timeout=60,
+                                 check=True).stdout
+        script = os.path.abspath(str(HERE / "owner_mcp.py"))
+        self.assertEqual(printed.splitlines(), owner_mcp.connect_lines([sys.executable, script], home))
+        self.assertIn(f"Cursor, merge this into {home}/.cursor/mcp.json and keep its other servers:", printed)
+        self.assertNotIn("~", printed)
+        self.assertEqual(os.listdir(home), [])          # it writes no file of a client: the owner's agent does
+
+    @needs_the_apps
+    def test_the_apps_program_gives_the_same_clients_words_and_files(self):
+        swift = (HERE / "app/Sources/FleetOwnerAPI/OwnerCLI.swift").read_text()
+        files = re.search(r"static let connectFiles: \[\(client: String, file: String\)\] = \[(.*?)\]\n", swift, re.S)
+        self.assertEqual(tuple(re.findall(r'\("([^"]+)", "([^"]+)"\)', files.group(1) if files else "")),
+                         owner_mcp.CONNECT_FILES)
+        self.assertIn('"' + re.sub(r"\{(\w+)\}", r"\\(\1)", owner_mcp.CONNECT_MERGE) + '"', swift)
+        for client, start in owner_mcp.CONNECT_SHELL:
+            self.assertIn(f'"{start}\\(word) mcp --set owner"', swift)
+            self.assertIn(f'"{client}:"', swift)
 
 
 class CompanyLogoFile(unittest.TestCase):

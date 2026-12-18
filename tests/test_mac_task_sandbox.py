@@ -10,7 +10,9 @@ the Mac's own kernel. No test here runs /usr/bin/security or reads a Keychain: t
 boxed session (mac_sign_in) is read through a stand-in of its command.
 
 Run: python3 -m unittest test_mac_task_sandbox"""
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -783,7 +785,7 @@ class SignIn(unittest.TestCase):
         """A stand-in of SECURITY and of the runtime's program: each call's words go into self.calls. SECURITY gives
         self.item as the program gives a password; the program does what Claude Code does with its model address on
         the helper's stand-in (self.grant: "renew", "refuse" as the token address refuses a dead refresh token,
-        "hang")."""
+        "fail" as a token request that fails and leaves the item as it was, "hang")."""
         self.item = item
 
         def run(words, **options):
@@ -823,7 +825,7 @@ class SignIn(unittest.TestCase):
         def refresh():
             if self.grant == "renew":
                 self.item = self.stored((self.NOW + self.lasts) * 1000, access=NEW_ACCESS, refresh=NEW_REFRESH)
-            else:
+            elif self.grant == "refuse":
                 self.item = self.stored(0, access="", refresh="")
             return self.grant == "renew"
         if self.item["claudeAiOauth"]["expiresAt"] / 1000 - self.NOW <= 300 and not refresh():
@@ -984,8 +986,9 @@ class SignIn(unittest.TestCase):
 
     def test_a_renewal_that_fails_or_a_sign_in_that_ended_stops_the_start_with_why(self):
         """A start whose token runs out within the hour and that no renewal renewed is refused with why, which the hub
-        hears (report_start), and the helper tries it again later: a refresh token that the provider refused (Claude
-        Code then clears the item), a program that does not end, and no program. A refresh token that has ended, or no
+        hears (report_start), and the helper tries it again later, when the item lost its token or the token lasts
+        less than MAC_SIGNIN_KEPT_LEFT: a refresh token that the provider refused (Claude Code then clears the item),
+        a program that does not end, and no program. A refresh token that has ended, or no
         refresh token, needs a person: no program runs for it. Bug: a dead token given to the session, a renewal that
         runs for an ended sign-in each time, or a refusal that does not say why."""
         for grant, left, program, why in (
@@ -1026,6 +1029,105 @@ class SignIn(unittest.TestCase):
                 self.sign_in()
             self.assertIn("runs out within 5 minutes, and the new token of its renewal outside the sandbox runs out as "
                           "soon", str(refused.exception))
+
+    def saying(self, lines, program="/synthetic/claude"):
+        """mac_sign_in as sign_in calls it, its log lines in `lines`, `program` as Claude Code's (None: none)."""
+        with patch.object(lifecycle, "exe", lambda name, home=None: program):
+            return fleet.mac_sign_in("claude", environ={"USER": "example"}, run=self.run, clock=lambda: self.NOW,
+                                     say=lines.append)
+
+    def test_a_renewal_that_leaves_a_token_with_10_minutes_more_lets_the_start_go_on_and_says_why(self):
+        """T-8943: Claude Code renews a token only in its last 5 minutes, and the helper's renewal outside the box can
+        fail (a token request that fails, a program that does not end, no program) and leave the item's token as it
+        was. That token is given while it lasts MAC_SIGNIN_KEPT_LEFT (10 minutes) more, after the renewal was tried,
+        and the helper's log gets one line of fixed words that says how the renewal ended: never the access token,
+        the refresh token, the program's output or the provider's answer. Bugs: each Mac start refused for up to 55
+        minutes, twice a day, while the renewal fails; a start that goes on with no renewal tried; a log line that
+        holds a secret."""
+        self.assertEqual(fleet.MAC_SIGNIN_KEPT_LEFT, 600)
+        for grant, left, program, how, asked in (
+                ("fail", 30 * 60, "/synthetic/claude", "the stored token came only", [("stored", 401)]),
+                ("fail", fleet.MAC_SIGNIN_KEPT_LEFT, "/synthetic/claude", "the stored token came only",
+                 [("stored", 401)]),
+                ("hang", 45 * 60, "/synthetic/claude",
+                 f"the program did not end in {fleet.MAC_SIGNIN_RENEW_WAIT} seconds", []),
+                ("renew", 20 * 60, None, "no Claude Code program on this Mac", [])):
+            with self.subTest(grant=grant, left=left, program=program):
+                self.calls, self.asked, self.grant, lines = [], [], grant, []
+                self.run = self.keychain(self.stored((self.NOW + left) * 1000))
+                self.assertEqual(self.saying(lines, program), {"CLAUDE_CODE_OAUTH_TOKEN": ACCESS})
+                self.assertEqual(len(self.program_calls()), 1 if program else 0)       # the renewal ran first
+                self.assertEqual(self.asked, asked)
+                self.assertEqual(lines, [f"Claude Code sign-in renewal outside the sandbox: kept ({how}); the start "
+                                         f"goes on with its token, which lasts {left // 60} more minutes"])
+                for secret in (ACCESS, REFRESH, NEW_ACCESS, NEW_REFRESH):
+                    self.assertNotIn(secret, lines[0])
+        # by default the line goes to the helper's log (its output, as Helper.say), with the same fixed words alone
+        self.calls, self.grant = [], "fail"
+        self.run = self.keychain(self.stored((self.NOW + 30 * 60) * 1000))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.sign_in(), {"CLAUDE_CODE_OAUTH_TOKEN": ACCESS})
+        self.assertRegex(out.getvalue(), r"\A\d\d:\d\d:\d\d Claude Code sign-in renewal outside the sandbox: kept "
+                                         r"\(the stored token came only\); the start goes on with its token, which "
+                                         r"lasts 30 more minutes\n\Z")
+        for secret in (ACCESS, REFRESH):
+            self.assertNotIn(secret, out.getvalue())
+
+    def test_a_renewal_that_leaves_less_than_10_minutes_or_no_token_still_stops_the_start(self):
+        """A token that the renewal left as it was is still refused, with why, when it lasts less than
+        MAC_SIGNIN_KEPT_LEFT more or has run out, and so is a start whose renewal left no token in the item (a refresh
+        token that the provider refused, which Claude Code then clears), whatever the old token had left. The renewal
+        is tried first each time, and the refusal holds no secret. Bugs: a start given a token that runs out in its
+        first task step, a dead token, or a token that Claude Code has cleared."""
+        for grant, left, why in (
+                ("fail", fleet.MAC_SIGNIN_KEPT_LEFT - 1, "the stored token came only"),
+                ("hang", 5 * 60, f"the program did not end in {fleet.MAC_SIGNIN_RENEW_WAIT} seconds"),
+                ("fail", -60, "no request came"),                   # ran out a minute ago
+                ("fail", -8 * 3600, "no request came"),             # ran out long ago
+                ("refuse", 30 * 60, "the stored token came only")):
+            with self.subTest(grant=grant, left=left):
+                self.calls, self.asked, self.grant, lines = [], [], grant, []
+                self.run = self.keychain(self.stored((self.NOW + left) * 1000))
+                with self.assertRaises(fleet.Refused) as refused:
+                    self.saying(lines)
+                self.assertIn(f"runs out within 60 minutes, and its renewal outside the sandbox did not renew it "
+                              f"({why})", str(refused.exception))
+                self.assertEqual(len(self.program_calls()), 1)
+                self.assertEqual(lines, [])
+                for secret in (ACCESS, REFRESH, NEW_ACCESS, NEW_REFRESH):
+                    self.assertNotIn(secret, str(refused.exception))
+        # an item that cannot be read after the renewal (a locked Keychain, an item that is gone): no token is known
+        # to be there, so the old one, with 30 minutes left, is not given either
+        self.calls, self.grant, lines = [], "fail", []
+        keychain = self.keychain(self.stored((self.NOW + 30 * 60) * 1000))
+
+        def gone(words, **options):
+            done = keychain(words, **options)
+            if words[0] != fleet.SECURITY:
+                self.item = None
+            return done
+        self.run = gone
+        with self.assertRaises(fleet.Refused) as refused:
+            self.saying(lines)
+        self.assertIn("did not renew it (the stored token came only)", str(refused.exception))
+        self.assertEqual(lines, [])
+
+    def test_a_renewal_that_renews_gives_the_new_token_and_says_renewed(self):
+        """A renewal that gave a new token gives the session the new one, also when the old one still had more than
+        MAC_SIGNIN_KEPT_LEFT left, and the log says "renewed" alone; a token that lasts the hour runs no renewal and
+        says nothing. Bug: the kept token given over a new one (whose refresh spent the old refresh token), or a log
+        line that holds a token."""
+        for left in (50 * 60, 20 * 60, 2 * 60, -60):
+            with self.subTest(left=left):
+                self.calls, self.asked, self.grant, lines = [], [], "renew", []
+                self.run = self.keychain(self.stored((self.NOW + left) * 1000))
+                self.assertEqual(self.saying(lines), {"CLAUDE_CODE_OAUTH_TOKEN": NEW_ACCESS})
+                self.assertEqual(lines, ["Claude Code sign-in renewal outside the sandbox: renewed"])
+        lines = []
+        self.calls = []
+        self.run = self.keychain(self.stored((self.NOW + fleet.MAC_SIGNIN_LEFT + 1) * 1000))
+        self.assertEqual(self.saying(lines), {"CLAUDE_CODE_OAUTH_TOKEN": ACCESS})
+        self.assertEqual((self.program_calls(), lines), ([], []))
 
     def test_the_item_has_the_name_that_claude_code_gives_it(self):
         """Claude Code adds the first 8 hex of its folder's SHA-256 to the item's name when CLAUDE_CONFIG_DIR names a

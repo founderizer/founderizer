@@ -600,9 +600,10 @@ TOOLS = [
                      "description": "The person's messages that the question comes from, each as CM-<number>: their "
                                     "own words reach the task, which keeps a lasting wish of theirs in those words. "
                                     "With record, also your own message here that names the record"},
-        "record": {"type": "string", "description": "A colleague's question about one record: its id, as a "
-                                                   "message of messages writes it. The task reads that record, "
-                                                   "read only, and keeps no wish"}},
+        "record": {"type": "string", "description": "A colleague's question or request about one record: its "
+                                                   "id, as a message of messages writes it. The task gets that "
+                                                   "record's tools, to read it or do what they allow, and keeps "
+                                                   "no wish"}},
        ["question"])),
     ("worker", "open_work", t_open_work,
      "Open larger work from this conversation as a task of your own, with your own line as its requester. It runs in "

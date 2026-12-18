@@ -27,6 +27,12 @@ local server:
 }}}
 ```
 
+`python3 owner_mcp.py --connect` prints this setup for five clients, with the whole path of this
+Python and of this file and no `~`: the line for Claude Code and for Codex, and the JSON that
+Antigravity, Cursor and Claude Desktop each read from a file of their own, with that file's whole
+path. It is the text of `founderizer-cli connect` (below) for this server, with no allow rule,
+because this server has no `call`. It writes no file and sends nothing.
+
 `FOUNDERIZER_HUB` can be left out: then the agent calls `use_hub` once with the address, or
 `install_hub` and `claim_hub` when there is no hub yet, and the server writes the address into
 `~/.founderizer/hub`. That file is no credential. `claim_hub` and `use_hub` take only the hub's
@@ -283,14 +289,33 @@ that name and the app's own `Founderizer` as one file). It is built from `app/` 
 `FleetOwnerAPI` and the program `FounderizerCLI`) and signed inside the app with the hardened
 runtime, and each app update brings it up to date.
 
-**Give it to an agent.** `founderizer-cli connect` prints the two lines, with the whole path and no
-`~`, and the allow rule for `call` alone (below):
+**Give it to an agent.** `founderizer-cli connect` prints the setup for five clients, with the
+whole path and no `~` (owner decision D5, CLI text only: the app shows none of it). First the line
+for Claude Code and for Codex, and the allow rule for `call` alone (below). Then the JSON for the
+three clients that read a file of their own, each with that file's whole path: Antigravity (it has
+no `mcp add`), Cursor and Claude Desktop. The agent merges the JSON into `mcpServers` there and
+keeps the other servers of the file:
 
 ```
-claude mcp add --scope user founderizer -- /Users/<you>/.founderizer/cli mcp --set owner
-codex mcp add founderizer -- /Users/<you>/.founderizer/cli mcp --set owner
-Bash(/Users/<you>/.founderizer/cli call:*)
+Claude Code:
+  claude mcp add --scope user founderizer -- /Users/<you>/.founderizer/cli mcp --set owner
+Codex:
+  codex mcp add founderizer -- /Users/<you>/.founderizer/cli mcp --set owner
+Claude Code, the allow rule for founderizer-cli call alone (reads; never a rule for write):
+  Bash(/Users/<you>/.founderizer/cli call:*)
+Antigravity, merge this into /Users/<you>/.gemini/antigravity/mcp_config.json and keep its other servers:
+  {"mcpServers": {"founderizer": {"args": ["mcp", "--set", "owner"], "command": "/Users/<you>/.founderizer/cli"}}}
+Cursor, merge this into /Users/<you>/.cursor/mcp.json and keep its other servers:
+  {"mcpServers": {"founderizer": {"args": ["mcp", "--set", "owner"], "command": "/Users/<you>/.founderizer/cli"}}}
+Claude Desktop, merge this into /Users/<you>/Library/Application Support/Claude/claude_desktop_config.json and keep its other servers:
+  {"mcpServers": {"founderizer": {"args": ["mcp", "--set", "owner"], "command": "/Users/<you>/.founderizer/cli"}}}
 ```
+
+A path that needs quotes stands in single quotes in a shell line, and the JSON escapes a quote and
+a backslash, so each reads back as the same path. The first six lines did not change when the
+three clients came (18 December 2026). `OwnerCLI.connectText` makes this text, and
+`owner_mcp.CONNECT_FILES` holds the same three files: `test_owner_mcp.Connect` and
+`OwnerCLITests.connectPrintsTheLinesWithTheWholePath` hold the two programs to the same text.
 
 The path is the link `~/.founderizer/cli` when it points at this program, because the link stays
 true when the app moves or updates; else it is the program's own path. The app keeps that link at

@@ -5947,6 +5947,45 @@ def call_tool(name, args):
     return json.dumps(result, sort_keys=True, default=str), False
 
 
+# ---- connect: the text that gives this server to an agent's client (owner decision D5, OWNER-MCP.md)
+
+# The clients whose setup is one shell line, and its start before the command's words.
+CONNECT_SHELL = (("Claude Code", "claude mcp add --scope user founderizer -- "),
+                 ("Codex", "codex mcp add founderizer -- "))
+# The clients that read a JSON file of their own, and that file's place in the home folder. Each file holds
+# `mcpServers`, and the client starts each server there with its `command` and `args`: the owner's own files of
+# Antigravity (it has no `mcp add`) and Cursor had that shape on 18 December 2026, and Claude Desktop documents it.
+CONNECT_FILES = (("Antigravity", ".gemini/antigravity/mcp_config.json"),
+                 ("Cursor", ".cursor/mcp.json"),
+                 ("Claude Desktop", "Library/Application Support/Claude/claude_desktop_config.json"))
+CONNECT_MERGE = "{client}, merge this into {place} and keep its other servers:"
+
+
+def shell_word(text):
+    """A word for a shell line: as it is when it needs no quotes, else in single quotes. The same as
+    `OwnerCLI.shellWord` of the program inside the app, so the two print the same line for the same path."""
+    if re.fullmatch(r"[A-Za-z0-9/._+@-]*", text):
+        return text
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def connect_lines(command, home):
+    """The setup text of five clients for the server that `command` starts (its words, the first a whole path), with
+    the whole path of each client's file under `home`: never `~`. `founderizer-cli connect` (`OwnerCLI.connectText`)
+    gives the same text for the program inside the app, and one more pair of lines, its allow rule for `call`: this
+    server has no `call`, so it gives none. The JSON is `json.dumps` with sorted keys, as the app's
+    `JSONValue.dumps`."""
+    words = " ".join(shell_word(word) for word in command)
+    lines = []
+    for client, start in CONNECT_SHELL:
+        lines += [f"{client}:", "  " + start + words]
+    entry = json.dumps({"mcpServers": {"founderizer": {"command": command[0], "args": list(command[1:])}}},
+                       sort_keys=True)
+    for client, file in CONNECT_FILES:
+        lines += [CONNECT_MERGE.format(client=client, place=os.path.join(home, file)), "  " + entry]
+    return lines
+
+
 # ---- the MCP server on standard input and output
 
 
@@ -6172,7 +6211,14 @@ def main():
     parser.add_argument("--list-tools", action="store_true", help="print the tool names and stop")
     parser.add_argument("--dump-tools", action="store_true",
                         help="print the table of the program inside the Founderizer app (JSON) and stop")
+    parser.add_argument("--connect", action="store_true",
+                        help="print the setup lines and JSON for Claude Code, Codex, Antigravity, Cursor and Claude "
+                             "Desktop, and stop")
     args = parser.parse_args()
+    if args.connect:
+        command = [sys.executable or shutil.which("python3") or "python3", os.path.abspath(__file__)]
+        print("\n".join(connect_lines(command, os.path.expanduser("~"))))
+        return 0
     if args.dump_tools:
         sys.stdout.write(json.dumps(dump_tools(), indent=1, sort_keys=True) + "\n")
         return 0

@@ -1600,6 +1600,23 @@ class Tools(Fleet):
             self.assertIn(refusal, text)
             self.assertIsNone(hub.q1("SELECT id FROM tasks WHERE source_conversation=?", (where,)))
 
+    def test_a_colleague_s_ask_to_change_one_record_still_names_that_record(self):
+        """C-8 (18 December 2026): a closed window took a colleague's ask to redraft a ticket to ask_team with no
+        record, because record's words said "read only", so the task started with no tools of that record. Record
+        gives the task that record's tools, to read it or do what they allow (t_ask_team's brief), and the window's
+        rules send any ask about one record with its id; a lasting wish still goes alone. Bugs: "read only" in
+        record's words, or a window's rules that name only a question about a record."""
+        record = next(s for r, n, fn, d, s in hub.TOOLS if n == "ask_team")["properties"]["record"]["description"]
+        self.assertNotIn("read only", record)
+        self.assertIn("tools", record)
+        self.assertIn("keeps no wish", record)
+        pid = hub.ins("INSERT INTO people(name,role,added) VALUES('Pat','peer',?)", (hub.now(),))
+        hub.q("INSERT INTO person_agents(person,agent,added) VALUES(?,'desk',?)", (pid, hub.now()))
+        rules = hub.conversation_closed_rules("desk", hub.q1("SELECT * FROM people WHERE id=?", (pid,)))
+        self.assertIn("A request or a question about one record (to read it, draft on it, note it, or what else its "
+                      "tools allow) goes with that record's id in record", rules)
+        self.assertIn("goes in an ask of its own, with no record", rules)
+
 class CodexClosed(Fleet):
     """AUTONOMY.md P10 with Codex's locked form (owner API 1.429): an agent's closed sessions run on its own runtime
     when that runtime has closed_versions, else on the fleet's closed runtime. Each gate that a locked Codex opens,
