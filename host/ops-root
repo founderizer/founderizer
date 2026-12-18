@@ -130,6 +130,9 @@ GROW_MAX = 100               # GiB that one grow-pool or grow-file may add
 GROW_KEEP = 20               # GiB that a build file's file system keeps free beyond all that the file may still take
 GIB = 1024 ** 3
 PURGE_MAX = 20               # packages that one purge may remove, by apt's own dry run
+# Only the container packages need an idle runtime. The firewall and the exporter normally run on these hosts.
+CONTAINER_PACKAGES = ("containerd", "containerd.io", "docker.io", "docker-ce", "docker-ce-cli", "runc")
+HOLD_PACKAGES = CONTAINER_PACKAGES + ("ufw", "prometheus-node-exporter")
 # What no purge removes: the door's way in (the second sshd, sudo, Python, Tailscale, systemd), the firewall, the
 # patching, apt itself and the libraries under them.
 KEEP_PACKAGES = ("openssh-server", "openssh-sftp-server", "sudo", "python3", "python3-minimal", "python3.*",
@@ -438,6 +441,14 @@ def check_purge(args):
     for a in args:
         if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]{0,99}", a):
             raise Refused(f"{a!r} is not a package name: no version, pattern or option")
+    return list(args)
+
+
+def check_package_hold(args):
+    if len(args) != 2 or args[0] not in ("hold", "unhold"):
+        raise Refused("package-hold takes hold or unhold and one package name")
+    if args[1] not in HOLD_PACKAGES:
+        raise Refused(f"package-hold takes only {', '.join(HOLD_PACKAGES)}")
     return list(args)
 
 
@@ -771,6 +782,7 @@ CHECKS = {
     "grow-file": lambda a: check_grow(a, "grow-file"),
     "passwd-lock": check_user,
     "purge": check_purge,
+    "package-hold": check_package_hold,
     "same": lambda a: check_paths(a, "same", 2),
     "covers": lambda a: check_paths(a, "covers", 2),
     "drop": lambda a: check_paths(a, "drop", 1),
@@ -962,6 +974,74 @@ def do_logrotate(req, data):
 @form("apt-clean", help="apt-get clean")
 def do_apt_clean(req, data):
     return checked(run(["apt-get", "clean"]), "apt's cache is empty")
+
+
+def check_container_runtime():
+    """A container package needs stopped, disabled units, no running daemon and no runtime socket."""
+    for path in ("/run/docker.sock", "/run/containerd/containerd.sock"):
+        try:
+            os.lstat(P(path))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise Refused(f"package-hold cannot check {path}") from None
+        raise Refused(f"{path} exists on this host")
+
+    for unit in ("containerd.service", "docker.service", "docker.socket", "containerd.socket"):
+        status, out = systemctl("show", "--property=LoadState,ActiveState,UnitFileState", unit, timeout=30)
+        states = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        active, file_state = states.get("ActiveState"), states.get("UnitFileState")
+        absent = states.get("LoadState") == "not-found" and not file_state
+        disabled = file_state in ("disabled", "masked", "masked-runtime", "static", "indirect")
+        if status or active not in ("inactive", "failed") or not (absent or disabled):
+            raise Refused(f"package-hold needs {unit} stopped and not enabled "
+                          f"({active or 'unknown'}, {file_state or 'unknown'})")
+
+    # A process can end between the directory listing and the read. Only skip it if its directory went away.
+    seen = False
+    try:
+        for pid in os.listdir(P("/proc")):
+            if not pid.isdigit():
+                continue
+            name = health_read(f"/proc/{pid}/comm").rstrip("\n")
+            if not name:
+                try:
+                    os.stat(P(f"/proc/{pid}"))
+                except FileNotFoundError:
+                    continue
+                raise Refused(f"package-hold cannot read /proc/{pid}/comm")
+            if name in ("containerd", "dockerd"):
+                raise Refused(f"{name} runs on this host")
+            seen = True
+    except OSError:
+        raise Refused("package-hold cannot read the processes in /proc") from None
+    if not seen:
+        raise Refused("package-hold found no processes in /proc")
+
+
+def package_held(package):
+    # Ask for this package alone. A long list of all holds could be cut by run's output limit.
+    status, out = run(["apt-mark", "showhold", package])
+    if status or out.strip() not in ("", package):
+        raise Failed(f"apt-mark showhold could not confirm the state of {package}")
+    return out.strip() == package
+
+
+@form("package-hold", help=f"hold|unhold <package> for {', '.join(HOLD_PACKAGES)}")
+def do_package_hold(req, data):
+    action, package = req["args"]
+    status, out = run(["dpkg-query", "-W", "-f=${Status}", package])
+    if status or out.strip() not in ("install ok installed", "hold ok installed"):
+        raise Refused(f"{package} is not installed or dpkg-query could not confirm its installation")
+    hold = action == "hold"
+    if package_held(package) == hold:
+        raise Refused(f"{package} is already held" if hold else f"{package} is not held")
+    if package in CONTAINER_PACKAGES:
+        check_container_runtime()
+    checked(run(["apt-mark", action, "-o", "DPkg::Lock::Timeout=600", package]), None)
+    if package_held(package) != hold:
+        raise Failed(f"apt-mark {action} did not change the hold on {package}")
+    return f"{package} is now held" if hold else f"{package} is no longer held"
 
 
 @form("image-prune", help="docker image prune -f")
@@ -3589,8 +3669,8 @@ LOOK_HELD = threading.local()       # how deep this thread is inside look_writes
 # which take the lock themselves, and the fixed commands that they run (a restart, a certificate's renewal, a log's
 # rotation, a prune) replace no file that a look hides by itself. So a look delays none of them longer than its own
 # rename: the timer's cancel, which the door sends after a script, waits for no look.
-LOOK_WRITERS = frozenset(("exec", "script", "run", "passwd-lock", "app-new", "install", "purge", "upgrade",
-                          "tailscale-upgrade", "pro-attach"))
+LOOK_WRITERS = frozenset(("exec", "script", "run", "passwd-lock", "app-new", "install", "purge", "package-hold",
+                          "upgrade", "tailscale-upgrade", "pro-attach"))
 
 
 @contextlib.contextmanager

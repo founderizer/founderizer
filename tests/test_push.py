@@ -323,6 +323,15 @@ class Sender(PushCase):
         self.assertEqual(self.opened(hub.ping_payload(dict(app, github_app=None, add_device=0), "g", SEAL))["options"],
                          ["Make it", "Not now"])
 
+    def test_the_auto_card_rings_with_no_button(self):
+        """The card "Set <server> back to Auto?": only the owner key on the Mac signs its first option, so a press of
+        it on the lock screen can only be refused (409). Bug: the notice carried both buttons."""
+        card = {"id": 9, "title": "Set web-1 back to Auto?", "by": "atlas", "door_auto": "web-1",
+                "options": json.dumps(["Set back to Auto", "Keep Full access"])}
+        self.assertNotIn("options", self.opened(hub.ping_payload(card, "g", SEAL)))
+        self.assertEqual(self.opened(hub.ping_payload(dict(card, door_auto=None), "g", SEAL))["options"],
+                         ["Set back to Auto", "Keep Full access"])
+
     def test_the_managers_reply_under_a_card_rings_as_a_reply_with_no_button(self):
         """Needs clarification (owner API 1.272; the area's review of 20 November 2026): the ring of the manager's reply
         says that it replied, and its first words, and has no options, so that no press on the lock screen answers the

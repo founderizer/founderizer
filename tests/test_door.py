@@ -1167,6 +1167,15 @@ class RuleArguments(DoorCase):
         ("renew-certs", ["--deploy-hook", "sh -c id"]),
         ("journal", ["--cursor-file=/etc/shadow"]),
         ("journal", ["unit=nginx", "lines=200", "since=x; id"]),
+        ("journal", ["grep="]),
+        ("journal", ["grep=a", "grep=b"]),
+        ("journal", ["grep=" + "a" * 201]),
+        ("journal", ["grep=a\rb"]),
+        ("journal", ["grep=a\nb"]),
+        ("journal", ["grep=\x1b[31m"]),
+        ("journal", ["grep=a\0b"]),
+        ("journal", ["grep=error", "--grep=other"]),
+        ("journal", ["grep=error", "lines=5001"]),
         ("restart", ["poweroff.target"]),
         ("restart", ["reboot.target"]),
         ("restart", ["--kill-whom=all"]),
@@ -1202,6 +1211,30 @@ class RuleArguments(DoorCase):
         self.assertEqual((door_targets.OPS_READ.ENV["PAGER"], door_targets.OPS_READ.ENV["SYSTEMD_PAGER"]), ("cat", ""))
         self.assertEqual(door_targets.OPS_READ.check_read("journal", ["unit=nginx", "since=-2h"]),
                          ["journalctl", "--no-pager", "-o", "short-iso", "-n", "200", "-u", "nginx", "--since", "-2h"])
+
+    def test_journal_grep_is_a_host_read_and_only_its_host_gets_the_pattern(self):
+        args = ["unit=nginx", "lines=10", "grep=(?i)status=(404|503)"]
+        answer = self.call(ONE, "logs-1", "journal", *args)
+        self.assertEqual((answer["ok"], answer["kind"]), (True, "read"))
+        self.assertEqual(self.stubs.ssh_calls, [("100.64.1.5", "journal", args, None)])
+        self.assertFalse(self.call(TWO, "logs-1", "journal", *args)["ok"])
+        self.assertFalse(self.call(ONE, "door:self", "journal", *args)["ok"])
+        self.assertEqual(len(self.stubs.ssh_calls), 1)
+        self.assertIn("grep=<pattern>", self.call(ONE, "web-1", "help")["out"])
+
+    def test_a_stopped_journal_search_keeps_the_newest_entries_and_the_stop_line(self):
+        entries = [f"entry {i:03d} " + "x" * 60 for i in reversed(range(100))]
+        stopped = "journal grep stopped: the read took 2 seconds"
+        out = "\n".join(entries + [stopped]) + "\n"
+        self.assertGreater(len(out), 4000)
+        with patch.object(self.door, "ssh", return_value=(1, out)):
+            answer = self.call(ONE, "logs-1", "journal", "grep=entry", "lines=200")
+            self.assertEqual((answer["ok"], answer["kind"]), (False, "read"))
+            self.assertEqual(answer["why"].splitlines(), entries + [stopped])
+            # Other failures still give the tail of the host's words.
+            self.assertEqual(self.call(ONE, "logs-1", "journal")["why"], out.strip()[-4000:])
+        with open(self.root + door.RECORD_FILE) as f:
+            self.assertNotIn(entries[0], f.read())
 
 
 class Refusals(DoorCase):

@@ -3474,7 +3474,7 @@ STEPS_NOT_DRAWN = ("The owner's apps do not show a card with steps yet. Nothing 
 # The fields that an item with steps does not take: steps take the place of the first three, and the rest are ticks,
 # pictures, a grant, a sign-in and the hub's own kinds of card, whose answers are fixed
 STEPS_NOT_WITH = ("options", "recommended", "what_to_do", "multi", "pictures", "needs_agent", "sign_in", "door_call",
-                  "door_host", "door_script", "github_app", "add_device", "github_key", "key_swap_server")
+                  "door_host", "door_auto", "door_script", "github_app", "add_device", "github_key", "key_swap_server")
 # The refusals of an answer on a card with steps (need_step_answer) that only a program, a connected app or an AI
 # session meets: the owner's own apps send a whole press, and send typed words that are an option's words as that
 # option's press, by the same compare (door_answer_words; app/vectors/answer-words.json)

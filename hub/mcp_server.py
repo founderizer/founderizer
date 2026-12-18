@@ -1019,6 +1019,9 @@ TOOLS = [
                       "script changes, and the answers Run it once, Full access on <server> and No, which the hub "
                       "writes. Leave options out. The hub adds the asking task's title after the card's title: give "
                       "the title word for word. Only the hash of a host's run takes door_host, and only that host."},
+        "door_auto": {"type": "string", "description": "A server that the owner set to Full access, once the work "
+                      "that needed it is done: the hub writes the card \"Set <server> back to Auto?\" and its "
+                      "answers. Give why and what_to_do only."},
         "door_script": {"type": "string", "description": f"With door_host, always: the script of that run, character for "
                         f"character as the agent sent it to the door: at most {DOOR_SCRIPT_CHARS_LONG} characters in "
                         f"{DOOR_SCRIPT_LINES_LONG} lines when the owner's Mac app takes them, else "

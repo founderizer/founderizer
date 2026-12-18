@@ -2018,20 +2018,22 @@ def door_mode_form(statement):
 
 
 def door_mode_statement(need, statement):
-    """Why the owner's signed Full access does not fit this Needs-you item, or None (door-modes proposal, step 4): it
-    is {v: 1, kind: "door-mode", fleet, host, mode: "full", at} in its canonical form, for the item's door_host, of
+    """Why the owner's signed mode does not fit this Needs-you item, or None (door-modes proposal, step 4): it is
+    {v: 1, kind: "door-mode", fleet, host, mode, at} in its canonical form, mode "full" for the item's door_host, or
+    "auto" for its door_auto (the card "Set <server> back to Auto?", the spec of 16 December 2026, part A), of
     this fleet, not from the future, and newer than the newest mode of that server that the hub carries, as the
     server's own row requires (door_mode_set): a statement that the door would not take must not take the place of
     one that it would. The door checks the signature against the owner keys of its own access file, so the hub can
     hold it back and forge none."""
-    host = need["door_host"] if "door_host" in need.keys() else None
+    auto = need["door_auto"] if "door_auto" in need.keys() else None
+    host = auto or (need["door_host"] if "door_host" in need.keys() else None)
     if not host:
         return "this Needs-you item names no server whose mode it sets"
     said = door_mode_form(statement)
     if said is None:
         return "the statement is not a door-mode statement in its canonical form"
-    if said["host"] != host or said["mode"] != "full":
-        return "the statement is not Full access on this item's server"
+    if said["host"] != host or said["mode"] != ("auto" if auto else "full"):
+        return f"the statement is not {'Auto' if auto else 'Full access'} on this item's server"
     if said["fleet"] != fleet_id():
         return "the statement is not of this fleet"
     if said["at"] > now() + DOOR_MODE_AHEAD:        # the door takes none from the future, and it would stand later
@@ -2078,7 +2080,8 @@ def door_mode_statements():
     keeps more than one of a server: a statement in the right form that the door refuses (another key signed it, or
     no key) must not take the place of the signed one before it (door_approvals)."""
     found = []
-    for r in q("SELECT approval, answered FROM needs WHERE approval IS NOT NULL AND door_host IS NOT NULL ORDER BY id"):
+    for r in q("SELECT approval, answered FROM needs WHERE approval IS NOT NULL AND (door_host IS NOT NULL OR "
+               "door_auto IS NOT NULL) ORDER BY id"):
         with contextlib.suppress(ValueError, TypeError, KeyError, RecursionError):
             item = json.loads(r["approval"])
             found.append((item["statement"], item["signature"], r["answered"] or 0))
@@ -2176,9 +2179,36 @@ def door_mode_set(body):
     # the newest ones of this row, this one first: the hub cannot tell a signed statement from one that the door
     # will refuse, so one statement must not be the only one that the door gets
     rows = [{"statement": statement, "signature": signature, "received": now()}] + rows
-    kv_set(f"door_mode:{host}", json.dumps(rows[:DOOR_MODES_KEPT], sort_keys=True))
+    with transaction():     # the newer mode and the close of an open Set back to Auto card of it, or neither
+        kv_set_rows(f"door_mode:{host}", json.dumps(rows[:DOOR_MODES_KEPT], sort_keys=True))
+        closed = door_auto_close_rows(host, said["mode"], now())
     log("owner", f"signed mode of {host} carried to the door: {said['mode']} (the door checks the signature)")
+    door_auto_told(host, said["mode"], closed)
     return {"host": host, "mode": said["mode"], "at": said["at"], "changed": True}
+
+
+def door_auto_close_rows(host, mode, t0, but=None):
+    """Inside the caller's transaction, the one that keeps a newer signed mode of `host` (a door card's Full access,
+    POST /ui/door/mode, or the Auto of a card "Set <server> back to Auto?"): every other open card "Set <host> back to
+    Auto?" asks about a mode that is no longer the newest, so the hub closes it with its line, as it closes a sign-in
+    card that is no longer true (need_sign_in_closes). A later press of such a card's Set back to Auto would take away
+    the Full access that the owner just gave, and its Keep Full access would keep a mode that is gone. The two writes
+    commit together: no stop between them leaves such a card open. `but`: the card that this answer itself closes.
+    Returns the ids that it closed, for door_auto_told after the commit."""
+    in_transaction("door_auto_close_rows")
+    words = f"Closed by the hub: the owner set {host} to {DOOR_MODE_NAMES[mode]} after this card."
+    return [r["id"] for r in read_rows("SELECT * FROM needs WHERE door_auto=? AND answer IS NULL AND id IS NOT ? "
+                                       "ORDER BY id", (host, but))
+            if need_give_close_rows(r, words, t0)[0]]
+
+
+def door_auto_told(host, mode, closed):
+    """After the commit of door_auto_close_rows: the manager hears which cards the hub closed."""
+    if closed and manager_name():
+        emit(manager_name(), "say", f"[hub] The hub closed {', '.join(f'N-{i}' for i in closed)} (\"" +
+             DOOR_AUTO_TITLE.format(host=host) + f"\") on the owner's Needs you: the owner set {host} to "
+             f"{DOOR_MODE_NAMES[mode]} after it was raised. Raise it again only when the work that needs Full access "
+             f"there is done.", extra=LATER_SAY)
 
 
 def door_modes_word():
@@ -2292,9 +2322,9 @@ def door_untaken_line(mode, host, waiting=()):
     first raise passes the card's checks, and the tasks whose run waits (`waiting`, door_full_waiting); that card holds
     the count. Auto, which the door does not keep while it lets a root script run with no yes, the manager puts in
     effect itself: a hold at rule-only, which the door honours, kept until the owner signs Auto again (a newer
-    statement ends the record; the count rests while the door says Auto under the hold), and no card holds it. It
-    fails closed, and no route of the owner's signs Auto today (no view calls POST /ui/door/mode): a future route that
-    does must have the Auto words read again."""
+    statement ends the record; the count rests while the door says Auto under the hold). It fails closed. The owner
+    signs Auto again on the card "Set <server> back to Auto?" (raise_needs_you door_auto, door_auto_given), which the
+    line names with its field, and which holds the count while it is open."""
     if mode == "full":
         tasks = [f"{shown_role(t['owner'])}'s task T-{t['id']}" for t in waiting]
         card = (f"raise the door's card for that run again, with the title \"{DOOR_CARD_TITLE.format(host=host)}\", "
@@ -2305,11 +2335,12 @@ def door_untaken_line(mode, host, waiting=()):
                 f"there still needs the owner's yes. The door's own log says why. "
                 + (f"The door refused a root script of {' and '.join(tasks)} there for want of that yes: {card}"
                    if tasks else f"When the door refuses a root script of a task there for want of that yes, {card}"))
-    return (f"[hub] The owner's Auto on {host} is not in effect at the door: it read the statements that the hub "
-            f"carries two times, and it still says Full access for that server, so a root script with no box still "
-            f"runs there with no yes of the owner's. The door's own log says why. Hold {host} at rule-only with "
-            f"door_hold, and say in its why that the owner's Auto is not in effect: the door then lets only rule calls "
-            f"run there. Keep the hold until the owner signs Auto again.")
+    return (f"[hub] The owner's Auto on {host} is not in effect at the door: the door read the statements that the "
+            f"hub carries two times and still says Full access, so a root script with no box still runs there with "
+            f"no yes of the owner's. The door's own log says why. Hold {host} at rule-only with door_hold now, and say "
+            f"in its why that the owner's Auto is not in effect: the door then lets only rule calls run there. Then "
+            f"raise \"{DOOR_AUTO_TITLE.format(host=host)}\" again (door_auto \"{host}\"), so that the owner can sign "
+            f"Auto once more on the Mac. Keep the hold until a newer Auto of the owner's is in effect.")
 
 
 def door_modes_untaken(modes, t0):
@@ -2332,8 +2363,10 @@ def door_modes_untaken(modes, t0):
 
     Once told, the fault lasts, past DOOR_UNTAKEN_FRESH too, while that statement is the newest and the door's word
     for the server is not its mode, and the line comes again, quiet, on the count of the door's reads (told_again, the
-    design of 28 November 2026, "told again", row 10): only the door's card of that server holds the count, as the
-    line asks for no plain card, and a plain card that names the server can be about anything there. While no agent
+    design of 28 November 2026, "told again", row 10): only the hub's own card that the line asks for holds the count,
+    the door's card of a run on that server for Full access and the card "Set <server> back to Auto?" of that server
+    for Auto (door_auto), as the line asks for no plain card, and a plain card that names the server can be about
+    anything there. While no agent
     holds the server at Fix, the door honours no Full access there, and nothing counts; nor while no run there waits
     for Full access (door_full_waiting), as the line would ask for a step that cannot be taken: the count goes on when
     one waits again. The record stays through a hold too, so that its end is no new first tell. The door reads a new
@@ -2367,7 +2400,8 @@ def door_modes_untaken(modes, t0):
                     if held["mode"] == "full" and not waiting:
                         continue        # no run waits for it there: no card of a run can be raised again
                     due = told_again(key, fault, t0, lambda since, host=host: told_acted(
-                        [host], since, cards=False, kind=("door_host", host) if held["mode"] == "full" else None),
+                        [host], since, cards=False,
+                        kind=("door_host" if held["mode"] == "full" else "door_auto", host)),
                         t0, writes, start=DOOR_TOLD_START, most=DOOR_TOLD_MOST)
                     if due:
                         again.append(told_line(due, host, door_untaken_line(held["mode"], host, waiting), t0))

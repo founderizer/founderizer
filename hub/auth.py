@@ -422,6 +422,8 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "door_mode_set",     # the owner, 11 November 2026 ("Yes, as shown", the row "Managed by <agent>"):
                                     # his signed mode of a server, Auto or Full access, with no Needs-you item
                                     # (POST /ui/door/mode), and each server's mode in /ui/servers "apps"
+               "door_auto",         # the spec of 16 December 2026, part A: the card "Set <server> back to Auto?"
+                                    # (needs[].door_auto), and the door's own time of a mode (mode_door_at)
                "recovery_copy",     # DevOps plan V12: a phone keeps a copy of the recovery code, sealed to its key
                "server_ai_choice",  # the owner, 1 November 2026: "why are we asking for chatgpt AND claude login"
                "manager_server",    # the owner, 4 November 2026: a new fleet's manager gets its server in its setup
@@ -1829,6 +1831,8 @@ def keep_owner_computer(digest, kind, can):
 # apps_draw(name) before it takes what only such an app shows. No word of this goes to the owner.
 DRAWS_HEADER = "X-Fleet-Draws"
 APP_DRAWS = {"need_pictures": "pictures as the options of a Needs-you item",     # name -> what such an app draws
+             # the Mac only: its first answer is the owner key's signed Auto of the server (door_auto_given)
+             "door_auto": "the card Set <server> back to Auto?",
              # the Mac only, and a word of readiness that opens nothing: the press still needs the signed grant itself
              "key_give": "the owner key's signature of the grant that a card's Give of a key gives",
              # not a picture: an app of the owner's computer whose machine update (the Mac app's
@@ -2252,8 +2256,9 @@ def ping_payload(need, generation, seal=None, badge=None, reply=None):
     # not choose an ad that they did not see: a tap opens the card, which shows the pictures.
     pictured = "pictures" in need.keys() and need["pictures"]
     # and none for a GitHub App card or an Add device card, whose first option starts on the Mac (a GitHub page, the
-    # Add device picture): a press of it on the lock screen closed the card and started nothing
-    on_mac = any(k in need.keys() and need[k] for k in ("github_app", "add_device"))
+    # Add device picture): a press of it on the lock screen closed the card and started nothing; nor for the card
+    # "Set <server> back to Auto?", whose first option only the owner key on the Mac signs (a phone's press is a 409)
+    on_mac = any(k in need.keys() and need[k] for k in ("github_app", "add_device", "door_auto"))
     # owner API 1.404: and none for a card with steps, whose options are step 1's: a press of one that goes on would be
     # refused, and a tap opens the card at its first question
     stepped = "step_list" in need.keys() and need["step_list"]

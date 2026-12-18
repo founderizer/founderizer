@@ -750,7 +750,7 @@ SIGN_IN_ASK = ('raise_needs_you with sign_in "{agent}" asks them, with the hub\'
 # tool's schema asks for, are taken and not shown: the hub's own words take their place, as Give's step does
 NEED_SIGN_IN_ONLY = ("options", "multi", "details", "recommended", "pictures", "needs_access", "needs_agent",
                      "needs_level", "owner_words", "door_call", "door_host", "door_script", "github_app", "add_device",
-                     "github_key", "key_swap_server")
+                     "github_key", "key_swap_server", "door_auto")
 # what a why beside the hub's step of a sign-in may not hold, because the owner would type it or open it there, nor the
 # manager's reply under that card (t_discuss_need): any "://" before the email addresses go (so also a web address whose
 # user part reads as one: "https://owner@evil.com/device"), a web address (CARD_WEBSITE), a host with a path
@@ -985,6 +985,56 @@ def need_sign_in_closes(r):
     return f"Closed by the hub: {role} is signed in to {runtime_label(runtime)} now."
 
 
+def door_auto_given(a):
+    """The item of a raise_needs_you with door_auto, "Set <server> back to Auto?" (the spec of 16 December 2026, part
+    A), as the hub writes it: the hub's title, its two answers and its recommendation, and the caller's what_to_do
+    with the hub's fixed line after it; the caller's title is taken and not shown. None without door_auto. A ToolError
+    for an item that the owner could not answer as it says: a field of another card, no why or no what_to_do, a fleet
+    with no door, a server that is on Auto by both the hub's newest statement and the door's own word, a Mac app that
+    does not draw the card, or a second open card of that server (the card that `replaces` names is none). A server on
+    Auto by both is not refused while the hub's line of that very Auto, not in effect at the door, stands
+    (door_untaken_line): that line asks for a hold, under which the door says Auto for the hold alone, and then for
+    this card."""
+    host = a.get("door_auto")
+    if host is None:
+        return None
+    extra = next((k for k in DOOR_AUTO_NOT_WITH if a.get(k) not in (None, "", [], False)), None)
+    if extra:
+        raise ToolError(f"With door_auto, the hub writes the title, the two answers and the recommendation: give why "
+                        f"and what_to_do, and leave {extra} out. Nothing was raised.")
+    if not (isinstance(host, str) and SERVER_HOST.fullmatch(host)):
+        raise ToolError("door_auto is the name of one server whose mode the owner set to Full access, as the servers "
+                        "page names it. Nothing was raised.")
+    why, todo = str(a.get("why") or "").strip(), str(a.get("what_to_do") or "").strip()
+    if not why or not todo:
+        raise ToolError("An item with door_auto needs a why, the work that needed Full access and that is done, and "
+                        "what_to_do in one or two sentences. Nothing was raised.")
+    steps = card_value_steps("", why, todo, "", ())
+    if steps:
+        raise ToolError(steps)
+    lacks = owner_cannot("door")
+    if lacks or not (TEAM.get("door") or {}).get("address"):
+        raise ToolError(f"{lacks or 'This fleet has no door'}, so no server has a mode to set back. Nothing was "
+                        f"raised.")
+    held, word = door_modes_held().get(host), (door_modes_word() or {}).get(host)
+    untaken = held is not None and held["mode"] == "auto" and \
+        told_record(f"door_untaken:{host}", str(held["at"])) is not None
+    if not untaken and not any(isinstance(x, dict) and x.get("mode") == "full" for x in (held, word)):
+        raise ToolError(f"{host} is on Auto already: the hub carries no Full access of the owner's on it, and the "
+                        f"door does not say Full access there. Nothing was raised.")
+    if not app_said(DRAWS_COMPUTER, "door_auto"):
+        raise ToolError("The owner's Founderizer on the Mac does not show this card yet: it signs the Auto. Nothing "
+                        "was raised; raise it after the owner's Mac app is up to date.")
+    replaces = None if a.get("replaces") in (None, "") else parse_id(a.get("replaces"), "Needs-you item")
+    open_card = q1("SELECT id FROM needs WHERE door_auto=? AND answer IS NULL AND id IS NOT ? ORDER BY id",
+                   (host, replaces))
+    if open_card:
+        raise ToolError(f"N-{open_card['id']} already asks the owner to set {host} back to Auto. Raise no second "
+                        f"card: wait for the answer.")
+    return dict(a, title=DOOR_AUTO_TITLE.format(host=host), options=list(DOOR_AUTO_ANSWERS),
+                recommended=DOOR_AUTO_ANSWERS[0], what_to_do=f"{todo} {DOOR_AUTO_LINE.format(host=host)}")
+
+
 def t_raise_needs_you(agent, a):
     # owner API 1.285, before each other check: an item takes pictures only while each of the owner's apps draws
     # them (apps_draw). The tool list has no `pictures` then, but this session can hold the list of a time when they
@@ -1022,6 +1072,9 @@ def t_raise_needs_you(agent, a):
             raise ToolError(f"steps take the place of options, recommended and what_to_do, on a plain choice: leave "
                             f"{apart} out. Nothing was raised.")
         steps = need_steps_given(a.get("steps"))
+    door_auto = a.get("door_auto")
+    if door_auto is not None:
+        a = door_auto_given(a)
     title = str(a.get("title") or "").strip()
     why = str(a.get("why") or "").strip()
     todo = str(a.get("what_to_do") or "").strip()
@@ -1143,13 +1196,15 @@ def t_raise_needs_you(agent, a):
                             f"app show the words alone. Name what the picture shows, for example \"Dark, the "
                             f"bottle\". Nothing was raised.")
     # the title of the door's card is the hub's own words with the server's name, however long that name is
-    door_title = isinstance(a.get("door_host"), str) and title == DOOR_CARD_TITLE.format(host=a["door_host"])
+    door_title = isinstance(a.get("door_host"), str) and title == DOOR_CARD_TITLE.format(host=a["door_host"]) or \
+        door_auto is not None     # and the Auto card's, whose title the hub wrote (door_auto_given)
     # and the title of the item about a server's key swap, which names the server however long its name is
     swap_title = isinstance(a.get("key_swap_server"), str) and \
         title == KEY_SWAP_CARD_TITLE.format(server=a["key_swap_server"])
     # where a long why's rest goes: a door's card, a sign-in's and a key swap's take no details (NEED_WHY_REST)
     rest = NEED_WHY_REST_SCRIPT if a.get("door_script") is not None or a.get("door_host") is not None else \
-        NEED_WHY_REST_NONE if sign_in or a.get("key_swap_server") is not None else NEED_WHY_REST
+        NEED_WHY_REST_NONE if sign_in or door_auto is not None or a.get("key_swap_server") is not None else \
+        NEED_WHY_REST
     wrong = need_words("" if door_title or swap_title or sign_in else title, why, todo,
                        offered() + step_texts, details, rest=rest, own_details=own_details)
     if wrong:
@@ -1276,7 +1331,8 @@ def t_raise_needs_you(agent, a):
     about_access = str(a.get("reason") or "").strip().lower() == "access" or a.get("needs_access") not in (None, "")
     # A card is the manager's last step: the hub's own kinds (the door's, an App's, a phone's, an App key's and a key
     # swap's) carry their reason, and every other item names its own, which the hub checks.
-    fixed = any(x is not None for x in (door_call, door_host, github_app, add_device, github_key, key_swap_server))
+    fixed = any(x is not None for x in (door_call, door_host, door_auto, github_app, add_device, github_key,
+                                        key_swap_server))
     # What needs_access names, card_access checks at the item's own level and for its own agent (card_reason), so a
     # look at the words only would refuse a level above the owner's, or a card that names the thing as Give asks
     # (the Needs-you area, pool_default: a Give of deploy where the owner allows write was refused as the manager's)
@@ -1307,7 +1363,7 @@ def t_raise_needs_you(agent, a):
     listed = offered() if steps else json.loads(options) if options else ()
     # the hub's own title and step of a runtime's sign-in say "on your Mac" and name a server, which can be "deploy-1":
     # only the manager's words are read for fleet work. A step's label and question are read as a title is
-    if door_call is None and door_host is None and (
+    if door_call is None and door_host is None and door_auto is None and (
             card_route("" if sign_in else title, why, "" if sign_in else todo, details, listed) or
             any(card_route(text, "", "", "", ()) for text in step_texts)):
         raise ToolError(CARD_ROUTE_REFUSAL)     # the door's card shows the call that the owner's yes lets through
@@ -1386,8 +1442,8 @@ def t_raise_needs_you(agent, a):
             if not apps_draw(NEED_PROPOSAL):
                 raise ToolError(PROPOSAL_NOT_DRAWN)
             if steps is not None or multi or give is not None or sign_in is not None or any(
-                    a.get(k) is not None for k in ("door_call", "door_host", "github_app", "add_device",
-                                                   "github_key", "key_swap_server")):
+                    a.get(k) is not None for k in ("door_call", "door_host", "door_auto", "github_app",
+                                                   "add_device", "github_key", "key_swap_server")):
                 raise ToolError("A proposal stands on a plain choice card only (no steps, multi, Give, sign-in, or door card).")
             parsed_prop = json.loads(proposal_json)
             if parsed_prop.get("kind") == "draft" and parsed_prop.get("hub_exec") and not (options and len(json.loads(options)) >= 2):
@@ -1445,8 +1501,8 @@ def t_raise_needs_you(agent, a):
         nid = ins("INSERT INTO needs(id,title,why,todo,raised,by,options,question,door_call,door_host,github_app,"
                   "add_device,github_key,details,multi,door_script,door_task,door_task_id,key_swap_server,give_agent,"
                   "give_level,give_repos,give_resource,recommended,pictures,sign_in_agent,sign_in_runtime,"
-                  "sign_in_server,questions,step_list,question_quotes,proposal) "
-                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  "sign_in_server,questions,step_list,question_quotes,proposal,door_auto) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (unused_id("needs"), title, why, todo, t0, agent, options, qu["id"] if qu else None, door_call,
                    door_host, github_app, 1 if add_device else None, github_key, details or None,
                    1 if multi else None, door_script, door_task, asking["id"] if asking else None, key_swap_server,
@@ -1459,7 +1515,7 @@ def t_raise_needs_you(agent, a):
                    json.dumps([each["id"] for each in qus]) if len(qus) > 1 else None,
                    need_step_list(steps) if steps else None,
                    json.dumps(question_quotes, ensure_ascii=False) if question_quotes else None,
-                   proposal_json))
+                   proposal_json, door_auto))
         need_takes_pictures(nid, picture_files, t0, old)
         # owner feature asks: the ask that the agent named, else the ask of the item that this one replaces, else the
         # ask of the task whose question it carries to the owner
@@ -1542,6 +1598,10 @@ def t_raise_needs_you(agent, a):
                 f"through once. When they press Full access on {door_host}, their Mac signs that server's mode, and "
                 f"the door lets that call and every later root script on {door_host} through. Either way, the agent "
                 f"sends the same call again.")
+    if door_auto is not None:
+        door = (f" When the owner presses Set back to Auto, their Mac signs Auto on {door_auto}, and the door then "
+                f"needs the owner's yes again for each root script with no box there. Keep Full access changes "
+                f"nothing.")
     if github_app:
         door = (f" When the owner presses the first option in Founderizer on their Mac, it opens GitHub's own page "
                 f"that makes a private App in {github_app} with its permissions filled in. GitHub gives the App's key "
@@ -1702,12 +1762,12 @@ def need_question(agent, ref, ignore=None, reason=None):
 # card. In a week of 161 cards, 42 were a second card for one need (needs-you-cards-week-survey.md).
 NEED_QUESTIONS_MOST = 5         # questions of one card (raise_needs_you question_ids)
 NEED_ALSO_CHARS = 300           # characters of raise_needs_you `also`: what a second card of one job is for
-# A plain card: the manager's own choice or step, of none of the hub's own kinds (the door's, Give, a key, a plan of
-# team changes, a sign-in, a key swap, a GitHub App or its key, Add device, a take-over, a join, a conversation's
-# item), each of which keeps its own rule of one card (door_card_open, sign_in_asked, need_replaced)
+# A plain card: the manager's own choice or step, of none of the hub's own kinds (the door's, Set back to Auto, Give,
+# a key, a plan of team changes, a sign-in, a key swap, a GitHub App or its key, Add device, a take-over, a join, a
+# conversation's item), each of which keeps its own rule of one card (door_card_open, sign_in_asked, need_replaced)
 NEED_PLAIN = ("n.kind IS NULL AND n.conversation IS NULL AND n.door_call IS NULL AND n.github_app IS NULL AND "
               "n.add_device IS NULL AND n.github_key IS NULL AND n.key_swap_server IS NULL AND n.give_agent IS NULL "
-              "AND n.sign_in_agent IS NULL AND n.team_plan IS NULL AND n.run_command IS NULL")
+              "AND n.sign_in_agent IS NULL AND n.team_plan IS NULL AND n.run_command IS NULL AND n.door_auto IS NULL")
 
 
 def need_question_refs(a):
@@ -2633,8 +2693,8 @@ TOLD_FOLLOW = 20        # the cards of one chain of replaces that one reading fo
 # The columns of the hub's own kinds of card: the words of such a card hold no line, unless the sweep names that column
 # as its key (told_acted sign_in or kind). A sign-in card is one of them: the card of an agent's own runtime names its
 # Mac too, and closes at that sign-in while ChatGPT there stays signed out.
-TOLD_HUB_KINDS = ("door_call", "door_host", "github_app", "github_key", "add_device", "key_swap_server", "give_agent",
-                  "team_plan", "kind", "sign_in_agent")
+TOLD_HUB_KINDS = ("door_call", "door_host", "door_auto", "github_app", "github_key", "add_device", "key_swap_server",
+                  "give_agent", "team_plan", "kind", "sign_in_agent")
 TOLD_ACTS = ("need", "task", "case", "owner")
 
 
@@ -2752,7 +2812,8 @@ def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None,
     sign_in: (server, runtime): the hub's own sign-in card of that runtime with that server holds too.
     kind: (column, value): the hub's own card of that kind (a column of TOLD_HUB_KINDS) whose column holds that value,
     in any case (a GitHub login is one in any case), holds too, as a sign-in card does: github_app_asks names
-    ("github_app", account), and door_modes_untaken ("door_host", server).
+    ("github_app", account), and door_modes_untaken ("door_host", server) for an untaken Full access and
+    ("door_auto", server), the card "Set <server> back to Auto?", for an untaken Auto.
     tasks: a task that the manager gave whose title or details name the subject, or a case whose title does, created
     since `since`: an old, long task that names a server must not hold the line of that server. Never a task of one
     of `not_owners`: a held agent's own task waits with it, so it would hold the line of that hold for as long as it

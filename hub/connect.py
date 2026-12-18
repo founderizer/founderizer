@@ -1827,12 +1827,14 @@ def door_answer_words(text):
 
 def door_signed_answer(need, text):
     """(index, words) of the answer of the door's card that this text is and that only a signed press gives, or None:
-    the first answer of an item with a door call (Run it once), the second of an item with a door's server (Full
-    access on <server>). Words are no signature. An answer in words closes an item as a press does, so these words
-    as text would close the card and give the door nothing: the agent's next call is refused, and nobody is told
-    why. No needs no signature, and every other text is the owner's own reply, which the manager reads."""
+    the first answer of an item with a door call (Run it once) or of the card "Set <server> back to Auto?" (Set back
+    to Auto), the second of an item with a door's server (Full access on <server>). Words are no signature. An
+    answer in words closes an item as a press does, so these words as text would close the card and give the door
+    nothing: the agent's next call is refused, and nobody is told why. No needs no signature, and every other text is
+    the owner's own reply, which the manager reads."""
     keys, said, picks = need.keys(), door_answer_words(text), need_options(need)
-    signed = ([0] if "door_call" in keys and need["door_call"] else []) + \
+    auto = "door_auto" in keys and need["door_auto"]
+    signed = ([0] if "door_call" in keys and need["door_call"] or auto else []) + \
         ([1] if "door_host" in keys and need["door_host"] else [])
     return next(((i, picks[i]) for i in signed if i < len(picks) and said and said == door_answer_words(picks[i])),
                 None)
@@ -2201,9 +2203,18 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
                     return (409, {"error": "Founderizer on this computer runs no command: answer this item in words"})
                 value = need_run_answer(need, ran["status"])
             host = need["door_host"] if "door_host" in need.keys() else None
-            if yes is not None:
+            auto = need["door_auto"] if "door_auto" in need.keys() else None
+            # an exact retry of this answer (a lost 200) meets its own statement as the hub's newest, which the
+            # checks below refuse: the replay below answers it. It compares the answer's text, the card, the client
+            # and the files, and not the statement, which it neither keeps nor serves again
+            replay = DB.execute("SELECT 1 FROM ui_requests WHERE request_id=? AND need_id=?",
+                                (request_id, need_id)).fetchone()
+            if yes is not None and not replay:
                 if choice == 1 and host:        # door-modes step 4: Full access on <host>, his signed mode of it
                     wrong = door_mode_statement(need, yes)
+                elif auto:      # Set <server> back to Auto?: its first answer only, his signed Auto of the server
+                    wrong = door_mode_statement(need, yes) if choice == 0 else \
+                        "only Set back to Auto carries a signed statement, and Keep Full access none"
                 else:
                     wrong = door_call_statement(need, yes) or (None if choice == 0 else
                                                                "only the first option, the yes, carries a signed "
@@ -2240,6 +2251,11 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
                 # A phone that the owner removed after its check never gets here (its 403 under LOCK, above)
                 return (409, {"error": "This yes lets a door call through, so it needs the signature of "
                                        "the owner key on the Mac. Answer it in Founderizer on the Mac."})
+            if choice == 0 and auto and (yes is None or phone is not None):
+                # as Full access: a mode of a server counts only with the owner key's own signature, on the Mac
+                return (409, {"error": f"Set back to Auto on {auto} sets that server's mode, so it needs the "
+                                       f"signature of the owner key on the Mac. Answer it in the newest "
+                                       f"Founderizer on the Mac."})
             if choice == 1 and host and (yes is None or phone is not None):
                 # Full access counts only with the owner key's own signature, on the Mac: whether a phone sets a
                 # server's mode is his decision 3, which is open, so no phone's key signs one
@@ -2347,7 +2363,8 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
             if unsigned:        # the refusal of the unsigned press, and the item stays open
                 return (409, {"error": f"\"{unsigned[1]}\" needs the signature of the owner's key, and words carry "
                                        f"none. Press that answer in Founderizer"
-                                       + (" on the Mac." if unsigned[0] == 1 else ".")})
+                                       + (" on the Mac." if unsigned[0] == 1 or "door_auto" in need.keys() and
+                                          need["door_auto"] else ".")})
             # the lane "Give on a card": Give's own words give nothing, so they close nothing either
             picks = need_options(need)
             if picks and need_give_view(need) is not None and door_answer_words(value) == door_answer_words(picks[0]):
@@ -2430,6 +2447,7 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
         given = need_give_note(need, choice, gave)      # its reads commit, so before the transaction
         # The event, receipt, optional answer and the links of the files commit together. No helper ack claims
         # delivery.
+        closed = []
         with committed():
             # edit_in_place: an edit of a message that nothing has read is that message with other words, and
             # not a correction under it. The question is asked here, inside the write, so a read_messages of
@@ -2464,6 +2482,13 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
                 if yes is not None:
                     DB.execute("UPDATE needs SET approval=? WHERE id=?",
                                (json.dumps({"statement": yes, "signature": signed}), need["id"]))
+                    if need is not None and not edited and (choice == 1 and host or choice == 0 and auto):
+                        # a newer signed mode of the server, and the close of an open Set back to Auto card of it,
+                        # which asks about the one before, commit together
+                        closed = door_auto_close_rows(host or auto, "full" if host else "auto", created,
+                                                      but=need["id"])
+        if closed:
+            door_auto_told(host or auto, "full" if host else "auto", closed)
         answer = (200, dict(ok=True, request_id=request_id, event_id=event_id,
    created=created, read_at=None, replayed=False, client=client, edited=edited,
    message_request_id=previous["request_id"] if edited else request_id,
@@ -2497,7 +2522,8 @@ CAPP_PAGE_ERRORS = {"client": "This app cannot connect here.", "code": "That cod
 # answer_need refuses an item that closes by its own route (need_replaced's list), and a signed yes of any kind
 CAPP_NEED_OWN_ROUTE = ("door_call", "github_app", "add_device", "github_key", "key_swap_server", "conversation",
                        "team_plan",        # owner API 1.214: a team card is pressed where its Details show
-                       "give_agent")       # the lane "Give on a card": an item whose press of Give gives access
+                       "give_agent",       # the lane "Give on a card": an item whose press of Give gives access
+                       "door_auto")        # Set <server> back to Auto?: both answers are the owner's, on the Mac
 
 
 def capp_task_arg(value):
@@ -2647,8 +2673,8 @@ def capp_act(connection, tool, args):
         need = q1("SELECT * FROM needs WHERE id=?", (need_id,))
         if need and (need["kind"] == "secret" or any(k in need.keys() and need[k] for k in CAPP_NEED_OWN_ROUTE)):
             return request_id, (409, {"error": f"N-{need_id} is answered on the owner's Mac: it asks for a key, a "
-                                               f"login, a door call, a GitHub App, a phone, a key renewal, a team "
-                                               f"change, or it is a person's question"})
+                                               f"login, a door call, a server's mode, a GitHub App, a phone, a key "
+                                               f"renewal, a team change, or it is a person's question"})
         data = {"request_id": request_id, "db": db, given[0]: args[given[0]]}
         return request_id, phone_submit(data, client, need_id, None, who, device=None)
     if tool == "control_task":

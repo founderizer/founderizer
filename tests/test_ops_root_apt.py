@@ -1,13 +1,15 @@
 """The package manager's own state is a place where root runs what it finds (host/ops-root, ROOT_RUNS). No file
-install writes there, and the box of exec and script sees it read-only. Hermetic: the paths are a fixed list here,
-never read from the host's apt."""
+install writes there, and the box of exec and script sees it read-only. Only package-hold changes a hold by name.
+The tests use a temporary host and never call this machine's package manager."""
 
+import fcntl
 import hashlib
 import os
 import pwd
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import door_targets
@@ -181,6 +183,217 @@ class PackageState(unittest.TestCase):
         self.hold()
         self.assertFalse(os.path.lexists(self.tmp + "/etc/ca-certificates.conf"))
         self.assertTrue(os.path.isdir(self.tmp + "/etc/ca-certificates/update.d"))
+
+
+class PackageHold(unittest.TestCase):
+    CONTAINERS = ("containerd", "containerd.io", "docker.io", "docker-ce", "docker-ce-cli", "runc")
+    SERVERS = ("ufw", "prometheus-node-exporter")
+    UNITS = ("containerd.service", "docker.service", "docker.socket", "containerd.socket")
+    SOCKETS = ("/run/docker.sock", "/run/containerd/containerd.sock")
+    ACCESS = {"agents": {"ops-one": {"business": "shop", "servers": {"web-1": "fix", "web-2": "read"}}},
+              "hosts": {h: {"business": "fleet", "mode": "rule-only", "kind": "fleet"} for h in ("web-1", "web-2")}}
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="ops-root-hold-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.put("/etc/ops-root/mode", "rule-only\n")
+        self.put("/proc/1/comm", "systemd\n")
+        self.held = set()
+        self.calls, self.writes, self.answers = [], [], {}
+        for p in (patch.object(ROOT, "ROOT", self.tmp), patch.object(ROOT, "run", self.command)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def put(self, path, text):
+        file = Path(self.tmp + path)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+
+    def call(self, *args, data=None):
+        return ROOT.call({"v": 1, "op": "package-hold", "args": list(args)}, data)
+
+    def command(self, argv, **kw):
+        self.calls.append(argv)
+        name = argv[-1]
+        if argv == ["dpkg-query", "-W", "-f=${Status}", name]:
+            state = "hold" if name in self.held else "install"
+            return self.answers.get("dpkg-query", (0, f"{state} ok installed\n"))
+        if argv == ["apt-mark", "showhold", name]:
+            return self.answers.get("showhold", (0, name + "\n" if name in self.held else ""))
+        if argv[:4] == ["systemctl", "--no-pager", "--no-ask-password", "show"]:
+            self.assertIn(name, self.UNITS)
+            self.assertIn("--property=LoadState,ActiveState,UnitFileState", argv)
+            return self.answers.get(name, (0, "LoadState=not-found\nActiveState=inactive\n"))
+        action = argv[1]
+        self.assertIn(action, ("hold", "unhold"))
+        self.assertEqual(argv, ["apt-mark", action, "-o", "DPkg::Lock::Timeout=600", name])
+        self.writes.append((action, name))
+        if action in self.answers:
+            return self.answers[action]
+        if action == "hold":
+            self.held.add(name)
+        else:
+            self.held.remove(name)
+        return 0, ""
+
+    def test_the_door_and_a_rule_only_host_allow_each_hold_and_its_undo_at_fix(self):
+        self.put(ROOT.FLEET_FILE, "")
+        self.assertEqual(ROOT.mode(), "rule-only")
+        self.assertIn("package-hold", ROOT.call({"op": "help", "args": []}))
+        for name in self.CONTAINERS + self.SERVERS:
+            for action in ("hold", "unhold"):
+                with self.subTest(name=name, action=action):
+                    args = [action, name]
+                    d = door_targets.decide(self.ACCESS, "ops-one", "web-1", "package-hold", args)
+                    self.assertEqual((d.kind, d.write, d.form, d.args), ("rule", True, "package-hold", args))
+                    read = door_targets.decide(self.ACCESS, "ops-one", "web-2", "package-hold", args)
+                    self.assertEqual(read.kind, "refused")
+                    self.assertIn(name, self.call(*args))
+                    self.assertEqual(self.held, {name} if action == "hold" else set())
+        self.assertEqual(self.writes, [(a, n) for n in self.CONTAINERS + self.SERVERS for a in ("hold", "unhold")])
+
+    def test_only_one_exact_package_and_action_and_no_stdin(self):
+        self.assertEqual(set(ROOT.HOLD_PACKAGES), set(self.CONTAINERS + self.SERVERS))
+        bad = ([], ["hold"], ["hold", "ufw", "runc"], ["hold", "ufw", "--simulate"], ["auto", "ufw"],
+               ["HOLD", "ufw"], ["ufw", "hold"], ["", "ufw"], ["unhold", "apt"], ["hold", "docker"],
+               ["hold", "docker-ce*"], ["hold", "docker.io:amd64"], ["hold", "ufw=1"], ["hold", "-o"],
+               ["hold", "runc "], ["hold", "ufw;id"], ["hold", "containerd\ndocker.io"])
+        for args in bad:
+            with self.subTest(args=args):
+                d = door_targets.decide(self.ACCESS, "ops-one", "web-1", "package-hold", args)
+                self.assertEqual(d.kind, "refused")
+                with self.assertRaises(ROOT.Refused):
+                    self.call(*args)
+        with self.assertRaisesRegex(ROOT.Refused, "takes nothing on stdin"):
+            self.call("hold", "ufw", data=b"x")
+        self.assertEqual(self.calls, [])
+
+    def test_only_an_installed_package_can_change(self):
+        for result in ((1, "no packages found"), (0, "deinstall ok config-files"), (0, "install ok half-installed"),
+                       (0, "install reinstreq installed"), (0, "")):
+            self.answers["dpkg-query"] = result
+            for name in ("ufw", "docker-ce"):
+                with self.subTest(result=result, name=name), self.assertRaisesRegex(ROOT.Refused, "not installed"):
+                    self.call("hold", name)
+        self.assertEqual({cmd[0] for cmd in self.calls}, {"dpkg-query"})
+
+    def test_no_change_if_already_held_or_not_held(self):
+        for name in self.CONTAINERS + self.SERVERS:
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ROOT.Refused, "not held"):
+                    self.call("unhold", name)
+                self.held.add(name)
+                with self.assertRaisesRegex(ROOT.Refused, "already held"):
+                    self.call("hold", name)
+        self.assertEqual(self.writes, [])
+
+    def test_a_failed_or_unclear_showhold_is_never_an_empty_list(self):
+        for result in ((100, ""), (0, "docker-ce-cli\n"), (0, "W: cannot read the cache\n")):
+            self.answers["showhold"] = result
+            with self.subTest(result=result), self.assertRaisesRegex(ROOT.Failed, "showhold"):
+                self.call("hold", "docker-ce")
+        self.assertEqual(self.writes, [])
+
+    def test_a_busy_package_manager_or_an_unchanged_hold_is_a_failure(self):
+        self.answers["hold"] = (100, "dpkg lock is busy")
+        with self.assertRaisesRegex(ROOT.Failed, "dpkg lock is busy"):
+            self.call("hold", "ufw")
+        self.answers["hold"] = (0, "")
+        with self.assertRaisesRegex(ROOT.Failed, "ufw"):
+            self.call("hold", "ufw")
+        self.assertEqual(self.writes, [("hold", "ufw")] * 2)
+
+    def test_the_host_and_look_locks_cover_the_checks_and_the_write(self):
+        def locked(argv, **kw):
+            for path in (ROOT.LOCK_FILE, ROOT.LOOK_LOCK):
+                with ROOT.lock_file(path) as lock, self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return self.command(argv, **kw)
+
+        with patch.object(ROOT, "run", locked):
+            self.call("hold", "ufw")
+        self.assertEqual(self.writes, [("hold", "ufw")])
+
+    def test_active_or_enabled_units_stop_both_actions_for_every_container_package(self):
+        for unit in self.UNITS:
+            for active, enabled in (("active", "disabled"), ("activating", "disabled"), ("inactive", "enabled"),
+                                    ("inactive", "enabled-runtime")):
+                self.answers = {unit: (0, f"LoadState=loaded\nActiveState={active}\nUnitFileState={enabled}\n")}
+                for name in self.CONTAINERS:
+                    for action in ("hold", "unhold"):
+                        self.held = {name} if action == "unhold" else set()
+                        with self.subTest(unit=unit, state=(active, enabled), name=name, action=action), \
+                                self.assertRaisesRegex(ROOT.Refused, unit):
+                            self.call(action, name)
+        self.assertEqual(self.writes, [])
+
+    def test_a_disabled_unit_is_safe_but_an_unknown_state_is_not(self):
+        self.answers["docker.service"] = (0, "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n")
+        self.call("hold", "runc")
+        for result in ((1, "no bus"), (0, ""), (0, "LoadState=loaded\nActiveState=inactive\n")):
+            self.answers["docker.service"] = result
+            with self.subTest(result=result), self.assertRaisesRegex(ROOT.Refused, "docker.service"):
+                self.call("unhold", "runc")
+        self.assertEqual(self.writes, [("hold", "runc")])
+
+    def test_a_daemon_outside_systemd_stops_the_change(self):
+        for name in ("containerd", "dockerd"):
+            self.put("/proc/42/comm", name + "\n")
+            with self.subTest(name=name), self.assertRaisesRegex(ROOT.Refused, name):
+                self.call("hold", "docker-ce-cli")
+        self.assertEqual(self.writes, [])
+
+    def test_no_change_when_proc_or_a_process_name_cannot_be_read(self):
+        with patch.object(ROOT.os, "listdir", side_effect=PermissionError), \
+                self.assertRaisesRegex(ROOT.Refused, "/proc"):
+            self.call("hold", "containerd")
+        os.mkdir(self.tmp + "/proc/42")     # PID 1 is readable, but this process has no readable name
+        with self.assertRaisesRegex(ROOT.Refused, "/proc"):
+            self.call("hold", "docker-ce")
+        os.rmdir(self.tmp + "/proc/42")
+        for remove, path in ((os.remove, "/proc/1/comm"), (os.rmdir, "/proc/1"), (os.rmdir, "/proc")):
+            remove(self.tmp + path)
+            with self.subTest(path=path), self.assertRaisesRegex(ROOT.Refused, "/proc"):
+                self.call("hold", "containerd.io")
+        self.assertEqual(self.writes, [])
+
+    def test_a_process_that_ended_during_the_scan_does_not_block_the_change(self):
+        listdir = os.listdir
+        self.put("/proc/42/comm", "worker\n")
+
+        def listing(path):
+            names = listdir(path)
+            if path == self.tmp + "/proc" and "42" in names:
+                shutil.rmtree(self.tmp + "/proc/42")
+            return names
+
+        with patch.object(ROOT.os, "listdir", listing):
+            self.call("hold", "containerd")
+        self.assertEqual(self.writes, [("hold", "containerd")])
+
+    def test_each_socket_stops_the_change_and_the_refusal_names_its_path(self):
+        for path in self.SOCKETS:
+            self.put(path, "")
+            with self.subTest(path=path), self.assertRaises(ROOT.Refused) as refused:
+                self.call("hold", "docker.io")
+            self.assertIn(path, str(refused.exception))
+            os.remove(self.tmp + path)
+        self.assertEqual(self.writes, [])
+
+    def test_running_server_packages_need_no_runtime_checks_even_on_a_container_host(self):
+        for path in self.SOCKETS:
+            self.put(path, "")
+        for pid, proc in enumerate(("ufw", "prometheus-node", "dockerd", "containerd"), 2):
+            self.put(f"/proc/{pid}/comm", proc + "\n")
+        with patch.object(ROOT, "P", wraps=ROOT.P) as paths:
+            for name in self.SERVERS:
+                self.call("hold", name)
+                self.call("unhold", name)
+        for (path,), _ in paths.call_args_list:
+            self.assertNotIn(path, self.SOCKETS)
+            self.assertFalse(path.startswith("/proc"))
+        self.assertEqual(self.writes, [(a, n) for n in self.SERVERS for a in ("hold", "unhold")])
+        self.assertFalse(any(cmd[0] == "systemctl" for cmd in self.calls))
 
 
 if __name__ == "__main__":

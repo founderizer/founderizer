@@ -1919,9 +1919,14 @@ class Tools(Socket):
                          (hub.now(),))
         door = hub.ins("INSERT INTO needs(title,why,todo,raised,by,door_call) VALUES('Run','w','t',?,'manager','h')",
                        (hub.now(),))
-        for need in (secret, door):
+        # Tess 2: both answers of "Set <server> back to Auto?" are the owner's. Bug: choice 1 (Keep Full access) closed
+        # it from a connected app
+        auto = hub.ins("INSERT INTO needs(title,why,todo,raised,by,door_auto,options,recommended) VALUES('Set web-1 back "
+                       "to Auto?','w','t',?,'manager','web-1',?,'Set back to Auto')",
+                       (hub.now(), json.dumps(["Set back to Auto", "Keep Full access"])))
+        for need, args in ((secret, {"answer": "Yes"}), (door, {"answer": "Yes"}), (auto, {"choice": 1})):
             with self.subTest(need=need):
-                status, _, answer = self.call(act, "answer_need", need=f"N-{need}", answer="Yes")
+                status, _, answer = self.call(act, "answer_need", need=f"N-{need}", **args)
                 self.assertTrue(answer["result"]["isError"])
                 self.assertIsNone(hub.q1("SELECT answer FROM needs WHERE id=?", (need,))["answer"])
         self.assertEqual(self.call(act, "answer_need", need=plain, answer="Blue",
@@ -1932,7 +1937,7 @@ class Tools(Socket):
         said = hub.q1("SELECT text FROM events ORDER BY id DESC")["text"]
         self.assertTrue(said.startswith(f"[owner via app:Claude] Answer to Needs-you N-{plain} "), said)
         self.assertEqual([r["outcome"] for r in hub.q("SELECT outcome FROM capp_receipts ORDER BY id")],
-                         ["refused", "refused", "refused", "ok"])
+                         ["refused", "refused", "refused", "refused", "ok"])
         # owner API 1.404: a card with steps takes a whole press from the connector, and steps with words are no
         # answer of it (card_words_from_tool). Bug: steps leaves the schema or the bodies of answer_need, and the
         # owner's connector cannot answer such a card, or its words close one

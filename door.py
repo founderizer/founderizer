@@ -2107,7 +2107,12 @@ class Door:
             if op in door_targets.TIMED_FORMS:
                 out = out.rstrip("\n") + "\n" + self.timer_off(access["hosts"][d.host], d.host) + "\n"
             if status != 0:
+                # ops-read already bounds a partial search. Its newest matches come first and its stop reason last.
+                if status == 1 and op == "journal" and any(a.startswith("grep=") for a in d.args) and out.strip():
+                    raise door_providers.Stop(out.strip())
                 raise door_providers.Stop(out.strip()[-4000:] or f"the host answered {status}")
+            if op == "help":            # the host lists only ops-root's forms
+                out = out.rstrip("\n") + f"\n{'journal':<17} {'read':<6} {door_targets.OPS_READ.READS['journal']['help']}\n"
             return out
         plan = d.plan
         if "self_read" in plan:         # door:self: a fixed read of the door's own server, as the door's own user

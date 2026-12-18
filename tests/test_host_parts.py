@@ -1313,6 +1313,125 @@ class Reader(HostCase):
         self.assertEqual(calls[0][0], ["journalctl", "--no-pager", "-o", "short-iso", "-n", "50", "-u", "nginx"])
         self.assertEqual(calls[0][1]["PAGER"], "cat")
 
+    def journal(self, pattern, entries, *args, after="", seconds=10):
+        """Only journalctl is a stand-in. The login, the pipes, the matcher process and its limits are real."""
+        self.put("/entries", entries)
+        self.put("/journalctl", f"""#!/bin/sh
+printf '%s\\n' "$@" > "{self.tmp}/argv"
+/bin/cat "{self.tmp}/entries"
+{after}
+""", 0o755)
+        with patch.dict(READ.ENV, PATH=self.tmp), patch.object(READ, "READ_SECONDS", seconds):
+            code, out, calls = self.run_read({"v": 1, "op": "journal", "args": ["grep=" + pattern, *args]})
+        self.assertEqual(calls, [])         # no sudo or ordinary unfiltered read
+        return code, out
+
+    def test_journal_grep_counts_only_matches_and_keeps_all_the_other_filters(self):
+        entries = "web ok\nweb status=503\nweb ok\nweb STATUS=404\nweb status=503 older\n"
+        got = self.journal(r"(?i)status=(404|503)", entries, "unit=nginx", "priority=err", "lines=2",
+                           "since=-2h", "until=now")
+        self.assertEqual(got, (0, "web status=503\nweb STATUS=404\n"))
+        self.assertEqual(self.get("/argv").splitlines(), ["--no-pager", "-o", "short-iso", "--reverse", "--quiet",
+                                                         "-u", "nginx", "--since", "-2h", "--until", "now", "-p", "err"])
+        self.assertEqual(self.journal("--file=/etc/example", "--file=/etc/example\n"), (0, "--file=/etc/example\n"))
+        self.assertNotIn("--file", self.get("/argv"))
+
+    def test_journal_grep_matches_only_the_text_that_it_prints(self):
+        entries = ("web \x1b[31merr\x1b[0mor\t42\n"
+                   "web \x1b]8;;https://hidden.invalid\x1b\\café\x1b]8;;\x1b\\\n"
+                   "web \x1b]0;hidden\x07ok\u202emessage\n"
+                   "web \x1bPhidden\x1b\\visible\n"
+                   "web \x9dhidden\x9cend\n"
+                   "web tail\x1b]hidden\n")
+        self.assertEqual(self.journal(r"^(web (error 42|caf.|ok message|visible|end|tail))$", entries),
+                         (0, "web error 42\nweb café\nweb ok message\nweb visible\nweb end\nweb tail\n"))
+        self.assertEqual(self.journal("31m|hidden", entries), (0, "no entries match\n"))
+        self.assertEqual(self.journal("something", ""), (0, "no entries match\n"))
+
+    def test_journal_grep_uses_pcre2_when_installed(self):
+        if READ.pcre_library() is None:
+            self.skipTest("this machine has no PCRE2")
+        # Neither the reset of the match start nor the Unicode property exists in Python's re.
+        self.assertEqual(self.journal(r"^web \K\p{L}+$", "web 503\nweb café\n"), (0, "web café\n"))
+
+    def test_journal_grep_without_pcre2_also_runs_in_a_limited_process(self):
+        self.put("/without-pcre", f"""import ctypes, runpy
+def missing(name):
+    raise OSError()
+ctypes.CDLL = missing
+runpy.run_path({READ.__file__!r}, run_name="__main__")
+""")
+        with patch.object(READ, "__file__", self.tmp + "/without-pcre"):
+            self.assertEqual(self.journal(r"(?i)status=5\d+", "status=404\nSTATUS=503\n"), (0, "STATUS=503\n"))
+            code, out = self.journal(r"(?:.(){20})*(?!)", "a" * 16384)
+            self.assertEqual(code, 1)
+            self.assertIn("match limit", out)
+
+    def test_journal_grep_refuses_bad_arguments_and_bad_syntax_even_on_an_empty_journal(self):
+        for pattern in ("", "a" * 201, "\r", "\x00", "\n", "\ud800", "[broken"):
+            with self.subTest(pattern=pattern):
+                code, out = self.journal(pattern, "")
+                self.assertEqual(code, 3, out)
+                self.assertTrue(out.startswith("refused: "), out)
+        self.assertEqual(self.journal("a" * 200, "a" * 200), (0, "a" * 200 + "\n"))
+
+    def test_journal_grep_stops_on_a_match_limit_only_if_it_still_needs_an_entry(self):
+        entries = "kept newest\nkept second\n" + "a" * 3000 + "\n"
+        pattern = r"^kept|.{0,2000}.{0,2000}(?!)"
+        self.assertEqual(self.journal(pattern, entries, "lines=2", after="exec /bin/sleep 30"),
+                         (0, "kept newest\nkept second\n"))
+        code, out = self.journal(pattern, entries, "lines=3")
+        self.assertEqual(code, 1)
+        self.assertTrue(out.startswith("kept newest\nkept second\njournal grep stopped"), out)
+
+    def test_journal_grep_bounds_time_and_memory_for_one_match(self):
+        many = "(.{1}" + "()" * 94 + ")*(?!)"
+        self.assertEqual((many.count("(") - 1, len(many)), (95, 199))
+        self.assertLessEqual(READ.GREP_MEMORY, 256 * 1024 * 1024)
+        for pattern, size in ((r".{0,2000}.{0,2000}(?!)", 3000), (r"(?:.(){20})*(?!)", 16 * 1024), (many, 4096)):
+            with self.subTest(pattern=pattern):
+                peaks = []
+
+                def wait(pid, flags):
+                    # Measure this child only. RUSAGE_CHILDREN includes every earlier test in the process.
+                    child, status, usage = os.wait4(pid, flags)
+                    if child:
+                        peaks.append(usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
+                    return child, status
+
+                start = time.monotonic()
+                with patch.object(os, "waitpid", wait):
+                    code, out = self.journal(pattern, "a" * size + "\n", seconds=2)
+                self.assertLess(time.monotonic() - start, 3.5)
+                self.assertLess(max(peaks), READ.GREP_MEMORY)
+                self.assertEqual(code, 1, out)
+                self.assertRegex(out, r"^journal grep stopped: (the read took|the matcher reached)")
+                self.assertNotIn("no entries match", out)
+
+    def test_journal_grep_kills_and_reaps_both_children_at_one_deadline(self):
+        import signal
+        start = time.monotonic()
+        with patch.object(os, "kill", wraps=os.kill) as kill:
+            code, out = self.journal("kept", "kept\n", after="exec /bin/sleep 30", seconds=2)
+        self.assertLess(time.monotonic() - start, 3.5)
+        self.assertEqual(code, 1)
+        self.assertTrue(out.startswith("kept\njournal grep stopped"), out)
+        killed = [c.args[0] for c in kill.call_args_list if c.args[1] == signal.SIGKILL]
+        self.assertEqual(len(set(killed)), 2)
+        for pid in killed:
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+
+    def test_journal_grep_reports_a_failed_journal_or_an_oversize_answer_after_whole_entries(self):
+        for entries, after in (("hit\n", "exit 7"), ("hit\n" + "x" * READ.OUT_MAX + "\n", ""),
+                               ("hit\n" + ("x" * 32768 + "\n") * 8, "")):
+            code, out = self.journal(".", entries, after=after)
+            self.assertEqual(code, 1)
+            self.assertTrue(out.startswith("hit\n"))
+            self.assertIn("stopped", out.splitlines()[-1])
+            self.assertLessEqual(len(out.encode()), READ.OUT_MAX)
+            self.assertTrue(all(line == "x" * 32768 for line in out.splitlines()[1:-1]))
+
     def test_a_log_file_is_read_only_under_var_log(self):
         with open(self.tmp + "/var/log/nginx/error.log", "w") as f:
             f.write("".join(f"line {i}\n" for i in range(10)))

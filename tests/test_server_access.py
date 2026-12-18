@@ -2701,13 +2701,13 @@ class DoorCalls(Access):
         self.assertEqual(len(told), 1)
         self.assertEqual(told[0][1], hub.door_untaken_line("auto", "web-1"))
         self.assertIn("[hub] The owner's Auto on web-1 is not in effect at the door", told[0][1])
-        self.assertIn("it still says Full access for that server, so a root script with no box still runs there with "
-                      "no yes of the owner's. The door's own log says why. Hold web-1 at rule-only with door_hold",
+        self.assertIn("still says Full access, so a root script with no box still runs there with no yes of the "
+                      "owner's. The door's own log says why. Hold web-1 at rule-only with door_hold now",
                       told[0][1])
         # The manager holds web-1 at rule-only, as the line asks. Until the door's next read of the holds brings it
         # there, the door still says Full access, and the line comes again. Then the door says Auto for the
         # hold alone, and the record stays, so that the end of the hold is no new first tell past the fresh hour.
-        self.assertIn("Keep the hold until the owner signs Auto again.", told[0][1])
+        self.assertIn("Keep the hold until a newer Auto of the owner's is in effect.", told[0][1])
         hub.t_door_hold("manager", {"request_id": "untaken-hold", "host": "web-1", "hold": "rule-only",
                                     "why": "The owner's Auto on web-1 is not in effect at the door"})
         record = hub.told_record("door_untaken:web-1")
@@ -3749,6 +3749,367 @@ class DoorCalls(Access):
                                              "why": "x", "give_to": {"door": "read"}})
 
 
+    # ---- "Set <server> back to Auto?" (raise_needs_you door_auto, owner feature door_auto)
+
+    def auto_ready(self, draws="door_auto"):
+        """web-1 held at Fix, on the owner's Full access that the hub carries, and the Mac app's word that it draws
+        the card (X-Fleet-Draws on its read of the state's head)."""
+        self.grant(agent="vps", server="web-1", level="fix")
+        self.assertEqual(self.set_mode(self.mode_of("web-1", "full", round(hub.now()) - 100))[0], 200)
+        if draws is not None:
+            status, body = self.request("/ui/state?head=1", headers={"Content-Type": "application/json",
+                                                                     "X-Fleet-Client": "founderizer-swift/1/test",
+                                                                     "X-Fleet-Draws": draws})
+            self.assertEqual(status, 200, body)
+
+    @staticmethod
+    def auto_card(host="web-1", **more):
+        return dict({"title": "Anything", "why": "The migration that needed Full access on web-1 is done.",
+                     "what_to_do": "Press Set back to Auto on the Mac.", "door_auto": host}, **more)
+
+    def raise_auto(self, **more):
+        said = hub.t_raise_needs_you("manager", self.auto_card(**more))
+        return int(said.split("N-")[1].split(".")[0])
+
+    def test_set_back_to_auto_is_a_card_in_the_hub_s_own_words(self):
+        """The spec of 16 December 2026, part A: the manager gives door_auto and a why; the hub writes the title, the
+        fixed line, the two answers and the recommendation, and the owner API gives door_auto, never door_host."""
+        self.auto_ready()
+        self.assertIn("door_auto", self.request(source=OWNER)[1]["ui_features"])
+        nid = self.raise_auto()
+        item = hub.need_view(hub.q1("SELECT * FROM needs WHERE id=?", (nid,)))
+        self.assertEqual((item["title"], item["todo"], item["options"], item["recommended"], item["why"]),
+                         ("Set web-1 back to Auto?", "Press Set back to Auto on the Mac. Auto: each root script "
+                          "with no box on web-1 needs your yes again.", ["Set back to Auto", "Keep Full access"],
+                          "Set back to Auto",
+                          "The migration that needed Full access on web-1 is done."))
+        self.assertEqual((item["door_auto"], item["door_host"], item["door_call"], item["door_script"],
+                          item["details"], item["multi"], item["door_fleet"]),
+                         ("web-1", None, None, None, None, False, hub.fleet_id()))
+        self.assertFalse(item["voice"])
+        plain = hub.need_view(hub.q1("SELECT * FROM needs WHERE id=?", (int(hub.t_raise_needs_you("manager", {
+            "title": "Which name", "why": "The owner names it", "what_to_do": "Answer with a name",
+            "reason": "person"}).split("N-")[1].split(".")[0]),)))
+        self.assertIsNone(plain["door_auto"])
+
+    def test_set_back_to_auto_is_refused_where_it_cannot_be_true(self):
+        """Each refusal of part A, item 2: the caller's own fields of another card, no door, a server on Auto by the
+        hub and by the door, a Mac app that does not draw the card, and a second open card of the server."""
+        self.auto_ready(draws=None)
+        for field, value in (("door_call", "c" * 64), ("door_host", "web-1"), ("door_script", "id\n"),
+                             ("details", "More words."), ("multi", True), ("options", ["Yes", "No"]),
+                             ("recommended", "Keep Full access")):
+            with self.subTest(field=field), self.assertRaises(hub.ToolError) as caught:
+                hub.t_raise_needs_you("manager", self.auto_card(**{field: value}))
+            self.assertIn(field, str(caught.exception))
+        for empty in ("why", "what_to_do"):                         # the manager's own words stay its
+            with self.subTest(empty=empty), self.assertRaises(hub.ToolError):
+                hub.t_raise_needs_you("manager", self.auto_card(**{empty: " "}))
+        for bad in ("Web 1", "", 5):
+            with self.subTest(bad=bad), self.assertRaises(hub.ToolError):
+                hub.t_raise_needs_you("manager", self.auto_card(host=bad))
+        with self.assertRaises(hub.ToolError) as caught:            # the Mac app has not said that it draws it
+            self.raise_auto()
+        self.assertIn("does not show", str(caught.exception))
+        self.auto_ready(draws="need_steps,door_auto")
+        team = self.origin_team()
+        team.pop("door")
+        self.write_team(team)
+        with self.assertRaises(hub.ToolError) as caught:
+            self.raise_auto()
+        self.assertIn("no door", str(caught.exception))
+        team["door"] = {"address": DOOR, "port": 8766}
+        self.write_team(team)
+        # on Auto by the hub's newest statement and by the door's own word: nothing to set back
+        t = round(hub.now())
+        self.assertEqual(self.set_mode(self.mode_of("web-1", "auto", t - 50))[0], 200)
+        for word in (None, {"web-1": {"mode": "auto", "at": t - 50}}):
+            if word is not None:
+                hub.door_modes_said({"modes": word}, t)
+            with self.subTest(word=word), self.assertRaises(hub.ToolError) as caught:
+                self.raise_auto()
+            self.assertIn("web-1 is on Auto already", str(caught.exception))
+        with self.assertRaises(hub.ToolError) as caught:            # a server that the hub knows nothing of
+            self.raise_auto(host="db-7")
+        self.assertIn("db-7 is on Auto already", str(caught.exception))
+        # the door still says Full access: the card is the way back
+        hub.door_modes_said({"modes": {"web-1": {"mode": "full", "at": t - 100}}}, t + 60)
+        first = self.raise_auto()
+        with self.assertRaises(hub.ToolError) as caught:            # one card for one server
+            self.raise_auto()
+        self.assertIn(f"N-{first}", str(caught.exception))
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM needs WHERE door_auto='web-1'")["n"], 1)
+
+    def test_set_back_to_auto_takes_only_the_mac_s_signed_auto_and_serves_it_to_the_door(self):
+        """Part A, items 3 and 4: the first answer needs the owner key's signed Auto of the card's server, newer than
+        what the hub carries; the hub keeps it with the answer, and the door gets it as the server's newest mode."""
+        self.auto_ready()
+        nid = self.raise_auto()
+        full = self.served()[0]
+        t = round(hub.now())
+        auto = self.mode_of("web-1", "auto", t - 10)
+        status, answer = self.owner(f"/ui/needs/{nid}", choice=0)
+        self.assertEqual(status, 409, answer)
+        self.assertIn("Set back to Auto on web-1 sets that server's mode", answer["error"])
+        for wrong, why in ((self.mode_of("web-1", "full", t - 10), "not Auto on this item's server"),
+                           (self.mode_of("web-2", "auto", t - 10), "not Auto on this item's server"),
+                           (auto + " ", "canonical form"),
+                           (self.mode_of("web-1", "auto", t - 10, fleet="another-fleet"), "not of this fleet"),
+                           (self.mode_of("web-1", "auto", t + 3600), "in the future"),
+                           (self.mode_of("web-1", "auto", hub.door_modes_held()["web-1"]["at"]),
+                            "the door takes only a newer one")):
+            with self.subTest(wrong=wrong):
+                status, answer = self.owner(f"/ui/needs/{nid}", choice=0, statement=wrong, signature="c2ln")
+                self.assertEqual(status, 400, answer)
+                self.assertIn(why, answer["error"])
+        status, answer = self.owner(f"/ui/needs/{nid}", answer="Set back to Auto")       # words sign nothing
+        self.assertEqual(status, 409, answer)
+        self.assertIsNone(hub.q1("SELECT answer FROM needs WHERE id=?", (nid,))["answer"])
+        self.assertEqual(self.served(), [full])
+        status, answer = self.owner(f"/ui/needs/{nid}", choice=0, statement=auto, signature="c2ln")
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(hub.q1("SELECT answer FROM needs WHERE id=?", (nid,))["answer"], "Set back to Auto")
+        self.assertEqual(self.served(), [auto, full])
+        self.assertEqual((hub.door_modes_held()["web-1"]["mode"], self.app_server()["mode"]), ("auto", "auto"))
+
+    def test_keep_full_access_carries_no_statement(self):
+        self.auto_ready()
+        nid = self.raise_auto()
+        full = self.served()
+        auto = self.mode_of("web-1", "auto", round(hub.now()))
+        status, answer = self.owner(f"/ui/needs/{nid}", choice=1, statement=auto, signature="c2ln")
+        self.assertEqual(status, 400, answer)
+        self.assertIn("only Set back to Auto carries a signed statement", answer["error"])
+        status, answer = self.owner(f"/ui/needs/{nid}", choice=1)
+        self.assertEqual(status, 200, answer)
+        row = hub.q1("SELECT answer, approval FROM needs WHERE id=?", (nid,))
+        self.assertEqual((row["answer"], row["approval"]), ("Keep Full access", None))
+        self.assertEqual((self.served(), hub.door_modes_held()["web-1"]["mode"]), (full, "full"))
+
+    def test_the_door_s_card_of_a_run_is_as_before_beside_the_auto_card(self):
+        """door_host keeps its own rules: it never takes door_auto, its second answer still needs Full access, and
+        an Auto signed on it is refused."""
+        self.auto_ready()
+        card = run_card()
+        with self.assertRaises(hub.ToolError):
+            hub.t_raise_needs_you("manager", dict(card, door_auto="web-1"))
+        nid = int(hub.t_raise_needs_you("manager", card).split("N-")[1].split(".")[0])
+        item = hub.need_view(hub.q1("SELECT * FROM needs WHERE id=?", (nid,)))
+        self.assertEqual((item["options"], item["door_auto"]), (["Run it once", "Full access on web-1", "No"], None))
+        auto = self.mode_of("web-1", "auto", round(hub.now()))
+        status, answer = self.owner(f"/ui/needs/{nid}", choice=1, statement=auto, signature="c2ln")
+        self.assertEqual(status, 400, answer)
+        self.assertIn("not Full access on this item's server", answer["error"])
+
+    def test_the_servers_page_gives_the_time_of_the_door_s_own_mode(self):
+        """Part A, item 5: mode_door_at is the door's own time of its mode, so that the app tells "the door took this
+        statement" from "the door said Auto before"."""
+        self.grant(agent="vps", server="web-1", level="fix")
+        t = round(hub.now())
+        self.assertIsNone(self.app_server()["mode_door_at"])
+        hub.door_modes_said({"modes": {"web-1": {"mode": "auto", "at": t - 7}}}, t)
+        self.assertEqual((self.app_server()["mode_door"], self.app_server()["mode_door_at"]), ("auto", t - 7))
+        hub.door_modes_said({"modes": {"web-1": {"mode": "full", "at": None}}}, t + 60)
+        self.assertEqual((self.app_server()["mode_door"], self.app_server()["mode_door_at"]), ("full", None))
+        with patch.dict(hub.DOOR, error=t + 120):           # no word while the door does not answer
+            self.assertEqual((self.app_server()["mode_door"], self.app_server()["mode_door_at"]), (None, None))
+
+    def test_the_line_of_an_auto_that_the_door_did_not_take_raises_the_card_again(self):
+        self.assertEqual(hub.door_untaken_line("auto", "web-1"), (
+            "[hub] The owner's Auto on web-1 is not in effect at the door: the door read the statements that the hub "
+            "carries two times and still says Full access, so a root script with no box still runs there with no "
+            "yes of the owner's. The door's own log says why. Hold web-1 at rule-only with door_hold now, and say in "
+            "its why that the owner's Auto is not in effect: the door then lets only rule calls run there. Then raise "
+            "\"Set web-1 back to Auto?\" again (door_auto \"web-1\"), so that the owner can sign Auto once more on "
+            "the Mac. Keep the hold until a newer Auto of the owner's is in effect."))
+
+    # ---- the readers' points on the Auto card (T-10781)
+
+    def untaken_auto(self, fault=None):
+        """web-1 on the owner's Full access, then their Auto that the hub carries newest, and the hub's record that it
+        told the manager that Auto is not in effect at the door (door_modes_untaken's told_mark)."""
+        self.auto_ready()
+        t = round(hub.now())
+        self.assertEqual(self.set_mode(self.mode_of("web-1", "auto", t - 50))[0], 200)
+        held = hub.door_modes_held()["web-1"]
+        self.assertEqual(held["mode"], "auto")
+        return t, str(held["at"]) if fault is None else fault
+
+    @staticmethod
+    def told(key, fault, t):
+        with hub.transaction():
+            hub.told_mark(key, fault, t, t, start=hub.DOOR_TOLD_START)
+
+    def test_the_card_is_raised_under_the_hold_that_the_untaken_auto_line_asks_for(self):
+        """The untaken-Auto line asks for a hold, then for this card. Under the hold the door says Auto for the hold
+        alone, and the hub's newest statement is Auto too. Bug: "web-1 is on Auto already", so the card that the line
+        asks for could never be raised while the hold stands."""
+        t, fault = self.untaken_auto()
+        hub.t_door_hold("manager", {"request_id": "auto-card-hold", "host": "web-1", "hold": "rule-only",
+                                    "why": "The owner's Auto on web-1 is not in effect at the door"})
+        hub.door_modes_said({"modes": {"web-1": {"mode": "auto", "at": None}}}, t + 60)
+        with self.assertRaises(hub.ToolError) as caught:            # no line told: on Auto, as before
+            self.raise_auto()
+        self.assertIn("web-1 is on Auto already", str(caught.exception))
+        self.told("door_untaken:web-1", str(int(fault) - 1), t)    # the line of an older statement: still refused
+        with self.assertRaises(hub.ToolError):
+            self.raise_auto()
+        self.told("door_untaken:web-1", fault, t)
+        nid = self.raise_auto()
+        self.assertEqual(hub.q1("SELECT door_auto FROM needs WHERE id=?", (nid,))["door_auto"], "web-1")
+
+    def test_the_open_auto_card_holds_the_untaken_auto_line(self):
+        """The line asks for this card: while it is open, the count rests and the line does not come again. Bug: the
+        line came again (no kind for Auto), and asked for a card that the hub then refused as a second one."""
+        t, fault = self.untaken_auto()
+        self.told("door_untaken:web-1", fault, t)
+        full = {"web-1": {"mode": "full", "at": t - 100}}
+        hub.door_modes_said({"modes": full}, t + 60)                # the door still says Full access
+        nid = self.raise_auto()
+        record = hub.told_record("door_untaken:web-1", fault)
+        hub.kv_set("door_untaken:web-1", json.dumps(dict(record, seen=record["next"] - 1)))
+        hub.door_modes_untaken(full, t + 120)
+        again = hub.q("SELECT text FROM events WHERE agent='manager' AND kind='say' AND text LIKE "
+                      "'%Again, as first told%'")
+        self.assertEqual([r["text"] for r in again], [])
+        self.assertEqual(hub.told_record("door_untaken:web-1", fault)["held"], ["need", nid])
+        self.assertIn("door_auto", hub.TOLD_HUB_KINDS)
+
+    def test_the_auto_card_takes_no_field_of_another_kind_of_card(self):
+        """One row is one kind of card. Bug: door_auto with github_app, add_device and the others made one row with
+        two kinds, which the apps could draw as either."""
+        self.auto_ready(draws="door_auto,need_pictures,need_steps,need_proposal")
+        for field, value in (("github_app", "acme"), ("add_device", True), ("github_key", "acme"),
+                             ("key_swap_server", "web-1"), ("sign_in", "vps"), ("pictures", ["A-1", "A-2"]),
+                             ("proposal", {"kind": "plan", "text": "x"}), ("needs_agent", "vps"),
+                             ("steps", [{"question": "Which?", "options": ["A", "B"]}]),
+                             ("question_ids", ["Q-1", "Q-2"])):
+            with self.subTest(field=field), self.assertRaises(hub.ToolError) as caught:
+                hub.t_raise_needs_you("manager", self.auto_card(**{field: value}))
+            self.assertTrue(field in str(caught.exception) or "door_auto" in str(caught.exception),
+                            str(caught.exception))
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM needs")["n"], 0)
+        self.assertIn("door_auto", hub.NEED_SIGN_IN_ONLY)
+
+    def test_a_newer_full_access_on_a_door_card_closes_the_open_auto_card(self):
+        """Tess 3a: the owner gives Full access again on the door's card of a run after the Auto card was raised.
+        Bug: the Auto card stayed open, and its later press took away the grant that the owner had just given."""
+        self.auto_ready()
+        auto_id = self.raise_auto()
+        nid = int(hub.t_raise_needs_you("manager", run_card()).split("N-")[1].split(".")[0])
+        full = self.mode_of("web-1", "full", round(hub.now()))
+        status, answer = self.owner(f"/ui/needs/{nid}", choice=1, statement=full, signature="c2ln")
+        self.assertEqual(status, 200, answer)
+        row = hub.q1("SELECT answer, answered_by FROM needs WHERE id=?", (auto_id,))
+        self.assertEqual((row["answer"], row["answered_by"]),
+                         ("Closed by the hub: the owner set web-1 to Full access after this card.", hub.NEED_CLOSED_BY))
+        said = hub.q("SELECT text FROM events WHERE agent='manager' AND kind='say' AND text LIKE '%hub closed N-%'")
+        self.assertEqual(len(said), 1)
+        self.assertIn(f"N-{auto_id} (\"Set web-1 back to Auto?\")", said[0]["text"])
+
+    def test_a_mode_set_on_the_server_s_row_closes_the_open_auto_card(self):
+        """Tess 3a and 3b by POST /ui/door/mode: a newer Full access, or Auto already, makes the open card ask about a
+        mode that is gone. Bug: it stayed open."""
+        self.auto_ready()
+        for mode in ("full", "auto"):
+            with self.subTest(mode=mode):
+                auto_id = self.raise_auto()
+                at = max(round(hub.now()), hub.door_modes_held()["web-1"]["at"] + 1)
+                self.assertEqual(self.set_mode(self.mode_of("web-1", mode, at))[0], 200)
+                self.assertEqual(hub.q1("SELECT answer FROM needs WHERE id=?", (auto_id,))["answer"],
+                                 f"Closed by the hub: the owner set web-1 to {hub.DOOR_MODE_NAMES[mode]} after this "
+                                 f"card.")
+
+    @contextlib.contextmanager
+    def first_close_stops(self):
+        """The first close of an open card by the hub raises, as a stop of the hub there would end it."""
+        real, calls = hub.need_give_close_rows, []
+
+        def close(r, words, t0):
+            calls.append(r["id"])
+            if len(calls) == 1:
+                raise RuntimeError("the hub stops here")
+            return real(r, words, t0)
+        with patch.object(hub, "need_give_close_rows", close):
+            yield calls
+
+    def test_a_stop_before_the_close_keeps_no_full_access_of_a_door_card(self):
+        """Tess 1, Sage 3: the door card's Full access was kept in one commit and the open Auto card closed in
+        another. Bug: a stop between them left the card open, and its later press took away the newer Full access."""
+        self.auto_ready()
+        auto_id = self.raise_auto()
+        nid = int(hub.t_raise_needs_you("manager", run_card()).split("N-")[1].split(".")[0])
+        before = hub.door_modes_held()["web-1"]["at"]
+        full = self.mode_of("web-1", "full", before + 1)
+        with self.first_close_stops() as calls:
+            status, _ = self.owner(f"/ui/needs/{nid}", choice=1, statement=full, signature="c2ln")
+            self.assertEqual((calls, status), ([auto_id], 500))
+            self.assertEqual(hub.door_modes_held()["web-1"]["at"], before)         # neither write was kept
+            self.assertIsNone(hub.q1("SELECT answer FROM needs WHERE id=?", (nid,))["answer"])
+            status, answer = self.owner(f"/ui/needs/{nid}", choice=1, statement=full, signature="c2ln")
+            self.assertEqual(status, 200, answer)
+        self.assertEqual(hub.door_modes_held()["web-1"]["at"], before + 1)
+        self.assertEqual(hub.q1("SELECT answer FROM needs WHERE id=?", (auto_id,))["answer"],
+                         "Closed by the hub: the owner set web-1 to Full access after this card.")
+
+    def test_a_stop_before_the_close_keeps_no_mode_of_the_server_s_row(self):
+        """Tess 1, Sage 3 by POST /ui/door/mode. Bug: the mode was kept, the same statement again was no change, and
+        the card stayed open for good."""
+        self.auto_ready()
+        auto_id = self.raise_auto()
+        before = hub.door_modes_held()["web-1"]["at"]
+        full = self.mode_of("web-1", "full", before + 1)
+        with self.first_close_stops() as calls:
+            status, _ = self.set_mode(full)
+            self.assertEqual((calls, status), ([auto_id], 500))
+            self.assertEqual(hub.door_modes_held()["web-1"]["at"], before)         # neither write was kept
+            status, answer = self.set_mode(full)
+            self.assertEqual((status, answer.get("changed")), (200, True), answer)
+        self.assertEqual(hub.q1("SELECT answer FROM needs WHERE id=?", (auto_id,))["answer"],
+                         "Closed by the hub: the owner set web-1 to Full access after this card.")
+
+    def test_an_open_auto_card_holds_back_no_plain_card_of_its_job(self):
+        """Sage 2: NEED_PLAIN did not leave the Auto card out. Bug: a plain card for another question of the same task
+        was refused with "one need is one card", as if the Auto card were the manager's own choice."""
+        self.auto_ready()
+        task = hub.ins("INSERT INTO tasks(title, owner, requester, state, created) VALUES(?,?,?,?,?)",
+                       ("Move the uploads", "vps", "manager", "working", hub.now()))
+        first, second = (hub.ins("INSERT INTO questions(task, asker, requester, text, asked) VALUES(?,?,?,?,?)",
+                                 (task, "vps", "manager", text, hub.now()))
+                         for text in ("May web-1 go back to Auto?", "Which folder name?"))
+        auto_id = self.raise_auto(question_id=f"Q-{first}", reason="person")
+        said = hub.t_raise_needs_you("manager", {"title": "Which name", "why": "The owner names the folder",
+                                                 "what_to_do": "Answer with a name", "reason": "person",
+                                                 "question_id": f"Q-{second}"})
+        self.assertNotEqual(int(said.split("N-")[1].split(".")[0]), auto_id)
+        self.assertIsNone(hub.q1("SELECT answer FROM needs WHERE id=?", (auto_id,))["answer"])
+
+    def test_an_exact_retry_of_set_back_to_auto_gets_its_replay(self):
+        """Tess 4: a lost 200, and the Mac sends the same request again. Bug: its own statement was now the hub's
+        newest, so the retry got 400 "the door takes only a newer one" and the Mac never saw its answer."""
+        self.auto_ready()
+        nid = self.raise_auto()
+        auto = self.mode_of("web-1", "auto", round(hub.now()))
+        rid = str(uuid.uuid4())
+        status, first = self.owner(f"/ui/needs/{nid}", choice=0, statement=auto, signature="c2ln", request_id=rid)
+        self.assertEqual((status, first.get("replayed")), (200, False), first)
+        status, again = self.owner(f"/ui/needs/{nid}", choice=0, statement=auto, signature="c2ln", request_id=rid)
+        self.assertEqual((status, again.get("replayed"), again.get("event_id")), (200, True, first["event_id"]), again)
+        status, other = self.owner(f"/ui/needs/{nid}", choice=0, statement=auto, signature="c2ln")
+        self.assertEqual(status, 400, other)                        # a new request still meets the checks
+
+    def test_the_open_auto_card_can_be_replaced(self):
+        """Sage 6: to correct its why, the manager raises the card again with replaces. Bug: "Raise no second card"."""
+        self.auto_ready()
+        first = self.raise_auto()
+        second = self.raise_auto(replaces=f"N-{first}", why="The migration on web-1 is done, and checked.")
+        self.assertNotEqual(first, second)
+        self.assertIsNotNone(hub.q1("SELECT answer FROM needs WHERE id=?", (first,))["answer"])
+        with self.assertRaises(hub.ToolError) as caught:            # still one open card of the server
+            self.raise_auto()
+        self.assertIn(f"N-{second}", str(caught.exception))
+
+
 class PhoneYes(Devices):
     """DevOps plan 5.4: a phone's own signing key comes with its enrollment, bound by an HMAC to the one-time value of
     the Mac's QR; the Mac certifies it with the owner key; only the door's address reads the certificates."""
@@ -3915,6 +4276,45 @@ class PhoneYes(Devices):
                                                   "what_to_do": "Answer with a name", "reason": "person"})
         item = hub.need_view(hub.q1("SELECT * FROM needs WHERE id=?", (int(plain.split("N-")[1].split(".")[0]),)))
         self.assertIsNone(item["door_fleet"])
+
+
+    def test_a_phone_never_sets_a_server_back_to_auto(self):
+        """The Auto card's first answer is the owner key's signature on the Mac, as Full access is: the phone's own
+        certified key signs no mode. Keep Full access signs nothing, and a phone may press it."""
+        from test_vault_central import owner_point, owner_sign
+        secret = 0x3D0C0FFEE0B1A5ED5EED0F7E57C0DE0123456789ABCDEF0123456789ABCDEF03
+        status, made = self.code()
+        self.assertEqual(status, 200, made)
+        status, got = self.call("/ui/owner/enroll", {"code": made["code"], "signing_key": owner_point(secret),
+                                                     "binding": self.BINDING}, source=PHONE)
+        self.assertEqual(status, 200, got)
+        self.assertEqual(self.certify(self.certificate(key=owner_point(secret)))[0], 200)
+        hub.TEAM["agents"]["ops"] = {"role": "worker", "runtime": "claude", "machine": "hub", "can": [],
+                                     "servers": {"web-1": "fix"}}
+        t = round(hub.now())
+        hub.kv_set("door_modes_said", json.dumps({"at": t, "modes": {"web-1": {"mode": "full", "at": t - 100}}}))
+        status, body = self.call("/ui/state?head=1", headers={"X-Fleet-Draws": "door_auto"})
+        self.assertEqual(status, 200, body)
+
+        def raise_auto():
+            return int(hub.t_raise_needs_you("manager", {"title": "Anything", "why": "The work is done.",
+                                                         "what_to_do": "Anything", "door_auto": "web-1"}
+                                             ).split("N-")[1].split(".")[0])
+        nid = raise_auto()
+        auto = json.dumps({"v": 1, "kind": "door-mode", "fleet": self.fleet, "host": "web-1", "mode": "auto",
+                           "at": t}, sort_keys=True, separators=(",", ":"))
+        for statement in (auto, None):
+            body = {"request_id": str(uuid.uuid4()), "db": "test-generation", "choice": 0}
+            if statement:
+                body.update(statement=statement, signature=owner_sign(statement, secret))
+            status, said = self.call(f"/ui/needs/{nid}", body, source=PHONE, token=got["key"])
+            self.assertEqual(status, 409, said)
+            self.assertIn("owner key on the Mac", said["error"])
+        self.assertIsNone(hub.q1("SELECT answer FROM needs WHERE id=?", (nid,))["answer"])
+        self.assertEqual(hub.door_modes_held(), {})
+        status, said = self.call(f"/ui/needs/{nid}", {"request_id": str(uuid.uuid4()), "db": "test-generation",
+                                                      "choice": 1}, source=PHONE, token=got["key"])
+        self.assertEqual(status, 200, said)
 
 
 class PhoneRecoveryCopy(Devices):

@@ -1758,9 +1758,16 @@ def app_servers_view(team):
     def door_says(h):
         word = said.get(h)
         return word.get("mode") if isinstance(word, dict) and word.get("mode") in DOOR_MODES else None
+
+    def door_says_at(h):
+        # owner feature door_auto: the time of the statement whose mode the door keeps, so that the app tells "the
+        # door took this statement" from "the door said that mode before" (null while the door's word gives none)
+        word = said.get(h)
+        at = word.get("at") if door_says(h) is not None else None
+        return at if type(at) is int else None
     return [{"name": h, "holders": held.get(h, []), "door": words.get(h),
              "mode": modes[h]["mode"] if h in modes else "auto", "mode_at": modes[h]["at"] if h in modes else None,
-             "mode_door": door_says(h)} for h in names]
+             "mode_door": door_says(h), "mode_door_at": door_says_at(h)} for h in names]
 
 
 def hub_tags(status):

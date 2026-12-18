@@ -376,6 +376,9 @@ def migrate(schema_stepped=False):
                   # door-modes proposal, step 4 (the owner's "Yes, as shown", 11 November 2026): the server whose mode
                   # the item's second answer, Full access on <server>, sets with his signed mode statement
                   "door_host": "TEXT",
+                  # the spec of 16 December 2026, part A: the server that "Set <server> back to Auto?" sets back,
+                  # whose first answer is the owner key's signed Auto of it (door_auto_given, door_mode_statement)
+                  "door_auto": "TEXT",
                   # review point 5.6 of 11 November 2026: the script of the run that a door card asks for, byte for
                   # byte, which the owner's Mac hashes itself before it signs Run it once (door_script_card)
                   "door_script": "TEXT",

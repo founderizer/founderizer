@@ -316,6 +316,17 @@ def door_card_answers(host):
     return ["Run it once", f"Full access on {host}", "No"] if isinstance(host, str) else ()
 
 
+# "Set <server> back to Auto?" (raise_needs_you door_auto, the spec of 16 December 2026, part A): its title, its two
+# answers and its fixed line are the hub's own, as the owner approved them. The first answer is the owner key's signed
+# Auto of that server on the Mac (door_mode_statement); the second signs nothing.
+DOOR_AUTO_TITLE = "Set {host} back to Auto?"
+DOOR_AUTO_ANSWERS = ("Set back to Auto", "Keep Full access")
+DOOR_AUTO_LINE = "Auto: each root script with no box on {host} needs your yes again."
+DOOR_AUTO_NOT_WITH = ("door_call", "door_host", "door_script", "details", "multi", "options", "recommended",
+                      "github_app", "add_device", "github_key", "key_swap_server", "sign_in", "pictures", "proposal",
+                      "needs_agent", "steps", "question_ids")
+
+
 def door_script_card(title, host, call, script, words=()):
     """(script, details) of a door card that carries its script (raise_needs_you door_script, review point 5.6 of 11
     November 2026), or a ToolError that says what to change. The script is the content of the run that the door
@@ -636,8 +647,8 @@ NEED_MONEY = re.compile(
 # a person's join (join), and a person's question or work request (question, work), which goes back to that person
 NEED_UNSPOKEN_KINDS = ("secret", "takeover", "join", "question", "work")     # "join" is JOIN_KIND, defined later
 # The columns of an item about access, a key or a sign-in, whose answer is never spoken either
-NEED_UNSPOKEN_COLUMNS = ("team_plan", "door_call", "door_host", "github_app", "github_key", "key_swap_server",
-                         "add_device", "sign_in_agent", "sign_in_runtime", "sign_in_server")
+NEED_UNSPOKEN_COLUMNS = ("team_plan", "door_call", "door_host", "door_auto", "github_app", "github_key",
+                         "key_swap_server", "add_device", "sign_in_agent", "sign_in_runtime", "sign_in_server")
 
 
 def need_voice(row):
@@ -777,7 +788,7 @@ def need_view(row, reads=None):
     if row["kind"] == JOIN_KIND:        # Teams design 4, D12: the person's name, from which an app writes the words
         links = teams_part("person_links")
         view["join"] = links.join_view(row) if links else None
-    if view.get("door_call"):                       # what a phone's statement names
+    if view.get("door_call") or view.get("door_auto"):     # what a phone's or the Mac's statement names
         view["door_fleet"] = kv_get("fleet_id") if reads is None else reads[1]
     else:
         view["door_fleet"] = None

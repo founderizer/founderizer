@@ -11,8 +11,9 @@ goes to `sudo -n /usr/local/sbin/ops-root` with the same request and this sessio
 door reads only there is no sudoers line, and sudo refuses. No shell, no pager, no option of the caller's own.
 """
 import base64
+import contextlib
+import functools
 import grp
-import http.client
 import json
 import os
 import re
@@ -21,7 +22,6 @@ import subprocess
 import sys
 import time
 import unicodedata
-import urllib.request
 
 ROOT = ""                           # a prefix for the log folder, which only the tests set
 LOGS = "/var/log"
@@ -30,6 +30,9 @@ PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ENV = {"PATH": PATH, "LANG": "C.UTF-8", "SYSTEMD_PAGER": "", "PAGER": "cat", "SYSTEMD_COLORS": "0"}
 OUT_MAX = 256 * 1024
 LINES_MAX = 5000
+READ_SECONDS = 120
+GREP_MAX = 200
+GREP_MEMORY = 192 * 1024 * 1024
 ALERTS = "http://127.0.0.1:9093/api/v2/alerts"
 ALERT_LABELS = 20                   # labels of one alert that its line gives besides its name and its severity
 ALERT_NAME = 60                     # characters of a label's name
@@ -81,8 +84,17 @@ def unit_of(value):
 
 
 def read_journal(args):
-    got = pairs(args, ("unit", "lines", "since", "until", "priority"))
-    argv = ["journalctl", "--no-pager", "-o", "short-iso", "-n", str(lines_of(got.get("lines")))]
+    got = pairs(args, ("unit", "lines", "since", "until", "priority", "grep"))
+    lines = lines_of(got.get("lines"))
+    argv = ["journalctl", "--no-pager", "-o", "short-iso"]
+    pattern = got.get("grep")
+    if pattern is not None:
+        if len(pattern) > GREP_MAX or not pattern.isprintable():
+            raise Refused(f"grep takes a pattern of 1 to {GREP_MAX} printable characters")
+        # -n would count entries before the filter. --grep would test the raw MESSAGE, including hidden text.
+        argv += ["--reverse", "--quiet"]
+    else:
+        argv += ["-n", str(lines)]
     if "unit" in got:
         argv += ["-u", unit_of(got["unit"])]
     for key in ("since", "until"):
@@ -94,6 +106,8 @@ def read_journal(args):
         if not PRIORITY.fullmatch(got["priority"]):
             raise Refused("priority is 0 to 7 or its name")
         argv += ["-p", got["priority"]]
+    if pattern is not None:
+        return functools.partial(journal_grep, argv, pattern, lines)
     return argv
 
 
@@ -146,11 +160,170 @@ def none(name):
 
 
 def plain(value, limit):
-    """One value of an alert as it goes into a column: text on one line, with no tab, no line end of any kind and no
-    character that a reader does not see (UNSEEN), because a label and an annotation hold what the alert's source
-    wrote, and cut to `limit` characters. What is left can always be printed."""
+    """One alert column or journal line, cut to the given limit. Replace tabs, line ends and unseen characters."""
     text = "".join(" " if c in TURNS or unicodedata.category(c) in UNSEEN else c for c in str(value))
     return text.strip()[:limit]
+
+
+# Strip terminal instructions, including the contents of a title, hyperlink or other control string. A string
+# without its terminator hides the rest of the line. plain then replaces the remaining controls and direction marks.
+JOURNAL_ESCAPE = re.compile(r"(?:\x1b[]PX^_]|[\x90\x98\x9d-\x9f]).*?(?:\x07|\x1b\\|\x9c|$)"
+                            r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?|\x1b[ -/]*[0-~]?")
+
+
+class MatchLimit(Exception):
+    pass
+
+
+def pcre_library():
+    import ctypes
+    names = ("/opt/homebrew/opt/pcre2/lib/libpcre2-8.0.dylib", "/usr/local/lib/libpcre2-8.0.dylib") \
+        if sys.platform == "darwin" else ("libpcre2-8.so.0",)
+    for name in names:
+        try:
+            return ctypes.CDLL(name)
+        except OSError:
+            pass
+    return None
+
+
+def journal_matcher(pattern):
+    """Only in the limited child. One compiled pattern and one set of match buffers live until that child exits."""
+    import ctypes as c
+    lib = pcre_library()
+    if lib is None:
+        # Python's matcher has no heap limit. On machines without PCRE2 allow repetitions of single characters
+        # and character classes only. Exclude backreferences and verbose mode, which can hide a group repeat.
+        if re.search(r"\)[*+{]|\\[1-9]|\(\?[aiLmsu-]*x", pattern):
+            raise MatchLimit()
+        try:
+            return re.compile(pattern).search
+        except (re.error, OverflowError):
+            raise Refused() from None
+
+    def function(name, result, *args):
+        fn = getattr(lib, "pcre2_" + name + "_8")
+        fn.argtypes, fn.restype = args, result
+        return fn
+    ptr, size, uint = c.c_void_p, c.c_size_t, c.c_uint32
+    compile_pattern = function("compile", ptr, c.c_char_p, size, uint, ptr, ptr, ptr)
+    error, offset = c.c_int(), size()
+    raw = pattern.encode()
+    code = compile_pattern(raw, len(raw), 0x00080000 | 0x00020000, c.byref(error), c.byref(offset), None)  # UTF, UCP
+    if not code:
+        if error.value == 121:          # PCRE2_ERROR_HEAP_FAILED
+            raise MemoryError()
+        raise Refused()
+    data = function("match_data_create_from_pattern", ptr, ptr, ptr)(code, None)
+    ctx = function("match_context_create", ptr, ptr)(None)
+    if not data or not ctx:
+        raise MemoryError()
+    for which, limit in (("heap", 4096), ("match", 100000), ("depth", 1024)):     # heap in KiB
+        if function("set_" + which + "_limit", c.c_int, ptr, uint)(ctx, limit):
+            raise MatchLimit()
+    match = function("match", c.c_int, ptr, c.c_char_p, size, size, uint, ptr, ptr)
+
+    def matches(line):
+        text = line.encode()
+        result = match(code, text, len(text), 0, 0, data, ctx)
+        if result < -1:                 # only PCRE2_ERROR_NOMATCH (-1) means that we can skip this entry
+            raise MatchLimit()
+        return result >= 0
+    return matches
+
+
+def grep_child():
+    """Filter journalctl's stream. Flush each complete match before starting the next, which may never return."""
+    import resource
+    pattern, lines, seconds = json.loads(os.environ["JOURNAL_GREP"])
+    for kind, cap in ((resource.RLIMIT_AS, GREP_MEMORY), (resource.RLIMIT_CPU, max(1, int(seconds)))):
+        hard = resource.getrlimit(kind)[1]
+        limit = cap if hard == resource.RLIM_INFINITY else min(cap, hard)
+        try:
+            resource.setrlimit(kind, (limit, limit))
+        except (ValueError, OSError):
+            # macOS can reject RLIMIT_AS. The PCRE2 heap limit and the restricted fallback still apply there.
+            if kind != resource.RLIMIT_AS or sys.platform != "darwin":
+                return 1
+    try:
+        matches = journal_matcher(pattern)
+        left = OUT_MAX - 128            # leave room for the reason if the read stops
+        while lines:
+            raw = sys.stdin.buffer.readline(OUT_MAX + 1)
+            if not raw:
+                break
+            if len(raw) > OUT_MAX:
+                return 2
+            line = plain(JOURNAL_ESCAPE.sub("", raw.decode("utf-8", "replace")), OUT_MAX)
+            if line and matches(line):
+                shown = line.encode() + b"\n"
+                if len(shown) > left:
+                    return 2
+                sys.stdout.buffer.write(shown)
+                sys.stdout.buffer.flush()
+                left -= len(shown)
+                lines -= 1
+        return 0
+    except Refused:
+        return 3
+    except (MemoryError, MatchLimit):
+        return 4
+
+
+# The matcher shares the read's deadline. Start it before loading the HTTP libraries for alerts.
+if __name__ == "__main__" and sys.argv[1:] == ["--journal-grep"]:
+    sys.exit(grep_child())
+
+
+@contextlib.contextmanager
+def journal_process(argv, stdin, env):
+    with subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env) as child:
+        try:
+            yield child
+        finally:
+            child.kill()                # SIGKILL if still running. Popen's context then waits for it.
+
+
+def journal_grep(argv, pattern, lines):
+    """One deadline for the journal and the matcher. The parent never enters a match, even for one short entry."""
+    end = time.monotonic() + READ_SECONDS
+    env = dict(ENV, JOURNAL_GREP=json.dumps([pattern, lines, READ_SECONDS]))
+    worker = [sys.executable, "-IS", __file__, "--journal-grep"]
+    kept, stopped = b"", ""
+    try:
+        with journal_process(argv, subprocess.DEVNULL, ENV) as journal, \
+                journal_process(worker, journal.stdout, env) as matcher:
+            try:
+                kept, _ = matcher.communicate(timeout=end - time.monotonic())
+            except subprocess.TimeoutExpired:
+                matcher.kill()
+                kept, _ = matcher.communicate()      # drain matches that were in the pipe at the deadline
+                raise
+            if matcher.returncode == 3:
+                raise Refused("grep needs a valid regular expression")
+            if matcher.returncode == 2:
+                stopped = "the journal line or answer is too large"
+            elif matcher.returncode == 4:
+                stopped = "the matcher reached a memory, depth or match limit"
+            elif matcher.returncode in (-signal.SIGKILL, -signal.SIGXCPU):
+                stopped = "the matcher reached a process limit"
+            elif matcher.returncode:
+                stopped = "the matcher could not run"
+            elif kept.count(b"\n") < lines and journal.wait(timeout=end - time.monotonic()):
+                stopped = "journalctl failed"
+    except subprocess.TimeoutExpired:
+        stopped = f"the read took {READ_SECONDS} seconds"
+    except OSError:
+        stopped = "the journal or the matcher could not start"
+    # A kill can interrupt a pipe write. Give only whole lines, newest first, even on a partial read.
+    kept = kept[:kept.rfind(b"\n") + 1]
+    sys.stdout.write(kept.decode("utf-8"))
+    if stopped:
+        print(f"journal grep stopped: {stopped}")
+        return 1
+    if not kept:
+        print("no entries match")
+    return 0
 
 
 def alert_line(a):
@@ -175,6 +348,10 @@ def alert_line(a):
     if len(others) > ALERT_LABELS:
         columns.append(f"(+{len(others) - ALERT_LABELS} labels)")
     return "\t".join(columns)
+
+
+import http.client
+import urllib.request
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -252,7 +429,8 @@ def alerts(args):
 
 
 READS = {
-    "journal": {"check": read_journal, "help": "journalctl: unit= lines= since= until= priority="},
+    "journal": {"check": read_journal, "help": "journalctl: unit= lines= since= until= priority= grep=<pattern> "
+                                               "(PCRE2 on the shown text, newest matches first)"},
     "log": {"text": log_file, "check": lambda a: check_log(a), "help": "the last lines of a file under /var/log: "
                                                                         "<path> [lines]"},
     "status": {"check": lambda a: status_of(a), "help": "systemctl status <unit>"},
@@ -302,11 +480,13 @@ def answer(req, stdin):
         return 0
     if op in READS:
         argv = check_read(op, args)
+        if callable(argv):
+            return argv()
         if argv is None:
             print(READS[op]["text"](args)[-OUT_MAX:])
             return 0
         r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           env=ENV, timeout=120)
+                           env=ENV, timeout=READ_SECONDS)
         sys.stdout.write(r.stdout[-OUT_MAX:].decode("utf-8", "replace"))
         return 0 if r.returncode in (0, 3) else 1          # status 3: a unit that is not active is still a read
     # every other form is ops-root's, through the one sudoers line (a Fix host only)
