@@ -1626,8 +1626,11 @@ class Tailer:
     """Read every task session's records and send them to the hub. A failed send is retried next scan."""
 
     def __init__(self, runtime, windows, post, home=None, interval=2, kit=None, requested=None, screen_requested=None,
-                 runner_requested=None):
+                 runner_requested=None, masker=None):
         self.runtime, self.windows, self.post, self.interval = runtime, windows, post, interval
+        # T-11478: masker(name, generation, attempt, session) gives the function that masks the own tokens of one
+        # window's session (fleet Helper.window_mask), or None: each value as it is
+        self.masker = masker
         self.requested = requested      # the model and effort that this helper passes to new sessions
         self.screen_requested = screen_requested or {}      # the same for screen tasks (owner API 1.11)
         self.runner_requested = runner_requested            # and for an app-server task of the primary runtime
@@ -1719,8 +1722,29 @@ class Tailer:
         except OSError:
             return True
 
+    def mask_of(self, feed):
+        """The mask of a feed's session (masker), or a function that gives each value back as it is."""
+        if self.masker is None:
+            return lambda value: value
+        return self.masker(feed.name, feed.generation, feed.attempt, feed.session)
+
+    def masked_children(self, feed, children, runtime):
+        """The reader of a session's subagents (translator.children) with the mask of the session on its rows, before
+        the translator cuts a text or an output of them: a Claude reader gives rows or None, a Codex one (rows,
+        offset)."""
+        if children is None or self.masker is None:
+            return children
+        if runtime == "codex":
+            def kids(*args):
+                rows, offset = children(*args)
+                return self.mask_of(feed)(rows), offset
+            return kids
+        return lambda *args: self.mask_of(feed)(children(*args))
+
     def pump(self, feed, last=False):
-        """Read new lines and send them. False when a send failed and must be retried. last: the session is over."""
+        """Read new lines and send them. False when a send failed and must be retried. last: the session is over.
+        T-11478: each row is masked (mask_of) before the translator cuts a text, a title or an output of it, so that a
+        token that a cut would have cut short is masked whole; the records are masked again when they are sent."""
         if feed.dead:
             if last:
                 feed.ended = True
@@ -1741,9 +1765,11 @@ class Tailer:
                 if last:
                     feed.ended = True
                 return True
-            feed.translator.children = (subagent_reader(feed.path) if runtime == "claude" else
-                                        self.codex.subagent if runtime == "codex" else None)
+            feed.translator.children = self.masked_children(
+                feed, subagent_reader(feed.path) if runtime == "claude" else
+                self.codex.subagent if runtime == "codex" else None, runtime)
         steps, max_steps, skip_steps = 0, 16 if last else 1, 0
+        mask = self.mask_of(feed)
         while steps < max_steps:                # a session that is over is read to its end
             try:
                 with open(feed.path, "rb") as stream:
@@ -1781,7 +1807,7 @@ class Tailer:
                         row = json.loads(line)
                     except ValueError:
                         continue
-                    feed.pending.extend(feed.translator.records(row))
+                    feed.pending.extend(feed.translator.records(mask(row)))
                 tail = read_len - pos
                 if tail > MAX_LINE or (consumed == 0 and read_len >= READ_STEP):
                     # Oversized single line (> MAX_LINE or filling READ_STEP with no '\n'): discard through '\n'
@@ -1837,7 +1863,8 @@ class Tailer:
         turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
         if turn.get("status") != "failed":
             return
-        error = Translator("codex_app").app_error(turn.get("error"))
+        # T-11478: the runner's error is masked before app_error cuts its message (MESSAGE), as each row of pump is
+        error = Translator("codex_app").app_error(self.mask_of(feed)(turn.get("error")))
         if not error["retryable"]:
             feed.pending.extend(feed.translator.number([error, {"type": "result", "stop_reason": "error"}],
                                                        when(last.get("timestamp"))))
@@ -1848,7 +1875,9 @@ class Tailer:
             if not ok:
                 return False
             feed.hub_seq = last
-        feed.pending = [r for r in feed.pending if r["seq"] > feed.hub_seq]
+        # again on the records: the ones of other roads (runner_end), and a tokens file that the mask found later
+        mask = self.mask_of(feed)
+        feed.pending = [mask(r) for r in feed.pending if r["seq"] > feed.hub_seq]
         while feed.pending and not feed.dead:
             batch, size = [], 0
             for record in feed.pending[:BATCH]:

@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -653,6 +654,40 @@ class Costs(Base):
                               (f"db=test-generation&from={day}&to=2020-01-01", 400)):
             self.assertEqual(self.request(f"/ui/costs?{query}")[0], status, query)
         self.assertEqual(self.request("/ui/costs?db=test-generation", source="127.0.0.9")[0], 403)
+
+    def test_a_writer_does_not_wait_for_the_owner_s_reading_of_the_costs(self):
+        """GET /ui/costs reads from a moment of the records (state_moment), as by= does: a writer that comes while the
+        reading runs takes LOCK at once, and the page still answers with what was committed. Under LOCK its reading of
+        every check's runs held every writer for 10 to 18 seconds on the owner's hub (T-11669)."""
+        self.assertEqual(hub.wal_on(), (True, None))
+        hub.readers_for(self.path)
+        self.addCleanup(hub.readers_for, None)
+        self.usage("hand", [session("h1", self.t0 - 60)])
+        reading, wrote, got, kinds = threading.Event(), threading.Event(), [], hub.costs_kinds
+
+        def slow(*args):
+            reading.set()
+            wrote.wait(10)          # the writer below comes while the reading runs
+            return kinds(*args)
+        with patch.object(hub, "costs_kinds", slow):
+            page = threading.Thread(target=lambda: got.append(self.request("/ui/costs?db=test-generation")),
+                                    daemon=True)
+            page.start()
+            try:
+                self.assertTrue(reading.wait(10))
+                took = hub.LOCK.acquire(timeout=2)
+                if took:
+                    try:
+                        hub.kv_set("costs reader", "a write")
+                    finally:
+                        hub.LOCK.release()
+            finally:
+                wrote.set()
+                page.join(30)
+        self.assertTrue(took, "the writer waited for the reading of the costs")
+        self.assertEqual(got[0][0], 200, got)
+        self.assertEqual([a["agent"] for a in got[0][1]["agents"]], ["manager", "lead", "hand", "solo"])
+        self.assertEqual(hub.kv_get("costs reader"), "a write")
 
 
 class Scope(Base):

@@ -924,16 +924,24 @@ def lost_jobs(agent, held):
             if job["kind"] == "request":
                 request_unknown_rows(job, why)
             else:
-                DB.execute("UPDATE jobs SET unknown=?, result=? WHERE id=?", (t0, why, job["id"]))
-                if job["kind"] in ("signin", "handover"):       # the outcome gate asks for a check before the next one
-                    DB.execute("INSERT OR IGNORE INTO outcomes(task,attempt,hold,tool_call_id,title,kind,state,created) "
-                               "VALUES(?,(SELECT attempt FROM tasks WHERE id=?),0,?,?,'other','unknown',?)",
-                               (job["task"], job["task"], f"job-{job['id']}", f"{job_what(job)}: {why}", t0))
+                job_unknown_rows(job, why, t0)
         ended.append(job["id"])
         log("hub", f"{agent}'s {job['kind']} job {job['id']} was lost: its outcome is not known")
     for jid in ended:
         q("UPDATE jobs SET returned=COALESCE(returned, ?) WHERE id=?", (t0, jid))     # the task is told either way
         job_told(jid)
+
+
+def job_unknown_rows(job, why, t0):
+    """Inside a transaction: a vault job other than a request whose outcome is not known stays open, and a sign-in or
+    a handover, which takes no request_id, gives its task an unknown outcome: the gate asks for a check before the
+    next one."""
+    in_transaction("job_unknown_rows")
+    DB.execute("UPDATE jobs SET unknown=?, result=? WHERE id=?", (t0, why, job["id"]))
+    if job["kind"] in ("signin", "handover"):
+        DB.execute("INSERT OR IGNORE INTO outcomes(task,attempt,hold,tool_call_id,title,kind,state,created) "
+                   "VALUES(?,(SELECT attempt FROM tasks WHERE id=?),0,?,?,'other','unknown',?)",
+                   (job["task"], job["task"], f"job-{job['id']}", f"{job_what(job)}: {why}", t0))
 
 
 def open_job(task_id):

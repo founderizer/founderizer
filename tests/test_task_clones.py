@@ -264,6 +264,57 @@ class TaskClones(unittest.TestCase):
         own = self.own(self.prepare("T-1", generation=OLD))     # the T-1 of a new database: a clone of its own
         self.assertEqual(sorted(os.listdir(own)), [".git", "README.md"])
 
+    def test_a_task_with_no_repository_gets_its_place_and_the_sweep_takes_it(self):
+        """T-3493/T-3504: a task with no granted repository had no FLEET_WORK and no folder, so its session cloned and
+        built in the home for good (and a confined Mac box, which opens the place alone, had nowhere to write). Every
+        open task session gets its place, made at its start, and the same words for every task; a closed session, a
+        chat and a start with no place get none. The sweep takes the place, with what the session left there, once the
+        task is not open and its window is gone. Bug: FLEET_WORK only beside a repository; a place that outlives its
+        task; a path in the start text, which breaks its cached part."""
+        conf = {"role": "worker", "can": ["shell"]}
+        with patch.object(fleet, "read_env", lambda *a: {}), patch.object(fleet, "checkout_conf", lambda a: {}):
+            env = fleet.session_env("ivy", conf, "task", self.place("T-4"), attempt=2, window="T-4")
+            again = fleet.session_env("ivy", conf, "task", self.place("T-4"), attempt=3, window="T-4")
+            self.assertNotIn("FLEET_WORK", fleet.session_env("ivy", conf, "chat", self.place("T-4")))
+            self.assertNotIn("FLEET_WORK", fleet.session_env("ivy", conf, "task", None))
+            self.assertNotIn("FLEET_WORK", fleet.session_env("ivy", dict(conf, can=[]), "task", self.place("T-5"),
+                                                             window="T-5"))
+        self.assertEqual(env.get("FLEET_WORK"), self.place("T-4"))
+        self.assertEqual(again, env)                    # a later attempt of the task: the same place
+        self.assertTrue(os.path.isdir(env["FLEET_WORK"]))
+        self.assertFalse(os.path.exists(self.place("T-5")))     # Shell box off: no place
+        with patch.object(fleet, "MAC_BOX", False):
+            text = fleet.github_text(env, [])
+            self.assertIn("This task's own folder is $FLEET_WORK", text)
+            self.assertIn("$FLEET_WORK/src/<owner>/<name>", text)
+            self.assertNotIn(env["FLEET_WORK"], text)   # the same words for every task
+            self.assertEqual(text, fleet.github_text(dict(env, FLEET_WORK=self.place("T-6")), []))
+            self.assertEqual(fleet.github_text({}, []), "")
+            held = fleet.github_text(dict(env, FLEET_REPOS="acme/web:write"), [])   # the words of before
+            self.assertNotIn("This task's own folder", held)
+            self.assertIn("Work, install and build only in $FLEET_WORK", held)
+
+        def sweep(tasks, windows):
+            # Each sweep is due, even when the machine started less than PLACES_EVERY seconds ago.
+            helper = types.SimpleNamespace(agent="ivy", say=self.said.append, poll_db=GEN, open_tasks=tasks,
+                                           places_at=time.monotonic() - fleet.PLACES_EVERY, conversations=[],
+                                           look_known=lambda: windows)
+            fleet.Helper.sweep_places(helper)
+
+        # A session's own clone has no shared cache. On a Mac the helper must keep a legacy clone in
+        # <owner>/<name> in that situation. Check the actual temporary path given to the session on both systems.
+        place = Path(env["FLEET_WORK"])
+        for mac in (False, True):
+            with self.subTest(mac=mac), patch.object(fleet, "MAC_BOX", mac):
+                self.git("clone", "--quiet", "https://github.com/acme/web.git", self.own(place / "src"))
+                (place / "out.txt").write_text("built\n")
+                self.assertFalse(os.path.exists(self.shared()))
+                for tasks, windows in ((["T-4"], []), ([], ["T-4"]), ([], None)):
+                    sweep(tasks, windows)      # task open, window still there, or tmux did not answer
+                    self.assertTrue(place.is_dir())
+                sweep([], [])
+                self.assertFalse(place.exists(), self.said)
+
     def test_two_helpers_make_their_first_clones_of_one_repository_at_the_same_time(self):
         results, start = {}, threading.Barrier(2)
 

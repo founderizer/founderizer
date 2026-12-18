@@ -626,12 +626,26 @@ def session_env(agent, conf, kind, place=None, closed=False, attempt=None, windo
     it gets only what its own MCP servers need, which closed_task_command writes into its MCP file, never into its
     environment. closed: the hub's start says the Shell box is off, whatever this checkout's team.json says yet.
     attempt: the attempt of a task session, so that a later one gets its clones' facts (attempt_note). window: the
-    task's window (T-<id>), whose GitHub tokens the helper renews from a file of SESSIONS (tokens_file)."""
+    task's window (T-<id>), whose GitHub tokens the helper renews from a file of SESSIONS (tokens_file). A task session
+    with a place gets it as FLEET_WORK, made here, whatever repositories it holds (T-3504)."""
     if closed or shell_off(conf):
         return integration_env(agent, conf, {}, closed=True, window=window) if kind == "task" else {}
     keys = read_env(agent, conf, kind)
     later = dict({"attempt": attempt} if attempt else {}, **({"window": window} if window else {}))
-    return dict(keys, **(integration_env(agent, conf, keys, place, **later) if kind == "task" else {}))
+    values = dict(keys, **(integration_env(agent, conf, keys, place, **later) if kind == "task" else {}))
+    if kind == "task" and place:
+        # every task has its place, also with no repository of its own: what its session clones or builds goes there,
+        # and drop_place takes it when the task ends (T-3493: a session with no granted repository cloned into the
+        # home for good). Made here, outside every box: a confined Mac box writes in the place alone, never in the
+        # folders above it (mac_task_sandbox_profile, part 0)
+        try:
+            os.makedirs(WORK, exist_ok=True)
+            os.close(open_place_folder(place, make=True))
+            values["FLEET_WORK"] = place
+        except OSError as e:        # the session starts in every case, without a place
+            values.pop("FLEET_WORK", None)
+            print(time.strftime("%H:%M:%S"), f"the task's folder was not made: {type(e).__name__}", flush=True)
+    return values
 
 
 def shell_off(conf):
@@ -2260,6 +2274,18 @@ def tokens_window(agent, name):
     return parts[0] if len(parts) == 3 and parts[0] and parts[2] == "tokens" else None
 
 
+def window_tokens_path(agent, window):
+    """The tokens file of one of this agent's task windows (tokens_file), the newest when there are more, or None."""
+    try:
+        names = [n for n in os.listdir(SESSIONS) if tokens_window(agent, n) == window]
+    except OSError:
+        return None
+    paths = [os.path.join(SESSIONS, n) for n in names]
+    with contextlib.suppress(OSError):
+        return max(paths, key=os.path.getmtime) if paths else None
+    return None
+
+
 def tokens_file(agent, window, data, place=None):
     """The file of the GitHub tokens of a task window that starts now, mode 600, and its path. data: {"tokens": {repo:
     token}, "first": the first group's token, which GH_TOKEN is too, "repos": {repo: level} of the start, "until":
@@ -3388,6 +3414,12 @@ def github_text(values, tools):
     elif repos:
         text += (f"Before you work in one, run `{command}`: it clones the repository, or fetches it, into "
                  "~/fleet-work/<owner>/<name> and prints that folder. ")
+    elif values.get("FLEET_WORK"):
+        # Reserve <owner>/<name> for the helper's clones. On a Mac, drop_place keeps a standalone clone there
+        # until a shared clone can take its commits. A repository the session fetches itself has no such cache.
+        text += ("This task's own folder is $FLEET_WORK. Work, install and build only there. Clone repositories "
+                 "you fetch yourself into $FLEET_WORK/src/<owner>/<name>. Deliver your work before you end the task. "
+                 "The helper then deletes this folder, including those clones and any local commits in them. ")
     # A route file of the repository's owner wins over the rule of the default branch (M10 step 11, item 0f), the same
     # rule as Release's route bullet in rules/github.md: a repository's main can refuse an agent's push, and its
     # FLEET-ROUTE.md names the branch to push to. Only origin/HEAD's copy counts, not one that the task's own clone
@@ -6763,12 +6795,265 @@ def cmd_chat_session(args):
           f"while its rules, its instructions and its profile stay as they are now")
 
 
-def ask_permission(path, body, stopped=lambda: False, send=None):
+# ---------------------------------------------------------------- the session's own tokens in what leaves (T-11478)
+#
+# A tool's output and a tool's input can hold the values of the session's own tokens: `env`, `git remote -v`, a
+# credentials file, a command that an agent wrote with a token in it. The hub masks the logins that the owner
+# registered (hub.mask_secrets) and refuses a permission request that holds one (hub.secret_hit), but it holds none of
+# these: the helper makes FLEET_HELPER_TOKEN (ipc_token), the hub mints the GitHub tokens and keeps none
+# (hub.helper_integrations), and it keeps a session credential only as its hash. So they are masked on this machine,
+# before a record or a request leaves it, on each way out:
+# - the record reader of a Claude or Codex session and of each runner's own record file (threads.Tailer, with
+#   Helper.window_mask): each row of the session's file before the translator cuts any of it, each subagent's row, and
+#   each record again before it goes to the hub;
+# - an ACP runner's records (acp_runner.Records), with the runner's own environment, before any text is cut;
+# - each permission request: the hook (cmd_hook) and each runner (claude_runner, screen_runner, acp_runner) ask through
+#   ask_permission, which masks the request and names the masked variables in its `hidden`. The hub refuses such a
+#   request at once, as it refuses one that holds a registered login, and keeps and shows nothing of it
+#   (hub.hook_permission). The runtime itself keeps what it asked for: only the copy that leaves is masked.
+#
+# Which values (session_secrets): each variable of SESSION_SECRET_NAME (FLEET_*TOKEN* but a *_FILE path; FLEET_MCP_*,
+# the token of an oauth server, lifecycle.mcp_variable; GH_TOKEN, GITHUB_TOKEN and GITHUB_PERSONAL_ACCESS_TOKEN), and
+# each value inside one (secret_parts): FLEET_GIT_TOKENS is a JSON object of {repo: token}. And each token of the file
+# that FLEET_GIT_TOKENS_FILE names, which the helper renews (tokens_file): it is read again when it changes, and a value
+# once known stays known. An owner's API key (read_env) is not among them: it is a registered login, which the hub masks
+# and refuses itself, and a mask here would hide it from that refusal.
+#
+# How (SessionMask.text):
+# - a whole value of SECRET_VALUE_LEAST characters or more, wherever it is: bare, inside a URL, a JSON text or a
+#   longer word, and also as JSON writes it inside a string and as a URL writes it. A shorter value is never masked:
+#   "true" or a port number would take ordinary words with it;
+# - a value that a cut left in part (an output cut at its limit, a line that a terminal wrapped): its first CUT_LEAST
+#   characters or more where the text ends after them or goes on with a character that no token holds (TOKEN_CHAR: a
+#   cut's "…" or "...", a space, a quote, a line end), and its last CUT_LEAST characters or more where the text before
+#   them ends so. The tokens are random (36 letters and digits after a GitHub token's ghs_, 64 hex digits, 43 characters
+#   of URL-safe base64), so 16 of their characters in a row are in no ordinary English or code text; and a different
+#   token that starts as one of them does (another JWT's header, another github_pat_11) goes on with a token's
+#   character where it parts from it, so it stays as it is. The limit: up to CUT_LEAST - 1 characters of a token can
+#   stay where a cut left them (of a GitHub token, ghs_ and 11 more, with 25 random characters unknown), and a part with
+#   both of its ends cut (a token that a terminal wrapped over three lines) is not found. A token in another encoding
+#   (base64 of "x-access-token:<token>", upper case) is not found either.
+SECRET_VALUE_LEAST = 8
+CUT_LEAST = 16
+TOKEN_CHAR = re.compile(r"[A-Za-z0-9_-]")
+SESSION_SECRET_NAME = re.compile(r"FLEET_MCP_[A-Z0-9_]+|FLEET_[A-Z0-9_]*TOKEN[A-Z0-9_]*|GH_TOKEN|GITHUB_TOKEN|"
+                                 r"GITHUB_PERSONAL_ACCESS_TOKEN")
+GITHUB_SECRET_NAMES = ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN")    # first: what a session knows
+SECRET_WORDS = re.compile(r"[\s,;]+")
+SECRET_WORD_NAME = re.compile(r"\A[\w./@-]+[:=](?=\S)")    # "acme/web:" or "acme/web=" before a token in a list
+SECRET_FILE_MOST = 1 << 20          # bytes of a tokens file that are read
+SESSION_MASKED = "[{} removed]"     # beside the hub's own "[Registered login removed]"
+SESSION_MASKS_KEPT = 512            # masks of sessions that a helper keeps (Helper.window_mask), the oldest go first
+SESSION_MASKS_LOCK = threading.Lock()
+TOKENS_LOOK_EVERY = 60              # seconds between two looks for the tokens file of a session's window
+
+
+def secret_parts(value):
+    """The values that one secret variable's value holds: each text inside it when it is a JSON object or list (at any
+    depth); else each of its words split by spaces, commas or semicolons, also without a "name:" or "name=" before it,
+    and the whole value when it is one word."""
+    try:
+        data = json.loads(value)
+    except (ValueError, RecursionError):
+        data = None
+    if isinstance(data, (dict, list)):
+        out, stack = [], [data]
+        while stack:
+            item = stack.pop()
+            for one in (item.values() if isinstance(item, dict) else item):
+                if isinstance(one, str):
+                    out.append(one)
+                elif isinstance(one, (dict, list)):
+                    stack.append(one)
+        return out
+    words = [w for w in SECRET_WORDS.split(value) if w]
+    out = [value] if len(words) <= 1 else []
+    for word in words:
+        out += [word, SECRET_WORD_NAME.sub("", word, count=1)]
+    return out
+
+
+def session_secrets(environ):
+    """[(variable, value)] of the session's own tokens in `environ` (the file of FLEET_GIT_TOKENS_FILE aside:
+    SessionMask reads it). The GitHub names come first, so a token that GH_TOKEN and FLEET_GIT_TOKENS both hold is
+    masked as GH_TOKEN, the name that the session knows it by."""
+    names = sorted((n for n in environ if isinstance(n, str) and SESSION_SECRET_NAME.fullmatch(n)
+                    and not n.endswith("_FILE")), key=lambda n: (n not in GITHUB_SECRET_NAMES, n))
+    return [(n, part) for n in names if isinstance(environ[n], str) for part in secret_parts(environ[n])]
+
+
+def tokens_file_secrets(path):
+    """[(FLEET_GIT_TOKENS, token)] of a window's tokens file (tokens_file): its tokens and its first; [] for a file that
+    cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            data = json.loads(f.read(SECRET_FILE_MOST))
+    except (OSError, ValueError, RecursionError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    tokens = data.get("tokens") if isinstance(data.get("tokens"), dict) else {}
+    return [("FLEET_GIT_TOKENS", t) for t in [*tokens.values(), data.get("first")] if isinstance(t, str)]
+
+
+def each_text(value, change):
+    """A copy of `value` with change() on each text in it, a key of a dict too; a tuple becomes a list (what goes to
+    the hub is JSON). A walk with a list of its own, not a recursion: no depth raises RecursionError here."""
+    if isinstance(value, str):
+        return change(value)
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+    top = {} if isinstance(value, dict) else []
+    work = [(value, top)]
+    while work:
+        source, target = work.pop()
+        for key, item in (source.items() if isinstance(source, dict) else enumerate(source)):
+            if isinstance(item, (dict, list, tuple)):
+                child = {} if isinstance(item, dict) else []
+                work.append((item, child))
+            else:
+                child = change(item) if isinstance(item, str) else item
+            if isinstance(target, dict):
+                target[change(key) if isinstance(key, str) else key] = child
+            else:
+                target.append(child)
+    return top
+
+
+class SessionMask:
+    """The mask of one session's own tokens (see above). `environ`: the session's variables (session_secrets), whose
+    FLEET_GIT_TOKENS_FILE it reads again each time that file changes; `pairs`: more (variable, value) pairs that the
+    helper knows of the session (its credential, a minted token). A mask with no value gives each value back as it
+    is."""
+
+    def __init__(self, environ=None, pairs=()):
+        environ = environ or {}
+        self.lock = threading.Lock()
+        self.labels = {}                    # value -> the variable that it is masked as: the first that named it
+        self.forms, self.cuts = (), ()      # (text, variable) of each whole value's forms, (value, variable) of each
+                                            # value that a cut can leave in part: longest first
+        self.least = 0                      # the length of the shortest text that the mask can change
+        path = environ.get("FLEET_GIT_TOKENS_FILE")
+        self.path = path if isinstance(path, str) and path else None
+        self.stamp = None                   # (inode, size, mtime) of the tokens file as it was read last
+        self.looked = float("-inf")         # when a reader last looked for a tokens file to watch (Helper.window_mask)
+        self.add(session_secrets(environ) + list(pairs))
+
+    def add(self, pairs):
+        """Add (variable, value) pairs; a value shorter than SECRET_VALUE_LEAST is left out. A new value changes the
+        lists in one assignment, so a mask that another thread runs meanwhile reads the old ones whole."""
+        with self.lock:
+            fresh = False
+            for label, value in pairs:
+                if isinstance(value, str) and len(value) >= SECRET_VALUE_LEAST and value not in self.labels:
+                    self.labels[value] = label
+                    fresh = True
+            if not fresh:
+                return self
+            forms, cuts = {}, []
+            for value, label in self.labels.items():
+                for form in (value, json.dumps(value)[1:-1], urllib.parse.quote(value, safe="")):
+                    forms.setdefault(form, label)
+                if len(value) > CUT_LEAST:
+                    cuts.append((value, label))
+            self.forms = tuple(sorted(forms.items(), key=lambda pair: -len(pair[0])))
+            self.cuts = tuple(sorted(cuts, key=lambda pair: -len(pair[0])))
+            self.least = min([len(f) for f in forms] + [CUT_LEAST])
+        return self
+
+    def watch(self, path):
+        """Read the tokens of this file from now on (a window's tokens file, found after a restart of the helper)."""
+        if isinstance(path, str) and path and path != self.path:
+            self.path, self.stamp = path, None
+        return self
+
+    def refresh(self):
+        """Read the tokens file again when it changed (the helper renews its tokens before they end)."""
+        if not self.path:
+            return
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return
+        stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
+        if stamp != self.stamp:
+            self.stamp = stamp
+            self.add(tokens_file_secrets(self.path))
+
+    def text(self, text, hit=None):
+        """The text with each value of the session, whole or cut (see above), as its mark. hit: a set that gets the
+        variable of each value that was masked."""
+        if len(text) < self.least or not self.forms:
+            return text
+        for form, label in self.forms:
+            if form in text:
+                text = text.replace(form, SESSION_MASKED.format(label))
+                if hit is not None:
+                    hit.add(label)
+        for value, label in self.cuts:
+            if len(text) < CUT_LEAST:
+                break
+            text, found = cut_parts(text, value, SESSION_MASKED.format(label))
+            if found and hit is not None:
+                hit.add(label)
+        return text
+
+    def apply(self, value):
+        """(a copy of `value` with each of its texts and keys masked, the sorted variables whose values were masked).
+        Without a value to mask: (`value` itself, [])."""
+        self.refresh()
+        if not self.forms:
+            return value, []
+        hit = set()
+        out = each_text(value, lambda text: self.text(text, hit))
+        return out, sorted(hit)
+
+    def value(self, value):
+        """The masked copy alone (apply)."""
+        return self.apply(value)[0]
+
+
+def cut_parts(text, value, mark):
+    """(text, count): each part of `value` that a cut left in `text` as `mark`: its first CUT_LEAST characters or more
+    where the text ends after them or goes on with no TOKEN_CHAR, and its last CUT_LEAST characters or more where the
+    text before them starts so."""
+    n, found = len(value), 0
+    head, tail = value[:CUT_LEAST], value[-CUT_LEAST:]
+    at = text.find(head)
+    while at >= 0:
+        end = at + CUT_LEAST
+        while end < len(text) and end - at < n and text[end] == value[end - at]:
+            end += 1
+        if end == len(text) or end - at == n or not TOKEN_CHAR.match(text[end]):
+            text, found = text[:at] + mark + text[end:], found + 1
+            at = text.find(head, at + len(mark))
+        else:
+            at = text.find(head, at + 1)
+    at = text.find(tail)
+    while at >= 0:
+        start, end = at, at + CUT_LEAST
+        while start > 0 and end - start < n and text[start - 1] == value[n - (end - start) - 1]:
+            start -= 1
+        if start == 0 or end - start == n or not TOKEN_CHAR.match(text[start - 1]):
+            text, found = text[:start] + mark + text[end:], found + 1
+            at = text.find(tail, start + len(mark))
+        else:
+            at = text.find(tail, at + 1)
+    return text, found
+
+
+def ask_permission(path, body, stopped=lambda: False, send=None, mask=None):
     """The decision of one permission request (plan C7): the hub's answer with hookSpecificOutput, or None when it
     refused the request. Each ask is held for a moment and answered `pending` with the prompt's id, and this asks
     again for that prompt, with no limit of its own, until a decision, a hold or the end of the task (both of which
-    the hub answers with a denial). No answer at all, as while the hub restarts, is asked again after a pause."""
-    body, pause = dict(body, poll=True), 2
+    the hub answers with a denial). No answer at all, as while the hub restarts, is asked again after a pause.
+
+    T-11478: what goes to the hub is masked first (mask, or a SessionMask of this process's environment, which is the
+    session's: the hook's and each runner's), and `hidden` names the variables whose values were in it, so the hub
+    refuses it (hub.hook_permission). The caller's body and its tool_input stay as they are."""
+    mask = mask if mask is not None else SessionMask(os.environ)
+    shown, hidden = mask.apply(dict(body))
+    body, pause = dict(shown, poll=True, **({"hidden": hidden} if hidden else {})), 2
     while not stopped():
         try:
             code, data = (send or http)("POST", path, dict(body), timeout=HOOK_ASK)
@@ -9215,13 +9500,13 @@ class Helper:
             self.tailer = Tailer(conf.get("runtime", ""), self.task_windows,
                                  lambda batch: http("POST", f"/helper/events/{agent}", batch, timeout=15), kit=KIT,
                                  requested=self.requested_now, screen_requested=lambda: self.requested_now(screen=True),
-                                 runner_requested=lambda: self.requested_now(runner=True))
+                                 runner_requested=lambda: self.requested_now(runner=True), masker=self.window_mask)
         else:
             # its standing session, whose records stay here, and each answer window of B5's way up, whose records go to
             # the hub as a worker's task's do (manager_records)
             self.tailer = Tailer(conf.get("runtime", ""), lambda: self.manager_windows() + self.task_windows(),
                                  self.manager_records, requested=self.requested_now,
-                                 runner_requested=lambda: self.requested_now(runner=True))
+                                 runner_requested=lambda: self.requested_now(runner=True), masker=self.window_mask)
 
     def moved_away(self):
         """The owner moved this agent to another server (hub.move_agent): its sessions here end, and so does this
@@ -12371,6 +12656,7 @@ class Helper:
                             env = session_env(
                                 self.agent, self.conf, "task", task_place(self.agent, extra["generation"], window),
                                 closed=isinstance(data.get("shell_off"), dict))
+                            self.remember_mask(session, env, data.get("token"))        # T-11478: for its records
                             with klock if klock is not None else contextlib.nullcontext():
                                 return conversation_work_command(
                                     self.agent, self.run_conf(), extra["generation"], cid, data.get("token"),
@@ -12492,6 +12778,7 @@ class Helper:
                         minted = mint_tokens(self.agent, task, extra.get("attempt", 1), env,  # F3
                                              closed=extra["shell_off"] if is_closed
                                              else {} if shell_off(self.conf) else None, held=self.jobs_held)
+                        self.remember_mask(session, env, token, minted)        # T-11478: for its records
                         with klock if klock is not None else contextlib.nullcontext(), refusals_for_good():
                             started = session_command(self.agent, conf, ev["text"],
                                 task=task, needs=needs, attempt=extra.get("attempt",1),
@@ -13672,6 +13959,42 @@ class Helper:
         if batch.get("task") == "manager":
             return self.report_limit(batch)
         return http("POST", f"/helper/events/{self.agent}", batch, timeout=15)
+
+    def remember_mask(self, session, env, token=None, minted=None):
+        """T-11478: the mask of the own tokens of a session that this helper starts now (SessionMask): its environment
+        (env, which names its tokens file), its credential (token) and the tokens minted for its servers (minted,
+        mint_tokens), for the records of its window (window_mask)."""
+        pairs = ([("FLEET_SESSION_TOKEN", token)] if isinstance(token, str) else []) + \
+            [(lifecycle.mcp_variable(name), value) for name, value in (minted or {}).items() if isinstance(name, str)]
+        mask = SessionMask(env or {}, pairs)
+        with SESSION_MASKS_LOCK:
+            masks = self.__dict__.setdefault("session_masks", {})
+            masks[session] = mask
+            while len(masks) > SESSION_MASKS_KEPT:
+                masks.pop(next(iter(masks)))
+        return mask
+
+    def window_mask(self, name, generation, attempt, session):
+        """T-11478: the function that masks the own tokens of one window's session in its rows and records
+        (threads.Tailer). A session that this helper started has what it was given (remember_mask). One that ran
+        before this helper started has what the helper can still know of it: its token for the helper's socket
+        (ipc_token) and the tokens file of its window (tokens_file), which each mask also looks for when it has none,
+        at most once in TOKENS_LOOK_EVERY seconds. The credential of such a session and its oauth tokens were only in
+        the env file that its start removed: its own runner masks them where it has one (acp_runner)."""
+        with SESSION_MASKS_LOCK:
+            masks = self.__dict__.setdefault("session_masks", {})
+            mask = masks.get(session)
+            if mask is None:
+                mask = masks[session] = SessionMask()
+                while len(masks) > SESSION_MASKS_KEPT:
+                    masks.pop(next(iter(masks)))
+                if re.fullmatch(r"T-\d+", str(name)):
+                    with contextlib.suppress(OSError, ValueError):
+                        mask.add([("FLEET_HELPER_TOKEN", ipc_token(self.agent, generation, name, attempt, make=False))])
+        if not mask.path and time.monotonic() - mask.looked >= TOKENS_LOOK_EVERY:
+            mask.looked = time.monotonic()
+            mask.watch(window_tokens_path(self.agent, name))
+        return mask.value
 
     def report_limit(self, batch):
         """The manager's own records stay on its machine. Only a usage-limit record goes to the hub: one with a reset
@@ -19539,12 +19862,13 @@ def ipc_key(agent, make=False):
     return None
 
 
-def ipc_token(agent, generation, window, attempt):
+def ipc_token(agent, generation, window, attempt, make=True):
     """The token that one start of one task window gives its session (FLEET_HELPER_TOKEN) for the helper's socket: an
     HMAC of the agent, the hub's generation, the window and the attempt with the helper's key (ipc_key). The helper
     takes a request of its socket only with the token of a window that runs that attempt now, so a session asks only
-    for its own task's folder, and a helper that started again still knows the token of a session that runs on."""
-    key = ipc_key(agent, make=True)
+    for its own task's folder, and a helper that started again still knows the token of a session that runs on.
+    make=False: None while the helper has no key yet (the mask of a session's records, Helper.window_mask)."""
+    key = ipc_key(agent, make=make)
     if not key:
         return None
     return hmac.new(key, f"{agent}\0{generation}\0{window}\0{attempt}".encode("utf-8"), hashlib.sha256).hexdigest()

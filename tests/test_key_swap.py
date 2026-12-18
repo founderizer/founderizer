@@ -4024,7 +4024,7 @@ class Delivery(test_central_e2e.EndToEnd):
                                                              site=self.SITE))
         self.assertEqual((code, said.get("swap_site")), (200, self.SITE), said)
         self.pass_once()
-        self.assertEqual(self.held("vps"), {test_central_e2e.KEY_REF: test_central_e2e.VALUE})
+        self.assertEqual(self.held("vps"), {test_central_e2e.KEY_REF: test_central_e2e.VALUE}, self.said())
         self.name = self.read()["env"]["SHOP_API_KEY"]
         self.assertRegex(self.name, r"^vaultswap_[0-9a-f]{40}$")
 
@@ -4069,6 +4069,29 @@ class Delivery(test_central_e2e.EndToEnd):
         """How the hub's newest delivery or withdrawal ended: 1 when the broker's step ended well."""
         return hub.q1(f"SELECT ok FROM {table} ORDER BY id DESC LIMIT 1")["ok"]
 
+    def said(self):
+        """The newest delivery's and take-back's whole result text, for the message of a failed check of what a
+        machine holds: a delivery that the broker refused leaves the store as it was, and without this text the
+        check says only that the store differs."""
+        rows = [hub.q1(f"SELECT id, ok, result FROM {table} ORDER BY id DESC LIMIT 1") for table in
+                ("deposits", "withdrawals")]
+        return "; ".join(f"newest {kind} {row['id']}: ok={row['ok']} {str(row['result'] or '')[:160]!r}"
+                         for kind, row in zip(("delivery", "take-back"), rows) if row) or "no delivery yet"
+
+    def test_a_failed_check_of_the_store_says_the_newest_delivery_and_its_result(self):
+        """A delivery that the broker refused leaves the store empty, and the check that fails says the delivery's
+        whole result text, not only that the store differs (submission 1079, 13 December 2026)."""
+        self.give("vps", None)
+        self.pass_once()                                                    # the hub takes the value back
+        self.give("vps", "read")
+        refused = fleet.Refused("the vault broker refused: an example refusal")
+        with patch.object(fleet, "broker_job_request", side_effect=refused):
+            self.pass_once()                                                # the broker refuses the delivery
+        with self.assertRaises(AssertionError) as caught:
+            self.assertEqual(self.held("vps"), {test_central_e2e.KEY_REF: test_central_e2e.VALUE}, self.said())
+        self.assertIn("ok=0 'the vault broker refused: an example refusal'", str(caught.exception))
+        self.assertIn("take-back", str(caught.exception))
+
     def test_a_take_back_switches_each_placeholder_of_the_key_off_and_a_delivery_switches_a_live_one_on(self):
         value = test_central_e2e.VALUE["password"]
         # a placeholder of another OS user and agent for the same key, from a grant that it has no more
@@ -4080,7 +4103,7 @@ class Delivery(test_central_e2e.EndToEnd):
         self.assertIs(self.swaps.site(0, HOST, 443), True)
         self.give("vps", None)                                              # the owner ends the grant
         self.pass_once()                                                    # the hub takes the value back
-        self.assertEqual(self.held("vps"), {})
+        self.assertEqual(self.held("vps"), {}, self.said())
         self.assertEqual(self.off(), {self.name, other})                    # off for each user, with no read and no use
         self.assertEqual((self.opens(), self.swaps.site(0, HOST, 443)), (False, False))
         self.assertIs(self.swaps.site(os.getuid(), OTHER_HOST, 443), True)  # the other key's placeholder is as it was
@@ -4095,7 +4118,7 @@ class Delivery(test_central_e2e.EndToEnd):
             return real(who, text, *more, **named)
         with patch.object(hub, "log", log):
             self.pass_once()                                                # the hub delivers the value
-        self.assertEqual(self.held("vps"), {test_central_e2e.KEY_REF: test_central_e2e.VALUE})
+        self.assertEqual(self.held("vps"), {test_central_e2e.KEY_REF: test_central_e2e.VALUE}, self.said())
         self.assertEqual(self.off(), {other})                               # on again: the hub calls it live. The other
         self.assertEqual((self.opens(), self.swaps.site(0, HOST, 443)), (True, False))     # agent holds no grant
         self.assertEqual(self.use(), {"ok": True, "value": value})          # a session that still runs has its key again
@@ -4114,7 +4137,7 @@ class Delivery(test_central_e2e.EndToEnd):
         self.assertEqual(hub.logins()[test_central_e2e.KEY_REF]["site"], self.SITE)     # the key's site stays
         self.assertEqual(self.use(), {"ok": True, "value": old})            # until the delivery lands: the old value
         self.pass_once()                                                    # the hub delivers the new value
-        self.assertEqual(self.held("vps"), {test_central_e2e.KEY_REF: test_central_e2e.NEW})
+        self.assertEqual(self.held("vps"), {test_central_e2e.KEY_REF: test_central_e2e.NEW}, self.said())
         self.assertEqual(self.ended("deposits"), 1)
         self.assertEqual(self.off(), set())                                 # no placeholder went off in between
         self.assertEqual(json.dumps(self.swaps.entries, sort_keys=True), entries)
@@ -4210,7 +4233,7 @@ class Delivery(test_central_e2e.EndToEnd):
         self.give("vps", None)
         with patch.object(vault.Swaps, "keep", side_effect=vault.Refused("the vault could not keep its list")):
             self.pass_once()                                                # the hub takes the value back
-        self.assertEqual((self.held("vps"), self.off()), ({}, set()))
+        self.assertEqual((self.held("vps"), self.off()), ({}, set()), self.said())
         with patch.object(vault, "hub", swap_silent):
             self.assertEqual(self.use(), {"ok": False, "code": "refused"})  # the yes counts; the store has no value
         self.give("vps", "read")
@@ -4223,7 +4246,7 @@ class Delivery(test_central_e2e.EndToEnd):
         with patch.object(vault, "hub", swap_silent):
             self.pass_once()                                                # a delivery; its question gets no answer
             self.assertEqual(self.use(), {"ok": False, "code": "refused"})
-        self.assertEqual(self.held("vps"), {test_central_e2e.KEY_REF: test_central_e2e.VALUE})
+        self.assertEqual(self.held("vps"), {test_central_e2e.KEY_REF: test_central_e2e.VALUE}, self.said())
         self.assertEqual(self.off(), {self.name})
         self.assertEqual(self.read()["env"]["SHOP_API_KEY"], self.name)     # the agent's next read switches it on
         self.assertEqual(self.use(), {"ok": True, "value": value})
@@ -4232,14 +4255,14 @@ class Delivery(test_central_e2e.EndToEnd):
         self.give("vps", None)
         with patch.object(vault.Swaps, "keep", side_effect=vault.Refused("the vault could not keep its list")):
             self.pass_once()
-        self.assertEqual((self.held("vps"), self.off()), ({}, set()))       # the value left; the entry is as it was
+        self.assertEqual((self.held("vps"), self.off()), ({}, set()), self.said())   # the value left; the entry is as it was
         self.assertEqual(self.ended("withdrawals"), 1)                      # and the hub heard that the step ended well
         self.assertEqual(self.use(), {"ok": False, "code": "refused"})      # and a use gets the hub's no, which
         self.assertEqual(self.off(), {self.name})                           # switches it off
         self.give("vps", "read")
         with patch.object(vault.Swaps, "keep", side_effect=vault.Refused("the vault could not keep its list")):
             self.pass_once()
-        self.assertEqual(self.held("vps"), {test_central_e2e.KEY_REF: test_central_e2e.VALUE})
+        self.assertEqual(self.held("vps"), {test_central_e2e.KEY_REF: test_central_e2e.VALUE}, self.said())
         self.assertEqual(self.ended("deposits"), 1)
         self.assertEqual(self.off(), {self.name})                           # still off: the agent's next read
         self.assertEqual(self.read()["env"]["SHOP_API_KEY"], self.name)

@@ -3212,6 +3212,16 @@ class HelperRoutes:
             log(agent, "BLOCKED a command that contained a login")
             return reply("deny", "Blocked: this command contains a login. Never handle a login as text. "
                                  "Use sign_in or hand_over with the login's name.")
+        # T-11478: the session's helper masked the value of a token of the session's own here (fleet.ask_permission),
+        # one that this hub does not hold to find (a GitHub token, FLEET_HELPER_TOKEN), and names its variable. It is
+        # refused as a login is, before a prompt keeps or shows any of it: a masked GH_TOKEN that the owner registered
+        # as a login is refused as it was before the mask, and the requester never decides on a command it cannot read.
+        hidden = sorted({n for n in data.get("hidden") or [] if isinstance(n, str) and ENV_NAME.fullmatch(n)}) \
+            if isinstance(data.get("hidden"), list) else []
+        if hidden:
+            log(agent, f"BLOCKED a command that contained the value of {', '.join(hidden)}")
+            return reply("deny", f"Blocked: this command contains the value of {', '.join(hidden)}. Never put a "
+                                 "token's value in a command, a file or a note: a command reads it from its variable.")
         with LOCK:
             try:
                 t = fence(agent, tid, (data.get("generation"), task, data.get("attempt")))

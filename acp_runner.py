@@ -101,9 +101,12 @@ class Records:
     """Thread records for the hub, numbered per session and sent in small batches; a failed batch is sent again.
     adapter: the program's own (acp_programs), which gives a tool call the fleet's name for it."""
 
-    def __init__(self, post, adapter=None, output=800):
+    def __init__(self, post, adapter=None, output=800, mask=None):
         self.post, self.adapter = post, adapter or acp_programs.Program()
         self.output = output                    # the characters of a tool's output that a record keeps
+        # T-11478: the session's own tokens (fleet.SessionMask) are masked in each record before it is kept to send,
+        # and in a text or an output before it is cut, so that no part of a token stays at the cut
+        self.mask = mask.value if mask is not None else (lambda value: value)
         self.seq, self.pending, self.lock = 0, [], threading.Lock()
         self.kind, self.parts = None, []        # message chunks of one kind become one record
         self.dead = False                       # the hub refused this session's records for good (409)
@@ -115,7 +118,7 @@ class Records:
 
     def _add(self, record):
         self.seq += 1
-        self.pending.append(dict(record, seq=self.seq, ts=time.time()))
+        self.pending.append(self.mask(dict(record, seq=self.seq, ts=time.time())))
 
     def chunk(self, kind, text):
         with self.lock:
@@ -127,7 +130,7 @@ class Records:
     def _flush_text(self):
         if self.parts:
             limit = 2000 if self.kind == "agent_thought" else 4000
-            self._add({"type": self.kind, "text": "".join(self.parts)[:limit]})
+            self._add({"type": self.kind, "text": self.mask("".join(self.parts))[:limit]})
         self.kind, self.parts = None, []
 
     def send(self):
@@ -158,7 +161,7 @@ class Records:
 
     def tool(self, update, record):
         """One tool call's record, and the records of the calls that the program made inside it (the adapter's)."""
-        output = text_of(update.get("content"))
+        output = self.mask(text_of(update.get("content")))
         record = dict(record, output=output[:self.output]) if output else record
         inner = self.adapter.tool(update, record)
         for one in inner:
@@ -171,8 +174,10 @@ class Records:
         if kind in ("agent_message_chunk", "agent_thought_chunk", "user_message_chunk"):
             text = text_of(update.get("content"))
             if text:
-                self.chunk(kind[:-len("_chunk")], text)
-        elif kind == "tool_call":
+                self.chunk(kind[:-len("_chunk")], text)     # masked when its chunks are one text (_flush_text)
+            return
+        update = self.mask(update)      # before a title, an output or a plan entry is cut
+        if kind == "tool_call":
             self.tool(update, {"type": "tool_call", "tool_call_id": str(update.get("toolCallId") or "")[:100],
                                "title": str(update.get("title") or "tool")[:300],
                                "kind": update.get("kind") if update.get("kind") in TOOL_KINDS else "other",
@@ -698,7 +703,7 @@ class Runner:
     def __init__(self, argv, prompt, mcp_url, cwd, runtime, records, permission, lines, token=None, *, system=None,
                  model=None, effort=None, auth=None, stored=None, label=None, servers=(), usage=None, policy="ask",
                  adapter=None, env=None, session=None, unlisted=None, state=None, log=None, stopping=None, home=None,
-                 resume=None, keep=None, form=None, chat_tools=(), confine=None):
+                 resume=None, keep=None, form=None, chat_tools=(), confine=None, mask=None):
         """system: the session's stable text, which goes on the program's own road to its system message (the
         adapter's), else at the head of the first prompt. auth: the ACP sign-in method of this start, and stored: the
         method that the program names while it holds a sign-in of its own, where `auth` is the account's key.
@@ -719,12 +724,16 @@ class Runner:
         Landlock); a test's own stands in for it.
 
         The form "chat" and the policy "chat" go together, each never without the other (Door's read of round 2, MUST
-        3): with the policy "full" a chat would allow each request, the file forms of use_tool too."""
+        3): with the policy "full" a chat would allow each request, the file forms of use_tool too.
+
+        mask: the session's own tokens (fleet.SessionMask, T-11478), masked in a permission request's tool name before
+        it is cut (request); the request itself is masked whole by fleet.ask_permission."""
         if (form == "chat") != (policy == "chat"):
             raise ValueError("an owner chat's form and its policy go together")
         self.argv, self.prompt, self.mcp_url, self.cwd, self.runtime = argv, prompt, mcp_url, cwd, runtime
         self.headers = [{"name": "Authorization", "value": f"Bearer {token}"}] if token else []     # owner API 1.12
         self.records, self.permission, self.lines = records, permission, lines
+        self.mask = mask.value if mask is not None else (lambda value: value)
         self.system, self.model, self.effort, self.auth, self.stored = system, model, effort, auth, stored
         self.label = label or runtime
         self.servers, self.usage, self.policy = list(servers), usage, policy
@@ -796,7 +805,7 @@ class Runner:
                 allowed = self.policy == "full"
         else:
             raw = tool.get("rawInput") if isinstance(tool.get("rawInput"), dict) else {"title": tool.get("title")}
-            allowed = self.permission(str(tool.get("title") or tool.get("kind") or "tool")[:80], raw)
+            allowed = self.permission(self.mask(str(tool.get("title") or tool.get("kind") or "tool"))[:80], raw)
         # Once, either way: a reject_always could take a tool from the session for the rest of its life, and from its
         # keep (Door's read of round 2, SHOULD 2). With no such option the request is cancelled.
         wanted = "allow_once" if allowed else "reject_once"
@@ -1662,6 +1671,9 @@ def main(argv=None):
     args = ap.parse_args(argv)
     agent = os.environ["FLEET_AGENT"]
     fleet.AGENT = agent                 # its hub calls send the agent key (owner API 1.12)
+    # T-11478: the session's own tokens, its credential too, before it leaves the environment: masked in its records
+    # and its permission requests (fleet.SessionMask)
+    mask = fleet.SessionMask(os.environ)
     token = os.environ.pop("FLEET_SESSION_TOKEN", None)     # only in the MCP headers; the agent's process never sees it
     adapter = acp_programs.adapter(lifecycle.runtime_fact(args.runtime, "acp_adapter"))
     if args.journal:
@@ -1671,7 +1683,7 @@ def main(argv=None):
                 or (args.form == "chat") != (args.policy == "chat") or (args.form == "chat" and not args.cwd):
             ap.error("a standing session takes --keep (unless a chat runtime starts from recap), the policy full or "
                      "chat, and --form chat goes with --policy chat and --cwd only")
-        records = Records(journal_post(args.journal), adapter, output=JOURNAL_OUTPUT)
+        records = Records(journal_post(args.journal), adapter, output=JOURNAL_OUTPUT, mask=mask)
     else:
         task, attempt, generation = os.environ["FLEET_TASK"], int(os.environ["FLEET_ATTEMPT"]), \
             os.environ["FLEET_GENERATION"]
@@ -1679,14 +1691,14 @@ def main(argv=None):
             ap.error("a task session takes --prompt-file, and no standing session's options")
         records = Records(lambda batch: fleet.http("POST", f"/helper/events/{agent}", {
             "task": task, "attempt": attempt, "generation": generation, "session": args.session, "events": batch},
-            timeout=15), adapter)
+            timeout=15), adapter, mask=mask)
 
     def permission(tool, tool_input):
         # plan C7: asked again until a decision, a hold or the end of the task, with no limit of its own. Only a task
         # session asks ("ask"): a standing session has the policy "full" or "chat", which its adapter answers
         data = fleet.ask_permission(f"/hook/permission/{agent}/{task}", {
             "attempt": attempt, "generation": generation, "tool_name": tool, "tool_input": tool_input},
-            stopped=lambda: runner.stopping.is_set())
+            stopped=lambda: runner.stopping.is_set(), mask=mask)
         decision = ((data or {}).get("hookSpecificOutput") or {}).get("decision") or {}
         return decision.get("behavior") == "allow"
 
@@ -1716,7 +1728,7 @@ def main(argv=None):
                     state=state, log=log, stopping=stopping,
                     home=args.home, resume=args.resume, keep=args.keep, form=args.form,
                     chat_tools=fleet.chat_hook_tools(None if args.chat_tools is None else args.chat_tools.split(","))
-                    if args.form == "chat" else ())
+                    if args.form == "chat" else (), mask=mask)
     cancels.append(runner)
     signal.signal(signal.SIGINT, runner.cancel_turn)            # Ctrl-C ends the turn; the session stays
     for one in (signal.SIGTERM, signal.SIGHUP):                 # a window that is closed ends the session

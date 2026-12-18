@@ -1967,12 +1967,11 @@ class UiTeamRoutes:
         except ToolError as e:
             return self.json(400, refusal_body(e))
         names = [who] if who else list(agents())
-        if by:
-            with state_moment():        # a moment of the records: a year of slots holds no writer back
-                result = costs_series(names, start, end, by, everyone=not who)
-        else:
-            with LOCK:
-                result = costs_view(names, start, end, minimum)
+        # a moment of the records: a year of slots, or two periods of every check's runs, holds no writer back. Under
+        # LOCK costs_view held every writer for 10 to 18 seconds on the owner's hub (16 December 2026, T-11669).
+        with state_moment():
+            result = costs_series(names, start, end, by, everyone=not who) if by else \
+                costs_view(names, start, end, minimum)
         return self.json(200, scrub(dict(result, db=generation)), {"Cache-Control": "no-store"})
 
     def ui_responsibilities(self, query):

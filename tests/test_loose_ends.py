@@ -604,6 +604,28 @@ class ReviewedRequests(test_call_api.CallApi):
         self.assertIn("the hub restarted", text)
         self.assertEqual(self.outcomes(), [])
 
+    def test_a_sign_in_or_handover_the_vault_opened_stays_unknown_across_a_hub_restart(self):
+        """sign_in and hand_over take no request_id. A restart that cut the call while the vault had the login open
+        ended the job as "the hub restarted": nothing gated a second call, so a second form fill or a second sealed
+        copy could follow the first. It is unknown instead, as when its helper loses it (lost_jobs)."""
+        signin = self.sign_in_job(test_call_api.LOGIN_A)
+        self.assertEqual(self.opens(signin)[0], 200)            # the vault opened the login: it can have signed in
+        handover = self.sign_in_job(test_call_api.LOGIN_A, kind="handover", target="pma")
+        hub.q("UPDATE jobs SET released=? WHERE id=?", (hub.now(), handover))     # its vault took it too
+        waiting = self.sign_in_job(test_call_api.LOGIN_B)       # one that the vault never opened
+        hub.settle_stopped_calls()                              # the next hub starts
+        jobs = {r["id"]: r for r in hub.q("SELECT * FROM jobs")}
+        for job in (signin, handover):
+            self.assertTrue(jobs[job]["unknown"] and not jobs[job]["finished"], dict(jobs[job]))
+        self.assertEqual((jobs[waiting]["ok"], jobs[waiting]["result"]), (0, "the hub restarted"))
+        self.assertEqual([(o["tool_call_id"], o["state"]) for o in self.outcomes()],
+                         [(f"job-{signin}", "unknown"), (f"job-{handover}", "unknown")])
+        self.assertIn("first find out whether these earlier actions took effect",
+                      self.call("seo", "sign_in", {"login": test_call_api.LOGIN_A}, self.task)[0])
+        # the helper's own report still comes, and settles it
+        self.assertEqual(self.request(f"/helper/job/seo/{signin}", {"ok": True, "text": "Signed in."})[0], 200)
+        self.assertEqual([o["state"] for o in self.outcomes()], ["done", "unknown"])
+
 
 class ReviewedNotices(test_responsibilities.Base):
     """A duty's notice says the duty as it stands when it is read, and only to the agent that holds it."""

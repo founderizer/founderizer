@@ -2963,6 +2963,12 @@ def settle_stopped_calls(restored=False):
         request_unknown(job, "the hub restarted while the vault had this request.")
     q("UPDATE jobs SET unknown=?, result=? WHERE finished IS NULL AND unknown IS NULL AND released IS NOT NULL "
       "AND returned IS NULL AND kind IN ('create','capture')", (now(), "the hub restarted while the vault had this item."))
+    # A sign-in or a handover takes no request_id, so "not done" left nothing to stop a second form fill or a second
+    # sealed copy: its outcome is unknown too, as when its helper loses it (lost_jobs).
+    with transaction():
+        for job in DB.execute("SELECT * FROM jobs WHERE finished IS NULL AND unknown IS NULL AND released IS NOT "
+                              "NULL AND returned IS NULL AND kind IN ('signin','handover')").fetchall():
+            job_unknown_rows(job, "the hub restarted while the vault had this login open.", now())
     q("UPDATE jobs SET ok=0, result='the hub restarted', finished=? WHERE finished IS NULL AND unknown IS NULL "
       "AND returned IS NULL", (now(),))
     # P1 T6: a person's Send of a draft that a stop cut. Claimed (`sending`): it can have gone out, so its outcome is
