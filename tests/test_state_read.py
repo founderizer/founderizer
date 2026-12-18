@@ -1610,9 +1610,9 @@ class OwnMoment(StateCase):
         self.assertIn("state_snapshot", {n.attr for n in ast.walk(functions["Handler.cursor_answer"])
                                          if isinstance(n, ast.Attribute)})
         self.assertIn("cursor_delta", names(functions["Handler.cursor_answer"]))
-        # cursor_on compares the connection that the journal was installed on with DB, and reads no row through it
+        # chat_stop_tool_ready compares two objects and reads no row, as cursor_on does.
         held = {"read_rows": {"DB", "LOCK"}, "team_read": {"TEAM"}, "held": {"LOCK"}, "db_read": {"LOCK"},
-                "reader": {"DB"}, "cursor_on": {"DB"}}
+                "reader": {"DB"}, "cursor_on": {"DB"}, "chat_stop_tool_ready": {"DB"}}
         # The delta's duty view is duty_view(row) with no reads, whose file lines are case_list_lines with read=False:
         # the lines that a read of the state kept, or none. It reads neither the knowledge catalog nor a file's text,
         # which since R15 come from the hub's store too (owner_knowledge_bytes, blob_bytes, whose key can come from the

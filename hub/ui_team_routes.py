@@ -181,7 +181,8 @@ class UiTeamRoutes:
         scrub() runs on the agent, its line and its settings for every caller; when it masked any value, `sha256` is
         null and `masked` true, so that no write takes masked settings as its base, and POST /ui/team/agents/<agent>
         refuses a tool's change of a masked value (masked_settings_protected). Never cut or packed. 404 no_such_agent
-        for a name that team.json does not hold at that revision.
+        for a name that team.json does not hold at that revision. The optional chat_stop identifies a message in
+        progress. Its mask affects _mcp_meta only, since the message is outside team.json.
 
         clean_hidden=1 (SPEC-V34 3.A1.3) adds `applied` and `_mcp_meta` {boot, hidden_detected?,
         hidden_check_failed?, masked?}, as GET /ui/team/lines does: the hidden characters of each text of the line and
@@ -207,12 +208,16 @@ class UiTeamRoutes:
                 return self.json(404, refusal_words.answer("no_such_agent"))
             settings = team_line_settings(team, agent)
             busy = q1(f"SELECT COUNT(*) c FROM tasks WHERE owner=? AND {OPEN_TASK}", (agent,))["c"]
+            stop = chat_stoppable(agent)
         seen = {"agent": agent, "settings": settings,
                 "line": {"agent": line["agent"], "role": line["role"], "reports_to": line["reports_to"]}}
         shown = scrub(seen)
-        masked = shown != seen
-        answer = dict(db=generation, revision=rev, sha256=None if masked else digest, agent=shown["agent"],
-                      line=shown["line"], settings=shown["settings"], open_tasks=busy, partial=True, masked=masked)
+        masked_settings = shown != seen
+        answer = dict(db=generation, revision=rev, sha256=None if masked_settings else digest, agent=shown["agent"],
+                      line=shown["line"], settings=shown["settings"], open_tasks=busy, partial=True,
+                      masked=masked_settings)
+        if stop:
+            answer["chat_stop"] = scrub(stop)
         if clean == "1":
             meta, detected, texts = {"boot": CHANGE["boot"]}, 0, [shown["line"], shown["settings"]]
             while texts:
@@ -228,7 +233,7 @@ class UiTeamRoutes:
                         meta["hidden_check_failed"] = True
             if detected:
                 meta["hidden_detected"] = detected
-            if masked:
+            if masked_settings or (stop and answer["chat_stop"] != stop):
                 meta["masked"] = True
             answer.update(applied=["clean_hidden"], _mcp_meta=meta)
         return self.json(200, answer, {"Cache-Control": "no-store"})
@@ -1798,17 +1803,34 @@ class UiTeamRoutes:
         return self.json(200, scrub(dict(view, db=generation, filters=filters)), {"Cache-Control": "no-store"})
 
     def ui_profiles(self, query):
-        """Every agent's profile at the hub revision, in sections (owner API 1.3)."""
+        """Every agent's profile at the hub revision, in sections (owner API 1.3).
+
+        Release A (SPEC-V34 3.A4.2), each optional: agent=<name> reads that agent's profile alone (404 for no such
+        agent); include_text=0 leaves out each profile's `text` (its sections stay whole); clean_hidden=1 adds to each
+        profile `masked`, with sha256 null when scrub() masked any of it, so that no write takes a masked profile as
+        its base, and `_mcp_meta` with the hidden characters counted, never removed (a profile backs a write). Any of
+        them adds `applied`. Never cut or packed. Without them the answer is that of before, byte for byte."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
-        kit_reads_ahead(profile_paths())       # git outside LOCK
+        release_a = owner_read_new(query, PROFILES_READ)
+        try:
+            clean, with_text = owner_read_flag(query, "clean_hidden"), owner_read_flag(query, "include_text", True)
+            one = query.get("agent")
+            if one is not None and not AGENT_NAME.match(one):
+                raise Refusal(400, "agent must be an agent's name")
+            if one is not None and one not in agents():
+                raise Refusal(404, code="no_such_agent")
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
+        names = [one] if one is not None else None
+        kit_reads_ahead([f"profiles/{one}.md"] if names else profile_paths())       # git outside LOCK
         unread, profiles = None, []
         with LOCK:
             rev = kit_revision(fresh=True)
-            for name in agents() if rev else ():
+            for name in (names or agents()) if rev else ():
                 try:                # a profile that git gives no answer for is never one with sha256 null, which
                     profiles.append(profile_view(name, rev, strict=True))      # is the base of no profile yet
                 except KitUnread:
@@ -1818,7 +1840,25 @@ class UiTeamRoutes:
             return self.json(503, refusal_words.answer("revision_unreadable"))
         if unread is not None:
             return self.json(503, refusal_words.answer("profile_unread", agent=shown_role(unread)))
-        return self.json(200, scrub(dict(db=generation, revision=rev, profiles=profiles)), {"Cache-Control": "no-store"})
+        if not release_a:
+            return self.json(200, scrub(dict(db=generation, revision=rev, profiles=profiles)),
+                             {"Cache-Control": "no-store"})
+        shown, out = OwnerShown(clean, "a profile"), []
+        for view in profiles:
+            safe = scrub(view)
+            masked = safe != view
+            if clean:
+                safe.update(sha256=None if masked else safe["sha256"], masked=masked)
+                shown.masked = shown.masked or masked
+            if not with_text:
+                del safe["text"]
+            shown.count(safe["sections"])
+            shown.count(safe.get("text"))
+            out.append(safe)
+        answer = dict(db=generation, revision=rev, profiles=out, applied=owner_read_applied(query, PROFILES_READ))
+        if clean:
+            answer["_mcp_meta"] = shown.meta()
+        return self.json(200, answer, {"Cache-Control": "no-store"})
 
     def ui_github_repos(self, query):
         """GET /ui/github/repos (owner feature repo_picker): every repository that the fleet's GitHub Apps reach, by
@@ -2041,6 +2081,8 @@ class UiTeamRoutes:
         generation = kv_get("db_id")
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
+        if duty_page_requested(query, plural=True):
+            return self.ui_duty_page(generation, query)
         with LOCK:
             t0 = now()
             result = {"db": generation,
@@ -2056,6 +2098,11 @@ class UiTeamRoutes:
         generation = kv_get("db_id")
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
+        if len(str(duty_id)) > 19 or not 1 <= int(duty_id) <= DUTY_ID_MAX:
+            return self.json(400, {"error": "invalid responsibility id"})
+        duty_id = int(duty_id)
+        if duty_page_requested(query, plural=False):
+            return self.ui_duty_page(generation, query, duty_id)
         try:
             before, limit = int(query.get("before") or 0), int(query.get("limit") or 50)
             if not 0 <= before < 2 ** 53 or not 1 <= limit <= 200:
@@ -2074,6 +2121,16 @@ class UiTeamRoutes:
             result = {"db": generation, "responsibility": duty_view(r), "cases": cases,
                       "next": rows[limit]["id"] + 1 if len(rows) > limit else None, "history": history}
         return self.json(200, scrub(result), {"Cache-Control": "no-store"})
+
+    def ui_duty_page(self, generation, query, duty_id=None):
+        """Only for the optional owner read parameters. Keep the native response and its defaults above."""
+        try:
+            page = DutyPage(generation, query, duty_id)
+            with state_moment() as (_, t0), logins_held(secret_key()):
+                result = page.read(t0)
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
+        return self.json(200, result, {"Cache-Control": "no-store"})
 
     def ui_standing(self, query):
         """GET /ui/standing: the standing items, newest first (AUTONOMY.md P3); with agent, the ones that steer it: its
@@ -2169,7 +2226,7 @@ class UiTeamRoutes:
                 raise Refusal(409, refused)
             extra = duty_state_change(r, body["action"], "owner", body["note"])
             return dict(extra, responsibility=duty_view(duty_row(duty_id)))
-        return self.ui_command(f"responsibilities/{duty_id}/state", read, act)
+        return self.ui_command(f"responsibilities/{duty_id}/state", read, act, receipt=DUTY_RECEIPT)
 
     def ui_profile_save(self, agent):
         def read(data):
@@ -2179,6 +2236,12 @@ class UiTeamRoutes:
             sections = profile_sections(data.get("sections"))
             if profile_too_large(agent, sections):
                 raise ValueError("the profile is larger than 32 KiB")
+            # SPEC-V34 3.A1.3: a tool's write of a profile that scrub() masks is refused before its claim, so that no
+            # receipt is kept; save_profile checks it again in the turn of the write
+            session = (self.headers.get("X-Fleet-Session") or "").strip() or None
+            if request_hand(self.headers.get("X-Fleet-Client", "").strip(), self.ui_device, None, None,
+                            session) == "tool":
+                profile_guard(agent)
             return {"agent": agent, "base_sha256": base, "sections": sections}
 
         def act(body):

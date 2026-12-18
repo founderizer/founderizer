@@ -346,7 +346,7 @@ CREATE TABLE IF NOT EXISTS spends(id INTEGER PRIMARY KEY, goal INTEGER NOT NULL,
 -- and reads holds the ids that such answers named (a JSON list), which the end of the press makes unread again.
 CREATE TABLE IF NOT EXISTS chat_stops(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, request TEXT NOT NULL,
   state TEXT NOT NULL, created REAL NOT NULL, settled REAL, detail TEXT, line INTEGER, event INTEGER, hand TEXT,
-  cut INTEGER NOT NULL DEFAULT 0, reads TEXT);
+  cut INTEGER NOT NULL DEFAULT 0, reads TEXT, stop_uid TEXT);
 CREATE TABLE IF NOT EXISTS goal_holds(hold INTEGER PRIMARY KEY, goal INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS parent_holds(hold INTEGER PRIMARY KEY, parent INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS restart_holds(hold INTEGER PRIMARY KEY, by TEXT NOT NULL, reason TEXT, created REAL NOT NULL,

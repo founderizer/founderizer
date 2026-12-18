@@ -437,6 +437,483 @@ def trigger_when(t, ts):
     return f"{d:%a} {d.day} {d:%b %Y %H:%M} {zone.key}"
 
 
+# ---- bounded owner reads of triggers, goals and profiles (SPEC-V34 Release A, piece H6)
+#
+# GET /ui/triggers, GET /ui/triggers/<id>, GET /ui/goals/<id> and GET /ui/profiles take optional parameters for the
+# owner's MCP adapters and for a shell. A call with none of them, and without clean_hidden=1, gets the answer of before,
+# byte for byte. The adapters carry an answer inside the text block of an MCP answer, which is a JSON string, so a bound
+# is in bytes "double-encoded" (SPEC-V34 3.A1.1): the compact, sorted UTF-8 JSON text with U+2028 and U+2029 escaped,
+# encoded once more as a JSON string, its quotes too. The steps of 3.A1.3: scrub() first, on whole values; then, with
+# clean_hidden=1, the hidden characters (hidden_counted), removed from a text that is only shown and counted, never
+# removed, in a text that is the base of a write (a profile); then the cuts and the packing.
+
+OWNER_READ_MAX = 2 ** 63 - 1        # the largest id or cursor that SQLite's INTEGER holds (3.A4.5)
+OWNER_PACK_MOST = 44000             # double-encoded bytes of a packed list, of a page of runs or of history, of a slice
+REASON_WHOLE_MOST = 4000            # double-encoded bytes of a run's reason that a compact read still gives whole
+REASON_PREVIEW_MOST = 1500          # double-encoded bytes of the start of a longer reason (reason_preview)
+REASON_SLICE_CHARS = 8000           # characters of one reason slice at most (char_limit)
+
+
+def owner_read_text(value):
+    """`value` as the owner's MCP adapters write it (SPEC-V34 3.A1.1): compact, sorted, UTF-8, U+2028/U+2029 escaped."""
+    text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return text.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def owner_read_bytes(value):
+    """The double-encoded size of `value`: owner_read_text encoded once more as a JSON string, in UTF-8 bytes. A lone
+    surrogate counts 3 bytes, those of the U+FFFD that the adapters write in its place."""
+    return len(json.dumps(owner_read_text(value), ensure_ascii=False).encode("utf-8", "surrogatepass"))
+
+
+def owner_read_char(ch):
+    """The double-encoded bytes of one character inside a text: a quote or a backslash 4, a control character 3 (its
+    short escape) or 7, U+2028 and U+2029 7, any other its UTF-8 bytes."""
+    if ch in '"\\':
+        return 4
+    if ch < " ":
+        return 3 if ch in "\b\f\n\r\t" else 7
+    if ch in "\u2028\u2029":
+        return 7
+    return len(ch.encode("utf-8", "surrogatepass"))
+
+
+def owner_read_cut(text, most):
+    """The longest start of `text` whose double-encoded size, quotes included, is at most `most` bytes. The text is past
+    scrub(), which masks a whole text, so no cut leaves a part of a login."""
+    spent = owner_read_bytes("")
+    for at, ch in enumerate(text):
+        spent += owner_read_char(ch)
+        if spent > most:
+            return text[:at]
+    return text
+
+
+def reason_digest(text):
+    """reason_sha256 (SPEC-V34 3.A4.4): the SHA-256 of the UTF-8 of a run's reason after scrub(), before step 2."""
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def owner_read_number(query, key, low, high):
+    """The whole number of query parameter `key`, from `low` to `high`, checked before SQLite binds it (3.A4.5)."""
+    value = query[key]
+    if not re.fullmatch(r"[0-9]{1,19}", value) or not low <= int(value) <= high:
+        raise Refusal(400, f"{key} must be a whole number from {low} to {high}")
+    return int(value)
+
+
+def owner_read_flag(query, key, default=False):
+    """A 0|1 parameter: its value, or `default` when the call did not give it."""
+    if key not in query:
+        return default
+    if query[key] not in ("0", "1"):
+        raise Refusal(400, f"{key} must be 0 or 1")
+    return query[key] == "1"
+
+
+def owner_read_applied(query, names):
+    """`applied` (3.A4.5): each parameter of `names` that the call gave, sorted, with whatever value it had, so that an
+    adapter sees that this hub read it; clean_hidden only as 1, as its 0 is the call of before."""
+    return sorted(key for key in names if key in query and (key != "clean_hidden" or query[key] == "1"))
+
+
+class OwnerShown:
+    """Step 2 of SPEC-V34 3.A1.3 for one read with clean_hidden=1, with what it found for `_mcp_meta`; without it each
+    value as it is. A text that is only shown loses its hidden characters (text, walk); a removal that joins the parts
+    of a registered login gives the mask. A text that is the base of a write keeps them, counted (count)."""
+
+    def __init__(self, clean, where):
+        self.clean, self.where = clean, where
+        self.removed = self.detected = 0
+        self.withheld = self.failed = self.masked = False
+
+    def fork(self):
+        """A new count for one item, which `add` takes into this one once the item is in the answer."""
+        return OwnerShown(self.clean, self.where)
+
+    def add(self, other):
+        self.removed += other.removed
+        self.detected += other.detected
+        self.withheld = self.withheld or other.withheld
+        self.failed = self.failed or other.failed
+        self.masked = self.masked or other.masked
+
+    def text(self, value):
+        if not self.clean or not isinstance(value, str):
+            return value
+        clean, removed, _, failed = hidden_counted(value, self.where)
+        if failed:
+            self.withheld = True
+            return clean
+        if removed and scrub(clean) != clean:
+            self.masked = True
+            return MASK
+        self.removed += removed
+        return clean
+
+    def walk(self, value):
+        if isinstance(value, dict):
+            return {key: self.walk(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self.walk(item) for item in value]
+        return self.text(value)
+
+    def count(self, value):
+        """The hidden characters of each text of `value`, counted and never removed (a profile backs a write)."""
+        if not self.clean:
+            return
+        if isinstance(value, dict):
+            value = list(value.values())
+        if isinstance(value, list):
+            for item in value:
+                self.count(item)
+        elif isinstance(value, str):
+            _, removed, _, failed = hidden_counted(value, self.where)
+            self.detected += removed
+            self.failed = self.failed or bool(failed)
+
+    def meta(self, masked=False):
+        """`_mcp_meta`: the hub's boot, and each count or mark only when it is above zero or true."""
+        meta = {"boot": CHANGE["boot"]}
+        for key, value in (("hidden_removed", self.removed), ("hidden_detected", self.detected),
+                           ("hidden_withheld", self.withheld), ("hidden_check_failed", self.failed),
+                           ("masked", masked or self.masked)):
+            if value:
+                meta[key] = value
+        return meta
+
+
+def run_bounded(run, shown, compact, most=REASON_PREVIEW_MOST):
+    """A run's view after scrub(), for a read with Release A parameters: step 2 on each value, and with `compact` a
+    reason above REASON_WHOLE_MOST double-encoded bytes (after step 2) as its start, at most `most` bytes, with the
+    length in characters and the SHA-256 of the whole reason after scrub() (3.A4.4): the run_id slice of
+    GET /ui/triggers/<id> gives the rest. None for no run."""
+    if run is None:
+        return None
+    out = {}
+    for key, value in run.items():
+        if key != "reason" or not isinstance(value, str):
+            out[key] = shown.walk(value)
+            continue
+        text = shown.text(value)
+        if compact and owner_read_bytes(text) > REASON_WHOLE_MOST:
+            out.update(reason_preview=owner_read_cut(text, most), reason_chars=len(value),
+                       reason_sha256=reason_digest(value), reason_truncated=True)
+        else:
+            out[key] = text
+    return out
+
+
+# GET /ui/triggers (SPEC-V34 3.A4.4): the plural list. summary=1 leaves out each rule's task and check (its decoded
+# JSON); compact_reasons=1 gives a long last_run reason as its start and digest (run_bounded); agent and state filter
+# on the state that the owner reads (owner_trigger_view: a W1 watch that its holder's runtime holds reads as paused),
+# before limit counts; limit or before pages newest first (before: rule ids below it). Only summary=1 with
+# clean_hidden=1 packs the page into OWNER_PACK_MOST double-encoded bytes, with at least one rule when any is left.
+TRIGGERS_READ = ("agent", "before", "clean_hidden", "compact_reasons", "limit", "state", "summary")
+TRIGGER_READ_STATES = ("active", "paused", "done")
+TRIGGERS_LIMIT = 50                 # rules of one page when a call pages and gives no limit (1 to 100)
+
+
+def owner_read_new(query, names):
+    """Whether a read takes its Release A form: any of `names` but clean_hidden, or clean_hidden with a value other
+    than 0 (1, or a value that is refused). Without them the route answers as before, byte for byte."""
+    return any(key in query for key in names if key != "clean_hidden") or query.get("clean_hidden", "0") != "0"
+
+
+def triggers_read(query, generation):
+    """GET /ui/triggers with Release A parameters: its answer, or a Refusal (400). The rows are read under LOCK."""
+    summary, clean = owner_read_flag(query, "summary"), owner_read_flag(query, "clean_hidden")
+    compact = owner_read_flag(query, "compact_reasons") or (summary and clean)
+    agent, state = query.get("agent"), query.get("state")
+    if agent is not None and not AGENT_NAME.match(agent):
+        raise Refusal(400, "agent must be an agent's name")
+    if state is not None and state not in TRIGGER_READ_STATES:
+        raise Refusal(400, "state must be active, paused or done")
+    packed = summary and clean
+    paged = packed or "limit" in query or "before" in query
+    limit = owner_read_number(query, "limit", 1, 100) if "limit" in query else TRIGGERS_LIMIT
+    before = owner_read_number(query, "before", 1, OWNER_READ_MAX) if "before" in query else None
+    with LOCK:
+        t0 = now()
+        rows = q("SELECT * FROM triggers WHERE state<>'deleted'" + (" AND id<?" if before else "") +
+                 " ORDER BY id" + (" DESC" if paged else ""), (before,) if before else ())
+        eligible = []
+        for t in rows:
+            if agent is not None and t["agent"].split(":", 1)[0] != agent:
+                continue
+            if state is not None and w1_held_view(t, {"state": t["state"]})["state"] != state:
+                continue
+            eligible.append(t)
+            if paged and len(eligible) > limit:
+                break
+        views = [owner_trigger_view(t, t0) for t in (eligible[:limit] if paged else eligible)]
+    shown = OwnerShown(clean, "a trigger")
+
+    def item(view, most=REASON_PREVIEW_MOST):
+        mine, safe = shown.fork(), scrub(view)
+        mine.masked = safe != view
+        out = {key: run_bounded(value, mine, compact, most) if key == "last_run" else mine.walk(value)
+               for key, value in safe.items() if not (summary and key in ("task", "check"))}
+        return out, mine
+
+    def answer(items, more, meta):
+        out = {"db": generation, "triggers": items}
+        if paged:
+            out.update(more=more, next_before=items[-1]["id"] if more and items else None)
+        out["applied"] = owner_read_applied(query, TRIGGERS_READ)
+        if clean:
+            out["_mcp_meta"] = meta.meta()
+        return out
+
+    items = []
+    for n, view in enumerate(views):
+        one, mine = item(view)
+        trial = shown.fork()
+        trial.add(shown)
+        trial.add(mine)
+        more = n + 1 < len(eligible)
+        if packed and owner_read_bytes(answer(items + [one], more, trial)) > OWNER_PACK_MOST:
+            if items:
+                break
+            run = one.get("last_run")
+            if isinstance(run, dict) and run.get("reason_truncated"):
+                # the floor: one rule, its reason's start cut to what the page has room for (3.A2.3)
+                empty = owner_read_bytes(answer([dict(one, last_run=dict(run, reason_preview=""))], more, trial))
+                one, mine = item(view, max(0, min(REASON_PREVIEW_MOST, OWNER_PACK_MOST - empty + owner_read_bytes(""))))
+        items.append(one)
+        shown.add(mine)
+    more = len(items) < len(eligible)
+    return answer(items, more, shown)
+
+
+# GET /ui/triggers/<id> (SPEC-V34 3.A4.4): one rule with bounded history and runs. Without clean_hidden=1 and without a
+# parameter of TRIGGER_NEW the answer is that of before (Handler.ui_trigger). The parameters of TRIGGER_NEW without
+# clean_hidden=1 (a shell) take the defaults of before (history 50, runs on, limit 50, no clamp); clean_hidden=1 leaves
+# history and runs out unless the call asks for them, packs each asked list into OWNER_PACK_MOST double-encoded bytes
+# (history at least one whole row: the single-row floor) and clamps each long reason (compact_reasons). The rule's
+# task, check and source are never cut. run_id reads one run's reason in slices of characters, bound to its digest.
+TRIGGER_NEW = ("before_run", "char_limit", "char_offset", "compact_reasons", "history_before", "history_limit",
+               "include_runs", "reason_sha256", "run_id")
+TRIGGER_READ = TRIGGER_NEW + ("before", "clean_hidden", "limit")
+TRIGGER_HISTORY_MOST = 50           # history rows of one page (history_limit)
+TRIGGER_CLEAN_LIMIT = 10            # runs of one page under clean_hidden=1 when the call gives no limit
+TRIGGER_CLEAN_HISTORY = 10          # history rows under clean_hidden=1 when the call gives history_before alone
+
+
+def trigger_read_params(query):
+    """The checked parameters of GET /ui/triggers/<id> in its Release A form, with their defaults, or a Refusal
+    (400) for a value out of range or a pair that excludes the other (3.A4.4)."""
+    given = [key for key in TRIGGER_READ if key in query and key != "clean_hidden"]
+    clean = owner_read_flag(query, "clean_hidden")
+    p = {"clean": clean}
+    if "run_id" in query:
+        other = [key for key in given if key not in ("run_id", "reason_sha256", "char_offset", "char_limit")]
+        if other:
+            raise Refusal(400, f"run_id reads one run's reason and takes no {other[0]}")
+        if not re.fullmatch(r"[0-9a-f]{64}", query.get("reason_sha256", "")):
+            raise Refusal(400, "a reason slice requires reason_sha256, the lowercase SHA-256 of the whole reason")
+        p.update(run_id=owner_read_number(query, "run_id", 1, OWNER_READ_MAX), reason_sha256=query["reason_sha256"],
+                 char_offset=owner_read_number(query, "char_offset", 0, OWNER_READ_MAX) if "char_offset" in query
+                 else 0,
+                 char_limit=owner_read_number(query, "char_limit", 1, REASON_SLICE_CHARS) if "char_limit" in query
+                 else REASON_SLICE_CHARS)
+        return p
+    orphan = [key for key in ("reason_sha256", "char_offset", "char_limit") if key in query]
+    if orphan:
+        raise Refusal(400, f"{orphan[0]} goes with run_id only")
+    history = owner_read_number(query, "history_limit", 0, TRIGGER_HISTORY_MOST) if "history_limit" in query else None
+    if "history_before" in query:
+        if history == 0:
+            raise Refusal(400, "history_before pages the history, which history_limit=0 leaves out")
+        p["history_before"] = owner_read_number(query, "history_before", 1, OWNER_READ_MAX)
+    runs = owner_read_flag(query, "include_runs") if "include_runs" in query else None
+    paging = [key for key in ("limit", "before", "before_run") if key in query]
+    if runs is False and paging:
+        raise Refusal(400, f"include_runs=0 leaves the runs out, so it takes no {paging[0]}")
+    if "before_run" in query:
+        if "before" in query:
+            raise Refusal(400, "before_run and before are two cursors of the same runs; give one")
+        p["before_run"] = owner_read_number(query, "before_run", 1, OWNER_READ_MAX)
+    if "before" in query:
+        p["before"] = owner_read_number(query, "before", 0, 2 ** 53 - 1)
+    p["limit"] = owner_read_number(query, "limit", 1, 200) if "limit" in query else \
+        TRIGGER_CLEAN_LIMIT if clean else 50
+    p["runs"] = runs if runs is not None else (bool(paging) if clean else True)
+    p["history_limit"] = history if history is not None else \
+        (TRIGGER_CLEAN_HISTORY if "history_before" in p else 0) if clean else TRIGGER_HISTORY_MOST
+    p["compact"] = owner_read_flag(query, "compact_reasons") or clean
+    return p
+
+
+def trigger_detail_read(trigger_id, query, generation, p):
+    """GET /ui/triggers/<id> in its Release A detail form (trigger_read_params): its answer, None for no such rule."""
+    with LOCK:
+        t = trigger_row(trigger_id)
+        if not t:
+            return None
+        spec = json.loads(t["check_spec"]) if t["check_spec"] else {}
+        code = q1("SELECT source FROM trigger_code WHERE sha256=?", (spec.get("sha256"),)) \
+            if spec.get("code") == "saved" else None
+        view, upcoming = owner_trigger_view(t, now()), trigger_upcoming(t)
+        runs_count = q1("SELECT COUNT(*) n FROM trigger_runs WHERE trigger_id=?", (trigger_id,))["n"]
+        runs = []
+        if p["runs"]:
+            cursor = p.get("before_run") or p.get("before") or 0
+            runs = [run_view(r) for r in q("SELECT * FROM trigger_runs WHERE trigger_id=? AND (?=0 OR id<?) "
+                                            "ORDER BY id DESC LIMIT ?", (trigger_id, cursor, cursor, p["limit"] + 1))]
+        history_count = q1("SELECT COUNT(*) n FROM trigger_history WHERE trigger_id=?", (trigger_id,))["n"]
+        history = []
+        if p["history_limit"]:
+            below = p.get("history_before")
+            history = [dict(h, detail=json.loads(h["detail"])) for h in q(
+                "SELECT id, revision, ts, by, action, detail FROM trigger_history WHERE trigger_id=?" +
+                (" AND id<?" if below else "") + " ORDER BY id DESC LIMIT ?",
+                (trigger_id, below, p["history_limit"] + 1) if below else (trigger_id, p["history_limit"] + 1))]
+    shown, clean, compact = OwnerShown(p["clean"], "a trigger"), p["clean"], p["compact"]
+
+    def bounded(value, mine):
+        safe = scrub(value)
+        mine.masked = mine.masked or safe != value
+        return safe
+
+    safe = bounded(view, shown)
+    trigger = {key: run_bounded(value, shown, compact) if key == "last_run" else shown.walk(value)
+               for key, value in safe.items()}
+    source = shown.walk(bounded(code["source"] if code else None, shown))
+
+    def page(rows, most, of_runs):
+        """The rows that the page gives, after steps 1 to 3. Under clean_hidden=1 they fit OWNER_PACK_MOST
+        double-encoded, but the first row of the page, which is always given whole: a run is small once its reason is
+        clamped, and a history row above the bound is the single-row floor (the page ends after it). Else the first
+        `most` rows."""
+        out = []
+        for row in rows[:most]:
+            mine = shown.fork()
+            one = bounded(row, mine)
+            one = run_bounded(one, mine, compact) if of_runs else mine.walk(one)
+            if clean and out and owner_read_bytes(out + [one]) > OWNER_PACK_MOST:
+                break
+            out.append(one)
+            shown.add(mine)
+        return out
+
+    runs_out = page(runs, p["limit"], True)
+    history_out = page(history, p["history_limit"], False)
+    runs_next = runs_out[-1]["id"] if runs_out and len(runs) > len(runs_out) else None
+    history_more = len(history) > len(history_out) if p["history_limit"] else history_count > 0
+    answer = {"db": generation, "trigger": trigger, "upcoming": upcoming,
+              "runs": runs_out, "next": runs_next, "runs_count": runs_count,
+              "runs_more": runs_next is not None if p["runs"] else runs_count > 0,
+              "history": history_out, "history_count": history_count, "history_more": history_more,
+              "next_history_before": history_out[-1]["id"] if history_more and history_out else None,
+              "source": source, "applied": owner_read_applied(query, TRIGGER_READ)}
+    if clean:
+        answer["_mcp_meta"] = shown.meta()
+    return answer
+
+
+def trigger_reason_slice(trigger_id, query, generation, p):
+    """GET /ui/triggers/<id>?run_id= (3.A4.4): characters of one run's reason after scrub(), from char_offset, as many
+    as char_limit and the bound OWNER_PACK_MOST allow (at least one while any is left), bound to reason_sha256: 409
+    run_changed when the reason is no longer the one that the digest names. None for no such rule; Refusal 404 for no
+    such run of it."""
+    with LOCK:
+        if not trigger_row(trigger_id):
+            return None
+        r = q1("SELECT * FROM trigger_runs WHERE trigger_id=? AND id=?", (trigger_id, p["run_id"]))
+        if not r:
+            raise Refusal(404, "no such run of this trigger")
+        reason = run_view(r)["reason"]
+    whole = scrub(reason or "")
+    if reason_digest(whole) != p["reason_sha256"]:
+        raise Refusal(409, code="run_changed")
+    total, start = len(whole), min(p["char_offset"], len(whole))
+
+    def answer(n):
+        shown = OwnerShown(p["clean"], "a trigger's run")
+        more = start + n < total
+        out = {"db": generation, "trigger_id": trigger_id, "run_id": p["run_id"], "reason_sha256": p["reason_sha256"],
+               "char_offset": p["char_offset"], "chars_returned": n, "total_chars": total,
+               "next_char_offset": start + n if more else None, "more": more,
+               "text": shown.text(whole[start:start + n]), "applied": owner_read_applied(query, TRIGGER_READ)}
+        if p["clean"]:
+            out["_mcp_meta"] = shown.meta(whole != (reason or ""))
+        return out
+
+    low, high = (1 if start < total else 0), min(p["char_limit"], total - start)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if owner_read_bytes(answer(mid)) <= OWNER_PACK_MOST:
+            low = mid
+        else:
+            high = mid - 1
+    return answer(low)
+
+
+# GET /ui/profiles (SPEC-V34 3.A4.2, Handler.ui_profiles): agent, include_text and clean_hidden.
+PROFILES_READ = ("agent", "clean_hidden", "include_text")
+
+# GET /ui/goals/<id> (SPEC-V34 3.A4.4): revision_only=1 reads the goals row alone (goal_row) and gives its state and
+# revision, at most 1 KiB, for the revision of a goal_state; include_plan=0, include_spends=0 and include_history=0 each
+# leave that list out ([]) and give its count. Each include_* flag that the call gives brings its count, of the list
+# that is in the answer or of the one left out. No list is ever cut.
+GOAL_READ = ("clean_hidden", "include_history", "include_plan", "include_spends", "revision_only")
+
+
+def goal_read(goal_id, query, generation):
+    """GET /ui/goals/<id> in its Release A form: its answer, None for no such goal, or a Refusal (400)."""
+    if goal_id > OWNER_READ_MAX:
+        raise Refusal(400, f"a goal id is a whole number from 1 to {OWNER_READ_MAX}")
+    clean = owner_read_flag(query, "clean_hidden")
+    flags = {key: owner_read_flag(query, key, default=True) for key in ("include_plan", "include_spends",
+                                                                      "include_history")}
+    if owner_read_flag(query, "revision_only"):
+        given = [key for key in flags if key in query]
+        if given:
+            raise Refusal(400, f"revision_only=1 reads the goal's revision alone and takes no {given[0]}")
+        with LOCK:
+            g = goal_row(goal_id)
+        if not g:
+            return None
+        result = {"db": generation, "goal": {key: g[key] for key in ("id", "state", "paused_by", "revision", "updated")},
+                  "spends": [], "history": []}
+    else:
+        with LOCK:
+            g = goal_row(goal_id)
+            if not g:
+                return None
+            result = {"db": generation, "goal": goal_view(g, include_plan=flags["include_plan"])}
+            if "include_plan" in query:
+                if flags["include_plan"]:
+                    plan = result["goal"]["plan"]
+                    counts = len(plan), sum(len(step["parts"]) for step in plan)
+                else:
+                    counts = (q1("SELECT COUNT(*) n FROM goal_steps WHERE goal=?", (goal_id,))["n"],
+                              q1("SELECT COUNT(*) n FROM tasks WHERE step IN (SELECT id FROM goal_steps WHERE goal=?)",
+                                 (goal_id,))["n"])
+                result.update(plan_count=counts[0], plan_parts_count=counts[1])
+            result["spends"] = [{"id": r["id"], "amount": r["cents"] / 100, "currency": r["currency"], "what": r["what"],
+                                 "task": r["task"], "by": r["by"], "created": r["created"]}
+                                for r in q("SELECT * FROM spends WHERE goal=? ORDER BY id", (goal_id,))] \
+                if flags["include_spends"] else []
+            if "include_spends" in query:
+                result["spends_count"] = len(result["spends"]) if flags["include_spends"] else \
+                    q1("SELECT COUNT(*) n FROM spends WHERE goal=?", (goal_id,))["n"]
+            result["history"] = [dict(r) for r in q("SELECT id, ts, by, kind, detail FROM goal_history WHERE goal=? "
+                                                     "ORDER BY id", (goal_id,))] if flags["include_history"] else []
+            if "include_history" in query:
+                result["history_count"] = len(result["history"]) if flags["include_history"] else \
+                    q1("SELECT COUNT(*) n FROM goal_history WHERE goal=?", (goal_id,))["n"]
+    safe = scrub(result)
+    shown = OwnerShown(clean, "a goal")
+    shown.masked = safe != result
+    answer = {key: value if key == "db" else shown.walk(value) for key, value in safe.items()}
+    answer["applied"] = owner_read_applied(query, GOAL_READ)
+    if clean:
+        answer["_mcp_meta"] = shown.meta()
+    return answer
+
+
 def trigger_provenance(t, run, due, manual, check=None, t0=None, wakes=None):
     """The end of a triggered task's details: where the task came from, how late it started (plan C12: no late window
     ends a run, so the task says it) and, for a check, what the check found: the value and its summary, or the new

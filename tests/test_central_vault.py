@@ -331,6 +331,7 @@ class Central(WithCentral, OwnerAPI):
         self.assertNotIn("central_vault", self.request()[1]["ui_features"])       # never read yet
         hub.central_sweep()
         offered = self.request()[1]["ui_features"]
+        self.assertIn("chat_stop_tool", offered)
         self.assertEqual(offered, hub.UI_FEATURES + ["central_vault", "secret_replace"])   # this vault replaces too
         with hub.LOCK:
             self.assertEqual(hub.mobile_state("test-generation")["ui_features"], offered)     # the phone: one list
@@ -744,6 +745,8 @@ class Central(WithCentral, OwnerAPI):
         self.assertIsNone(hub.central_refusal())
         offered = [name for name in hub.UI_FEATURES if name != "recovery_copy"] + ["central_vault", "secret_replace"]
         self.assertEqual(self.request()[1]["ui_features"], offered)
+        with patch.dict(hub.CHAT_STOP_TOOL_SCHEMA, ready=False):
+            self.assertEqual(self.request()[1]["ui_features"], [f for f in offered if f != "chat_stop_tool"])
         with self.assertRaises(hub.Refusal) as refused:
             hub.save_recovery_copy("iphone", "AAAA")
         self.assertIn("no phone keeps one", str(refused.exception))

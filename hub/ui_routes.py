@@ -564,6 +564,37 @@ class UiRoutes:
             return
         return self.json(*rows_read(query, self.draws_app()))
 
+    def ui_briefing(self, query):
+        """GET /ui/briefing (SPEC-V34 3.A3.1): compact fleet_overview in one call, bounded for every caller
+        (briefing_read). Owner only: device no."""
+        if not self.ui_allowed():
+            return
+        return self.json(*briefing_read(query, self.draws_app()))
+
+    def ui_command_read(self, request_id, query):
+        """GET /ui/commands/<request_id> (SPEC-V34 3.A2.2, the page command): what became of one owner command, read
+        and never run (command_read). Owner only: device no. The generation first, as for every read that needs one
+        (also for a request_id that is no UUID); then the request_id, a UUID that the hub takes in any case, as
+        ui_command does; then clean_hidden, 0 or 1. X-Fleet-Client is the caller's label (at most 128 characters, as
+        on a command): a receipt is only for the client that sent the command, and an absent label matches none."""
+        if not self.ui_allowed():
+            return
+        generation = kv_get("db_id")
+        if query.get("db") != generation:
+            return self.json(409, refusal_words.answer("hub_changed"))
+        try:
+            if str(uuid.UUID(request_id)) != request_id.lower():
+                raise ValueError()
+        except (ValueError, AttributeError):
+            return self.json(400, {"db": generation, "error": "request_id must be a UUID"})
+        clean = query.get("clean_hidden")
+        if clean not in (None, "0", "1"):
+            return self.json(400, {"db": generation, "error": "clean_hidden must be 0 or 1"})
+        client = (self.headers.get("X-Fleet-Client") or "").strip()
+        if len(client) > 128:
+            return self.json(400, {"db": generation, "error": "X-Fleet-Client has at most 128 characters"})
+        return self.json(*command_read(request_id.lower(), client or None, generation, clean == "1"))
+
     def ui_state(self):
         if not self.ui_allowed():
             return
@@ -1388,12 +1419,21 @@ class UiRoutes:
         return self.json(200, scrub(homes_view(agent)), {"Cache-Control": "no-store"})     # q takes the lock
 
     def ui_goal(self, goal_id, query):
-        """One goal with its recorded spending and history (owner API 1.3)."""
+        """One goal with its recorded spending and history (owner API 1.3). The Release A parameters of GOAL_READ
+        (SPEC-V34 3.A4.4) take goal_read; without them and without clean_hidden=1 the answer is that of before."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
+        if owner_read_new(query, GOAL_READ):
+            try:
+                result = goal_read(goal_id, query, generation)
+            except Refusal as e:
+                return self.json(e.status, refusal_body(e))
+            if result is None:
+                return self.json(404, {"error": "no such goal"})
+            return self.json(200, result, {"Cache-Control": "no-store"})
         with LOCK:
             g = goal_row(goal_id)
             if not g:
@@ -1425,15 +1465,23 @@ class UiRoutes:
                 raise Refusal(409, f"{gref(goal_id)} is {g['state']}; {body['action']} does not apply")
             extra = goal_state_change(g, body["action"], body["note"])
             return dict(extra, goal=goal_view(goal_row(goal_id)))
-        return self.ui_command(f"goals/{goal_id}/state", read, act)
+        return self.ui_command(f"goals/{goal_id}/state", read, act, receipt=GOAL_RECEIPT)
 
     def ui_triggers(self, query):
-        """Every trigger that is not deleted, with the fleet limit (owner API 1.7)."""
+        """Every trigger that is not deleted, with the fleet limit (owner API 1.7). The Release A parameters of
+        TRIGGERS_READ (SPEC-V34 3.A4.4) take triggers_read; without them and without clean_hidden=1 the answer is that
+        of before."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
+        if owner_read_new(query, TRIGGERS_READ):
+            try:
+                result = triggers_read(query, generation)
+            except Refusal as e:
+                return self.json(e.status, refusal_body(e))
+            return self.json(200, result, {"Cache-Control": "no-store"})
         with LOCK:
             t0 = now()
             rows = q("SELECT * FROM triggers WHERE state<>'deleted' ORDER BY id")
@@ -1442,12 +1490,26 @@ class UiRoutes:
         return self.json(200, scrub(result), {"Cache-Control": "no-store"})
 
     def ui_trigger(self, trigger_id, query):
-        """One trigger with its next five due times and its runs, newest first."""
+        """One trigger with its next five due times and its runs, newest first. The Release A parameters of
+        TRIGGER_NEW, or clean_hidden=1, take trigger_detail_read or, with run_id, trigger_reason_slice (SPEC-V34
+        3.A4.4); without them the answer is that of before, byte for byte."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
+        if owner_read_new(query, TRIGGER_NEW):
+            try:
+                if trigger_id > OWNER_READ_MAX:
+                    raise Refusal(400, f"a trigger id is a whole number from 1 to {OWNER_READ_MAX}")
+                p = trigger_read_params(query)
+                read = trigger_reason_slice if "run_id" in p else trigger_detail_read
+                result = read(trigger_id, query, generation, p)
+            except Refusal as e:
+                return self.json(e.status, refusal_body(e))
+            if result is None:
+                return self.json(404, {"error": "no such trigger"})
+            return self.json(200, result, {"Cache-Control": "no-store"})
         try:
             before, limit = int(query.get("before") or 0), int(query.get("limit") or 50)
             if not 0 <= before < 2 ** 53 or not 1 <= limit <= 200:
@@ -1496,7 +1558,8 @@ class UiRoutes:
                 raise ValueError("action must be pause, resume, delete, run_now or check_now")
             return {"trigger": trigger_id, "base_revision": base_revision(data), "action": data["action"]}
 
-        return self.ui_command(f"triggers/{trigger_id}/state", read, lambda body: trigger_state_act(trigger_id, body))
+        return self.ui_command(f"triggers/{trigger_id}/state", read, lambda body: trigger_state_act(trigger_id, body),
+                               receipt=TRIGGER_RECEIPT)
 
     def ui_health(self, query):
         """Hub, database, backup and machine health in one answer (owner API 1.5)."""
@@ -2208,7 +2271,7 @@ class UiRoutes:
         hand = request_hand(self.headers.get("X-Fleet-Client", "").strip(), self.request_device(),
                             None, None, session)
         return self.ui_command(f"needs/{need_id}/talk", lambda data: need_talk_read(need_id, data),
-                               lambda body: need_talk_said(body, hand=hand, session=session))
+                               lambda body: need_talk_said(body, hand=hand, session=session), receipt=TALK_RECEIPT)
 
     def ui_need_later(self, need_id):
         """POST /ui/needs/<id>/later (owner feature need_later, owner API 1.428): sets an open card aside until a
@@ -2249,7 +2312,8 @@ class UiRoutes:
             answer["let_go"] = True     # F14-3: the steps of its sessions are let go, and their frame records stay
         return self.json(200, scrub(answer), {"Cache-Control": "no-store"})
 
-    def ui_command(self, route, read, act, limit=65536, keep=None, outside=None, kit=False, unlocked=False):
+    def ui_command(self, route, read, act, limit=65536, keep=None, outside=None, kit=False, unlocked=False,
+                   receipt=None, ready=None, public=None, check_stored_db=False):
         """Owner task controls. The same UUID, generation and client rules as owner messages.
         An exact repeat returns the first result; a refused command leaves no record. keep(result): what the hub keeps
         of a result that must not be stored whole (a link code); a repeat returns that.
@@ -2280,10 +2344,20 @@ class UiRoutes:
         in afterwards: a repeat that finds the claim unfilled is told the outcome is not known, which is the same
         thing the fleet tells an agent about its own cut-off call (resolve_outcome, rule 9).
 
+        receipt: the Receipt of a route of bounded write receipts (SPEC-V34 3.A2.2), whose query takes
+        compact_receipt=0|1 and, on a route with a base_revision, base_revision_auto=0|1 (receipt_flags, 400 for
+        another value). command_run says what they do; a call without them answers as before.
+
         The route checks who calls and the request's shape, and reads its body; command_run does the rest, and the
-        connected apps call it too."""
+        connected apps call it too. Only the stop tool checks schema readiness after authorization, before a claim."""
         if not self.ui_allowed():
             return
+        if ready is not None and not ready():
+            return self.json(503, refusal_words.answer("chat_stop_tool_unavailable"))
+        try:
+            compact, auto = receipt_flags(self.route()[1], receipt) if receipt else (False, False)
+        except ValueError as e:
+            return self.json(400, refusal_body(e))
         if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
             return self.json(415, {"error": "application/json required"})
         if len(self.body()) > limit:
@@ -2309,9 +2383,10 @@ class UiRoutes:
         except Refusal as e:
             return self.json(e.status, refusal_body(e))
         return self.json(*command_run(route, request_id, client, data.get("db"), body, act, keep, outside,
-                                      kit=kit, unlocked=unlocked, session=session,
+                                      kit=kit, unlocked=unlocked, session=session, public=public,
+                                      check_stored_db=check_stored_db,
                                       hand=request_hand(client, self.ui_device, None, None,
-                                                      session)))
+                                                      session), receipt=receipt, compact=compact, auto=auto))
 
     def ui_control(self, task_id):
         return self.ui_command(f"tasks/{task_id}/control", lambda data: task_control_read(task_id, data),
@@ -2339,6 +2414,44 @@ class UiRoutes:
         hand = request_hand(client, self.request_device(), None, None, session)
         return self.ui_command(f"chats/{agent}/stop", lambda data: chat_stop_read(agent, data),
                                lambda body: chat_stop_act(agent, body, hand))
+
+    def ui_chat_stop_tool(self, agent):
+        """A separate path lets older Hubs reject this command before any press."""
+        return self.ui_command(f"chats/{agent}/stop-tool", lambda data: chat_stop_read(agent, data),
+                               lambda body: chat_stop_act(agent, body, CALL.hand, include_closed_older=True),
+                               ready=chat_stop_tool_ready, keep=stop_tool_keep, public=stop_tool_public,
+                               check_stored_db=True)
+
+    def ui_chat_stop_outcome(self, stop_uid, query):
+        """Read a press and its older messages from the same generation and the same instant."""
+        if not self.ui_allowed():
+            return
+        if query.get("db") != kv_get("db_id"):
+            return self.json(409, refusal_words.answer("hub_changed"))
+        try:
+            if str(uuid.UUID(stop_uid)) != stop_uid:
+                raise ValueError()
+        except ValueError:
+            return self.json(400, {"error": "stop_uid must be a lowercase UUID"})
+        after, limit = query.get("after", "0"), query.get("limit", "20")
+        if not re.fullmatch(r"[0-9]{1,19}", after) or int(after) > 9223372036854775807:
+            return self.json(400, {"error": "after must be an integer from 0 to 9223372036854775807"})
+        if not re.fullmatch(r"[0-9]{1,19}", limit) or not 1 <= int(limit) <= 50:
+            return self.json(400, {"error": "limit must be an integer from 1 to 50"})
+        if query.get("clean_hidden") not in (None, "0", "1"):
+            return self.json(400, {"error": "clean_hidden must be 0 or 1"})
+        with LOCK:
+            generation = kv_get("db_id")
+            if query.get("db") != generation:
+                return self.json(409, refusal_words.answer("hub_changed"))
+            if not chat_stop_tool_ready():
+                return self.json(503, refusal_words.answer("chat_stop_tool_unavailable"))
+            row = read_row("SELECT * FROM chat_stops WHERE stop_uid=?", (stop_uid,))
+            if row is None:
+                return self.json(404, refusal_words.answer("no_such_chat_stop"))
+            candidates, total = chat_stop_siblings(row, int(after), int(limit))
+        page = chat_stop_page(generation, row, candidates, total, int(limit), query)
+        return self.json(200, page, {"Cache-Control": "no-store"})
 
     def ui_outcome(self, outcome_id):
         def read(data):

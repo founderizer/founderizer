@@ -3119,15 +3119,17 @@ def task_ask(agent, a, follows, parent, goal_id=None, job=None):
         key = (int(named.group(1)),) if named else (str(uuid.UUID(str(ref).strip())),)
     except (ValueError, AttributeError, TypeError):
         key = None
-    stopped = read_row("SELECT u.event_id FROM ui_requests u JOIN chat_stops s ON s.request=u.request_id WHERE " +
+    stopped = read_row("SELECT u.event_id, s.hand AS stop_hand FROM ui_requests u JOIN chat_stops s "
+                       "ON s.request=u.request_id WHERE " +
                        ("u.event_id=?" if named else "u.request_id=?"), key) \
         if key and not ASK_NEED_REF.match(str(ref)) else None
     card = ASK_NEED_REF.match(str(ref))
     if card:            # the owner's answer to that card, which a press closed
-        stopped = read_row("SELECT u.event_id FROM ui_requests u JOIN chat_stops s ON s.request=u.request_id WHERE "
+        stopped = read_row("SELECT u.event_id, s.hand AS stop_hand FROM ui_requests u JOIN chat_stops s "
+                           "ON s.request=u.request_id WHERE "
                            "u.need_id=? AND u.kind='answer' ORDER BY u.created DESC LIMIT 1", (int(card.group(1)),))
     if stopped:
-        raise ToolError(chat_stop_refusal(stopped))
+        raise ToolError(chat_stop_refusal(stopped, stopped["stop_hand"]))
     if message["asked"]:
         return message["request_id"], None      # the name that its first task gave it stays
     first = ask_first(message["request_id"])

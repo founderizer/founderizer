@@ -209,7 +209,12 @@ def listed(function):
 def taken(op, field):
     """The values that the hub takes for one field of one operation, read from the hub, or None where this test does
     not know where the hub keeps them."""
-    known = {("fleet_read", "page"): lambda: set(owner_mcp.PAGES),
+    # The Hub ships the outcome route before the owner tools get its page.
+    def pages():
+        staged = {"chat_stop"} if ("/ui/chat-stops/{}", "ui_chat_stop_outcome") in dispatch("get") else set()
+        return set(owner_mcp.PAGES) | staged
+
+    known = {("fleet_read", "page"): pages,
              ("/ui/triggers/{}/state", "action"): lambda: set(hub.TRIGGER_ACTIONS),
              ("/ui/settings", "settings"): lambda: set(hub.SETTINGS),
              ("/ui/tasks/{}/control", "action"): lambda: listed(hub.task_control_read),
@@ -321,7 +326,8 @@ class ManagerOps(unittest.TestCase):
         request_via gave None for it, the owner's own hand, so a later change that opened one of these rows would have
         written the manager's words as the owner's (the validation, finding 9); and "[owner via ...]" is what RULES.md
         tells an agent to do as the owner's request (R2)."""
-        voice = ("/ui/messages", "/ui/tasks/{}/steer", "/ui/chats/{}/stop", "/ui/goals/{}/state")
+        voice = ("/ui/messages", "/ui/tasks/{}/steer", "/ui/chats/{}/stop", "/ui/chats/{}/stop-tool",
+                 "/ui/goals/{}/state")
         self.assertEqual({name: self.classes.get(name) for name in voice}, dict.fromkeys(voice, "owner"))
         self.assertEqual(hub.request_via(hub.MANAGER_HAND), "[fleet manager]")
         self.assertNotIn("owner", hub.request_via(hub.MANAGER_HAND))
@@ -362,8 +368,8 @@ class ManagerOps(unittest.TestCase):
         pages machines and servers give a runtime's live Codex sign-in link and code, the servers page in a waiting
         job's prompt (the Door area's verifier and its reader, 28 November 2026): as an alone read, the manager could
         sign an agent in to an account of its own choosing."""
-        own = ("state", "owner_chat", "conversation", "conversations", "events", "notes", "lessons", "chat_link",
-               "agent_messages", "artifacts", "knowledge", "people", "machines", "servers")
+        own = ("state", "owner_chat", "chat_stop", "conversation", "conversations", "events", "notes", "lessons",
+               "chat_link", "agent_messages", "artifacts", "knowledge", "people", "machines", "servers")
         self.assertEqual({f"fleet_read page={page}": self.classes.get(f"fleet_read page={page}") for page in own},
                          {f"fleet_read page={page}": "owner" for page in own})
         self.assertEqual(self.classes.get("search_history"), "owner")
@@ -391,7 +397,7 @@ class ManagerOps(unittest.TestCase):
     # which only the owner sets or takes away (a manager that took it away could steer the agent that reviews its team).
     FIXED = ("/ui/releases/update", "/ui/releases/auto", "/ui/releases/control-hold", "/ui/team/reload",
              "GET /ui/backup", "/ui/team/agents/{}/key", "/ui/servers/{}/key-swap", "/ui/team/repos",
-             "/ui/team/agents/{} can", "/ui/messages",
+             "/ui/team/agents/{} can", "/ui/messages", "/ui/chats/{}/stop-tool",
              "/ui/team/agents/{} model", "/ui/team/agents/{} effort", "/ui/team/agents/{} screen", "fleet_overview",
              "/ui/team/agents/{} active=true", "/ui/conversations/{} action=resume", "/ui/resources/take",
              "/ui/mcp/check server", "/ui/team/agents/{} reviewer")

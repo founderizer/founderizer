@@ -830,9 +830,10 @@ def goal_reads():
     return all_goal_tokens(), all_step_parts()
 
 
-def goal_view(g, reads=None):
+def goal_view(g, reads=None, include_plan=True):
     """One goal as the owner's apps show it. reads: goal_reads(), so that a view of every goal reads its tokens and the
-    parts of its steps once; without it, the goal reads its own."""
+    parts of its steps once; without it, the goal reads its own. include_plan False: `plan` is [] and no step or part
+    is read (GET /ui/goals/<id>?include_plan=0, goal_read)."""
     read = q1("SELECT read_at FROM events WHERE id=?", (g["event_id"],)) if g["event_id"] else None
     if reads is None:
         tokens, measured_at = goal_tokens(g["id"])  # one read for both: it joins the goal's tasks to their sessions
@@ -842,7 +843,8 @@ def goal_view(g, reads=None):
     return {"id": g["id"], "title": g["title"], "text": g["text"], "state": g["state"], "paused_by": g["paused_by"],
             "revision": g["revision"], "limits": json.loads(g["limits"]), "spent": spent_cents(g["id"]) / 100,
             "tokens_used": tokens, "tokens_measured_at": measured_at,
-            "next_step": live_next_step(g, parts_of), "plan": [step_view(s, parts_of) for s in plan_steps(g["id"])],
+            "next_step": live_next_step(g, parts_of),
+            "plan": [step_view(s, parts_of) for s in plan_steps(g["id"])] if include_plan else [],
             "wake_at": g["wake_at"], "result": g["result"],
             "created": g["created"], "updated": g["updated"], "read_at": read["read_at"] if read else None,
             "reviewed_at": g["reviewed_at"], "request_id": g["request_id"],
@@ -4615,6 +4617,29 @@ def long_texts_seed(t0):
                     f"{len(crowded)} agents: " + ", ".join(n for n, _ in long + crowded))
 
 
+def masked_profile_refusal(data):
+    """SPEC-V34 3.A1.3: a saved profile (its bytes, or None for none) that scrub() masks in part is no base that an AI
+    session or a program may replace, as it reads that profile masked: 409 masked_profile_protected, whose answer
+    holds no sha256 and none of the profile. The owner's own app writes it as before."""
+    if data is None:
+        return
+    text = data.decode("utf-8", "replace")
+    view = {"text": text, "sections": parse_profile(text)}
+    if scrub(view) != view:
+        raise Refusal(409, code="masked_profile_protected")
+
+
+def profile_guard(agent):
+    """masked_profile_refusal of the agent's profile at the hub's revision of now, for a tool's write before its claim
+    (Handler.ui_profile_save). A profile that git does not give now is left to save_profile, which says so."""
+    rev = kit_revision(fresh=True)
+    try:
+        data = kit_file(rev, f"profiles/{agent}.md") if rev else None
+    except KitUnread:
+        return
+    masked_profile_refusal(data)
+
+
 def save_profile(agent, base, sections):
     """The owner's profile, committed through the hub."""
     rev = kit_revision(fresh=True)
@@ -4625,6 +4650,8 @@ def save_profile(agent, base, sections):
         old = kit_file(rev, path)
     except KitUnread:
         raise Refusal(503, code="profile_unread", names={"agent": shown_role(agent)}) from None
+    if getattr(CALL, "hand", None) == "tool":
+        masked_profile_refusal(old)         # before the base check, whose 409 would give the masked profile's sha256
     current = hashlib.sha256(old).hexdigest() if old is not None else None
     profile_orders_ended(agent)     # F15: also a retry of a save whose commit landed, and whose next steps a stop cut
     if base != current:

@@ -628,8 +628,9 @@ try:
     operations = owner_mcp.python_operations()
     named.update(re.sub(r"\{[^}]*\}", "{}", op["path"]) for op in operations)
     loose = sorted(set(API) - named - set(owner_mcp.NOT_TOOLS))
-    check("every owner command route is a tool of the owner's MCP server, or in its NOT_TOOLS with a reason",
-          not loose, f"neither a tool nor excluded: {loose}")
+    # Release A ships the Hub route first. Restore the empty list when the owner tools add stop_chat.
+    check("only the dedicated Stop command awaits its owner tool",
+          loose == ["/ui/chats/{}/stop-tool"], f"neither a tool nor excluded: {loose}")
     def dispatched(route, src):
         """A route of NOT_TOOLS in the dispatch itself: `parts == [...]` with its fixed parts, or, for an id in the
         middle, `parts[:k] == [...]` and each fixed part after it as `parts[i] == "..."` on the same line."""

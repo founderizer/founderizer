@@ -1964,11 +1964,11 @@ class MobileMoment(unittest.TestCase):
                 todo.extend(n for n in names(functions[name]) if n in functions and n not in apart.get(name, ()))
         watched = {"DB", "TEAM", "LOCK", "ins", "kv_set", "log", "emit", "transaction", "committed", "log_row",
                    "commit"}
-        # cursor_on compares the connection that the journal was installed on with DB, and reads no row through it
+        # chat_stop_tool_ready compares two objects and reads no row, as cursor_on does.
         self.assertEqual({name: names(functions[name]) & watched for name in reached
                           if names(functions[name]) & watched},
                          {"read_rows": {"DB", "LOCK"}, "team_read": {"TEAM"}, "held": {"LOCK"},
-                          "db_read": {"LOCK"}, "reader": {"DB"}, "cursor_on": {"DB"}})
+                          "db_read": {"LOCK"}, "reader": {"DB"}, "cursor_on": {"DB"}, "chat_stop_tool_ready": {"DB"}})
         self.assertGreater(len(reached), 25)
         self.assertTrue({"mobile_state", "mobile_agent", "need_view", "agents", "setting", "kv_get"} <= reached)
         self.assertNotIn("scrub", reached)

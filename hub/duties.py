@@ -2,7 +2,7 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds responsibilities
 # (duties); typed reports; a time for a case.
 
-import datetime, google, hashlib, hidden, json, math, re, threading, unicodedata, uuid, wakeups
+import base64, datetime, google, hashlib, hidden, json, math, re, threading, unicodedata, uuid, wakeups
 
 
 # ---------------------------------------------------------------- responsibilities: standing duties (owner API 1.13)
@@ -2271,14 +2271,20 @@ def duty_case_view(c, parts=None):
         steps, tasks = parts[0].get(c["id"], []), parts[1].get(c["id"], [])
     else:
         steps, tasks = duty_steps_of(c["id"]), duty_case_tasks(c["id"])
+    return dict(duty_case_record(c), steps=[duty_step_view(s) for s in steps],
+                tasks=[{"id": t["id"], "state": t["state"]} for t in tasks])
+
+
+def duty_step_view(s):
+    return {"key": s["key"], "text": s["text"], "task": s["task"], "by": s["by"], "at": s["ts"]}
+
+
+def duty_case_record(c):
     return {"id": c["id"], "ref": cref(c), "responsibility": c["responsibility"], "key": c["key"],
             "title": c["title"], "source": c["source"], "state": c["state"], "opened": c["opened"],
             "opened_by": c["by"], "opened_in": c["opened_in"], "first_step": c["first_step"], "closed": c["closed"],
             "closed_by": c["closed_by"],
-            "outcome": c["outcome"], "note": c["note"], "repeated": bool(c["repeated"]),
-            "steps": [{"key": s["key"], "text": s["text"], "task": s["task"],
-                       "by": s["by"], "at": s["ts"]} for s in steps],
-            "tasks": [{"id": t["id"], "state": t["state"]} for t in tasks]}
+            "outcome": c["outcome"], "note": c["note"], "repeated": bool(c["repeated"])}
 
 
 # **The cases that closed in the last three days** (UI-API.md, newest finished work; the owner, 17 November 2026:
@@ -2402,10 +2408,42 @@ def duty_reads():
     return DutyReads()
 
 
-def duty_view(r, t0=None, reads=None):
+def duty_identity(r):
+    return {"id": r["id"], "agent": r["agent"], "title": duty_name(r["text"]), "text": r["text"],
+            "state": r["state"],
+            "revision": r["revision"], "created": r["created"], "updated": r["updated"], "created_by": r["created_by"],
+            "request_id": r["request_id"] or None}
+
+
+def duty_marker_view(r):
+    if r["marker_kind"]:
+        return {"kind": r["marker_kind"], "since": r["marker_since"], "detail": r["marker_detail"]}
+    return None
+
+
+def duty_summary(r, t0):
+    """The same counters and windows as duty_view, without loading cases, steps, tasks or watch runs."""
+    window = DUTY_REPEAT_DAYS * 86400
+    recent, previous = t0 - window, t0 - 2 * window
+    counts = q1("SELECT COUNT(*) FILTER (WHERE state='open') AS open_cases, "
+                "COUNT(*) FILTER (WHERE opened>?) AS cases_30d, "
+                "COUNT(*) FILTER (WHERE opened>? AND repeated) AS repeats_30d, "
+                "COUNT(*) FILTER (WHERE opened>? AND opened<=?) AS cases_prev_30d, "
+                "COUNT(*) FILTER (WHERE opened>? AND opened<=? AND repeated) AS repeats_prev_30d "
+                "FROM duty_cases WHERE responsibility=?", (recent, recent, previous, recent, previous, recent, r["id"]))
+    states = duty_watch_states(live=False)
+    watches = q1(f"SELECT COUNT(*) FROM triggers WHERE responsibility=? AND state IN ({','.join('?' * len(states))})",
+                 (r["id"], *states))
+    return {**duty_identity(r), "watch_count": watches[0], **dict(counts), "marker": duty_marker_view(r),
+            **w1_owner_fields(r)}
+
+
+def duty_view(r, t0=None, reads=None, *, summary=False):
     """One duty as the owner's apps show it. reads: duty_reads(), so that a view of every duty reads each table once;
     without it, the duty reads its own rows."""
     t0 = t0 or now()
+    if summary:
+        return duty_summary(r, t0)
     if reads is None:
         cases = q("SELECT * FROM duty_cases WHERE responsibility=? ORDER BY id", (r["id"],))
         whole = lambda c: c                         # these rows have all their columns
@@ -2426,10 +2464,7 @@ def duty_view(r, t0=None, reads=None):
         watch = [duty_watch_view(t, t0, reads.runs, duty=r) for t in reads.watches.get(r["id"], [])]
         joined = [reads.whole[case] for case in reads.joined.get(r["id"], [])]
         parts = reads.parts
-    view = {"id": r["id"], "agent": r["agent"], "title": duty_name(r["text"]), "text": r["text"],
-            "state": r["state"],
-            "revision": r["revision"], "created": r["created"], "updated": r["updated"], "created_by": r["created_by"],
-            "request_id": r["request_id"] or None,
+    view = {**duty_identity(r),
             "watch": watch,
             "open_cases": len(live), "cases_30d": len(recent),
             "repeats_30d": len([c for c in recent if c["repeated"]]),
@@ -2438,8 +2473,7 @@ def duty_view(r, t0=None, reads=None):
             "last_case": duty_case_view(whole(cases[-1]), parts) if cases else None,
             "cases": [duty_case_view(c, parts) for c in live],
             "joined": [duty_case_view(c, parts) for c in joined],
-            "marker": {"kind": r["marker_kind"], "since": r["marker_since"], "detail": r["marker_detail"]}
-            if r["marker_kind"] else None,
+            "marker": duty_marker_view(r),
             **w1_owner_fields(r)}       # W1 2.1: the person and the work of a duty with a person only, for the owner
     # UI-API.md, newest finished work: the cases that closed in the last three days, the newest first, each typed value
     # in words.
@@ -5374,3 +5408,565 @@ def t_change_duty(agent, a):
     return text
 
 
+# ---------------------------------------------------------------- optional pages of the owner's duty reads
+
+DUTY_ID_MAX = 2**63 - 1
+DUTY_PAGE_BYTES = 44000
+DUTY_HEADER_BYTES = 16000
+DUTY_READ_FLAGS = {"clean_hidden", "compact_reasons"}
+DUTY_LIST_KEYS = DUTY_READ_FLAGS | {"summary", "agent", "state", "limit", "before"}
+DUTY_SECTIONS = {
+    "cases": {"state", "limit", "before", "before_case", "case_id", "steps_limit", "steps_after",
+              "tasks_limit", "tasks_after"},
+    "watch": {"watch_limit", "watch_after"},
+    "joined": {"joined_limit", "joined_after"},
+    "recent": {"recent_limit", "recent_after"},
+    "history": {"history_limit", "history_before"},
+}
+DUTY_SLICES = {
+    "field": {"duty_field", "field_sha256", "field_offset", "field_limit_chars"},
+    "step": {"case_id", "step_index", "step_sha256", "char_offset", "char_limit"},
+    "history": {"history_id", "history_sha256", "char_offset", "char_limit"},
+    "item": {"section", "item_id", "item_sha256", "char_offset", "char_limit"},
+}
+DUTY_DETAIL_KEYS = DUTY_READ_FLAGS.union({"section"}, *DUTY_SECTIONS.values(), *DUTY_SLICES.values())
+
+
+def duty_page_requested(query, plural):
+    keys = DUTY_LIST_KEYS if plural else DUTY_DETAIL_KEYS - {"before", "limit"}
+    return bool(keys.intersection(query) - {"clean_hidden"}) or query.get("clean_hidden", "0") != "0"
+
+
+def duty_json(value):
+    """Canonical JSON for structured slices. Only the transport adds the line separator escapes."""
+    text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hidden.SURROGATES.sub("\ufffd", text) if not text.isascii() else text
+
+
+def duty_bytes(value):
+    inner = duty_json(value).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+    return len(duty_json(inner).encode())
+
+
+def duty_digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def duty_prefix(text, fits, limit):
+    """The longest prefix of whole code points that fits, including both levels of JSON escapes."""
+    lo, hi = 0, min(len(text), limit)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if fits(text[:mid]):
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo]
+
+
+def duty_preview(text):
+    return duty_prefix(text, lambda s: duty_bytes(s) <= 1500, 1500)
+
+
+def duty_recent_cursor(token, db):
+    try:
+        if len(token) > 1024 or not re.fullmatch(r"[a-zA-Z0-9_-]+={0,2}", token):
+            raise ValueError()
+        raw = base64.b64decode(token + "=" * (-len(token) % 4), altchars=b"-_", validate=True)
+        if base64.urlsafe_b64encode(raw).decode().rstrip("=") != token.rstrip("="):
+            raise ValueError()
+        parts = json.loads(raw.decode())
+        if not isinstance(parts, list) or len(parts) != 3:
+            raise ValueError()
+        generation, closed, cid = parts
+        if not isinstance(generation, str) or not generation or type(cid) is not int or not 1 <= cid <= DUTY_ID_MAX:
+            raise ValueError()
+        if type(closed) not in (int, float) or not 0 <= closed <= DUTY_ID_MAX or not math.isfinite(closed):
+            raise ValueError()
+    except (ValueError, RecursionError):
+        raise Refusal(400, "invalid recent_after") from None
+    if generation != db:
+        raise Refusal(409, code="hub_changed")
+    return closed, cid
+
+
+class DutyPage:
+    """One generation-checked owner read. Only complete public views go through the mask. A slice and the
+    corresponding preview use the same projection, scrub and digest, even for an old deleted watch."""
+
+    def __init__(self, generation, query, duty_id):
+        self.db, self.id = generation, duty_id
+        plural = duty_id is None
+        keys = (DUTY_LIST_KEYS if plural else DUTY_DETAIL_KEYS).intersection(query)
+        self.args = {key: query[key] for key in keys}
+        self.data = {"db": generation, "applied": sorted(keys)}
+        self.clean = query.get("clean_hidden") == "1"
+        self.compact = query.get("compact_reasons") == "1" or (self.clean and not plural)
+        self.summary = plural and query.get("summary") == "1"
+        self.meta = {"boot": CHANGE["boot"]}
+        if self.clean:
+            self.data["_mcp_meta"] = self.meta
+        for key in keys & (DUTY_READ_FLAGS | {"summary"}):
+            if query[key] not in ("0", "1"):
+                raise Refusal(400, f"{key} must be 0 or 1")
+        self.limit = self.number("limit", 100, 1, 100) if plural else self.number("limit", 10, 0, 50)
+        if plural:
+            self.number("before", None, 1)
+            if query.get("state", "active") not in DUTY_STATE.values() or query.get("agent") == "":
+                raise Refusal(400, "invalid responsibility filter")
+            return
+        self.data["id"] = duty_id
+        self.section = query.get("section")
+        self.slice = None
+        for kind, key in (("field", "duty_field"), ("step", "step_index"), ("history", "history_id"), ("item", "item_id")):
+            if key in keys:
+                self.slice = kind
+                break
+        params = keys - DUTY_READ_FLAGS
+        if self.slice:
+            digest = query.get(self.slice + "_sha256", "")
+            if params - DUTY_SLICES[self.slice] or not re.fullmatch("[0-9a-fA-F]{64}", digest):
+                raise Refusal(400, "a slice needs the matching SHA-256 and no page parameters")
+            if (self.slice == "step" and "case_id" not in keys) or (
+                    self.slice == "item" and self.section not in ("recent_item", "watch_item")):
+                raise Refusal(400, "invalid responsibility slice")
+        elif self.section is not None:
+            if self.section not in DUTY_SECTIONS or params - {"section"} - DUTY_SECTIONS[self.section]:
+                raise Refusal(400, "invalid responsibility section or parameters")
+        elif params - set().union(*DUTY_SECTIONS.values()):
+            raise Refusal(400, "a slice needs its field or item")
+        if "before" in keys and "before_case" in keys:
+            raise Refusal(400, "use either before or before_case")
+        if query.get("state", "open") != "open":
+            raise Refusal(400, "the only case filter is state=open")
+        if "case_id" in keys:
+            if (not self.slice and params - DUTY_SECTIONS["cases"] - {"section"}) or keys & {"before", "before_case"}:
+                raise Refusal(400, "case_id selects one case")
+            self.section = "cases"
+        elif keys & {"steps_after", "tasks_after"}:
+            raise Refusal(400, "case_id is required for a step or task cursor")
+        for key in ("before_case", "case_id", "item_id", "history_id", "history_before"):
+            self.number(key, None, 1)
+        self.number("before", 0, 0, 2**53-1)
+        for key in ("watch_after", "joined_after", "tasks_after", "steps_after", "step_index", "field_offset",
+                    "char_offset"):
+            self.number(key, 0)
+        for name in ("history", "watch", "joined", "recent", "steps", "tasks"):
+            self.number(name + "_limit", 20, 0, 100 if name == "steps" else 50)
+        for key in ("field_limit_chars", "char_limit"):
+            self.number(key, 8000, 1, 8000)
+        if "recent_after" in keys:
+            self.args["recent_after"] = duty_recent_cursor(query["recent_after"], generation)
+
+    def number(self, key, default, low=0, high=DUTY_ID_MAX):
+        text = self.args.get(key)
+        if text is None:
+            value = default
+        elif not re.fullmatch("[0-9]{1,19}", text) or not low <= (value := int(text)) <= high:
+            raise Refusal(400, f"{key} must be a whole number from {low} to {high}")
+        self.args[key] = value
+        return value
+
+    def display(self, value, meta=None):
+        """Mask first. Check each whole display string before choosing a prefix or a slice."""
+        shown = scrub(value)
+        if not self.clean:
+            return shown
+        if meta is None:
+            meta = self.meta
+        if shown != value:
+            meta["masked"] = True
+
+        def clean(v):
+            if isinstance(v, dict):
+                return {k: clean(s) for k, s in v.items()}
+            if isinstance(v, list):
+                return [clean(s) for s in v]
+            if not isinstance(v, str):
+                return v
+            text, removed, _, failed = hidden_counted(v, "the owner's duty read")
+            if failed:
+                meta["hidden_withheld"] = True
+                return hidden.WITHHELD
+            if removed:
+                meta["hidden_removed"] = meta.get("hidden_removed", 0) + removed
+                # Removal must not assemble a registered login in the output.
+                if scrub(text) != text:
+                    meta["masked"] = True
+                    return MASK
+            return text
+        return clean(shown)
+
+    def restore_meta(self, previous):
+        self.meta.clear()
+        self.meta.update(previous)
+
+    def read(self, t0):
+        self.t0 = t0
+        if self.id is None:
+            return self.list_page()
+        self.duty = duty_row(self.id)
+        if not self.duty:
+            raise Refusal(404, "no such responsibility")
+        if self.slice:
+            return self.slice_page()
+        self.head_pages = {}
+        if not self.section:
+            self.data["responsibility"] = self.header()
+        names = [self.section] if self.section else ["cases", "history"]
+        # Include every continuation marker in the budget before fitting the first item.
+        pages = {name: self.rows(name) for name in names}
+        for name in names:
+            self.data[name] = []
+            self.mark(self.data, name, pages[name])
+        for name in ("cases", "joined", "recent", "watch", "history"):
+            if name in self.head_pages:
+                self.pack_heads(name)
+            if name in pages:
+                self.pack(name, pages[name])
+        return self.data
+
+    def list_page(self):
+        filters, values = [], []
+        for key in ("agent", "state", "before"):
+            if self.args.get(key) is not None:
+                filters.append("id<?" if key == "before" else key + "=?")
+                values.append(self.args[key])
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        if self.summary or "limit" in self.data["applied"] or self.args["before"]:
+            rows = q("SELECT * FROM responsibilities" + where + " ORDER BY id DESC LIMIT ?", (*values, self.limit + 1))
+        else:
+            # Adding only a mask, reason compaction or a filter must not silently cut a full list at 100.
+            rows = q("SELECT * FROM responsibilities" + where + " ORDER BY id", values)
+            self.limit = len(rows)
+        items = []
+        self.data.update(limits=dict(duties_per_agent=DUTY_MAX, watches_per_duty=DUTY_WATCH_MAX,
+                                     repeat_days=DUTY_REPEAT_DAYS), responsibilities=items)
+        self.mark(self.data, "responsibilities", rows)
+        for r in rows[:self.limit]:
+            previous = self.meta.copy()
+            raw = duty_view(r, self.t0, summary=self.summary)
+            view = self.display(raw)
+            if self.compact and not self.summary:
+                for watch, original in zip(view["watch"], raw["watch"]):
+                    self.compact_watch(watch, original)
+            items.append(view)
+            self.mark(self.data, "responsibilities", rows)
+            if self.clean and self.summary and duty_bytes(self.data) > DUTY_PAGE_BYTES:
+                if len(items) == 1:
+                    view.update(text_preview=duty_preview(view.pop("text")), text_truncated=True)
+                    self.withhold(view, self.data, DUTY_PAGE_BYTES, raw)
+                else:
+                    items.pop()
+                    self.restore_meta(previous)
+                    self.mark(self.data, "responsibilities", rows)
+                break
+        return self.data
+
+    def compact_watch(self, watch, original):
+        run = watch["last_run"]
+        reason = run and run["reason"]
+        if reason and (len(reason) > 4000 or duty_bytes(reason) > 4000):
+            masked = scrub(original)
+            watch["item_sha256"] = duty_digest(duty_json(masked))
+            run.pop("reason")
+            run.update(reason_preview=duty_preview(reason), reason_chars=len(masked["last_run"]["reason"]),
+                       reason_sha256=duty_digest(masked["last_run"]["reason"]), reason_truncated=True)
+
+    def rows(self, name, *, embedded=False, exact=None):
+        """One extra row is enough to detect a continuation. A slice uses the identical membership test."""
+        a = self.args
+        args = [self.id]
+        order = "id DESC"
+        if name == "watch":
+            states = duty_watch_states(live=False)
+            sql = f"SELECT * FROM triggers WHERE responsibility=? AND state IN ({','.join('?' * len(states))}) AND id>?"
+            args.extend((*states, a["watch_after"]))
+            order = "id"
+        elif name == "joined":
+            sql = ("SELECT c.* FROM duty_cases c JOIN duty_joins j ON c.id=j.duty_case "
+                   "WHERE j.responsibility=? AND c.state='open' AND c.id>?")
+            args.append(a["joined_after"])
+            order = "c.id"
+        elif name == "history":
+            sql = "SELECT id, ts, by, kind, detail FROM duty_history WHERE responsibility=?"
+            if a["history_before"]:
+                sql += " AND id<?"
+                args.append(a["history_before"])
+        elif name == "recent":
+            sql = "SELECT * FROM duty_cases WHERE responsibility=? AND state='closed' AND closed>?"
+            args.append(self.t0 - DUTY_RECENT_SECONDS)
+            order = "closed DESC, id DESC"
+            if "recent_after" in a:
+                sql += " AND (closed,id)<(?,?)"
+                args.extend(a["recent_after"])
+        else:
+            sql = "SELECT * FROM duty_cases WHERE responsibility=?"
+            if embedded or "state" in a:
+                sql += " AND state='open'"
+            before = a["before_case"] or a["before"]
+            if before:
+                sql += " AND id<?"
+                args.append(before)
+            if a["case_id"]:
+                sql += " AND id=?"
+                args.append(a["case_id"])
+        if exact is not None:
+            sql += " AND id=?"
+            args.append(exact)
+        limit = self.limit if name == "cases" else a[name + "_limit"]
+        rows = q(f"{sql} ORDER BY {order} LIMIT ?", (*args, limit + 1))
+        if not rows and (exact is not None or name == "cases" and a["case_id"]):
+            raise Refusal(404, "no such responsibility item")
+        return rows
+
+    def mark(self, dest, name, rows):
+        """Advance only past rows actually returned. An empty section can be requested on its own."""
+        count = len(dest[name])
+        more = count < len(rows)
+        last = rows[count-1] if count and more else None
+        cursor = last["id"] if last else None
+        if name == "recent" and last:
+            key = duty_json([self.db, last["closed"], last["id"]])
+            cursor = base64.urlsafe_b64encode(key.encode()).decode().rstrip("=")
+        if name == "responsibilities":
+            dest.update(more=more, next_before=cursor)
+            return
+        dest[name + "_more"] = more
+        key = {"history": "history_before", "cases": "before_case"}.get(name, name + "_after")
+        dest["next_" + key] = cursor
+        if name == "cases" and dest is self.data:
+            dest["next"] = cursor
+
+    def head(self, c):
+        counts = q1("SELECT (SELECT COUNT(*) FROM duty_steps WHERE duty_case=?), "
+                    "(SELECT COUNT(*) FROM tasks WHERE duty_case=?)", (c["id"], c["id"]))
+        return dict(id=c["id"], ref=cref(c), duty=c["responsibility"], state=c["state"],
+                    step_count=counts[0], task_count=counts[1])
+
+    def item(self, name, row, embedded=False):
+        if name == "watch":
+            return duty_watch_view(row, self.t0, duty=self.duty)
+        if name == "history":
+            return dict(row)
+        if name == "recent":
+            if self.duty["lists"] and TYPED_NOTE.fullmatch(row["note"] or "") and not hasattr(self, "lines"):
+                self.lines = case_list_lines(self.duty["lists"], read=False)
+            view = recent_case_view(row, getattr(self, "lines", None))
+            return dict(self.head(row), facts=view["facts"]) if embedded and self.clean else view
+        return self.head(row) if self.clean else duty_case_view(row)
+
+    @staticmethod
+    def fields(view):
+        """Only public strings can be requested. A marker's detail is a string in a nested object."""
+        fields = {k: (view, k) for k, v in view.items() if isinstance(v, str)}
+        marker = view.get("marker") or {}
+        fields.update({"marker." + k: (marker, k) for k, v in marker.items() if isinstance(v, str)})
+        return fields
+
+    def withhold(self, view, container, budget, raw):
+        if duty_bytes(container) <= budget:
+            return
+        fields = self.fields(view)
+        original = self.fields(scrub(raw))
+        sizes = {f: duty_bytes(obj[key]) for f, (obj, key) in fields.items() if f in original}
+        for field in sorted(sizes, key=sizes.get, reverse=True):
+            obj, key = fields[field]
+            source, _ = original[field]
+            info = dict(field=field, field_encoding="string", chars=len(source[key]),
+                        field_sha256=duty_digest(source[key]))
+            # A short label costs less than its omission record. In that case trim heads instead.
+            if duty_bytes({key: obj[key]}) <= duty_bytes(info):
+                continue
+            del obj[key]
+            view.setdefault("omitted_duty_fields", []).append(info)
+            if duty_bytes(container) <= budget:
+                break
+
+    def header(self):
+        raw = duty_view(self.duty, self.t0, summary=True)
+        view = self.display(raw)
+        last = q1("SELECT * FROM duty_cases WHERE responsibility=? ORDER BY id DESC LIMIT 1", (self.id,))
+        view["last_case"] = self.display(self.item("cases", last)) if last else None
+        for name in ("cases", "joined", "recent", "watch"):
+            rows = self.rows(name, embedded=True)
+            limit = self.limit if name == "cases" else self.args[name + "_limit"]
+            candidates = []
+            for row in rows[:limit]:
+                notes = {}
+                original = self.item(name, row, embedded=True)
+                item = self.display(original, notes)
+                if name == "watch" and self.compact:
+                    self.compact_watch(item, original)
+                candidates.append((item, notes))
+            self.head_pages[name] = rows, candidates
+            view[name] = [item for item, _ in candidates]
+            self.mark(view, name, rows)
+        if self.clean:
+            # Withhold strings against the complete proposed header first. Then admit heads in order,
+            # interleaved with the top-level lists, so watches cannot displace the first case's steps.
+            self.withhold(view, view, DUTY_HEADER_BYTES, raw)
+            for name, (rows, _) in self.head_pages.items():
+                view[name] = []
+                self.mark(view, name, rows)
+        else:
+            self.head_pages.clear()
+        return view
+
+    def pack_heads(self, name):
+        view = self.data["responsibility"]
+        rows, candidates = self.head_pages[name]
+        for item, notes in candidates:
+            previous = self.meta.copy()
+            for key, value in notes.items():
+                self.meta[key] = self.meta.get(key, 0) + value if key == "hidden_removed" else value
+            view[name].append(item)
+            self.mark(view, name, rows)
+            if duty_bytes(view) > DUTY_HEADER_BYTES or not self.fits():
+                view[name].pop()
+                self.restore_meta(previous)
+                self.mark(view, name, rows)
+                break
+
+    def case_parts(self, cid, name, limit, after):
+        # A step has no public id. Its index is zero-based, so the next offset equals the number read.
+        if name == "steps":
+            rows = q(DUTY_STEPS_READ.format("?") + " LIMIT ? OFFSET ?", (cid, limit, after))
+            return [duty_step_view(s) for s in rows]
+        return [dict(t) for t in q("SELECT id,state FROM tasks WHERE duty_case=? AND id>? ORDER BY id LIMIT ?",
+                                   (cid, after, limit))]
+
+    def step_count(self, cid):
+        return q1("SELECT COUNT(*) FROM duty_steps WHERE duty_case=?", (cid,))[0]
+
+    def slice_page(self):
+        a, kind = self.args, self.slice
+        if kind == "field":
+            fields = self.fields(duty_view(self.duty, self.t0, summary=True))
+            if a["duty_field"] not in fields:
+                raise Refusal(400, "no such public responsibility field")
+            obj, key = fields[a["duty_field"]]
+            raw = obj[key]
+            self.data.update(duty_field=a["duty_field"], field_encoding="string")
+        elif kind == "step":
+            self.rows("cases")
+            rows = self.case_parts(a["case_id"], "steps", 1, a["step_index"])
+            if not rows:
+                # Task heads follow the steps in the same case's slice index. A change to either list
+                # cannot splice two records together because the digest covers the entire public row.
+                offset = a["step_index"] - self.step_count(a["case_id"])
+                rows = [dict(t) for t in q("SELECT id,state FROM tasks WHERE duty_case=? ORDER BY id LIMIT 1 OFFSET ?",
+                                           (a["case_id"], offset))]
+            if not rows:
+                raise Refusal(404, "no such responsibility step")
+            raw = rows[0]
+            self.data.update(case_id=a["case_id"], step_index=a["step_index"])
+        elif kind == "history":
+            raw = dict(self.rows("history", exact=a["history_id"])[0])
+            self.data.update(history_id=a["history_id"])
+        else:
+            name = self.section.removesuffix("_item")
+            raw = self.item(name, self.rows(name, exact=a["item_id"])[0])
+            self.data.update(section=self.section, item_id=a["item_id"])
+        digest_key = kind + "_sha256"
+        masked = scrub(raw)
+        digest = duty_digest(masked if kind == "field" else duty_json(masked))
+        if digest != a[digest_key].lower():
+            raise Refusal(409, code="duty_changed")
+        value = self.display(raw)
+        text = value if kind == "field" else duty_json(value)
+        offset_key, limit_key = ("field_offset", "field_limit_chars") if kind == "field" else ("char_offset", "char_limit")
+        start = a[offset_key]
+        self.data.update({digest_key: digest, offset_key: start, "total_chars": len(text)})
+
+        def put(part):
+            end = start + len(part)
+            more = end < len(text)
+            self.data.update(text=part, chars_returned=len(part), more=more)
+            self.data["next_" + offset_key] = end if more else None
+            return not self.clean or duty_bytes(self.data) <= DUTY_PAGE_BYTES
+
+        part = text[start:start + a[limit_key]]
+        if not put(part):
+            put(duty_prefix(part, put, len(part)))
+        return self.data
+
+    def fits(self):
+        return not self.clean or duty_bytes(self.data) <= DUTY_PAGE_BYTES
+
+    def preview(self, items, kind, original, **identity):
+        """Hash the complete masked row, including a watch's original reason, before dropping any columns."""
+        text = duty_json(items[-1])
+        key = kind + "_preview"
+        row = items[-1] = {**identity, key: "", kind + "_truncated": True,
+                           kind + "_sha256": duty_digest(duty_json(scrub(original)))}
+        # An empty JSON string already pays for its quotes. Each additional escaped byte costs one
+        # byte in the complete response, including the cursor we just computed for this candidate.
+        budget = min(1500, DUTY_PAGE_BYTES - duty_bytes(self.data) + duty_bytes(""))
+        row[key] = duty_prefix(text, lambda s: duty_bytes(s) <= budget, 1500)
+
+    def pack(self, name, rows):
+        limit = self.limit if name == "cases" else self.args[name + "_limit"]
+        items = self.data[name]
+        for row in rows[:limit]:
+            previous = self.meta.copy()
+            if name == "cases":
+                # Defer the two child reads until the case itself fits. No other section includes its steps.
+                raw = dict(duty_case_record(row), steps=[], tasks=[])
+                item = self.display(raw)
+                for part in ("steps", "tasks"):
+                    item[part + "_more"] = False
+                    item["next_" + part + "_after"] = None
+            else:
+                raw = self.item(name, row)
+                item = self.display(raw)
+                if name == "watch" and self.compact:
+                    self.compact_watch(item, raw)
+            items.append(item)
+            self.mark(self.data, name, rows)
+            if not self.fits():
+                if name in ("recent", "watch", "history"):
+                    key = "trigger" if name == "watch" else "id"
+                    kind = "history" if name == "history" else "item"
+                    self.preview(items, kind, raw, **{key: row["id"]})
+                elif name == "cases" and len(items) == 1:
+                    # Even a legacy case with an oversized note must not stop access to its steps.
+                    items[-1] = item = dict(self.display(self.head(row)), fields_truncated=True, steps=[], tasks=[],
+                                           steps_more=False, tasks_more=False, next_steps_after=None, next_tasks_after=None)
+                if not self.fits():
+                    items.pop()
+                    self.restore_meta(previous)
+                    self.mark(self.data, name, rows)
+                    break
+            if name == "cases":
+                self.pack_parts(item, "steps")
+                self.pack_parts(item, "tasks")
+
+    def pack_parts(self, case, name):
+        limit = self.args[name + "_limit"]
+        after = self.args[name + "_after"]
+        rows = self.case_parts(case["id"], name, limit + 1, after)
+        items = case[name]
+
+        def mark():
+            more = len(items) < len(rows)
+            cursor = after + len(items) if name == "steps" else items[-1]["id"] if items else after
+            case[name + "_more"] = more
+            case["next_" + name + "_after"] = cursor if items and more else None
+
+        mark()
+        for index, row in enumerate(rows[:limit], after):
+            previous = self.meta.copy()
+            items.append(self.display(row))
+            mark()
+            if not self.fits():
+                if name == "steps":
+                    self.preview(items, "step", row, step_index=index)
+                else:
+                    earlier = q1("SELECT COUNT(*) FROM tasks WHERE duty_case=? AND id<?", (case["id"], row["id"]))[0]
+                    self.preview(items, "step", row, id=row["id"], step_index=self.step_count(case["id"]) + earlier)
+                if not self.fits():
+                    items.pop()
+                    self.restore_meta(previous)
+                    mark()
+                    break

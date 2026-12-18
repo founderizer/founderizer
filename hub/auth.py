@@ -576,6 +576,9 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "voice_talk",        # the owner, 25 November 2026 (yes to elements 6 to 8 of the voice page): POST
                                     # /ui/messages takes `talk` beside `spoken`, words of a live talk, whose header asks
                                     # for a reply that reads well aloud (UI-API.md 1.348)
+               "owner_mcp_briefing",  # Release A Hub reads for briefing, commands, team, needs, tasks, duties,
+                                      # triggers, goals and profiles, plus bounded write receipts
+               "chat_stop_tool",    # owner computer only, while each chat stop has a permanent identifier
                "chat_stop",         # the owner, 21 November 2026 ("Yes, add Stop (Recommended)": "While the agent
                                     # works on your message or your answer, Stop stands where Send stands. A press
                                     # interrupts that turn, as Pause does for a task."): agents[].chat_stop of GET

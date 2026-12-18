@@ -104,6 +104,33 @@ class TeamAgent(OwnerAPI):
 
     # ---- the read
 
+    def unread_message(self):
+        hub.ins("INSERT INTO machine_status(agent,data,reported) VALUES(?,?,?)",
+                ("vps", json.dumps({"features": ["chat_stop", "chat_turns"]}), hub.now()))
+        code, sent = self.request("/ui/messages", self.command(recipient="vps"))
+        self.assertEqual(code, 200, sent)
+        return sent["request_id"]
+
+    def test_chat_stop_is_scrubbed_separately_from_the_settings_base(self):
+        message = self.unread_message()
+        before = self.agent("vps")[1]
+        self.assertNotIn("chat_stop", before)    # unread
+        self.assertEqual(before["sha256"], self.team_base())
+        hub.call_tool("vps", "read_messages", {}, ("test-generation", "owner-chat", "1"))
+        self.assertEqual(hub.chat_stoppable("vps"), message)
+        self.assertEqual(self.agent("vps"), (200, dict(before, chat_stop=message)))
+        self.assertNotIn("chat_stop", self.agent("nova")[1])
+
+        self.register(message)
+        for query in ("", "&clean_hidden=1"):
+            code, data = self.agent("vps", query, TOOL)
+            self.assertEqual(code, 200, data)
+            self.assertNotIn(message, json.dumps(data))
+            self.assertEqual((data["chat_stop"], data["masked"], data["sha256"]),
+                             (hub.MASK, False, before["sha256"]))
+            if query:
+                self.assertIs(data["_mcp_meta"]["masked"], True)
+
     def test_one_agent_alone_its_line_its_settings_and_its_open_tasks(self):
         code, data = self.agent("vps")
         self.assertEqual(code, 200, data)
@@ -134,11 +161,14 @@ class TeamAgent(OwnerAPI):
         self.assertEqual(self.agent("manager")[1]["line"], {"agent": "manager", "role": "manager", "reports_to": None})
 
     def test_a_masked_value_gives_no_sha256_for_every_caller(self):
+        message = self.unread_message()
+        hub.call_tool("vps", "read_messages", {}, ("test-generation", "owner-chat", "1"))
         self.register(SECRET)
         for client in (APP, TOOL):
             for query in ("", "&clean_hidden=1"):
                 code, data = self.agent("vps", query, client)
                 self.assertEqual(code, 200, data)
+                self.assertEqual(data["chat_stop"], message)
                 self.assertIsNone(data["sha256"], (client, query))
                 self.assertIs(data["masked"], True, (client, query))
                 self.assertEqual(data["settings"]["title"], hub.MASK, (client, query))

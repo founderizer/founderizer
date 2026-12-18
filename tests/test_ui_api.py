@@ -617,13 +617,15 @@ TEMPLATE_MODULES = frozenset({
 # hub's names of what migrate() runs or writes into SQL: the template holds for these same objects ...
 TEMPLATE_SAME = ("migrate", "now", "topics_wire", "memory_search_probe", "history_search_probe",
                  "knowledge_search_probe", "older_schema", "row_schema", "state_cursor_schema", "SCHEMA",
-                 "STATE_CHANGE_LIMIT", "TASK_BLOCK")
+                 "STATE_CHANGE_LIMIT", "TASK_BLOCK", "chat_stop_uid_migrate", "chat_stop_tool_schema_refresh",
+                 "CHAT_STOP_UID_INDEX", "CANONICAL_STOP_UID_GLOB", "chat_stop_uid_backfill", "chat_stop_uid_column",
+                 "chat_stop_uid_index", "chat_stop_uids_valid")
 # ... and for these values, which a test changes in place (test_older_rows.RowsCase)
 TEMPLATE_SIZES = ("ROWS_BLOCK", "ROWS_KEEP")
 # migrate()'s five flags of the process: the hub's list or dict of each, and its key there
 TEMPLATE_FLAGS = {"memory_fts": ("MEMORY_FTS", 0), "history_fts": ("HISTORY_FTS", 0),
                   "knowledge_fts": ("KNOWLEDGE_FTS", 0), "older_on": ("OLDER", "on"), "rows_on": ("ROWS", "on")}
-_DB_TEMPLATE = None     # {"conn": a :memory: copy, "flags": TEMPLATE_FLAGS' values, "guard": _template_guard()}
+_DB_TEMPLATE = None     # conn, flags, chat_stop_schema and the guard that says when they still apply
 
 
 def template_mode():
@@ -677,6 +679,7 @@ def _apply_db_template(db, template):
     db.execute("UPDATE state_cursor_meta SET boot=? WHERE id=1", (hub.CHANGE["boot"],))
     db.commit()
     _set_flags(template["flags"])
+    hub.CHAT_STOP_TOOL_SCHEMA.update(db=db, **template["chat_stop_schema"])
     hub.CURSOR_DB = db
     hub.CURSOR_RECORDED = hub.CURSOR_EXTERNAL
     errors = hub.topics_wire(db, again=True)
@@ -695,6 +698,7 @@ def _db_snapshot(db):
             "temp": [tuple(r) for r in db.execute("SELECT type, name, tbl_name, sql FROM temp.sqlite_master "
                                                   "ORDER BY type, name")],
             "flags": {key: bool(value) for key, value in _flag_values().items()},
+            "chat_stop_tool_ready": hub.chat_stop_tool_ready(), "chat_stop_uid_col": hub.chat_stop_uid_column_ready(),
             "cursor_on": hub.cursor_on(), "recorded": hub.CURSOR_RECORDED,
             "wired": hub.WIRED["db"] is db and not hub.WIRED["errors"]}
 
@@ -728,6 +732,7 @@ def _verify_db_template(template):
         real = _db_snapshot(hub.DB)
         db, cursor_db, recorded, wired, flags = (hub.DB, hub.CURSOR_DB, hub.CURSOR_RECORDED, dict(hub.WIRED),
                                                  _flag_values())
+        chat_stop_schema = dict(hub.CHAT_STOP_TOOL_SCHEMA)
         copied = quick(sqlite3.connect(":memory:", check_same_thread=False))
         copied.row_factory = sqlite3.Row
         try:
@@ -737,6 +742,7 @@ def _verify_db_template(template):
         finally:
             hub.DB, hub.CURSOR_DB, hub.CURSOR_RECORDED = db, cursor_db, recorded
             hub.WIRED.update(wired)
+            hub.CHAT_STOP_TOOL_SCHEMA.update(chat_stop_schema)
             _set_flags(flags)
             copied.close()
     finally:
@@ -800,6 +806,7 @@ class OwnerAPI(unittest.TestCase):
             atexit.register(memory.close)
             hub.DB.backup(memory)
             _DB_TEMPLATE = {"conn": memory, "flags": {key: bool(value) for key, value in _flag_values().items()},
+                            "chat_stop_schema": {k: hub.CHAT_STOP_TOOL_SCHEMA[k] for k in ("has_uid_col", "ready")},
                             "guard": guard}
 
     def tearDown(self):
@@ -2069,13 +2076,15 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
             kept = patch.object(module, name, value)
             kept.start()
             self.addCleanup(kept.stop)
-        state = (hub.DB, hub.CURSOR_DB, hub.CURSOR_RECORDED, dict(hub.WIRED), _flag_values(), hub.CHANGE["boot"])
+        state = (hub.DB, hub.CURSOR_DB, hub.CURSOR_RECORDED, dict(hub.WIRED), _flag_values(), hub.CHANGE["boot"],
+                 dict(hub.CHAT_STOP_TOOL_SCHEMA))
 
         def again():
             hub.DB, hub.CURSOR_DB, hub.CURSOR_RECORDED = state[:3]
             hub.WIRED.update(state[3])
             _set_flags(state[4])
             hub.CHANGE["boot"] = state[5]
+            hub.CHAT_STOP_TOOL_SCHEMA.update(state[6])
         self.addCleanup(again)
         self.tmp = tempfile.TemporaryDirectory(prefix="fleet-template-test-")
         self.addCleanup(self.tmp.cleanup)
@@ -2149,6 +2158,7 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
             _set_flags({key: not value for key, value in _flag_values().items()})
             hub.CURSOR_DB, hub.CURSOR_RECORDED = None, -1
             hub.WIRED.update(db=None, errors=())
+            hub.CHAT_STOP_TOOL_SCHEMA.update(db=None, has_uid_col=False, ready=False)
             fast = self.made("fast.db", lambda db: _apply_db_template(db, template))
         tables = [r[0] for r in hub.DB.execute("SELECT name FROM main.sqlite_master WHERE type='table'")]
         self.assertEqual(sorted(real["rows"]), sorted(tables))      # each table, also FTS5's and sqlite_sequence
@@ -2158,6 +2168,7 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
         self.assertEqual(real["rows"]["state_cursor_meta"], [(1, 1, "testboot", 0)])
         self.assertEqual(real["flags"], dict.fromkeys(TEMPLATE_FLAGS, True))
         self.assertTrue(real["cursor_on"] and real["external"] and real["wired"])
+        self.assertTrue(real["chat_stop_uid_col"] and real["chat_stop_tool_ready"])
         self.assertGreater(len(real["temp"]), 100)
         self.assertEqual(real["pragmas"]["journal_mode"], "memory")
         self.assertEqual(real["write"]["journal"], [(1, "reset", "state", "reset", None),
@@ -2250,11 +2261,15 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
             tampered = {"a cell": "UPDATE kv SET v='another shape' WHERE k='older_shape'",
                         "a row": "DELETE FROM roles WHERE name='peer'",
                         "a trigger": "DROP TRIGGER cursor_prune",
-                        "a flag": None}
+                        "a flag": None, "has_uid_col": None, "ready": None}
             for n, (label, sql) in enumerate(tampered.items()):
                 with self.subTest(label):
-                    copy_ = {"conn": sqlite3.connect(":memory:", check_same_thread=False),
-                             "flags": dict(template["flags"], rows_on=sql is not None), "guard": template["guard"]}
+                    copy_ = dict(template, conn=sqlite3.connect(":memory:", check_same_thread=False),
+                                 flags=dict(template["flags"]), chat_stop_schema=dict(template["chat_stop_schema"]))
+                    if label == "a flag":
+                        copy_["flags"]["rows_on"] = False
+                    elif not sql:
+                        copy_["chat_stop_schema"][label] = False
                     self.addCleanup(copy_["conn"].close)
                     template["conn"].backup(copy_["conn"])
                     if sql:
@@ -2265,6 +2280,7 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
                         self.connected(f"tampered-{n}.db")
                     self.assertIs(hub.now, clock)
                     self.assertIs(hub.WIRED["db"], hub.DB)
+                    self.assertTrue(hub.chat_stop_tool_ready() and hub.chat_stop_uid_column_ready())
 
     def test_no_template_from_a_migrate_with_a_problem_or_without_fts5_or_off_the_list(self):
         migrate, probe = hub.migrate, hub.knowledge_search_probe

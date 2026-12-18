@@ -328,7 +328,8 @@ class Shape(WithServer):
         self.assertGreater(len(routes), 50, "the owner API should have more routes than this: check the pattern")
         mine.update(self.norm(op["path"]) for op in owner_mcp.python_operations())
         missing = sorted(set(routes) - mine - set(owner_mcp.NOT_TOOLS))
-        self.assertEqual(missing, [], f"owner routes that are neither a tool nor in NOT_TOOLS: {missing}")
+        # Release A ships the dedicated stop route first. Keep native Stop in NOT_TOOLS.
+        self.assertEqual(missing, ["/ui/chats/{}/stop-tool"], f"owner routes waiting for tools: {missing}")
         src = hub_source()
         for route, why in owner_mcp.NOT_TOOLS.items():      # and a reason that names no real route is stale
             self.assertTrue(why.strip(), route)
@@ -436,7 +437,10 @@ class Shape(WithServer):
         # The words that a page's route reads and that fleet_read refuses on purpose: /ui/state's `since` is the cursor
         # of an app's cache (feature ui_state_stream), which needs `db` above 0 and gives a delta that only a cache of
         # the snapshot before it can apply. An agent reads the whole state.
-        kept_out = {"state": {"since"}}
+        # Release A adds these Hub filters before fleet_read can send them. Require each filter until the
+        # adapter lists it in PAGE_TAKES, then remove it here.
+        kept_out = {"state": {"since"}, "profiles": {"agent"},
+                    "responsibilities": {"agent", "before", "limit"}, "triggers": {"agent", "before", "limit"}}
         listed = [{"path": "knowledge/owner/none.md", "scope": "owner"}]
         with patch.object(hub.Handler, "route", recorded), patch.object(hub, "knowledge_entries", lambda: listed):
             for page, (path, about) in owner_mcp.PAGES.items():
@@ -454,6 +458,7 @@ class Shape(WithServer):
                 self.assertTrue(found, f"{page}: the hub has no GET route {path}")
                 page_now[0] = page
                 address = path.replace("{id}", "1").replace("{agent}", "manager").replace("{name}", "nobody")
+                address = address.replace("{stop_uid}", "00000000-0000-4000-8000-000000000001")
                 with contextlib.suppress(urllib.error.HTTPError):
                     urllib.request.urlopen(self.base + address + "?" + urllib.parse.urlencode(
                         dict(query, db="test-generation")), timeout=30).close()
@@ -609,6 +614,8 @@ class FromNothing(WithServer):
                 args["id"] = {"goal": goal, "responsibility": duty}.get(page, 1)
             if "{agent}" in path:
                 args["agent"] = "manager"
+            if "{stop_uid}" in path:
+                args.update(stop_uid="00000000-0000-4000-8000-000000000001", db="test-generation")
             if "{name}" in path:
                 args["name"] = "nothing"        # the QR: the hub refuses it to the owner tools (UI-API.md 1.395)
             if page == "knowledge":
@@ -626,7 +633,7 @@ class FromNothing(WithServer):
                              r"\((400|404)\)", f"{page}: {words}")
         # Only a page about one named thing may be missing on this fleet, and every list must come back.
         self.assertLessEqual(set(missing), {"trigger", "conversation", "events", "artifacts", "knowledge",
-                                            "chat_link"}, missing)
+                                            "chat_link", "chat_stop"}, missing)
         self.assertEqual(set(reached) | set(missing), set(owner_mcp.PAGES))
         self.assertLessEqual({"state", "machines", "servers", "team", "capacity", "health", "releases", "checks",
                               "triggers", "responsibilities", "resources", "profiles", "people", "conversations",

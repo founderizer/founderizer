@@ -2608,6 +2608,7 @@ def ui_features():
     stays as it is: app/windows/parity.py reads the names that it adds from its text."""
     ok = central_ok()
     return [name for name in UI_FEATURES if (name != "recovery_copy" or not central_listed())
+            and (name != "chat_stop_tool" or chat_stop_tool_ready())
             and (name != "ui_state_stream" or cursor_on())] + \
         (["central_vault"] if ok else []) + \
         (["secret_replace"] if central_replaces(ok=ok) else []) + \
@@ -4182,9 +4183,9 @@ def t_start_task(agent, a):
     source = owner_message(agent, a.get("in_reply_to"))
     # owner feature chat_stop: a message that the owner stopped opens no task, also when the press came between its
     # read and this call; a task that it opened before the press stays, and a repeat of that call gets its receipt
-    if read_row("SELECT 1 FROM chat_stops WHERE request=?", (source["request_id"],)) and \
-            not task_of_message(agent, source["request_id"]):
-        raise ToolError(chat_stop_refusal(source))
+    stopped = read_row("SELECT hand FROM chat_stops WHERE request=?", (source["request_id"],))
+    if stopped and not task_of_message(agent, source["request_id"]):
+        raise ToolError(chat_stop_refusal(source, stopped["hand"]))
     title, done_when = str(a.get("title") or "").strip(), str(a.get("done_when") or "").strip()
     asked = " ".join(str(a.get("asked") or "").split())     # owner feature asks: the name of this work for the owner
     needs = str(a.get("needs") or "none").strip().lower()

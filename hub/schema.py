@@ -2,7 +2,7 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds the schema and its
 # steps (build_schema, migrate); what an agent holds; the people go where the team goes.
 
-import acp_programs, contextlib, diagnostics, google, hashlib, hidden, json, os, re, sqlite3, threading, time
+import acp_programs, contextlib, diagnostics, google, hashlib, hidden, json, os, re, sqlite3, threading, time, uuid
 
 
 # ---------------------------------------------------------------- tools
@@ -71,6 +71,88 @@ def index_step(name, sql, problems):
     except sqlite3.Error as e:
         problems.append(f"{' '.join(sql.split())[:160]}: {e}")
     return problems
+
+
+# An older binary can still insert a press without a UID. Fill those holes on each upgrade.
+CHAT_STOP_UID_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS chat_stop_uid ON chat_stops(stop_uid)"
+CANONICAL_STOP_UID_GLOB = "-".join("[0-9a-f]" * n for n in (8, 4, 4, 4, 12))
+CHAT_STOP_TOOL_SCHEMA = {"db": None, "has_uid_col": False, "ready": False}
+
+
+def chat_stop_uid_column():
+    return "stop_uid" in {r["name"] for r in read_rows("PRAGMA table_info(chat_stops)")}
+
+
+def chat_stop_uid_index():
+    # SQLite shares index names across tables and ignores case when it resolves a name.
+    return read_row("SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index' AND name=? COLLATE NOCASE",
+                    ("chat_stop_uid",))
+
+
+def chat_stop_uids_valid():
+    # GLOB stops at a NUL. A valid UUID with a hidden suffix is a different identifier.
+    return read_row("SELECT 1 FROM chat_stops WHERE stop_uid IS NULL OR typeof(stop_uid) != 'text' OR "
+                    "instr(stop_uid, char(0)) != 0 OR stop_uid NOT GLOB ? LIMIT 1", (CANONICAL_STOP_UID_GLOB,)) is None
+
+
+def chat_stop_uid_backfill(problems):
+    try:
+        if not chat_stop_uid_column():
+            return
+        missing = "stop_uid IS NULL OR stop_uid = '' COLLATE BINARY"
+        rows = read_rows("SELECT id FROM chat_stops WHERE " + missing)
+        if rows:
+            with transaction():
+                DB.executemany("UPDATE chat_stops SET stop_uid=? WHERE id=? AND (" + missing + ")",
+                               ((str(uuid.uuid4()), r["id"]) for r in rows))
+    except Exception as e:      # write_tx can also raise RuntimeError. The next start can try again.
+        problems.append(f"chat_stops.stop_uid backfill: {e}")
+
+
+def chat_stop_uid_migrate(problems):
+    """Only repair our own index. Duplicate IDs require repair by the operator. They must never block native Stop."""
+    try:
+        existing = chat_stop_uid_index()
+        if existing and (existing["tbl_name"] or "").lower() != "chat_stops":
+            problems.append(f"chat_stop_uid: existing index {existing['name']} belongs to table {existing['tbl_name']}")
+        elif existing and existing["sql"] is None:
+            problems.append("chat_stop_uid: existing index has no SQL definition")
+        else:
+            index_step(existing["name"] if existing else "chat_stop_uid", CHAT_STOP_UID_INDEX, problems)
+            # If replacement failed, index_step rolled back its drop. A UNIQUE constraint on, for example,
+            # agent could now interrupt a native press after its claim. A non-unique index is harmless.
+            retained = chat_stop_uid_index()
+            if retained and (retained["tbl_name"] or "").lower() == "chat_stops" and retained["sql"] is not None:
+                words = index_words(retained["sql"])
+                if words != index_words(CHAT_STOP_UID_INDEX) and words.startswith("CREATE UNIQUE INDEX "):
+                    with write_tx():
+                        DB.execute(f'DROP INDEX IF EXISTS "{retained["name"]}"')
+                    log("hub", "Dropped the conflicting unique index chat_stop_uid to keep Stop available.")
+    except (sqlite3.Error, RuntimeError) as e:
+        problems.append(f"chat_stop_uid: {e}")
+    try:
+        if chat_stop_uid_column() and not chat_stop_uids_valid():
+            problems.append("chat_stops.stop_uid contains invalid or non-canonical identifiers")
+    except sqlite3.Error as e:
+        problems.append(f"chat_stops.stop_uid audit: {e}")
+
+
+def chat_stop_tool_schema_refresh():
+    CHAT_STOP_TOOL_SCHEMA.update(db=None, has_uid_col=False, ready=False)
+    has_uid_col = chat_stop_uid_column()
+    idx = chat_stop_uid_index()
+    exact = (idx is not None and idx["name"] == "chat_stop_uid" and (idx["tbl_name"] or "").lower() == "chat_stops"
+             and idx["sql"] is not None and index_words(idx["sql"]) == index_words(CHAT_STOP_UID_INDEX))
+    canonical = has_uid_col and chat_stop_uids_valid()
+    CHAT_STOP_TOOL_SCHEMA.update(db=DB, has_uid_col=has_uid_col, ready=exact and canonical)
+
+
+def chat_stop_tool_ready():
+    return CHAT_STOP_TOOL_SCHEMA["db"] is DB and CHAT_STOP_TOOL_SCHEMA["ready"]
+
+
+def chat_stop_uid_column_ready():
+    return CHAT_STOP_TOOL_SCHEMA["db"] is DB and CHAT_STOP_TOOL_SCHEMA["has_uid_col"]
 
 
 def repair_indexes(problems):
@@ -191,7 +273,7 @@ def migrate(schema_stepped=False):
         # counts as no next step, exactly as a single ended task does.
         "goals": {"next_step_id": "INTEGER"},
         # owner feature chat_stop: a database of an earlier build of Stop in the chat box has its table without them
-        "chat_stops": {"cut": "INTEGER NOT NULL DEFAULT 0", "reads": "TEXT"},
+        "chat_stops": {"cut": "INTEGER NOT NULL DEFAULT 0", "reads": "TEXT", "stop_uid": "TEXT"},
         # support plan F1: the optional tools of the sessions of a duty's cases, for a Shell-off holder (JSON list);
         # F4: the owner's file of the lists of its typed values, and the duties that its sessions report to (JSON)
         "responsibilities": {"tools": "TEXT", "servers": "TEXT", "lists": "TEXT", "report_to": "TEXT",
@@ -632,6 +714,7 @@ def migrate(schema_stepped=False):
         for column, spec in columns.items():
             if column not in have:
                 sql_step(f"ALTER TABLE {table} ADD COLUMN {column} {spec}", problems)
+    chat_stop_uid_backfill(problems)
     # Each removal of a person's handle, by any path (the owner's or a tool's delete, a member device's own leave, a
     # later one), leaves the mark that a bind was there: a removal never makes a later bind of that person a first one
     # (person_bound), and so does a move of a handle to another person. Triggers, so that no path of a later change can
@@ -933,6 +1016,7 @@ def migrate(schema_stepped=False):
         "WHERE tool='start_task'",
     ]:
         sql_step(statement, problems)
+    chat_stop_uid_migrate(problems)
     # Plan P1: the default roles, one time, so a role that the owner deleted does not come back at the next start.
     # Then, one time too, a role that still holds the first seed's words takes the words of ROLE_REWORDED.
     try:
@@ -991,6 +1075,10 @@ def migrate(schema_stepped=False):
         state_cursor_schema()
     except sqlite3.Error as e:
         problems.append(f"the owner state cursor: {e}")
+    try:
+        chat_stop_tool_schema_refresh()
+    except sqlite3.Error as e:
+        problems.append(f"chat stop tool readiness: {e}")
     problems.extend(topics_wire(DB, again=True))
     return problems
 

@@ -1059,6 +1059,653 @@ def state_answer(answer, base, logins):
                       changes=state_changes(kept, marks))
 
 
+# ---------------------------------------------------------------- the owner's MCP reads (SPEC-V34 Release A, piece H3)
+#
+# Two reads for the owner's MCP adapters that are bounded for every caller, a shell's too: GET /ui/briefing, compact
+# fleet_overview in one call (SPEC-V34 3.A3.1), and GET /ui/commands/<request_id>, what became of one owner command,
+# by its request_id, which writes nothing (3.A2.2). Each measures its answer in two ways: as the hub sends it
+# (Handler.json: json.dumps, every character past ASCII escaped, which is never shorter than the compact UTF-8 text),
+# and as the adapters carry it inside the text block of an MCP answer (3.A1.1: the compact UTF-8 text with U+2028 and
+# U+2029 escaped, encoded once more as a JSON string). scrub() runs first, on whole values; then clean_hidden=1's
+# strip of hidden characters (hidden_counted); then the cuts (3.A1.3). The Hub advertises owner_mcp_briefing.
+
+def mcp_text(value):
+    """`value` as the owner's MCP adapters write it (SPEC-V34 3.A1.1): compact, sorted, UTF-8, U+2028/U+2029 escaped."""
+    text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return text.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def mcp_double_bytes(value):
+    """The UTF-8 bytes of `value` inside an MCP text block: mcp_text, encoded once more as a JSON string, its two quotes
+    too. A lone surrogate counts 3 bytes, those of the U+FFFD that the adapters write in its place."""
+    return len(json.dumps(mcp_text(value), ensure_ascii=False).encode("utf-8", "surrogatepass"))
+
+
+def wire_bytes(value):
+    """The bytes of `value` as the hub sends it (Handler.json: json.dumps, ASCII)."""
+    return len(json.dumps(value))
+
+
+def char_cost(ch):
+    """The bytes of one character inside a JSON string by the larger of its two measures: the hub's wire (a quote or a
+    backslash 2, a control character 2 or 6, a character past ASCII 6, one past U+FFFF 12) and the MCP double encoding
+    (a quote or a backslash 4, a control character 3 or 7, U+2028 and U+2029 7, else its UTF-8 bytes)."""
+    o = ord(ch)
+    if ch in '"\\':
+        return 4
+    if o < 0x20:
+        return 3 if ch in "\b\f\n\r\t" else 7
+    if o < 0x7f:
+        return 1
+    if ch in "\u2028\u2029":
+        return 7
+    return 12 if o > 0xffff else 6
+
+
+def text_cut(text, most):
+    """(the longest start of `text` whose characters cost at most `most` bytes by char_cost, True when that is not all
+    of it). The text is past scrub(), which masks a whole text, so no cut leaves a part of a login."""
+    spent = 0
+    for at, ch in enumerate(text):
+        spent += char_cost(ch)
+        if spent > most:
+            return text[:at], True
+    return text, False
+
+
+def wire_scalar(value):
+    """A value of a stored JSON row as a value of bounded size: a text as it is (its caller cuts it), an integer of 64
+    bits, a finite number, a boolean or null; anything else (an object, a list, a huge integer, NaN) is null."""
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
+        return value if -2 ** 63 <= value < 2 ** 63 else None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return None
+
+
+def hidden_walk(value, where):
+    """Step 2 of SPEC-V34 3.A1.3 for clean_hidden=1: (`value` with each text without its hidden characters
+    (hidden_counted), the characters removed, whether a strip failed, which withholds that text). Keys stay."""
+    if isinstance(value, str):
+        clean, removed, _, failed = hidden_counted(value, where)
+        return clean, removed, bool(failed)
+    if isinstance(value, (dict, list)):
+        pairs = value.items() if isinstance(value, dict) else enumerate(value)
+        out, removed, failed = {}, 0, False
+        for key, item in pairs:
+            out[key], n, f = hidden_walk(item, where)
+            removed, failed = removed + n, failed or f
+        return (out if isinstance(value, dict) else list(out.values())), removed, failed
+    return value, 0, False
+
+
+def mcp_meta(boot, removed=0, withheld=False, masked=False):
+    """`_mcp_meta` of a read with clean_hidden=1 (SPEC-V34 3.A1.3): the hub's boot, and each count or mark only when
+    it is above zero or true."""
+    meta = {"boot": boot}
+    if removed:
+        meta["hidden_removed"] = removed
+    if withheld:
+        meta["hidden_withheld"] = True
+    if masked:
+        meta["masked"] = True
+    return meta
+
+
+class McpTexts:
+    """The display texts of one bounded read: step 2 (clean_hidden=1: hidden_counted) and step 3 (text_cut) of SPEC-V34
+    3.A1.3, with what the strips removed and withheld, for `_mcp_meta`."""
+
+    def __init__(self, clean, where):
+        self.clean, self.where, self.removed, self.withheld = clean, where, 0, False
+
+    def show(self, value):
+        """The value after step 2; a value that is no text is wire_scalar's."""
+        if not isinstance(value, str):
+            return wire_scalar(value)
+        if self.clean:
+            value, removed, _, failed = hidden_counted(value, self.where)
+            self.removed += removed
+            self.withheld = self.withheld or bool(failed)
+        return value
+
+    def cut(self, value, most):
+        """(the value after steps 2 and 3, True when step 3 cut it)."""
+        value = self.show(value)
+        return text_cut(value, most) if isinstance(value, str) else (value, False)
+
+    def short(self, value, most=256):
+        return self.cut(value, most)[0]
+
+
+# ---- GET /ui/commands/<request_id> (SPEC-V34 3.A2.2, the page command)
+
+COMMAND_MOST = 12288        # bytes of its answer, on the hub's wire and inside an MCP text block alike (12 KiB)
+# the four routes whose receipt the page gives, and the three of them whose body holds a base_revision (3.A2.3)
+COMMAND_RECEIPT_ROUTE = re.compile(r"(?:triggers|responsibilities|goals)/[0-9]+/state|needs/[0-9]+/talk")
+COMMAND_REVISION_ROUTE = re.compile(r"(?:triggers|responsibilities|goals)/[0-9]+/state")
+COMMAND_WORDS = {
+    # README of the plan, F-R34-N1: the page reads the owner commands (ui_controls) alone, and says so; an owner
+    # message or answer (ui_requests) is no owner command
+    "not_found": "No receipt for this request_id exists among the owner commands of the current hub database "
+                 "generation. A restored database can omit earlier commands and external deliveries; inspect "
+                 "fleet_overview or fleet_read before starting a brand-new command with a fresh request_id.",
+    "removed": "This command's stored body and receipt were redacted when an associated person was removed; "
+               "commitment status and receipt details are no longer available.",
+    "pending_or_interrupted": "This command has a claim row with no stored receipt yet: it may still be running or may "
+                              "have been interrupted before its receipt was saved; inspect live hub state before "
+                              "retrying.",
+}
+
+
+def stored_json(text):
+    """The value of a stored JSON text of ui_controls, or None for one that is no JSON."""
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+def removed_mark(value):
+    """True for exactly {"removed": true}, REMOVED_COMMAND's value: one key, and a JSON true (no 1)."""
+    return isinstance(value, dict) and len(value) == 1 and value.get("removed") is True
+
+
+def command_read(request_id, client, generation, clean=False):
+    """GET /ui/commands/<request_id> after its route's checks (SPEC-V34 3.A2.2): (status, answer, headers). What became
+    of one owner command: its row of ui_controls, the owner commands of command_run, read under LOCK with the check of
+    the generation, and nothing written (no claim, no act). An owner message or answer is in ui_requests and is no
+    owner command. request_id: a UUID, lowercase. client: the caller's X-Fleet-Client, or None.
+
+    `state`, in this order: not_found (no row); removed (body and result both REMOVED_COMMAND); pending_or_interrupted
+    (a claim with no result: an `outside` command that runs now, or one that a stop cut off); unavailable (a result
+    that is no JSON object, or whose `ok` is there and is not true; on the four receipt routes an `ok` that is not true;
+    README F-R34-N2: mcp/find and the release jobs keep no `ok`, and their results are committed); else committed.
+    `receipt` and `committed_base_revision` only for a committed command of the hand `tool` whose client is the
+    caller's, on one of the four receipt routes (command_receipt); metadata alone on every other route, the
+    /ui/chats/<agent>/stop-tool of DECISIONS 2.1.5 among them, so no join line, login or large payload comes out.
+
+    scrub() first, on the whole row; clean_hidden=1 then adds `applied` and `_mcp_meta`. At most COMMAND_MOST bytes
+    by both measures, also for a pre-upgrade result of 8.4 MB."""
+    headers = {"Cache-Control": "no-store"}
+    with LOCK:
+        if kv_get("db_id") != generation:
+            return 409, refusal_words.answer("hub_changed"), headers
+        row = read_row("SELECT * FROM ui_controls WHERE request_id=?", (request_id,))
+    texts = McpTexts(clean, "the command's receipt")
+    # Filter the caller's identifiers with the row. A lookup must keep the masks of a compact replay.
+    kept = [generation, request_id]
+    if row is not None:
+        kept.extend((row["route"], row["hand"], stored_json(row["body"]),
+                     stored_json(row["result"]) if row["result"] else None))
+    shown = scrub(kept)
+    masked = shown != kept
+    answer = {"db": shown[0], "request_id": shown[1], "found": row is not None}
+    if row is None:
+        answer.update(state="not_found", warning=COMMAND_WORDS["not_found"])
+    else:
+        route, hand, body, result = shown[2:]
+        receipt_route = bool(COMMAND_RECEIPT_ROUTE.fullmatch(row["route"]))
+        client_matches = bool(client) and row["client"] == client
+        route_shown, route_cut = texts.cut(route, 512)
+        answer.update(state="committed", route=route_shown, hand=texts.short(hand), client_matches=client_matches,
+                      created=wire_scalar(row["created"]), committed_base_revision=None, receipt=None)
+        if route_cut:
+            answer["route_truncated"] = True
+        if removed_mark(body) and removed_mark(result):
+            answer.update(state="removed", warning=COMMAND_WORDS["removed"])
+        elif not row["result"]:
+            answer.update(state="pending_or_interrupted", warning=COMMAND_WORDS["pending_or_interrupted"])
+        elif not isinstance(result, dict) or (receipt_route or "ok" in result) and result.get("ok") is not True:
+            answer["state"] = "unavailable"
+        elif receipt_route and row["hand"] == "tool" and client_matches:
+            answer["receipt"] = command_receipt(row["route"], result, answer["db"], answer["request_id"], texts)
+            base = body.get("base_revision") if isinstance(body, dict) else None
+            if COMMAND_REVISION_ROUTE.fullmatch(row["route"]) and type(base) is int and -2 ** 63 <= base < 2 ** 63:
+                answer["committed_base_revision"] = base
+    if clean:
+        answer.update(applied=["clean_hidden"], _mcp_meta=mcp_meta(CHANGE["boot"], texts.removed, texts.withheld,
+                                                                   masked))
+    if answer.get("receipt") is not None and (wire_bytes(answer) > COMMAND_MOST
+                                              or mcp_double_bytes(answer) > COMMAND_MOST):
+        answer.update(receipt=None, receipt_omitted=True)       # never, by the receipt's own cuts; the bound holds
+    return 200, answer, headers
+
+
+def command_receipt(route, stored, db, request_id, texts):
+    """The bounded receipt of a committed owner command on one of the four receipt routes (SPEC-V34 3.A2.3: the
+    projection of compact_receipt=1, `replayed` true), from its stored result after scrub(), a pre-upgrade one too: at
+    most 8 KiB on the hub's wire for any X-Fleet-Client of 128 characters. A digest is of the text after scrub(); a
+    preview is cut after clean_hidden's strip (texts). A cut text says so (`*_truncated`), as a sample of a longer
+    list does."""
+    receipt = {"ok": True, "db": db, "request_id": request_id, "client": texts.short(stored.get("client"), 1536),
+               "replayed": True}
+    if route.startswith("triggers/"):
+        t = stored.get("trigger") if isinstance(stored.get("trigger"), dict) else {}
+        last = t.get("last_run")
+        reason = texts.show(t.get("paused_reason"))
+        paused = receipt_preview(reason, RECEIPT_PAUSED_REASON)
+        trigger = {"id": wire_scalar(t.get("id")), "agent": texts.short(t.get("agent")),
+                   "state": texts.short(t.get("state")), "revision": wire_scalar(t.get("revision")),
+                   "paused_by": texts.short(t.get("paused_by")), "paused_reason": paused,
+                   "next_due": wire_scalar(t.get("next_due")), "failures": wire_scalar(t.get("failures")),
+                   "updated": wire_scalar(t.get("updated")),
+                   "last_run_id": wire_scalar(last.get("id")) if isinstance(last, dict) else
+                   wire_scalar(t.get("last_run_id"))}
+        if paused != reason:
+            trigger["paused_reason_truncated"] = True
+        run = stored.get("run")
+        receipt.update(trigger=trigger, run=receipt_run(run, texts) if isinstance(run, dict) else None)
+    elif route.startswith("responsibilities/"):
+        duty = stored.get("responsibility")
+        summary = stored.get("responsibility_summary")      # a clamped record keeps this in place of the duty
+        view = duty if isinstance(duty, dict) else summary if isinstance(summary, dict) else {}
+        cases = stored.get("open_cases") if isinstance(stored.get("open_cases"), list) else []
+        count = stored.get("open_cases_count")
+        count = count if type(count) is int and count >= 0 else len(cases)
+        watch = view.get("watch")
+        receipt.update(responsibility={
+            "id": wire_scalar(view.get("id")), "agent": texts.short(view.get("agent")),
+            "title": texts.short(view.get("title"), DUTY_NAME_MAX * 12), "state": texts.short(view.get("state")),
+            "revision": wire_scalar(view.get("revision")),
+            "open_cases": wire_scalar(view.get("open_cases")) if not isinstance(view.get("open_cases"), list)
+            else len(view["open_cases"]),
+            "watch_count": len(watch) if isinstance(watch, list) else wire_scalar(view.get("watch_count")),
+            "updated": wire_scalar(view.get("updated"))},
+            open_cases_count=count, open_cases_sample=[wire_scalar(c) for c in cases[:RECEIPT_SAMPLE]],
+            open_cases_truncated=count > RECEIPT_SAMPLE)
+    elif route.startswith("goals/"):
+        g = stored.get("goal") if isinstance(stored.get("goal"), dict) else {}
+        receipt["goal"] = {"id": wire_scalar(g.get("id")), "state": texts.short(g.get("state")),
+                           "paused_by": texts.short(g.get("paused_by")), "revision": wire_scalar(g.get("revision")),
+                           "updated": wire_scalar(g.get("updated"))}
+        for key in RECEIPT_GOAL_LISTS:
+            if key not in stored and f"{key}_count" not in stored:
+                continue
+            ids = stored.get(key) if isinstance(stored.get(key), list) else []
+            count = stored.get(f"{key}_count")
+            count = count if type(count) is int and count >= 0 else len(ids)
+            receipt.update({f"{key}_count": count, f"{key}_sample": [wire_scalar(i) for i in ids[:RECEIPT_SAMPLE]],
+                            f"{key}_truncated": count > RECEIPT_SAMPLE})
+    else:                                                   # needs/<id>/talk
+        talk = stored.get("talk") if isinstance(stored.get("talk"), list) else []
+        entry = next((e for e in reversed(talk) if isinstance(e, dict) and e.get("who") == "owner"), {})
+        text = entry.get("text") if isinstance(entry.get("text"), str) else ""
+        chars, digest, count = stored.get("text_chars"), stored.get("text_sha256"), stored.get("talk_count")
+        receipt.update(need=wire_scalar(stored.get("need")), entry={
+            "id": wire_scalar(stored.get("entry_id")) if not isinstance(stored.get("entry_id"), str) else None,
+            "who": texts.short(entry.get("who")), "ts": wire_scalar(entry.get("ts")),
+            "hand": texts.short(entry.get("hand")), "runtime": texts.short(entry.get("runtime")),
+            "text_chars": chars if type(chars) is int and chars >= 0 else len(text),
+            "text_sha256": digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) else
+            receipt_text_digest(text)},
+            talk_count=count if type(count) is int and count >= 0 else len(talk))
+    return receipt
+
+
+def receipt_run(run, texts):
+    """The run of a trigger_state receipt (SPEC-V34 3.A2.3): its scalars, and its `reason` whole only while it is at
+    most 1,500 bytes as the hub's wire writes it, else a preview of at most 1,500 bytes with its length in characters,
+    the SHA-256 of the text after scrub() and `reason_truncated`, as a clamped stored run already keeps them."""
+    view = {"id": wire_scalar(run.get("id")), "revision": wire_scalar(run.get("revision")),
+            "state": texts.short(run.get("state")), "manual": wire_scalar(run.get("manual")),
+            "check_now": wire_scalar(run.get("check_now")), "task": wire_scalar(run.get("task")),
+            "created": wire_scalar(run.get("created")), "finished": wire_scalar(run.get("finished"))}
+    reason = run.get("reason")
+    if run.get("reason_truncated") is True:
+        digest = run.get("reason_sha256")
+        view.update(reason_preview=receipt_preview(texts.show(run.get("reason_preview")), RECEIPT_PREVIEW),
+                    reason_chars=wire_scalar(run.get("reason_chars")),
+                    reason_sha256=digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                    else None, reason_truncated=True)
+        return view
+    reason = reason if isinstance(reason, str) else None
+    shown = texts.show(reason)
+    preview = receipt_preview(shown, RECEIPT_PREVIEW)
+    if preview == shown:
+        view["reason"] = shown
+    else:
+        view.update(reason_preview=preview, reason_chars=len(reason), reason_sha256=receipt_text_digest(reason),
+                    reason_truncated=True)
+    return view
+
+
+# ---- GET /ui/briefing (SPEC-V34 3.A3.1)
+
+BRIEFING_RAW = 16384            # bytes of the answer on the hub's wire
+BRIEFING_DOUBLE = 22528         # and inside an MCP text block: its MCP line stays within MCP_SOFT_LINE_BYTES (24 KiB)
+BRIEFING_HEADER = 1000          # the head's share of BRIEFING_RAW, without ui_features
+BRIEFING_FEATURES = 12000       # the head with the complete ui_features at most, by both measures, or none of them
+# The flags: the value that turns each one on, after every value it takes. `applied` names each one that is on.
+BRIEFING_FLAGS = {"clean_hidden": ("0", "1"), "include_features": ("0", "1"), "mcp_pack": ("2",)}
+# The sections in the order of their priority: (key, items at most, bytes on the hub's wire). The double-encoded
+# share of each is 11/8 of it: 22,000 bytes of BRIEFING_DOUBLE for the head and the sections, 16,000 of BRIEFING_RAW.
+BRIEFING_SECTIONS = (("needs_you", 10, 3800), ("health", 10, 1200), ("agents", 25, 2500), ("open_tasks", 12, 2200),
+                     ("duties", 10, 1500), ("goals", 8, 1200), ("reports", 5, 1100), ("servers", 10, 1200),
+                     ("recent_agent_replies", 20, 300))
+# The steps by which an item that does not fit as it is gets smaller, until it fits or is no item at all: (bytes of
+# each text, items of each list), the first one for every item (no preview above 1,500 bytes)
+BRIEFING_STEPS = ((1500, 20), (600, 10), (240, 5), (80, 3), (24, 1), (0, 0))
+# Of each section: the fields of an item that are never cut (its names and kinds), and the field whose cut has a mark
+# of its own in the item (`options_truncated`, a report's `truncated`); every other cut field is in `fields_truncated`
+BRIEFING_WHOLE = {
+    "needs_you": ({"id", "by", "raised", "kind", "task", "has_details", "details_bytes", "has_door_script",
+                   "door_script_bytes", "has_pictures", "has_proposal"}, ("options", "options_truncated")),
+    "health": ({"agent", "kind"}, None),
+    "agents": ({"name", "spelling", "role", "runtime", "active", "reports_to", "last_seen", "alive", "chat_stop"},
+               None),
+    "open_tasks": ({"id", "owner", "requester", "state", "last_activity", "held", "hold_state"}, None),
+    "duties": ({"id", "agent", "state", "open_cases"}, None),
+    "goals": ({"id", "state", "wake_at"}, None),
+    "reports": ({"id", "agent", "created"}, ("preview", "truncated")),
+    "servers": ({"name", "kind", "available", "reading_current"}, None),
+    "recent_agent_replies": (set(), None),
+}
+BRIEFING_WHERE = "the briefing"
+
+
+def briefing_flags(query):
+    """The flags of GET /ui/briefing that `query` turns on, sorted: its `applied`. ValueError for a value that is none
+    of the flag's. A flag at 0 is the same as no flag, and is in no `applied`."""
+    applied = []
+    for name, values in BRIEFING_FLAGS.items():
+        value = query.get(name)
+        if value is None:
+            continue
+        if value not in values:
+            raise ValueError(f"{name} must be {' or '.join(values)}")
+        if value == values[-1]:
+            applied.append(name)
+    return sorted(applied)
+
+
+def briefing_read(query, app=None):
+    """GET /ui/briefing after ui_allowed (SPEC-V34 3.A3.1): (status, answer, headers). Compact fleet_overview in one
+    call, for every caller at most BRIEFING_RAW bytes on the hub's wire and BRIEFING_DOUBLE inside an MCP text block.
+
+    An absent `db` is "I have not read one yet", the call that learns it (api/owner_routes.py: generation lenient); a
+    wrong one is 409. Its rows, its token (with `boot`, its first part), its time, `db` and its features are of one
+    state_moment(). health and servers are read as their own routes read them, under LOCK, just before it: each of
+    them writes as it reads (servers_view settles the jobs of a silent server), and the moment's read connection takes
+    no write (query_only); a restore between the two is 409.
+
+    clean_hidden=1 adds `_mcp_meta` and strips the hidden characters of each text that it shows; include_features=1
+    adds the complete `ui_features`, or `features_omitted` with the route that has them; mcp_pack=2 gives `open_tasks`
+    its continuation, the page tasks, on a hub with owner_mcp_queries. Each flag works alone, and `applied` names
+    every one that is on (briefing_flags). Every section is packed in the order of BRIEFING_SECTIONS (briefing_pack)."""
+    headers = {"Cache-Control": "no-store"}
+    generation = kv_get("db_id")
+    if query.get("db") not in (None, generation):
+        return 409, refusal_words.answer("hub_changed"), headers
+    try:
+        applied = briefing_flags(query)
+    except ValueError as e:
+        return 400, dict(refusal_body(e), db=generation), headers
+    with LOCK:
+        health, servers = health_view(), servers_view()["servers"]
+    with state_moment() as (token, at):
+        if kv_get("db_id") != generation:
+            return 409, refusal_words.answer("hub_changed"), headers
+        offered = app_features(pages_for(app))
+        found = briefing_rows(at)
+    team, header = found.pop("team"), found.pop("header")
+    hub_entry = team.get("hub")
+    header.update(db=generation, boot=token.split(".", 1)[0], time=at, token=token, feature_count=len(offered),
+                  applied=applied, hub=hub_entry.get("machine") if isinstance(hub_entry, dict) else None)
+    found["health"] = {"warnings": {"count": len(health["warnings"]), "more": False,
+                                    "items": health["warnings"][:BRIEFING_SECTIONS[1][1]]},
+                       "backup": health.get("backup"), "hub": {"db_bytes": (health.get("hub") or {}).get("db_bytes")}}
+    found["servers"] = {"count": len(servers), "more": False, "continuation": "servers",
+                        "items": [{"name": s["name"], "kind": s["kind"], "available": s["available"], "why": s["why"],
+                                   "agents": s["agents"], "reading_current": (s.get("reading") or {}).get("current"),
+                                   "load": s.get("load")} for s in servers[:BRIEFING_SECTIONS[7][1]]]}
+    if "mcp_pack" in applied and "owner_mcp_queries" in offered:
+        found["open_tasks"]["continuation"] = "tasks"
+    # step 1: scrub() first, on every value whole; its logins read once, after the moment, as GET /ui/state reads them
+    whole = {"header": header, "features": offered, "sections": found}
+    logins = secret_key()
+    with logins_held(logins):
+        shown = scrub(whole)
+    return 200, briefing_pack(shown["header"], shown["features"], shown["sections"], applied,
+                              masked=shown != whole), headers
+
+
+def briefing_rows(at):
+    """The rows of GET /ui/briefing that its moment reads (state_moment), as whole values for scrub(): the head's own
+    values, and each section with its counts and its first items, newest first where the order is time's."""
+    t0, team, ended = at, team_read(), ",".join(f"'{s}'" for s in TERMINAL)
+    checked = kv_get("releases_checked")
+    reported = {r["agent"]: r["reported"] for r in q("SELECT agent, reported FROM machine_status")}
+    stale = {config.get("machine") or name for name, config in agents().items()
+             if not unplaced(name) and (name not in reported or t0 - reported[name] > MACHINE_STALE)}
+    header = {"manager_warning": manager_warning(),
+              "finished_tasks": q1(f"SELECT COUNT(*) n FROM tasks WHERE state IN ({ended})")["n"],
+              "releases": {"revision": kit_revision(), "automatic": releases_automatic(),
+                           "last_check": {"at": float(checked) if checked else None,
+                                          "says": kv_get("releases_said") or None,
+                                          "status": int(kv_get("releases_status") or 0) or None},
+                           "stale_machines_count": len(stale)}}
+    # needs_you: the open items that the owner did not set aside (need_later), newest first; each one's details and
+    # door script by their size only, which page need gives whole
+    rows = q("SELECT * FROM needs WHERE answer IS NULL ORDER BY id DESC")
+    later = [r for r in rows if r["later_until"] is not None and float(r["later_until"]) > now()]
+    waiting = [r for r in rows if not (r["later_until"] is not None and float(r["later_until"]) > now())]
+    first = waiting[:BRIEFING_SECTIONS[0][1]]
+    reads = need_reads() if first else None
+    needs = []
+    for r in first:
+        view = need_view(r, reads)
+        needs.append({"id": view["id"], "by": view["by"], "raised": view["raised"], "kind": view.get("kind"),
+                      "title": view["title"], "why": view["why"], "recommended": view.get("recommended"),
+                      "options": view["options"], "details": view.get("details"),
+                      "door_script": view.get("door_script"),
+                      "has_pictures": any(view.get("pictures") or []),
+                      "has_proposal": view.get("proposal") is not None,
+                      "task": view.get("task")})
+    # agents: the roster in its order, each as GET /ui/state shows it (agent_view), Stop's message where there is one
+    names = list(agents().items())
+    agent_read = agent_reads() if names else None
+    shown = []
+    for name, config in names[:BRIEFING_SECTIONS[2][1]]:
+        view = agent_view(name, config, agent_read)
+        shown.append({k: view.get(k) for k in ("name", "spelling", "role", "runtime", "active", "reports_to",
+                                                 "last_seen", "alive", "limit", "chat_stop")
+                      if k not in ("spelling", "chat_stop") or view.get(k)})
+    # open_tasks: the newest open tasks, each with its open hold's state
+    count = q1(f"SELECT COUNT(*) n FROM tasks WHERE state NOT IN ({ended})")["n"]
+    held = q1(f"SELECT COUNT(DISTINCT h.task) n FROM holds h JOIN tasks t ON t.id=h.task WHERE h.released IS NULL "
+              f"AND t.state NOT IN ({ended})")["n"]
+    tasks = q(f"SELECT * FROM tasks WHERE state NOT IN ({ended}) ORDER BY id DESC LIMIT ?", (BRIEFING_SECTIONS[3][1],))
+    holds = {}
+    if tasks:
+        for h in q(f"SELECT task, state FROM holds WHERE released IS NULL AND task IN ({','.join('?' * len(tasks))}) "
+                   f"ORDER BY id", [t["id"] for t in tasks]):
+            holds[h["task"]] = h["state"]       # the newest open hold of each
+    open_tasks = {"count": count, "held_count": held, "more": False,
+                  "items": [{"id": t["id"], "title": owner_task_title(t), "owner": t["owner"],
+                             "requester": t["requester"], "state": t["state"], "waiting_on": t["waiting_on"],
+                             "last_activity": t["last_activity"], "held": t["id"] in holds,
+                             "hold_state": holds.get(t["id"])} for t in tasks]}
+    # duties: the active and paused ones, those with an open case or a marker first
+    opened = {r["responsibility"]: r["n"] for r in q("SELECT responsibility, COUNT(*) n FROM duty_cases WHERE "
+                                                     "state='open' GROUP BY responsibility")}
+    duty_rows = q("SELECT id, agent, text, state, marker_kind, marker_since, marker_detail FROM responsibilities "
+                  "WHERE state IN ('active','paused') ORDER BY id")
+    marked = lambda r: opened.get(r["id"], 0) > 0 or bool(r["marker_kind"])
+    duties = {"active_count": sum(1 for r in duty_rows if r["state"] == "active"),
+              "paused_count": sum(1 for r in duty_rows if r["state"] == "paused"), "more": False,
+              "continuation": "responsibilities",
+              "items": [{"id": r["id"], "title": duty_name(r["text"]), "agent": r["agent"], "state": r["state"],
+                         "open_cases": opened.get(r["id"], 0), "marker": briefing_marker(r)}
+                        for r in sorted(duty_rows, key=lambda r: (not marked(r), r["id"]))[:BRIEFING_SECTIONS[4][1]]]}
+    # goals: the ones the fleet works on (GOAL_OPEN), the active first
+    goal_rows = q("SELECT * FROM goals ORDER BY id")
+    working = sorted((g for g in goal_rows if g["state"] in GOAL_OPEN), key=lambda g: (g["state"] != "active", g["id"]))
+    goals = {"active_count": len(working), "ended_count": len(goal_rows) - len(working), "more": False,
+             "items": [{"id": g["id"], "title": g["title"], "state": g["state"], "next_step": live_next_step(g),
+                        "wake_at": g["wake_at"], "marker": briefing_marker(g)}
+                       for g in working[:BRIEFING_SECTIONS[5][1]]]}
+    # reports: the newest, each by a preview of its words
+    reports = {"count": row_counts()["reports"], "more": False,
+               "items": [{"id": r["id"], "agent": r["agent"], "created": r["created"], "preview": r["text"]}
+                         for r in q("SELECT id, agent, created, text FROM owner_reports ORDER BY id DESC LIMIT ?",
+                                    (BRIEFING_SECTIONS[6][1],))]}
+    # recent_agent_replies: the agents whose newest item of their chat with the owner is theirs, the newest first.
+    # Not "unread": the hub knows no read of the owner's here
+    said = {r["recipient"]: r["at"] for r in q("SELECT recipient, MAX(created) at FROM ui_requests WHERE "
+                                               "kind='message' GROUP BY recipient")}
+    replied = {r["agent"]: r["at"] for r in q("SELECT agent, MAX(created) at FROM owner_reports GROUP BY agent")}
+    last = sorted((at_, n) for n, at_ in replied.items() if n in agents() and owner_chat(agents()[n], n)
+                  and (said.get(n) is None or at_ > said[n]))
+    names_replied = [n for _, n in reversed(last)]
+    return {"team": team, "header": header,
+            "needs_you": {"open_count": len(waiting), "deferred_count": len(later), "more": False,
+                          "continuation": "needs", "items": needs},
+            "agents": {"count": len(names), "more": False, "continuation": "team_lines", "items": shown},
+            "open_tasks": open_tasks, "duties": duties, "goals": goals, "reports": reports,
+            "recent_agent_replies": {"count": len(names_replied), "more": False,
+                                     "items": names_replied[:BRIEFING_SECTIONS[8][1]]}}
+
+
+def briefing_marker(r):
+    """The marker of a duty's or a goal's row, as their views give it, or None."""
+    return {"kind": r["marker_kind"], "since": r["marker_since"], "detail": r["marker_detail"]} \
+        if r["marker_kind"] else None
+
+
+def briefing_item(section, item):
+    """One item of a section after scrub(), in its shape: a Needs-you item's details and door script by their bytes
+    (after scrub) and whether it has them, and every other value as it is."""
+    if section != "needs_you":
+        return item
+    out = dict(item)
+    for key, has, size in (("details", "has_details", "details_bytes"),
+                           ("door_script", "has_door_script", "door_script_bytes")):
+        text = out.pop(key)
+        out[has], out[size] = bool(text), len(text.encode("utf-8", "surrogatepass")) if isinstance(text, str) else 0
+    return out
+
+
+def briefing_cut(value, text_most, list_most):
+    """(value with each text cut to text_most bytes by char_cost and each list to its first list_most items, at every
+    depth, True when anything was cut)."""
+    if isinstance(value, str):
+        return text_cut(value, text_most)
+    if isinstance(value, list):
+        parts = [briefing_cut(v, text_most, list_most) for v in value[:list_most]]
+        return [v for v, _ in parts], len(value) > list_most or any(c for _, c in parts)
+    if isinstance(value, dict):
+        parts = {k: briefing_cut(v, text_most, list_most) for k, v in value.items()}
+        return {k: v for k, (v, _) in parts.items()}, any(c for _, c in parts.values())
+    return value, False
+
+
+def briefing_step(section, item, text_most, list_most):
+    """`item` of `section` at one of BRIEFING_STEPS: each field outside the section's whole ones cut, and the cut
+    fields marked (BRIEFING_WHOLE)."""
+    if not isinstance(item, dict):
+        return briefing_cut(item, text_most, list_most)[0]
+    whole, mark = BRIEFING_WHOLE[section]
+    out, cut = {}, []
+    for key, value in item.items():
+        if key in whole:
+            out[key] = value
+            continue
+        out[key], changed = briefing_cut(value, text_most, list_most)
+        if changed:
+            cut.append(key)
+    if mark is not None:
+        out[mark[1]] = mark[0] in cut
+        cut = [key for key in cut if key != mark[0]]
+    if cut:
+        out["fields_truncated"] = cut
+    return out
+
+
+def briefing_pack(header, features, sections, applied, masked=False):
+    """GET /ui/briefing's answer from its values after scrub(): the head (with `ui_features` whole, when
+    include_features=1 and they fit BRIEFING_FEATURES), then each section in the order of BRIEFING_SECTIONS, item by
+    item, each at the first of BRIEFING_STEPS at which it fits both its section's share and what the answer has left.
+    A section stops at the first item that fits at no step, and its `more` says that items are left; one whose frame
+    alone does not fit is left out and named in `omitted_sections`. With clean_hidden=1, each item that it shows is
+    stripped of its hidden characters first, and `_mcp_meta` counts them."""
+    clean = "clean_hidden" in applied
+    removed, withheld = 0, False
+    if clean:
+        header, removed, withheld = hidden_walk(header, BRIEFING_WHERE)
+    # the head's texts that the hub does not make itself, each cut, so that the head stays within its share
+    # (BRIEFING_HEADER) whatever its machine's name, its manager's warning or its release channel say
+    header = dict(header, hub=text_cut(header["hub"], 128)[0] if isinstance(header["hub"], str) else None,
+                  manager_warning=briefing_cut(header["manager_warning"], 160, 4)[0])
+    releases = header["releases"]
+    releases["revision"] = briefing_cut(releases["revision"], 64, 1)[0]
+    releases["last_check"] = briefing_cut(releases["last_check"], 160, 4)[0]
+    answer = dict(header)
+    # the room of two keys that are known only at the end, each with the most that it can say: the counts of
+    # _mcp_meta, and the names of the sections that did not fit
+    answer["omitted_sections"] = [name for name, _, _ in BRIEFING_SECTIONS]
+    if clean:
+        answer["_mcp_meta"] = mcp_meta(CHANGE["boot"], 2 ** 63 - 1, True, True)
+    if "include_features" in applied:
+        trial = dict(answer, ui_features=features)
+        if wire_bytes(trial) <= BRIEFING_FEATURES and mcp_double_bytes(trial) <= BRIEFING_FEATURES:
+            answer["ui_features"] = features
+        else:
+            answer.update(features_omitted=True, features_route="/ui/state?head=1")
+    left_raw, left_double = BRIEFING_RAW - wire_bytes(answer), BRIEFING_DOUBLE - mcp_double_bytes(answer)
+    # Each section's frame first: its counts, `more` and `continuation` with no item. The room of the frames of the
+    # sections after one is kept from it, so that a section late in the order still says how many it has and that
+    # more are left when the ones before it (or ui_features) took the rest.
+    candidates, frames = {}, {}
+    for name, _, _ in BRIEFING_SECTIONS:
+        section = sections[name]
+        holder = section["warnings"] if name == "health" else section
+        candidates[name] = holder["items"]
+        holder["items"], holder["more"] = [], False
+        frames[name] = (wire_bytes({name: section}), mcp_double_bytes({name: section}))
+    omitted = []
+    for at, (name, most, share) in enumerate(BRIEFING_SECTIONS):
+        section = sections[name]
+        holder = section["warnings"] if name == "health" else section
+        items, total = candidates[name], holder["count"] if "count" in holder else len(candidates[name])
+        if name == "needs_you":
+            total = section["open_count"]
+        elif name == "goals":
+            total = section["active_count"]
+        elif name == "duties":
+            total = section["active_count"] + section["paused_count"]
+        later = [frames[n] for n, _, _ in BRIEFING_SECTIONS[at + 1:] if n not in omitted]
+        room_raw = min(share, left_raw - sum(raw for raw, _ in later))
+        room_double = min(share * 11 // 8, left_double - sum(double for _, double in later))
+        framed = {name: section}
+        if frames[name][0] > room_raw or frames[name][1] > room_double:
+            omitted.append(name)
+            continue
+        for item in items[:most]:
+            item = briefing_item(name, item)        # the sizes of the texts that it leaves out, as scrub() left them
+            item, n, failed = hidden_walk(item, BRIEFING_WHERE) if clean else (item, 0, False)
+            for text_most, list_most in BRIEFING_STEPS:
+                holder["items"].append(briefing_step(name, item, text_most, list_most))
+                if wire_bytes(framed) <= room_raw and mcp_double_bytes(framed) <= room_double:
+                    break
+                holder["items"].pop()
+            else:
+                break
+            removed, withheld = removed + n, withheld or failed
+        holder["more"] = total > len(holder["items"])
+        left_raw, left_double = left_raw - wire_bytes(framed), left_double - mcp_double_bytes(framed)
+        answer[name] = section
+    if omitted:
+        answer["omitted_sections"] = omitted
+    else:
+        del answer["omitted_sections"]
+    if clean:
+        answer["_mcp_meta"] = mcp_meta(CHANGE["boot"], removed, withheld, masked)
+    return answer
+
+
 # ---------------------------------------------------------------- the phone's functions
 #
 # The bodies of the phone's routes (owner feature mobile), after the route's own checks (ui_allowed, the body's type
@@ -1137,9 +1784,314 @@ def phone_chat(agent, query, app=None):
                        "cursor": items[-1]["ts"] if items else since}), {"Cache-Control": "no-store"}
 
 
+# Release A opt-in mobile reads. Keep the two original reads separate: a phone (and a connected app)
+# can send since, including zero, without opting in to any part of this contract.
+PHONE_PAGE_BYTES = 44000
+PHONE_MAX_ID = 2**63 - 1
+# owner_task_title needs the run and its job name. Do not fetch the full details for a list of heads.
+PHONE_HEAD_COLUMNS = ", ".join((*MOBILE_HEAD, "trigger_id", "source_conversation", "job_name"))
+PHONE_LISTS = {
+    # Each query also serves its single-item read. In particular, never slice an allowed prompt or
+    # expose its private columns, a steer's session or a row that belongs to a different task.
+    "notes": "SELECT * FROM notes r WHERE r.task=?",
+    "holds": "SELECT * FROM holds r WHERE r.task=?",
+    "outcomes": "SELECT * FROM outcomes r WHERE r.task=?",
+    "permissions": ("SELECT id,tool,input,created,decision,reason FROM prompts r WHERE r.task=? "
+                    "AND (decision IS NULL OR decision='deny')"),
+    "steers": "SELECT r.*, e.read_at FROM steers r JOIN events e ON e.id=r.event_id WHERE r.task=?",
+    "subtasks": f"SELECT {PHONE_HEAD_COLUMNS} FROM tasks r WHERE r.parent=?",
+}
+PHONE_AFTER = {"notes": "since", **{k: k + "_after" for k in PHONE_LISTS if k != "notes"}}
+PHONE_FIELDS = {"task_field", "parent_field", "field_sha256", "field_offset", "field_limit_chars"}
+PHONE_ITEMS = {"item_collection", "item_id", "item_sha256", "char_offset", "char_limit"}
+PHONE_PAGING = {"include_task", *PHONE_AFTER.values(), *(k + "_limit" for k in PHONE_LISTS)}
+PHONE_TASK_PARAMS = PHONE_FIELDS | PHONE_ITEMS | PHONE_PAGING | {"clean_hidden"}
+
+
+def phone_task_paged(query):
+    return query.get("clean_hidden", "0") != "0" or bool(query.keys() & (PHONE_TASK_PARAMS - {"since", "clean_hidden"}))
+
+
+def phone_number(value, name, low=0, high=PHONE_MAX_ID):
+    """Validate before binding to SQLite. int alone also accepts signs, spaces and underscores."""
+    if not re.fullmatch("[0-9]{1,19}", str(value)) or not low <= int(value) <= high:
+        raise ValueError(f"{name} must be an integer from {low} to {high}")
+    return int(value)
+
+
+def phone_flag(query, name, default="0"):
+    value = query.get(name, default)
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1")
+    return value == "1"
+
+
+def phone_json(value):
+    text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if not text.isascii():
+        text = hidden.SURROGATES.sub("\ufffd", text)
+    return text.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def phone_bytes(value):
+    """Compact UTF-8 JSON inside a JSON string, including the second set of escapes."""
+    return len(phone_json(phone_json(value)).encode())
+
+
+def phone_display(value, meta):
+    """Mask a complete public value before any hidden character check, digest, preview or slice."""
+    shown = scrub(value)
+    if meta is None:
+        return shown
+    if shown != value:
+        meta["masked"] = True
+
+    def clean(item):
+        if isinstance(item, dict):
+            return {k: clean(v) for k, v in item.items()}
+        if isinstance(item, list):
+            return [clean(v) for v in item]
+        if not isinstance(item, str):
+            return item
+        text, removed, _, failure = hidden_counted(item, "a mobile task")
+        if failure:
+            meta["hidden_withheld"] = True
+            return hidden.WITHHELD
+        if removed:
+            meta["hidden_removed"] = meta.get("hidden_removed", 0) + removed
+        return text
+
+    return clean(shown)
+
+
+def phone_prefix(text, fits):
+    """Longest code-point prefix that fits after serialization. The caller budgets the empty string."""
+    low, high = 0, len(text)
+    if fits(text):
+        return text
+    while low < high:
+        mid = (low + high + 1) // 2
+        if fits(text[:mid]):
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low]
+
+
+def phone_short_head(row):
+    """The full text of each shortened head is available through the task's own id."""
+    short = dict(row, fields_truncated=[])
+    for key, value in row.items():
+        if isinstance(value, str) and phone_bytes(value) > 1500:
+            short[key] = phone_prefix(value[:1500], lambda s: phone_bytes(s) <= 1500)
+            short["fields_truncated"].append(key)
+    return short
+
+
+def phone_task_fields(task, parent):
+    """Budget both rows and both omission lists together. Every string competes by its actual wire size."""
+    header = dict(task=task, parent_task=parent, omitted_task_fields=[], omitted_parent_fields=[])
+    fields = [(phone_bytes(v), part, key)
+              for part in ("task", "parent_task") for key, v in (header[part] or {}).items() if isinstance(v, str)]
+    for size, part, key in sorted(fields, reverse=True):
+        if size <= 24000 and phone_bytes(header) <= 24000:
+            break
+        value = header[part].pop(key)
+        omissions = "omitted_task_fields" if part == "task" else "omitted_parent_fields"
+        header[omissions].append(dict(field=key, field_encoding="string", chars=len(value),
+                                      field_sha256=hashlib.sha256(value.encode()).hexdigest()))
+    return header
+
+
+def phone_item_text(name, row):
+    """Keep the other public fields beside a single long text. For multiple large values (including
+    attachments), slice the complete public row as one canonical JSON string. This choice must not
+    depend on how much space the previous items left on the page."""
+    keys = {"notes": ("text",), "holds": ("note", "detail"), "outcomes": ("note", "title"),
+            "permissions": ("input", "reason"), "steers": ("text",)}[name]
+    key = max((k for k in keys if isinstance(row[k], str)), key=lambda k: phone_bytes(row[k]), default=None)
+    info = {k: v for k, v in row.items() if k != key}
+    if key and phone_bytes(info) <= 14000:  # reserve 1,500 bytes for the preview and 500 for the digest and labels
+        return row[key], dict(info, text_field=key, item_encoding="string")
+    # Keep the identity, times, attempt and other small scalar metadata beside a composite item's preview.
+    info = {k: v for k, v in info.items() if v is None or isinstance(v, (int, float))
+            or (isinstance(v, str) and k not in keys and phone_bytes(v) <= 256)}
+    return json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")), dict(info, item_encoding="canonical_json")
+
+
+def phone_packed_item(name, row, budget):
+    """None leaves this item first in line on the next page. Never advance past an item that did not fit."""
+    budget = min(16000, budget)
+    if phone_bytes(row) <= budget:
+        return row
+    if name == "subtasks":
+        head = phone_short_head(row)
+        return head if phone_bytes(head) <= budget else None
+    text, info = phone_item_text(name, row)
+    info.update(text_truncated=True, text_chars=len(text), item_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                text_preview="")
+    room = budget - phone_bytes(info)
+    if room < 0:
+        return None
+    # Replacing the empty string costs only the escaped content of the preview.
+    cap = min(1500, room + phone_bytes(""))
+    info["text_preview"] = phone_prefix(text[:1500], lambda s: phone_bytes(s) <= cap)
+    return info
+
+
+def phone_task_slice(query):
+    """Validate mutually exclusive field and item reads before loading any rows."""
+    fields, items = query.keys() & PHONE_FIELDS, query.keys() & PHONE_ITEMS
+    if not fields and not items:
+        return None
+    if (fields and items) or query.keys() & PHONE_PAGING:
+        raise ValueError("Request one task field, one item or one page.")
+    if fields:
+        if len(fields & {"task_field", "parent_field"}) != 1 or not query.get("field_sha256"):
+            raise ValueError("Give task_field or parent_field and field_sha256.")
+        return ("field_offset", phone_number(query.get("field_offset", 0), "field_offset"),
+                phone_number(query.get("field_limit_chars", 8000), "field_limit_chars", 1, 8000))
+    name = query.get("item_collection")
+    if name not in PHONE_LISTS or name == "subtasks" or not query.get("item_sha256"):
+        raise ValueError("Give an item collection, item_id and item_sha256. Read a subtask by its task id.")
+    phone_number(query.get("item_id"), "item_id", 1)
+    return ("char_offset", phone_number(query.get("char_offset", 0), "char_offset"),
+            phone_number(query.get("char_limit", 8000), "char_limit", 1, 8000))
+
+
+def phone_slice_answer(page, query, part, value):
+    """Offsets count code points in the complete displayed text, never bytes or escaped JSON units."""
+    offset_key, offset, limit = part
+    clean = query.get("clean_hidden") == "1"
+    if offset_key == "field_offset":
+        key = "task_field" if "task_field" in query else "parent_field"
+        field = query[key]
+        if field not in value or field == "limit" or (value[field] is not None and not isinstance(value[field], str)):
+            return 400, {"error": "Select a text field of the task."}, None
+        text = phone_display(value[field], page["_mcp_meta"] if clean else None)
+        if not isinstance(text, str) or hashlib.sha256(text.encode()).hexdigest() != query["field_sha256"]:
+            return 409, refusal_words.answer("task_changed"), None
+        page.update({key: field}, field_encoding="string", field_sha256=query["field_sha256"])
+    else:
+        name = query["item_collection"]
+        text, info = phone_item_text(name, phone_display(value, page["_mcp_meta"] if clean else None))
+        if hashlib.sha256(text.encode()).hexdigest() != query["item_sha256"]:
+            return 409, refusal_words.answer("item_changed"), None
+        page.update(item_collection=name, item_id=value["id"], item_sha256=query["item_sha256"],
+                    item_encoding=info["item_encoding"])
+
+    def answer(chunk):
+        end = offset + len(chunk)
+        return dict(page, **{offset_key: offset, "next_" + offset_key: end if end < len(text) else None},
+                    total_chars=len(text), chars_returned=len(chunk), more=end < len(text), text=chunk)
+
+    chunk = text[offset:offset+limit]
+    if clean:
+        chunk = phone_prefix(chunk, lambda s: phone_bytes(answer(s)) <= PHONE_PAGE_BYTES)
+    return 200, answer(chunk), {"Cache-Control": "no-store"}
+
+
+def phone_task_rows(task_id, name, after, limit, held, item_id=None):
+    """One bounded query plus one lookahead row, or the exact same public projection by id."""
+    sql = PHONE_LISTS[name]
+    if item_id is not None:
+        rows = q(sql + " AND r.id=?", (task_id, item_id))
+    else:
+        rows = q(sql + " AND r.id>? ORDER BY r.id LIMIT ?", (task_id, after, limit + 1))
+    result = []
+    for r in rows[:limit]:
+        if name == "steers":
+            result.append(steer_view(r))
+        elif name == "subtasks":
+            result.append(dict({k: r[k] for k in MOBILE_HEAD}, title=owner_task_title(r),
+                               limit=held_task_limit(r, held, task=False)))
+        else:
+            result.append(dict(r))
+    return result, len(rows) > limit
+
+
+def phone_task_lists(page, rows, after, clean):
+    """Start with every header and cursor. Trial metadata belongs only to a row that actually fits."""
+    for name, (items, more) in rows.items():
+        page[name] = []
+        page[name + "_more"] = bool(items) or more
+        page["cursor" if name == "notes" else name + "_next"] = after[name]
+    for name, (items, more) in rows.items():
+        cursor = "cursor" if name == "notes" else name + "_next"
+        for i, raw in enumerate(items):
+            trial = dict(page, _mcp_meta=page["_mcp_meta"].copy())
+            trial[cursor] = raw["id"]
+            trial[name + "_more"] = i + 1 < len(items) or more
+            row = phone_display(raw, trial["_mcp_meta"] if clean else None)
+            if clean:
+                # The outer JSON string quotes are already present. Charge a comma after the first row.
+                budget = PHONE_PAGE_BYTES - phone_bytes(trial) + 2 - bool(page[name])
+                row = phone_packed_item(name, row, budget)
+                if row is None:
+                    return page
+            trial[name].append(row)
+            page = trial
+    return page
+
+
+def phone_task_page(task_id, query):
+    """Release A task detail. The generation and all six ordered lists come from one locked read."""
+    try:
+        task_id = phone_number(task_id, "task id", 1)
+        part = phone_task_slice(query)
+        clean = phone_flag(query, "clean_hidden")
+        include = phone_flag(query, "include_task", "1")
+        after = {name: phone_number(query.get(k, 0), k) for name, k in PHONE_AFTER.items()}
+        limits = {name: phone_number(query.get(name + "_limit", 30 if name == "notes" else 20),
+                                     name + "_limit", 0, 100 if name == "notes" else 50) for name in PHONE_LISTS}
+    except ValueError as e:
+        return 400, refusal_body(e), None
+    with LOCK:
+        generation = kv_get("db_id")
+        if ("db" in query or part or query.keys() & set(PHONE_AFTER.values())) and query.get("db") != generation:
+            return 409, refusal_words.answer("hub_changed"), None
+        columns = "*" if "task_field" in query or (include and not part) else "id, parent"
+        task = q1(f"SELECT {columns} FROM tasks WHERE id=?", (task_id,))
+        if not task:
+            return 404, refusal_words.answer("no_such_task"), None
+        held = limit_reads(q)[0] if not part else {}
+
+        def detail(row):
+            return dict(row, limit=held_task_limit(row, held, task=False), title=owner_task_title(row)) if row else None
+
+        if "item_id" in query:
+            items, _ = phone_task_rows(task_id, query["item_collection"], 0, 1, held, int(query["item_id"]))
+            if not items:
+                return 404, {"error": "No such item for this task."}, None
+            value = items[0]
+        else:
+            parent = None
+            if task["parent"] and ("parent_field" in query or (include and not part)):
+                parent = q1("SELECT * FROM tasks WHERE id=?", (task["parent"],))
+            if part:
+                value = detail(parent if "parent_field" in query else task)
+                if value is None:
+                    return 404, refusal_words.answer("no_such_task"), None
+            else:
+                header = (detail(task), detail(parent)) if include else None
+                rows = {k: phone_task_rows(task_id, k, after[k], limits[k], held) for k in PHONE_LISTS}
+    page = dict(db=generation, applied=sorted(query.keys() & PHONE_TASK_PARAMS),
+                _mcp_meta={"boot": CHANGE["boot"]} if clean else {})
+    if part:
+        return phone_slice_answer(dict(page, id=task_id), query, part, value)
+    with logins_held(secret_key()):
+        if header:
+            task, parent = phone_display(list(header), page["_mcp_meta"] if clean else None)
+            page.update(phone_task_fields(task, parent) if clean else dict(task=task, parent_task=parent))
+        page = phone_task_lists(page, rows, after, clean)
+    return 200, page, {"Cache-Control": "no-store"}
+
+
 def phone_task(task_id, query):
     """GET /ui/mobile/task/<id> after ui_allowed: one task in full, with its notes after the cursor, its holds and its
     outcomes."""
+    if phone_task_paged(query):
+        return phone_task_page(task_id, query)
     generation = kv_get("db_id")
     if query.get("db") not in (None, generation):
         return 409, refusal_words.answer("hub_changed"), None
@@ -1217,17 +2169,19 @@ def phone_knowledge(query, internal=False, reader=None):
 
 
 def command_kept(route, request_id, client, keep, result):
-    """The receipt of an owner command that was carried out, filled into its claim, in one write_tx of its own."""
+    """The receipt of an owner command that was carried out, filled into its claim, in one write_tx of its own: the
+    result, and what the claim keeps of it (keep(result), or the result itself)."""
     result = dict(result, ok=True, request_id=request_id, client=client, replayed=False)
+    kept = keep(result) if keep else result
     with transaction():
-        DB.execute("UPDATE ui_controls SET result=? WHERE request_id=?",
-                   (json.dumps(keep(result) if keep else result), request_id))
+        DB.execute("UPDATE ui_controls SET result=? WHERE request_id=?", (json.dumps(kept), request_id))
         log_row("owner", f"UI {route} {request_id} accepted")
-    return result
+    return result, kept
 
 
 def command_run(route, request_id, client, db, body, act, keep=None, outside=None, kit=False, unlocked=False,
-                hand=None, session=None):
+                hand=None, session=None, receipt=None, compact=False, auto=False,
+                public=None, check_stored_db=False):
     """The receipt logic of one owner command (Handler.ui_command), after its caller checked who calls, the request's
     shape, its request_id (a UUID, lowercase) and its client, and read its body: (status, answer). An exact repeat
     returns the first result; a refused command leaves no record. keep(result): what the hub keeps of a result that
@@ -1236,44 +2190,452 @@ def command_run(route, request_id, client, db, body, act, keep=None, outside=Non
     each part under LOCK runs in the turn of the hub's writes (kit_lock), after any write that runs now. unlocked: True,
     or a function of the body that says it, when the act lets the git work of its commit_kit_file run without LOCK
     (Handler.ui_command says when); it is a kit command too. hand, session: request_hand of the command and its
-    X-Fleet-Session, which its receipt keeps (ui_controls); a caller that gives no hand gets the one of its label."""
+    X-Fleet-Session, which its receipt keeps (ui_controls); a caller that gives no hand gets the one of its label.
+
+    public filters fresh and repeated Stop receipts. check_stored_db rejects a completed Stop claim from an
+    earlier generation even when the caller supplied the current db.
+
+    receipt: the Receipt of one of the four routes of bounded write receipts (SPEC-V34 3.A2.2), whose keep takes the
+    place of `keep`, and whose answers receipt_answer makes: compact (compact_receipt=1) answers with the receipt's
+    bounded projection of the kept record, and auto (base_revision_auto=1, the three routes with a base_revision)
+    replays a command of an AI session whose body differs from its first one only in base_revision, and names the
+    committed base_revision in each 200. A call with neither answers as before, byte for byte."""
     hand = hand or request_hand(client, session=session)
     if secret_hit(json.dumps(body)):
         return 422, refusal_words.answer("login_as_text")
     canonical = json.dumps(body, sort_keys=True)
+    seen = receipt.prepare(body) if receipt and receipt.prepare else {}     # before LOCK (trigger_receipt_prepare)
+    keep = (lambda result: receipt.keep(result, seen)) if receipt else keep
     kit = kit or bool(unlocked)         # an act that may run unlocked writes the hub's files
     unlocked = unlocked(body) if callable(unlocked) else unlocked
     turn = kit_turn if unlocked else kit_lock if kit else lambda: LOCK
+    replay = None
     with turn():
         with LOCK:              # the read of the receipt and its claim are one step, also in an unlocked turn
             if db != kv_get("db_id"):
                 return 409, refusal_words.answer("hub_changed_sending")
             old = q1("SELECT * FROM ui_controls WHERE request_id=?", (request_id,))
             if old:
-                if (old["route"], old["body"], old["client"]) != (route, canonical, client):
+                if (old["route"], old["body"], old["client"]) != (route, canonical, client) and not (
+                        auto and receipt and receipt.revised and receipt_revision_only(old, route, client, hand, body)):
                     return 409, refusal_words.answer("command_reused")
                 if not old["result"]:
                     return 409, refusal_words.answer("command_interrupted")
-                return 200, dict(json.loads(old["result"]), replayed=True)
-            ins("INSERT INTO ui_controls(request_id,route,body,client,created,result,hand,session) "
-                "VALUES(?,?,?,?,?,'',?,?)", (request_id, route, canonical, client, now(), hand, session))
-        if outside is None:
+                stored = json.loads(old["result"])
+                if check_stored_db and stored.get("_claim_db", stored.get("db")) != kv_get("db_id"):
+                    return 409, refusal_words.answer("hub_changed_sending")
+                if receipt is None:
+                    result = dict(stored, replayed=True)
+                    return 200, public(result) if public else result
+                replay = stored, json.loads(old["body"]).get("base_revision")
+            else:
+                ins("INSERT INTO ui_controls(request_id,route,body,client,created,result,hand,session) "
+                    "VALUES(?,?,?,?,?,'',?,?)", (request_id, route, canonical, client, now(), hand, session))
+        if replay is None and outside is None:
             try:
                 with acting(hand):
                     result = act(body)
             except Refusal as e:        # checked before any write of its own, so it leaves no record
                 q("DELETE FROM ui_controls WHERE request_id=?", (request_id,))
                 return e.status, refusal_body(e)
-            result = command_kept(route, request_id, client, keep, result)
+            result, kept = command_kept(route, request_id, client, keep, result)
+    if replay is not None:      # after LOCK: a replay's own reads (receipt.replay) take it for each read
+        return 200, receipt_answer(receipt, replay[0], None, db, compact, auto, replay[1], seen)
     if outside is not None:
         try:
             answer = outside(body)
             with turn(), acting(hand):
-                result = command_kept(route, request_id, client, keep, act(body, answer))
+                result, kept = command_kept(route, request_id, client, keep, act(body, answer))
         except Refusal as e:
             q("DELETE FROM ui_controls WHERE request_id=?", (request_id,))
             return e.status, refusal_body(e)
-    return 200, result
+    if receipt is not None:
+        return 200, receipt_answer(receipt, kept, result, db, compact, auto, body.get("base_revision"), seen)
+    return 200, public(result) if public else result
+
+
+# ---------------------------------------------------------------- bounded write receipts (SPEC-V34 3.A2.2)
+#
+# Four owner commands echo records that have no bound: POST /ui/needs/<id>/talk the card's whole talk (350 entries of
+# 2,000 four-byte characters are 8.4 MB in the hub's ASCII JSON, above the owner tools' 8 MiB answer), POST
+# /ui/triggers/<id>/state the rule's last run with its reason (a check's 138,000 KPIs: 8,418,058 B), POST
+# /ui/responsibilities/<id>/state the duty with every open case, and POST /ui/goals/<id>/state the goal with every part
+# of its plan and the ids of every task that it held or resumed. Their claim in ui_controls kept that whole answer,
+# and a repeat answered it again. So each of the four has a Receipt:
+# - keep: what ui_controls.result keeps. For the three revision routes it is the result itself, unchanged, below
+#   each clamp's threshold, so a repeat of a native app or the shell answers as before, byte for byte; above one, a
+#   bounded record that an older hub's repeat still answers and the apps still decode (Runtime.swift, Duties.swift,
+#   Goals.swift, Triggers.swift). The talk keeps the owner's own entry and the digests that prove the rest.
+# - replay: the answer of a repeat that asks for neither parameter, from the kept record: the talk again from its
+#   rows when its digest proves it whole, a clamped reason again from its run when its digest proves it.
+# - compact: the bounded answer of compact_receipt=1 (the owner tools' MCP adapters only), first run and repeat alike,
+#   from the kept record, also from a record that a hub before these receipts kept.
+# - revised: the route takes base_revision_auto=1 (receipt_revision_only).
+# - prepare(body): what the route reads before LOCK, for keep, replay and compact (their last argument, `seen`).
+# Neither `applied` nor `committed_base_revision` is ever kept: receipt_answer adds them to the answer alone.
+
+Receipt = collections.namedtuple("Receipt", "keep replay compact revised prepare")
+
+RECEIPT_REASON_KEPT = 4000      # bytes, compact double-encoded: a run's reason above it is clamped in ui_controls
+RECEIPT_PREVIEW = 1500          # bytes, ASCII-escaped: a clamped reason's reason_preview, and a compact answer's reason
+RECEIPT_PAUSED_REASON = 1000    # bytes, ASCII-escaped: a compact trigger's paused_reason
+RECEIPT_DUTY_KEPT = 512 * 1024  # bytes of the hub's JSON of a duty_view above which ui_controls keeps its summary
+RECEIPT_GOAL_KEPT = 128 * 1024  # bytes of the hub's JSON of a goal_view above which ui_controls keeps no plan
+RECEIPT_IDS_KEPT = 500          # ids of an action list (open_cases, holds, resumed, still_held) that ui_controls keeps
+RECEIPT_SAMPLE = 20             # ids of such a list in a compact answer
+RECEIPT_REASON_KEYS = ("reason_preview", "reason_chars", "reason_sha256", "reason_truncated")
+RECEIPT_GOAL_LISTS = ("holds", "resumed", "still_held")     # goal_state_change's lists, by action
+
+
+def receipt_flags(query, receipt):
+    """(compact, auto) of the query of a receipt route: compact_receipt=0|1 on each of the four routes, and
+    base_revision_auto=0|1 on the three with a base_revision (another route ignores it, as every route ignores a
+    parameter that it does not take). ValueError for another value."""
+    names = ("compact_receipt", "base_revision_auto") if receipt.revised else ("compact_receipt",)
+    for name in names:
+        if query.get(name, "0") not in ("0", "1"):
+            raise ValueError(f"{name} must be 0 or 1")
+    return query.get("compact_receipt") == "1", receipt.revised and query.get("base_revision_auto") == "1"
+
+
+def receipt_revision_only(old, route, client, hand, body):
+    """True when claim `old` of the same route and client is a command of an AI session (hand tool) as this one is,
+    and its body differs from `body` in base_revision alone (base_revision_auto=1): the owner tools read the revision
+    before each try, so the try after a lost answer reads the one that the first try made. A body of a removed person's
+    command ({"removed": true}, conversations.REMOVED_COMMAND) has no base_revision, and is no such body."""
+    if hand != "tool" or old["hand"] != "tool" or (old["route"], old["client"]) != (route, client):
+        return False
+    try:
+        before = json.loads(old["body"])
+    except ValueError:
+        return False
+    revision = before.get("base_revision") if isinstance(before, dict) else None
+    if isinstance(revision, bool) or not isinstance(revision, int):
+        return False
+    rest = lambda value: json.dumps({k: v for k, v in value.items() if k != "base_revision"}, sort_keys=True)
+    return rest(before) == rest(body)
+
+
+def receipt_answer(receipt, kept, result, db, compact, auto, committed, seen):
+    """The 200 of a receipt route: with compact, the receipt's projection of the kept record; else `result`, the
+    first run's own result, or for a repeat (result None) the receipt's replay of the kept record. With auto, the
+    committed base_revision (the first run's body's) and `applied`, which names each parameter that applied. The
+    answer of a call with neither is the result or the replay itself. seen: what receipt.prepare read."""
+    if compact:
+        answer = receipt.compact(kept, db, result is None, seen)
+    else:
+        answer = receipt.replay(kept, seen) if result is None else result
+    if not (compact or auto):
+        return answer
+    answer = dict(answer)
+    if auto:
+        answer["committed_base_revision"] = committed
+    answer["applied"] = [name for name, on in (("compact_receipt", compact), ("base_revision_auto", auto)) if on]
+    return answer
+
+
+def receipt_head(kept, db, replayed):
+    """The keys that begin each compact receipt: ok, db, request_id, client, replayed."""
+    return {"ok": True, "db": db, "request_id": kept.get("request_id"), "client": kept.get("client"),
+            "replayed": replayed}
+
+
+def receipt_digest(value):
+    """The SHA-256 of a value's canonical JSON (sorted keys, no spaces, ASCII): a talk's talk_sha256."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()) \
+        .hexdigest()
+
+
+def receipt_text_digest(text):
+    """The SHA-256 of a text's UTF-8 bytes."""
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def receipt_double_size(text):
+    """The bytes of a text in the MCP envelope: its compact JSON, encoded again as the JSON string that carries a hub
+    answer. Each character takes 1 to 7 of them, so a text longer than RECEIPT_REASON_KEPT is above it unread."""
+    if len(text) > RECEIPT_REASON_KEPT:
+        return len(text) + 4
+    return mcp_double_bytes(text)
+
+
+def receipt_wire_over(value, most):
+    """True when the hub's own JSON of value (json.dumps, as Handler.json writes an answer: ASCII) is longer than
+    `most` bytes. It is written in pieces that stop there, so a view of many MB is never written whole to be
+    measured."""
+    size = 0
+    for piece in json.JSONEncoder().iterencode(value):
+        size += len(piece)
+        if size > most:
+            return True
+    return False
+
+
+def receipt_preview(text, most):
+    """The longest start of a text whose JSON string, ASCII-escaped with its quotes, takes at most `most` bytes, cut
+    where it cuts no login in two (cut_whole): a later scrub finds a login only whole."""
+    if not isinstance(text, str) or (len(text) + 2 <= most and wire_bytes(text) <= most):
+        return text
+    size, n = 2, 0
+    for ch in text:
+        size += len(json.dumps(ch)) - 2
+        if size > most:
+            break
+        n += 1
+    return cut_whole(text, n)
+
+
+def receipt_clamped_reason(seen):
+    """The four keys that stand for a reason that is not given whole: its scrubbed text's start, length and SHA-256."""
+    return {"reason_preview": receipt_preview(seen, RECEIPT_PREVIEW), "reason_chars": len(seen),
+            "reason_sha256": receipt_text_digest(seen), "reason_truncated": True}
+
+
+def trigger_receipt_prepare(body):
+    """prepare of POST /ui/triggers/<id>/state, before LOCK: the scrubbed text of the reason of the trigger's newest
+    run when it is too long to keep (RECEIPT_REASON_KEPT), by (run id, SHA-256 of the reason), so that neither the
+    keep of the receipt under LOCK nor a repeat's check of a kept reason scrubs it again (trigger_reason_seen). That
+    run is the last_run of a pause, a resume or a delete. A scrub of 8 MB of one run of characters, with 20 logins
+    registered, took 48 seconds (18 December 2026), and every other caller of the hub waits for LOCK."""
+    row = db_read_one("SELECT id, reason FROM trigger_runs WHERE trigger_id=? ORDER BY id DESC LIMIT 1",
+                      (body.get("trigger"),))
+    raw = row["reason"] if row else None
+    if not isinstance(raw, str) or receipt_double_size(raw) <= RECEIPT_REASON_KEPT:
+        return {}
+    return {(row["id"], receipt_text_digest(raw)): scrub(raw)}
+
+
+def trigger_reason_seen(run_id, raw, seen):
+    """scrub(raw), the scrubbed reason of run `run_id`: from what trigger_receipt_prepare read when it read this
+    text, else scrubbed now (a run whose reason came after that read, or a repeat of an older run)."""
+    text = seen.get((run_id, receipt_text_digest(raw)))
+    return scrub(raw) if text is None else text
+
+
+def trigger_run_kept(run, seen):
+    """A run of a trigger receipt (run_view) as ui_controls keeps it: the run itself while its reason takes at most
+    RECEIPT_REASON_KEPT bytes, else with reason null in its place and the four keys of receipt_clamped_reason after
+    its own keys. Triggers.swift reads reason as an optional text, so an older hub's repeat still decodes."""
+    reason = run.get("reason") if isinstance(run, dict) else None
+    if not isinstance(reason, str) or receipt_double_size(reason) <= RECEIPT_REASON_KEPT:
+        return run
+    return dict(run, reason=None, **receipt_clamped_reason(trigger_reason_seen(run.get("id"), reason, seen)))
+
+
+def trigger_receipt_kept(result, seen):
+    """keep of POST /ui/triggers/<id>/state: the result unchanged while the reason of trigger.last_run and of run each
+    take at most RECEIPT_REASON_KEPT bytes; else each that is longer is clamped (trigger_run_kept), the same way for
+    both, so that a run_now's trigger.last_run is still its run (Runtime.swift checks it)."""
+    trigger, run = result.get("trigger"), result.get("run")
+    last = trigger.get("last_run") if isinstance(trigger, dict) else None
+    kept_last = trigger_run_kept(last, seen)
+    if run is not None and run == last:         # a run now: one run, clamped once
+        kept_run = run if kept_last is last else kept_last
+    else:
+        kept_run = trigger_run_kept(run, seen)
+    if kept_last is last and kept_run is run:
+        return result
+    kept = dict(result, run=kept_run)
+    if kept_last is not last:
+        kept["trigger"] = dict(trigger, last_run=kept_last)
+    return kept
+
+
+def trigger_run_rehydrated(run, raws, seen):
+    """A kept run whose reason was clamped, with its reason again from its row of trigger_runs, when the scrubbed
+    text of that row's reason has the kept SHA-256, and without the clamp's keys: the run as the first answer gave it.
+    The reason itself goes back, as POST answers give it (unscrubbed). Else the kept run. raws: the reasons read,
+    by run id."""
+    if not isinstance(run, dict) or run.get("reason_truncated") is not True or run.get("reason") is not None:
+        return run
+    if run.get("id") not in raws:
+        row = q1("SELECT reason FROM trigger_runs WHERE id=?", (run.get("id"),))
+        raws[run.get("id")] = row["reason"] if row else None
+    raw = raws[run.get("id")]
+    if not isinstance(raw, str) or receipt_text_digest(trigger_reason_seen(run.get("id"), raw, seen)) \
+            != run.get("reason_sha256"):
+        return run
+    return {key: raw if key == "reason" else value for key, value in run.items() if key not in RECEIPT_REASON_KEYS}
+
+
+def trigger_receipt_replayed(kept, seen):
+    """replay of POST /ui/triggers/<id>/state: the kept record, with each clamped reason again when its run proves it
+    (trigger_run_rehydrated), so an upgraded hub repeats the first answer byte for byte."""
+    answer, raws = dict(kept, replayed=True), {}
+    trigger = kept.get("trigger")
+    if isinstance(trigger, dict) and isinstance(trigger.get("last_run"), dict):
+        answer["trigger"] = dict(trigger, last_run=trigger_run_rehydrated(trigger["last_run"], raws, seen))
+    if isinstance(kept.get("run"), dict):
+        answer["run"] = trigger_run_rehydrated(kept["run"], raws, seen)
+    return answer
+
+
+def trigger_run_compact(run, seen):
+    """A run in a compact trigger receipt: its identity and state, and its scrubbed reason while that takes at most
+    RECEIPT_PREVIEW bytes ASCII-escaped, else the four keys that stand for it."""
+    out = {key: run.get(key) for key in ("id", "revision", "state", "manual", "check_now", "task", "created",
+                                         "finished")}
+    if run.get("reason_truncated") is True:         # clamped when it was kept
+        out.update({key: run.get(key) for key in RECEIPT_REASON_KEYS})
+        return out
+    reason = run.get("reason")
+    text = trigger_reason_seen(run.get("id"), reason, seen) if isinstance(reason, str) else reason
+    if isinstance(text, str) and (len(text) + 2 > RECEIPT_PREVIEW or len(json.dumps(text)) > RECEIPT_PREVIEW):
+        out.update(receipt_clamped_reason(text))
+    else:
+        out["reason"] = text
+    return out
+
+
+def trigger_receipt_compact(kept, db, replayed, seen):
+    """compact of POST /ui/triggers/<id>/state: at most 8 KiB on the hub's wire for any X-Fleet-Client."""
+    trigger = kept.get("trigger") if isinstance(kept.get("trigger"), dict) else {}
+    last = trigger.get("last_run")
+    view = {key: trigger.get(key) for key in ("id", "agent", "state", "revision", "paused_by")}
+    paused = scrub(trigger.get("paused_reason"))
+    view["paused_reason"] = receipt_preview(paused, RECEIPT_PAUSED_REASON)
+    view.update({key: trigger.get(key) for key in ("next_due", "failures", "updated")},
+                last_run_id=last.get("id") if isinstance(last, dict) else None)
+    if view["paused_reason"] != paused:
+        view["paused_reason_truncated"] = True
+    run = kept.get("run")
+    return scrub(dict(receipt_head(kept, db, replayed), trigger=view,
+                      run=trigger_run_compact(run, seen) if isinstance(run, dict) else None))
+
+
+def duty_receipt_summary(view):
+    """A duty_view in a few keys: its identity, state and counts."""
+    return {"id": view.get("id"), "agent": view.get("agent"), "title": view.get("title"), "state": view.get("state"),
+            "revision": view.get("revision"), "open_cases": view.get("open_cases"),
+            "watch_count": len(view.get("watch") or []), "updated": view.get("updated")}
+
+
+def duty_receipt_kept(result, _seen):
+    """keep of POST /ui/responsibilities/<id>/state: the result unchanged while it holds at most RECEIPT_IDS_KEPT open
+    cases and its duty_view takes at most RECEIPT_DUTY_KEPT bytes. Above the first, the first RECEIPT_IDS_KEPT ids
+    with open_cases_count and open_cases_truncated (Duties.swift decodes no open_cases); above the second,
+    responsibility null (an optional of DutyReceipt) and responsibility_summary."""
+    cases, view, kept = result.get("open_cases"), result.get("responsibility"), result
+    if isinstance(cases, list) and len(cases) > RECEIPT_IDS_KEPT:
+        kept = dict(kept, open_cases=cases[:RECEIPT_IDS_KEPT], open_cases_count=len(cases), open_cases_truncated=True)
+    if isinstance(view, dict) and receipt_wire_over(view, RECEIPT_DUTY_KEPT):
+        kept = dict(kept, responsibility=None, responsibility_summary=duty_receipt_summary(view))
+    return kept
+
+
+def duty_receipt_compact(kept, db, replayed, _seen):
+    """compact of POST /ui/responsibilities/<id>/state: at most 4 KiB on the hub's wire for any X-Fleet-Client."""
+    view = kept.get("responsibility")
+    summary = duty_receipt_summary(view) if isinstance(view, dict) else kept.get("responsibility_summary")
+    cases = kept.get("open_cases") if isinstance(kept.get("open_cases"), list) else []
+    count = kept.get("open_cases_count", len(cases))
+    return scrub(dict(receipt_head(kept, db, replayed), responsibility=summary, open_cases_count=count,
+                      open_cases_sample=cases[:RECEIPT_SAMPLE], open_cases_truncated=count > RECEIPT_SAMPLE))
+
+
+def goal_receipt_kept(result, _seen):
+    """keep of POST /ui/goals/<id>/state: the result unchanged while the goal has no plan or its goal_view takes at
+    most RECEIPT_GOAL_KEPT bytes, and each of its action lists holds at most RECEIPT_IDS_KEPT ids. Above the first,
+    the goal with plan [] (every key that Goals.swift reads stays) and plan_omitted, plan_count and plan_parts_count;
+    above the second, that list's first ids with <list>_count and <list>_truncated (ControlReceipt reads none)."""
+    goal, kept = result.get("goal"), result
+    plan = goal.get("plan") if isinstance(goal, dict) else None
+    if isinstance(plan, list) and plan and receipt_wire_over(goal, RECEIPT_GOAL_KEPT):
+        kept = dict(kept, goal=dict(goal, plan=[]), plan_omitted=True, plan_count=len(plan),
+                    plan_parts_count=sum(len(step.get("parts") or []) for step in plan if isinstance(step, dict)))
+    for key in RECEIPT_GOAL_LISTS:
+        ids = kept.get(key)
+        if isinstance(ids, list) and len(ids) > RECEIPT_IDS_KEPT:
+            kept = dict(kept, **{key: ids[:RECEIPT_IDS_KEPT], f"{key}_count": len(ids), f"{key}_truncated": True})
+    return kept
+
+
+def goal_receipt_compact(kept, db, replayed, _seen):
+    """compact of POST /ui/goals/<id>/state: at most 4 KiB on the hub's wire for any X-Fleet-Client."""
+    goal = kept.get("goal") if isinstance(kept.get("goal"), dict) else {}
+    answer = dict(receipt_head(kept, db, replayed),
+                  goal={key: goal.get(key) for key in ("id", "state", "paused_by", "revision", "updated")})
+    for key in RECEIPT_GOAL_LISTS:
+        if isinstance(kept.get(key), list):
+            count = kept.get(f"{key}_count", len(kept[key]))
+            answer.update({f"{key}_count": count, f"{key}_sample": kept[key][:RECEIPT_SAMPLE],
+                           f"{key}_truncated": count > RECEIPT_SAMPLE})
+    return scrub(answer)
+
+
+def talk_receipt_kept(result, _seen):
+    """keep of POST /ui/needs/<id>/talk: the receipt with the owner's own entry for its whole talk, in the keys and
+    the order of the first answer (so an older hub's repeat still decodes, Runtime.swift and HubClient.swift), then
+    entry_id (its need_talk row), talk_count, text_chars, text_sha256, and talk_sha256, the digest of the whole talk
+    that the answer gave (receipt_digest), which a repeat checks before it gives that talk again. It runs under LOCK
+    right after need_talk_said, so the newest row of the card's talk is the owner's entry of this command."""
+    talk = result.get("talk") if isinstance(result.get("talk"), list) else []
+    entry = talk[-1] if talk and isinstance(talk[-1], dict) else {}
+    row = q1("SELECT id, who, ts, text FROM need_talk WHERE need=? ORDER BY id DESC LIMIT 1", (result.get("need"),))
+    ours = row and (row["who"], row["ts"], row["text"]) == ("owner", entry.get("ts"), entry.get("text")) \
+        and entry.get("who") == "owner"
+    text = entry.get("text") if isinstance(entry.get("text"), str) else ""
+    return dict({key: result.get(key) for key in ("need", "talk", "ok", "request_id", "client", "replayed")},
+                talk=[entry], entry_id=row["id"] if ours else None, talk_count=len(talk), text_chars=len(text),
+                text_sha256=receipt_text_digest(text), talk_sha256=receipt_digest(talk))
+
+
+def talk_receipt_replayed(kept, _seen):
+    """replay of POST /ui/needs/<id>/talk: the first answer again, its talk read again from need_talk up to the
+    owner's entry (by the entry's card now, which a raise that replaced the card moved it to), only when that entry
+    is the owner's of the kept time and text (a deleted row's id can come back) and the talk has the kept digest (a
+    rename of an agent changes the who of its replies); its keys in the first answer's order, and no key of the kept
+    record's own. Else, and for a record that a hub before these receipts kept, the kept record as an older hub
+    answers it."""
+    fallback = dict(kept, replayed=True)
+    entry_id, talk = kept.get("entry_id"), kept.get("talk")
+    if isinstance(entry_id, bool) or not isinstance(entry_id, int) or not isinstance(kept.get("talk_sha256"), str) \
+            or not isinstance(talk, list) or len(talk) != 1 or not isinstance(talk[0], dict):
+        return fallback
+    row = q1("SELECT need, who, ts, text FROM need_talk WHERE id=?", (entry_id,))
+    if not row or row["who"] != "owner" or row["ts"] != talk[0].get("ts") \
+            or receipt_text_digest(row["text"]) != kept.get("text_sha256"):
+        return fallback
+    whole = [need_talk_entry(r) for r in q("SELECT who, text, ts, hand, session FROM need_talk WHERE need=? AND id<=? "
+                                           "ORDER BY id", (row["need"], entry_id))]
+    if receipt_digest(whole) != kept["talk_sha256"]:
+        return fallback
+    return {"need": kept.get("need"), "talk": whole, "ok": True, "request_id": kept.get("request_id"),
+            "client": kept.get("client"), "replayed": True}
+
+
+def talk_receipt_compact(kept, db, replayed, _seen):
+    """compact of POST /ui/needs/<id>/talk: the owner's entry without its text, at most 2 KiB on the hub's wire for
+    any X-Fleet-Client. A record that a hub before these receipts kept holds the whole talk: its last entry of the
+    owner's stands for it, with no id."""
+    talk = kept.get("talk") if isinstance(kept.get("talk"), list) else []
+    if "talk_sha256" in kept:
+        entry = talk[0] if talk and isinstance(talk[0], dict) else {}
+        chars, digest, count, entry_id = (kept.get("text_chars"), kept.get("text_sha256"), kept.get("talk_count"),
+                                          kept.get("entry_id"))
+    else:
+        entry = next((e for e in reversed(talk) if isinstance(e, dict) and e.get("who") == "owner"), {})
+        text = entry.get("text")
+        chars, digest = (len(text), receipt_text_digest(text)) if isinstance(text, str) else (None, None)
+        count, entry_id = len(talk), None
+    answer = {"ok": True, "db": db, "need": kept.get("need"), "request_id": kept.get("request_id"),
+              "client": kept.get("client"), "replayed": replayed,
+              "entry": dict({"id": entry_id}, **{key: entry.get(key) for key in ("who", "ts", "hand", "runtime")},
+                            text_chars=chars, text_sha256=digest),
+              "talk_count": count}
+    return scrub(answer)
+
+
+def receipt_replayed(kept, _seen):
+    """replay of a duty's and a goal's receipt: the kept record, as each hub repeats it."""
+    return dict(kept, replayed=True)
+
+
+TALK_RECEIPT = Receipt(talk_receipt_kept, talk_receipt_replayed, talk_receipt_compact, False, None)
+TRIGGER_RECEIPT = Receipt(trigger_receipt_kept, trigger_receipt_replayed, trigger_receipt_compact, True,
+                          trigger_receipt_prepare)
+DUTY_RECEIPT = Receipt(duty_receipt_kept, receipt_replayed, duty_receipt_compact, True, None)
+GOAL_RECEIPT = Receipt(goal_receipt_kept, receipt_replayed, goal_receipt_compact, True, None)
 
 
 # The owner feedback of 22 November 2026, F6 (the Fleet Manager's own CLI, `admin`): the manager runs some owner
@@ -1441,6 +2803,7 @@ MANAGER_OPS = {
         "/ui/company", "/ui/company/layout", "/ui/knowledge/access", "/ui/company/assistant/propose",
         "/ui/servers/made", "/ui/servers/made/swept", "/ui/servers/{}/install-ended", "/ui/pages/{}/rows",
         "fleet_read page=state", "fleet_read page=owner_chat", "fleet_read page=conversation",
+        "fleet_read page=chat_stop",
         "fleet_read page=conversations", "fleet_read page=events", "fleet_read page=notes", "fleet_read page=lessons",
         "fleet_read page=chat_link", "fleet_read page=agent_messages", "fleet_read page=artifacts",
         "fleet_read page=knowledge", "fleet_read page=people", "fleet_read page=profile_orders",
@@ -1454,7 +2817,7 @@ MANAGER_OPS = {
         "fleet_read page=machines", "fleet_read page=servers",
         # work: the owner's own voice and files, Stop in the owner's chat box, an outcome, the owner's view of a screen;
         # a goal (the manager has update_goal)
-        "/ui/messages", "/ui/chats/{}/stop", "/ui/tasks/{}/steer",
+        "/ui/messages", "/ui/chats/{}/stop", "/ui/chats/{}/stop-tool", "/ui/tasks/{}/steer",
         "/ui/goals/{}/state", "/ui/outcomes/{}", "/ui/attachments", "/ui/attachments/{}/keep",
         "GET /ui/tasks/{}/desktop",
         # Needs you: an answer to a card

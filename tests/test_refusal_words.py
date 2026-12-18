@@ -33,12 +33,17 @@ KIT = ROOT
 OLD = {
     "hub_changed": "hub generation changed; refresh state",
     "hub_changed_sending": "hub generation changed; refresh state before sending",
+    "duty_changed": "the responsibility changed; read it again before continuing",
+    "task_changed": "The task field changed. Read the task again.",
+    "item_changed": "The task item changed. Read the list again.",
     "team_changed": "team.json changed meanwhile; reload it",
     "team_changed_lines": "team.json changed meanwhile; reload the reporting lines",
     "masked_settings_protected": "Registered login text is in this agent's saved {fields}: the owner tools do not show "
                                  "it and do not change it. The owner changes it in Founderizer on the owner's "
                                  "computer.",
     "no_such_agent": "no such agent",
+    "no_such_chat_stop": "no such chat stop",
+    "chat_stop_tool_unavailable": "the hub cannot identify chat stops until its database is repaired",
     "no_such_server": "no such server",
     "no_such_task": "no such task",
     "login_as_text": "a registered login cannot be sent as text",
@@ -53,10 +58,15 @@ OLD = {
     "revision_unreadable": "the hub cannot read its own revision",
     "knowledge_unread": "the knowledge files cannot be read now; try again in a moment",
     "profile_unread": "{agent}'s profile cannot be read now; try again in a moment",
+    "masked_profile_protected": "This profile holds a registered login, so the hub masks it, and an AI session or a "
+                                "program cannot replace it. The owner changes it in the app.",
+    "run_changed": "This run's reason changed. Read the trigger again before you get more of it.",
     "signature_unchecked": "the hub could not check the signature of this yes now; answer it again",
     "server_silent": "{server} sent no reading in the last 10 minutes: check that it is on",
     "server_no_service": "{server} has no server service: it did not join with a join code",
     "request_answered": "owner request is already answered",
+    "no_such_need": "No such Needs-you card.",
+    "card_changed": "This card changed. Read it again before you get more of it.",
     "card_words_from_tool": "This card has its own answers: an AI session or a program answers it only with one of "
                             "them, the one that the owner chose. Send other words to the agent as a message; the card "
                             "stays open for the owner.",
@@ -293,6 +303,7 @@ SITES = {
     'save_lines': {'team_changed_lines': 1},
     'save_login': {'profile_unread': 1},           # the delete guard: a profile that git does not give now
     'save_profile': {'profile_unread': 1, 'revision_unreadable': 1},
+    'masked_profile_refusal': {'masked_profile_protected': 1},   # SPEC-V34 3.A1.3
     'resource_level_refusal': {'repo_vendor': 1},
     'save_runtime': {'no_such_agent': 1, 'team_changed': 1},
     'save_secret': {'secret_app_setting': 1},       # a new value of an app's setting on a host (UI-API.md 1.295)
@@ -343,6 +354,8 @@ SITES = {
     'ui_mcp_connect': {'mcp_no_endpoints': 1},
     'ui_mcp_finish': {'connect_stale': 1, 'mcp_token_refused': 1},
     'ui_memory': {'hub_changed': 1, 'no_such_agent': 1},
+    'ui_needs_read': {'hub_changed': 1, 'no_such_need': 1},
+    'need_detail_read': {'card_changed': 1},
     'ui_notes': {'hub_changed': 1, 'no_such_agent': 1},
     'ui_owner_device_recovery_read': {'hub_changed': 1},
     'ui_owner_devices': {'hub_changed': 1},
@@ -352,7 +365,7 @@ SITES = {
     'ui_people_code': {'owner_code_from_tool': 1},      # an owner link code from a hand that is not the owner's
     'ui_person_handles': {'handle_from_tool': 1, 'no_such_person': 1, 'person_handles_most': 1},
     'ui_profile_save': {'no_such_agent': 1},
-    'ui_profiles': {'hub_changed': 1, 'profile_unread': 1, 'revision_unreadable': 1},
+    'ui_profiles': {'hub_changed': 1, 'no_such_agent': 1, 'profile_unread': 1, 'revision_unreadable': 1},
     'ui_releases': {'hub_changed': 1},
     'ui_resources': {'hub_changed': 1},
     'ui_responsibilities': {'hub_changed': 1},
@@ -367,6 +380,7 @@ SITES = {
     'ui_standing': {'hub_changed': 1, 'no_such_agent': 1},
     'ui_team': {'hub_changed': 1},
     'ui_trigger': {'hub_changed': 1},
+    'trigger_reason_slice': {'run_changed': 1},       # SPEC-V34 3.A4.4
     'ui_triggers': {'hub_changed': 1},
     'ui_vault': {'hub_changed': 1},
     'ui_wait': {'hub_changed': 1},
@@ -631,7 +645,7 @@ class Places(unittest.TestCase):
                 for function, codes in sorted(SITES.items()) for code, count in sorted(codes.items())
                 if found.get(function, {}).get(code, 0) < count]
         self.assertEqual(lost, [])
-        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 246)
+        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 252)
 
     def test_the_english_of_a_sentence_of_the_table_is_written_nowhere_else_in_hub_py(self):
         """One code for each sentence: a place that writes the sentence by hand again has no code. A new place of one

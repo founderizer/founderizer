@@ -35,6 +35,9 @@ WORDS = {
     # the app's state is of an older generation of the hub's database than the hub's own (a restore, a new hub)
     "hub_changed": "hub generation changed; refresh state",
     "hub_changed_sending": "hub generation changed; refresh state before sending",
+    "duty_changed": "the responsibility changed; read it again before continuing",
+    "task_changed": "The task field changed. Read the task again.",
+    "item_changed": "The task item changed. Read the list again.",
     # another change to team.json came first
     "team_changed": "team.json changed meanwhile; reload it",
     "team_changed_lines": "team.json changed meanwhile; reload the reporting lines",
@@ -45,6 +48,8 @@ WORDS = {
                                  "computer.",
     # a name that the hub does not hold
     "no_such_agent": "no such agent",
+    "no_such_chat_stop": "no such chat stop",
+    "chat_stop_tool_unavailable": "the hub cannot identify chat stops until its database is repaired",
     "no_such_server": "no such server",
     "no_such_task": "no such task",
     # a registered login in words, in a file, or on its way to a page
@@ -66,12 +71,20 @@ WORDS = {
                      "and leave it out of the file. If it is no key, keep it when the app asks; an AI session asks "
                      "the owner to save the text from the app.",
     "profile_unread": "{agent}'s profile cannot be read now; try again in a moment",
+    # an AI session's or a program's write of a profile that the hub reads masked (SPEC-V34 3.A1.3): it holds a
+    # registered login, so the answer gives no sha256 and the owner changes it in the app
+    "masked_profile_protected": "This profile holds a registered login, so the hub masks it, and an AI session or a "
+                                "program cannot replace it. The owner changes it in the app.",
+    # a slice of a trigger run's reason whose reason_sha256 names a reason that is no longer the run's (SPEC-V34 3.A4.4)
+    "run_changed": "This run's reason changed. Read the trigger again before you get more of it.",
     "signature_unchecked": "the hub could not check the signature of this yes now; answer it again",
     # a server and its service
     "server_silent": "{server} sent no reading in the last 10 minutes: check that it is on",
     "server_no_service": "{server} has no server service: it did not join with a join code",
     # an owner request (a Needs-you item)
     "request_answered": "owner request is already answered",
+    "no_such_need": "No such Needs-you card.",
+    "card_changed": "This card changed. Read it again before you get more of it.",
     # an AI session's words to a card that has its own answers (hub.request_hand "tool")
     "card_words_from_tool": "This card has its own answers: an AI session or a program answers it only with one of "
                             "them, the one that the owner chose. Send other words to the agent as a message; the card "

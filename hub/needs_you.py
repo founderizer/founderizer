@@ -494,11 +494,19 @@ def door_card_fits(call, host):
                         f"give options whose first one is the yes.")
 
 
-def need_talk(nid):
+def need_talk(nid, *, ids=False, before=None, limit=None):
     """The owner's discussion of one item and the replies to it, oldest first: [{who, text, ts, hand, runtime}]. who is
-    owner or the agent that replied (need_talk_entry)."""
-    return [need_talk_entry(r)
-            for r in q("SELECT who, text, ts, hand, session FROM need_talk WHERE need=? ORDER BY id", (nid,))]
+    owner or the agent that replied (need_talk_entry). Only the paged owner read adds the row id."""
+    sql = "SELECT id, who, text, ts, hand, session FROM need_talk WHERE need=?"
+    args = [nid]
+    if before is not None:
+        sql += " AND id<?"
+        args.append(before)
+    if limit is None:
+        rows = q(sql + " ORDER BY id", args)
+    else:
+        rows = reversed(q(sql + " ORDER BY id DESC LIMIT ?", args + [limit]))
+    return [dict(need_talk_entry(r), id=r["id"]) if ids else need_talk_entry(r) for r in rows]
 
 
 def need_talk_entry(row):
@@ -692,7 +700,7 @@ def need_question_quotes(row):
     return out or None
 
 
-def need_view(row, reads=None):
+def need_view(row, reads=None, *, talk_ids=False):
     """One Needs-you item for the owner: its row, with the agent's options as a list and the option that the owner
     pressed as its index. chosen is null for an answer that the owner typed. secret is what a secret request asks
     for, which the app answers with its secure form, and null on every other item. door_call is the hash of the door
@@ -744,7 +752,7 @@ def need_view(row, reads=None):
             # and no site: the key keeps its stored address, which an address in the new value would take the place
             # of (vault.kept_address), and request_secret refuses an agent's site for it (key_failed)
             view["secret"].pop("site", None)
-    view["talk"] = need_talk(row["id"]) if reads is None else reads[0].get(row["id"], [])
+    view["talk"] = need_talk(row["id"], ids=talk_ids) if reads is None else reads[0].get(row["id"], [])
     # owner API 1.316: a close whose reason is the agent's reply to his message (t_withdraw_need: the newest talk line
     # is not the owner's and has the close's own time, as send_ping tells it) stands under the card already, so the
     # view's answer leaves ": <reason>" out, and every app shows the reason once. The stored answer stays whole, and
@@ -793,6 +801,374 @@ def need_view(row, reads=None):
     else:
         view["door_fleet"] = None
     return view
+
+
+# ---------------------------------------------------------------- Owner reads of Needs you (SPEC-V34 3.A3)
+
+NEED_READ_STATES = ("open", "deferred", "all_open", "answered", "all")
+NEED_READ_MAX = 2**63 - 1
+
+
+def need_read_params(path_id, query):
+    """Check each mode before binding a number to SQLite. Only the two slice modes take a digest."""
+    def number(key, value, low=1, high=NEED_READ_MAX):
+        if not re.fullmatch(r"[0-9]{1,19}", value) or not low <= int(value) <= high:
+            raise Refusal(400, f"{key} must be a whole number from {low} to {high}")
+        return int(value)
+
+    params = dict(query)
+    allowed = {"db", "clean_hidden"}
+    section = query.get("section")
+    if path_id is None:
+        allowed.update(("agent", "state", "limit", "before"))
+        if query.get("state", "open") not in NEED_READ_STATES:
+            raise Refusal(400, "state must be open, deferred, all_open, answered or all")
+        if "agent" in query and not AGENT_NAME.fullmatch(query["agent"]):
+            raise Refusal(400, "agent must be an agent name")
+    else:
+        params["id"] = number("id", path_id)
+        allowed.add("raw_escaped")
+        if section in ("talk", "versions"):
+            allowed.update(("section", section + "_before", section + "_limit"))
+        elif section == "version_field" or (section is None and "field" in query):
+            allowed.update(("field", "card_sha256", "field_offset", "field_limit_chars"))
+            if not query.get("field") or not re.fullmatch("[0-9a-f]{64}", query.get("card_sha256", "")):
+                raise Refusal(400, "A field read requires field and card_sha256.")
+            if section == "version_field":
+                allowed.update(("section", "version_index"))
+                if "version_index" not in query:
+                    raise Refusal(400, "A version field requires version_index.")
+        elif section is None:
+            allowed.add("talk_limit")
+        else:
+            raise Refusal(400, "section must be talk, versions or version_field")
+    if query.keys() - allowed:
+        raise Refusal(400, "This read does not take that combination of parameters.")
+    for key in ("clean_hidden", "raw_escaped"):
+        if query.get(key, "0") not in ("0", "1"):
+            raise Refusal(400, f"{key} must be 0 or 1")
+    for key, low, high in (("limit", 1, 50), ("before", 1, NEED_READ_MAX), ("talk_limit", 0 if not section else 1, 100),
+                           ("versions_limit", 1, 20), ("talk_before", 1, NEED_READ_MAX),
+                           ("versions_before", 1, NEED_READ_MAX), ("version_index", 0, NEED_READ_MAX),
+                           ("field_offset", 0, NEED_READ_MAX), ("field_limit_chars", 1, 8000)):
+        if key in query:
+            params[key] = number(key, query[key], low, high)
+    return params
+
+
+def need_canonical(value):
+    """Canonical JSON for digests and structured field slices. Replace any unpaired UTF-16 surrogate."""
+    return re.sub(r"[\ud800-\udfff]", "\ufffd", json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                                           separators=(",", ":")))
+
+
+def need_wire(value):
+    """The compact UTF-8 JSON sent on the packed route and embedded as text in the MCP frame."""
+    return need_canonical(value).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def need_size(value):
+    # The second encoding can only add bytes to the first, which is also the raw HTTP body.
+    return len(need_wire(need_wire(value)).encode())
+
+
+def need_fit(count, fits):
+    """Largest prefix that fits. The predicate includes the response keys, metadata and cursor."""
+    low, high = 0, count
+    while low < high:
+        n = (low + high + 1) // 2
+        if fits(n):
+            low = n
+        else:
+            high = n - 1
+    return low
+
+
+def need_display(value, meta, raw):
+    """Only on whole, already scrubbed public values. A failed hidden check never releases the original."""
+    if isinstance(value, dict):
+        return {k: need_display(v, meta, raw) for k, v in value.items()}
+    if isinstance(value, list):
+        return [need_display(v, meta, raw) for v in value]
+    if not isinstance(value, str):
+        return value
+    value = re.sub(r"[\ud800-\udfff]", "\ufffd", value)
+    if meta is not None:
+        clean, removed, _, failed = hidden_counted(value, "a Needs-you card")
+        if failed:
+            meta["hidden_withheld"] = True
+            return hidden.WITHHELD
+        if removed:
+            # Removing a hidden character can join the two parts of a registered login.
+            if scrub(clean) != clean:
+                meta["masked"] = True
+                return MASK
+            if not raw:
+                meta["hidden_removed"] = meta.get("hidden_removed", 0) + removed
+                value = clean
+    if raw:
+        return re.sub(r"[^\x00-\x7f]", lambda m: json.dumps(m[0])[1:-1], value)
+    return value
+
+
+def need_headers(params, at):
+    """Read only the public header inputs. No discussion or version scan per card."""
+    state = params.get("state", "open")
+    where, args = [], []
+    if state != "all":
+        where.append("answer IS NOT NULL" if state == "answered" else "answer IS NULL")
+    if state in ("open", "deferred"):
+        where.append("(later_until IS NULL OR later_until<=?)" if state == "open" else "later_until>?")
+        args.append(at)
+    for key, clause in (("agent", "by=?"), ("before", "id<?")):
+        if key in params:
+            where.append(clause)
+            args.append(params[key])
+    args.append(params.get("limit", 20) + 1)
+    rows = q("SELECT id, by, raised, kind, title, why, recommended, details, door_script, answered, replaced_by, "
+             "later_until, answer IS NULL AS pending, options, question, door_task_id, takeover_task, pictures, "
+             "proposal FROM needs" + (" WHERE " + " AND ".join(where) if where else "") +
+             " ORDER BY id DESC LIMIT ?", args)
+    headers = []
+    for row in rows:
+        item = {k: row[k] for k in ("id", "by", "raised", "kind", "title", "why", "recommended", "details",
+                                    "door_script", "answered", "replaced_by")}
+        later = row["later_until"]
+        item.update(options=need_options(row), task=need_task(row), has_pictures=bool(need_pictures_view(row)),
+                    has_proposal=bool(need_proposal_data(row)), options_truncated=False,
+                    later_until=later if row["pending"] and later and later > at else None)
+        headers.append(item)
+    return headers
+
+
+def need_header_preview(item):
+    """Share the space between the words and all six choices. Keep option positions, even on a large card."""
+    if need_size(item) <= 2000:
+        return item
+    options = item["options"]
+    words = {k: v for k, v in item.items() if isinstance(v, str) and
+             (k not in ("by", "kind") or need_size(v) > 256)}
+
+    def preview(n):
+        shown = [v[:n] for v in options[:NEED_OPTIONS_MAX]]
+        return dict(item, **{k: v[:n] for k, v in words.items()}, options=shown,
+                    options_truncated=shown != options, fields_truncated=True)
+
+    def fits(n):
+        row = preview(n)
+        return need_size(row) <= 2000 and all(need_size(row[k]) <= 1500 for k in words) and \
+            all(need_size(v) <= 1500 for v in row["options"])
+
+    return preview(need_fit(1500, fits))
+
+
+def need_list_read(answer, headers, params):
+    meta = answer.get("_mcp_meta")
+    limit = params.get("limit", 20)
+    answer.update(state=params.get("state", "open"), needs=[], more=False, next_before=None)
+    for i, original in enumerate(headers[:limit]):
+        item = scrub(original)
+        trial = meta.copy() if meta is not None else None
+        if trial is not None and item != original:
+            trial["masked"] = True
+        for key in ("details", "door_script"):
+            text = item.pop(key)
+            item["has_" + key] = bool(text)
+            item[key + "_bytes"] = len((text or "").encode())
+        if trial is not None:
+            item = need_header_preview(need_display(item, trial, False))
+        more = i + 1 < len(headers)
+        page = dict(answer, needs=answer["needs"] + [item], more=more, next_before=item["id"] if more else None)
+        if trial is not None:
+            page["_mcp_meta"] = trial
+            if need_size(page) > 40000:
+                break
+        answer, meta = page, trial
+    return answer
+
+
+def need_field_data(field, value):
+    string = isinstance(value, str)
+    text = value if string else need_canonical(value)
+    return text, dict(field=field, field_encoding="string" if string else "canonical_json",
+                      chars=len(text), field_sha256=hashlib.sha256(text.encode()).hexdigest())
+
+
+def need_field_read(answer, card, params):
+    source = card
+    if "version_index" in params:
+        index = params["version_index"]
+        if index >= len(card["versions"]):
+            raise Refusal(400, "No version has that index.")
+        source = card["versions"][index]
+        answer["version_index"] = index
+    field = params["field"]
+    if field not in source or field == "versions":
+        raise Refusal(400, "Choose a public field of the card or version.")
+    value = source[field]
+    if field != "door_script" and not (field == "details" and card["door_script"]):
+        value = need_display(value, answer.get("_mcp_meta"), params.get("raw_escaped") == "1")
+    text, info = need_field_data(field, value)
+    answer.update(info)
+    offset = params.get("field_offset", 0)
+    part = text[offset:offset + params.get("field_limit_chars", 8000)]
+
+    def slice_of(n):
+        more = offset + n < len(text)
+        return dict(answer, text=part[:n], field_offset=offset, field_more=more,
+                    next_field_offset=offset + n if more else None)
+
+    full = slice_of(len(part))
+    if "_mcp_meta" not in answer or need_size(full) <= 48000:
+        return full
+    return slice_of(need_fit(len(part), lambda n: need_size(slice_of(n)) <= 48000))
+
+
+def need_withhold(answer, item, params, cap):
+    """Replace the largest public fields first. A small field stays if its fetch instructions would cost more."""
+    version = "version_index" in item
+    omitted = "omitted_version_fields" if version else "omitted_fields"
+    keep = {"id", "raised", "version_index", "talk", "talk_count", "talk_more", "next_talk_before",
+            "versions_count", "db", "applied", "_mcp_meta", "card_sha256", omitted}
+    fetch = dict(db=answer["db"], card_sha256=answer["card_sha256"], clean_hidden=1)
+    if params.get("raw_escaped") == "1":
+        fetch["raw_escaped"] = 1
+    if version:
+        fetch.update(section="version_field", version_index=item["version_index"])
+    fields = sorted((need_size(v), k) for k, v in item.items() if k not in keep and isinstance(v, (str, list, dict)))
+    for size, field in reversed(fields):
+        value = item[field]
+        _, hint = need_field_data(field, value)
+        hint["fetch"] = dict(fetch, field=field)
+        if size <= need_size(hint):
+            continue
+        if field in ("by", "kind", "title") and not version:
+            # Keep the identity line. A historical value outside today's bounds still has a lossless slice.
+            if size <= 1500:
+                continue
+            item[field] = value[:need_fit(1500, lambda n: need_size(value[:n]) <= 1500)]
+        else:
+            del item[field]
+        item.setdefault(omitted, []).append(hint)
+        if need_size(answer) <= cap:
+            return
+
+
+def need_page(answer, name, entries, limit, params, core=False):
+    """The newest entries first. Cursors are row ids. Version slices use the index in the full oldest-first view."""
+    before = params.get(name + "_before")
+    answer.setdefault(name + "_count", len(entries))
+    rows = []
+    for index in reversed(range(len(entries))):
+        row = entries[index]
+        if before is None or row["id"] < before:
+            rows.append(dict(row, version_index=index) if name == "versions" else row)
+            if len(rows) > limit:
+                break
+
+    def take(n):
+        more = n < len(rows)
+        answer[name] = rows[:n]
+        answer[name + "_more"] = more
+        answer["next_" + name + "_before"] = rows[n - 1]["id"] if n and more else None
+        return answer
+
+    take(min(limit, len(rows)))
+    cap = 48000 if core else 44000
+    if "_mcp_meta" not in answer or need_size(answer) <= cap:
+        return answer
+    if core:
+        need_withhold(answer, answer, params, cap)
+    elif need_size(take(1)) > cap:
+        if name == "versions":
+            need_withhold(answer, rows[0], params, cap)
+        else:
+            # Today's 2,000-character messages always fit. An old secret clarification copied from an
+            # answer can be longer. Give its id and a preview. The full array is readable via field=talk.
+            text = rows[0]["text"]
+            n = need_fit(1500, lambda n: need_size(text[:n]) <= 1500)
+            rows[0] = dict(rows[0], text=text[:n], text_truncated=True)
+            return take(1)
+    return take(need_fit(min(limit, len(rows)), lambda n: need_size(take(n)) <= cap))
+
+
+def need_detail_read(answer, original, params):
+    """Bind all slices to the same full public snapshot, independent of display flags, limits and cursors."""
+    meta = answer.get("_mcp_meta")
+    section = params.get("section")
+    card = scrub(original)
+    if meta is not None and card != original:
+        meta["masked"] = True
+    answer.update(id=card["id"])
+    if section != "talk":
+        answer["card_sha256"] = hashlib.sha256(need_canonical(card).encode()).hexdigest()
+        if "field" in params and params["card_sha256"] != answer["card_sha256"]:
+            raise Refusal(409, code="card_changed")
+    raw = params.get("raw_escaped") == "1"
+    if section in ("talk", "versions"):
+        answer["replaced_by"] = card["replaced_by"]
+        rows = need_display(card[section], meta, raw)
+        return need_page(answer, section, rows, params.get(section + "_limit", 20 if section == "talk" else 10), params)
+
+    script = original["door_script"]
+    copy = bool(script) and original["details"] == door_script_details(script)
+    if copy:
+        card["details"] = None
+    if "field" in params:
+        return need_field_read(answer, card, params)
+
+    masked = script != card["door_script"]
+    answer.update(details_is_door_script=copy, door_script_masked=masked,
+                  door_script_sha256=hashlib.sha256(script.encode()).hexdigest() if script and not masked else None,
+                  versions_count=len(card.pop("versions")), omitted_fields=[])
+    answer["door_script"] = card.pop("door_script")
+    if script:
+        answer["details"] = card.pop("details")
+    shown = need_display(card, meta, raw)
+    talk = shown.pop("talk")
+    answer.update(shown)
+    return need_page(answer, "talk", talk, params.get("talk_limit", 20), params, core=True)
+
+
+def ui_needs_read(handler, query, path_id=None):
+    """Owner-only GET /ui/needs and GET /ui/needs/<id>. Capture the rows and login masks together, pack outside LOCK."""
+    if not handler.ui_allowed():
+        return
+    try:
+        params = need_read_params(path_id, query)
+        with state_moment() as (_, at):
+            generation = kv_get("db_id")
+            pinned = query.keys() & {"before", "talk_before", "versions_before", "field", "db"}
+            if pinned and query.get("db") != generation:
+                raise Refusal(409, code="hub_changed")
+            answer = dict(db=generation, applied=sorted(query.keys() - {"db"}))
+            if query.get("clean_hidden") == "1":
+                answer["_mcp_meta"] = {"boot": CHANGE["boot"]}
+                if query.get("raw_escaped") == "1":
+                    answer["_mcp_meta"]["raw_escaped"] = True
+            if path_id is None:
+                rows = need_headers(params, at)
+            else:
+                # The talk section has no digest. It only needs the requested page and the total.
+                nid, talk = params["id"], params.get("section") == "talk"
+                row = (q1("SELECT replaced_by, (SELECT count(*) FROM need_talk WHERE need=?) AS total "
+                          "FROM needs WHERE id=?", (nid, nid)) if talk else q1("SELECT * FROM needs WHERE id=?", (nid,)))
+                if row is None:
+                    raise Refusal(404, code="no_such_need")
+                if talk:
+                    answer["talk_count"] = row["total"]
+                    entries = need_talk(nid, ids=True, before=params.get("talk_before"),
+                                        limit=params.get("talk_limit", 20) + 1)
+                    rows = dict(id=nid, replaced_by=row["replaced_by"], talk=entries)
+                else:
+                    rows = need_view(row, talk_ids=True)
+            logins = secret_key()
+        with logins_held(logins):
+            result = need_list_read(answer, rows, params) if path_id is None else need_detail_read(answer, rows, params)
+    except Refusal as e:
+        return handler.json(e.status, refusal_body(e))
+    body = StateText(need_wire(result)) if "_mcp_meta" in result else result
+    return handler.json(200, body, {"Cache-Control": "no-store"})
 
 
 def default_held(details, default):
@@ -1244,7 +1620,15 @@ def chat_stop_quote(row, most):
     return f'M-{row["event_id"]} ("{quote}{"..." if len(quote) < len(words) else ""}")'
 
 
-def chat_stop_line(asked, tasks, older=()):
+def chat_stop_who(hand, *, allow_none_as_owner=False):
+    """A missing hand means the owner only for the old direct callers of chat_stop_line."""
+    if hand in OWNER_FORCE_HANDS or (hand is None and allow_none_as_owner):
+        return "The owner"
+    return {OWNER_TOOL_VIA: "The owner (through their AI session)",
+            OWNER_PROGRAM_VIA: "The owner (through a program)", MANAGER_MARK: MANAGER_MARK}.get(request_via(hand))
+
+
+def chat_stop_line(asked, tasks, older=(), hand=None):
     """The hub's one line to the agent about a press of Stop (owner feature chat_stop), in the words of read_messages:
     a message is M-<its event id>. asked: the stopped row of ui_requests with its event_id, kind and text; older: the
     rows of the owner's older messages that the agent read and did not answer, which the press closes with it (a press
@@ -1253,7 +1637,9 @@ def chat_stop_line(asked, tasks, older=()):
     because the hub records no outcome of a chat turn: the agent finds out what a cut step did before it does it again
     (rule 9), and says so in its reply to the next message."""
     what = "answer" if asked["kind"] == "answer" else "message"
-    text = (f"[hub] The owner pressed Stop in this chat for their {what} {chat_stop_quote(asked, CHAT_STOP_QUOTE)}: "
+    who = chat_stop_who(hand, allow_none_as_owner=True)
+    press = f"{who} pressed Stop in this chat for their {what}" if who else "Stop was pressed in this chat for message"
+    text = (f"[hub] {press} {chat_stop_quote(asked, CHAT_STOP_QUOTE)}: "
             f"the hub interrupts the turn that works on it.")
     if older:
         named = [chat_stop_quote(r, CHAT_STOP_OLDER_QUOTE) for r in older[:CHAT_STOP_OLDER_NAMED]]
@@ -1618,10 +2004,13 @@ def chat_stop_unhandled(ids, ends):
     return [i for i in ids if i not in handled]
 
 
-def chat_stop_refusal(asked):
+def chat_stop_refusal(asked, stop_hand=None):
     """The words of a tool that the agent calls for a message that a press of Stop closed (start_task, and an ask of
     create_task): those of the stop line. asked: its row of ui_requests with its event_id."""
-    return (f"The owner pressed Stop in this chat, and that closed their message M-{asked['event_id']}: do not go on "
+    who = chat_stop_who(stop_hand)
+    press = f"{who} pressed Stop" if who else "Stop was pressed"
+    which = "their message" if who == "The owner" else "message"
+    return (f"{press} in this chat, and that closed {which} M-{asked['event_id']}: do not go on "
             f"with that work, and do not answer that message. The owner's next message says what they want: act on "
             f"that. No task was opened.")
 
@@ -1640,7 +2029,7 @@ def chat_stop_asks(agent, requests):
 
 
 # The owner's row of ui_requests with its event, as a press reads it: then the WHERE of the read
-CHAT_STOP_ROWS = ("SELECT u.request_id, u.kind, u.text, u.created, u.event_id, e.extra FROM ui_requests u "
+CHAT_STOP_ROWS = ("SELECT u.request_id, u.kind, u.hand, u.text, u.created, u.event_id, e.extra FROM ui_requests u "
                   "JOIN events e ON e.id=u.event_id WHERE ")
 
 
@@ -1650,7 +2039,106 @@ def chat_stop_view(row):
             "created": row["created"]} if row else None
 
 
-def chat_stop_act(agent, body, hand):
+def chat_stop_older_view(rows):
+    """The message hand belongs to ui_requests. The hand of the press may be different."""
+    return [dict(id=sid, message=request, event_id=event, kind=kind, hand=message_hand(hand, None)["hand"])
+            for sid, request, event, kind, hand in rows]
+
+
+def chat_stop_siblings(row, after=None, limit=20):
+    """The last row of one stop line is its primary press. Read one past the page under the caller's LOCK.
+    A removed card answer no longer counts. For a receipt the first 21 rows usually give the count too."""
+    if row is None or row["line"] is None:
+        return [], 0
+    key = row["agent"], row["line"]
+    if row["id"] != read_row("SELECT MAX(id) m FROM chat_stops WHERE agent=? AND line=?", key)["m"]:
+        return [], 0
+    source = (" FROM chat_stops s JOIN ui_requests u ON u.request_id=s.request "
+              "WHERE s.agent=? AND s.line=? AND s.id < ?")
+    args = (*key, row["id"])
+    rows = read_rows("SELECT s.id AS stop_id, s.request AS request_id, u.event_id, u.kind, u.hand" + source +
+                     (" AND s.id > ?" if after is not None else "") + " ORDER BY s.id ASC LIMIT ?",
+                     args + ((after,) if after is not None else ()) + (limit + 1,))
+    total = len(rows) if after is None and len(rows) <= limit else read_row("SELECT COUNT(*) n" + source, args)["n"]
+    return chat_stop_older_view(rows), total
+
+
+def chat_stop_receipt(row, changed, generation, include_closed_older, closed=None):
+    result = dict(stop=chat_stop_view(row), changed=changed)
+    if include_closed_older:
+        candidates, total = chat_stop_siblings(row) if closed is None else (closed, len(closed))
+        result.update(db=generation, stop_uid=row["stop_uid"] if row else None, closed_older_candidates=candidates,
+                      closed_older_count=total, closed_older_truncated=total > 20)
+    return result
+
+
+def stop_tool_keep(full):
+    """Keep whole strings for future secret checks, and the original generation for the restore check."""
+    stored = dict(full, _claim_db=full["db"])
+    stored["closed_older"] = stored.pop("closed_older_candidates")[:20]
+    return stored
+
+
+def stop_tool_public(record):
+    """Project both fresh and stored receipts. Scrub every identifier and candidate before slicing."""
+    # Only public fields cross the boundary. In particular, _claim_db stays in ui_controls.
+    public = {key: record[key] for key in ("ok", "request_id", "client", "replayed", "db", "stop_uid", "changed",
+                                           "closed_older_count", "closed_older_truncated")}
+    public["stop"] = dict(record["stop"]) if record["stop"] is not None else None
+    rows = record.get("closed_older_candidates", record.get("closed_older"))
+    public["closed_older"] = [dict(item) for item in rows]
+    shown = scrub(public)
+    shown["closed_older"] = shown["closed_older"][:20]
+    return shown
+
+
+CHAT_STOP_PAGE_BYTES = 16_384
+
+
+def chat_stop_page_fits(page):
+    """Measure Handler.json's ASCII body and the compact UTF-8 JSON string inside the MCP frame."""
+    if len(json.dumps(page)) > CHAT_STOP_PAGE_BYTES:
+        return False
+    compact = json.dumps(page, separators=(",", ":"), ensure_ascii=False)
+    compact = compact.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+    return len(json.dumps(compact, ensure_ascii=False).encode()) <= CHAT_STOP_PAGE_BYTES
+
+
+def chat_stop_page(generation, row, candidates, total, limit, query):
+    """Publish a snapshot. Scrub the lookahead row too, before any hidden character removal or byte limit."""
+    stop = dict(chat_stop_view(row), stop_uid=row["stop_uid"], settled=row["settled"], detail=row["detail"],
+                hand=row["hand"])
+    source = dict(db=generation, stop=stop, closed_older=candidates, closed_older_count=total)
+    page = scrub(source)
+    page["applied"] = [key for key in ("clean_hidden", "after", "limit") if key in query]
+    if query.get("clean_hidden") == "1":
+        meta = {"boot": CHANGE["boot"]}
+        if any(page[key] != value for key, value in source.items()):
+            meta["masked"] = True
+        # The helper's detail is the only free text. The remaining fields are identifiers, enums or numbers.
+        detail = page["stop"]["detail"]
+        if detail is not None:
+            clean, removed, _, failure = hidden_counted(detail, "chat stop detail")
+            page["stop"]["detail"] = hidden.WITHHELD if failure else clean
+            if failure:
+                meta["hidden_withheld"] = True
+            elif removed:
+                meta["hidden_removed"] = removed
+        page["_mcp_meta"] = meta
+    shown = page["closed_older"]
+    # A stop has at most 300 characters of detail. It and one fixed-size message reference always fit.
+    # Measure the actual cursor too. Only advance past items that were emitted.
+    size = min(limit, len(shown))
+    while True:
+        more = size < len(shown)
+        page.update(closed_older=shown[:size], closed_older_more=more,
+                    next_after=shown[size - 1]["id"] if more and size else None)
+        if chat_stop_page_fits(page) or size <= 1:
+            return page
+        size -= 1
+
+
+def chat_stop_act(agent, body, hand, include_closed_older=False):
     """POST /ui/chats/<agent>/stop, under LOCK (command_run): the owner's press of Stop in the chat of `agent` for
     `body["message"]` (owner feature chat_stop). A press that came too late is no error: when chat_stoppable does not
     give that message (its reply came, its turn ended, or a press of it stands), the answer is changed false and
@@ -1664,10 +2152,11 @@ def chat_stop_act(agent, body, hand):
         raise Refusal(404, code="no_such_agent")
     request = body["message"]
     row = read_row("SELECT * FROM chat_stops WHERE request=? AND agent=?", (request, agent))
+    generation = kv_get("db_id")
     if chat_stoppable(agent) != request:
-        return {"stop": chat_stop_view(row), "changed": False}
+        return chat_stop_receipt(row, False, generation, include_closed_older)
     asked = read_row(CHAT_STOP_ROWS + "u.request_id=?", (request,))
-    manager, generation, t0 = role_of(agent) == "manager", kv_get("db_id"), now()
+    manager, t0 = role_of(agent) == "manager", now()
     # A press stops the whole turn: it closes too the owner's older messages that the turn works on, each with a row
     # of its own before the press's own, so that the newest row of the agent is the press's (chat_stops_newest).
     # A worker's or a lead's chat gives each message that has no reply again at each read, and its poll signals it:
@@ -1687,6 +2176,15 @@ def chat_stop_act(agent, body, hand):
         f"SELECT id, title FROM tasks WHERE ask IN ({','.join('?' * len(asks))}) AND {OPEN_TASK} AND "
         "(owner=? OR requester=?) ORDER BY id", (*asks, agent, agent))
 
+    def insert(message, state, settled=None, detail=None):
+        in_transaction("chat_stop_act insert")
+        columns = "agent,request,state,created,settled,detail,hand"
+        values = (agent, message, state, t0, settled, detail, hand)
+        if chat_stop_uid_column_ready():
+            columns += ",stop_uid"
+            values += (str(uuid.uuid4()),)
+        return DB.execute(f"INSERT INTO chat_stops({columns}) VALUES({','.join('?' * len(values))})", values).lastrowid
+
     def closed(r, stop_id):
         in_transaction("chat_stop_act closed")       # each caller is inside the transaction below
         extra = json.loads(r["extra"] or "{}")
@@ -1700,16 +2198,13 @@ def chat_stop_act(agent, body, hand):
         else:
             shut = []
             for r in older:
-                shut.append(DB.execute("INSERT INTO chat_stops(agent,request,state,created,settled,detail,hand) "
-                                       "VALUES(?,?,'stopped',?,?,?,?)",
-                                       (agent, r["request_id"], t0, t0, f"closed with the press of Stop for "
-                                        f"M-{asked['event_id']}", hand)).lastrowid)
+                shut.append(insert(r["request_id"], "stopped", t0, f"closed with the press of Stop for "
+                                   f"M-{asked['event_id']}"))
                 closed(r, shut[-1])
-            sid = DB.execute("INSERT INTO chat_stops(agent,request,state,created,hand) VALUES(?,?,'requested',?,?)",
-                             (agent, request, t0, hand)).lastrowid
+            sid = insert(request, "requested")
             closed(asked, sid)
             line = DB.execute(*event_row(agent, "say" if manager else "chat", None,
-                                         chat_stop_line(asked, tasks, older), t0,
+                                         chat_stop_line(asked, tasks, older, hand=hand), t0,
                                          json.dumps(dict(QUIET_SAY, stop=sid) if manager else
                                                     {"generation": generation, "stop": sid}), None)).lastrowid
             DB.execute(f"UPDATE chat_stops SET line=? WHERE id IN ({','.join('?' * (len(shut) + 1))})",
@@ -1721,7 +2216,12 @@ def chat_stop_act(agent, body, hand):
     shut_words = f"; it closes {', '.join('M-' + str(r['event_id']) for r in older)} too" if older else ""
     log("owner", f"Stop in the chat of {agent} for M-{asked['event_id']} saved as S-{sid}: its helper interrupts the "
                  f"turn{shut_words}" + request_hand_words(hand, None))
-    return {"stop": chat_stop_view(read_row("SELECT * FROM chat_stops WHERE id=?", (sid,))), "changed": True}
+    candidates = None
+    if include_closed_older and row is None:
+        candidates = chat_stop_older_view((s, r["request_id"], r["event_id"], r["kind"], r["hand"])
+                                          for s, r in zip(shut, older))
+    current = read_row("SELECT * FROM chat_stops WHERE id=?", (sid,))
+    return chat_stop_receipt(current, True, generation, include_closed_older, candidates)
 
 
 def mobile_agent(name, config, stops=None, waiting=None, open_count=None):
@@ -2051,6 +2551,44 @@ def ended_mark():
     return hashlib.sha256(json.dumps([r[k] for k in r.keys()]).encode()).hexdigest()[:16]
 
 
+def phone_ended_page(query):
+    """Release A, newest task first. Leave a row for the next page if it fits there in full."""
+    if query.keys() & {"chat", "from", "window", "blocks", "block"}:
+        return 400, {"error": "Use a task page separately from a chat, window or block."}, None
+    try:
+        clean = phone_flag(query, "clean_hidden")
+        limit = phone_number(query.get("limit", 20), "limit", 1, 50)
+        before = phone_number(query["before"], "before", 1) if "before" in query else None
+    except ValueError as e:
+        return 400, refusal_body(e), None
+    with LOCK:
+        generation = kv_get("db_id")
+        if ("db" in query or before is not None) and query.get("db") != generation:
+            return 409, refusal_words.answer("hub_changed"), None
+        # No first-page sentinel: the newest id can itself be the largest SQLite integer.
+        sql = f"SELECT {PHONE_HEAD_COLUMNS} FROM tasks WHERE state IN {ENDED_STATES}" + (" AND id<?" if before else "")
+        rows = q(sql + " ORDER BY id DESC LIMIT ?", (before, limit + 1) if before else (limit + 1,))
+    page = dict(db=generation, tasks=[], more=False, next_before=None,
+                applied=sorted(query.keys() & {"clean_hidden", "limit", "before"}))
+    if clean:
+        page["_mcp_meta"] = {"boot": CHANGE["boot"]}
+    with logins_held(secret_key()):
+        for i, row in enumerate(rows[:limit]):
+            more = i + 1 < len(rows)
+            trial = dict(page, more=more, next_before=row["id"] if more else None)
+            if clean:
+                trial["_mcp_meta"] = page["_mcp_meta"].copy()
+            head = dict({k: row[k] for k in MOBILE_HEAD + ("trigger_id",)}, limit=None, title=owner_task_title(row))
+            head = phone_display(head, trial.get("_mcp_meta"))
+            if clean and phone_bytes(dict(trial, tasks=[head])) > PHONE_PAGE_BYTES:
+                head = phone_short_head(head)
+            trial["tasks"] = [*page["tasks"], head]
+            if clean and phone_bytes(trial) > PHONE_PAGE_BYTES:
+                break
+            page = trial
+    return 200, page, {"Cache-Control": "no-store"}
+
+
 def phone_ended(query):
     """GET /ui/mobile/ended after ui_allowed (owner API 1.166): the head of every ended task, by id, with the schedule
     it ran for, and the mark of GET /ui/mobile that it is of. A device reads it when that mark changes, and its Tasks
@@ -2066,6 +2604,8 @@ def phone_ended(query):
 
     Owner API 1.270 (owner feature ended_blocks): with `window`, `blocks` or `block`, the heads of the newest ids and
     the older ones in blocks (ended_read), for the Windows app's Ended lane, which needs every head."""
+    if query.get("clean_hidden", "0") != "0" or query.keys() & {"limit", "before"}:
+        return phone_ended_page(query)
     generation = kv_get("db_id")
     if query.get("db") != generation:               # a read of a generation that the client holds (its mark)
         return 409, refusal_words.answer("hub_changed"), None

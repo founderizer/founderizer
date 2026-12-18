@@ -15996,13 +15996,15 @@ UV_BUILDS = {   # gh_platform's name for a system: (the archive's target, its SH
     "macOS_amd64": ("x86_64-apple-darwin", "20c47e4c1f630b8abaff8c291fa9b9aa300fef92c4fbff95adf198b55287cda7"),
     "macOS_arm64": ("aarch64-apple-darwin", "81b811b57e4624df7ed3aac148e0359100d9962f3d9dce00aec533dc2e086731"),
 }
-NODE_VERSION = "26.13.0"        # the Node.js long-term-support release of 28 October 2026
+# A new pin of Node is a new folder for each npm install (package_folder): the installs of the pin before stay as
+# they were, for each session that still runs them.
+NODE_VERSION = "26.15.1"        # the Node.js security release of 17 December 2026 (CVE-2026-143945)
 NODE_DIST = "https://nodejs.org/dist"
-NODE_BUILDS = {  # (the archive's target, its SHA-256 in the release's SHASUMS256.txt)
-    "linux_amd64": ("linux-x64", "5848553868b402d3fabb5b09270649977780a390f832155721025a08b5104455"),
-    "linux_arm64": ("linux-arm64", "439e9c438acdf6a6ffe47418da709153d66c4bed812e30a473faacb107dd2791"),
-    "macOS_amd64": ("darwin-x64", "525c9b29bb0263d687de60a4cec0e2a6db876a8eb032369e5795eca71e7c358e"),
-    "macOS_arm64": ("darwin-arm64", "d38bd5e5a2ddce6bbb5ce45e46e208337da4d51fffe611e567fd32073d6439f6"),
+NODE_BUILDS = {  # (the archive's target, its SHA-256 in the release's SHASUMS256.txt, signed by a release key)
+    "linux_amd64": ("linux-x64", "1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd"),
+    "linux_arm64": ("linux-arm64", "445cbe20f8dd106dabd470c81bcb0f7758684dac81dc2b68dffcb8af6de927b5"),
+    "macOS_amd64": ("darwin-x64", "e03baed9ebdf74d98987bff133984d3546458ace517fe6669c6e995ff0c61a32"),
+    "macOS_arm64": ("darwin-arm64", "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515"),
 }
 # Google's Chrome DevTools MCP, the one browser tool of an agent on a Linux server (build plan 04, D4 and D13): the
 # fleet's own package, pinned beside the Node that runs it, and installed by the route of the owner's npm servers
@@ -16141,26 +16143,28 @@ def program_tool(kind, fetch=None, run=subprocess.run):
     if not os.path.exists(os.path.join(folder, "ready")):
         program_unpack(kind, version, digest, folder, name, fetch)
     program_starts(f"{kind} {version}",
-                   os.path.join(folder, name, "uv") if kind == "uv" else os.path.join(folder, name, "bin", "node"), run)
+                   os.path.join(folder, name, "uv") if kind == "uv" else os.path.join(folder, name, "bin", "node"), run,
+                   None if kind == "uv" else f"v{version}")
     return folder
 
 
 class NotStarting(Refused):
-    """The program of a pinned tool does not start on this machine (program_starts). check: its name and its path,
-    with which each later session start checks it again (package_in_place)."""
+    """The program of a pinned tool does not start on this machine (program_starts). check: its name, its path and
+    the version that it must say, with which each later session start checks it again (package_in_place)."""
 
     def __init__(self, words, check):
         super().__init__(words)
         self.check = check
 
 
-def program_starts(name, program, run=subprocess.run):
-    """Nothing when the program of a pinned tool (name: "node 26.13.0") starts on this machine: its --version ends
-    with 0. Else NotStarting, in plain words: the system's loader names a library that is missing
-    (PROGRAM_LIBRARIES), or this machine cannot run the program at all. The install's npm or uv step would fail in
-    its place, with the loader's own words."""
+def program_starts(name, program, run=subprocess.run, version=None):
+    """Nothing when the program of a pinned tool (name: "node 26.15.1") starts on this machine: its --version ends
+    with 0, and says exactly version where one is given (Node's "v26.15.1"). Else NotStarting, in plain words: the
+    system's loader names a library that is missing (PROGRAM_LIBRARIES), this machine cannot run the program at all,
+    or the program is another release than the pin. The install's npm or uv step would fail in its place, with the
+    loader's own words."""
     def refused(words):
-        return NotStarting(f"{name} does not start" + words, (name, program))
+        return NotStarting(f"{name} does not start" + words, (name, program, version))
     try:
         done = run([program, "--version"], env={"HOME": os.path.expanduser("~"), "PATH": PROGRAM_PATH},
                    cwd=programs_dir(), capture_output=True, text=True, timeout=PROGRAM_START_WAIT,
@@ -16170,6 +16174,8 @@ def program_starts(name, program, run=subprocess.run):
     except OSError as e:
         raise refused(f" on this machine: {e.strerror or type(e).__name__}") from None
     if done.returncode == 0:
+        if version is not None and (done.stdout or "").strip() != version:
+            raise refused(f" on this machine: its --version says {(done.stdout or '').strip()[:60]!r}, not {version}")
         return
     said = " ".join((done.stderr or done.stdout or "").split())
     missing = re.search(r"error while loading shared libraries: ([^\s:]+): cannot open shared object file", said)
@@ -16227,14 +16233,26 @@ def program_unpack(kind, version, digest, folder, name, fetch=None):
 
 def package_folder(package):
     """The folder of one package of a program server: ~/.fleet/programs/<registry>/<name>/<version>@<as_of>, with
-    +<bin> when team.json names the program to run, so that another choice of it is another install."""
+    +<bin> when team.json names the program to run, so that another choice of it is another install, and for npm
+    with ~node<NODE_VERSION>, the Node that its ready.json runs (no name, version or program holds "~"), so that a new
+    pin of Node is a new install beside the one before, which no step here removes (drop_old_packages)."""
     return os.path.join(programs_dir(), package["registry"], package["name"].replace("/", "+"),
-                        f"{package['version']}@{package['as_of']}" + (f"+{package['bin']}" if package.get("bin") else ""))
+                        f"{package['version']}@{package['as_of']}" + (f"+{package['bin']}" if package.get("bin") else "")
+                        + (f"~node{NODE_VERSION}" if package["registry"] == "npm" else ""))
+
+
+def pinned_node(program):
+    """True when program is the node of the pinned Node's own folder, node-v<NODE_VERSION>-<target>/bin/node, for a
+    target of NODE_BUILDS (program_tool)."""
+    top = os.path.dirname(os.path.dirname(program))
+    return (os.path.basename(program) == "node" and os.path.basename(os.path.dirname(program)) == "bin" and
+            os.path.basename(top) in {f"node-v{NODE_VERSION}-{target}" for target, _ in NODE_BUILDS.values()})
 
 
 def package_ready(package):
     """What a package that is in place runs, from its ready.json: {"program": [the interpreter, its options, the
-    program], "path": the PATH of the program}, or None while it is not in place."""
+    program], "path": the PATH of the program}, or None while it is not in place. An npm install is in place only
+    when its ready.json runs the pinned Node (pinned_node)."""
     try:
         with open(os.path.join(package_folder(package), "ready.json"), encoding="utf-8") as f:
             ready = json.load(f)
@@ -16243,6 +16261,8 @@ def package_ready(package):
     program = ready.get("program") if isinstance(ready, dict) else None
     if not (isinstance(program, list) and program and all(isinstance(x, str) for x in program) and
             os.path.isabs(program[0]) and isinstance(ready.get("path"), str)):
+        return None
+    if package["registry"] == "npm" and not pinned_node(program[0]):
         return None
     return {"program": program, "path": ready["path"]}
 
@@ -16433,7 +16453,8 @@ def install_again(folder, install):
     if not (install and install["error"] and install.get("check")):
         return False
     try:
-        program_starts(*install["check"])
+        name, program, *version = install["check"]
+        program_starts(name, program, version=(version or [None])[0])
     except Refused as e:
         with PACKAGE_INSTALLS_LOCK:
             install["error"] = str(e)
@@ -16524,16 +16545,19 @@ def package_waits(name, package, notes, waits, seen=None):
 
 
 def drop_old_packages(package, catalog):
-    """The folders of other versions of this package that no server of this checkout's catalog names any more."""
+    """The folders of other versions of this package that no server of this checkout's catalog names any more. For
+    npm, only installs of the pinned Node (~node<NODE_VERSION>, package_folder): one of another Node, or from before
+    the Node was in the name, is never removed here."""
     kept = {package_folder(t["package"]) for t in catalog.values() if t.get("package")} | {package_folder(package)}
     parent = os.path.dirname(package_folder(package))
+    mine = (lambda name: package["registry"] != "npm" or name.endswith(f"~node{NODE_VERSION}"))
     others = sorted((p for p in (os.path.join(parent, n) for n in os.listdir(parent)) if p not in kept and
-                     os.path.isdir(p) and not os.path.basename(p).startswith(".")),
+                     os.path.isdir(p) and not os.path.basename(p).startswith(".") and mine(os.path.basename(p))),
                     key=os.path.getmtime) if os.path.isdir(parent) else []
     kept |= set(others[-1:])        # the newest earlier one stays, for a session that still runs it
     for left in os.listdir(parent) if os.path.isdir(parent) else ():
         path = os.path.join(parent, left)
-        if path not in kept and os.path.isdir(path) and not left.startswith("."):
+        if path not in kept and os.path.isdir(path) and not left.startswith(".") and mine(left):
             shutil.rmtree(path, ignore_errors=True)
 
 

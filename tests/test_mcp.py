@@ -2289,6 +2289,8 @@ class Programs(unittest.TestCase):
         folder.mkdir(parents=True)
         ready = {"program": [str(folder / "bin" / "python"), "-I", str(folder / "bin" / "mcp-server-odoo")],
                  "path": str(folder / "bin") + ":/usr/bin:/bin"}
+        if package["registry"] == "npm":                # run by the pinned Node (package_ready)
+            ready["program"][0] = self.node_ready(self.tmp / "pin", fleet.NODE_VERSION)["program"][0]
         (folder / "ready.json").write_text(json.dumps(ready))
         return ready
 
@@ -2689,6 +2691,102 @@ class Programs(unittest.TestCase):
         fleet.drop_old_packages(package, {})
         self.assertEqual(sorted(p.name for p in Path(fleet.package_folder(package)).parent.iterdir()),
                          sorted(Path(fleet.package_folder(p)).name for p in (package, older)))
+
+    def node_ready(self, folder, version, target="linux-x64"):
+        """A ready.json in folder as an npm install leaves it, its program run by the Node of `version`."""
+        node = self.home / "programs" / "tools" / f"node-{version}-{target}" / f"node-v{version}-{target}" / "bin" / "node"
+        ready = {"program": [str(node), str(Path(folder) / "node_modules" / "@acme" / "files-mcp" / "bin" / "cli.js")],
+                 "path": str(node.parent) + ":/usr/bin:/bin"}
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        (Path(folder) / "ready.json").write_text(json.dumps(ready))
+        return ready
+
+    def test_an_npm_install_run_by_another_node_is_not_in_place(self):
+        """CVE-2026-143945 (T-11996): a ready.json whose Node is not the pinned one is no install of this pin, so the
+        start installs the package again with the pinned Node. A PyPI install has no Node and stays as it was."""
+        package = lifecycle.mcp_package("x", FILES["package"])
+        folder = fleet.package_folder(package)
+        for version in ("26.13.0", "26.15.10", "6.15.1"):
+            with self.subTest(version=version):
+                self.node_ready(folder, version)
+                self.assertIsNone(fleet.package_ready(package))
+        for target in ("linux-x64", "darwin-arm64"):
+            ready = self.node_ready(folder, fleet.NODE_VERSION, target)
+            self.assertEqual(fleet.package_ready(package), ready)
+        odoo = lifecycle.mcp_package("x", ODOO["package"])
+        ready = self.ready(ODOO)
+        self.assertEqual(fleet.package_ready(odoo), ready)
+
+    def test_a_new_node_pin_installs_npm_packages_beside_the_old_ones(self):
+        """The install of the Node pin before (26.13.0) stays as it was, ready.json and all, for each session that
+        still runs it: the pinned Node's install goes into a folder of its own, and no removal of older versions
+        takes a folder of another Node (T-11996)."""
+        import datetime
+        package = lifecycle.mcp_package("x", FILES["package"])
+        parent = self.home / "programs" / "npm" / "@acme+files-mcp"
+        legacy = {name: parent / name for name in ("2.1.0@2026-11-08", "2.0.0@2026-11-01", "1.9.0@2026-10-01")}
+        for age, (name, folder) in enumerate(legacy.items()):
+            self.node_ready(folder, "26.13.0")
+            (folder / "node_modules").mkdir()
+            (folder / "node_modules" / "kept").write_text(name)
+            os.utime(folder, (time.time() - (age + 1) * 100,) * 2)
+        before = {name: (folder / "ready.json").read_text() for name, folder in legacy.items()}
+        tools = {"node": str(self.home / "programs" / "tools" / f"node-{fleet.NODE_VERSION}-linux-x64")}
+        asked, run = self.install_steps("npm")
+        with patch.object(fleet, "program_run", run), \
+                patch.object(fleet, "program_tool", lambda kind, *a, **k: tools[kind]), \
+                patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ready = fleet.ensure_package(FILES["package"], today=datetime.date(2026, 11, 15))
+        new = Path(fleet.package_folder(package))
+        self.assertNotIn(new, legacy.values())
+        self.assertEqual(new.name, f"2.1.0@2026-11-08~node{fleet.NODE_VERSION}")
+        self.assertEqual([a[a.index("--prefix") + 1] for a, _ in asked], [str(new)] * 2)
+        self.assertTrue(ready["program"][0].startswith(tools["node"] + os.sep), ready)
+        for name, folder in legacy.items():
+            self.assertEqual(((folder / "ready.json").read_text(), (folder / "node_modules" / "kept").read_text()),
+                             (before[name], name))
+        # the removal of older versions takes only installs of this Node: none of an earlier or a later pin
+        mine = {v: Path(fleet.package_folder(dict(package, version=v))) for v in ("2.0.0", "1.9.0")}
+        later = parent / "2.1.0@2026-11-08~node99.0.0"
+        for age, folder in enumerate([*mine.values(), later]):
+            folder.mkdir()
+            os.utime(folder, (time.time() - (age + 1) * 10,) * 2)
+        fleet.drop_old_packages(package, {})
+        self.assertEqual(sorted(parent.iterdir()), sorted([new, mine["2.0.0"], later, *legacy.values()]))
+
+    def test_the_pinned_node_says_exactly_its_own_version(self):
+        """A Node folder whose program starts but is not the pinned release (another --version) is refused, at the
+        install and again at each later check of a failed install (install_again)."""
+        target = fleet.NODE_BUILDS["linux_amd64"][0]
+        top = f"node-v{fleet.NODE_VERSION}-{target}"
+        for said in ("v26.13.0", "v99.0.0", f"v{fleet.NODE_VERSION}.1", "", f"node v{fleet.NODE_VERSION}"):
+            raw, digest = self.tool_archive({f"{top}/bin/node": f"#!/bin/sh\necho '{said}'\n".encode()})
+            shutil.rmtree(self.home / "programs" / "tools", ignore_errors=True)
+            with self.subTest(said=said), patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
+                    patch.dict(fleet.NODE_BUILDS, {"linux_amd64": (target, digest)}):
+                with self.assertRaisesRegex(fleet.NotStarting, rf"^node {re.escape(fleet.NODE_VERSION)} does not "
+                                                               rf"start on this machine: its --version says") as refused:
+                    fleet.program_tool("node", lambda request, timeout=None: Answer(raw=raw))
+                install = {"error": "x", "thread": None, "check": refused.exception.check}
+                self.assertFalse(fleet.install_again("folder", install))   # a later start's check refuses it too
+                self.assertIn("its --version says", install["error"])
+        raw, digest = self.tool_archive({f"{top}/bin/node": f"#!/bin/sh\necho 'v{fleet.NODE_VERSION}'\n".encode()})
+        shutil.rmtree(self.home / "programs" / "tools")
+        with patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
+                patch.dict(fleet.NODE_BUILDS, {"linux_amd64": (target, digest)}):
+            self.assertTrue(fleet.program_tool("node", lambda request, timeout=None: Answer(raw=raw)).endswith(
+                f"node-{fleet.NODE_VERSION}-{target}"))
+
+    def test_the_node_pin_is_26_15_1_with_the_digests_of_its_signed_sums(self):
+        """CVE-2026-143945 (CVSS 9.8) is in Node 26.0.0 up to 26.15.0. The four SHA-256s are those of the release's
+        SHASUMS256.txt, whose signature by a release key of the nodejs/node README was checked (T-11996)."""
+        self.assertEqual(fleet.NODE_VERSION, "26.15.1")
+        self.assertEqual(fleet.NODE_BUILDS, {
+            "linux_amd64": ("linux-x64", "1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd"),
+            "linux_arm64": ("linux-arm64", "445cbe20f8dd106dabd470c81bcb0f7758684dac81dc2b68dffcb8af6de927b5"),
+            "macOS_amd64": ("darwin-x64", "e03baed9ebdf74d98987bff133984d3546458ace517fe6669c6e995ff0c61a32"),
+            "macOS_arm64": ("darwin-arm64", "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515")})
 
     def test_the_rules_of_flags_urls_runners_and_hosts(self):
         for flag, secret in (("--access-token", True), ("--api-key", True), ("--pass", True), ("--bearer", True),

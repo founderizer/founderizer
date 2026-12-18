@@ -3,8 +3,12 @@ press can stop a turn (agents[].chat_stop), the press (POST /ui/chats/<agent>/st
 message's reply does with a stopped message. The owner, 21 November 2026: "Yes, add Stop (Recommended)". A test's own
 database and stand-in helper reports: no AI call, no runtime, no session."""
 import datetime
+import hashlib
 import json
 import os
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -16,7 +20,7 @@ import uuid
 import fleet
 import hub
 import test_ui_api
-from leftovers import scratch_home
+from leftovers import ROOT, scratch_home
 
 CONTEXT = ("test-generation", "owner-chat", "1")        # the owner chat of the test generation (chat_fence)
 
@@ -1732,6 +1736,465 @@ class ChatStop(test_ui_api.OwnerAPI):
         self.assertIn("No, only one.", self.read())                 # its next turn
         self.assertEqual(self.stop_keys().get("leo"), fixed["request_id"])
 
+    # The owner computer's separate route keeps a bounded receipt and a permanent reference to the outcome.
+    TOOL = "/ui/chats/leo/stop-tool"
+    TOOL_HEADERS = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/test"}
+    STOP_KEYS = {"ok", "request_id", "client", "replayed", "db", "stop_uid", "stop", "changed",
+                 "closed_older", "closed_older_count", "closed_older_truncated"}
+
+    def tool_press(self, message, headers=None, **fields):
+        data = self.command(message=message, **fields)
+        first = None
+        for replayed in (False, True):
+            code, receipt = self.request(self.TOOL, data, headers or self.TOOL_HEADERS)
+            self.assertEqual(code, 200, receipt)
+            self.assertEqual(set(receipt), self.STOP_KEYS)
+            self.assertIs(receipt["ok"], True)
+            self.assertIs(receipt["replayed"], replayed)
+            self.check_bytes(receipt, 6144, 8192)
+            if first is None:
+                first = receipt
+            else:
+                self.assertEqual(receipt, dict(first, replayed=True))
+        return first
+
+    def check_bytes(self, obj, raw, double):
+        self.assertLessEqual(len(json.dumps(obj).encode()), raw)
+        text = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).replace(
+            "\u2028", "\\u2028").replace("\u2029", "\\u2029")
+        self.assertLessEqual(len(json.dumps(text, ensure_ascii=False).encode()), double)
+
+    def outcome(self, uid, params=""):
+        return self.request(f"/ui/chat-stops/{uid}?db=test-generation{params}")
+
+    def test_briefing_offers_a_press_and_command_lookup_only_confirms_it(self):
+        def agents():
+            code, page = self.request("/ui/briefing?clean_hidden=1&include_features=1")
+            self.assertEqual(code, 200, page)
+            self.check_bytes(page, 16384, 22528)
+            return {a["name"]: a for a in page["agents"]["items"]}
+
+        message = self.send("Check this file.")["request_id"]
+        self.assertNotIn("chat_stop", agents()["leo"])
+        self.read()
+        offered = agents()
+        self.assertEqual(offered["leo"]["chat_stop"], message)
+        self.assertNotIn("chat_stop", offered["manager"])
+        press = self.tool_press(offered["leo"]["chat_stop"])
+        self.assertTrue(press["changed"])
+        self.assertNotIn("chat_stop", agents()["leo"])
+        rid = press["request_id"]
+        stored = json.loads(hub.q1("SELECT result FROM ui_controls WHERE request_id=?", (rid,))["result"])
+        self.assertEqual((stored["_claim_db"], stored["stop_uid"]), ("test-generation", press["stop_uid"]))
+        for query in ("", "&clean_hidden=1"):
+            code, data = self.request(f"/ui/commands/{rid}?db=test-generation{query}", headers=self.TOOL_HEADERS)
+            self.assertEqual((code, data["state"], data["route"], data["hand"], data["client_matches"]),
+                             (200, "committed", "chats/leo/stop-tool", "tool", True))
+            self.assertEqual((data["receipt"], data["committed_base_revision"]), (None, None))
+            for private in ("_claim_db", "stop_uid", press["stop_uid"], message):
+                self.assertNotIn(private, json.dumps(data))
+
+    def test_tool_one_press_retry_and_existing_primary_or_sibling(self):
+        older = self.send("First.")
+        asked = self.send("Second.")["request_id"]
+        self.read()
+        unread = self.send("Leave this open.")
+        first = self.tool_press(asked.upper())
+        uid, stop = first["stop_uid"], first["stop"]
+        self.assertEqual(str(uuid.UUID(uid)), uid)
+        self.assertEqual((first["changed"], first["db"], stop["message"], stop["state"]),
+                         (True, "test-generation", asked, "requested"))
+        sibling = hub.q1("SELECT * FROM chat_stops WHERE request=?", (older["request_id"],))
+        closed = [{"id": sibling["id"], "message": older["request_id"], "event_id": older["event_id"],
+                   "kind": "message", "hand": "app"}]
+        self.assertEqual(first["closed_older"], closed)
+        self.assertNotEqual(sibling["stop_uid"], uid)
+        self.assertIsNone(hub.q1("SELECT 1 FROM chat_stops WHERE request=?", (unread["request_id"],)))
+        again = self.tool_press(asked)
+        self.assertEqual((again["changed"], again["stop_uid"], again["stop"], again["closed_older"]),
+                         (False, uid, stop, closed))
+        small = self.tool_press(older["request_id"])
+        self.assertEqual((small["changed"], small["stop_uid"], small["closed_older"], small["closed_older_count"]),
+                         (False, sibling["stop_uid"], [], 0))
+        code, page = self.outcome(small["stop_uid"])
+        self.assertEqual((code, page["closed_older"], page["closed_older_count"], page["closed_older_more"],
+                          page["next_after"]), (200, [], 0, False, None))
+        self.assertEqual(self.answer(stop["id"], confirmed=False)[1]["state"], "not_confirmed")
+        self.assertEqual(self.outcome(uid)[1]["stop"]["state"], "not_confirmed")
+        retry = self.tool_press(asked, headers={"X-Fleet-Client": "test", "Content-Type": "application/json"})
+        self.assertEqual((retry["changed"], retry["stop_uid"], retry["stop"], retry["closed_older"]),
+                         (True, uid, stop, closed))
+        self.assertEqual([r["hand"] for r in hub.q("SELECT hand FROM chat_stops ORDER BY id")], ["tool", "other"])
+        self.assertEqual(len(self.events("leo", "chat_stop")), 2)
+        lines = [e["text"] for e in self.events("leo", "chat") if json.loads(e["extra"]).get("stop")]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("The owner (through their AI session) pressed Stop", lines[0])
+        self.assertIn("through a program", hub.call_tool("leo", "start_task", {"in_reply_to": asked}, CONTEXT)[0])
+        self.answer(stop["id"])
+        self.assertEqual(self.outcome(uid)[1]["stop"]["state"], "stopped")
+        self.assertFalse(self.tool_press(asked)["changed"])
+
+    def test_tool_late_press_only_writes_a_receipt_and_native_shape_stays_the_same(self):
+        asked = self.send("First.")["request_id"]
+        self.read()
+        self.chat_turn("leo")
+        before = self.count("events")
+        late = self.tool_press(asked)
+        self.assertEqual((late["changed"], late["db"], late["stop"], late["stop_uid"], late["closed_older"],
+                          late["closed_older_count"], late["closed_older_truncated"]),
+                         (False, "test-generation", None, None, [], 0, False))
+        self.assertEqual((self.count("events"), self.count("chat_stops")), (before, 0))
+        asked = self.send("Second.")["request_id"]
+        self.read()
+        rid = str(uuid.uuid4())
+        code, native = self.press(asked, request_id=rid)
+        row = hub.q1("SELECT * FROM chat_stops WHERE request=?", (asked,))
+        expected = dict(stop=dict(id=row["id"], agent="leo", message=asked, state="requested", created=row["created"]),
+                        changed=True, ok=True, request_id=rid, client="founderizer-swift/1/test", replayed=False)
+        self.assertEqual((code, json.dumps(native)), (200, json.dumps(expected)))
+        self.assertEqual(json.dumps(self.press(asked, request_id=rid)[1]), json.dumps(dict(expected, replayed=True)))
+        self.assertEqual(self.tool_press(asked)["stop_uid"], row["stop_uid"])
+        self.assertEqual(self.request(self.TOOL, self.command(message=asked, request_id=rid))[1]["code"],
+                         "command_reused")
+
+    def test_tool_masks_fresh_and_replayed_values_and_rejects_restored_claims_in_order(self):
+        def register(text):
+            salt = uuid.uuid4().hex
+            hub.ins("INSERT INTO secrets(label,salt,hash,len,username) VALUES(?,?,?,?,?)",
+                    (salt, salt, hashlib.sha256((salt + text).encode()).hexdigest(), len(text), ""))
+
+        asked = self.send("First.")["request_id"]
+        self.read()
+        register("test-generation")
+        rid = str(uuid.uuid4())
+        first = self.tool_press(asked, request_id=rid)
+        self.assertEqual((first["db"], first["request_id"]), (hub.MASK, rid))
+        stored = json.loads(hub.q1("SELECT result FROM ui_controls WHERE request_id=?", (rid,))["result"])
+        self.assertEqual(stored["_claim_db"], "test-generation")
+        register(first["stop_uid"])
+        self.assertEqual(self.tool_press(asked)["stop_uid"], hub.MASK)
+        data = self.command(request_id=rid, message=asked)
+        self.assertEqual(self.request(self.TOOL, data, self.TOOL_HEADERS)[1],
+                         dict(first, replayed=True, stop_uid=hub.MASK))
+        for params in ("", "&clean_hidden=1"):
+            code, page = self.outcome(first["stop_uid"], params)
+            self.assertEqual((code, page["db"], page["stop"]["stop_uid"]), (200, hub.MASK, hub.MASK))
+            if params:
+                self.assertIs(page["_mcp_meta"]["masked"], True)
+        masked = str(uuid.uuid4())
+        register(masked)
+        self.assertEqual(self.tool_press(asked, request_id=masked)["request_id"], hub.MASK)
+        hub.kv_set("db_id", "restored")
+        data["db"] = "restored"
+        for path, body, headers, reason in (
+                (self.TOOL, data, self.TOOL_HEADERS, "hub_changed_sending"),
+                (self.TOOL, data, None, "command_reused"),
+                (self.TOOL, dict(data, message=str(uuid.uuid4())), self.TOOL_HEADERS, "command_reused"),
+                ("/ui/chats/leo/stop", data, self.TOOL_HEADERS, "command_reused")):
+            code, answer = self.request(path, body, headers)
+            self.assertEqual((code, answer["code"]), (409, reason))
+        hub.q("UPDATE ui_controls SET result='' WHERE request_id=?", (rid,))
+        code, answer = self.request(self.TOOL, data, self.TOOL_HEADERS)
+        self.assertEqual((code, answer["code"]), (409, "command_interrupted"))
+        self.assertEqual(len(self.events("leo", "chat_stop")), 1)
+
+    def test_tool_stop_voice_comes_from_the_press_on_both_task_paths(self):
+        for agent, action in (("leo", "start_task"), ("manager", "create_task")):
+            asked = self.send("Write a report.", agent)
+            self.read(agent)
+            self.press(asked["request_id"], agent)
+            row = hub.q1("SELECT * FROM ui_requests WHERE request_id=?", (asked["request_id"],))
+            for hand, who in (("app", "The owner"), ("device", "The owner"), ("chat", "The owner"),
+                              ("tool", "The owner (through their AI session)"),
+                              ("other", "The owner (through a program)"),
+                              ("job", "The owner (through a program)"), ("manager", "[fleet manager]"),
+                              ("future", None), ("connected", None), (None, None)):
+                with self.subTest(agent=agent, hand=hand):
+                    line = hub.chat_stop_line(row, [], hand=hand)
+                    actor = "The owner" if hand is None else who
+                    start = (f"[hub] {actor} pressed Stop in this chat for their message " if actor
+                             else "[hub] Stop was pressed in this chat for message ")
+                    self.assertTrue(line.startswith(start), line)
+                    hub.q("UPDATE chat_stops SET hand=? WHERE request=?", (hand, asked["request_id"]))
+                    args = dict(title="Write the report", done_when="The report is ready.")
+                    if agent == "manager":
+                        args.update(owner="leo", why="It explains the work.", ask=f"M-{row['event_id']}",
+                                    asked="Write the report")
+                    else:
+                        args.update(in_reply_to=asked["request_id"])
+                    text, refused = hub.call_tool(agent, action, args, CONTEXT if agent == "leo" else None)
+                    self.assertTrue(refused, text)
+                    prefix = f"{who} pressed Stop" if who else "Stop was pressed"
+                    which = "their message" if hand in hub.OWNER_FORCE_HANDS else "message"
+                    self.assertIn(f"{prefix} in this chat, and that closed {which} M-{row['event_id']}", text)
+
+    def test_tool_outcome_checks_generation_before_path_and_cursor(self):
+        uid = str(uuid.uuid4())
+        for path in ("x", uid):
+            for query in ("", "?db=restored"):
+                code, answer = self.request("/ui/chat-stops/" + path + query)
+                self.assertEqual((code, answer["code"]), (409, "hub_changed"))
+        for bad in ("x", uid.upper(), uid.replace("-", ""), uid + "%00old"):
+            self.assertEqual(self.outcome(bad)[0], 400, bad)
+        for word in ("after=-1", "after=", "after=9223372036854775808", "after=00000000000000000000",
+                     "after=1.0", "after=%D9%A1", "limit=0", "limit=51", "limit=%2B1", "limit=1e1", "clean_hidden=2"):
+            self.assertEqual(self.outcome(uid, "&" + word)[0], 400, word)
+        self.assertEqual(self.outcome(uid, "&after=9223372036854775807&limit=1")[0], 404)
+        self.assertEqual(self.request(self.TOOL, self.command(message="bad"))[0], 400)
+        self.assertEqual(self.request("/ui/chat-stops/" + uid, self.command())[0], 404)
+        self.assertEqual(self.request(self.TOOL)[0], 404)
+        for agent in ("Bad", "nobody"):
+            code, answer = self.request(f"/ui/chats/{agent}/stop-tool", self.command(message=uid))
+            self.assertEqual((code, answer.get("code")), (404, "no_such_agent" if agent == "nobody" else None))
+        self.assertEqual(self.count("ui_controls"), 0)
+
+    def test_tool_pages_keep_every_id_at_both_byte_limits_and_scrub_before_slicing(self):
+        requests = [self.send(f"Line {i}.")["request_id"] for i in range(54)]
+        self.read()
+        with unittest.mock.patch.object(hub, "scrub", wraps=hub.scrub) as scrub:
+            first = self.tool_press(requests[-1], headers={"X-Fleet-Client": "founderizer-cli/" + "\xff" * 112,
+                                                         "Content-Type": "application/json"})
+        seen = [call.args[0] for call in scrub.call_args_list if isinstance(call.args[0], dict)
+                and "closed_older" in call.args[0]]
+        self.assertEqual([len(x["closed_older"]) for x in seen], [53, 20])
+        self.assertTrue(all(isinstance(item, dict) for x in seen for item in x["closed_older"]))
+        self.assertEqual((len(first["closed_older"]), first["closed_older_count"], first["closed_older_truncated"]),
+                         (20, 53, True))
+        existing = self.tool_press(requests[-1])
+        self.assertEqual((existing["closed_older"], existing["closed_older_count"]), (first["closed_older"], 53))
+        self.check_bytes(existing, 4096, 8192)
+        uid = first["stop_uid"]
+        self.assertEqual(self.outcome(uid)[1]["applied"], [])
+        self.assertEqual(self.outcome(uid, "&limit=1")[1]["applied"], ["limit"])
+        self.assertEqual(self.outcome(uid, "&clean_hidden=0")[1]["applied"], ["clean_hidden"])
+        with unittest.mock.patch.object(hub, "scrub", wraps=hub.scrub) as scrub:
+            self.outcome(uid, "&limit=1")
+        self.assertIn(2, [len(c.args[0]["closed_older"]) for c in scrub.call_args_list
+                          if isinstance(c.args[0], dict) and "closed_older" in c.args[0]])
+        # A deleted card can take an answer with it. Both the count and the cursor must use the join.
+        hub.q("UPDATE ui_requests SET kind='answer' WHERE request_id=?", (requests[30],))
+        hub.q("DELETE FROM ui_requests WHERE kind='answer' AND request_id=?", (requests[30],))
+        want = [r["id"] for r in hub.q("SELECT id FROM chat_stops WHERE request NOT IN (?,?) ORDER BY id",
+                                        (requests[30], requests[-1]))]
+        self.assertEqual(hub.CHAT_STOP_PAGE_BYTES, 16384)
+        self.answer(first["stop"]["id"], detail="done\u200b " + "\U0001f600" * 60 + "\u2028")
+        for budget in (16384, 6000):
+            for limit in (1, 20, 50):
+                for clean in (False, True):
+                    with self.subTest(budget=budget, limit=limit, clean=clean), \
+                            unittest.mock.patch.object(hub, "CHAT_STOP_PAGE_BYTES", budget):
+                        got, after = [], 0
+                        while True:
+                            params = f"&after={after}&limit={limit}" + ("&clean_hidden=1" if clean else "")
+                            code, page = self.outcome(uid, params)
+                            self.assertEqual(code, 200, page)
+                            self.check_bytes(page, budget, budget)
+                            applied = {"after", "limit"} | ({"clean_hidden"} if clean else set())
+                            self.assertEqual(set(page["applied"]), applied)
+                            self.assertEqual(set(page["stop"]), {"id", "stop_uid", "agent", "message", "state",
+                                                                  "created", "settled", "detail", "hand"})
+                            self.assertEqual(page["stop"]["stop_uid"], uid)
+                            self.assertEqual(page["closed_older_count"], len(want))
+                            self.assertEqual("\u200b" in page["stop"]["detail"], not clean)
+                            if clean:
+                                self.assertGreater(page["_mcp_meta"]["hidden_removed"], 0)
+                            ids = [r["id"] for r in page["closed_older"]]
+                            self.assertTrue(0 < len(ids) <= limit)
+                            if after == 0 and limit == 50:
+                                self.assertEqual(len(ids) < limit, budget == 6000)
+                            got.extend(ids)
+                            self.assertEqual(got, want[:len(got)])
+                            if not page["closed_older_more"]:
+                                self.assertIsNone(page["next_after"])
+                                break
+                            self.assertEqual(page["next_after"], ids[-1])
+                            after = ids[-1]
+                        self.assertEqual(got, want)
+        self.assertEqual(self.outcome(uid, "&after=9223372036854775807")[1]["closed_older"], [])
+        with unittest.mock.patch.object(hub, "hidden_counted", return_value=("private", 0, 0, "failed")):
+            page = self.outcome(uid, "&clean_hidden=1")[1]
+            self.assertEqual(page["stop"]["detail"], hub.hidden.WITHHELD)
+            self.assertIs(page["_mcp_meta"]["hidden_withheld"], True)
+
+    def test_tool_outcome_rejects_a_restore_and_a_recreated_agent_with_the_same_message(self):
+        for i in range(2):
+            self.send(f"Earlier {i}.")
+        asked = self.send("First.")["request_id"]
+        self.read()
+        old = self.tool_press(asked)["stop_uid"]
+        hub.kv_set("db_id", "restored")
+        self.assertEqual(self.outcome(old)[1]["code"], "hub_changed")
+        hub.kv_set("db_id", "test-generation")
+        after = self.outcome(old, "&limit=1")[1]["next_after"]
+        self.assertIsNotNone(after)
+        with hub.transaction():
+            hub.remove_rows("leo", hub.now())
+        config = hub.TEAM["agents"].pop("leo")
+        self.assertEqual(self.outcome(old, f"&after={after}")[0], 404)
+        hub.TEAM["agents"]["leo"] = config
+        self.features("leo")
+        self.send("New agent.", request_id=asked)
+        self.read()
+        new = self.tool_press(asked)
+        self.assertTrue(new["changed"])
+        self.assertNotEqual(new["stop_uid"], old)
+        code, missing = self.outcome(old)
+        self.assertEqual((code, missing["code"]), (404, "no_such_chat_stop"))
+
+    def unavailable(self, native=True):
+        self.assertFalse(hub.chat_stop_tool_ready())
+        self.assertNotIn("chat_stop_tool", hub.ui_features())
+        before = self.count("ui_controls"), self.count("chat_stops")
+        msg = str(uuid.uuid4())
+        for code, answer in (self.request(self.TOOL, self.command(message=msg)), self.outcome(msg)):
+            self.assertEqual((code, answer.get("code")), (503, "chat_stop_tool_unavailable"), answer)
+        self.assertEqual((self.count("ui_controls"), self.count("chat_stops")), before)
+        if native:
+            asked = self.send("Native Stop.")["request_id"]
+            self.read()
+            code, receipt = self.press(asked)
+            self.assertEqual((code, receipt["changed"]), (200, True), receipt)
+            self.assertEqual(self.count("ui_controls WHERE result=''"), 0)
+            self.assertEqual(self.count("ui_controls"), before[0] + 1)
+            if hub.chat_stop_uid_column_ready():
+                uid = hub.q1("SELECT stop_uid FROM chat_stops WHERE request=?", (asked,))["stop_uid"]
+                self.assertEqual(str(uuid.UUID(uid)), uid)
+
+    def test_tool_raw_schema_backfill_rollback_and_refresh_failure(self):
+        original = hub.DB
+        raw = sqlite3.connect(":memory:", check_same_thread=False)
+        self.addCleanup(raw.close)
+        self.assertTrue(hub.chat_stop_tool_ready())
+        with unittest.mock.patch.object(hub, "DB", raw):
+            raw.row_factory = sqlite3.Row
+            raw.executescript(hub.SCHEMA)
+            hub.kv_set("db_id", "test-generation")
+            self.unavailable(native=False)
+            self.assertEqual(hub.migrate(), [])
+            self.assertTrue(hub.chat_stop_tool_ready())
+        self.assertIs(hub.DB, original)
+        self.assertFalse(hub.chat_stop_tool_ready())
+        self.assertEqual(hub.migrate(), [])
+        self.assertTrue(hub.chat_stop_tool_ready())
+        with unittest.mock.patch.object(hub, "read_rows", side_effect=sqlite3.OperationalError("catalog")), \
+                self.assertRaises(sqlite3.Error):
+            hub.chat_stop_tool_schema_refresh()
+        self.assertFalse(hub.chat_stop_uid_column_ready())
+        self.unavailable()
+        hub.q("DROP INDEX chat_stop_uid")
+        self.old_stops([None, ""])
+        hub.chat_stop_tool_schema_refresh()
+        self.unavailable(native=False)
+        self.assertEqual(hub.migrate(), [])
+        ids = [r[0] for r in hub.q("SELECT stop_uid FROM chat_stops")]
+        self.assertEqual(len(set(ids)), 3)
+        self.assertEqual([str(uuid.UUID(x)) for x in ids], ids)
+        trace = []
+        hub.DB.set_trace_callback(trace.append)
+        try:
+            self.assertEqual(hub.migrate(), [])
+        finally:
+            hub.DB.set_trace_callback(None)
+        self.assertFalse(any("UPDATE CHAT_STOPS" in sql.upper() for sql in trace))
+        self.assertEqual([r[0] for r in hub.q("SELECT stop_uid FROM chat_stops")], ids)
+        self.assertIn("chat_stop_tool", hub.ui_features())
+        # A binary that predates the new column can still write a NULL under the unique index.
+        hub.q("INSERT INTO chat_stops(agent,request,state,created) VALUES('old','rollback','stopped',0)")
+        hub.chat_stop_tool_schema_refresh()
+        self.unavailable(native=False)
+        with unittest.mock.patch.object(hub.uuid, "uuid4", side_effect=RuntimeError("backfill failed")):
+            self.assertTrue(any("backfill failed" in p for p in hub.migrate()))
+        self.assertFalse(hub.chat_stop_tool_ready())
+        self.assertEqual(hub.migrate(), [])
+        self.assertTrue(hub.chat_stop_tool_ready())
+
+    def old_stops(self, values):
+        for i, uid in enumerate(values):
+            hub.q("INSERT INTO chat_stops(agent,request,state,created,stop_uid) VALUES(?,?,'stopped',0,?)",
+                  ("leo" if not i else f"old{i}", str(uuid.uuid4()), uid))
+
+    def test_tool_requires_the_exact_index_and_only_repairs_its_own_table(self):
+        hub.q("CREATE TABLE other(x)")
+        restore = self.kept()
+        uid = str(uuid.uuid4())
+        for duplicates in (False, True):
+            for name, definition in (
+                    ("chat_stop_uid", None), ("chat_stop_uid", "INDEX {} ON chat_stops(stop_uid)"),
+                    ("chat_stop_uid", "UNIQUE INDEX {} ON chat_stops(stop_uid) WHERE id<2"),
+                    *((n, "UNIQUE INDEX {} ON chat_stops(agent)") for n in
+                      ("chat_stop_uid", "CHAT_STOP_UID", "Chat_Stop_Uid")),
+                    *((n, "UNIQUE INDEX {} ON other(x)") for n in ("chat_stop_uid", "CHAT_STOP_UID"))):
+                with self.subTest(name=name, definition=definition, duplicates=duplicates):
+                    restore()
+                    hub.q("DROP INDEX chat_stop_uid")
+                    self.old_stops([uid, uid if duplicates else str(uuid.uuid4())])
+                    if definition:
+                        hub.q("CREATE " + definition.format(name))
+                    hub.chat_stop_tool_schema_refresh()
+                    self.assertFalse(hub.chat_stop_tool_ready())
+                    problems = hub.build_schema()
+                    index = hub.q1("SELECT sql FROM sqlite_master WHERE type='index' AND name=? COLLATE NOCASE",
+                                   (name,))
+                    if definition and "other(x)" in definition:
+                        self.assertEqual(index["sql"], "CREATE " + definition.format(name))
+                        self.assertTrue(any("belongs to table other" in p for p in problems))
+                    elif duplicates:
+                        self.assertTrue(any("UNIQUE constraint failed" in p for p in problems), problems)
+                        if definition and definition.startswith("INDEX "):
+                            self.assertEqual(index["sql"], "CREATE " + definition.format(name))
+                        else:
+                            self.assertIsNone(index)
+                    else:
+                        self.assertEqual(problems, [])
+                        self.assertEqual(hub.index_words(index["sql"]), hub.index_words(hub.CHAT_STOP_UID_INDEX))
+                        self.assertTrue(hub.chat_stop_tool_ready())
+                        continue
+                    self.unavailable()
+
+    def test_tool_check_schema_rejects_duplicate_ids_and_removes_only_the_blocking_index(self):
+        uid = str(uuid.uuid4())
+        hub.q("DROP INDEX chat_stop_uid")
+        self.old_stops([uid, uid])
+        hub.q("CREATE UNIQUE INDEX Chat_Stop_Uid ON chat_stops(agent)")
+        path = os.path.join(self.tmp.name, "check.db")
+        copy = sqlite3.connect(path)
+        self.addCleanup(copy.close)
+        hub.DB.backup(copy)
+        result = subprocess.run([sys.executable, "-B", "-m", "hub", "--check-schema", path], cwd=ROOT,
+                                text=True, capture_output=True, timeout=120)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("UNIQUE constraint failed: chat_stops.stop_uid", result.stdout)
+        self.assertIn("schema check: 1 step refused.", result.stdout)
+        self.assertEqual(copy.execute("SELECT stop_uid FROM chat_stops").fetchall(), [(uid,), (uid,)])
+        self.assertNotIn("Chat_Stop_Uid", [r[1] for r in copy.execute("PRAGMA index_list(chat_stops)")])
+        self.assertIn("chat_stop_request", [r[1] for r in copy.execute("PRAGMA index_list(chat_stops)")])
+
+    def test_tool_catalog_or_audit_failure_cannot_abort_startup_or_leave_stale_readiness(self):
+        for function in ("chat_stop_uid_index", "chat_stop_uids_valid"):
+            with self.subTest(function=function):
+                self.assertTrue(hub.chat_stop_tool_ready())
+                with unittest.mock.patch.object(hub, function, side_effect=sqlite3.OperationalError("catalog error")):
+                    problems = hub.build_schema()
+                self.assertTrue(any("catalog error" in p for p in problems))
+                self.unavailable(native=False)
+                self.assertEqual(hub.migrate(), [])
+
+    def test_tool_preserves_nonempty_invalid_identifiers_including_embedded_nuls(self):
+        uid = "abcdef01-2345-6789-abcd-ef0123456789"
+        restore = self.kept()
+        for values in (["not-a-uuid"], [uid.upper()], [uid, uid.upper()], [uid + "\0old"], [uid, uid + "\0old"],
+                       [b"not text"], ["   "]):
+            with self.subTest(values=values):
+                restore()
+                if values == ["   "]:
+                    hub.q("DROP INDEX chat_stop_uid")
+                    hub.q("ALTER TABLE chat_stops RENAME COLUMN stop_uid TO unused")
+                    hub.q("ALTER TABLE chat_stops ADD COLUMN stop_uid TEXT COLLATE RTRIM")
+                self.old_stops(values)
+                self.assertIn("chat_stops.stop_uid contains invalid or non-canonical identifiers", hub.build_schema())
+                self.assertEqual([r[0] for r in hub.q("SELECT stop_uid FROM chat_stops ORDER BY id")], values)
+                self.unavailable()
+
     def test_a_database_of_an_earlier_build_gets_the_new_columns(self):
         """A hub that ran an earlier build of Stop has chat_stops without cut and reads; migrate() adds them. The bug:
         the helper's answer fails at each try on such a database."""
@@ -1739,7 +2202,12 @@ class ChatStop(test_ui_api.OwnerAPI):
         hub.q("CREATE TABLE chat_stops(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, request TEXT NOT NULL, "
               "state TEXT NOT NULL, created REAL NOT NULL, settled REAL, detail TEXT, line INTEGER, event INTEGER, "
               "hand TEXT)")
-        hub.build_schema()
+        hub.chat_stop_tool_schema_refresh()
+        self.assertFalse(hub.chat_stop_uid_column_ready())
+        self.unavailable()
+        self.assertEqual(hub.build_schema(), [])
+        self.assertTrue(hub.chat_stop_tool_ready())
+        self.assertIsNotNone(hub.q1("SELECT stop_uid FROM chat_stops")["stop_uid"])
         self.assertLessEqual({"cut", "reads"}, {r["name"] for r in hub.q("PRAGMA table_info(chat_stops)")})
 
     def test_after_an_interrupt_that_did_not_take_a_press_again_makes_one_new_event(self):

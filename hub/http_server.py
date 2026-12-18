@@ -1207,8 +1207,11 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_mobile(query)
         if len(parts) == 4 and parts[:3] == ["ui", "mobile", "chat"]:
             return self.ui_mobile_chat(parts[3], query)
-        if len(parts) == 4 and parts[:3] == ["ui", "mobile", "task"] and parts[3].isdigit():
-            return self.ui_mobile_task(int(parts[3]), query)
+        if len(parts) == 4 and parts[:3] == ["ui", "mobile", "task"]:
+            if phone_task_paged(query):  # validate the original digits and range before conversion
+                return self.ui_mobile_task(parts[3], query)
+            if parts[3].isdigit():
+                return self.ui_mobile_task(int(parts[3]), query)
         if parts == ["ui", "mobile", "ended"]:
             return self.ui_mobile_ended(query)
         if len(parts) == 4 and parts[:3] == ["ui", "mobile", "asks"]:  # owner feature ask_follow_ups: an ask's card
@@ -1287,8 +1290,18 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_error_reports(query)
         if parts == ["ui", "team"]:
             return self.ui_team(query)
+        if len(parts) == 3 and parts[:2] == ["ui", "chat-stops"] and parts[2]:
+            return self.ui_chat_stop_outcome(parts[2], query)
         if parts == ["ui", "team", "lines"]:            # SPEC-V34 3.A4.1, the page team_lines
             return self.ui_team_lines_read(query)
+        if parts == ["ui", "briefing"]:                 # SPEC-V34 3.A3.1, compact fleet_overview
+            return self.ui_briefing(query)
+        if len(parts) == 3 and parts[:2] == ["ui", "commands"]:     # SPEC-V34 3.A2.2, the page command
+            return self.ui_command_read(parts[2], query)
+        if parts == ["ui", "needs"]:
+            return ui_needs_read(self, query)
+        if len(parts) == 3 and parts[:2] == ["ui", "needs"]:
+            return ui_needs_read(self, query, parts[2])
         if parts == ["ui", "capacity"]:
             return self.ui_capacity(query)
         if parts == ["ui", "secrets", "salts"]:
@@ -1330,7 +1343,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         if parts == ["ui", "responsibilities"]:
             return self.ui_responsibilities(query)
         if len(parts) == 3 and parts[:2] == ["ui", "responsibilities"] and re.fullmatch(r"[1-9][0-9]*", parts[2]):
-            return self.ui_responsibility(int(parts[2]), query)
+            return self.ui_responsibility(parts[2], query)
         if parts == ["ui", "standing"]:            # AUTONOMY.md P3
             return self.ui_standing(query)
         if parts == ["ui", "kpis"]:                # lanes/agent-kpis.md, owner API 1.275
@@ -2308,6 +2321,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_steer(int(parts[2]))
         if len(parts) == 4 and parts[:2] == ["ui", "chats"] and parts[3] == "stop" and AGENT_NAME.match(parts[2]):
             return self.ui_chat_stop(parts[2])          # owner feature chat_stop
+        if len(parts) == 4 and parts[:2] == ["ui", "chats"] and parts[3] == "stop-tool" and AGENT_NAME.match(parts[2]):
+            return self.ui_chat_stop_tool(parts[2])
         if len(parts) == 3 and parts[:2] == ["ui", "outcomes"] and re.fullmatch(r"[1-9][0-9]*", parts[2]):
             return self.ui_outcome(int(parts[2]))
         if len(parts) == 4 and parts[:2] == ["ui", "pages"] and PAGE_REF.fullmatch(parts[2]) and parts[3] == "rows":
