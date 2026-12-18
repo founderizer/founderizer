@@ -90,8 +90,11 @@ class UiTeamRoutes:
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
         kit_reads_ahead(["team.json"])         # git outside LOCK
-        with LOCK:
-            rev = kit_revision(fresh=True)
+        rev = kit_revision(fresh=True)          # before the moment: a reload after it makes the next write's base stale
+        # a moment of the records (state_moment): every agent's runtime_switch_targets, each a running_turns, holds no
+        # writer back. Under LOCK this read held every writer for 46 seconds on the owner's hub (18 December 2026,
+        # T-12016), as /ui/costs did before T-11669.
+        with state_moment():
             try:
                 _, digest, lines = team_view(rev)
             except Refusal as e:
@@ -1884,8 +1887,10 @@ class UiTeamRoutes:
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
         kit_reads_ahead(["team.json"])         # git outside LOCK
-        with LOCK:
-            rev = kit_revision(fresh=True)
+        rev = kit_revision(fresh=True)          # before the moment, as GET /ui/team
+        # a moment of the records: under LOCK this read held every writer for 20 seconds on the owner's hub, and the Mac
+        # app's vault read ran out of time behind it (18 December 2026, T-12016)
+        with state_moment():
             try:
                 team, sha, _ = team_view(rev)
             except Refusal as e:

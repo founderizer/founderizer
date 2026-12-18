@@ -2055,3 +2055,56 @@ class Resources(OwnerAPI):
                          (before + 1, [("shopper", "read", "owner")]))
         self.assertIn("The hub gave it at this press", hub.q1("SELECT text FROM events WHERE id=?",
                                                               (receipt["event_id"],))["text"])
+
+    # ---- the owner's reads of the team and the pool hold no writer back (T-12016)
+
+    def writer_during(self, path, name):
+        """GET `path` while hub.`name` stands still inside it, and a writer that comes then: (the writer took LOCK
+        within 2 seconds, the page's (code, answer)). The page goes on once the writer is done or gave up."""
+        self.assertEqual(hub.wal_on(), (True, None))
+        hub.readers_for(self.path)
+        self.addCleanup(hub.readers_for, None)
+        reading, wrote, got, real = threading.Event(), threading.Event(), [], getattr(hub, name)
+
+        def slow(*args, **kwargs):
+            reading.set()
+            wrote.wait(10)          # the writer below comes while the reading runs
+            return real(*args, **kwargs)
+        with patch.object(hub, name, slow):
+            page = threading.Thread(target=lambda: got.append(self.request(path)), daemon=True)
+            page.start()
+            took = False
+            try:
+                self.assertTrue(reading.wait(10))
+                took = hub.LOCK.acquire(timeout=2)
+                if took:
+                    try:
+                        hub.kv_set("owner reader", "a write")
+                    finally:
+                        hub.LOCK.release()
+            finally:
+                wrote.set()
+                page.join(30)
+        return took, got[0]
+
+    def test_a_writer_does_not_wait_for_the_owner_s_reading_of_the_team(self):
+        """GET /ui/team reads from a moment of the records (state_moment): a writer that comes while it runs takes
+        LOCK at once. Under LOCK its runtime_switch_targets for every agent (each a running_turns) held every writer
+        for 46 seconds on the owner's hub (18 December 2026, T-12016), as /ui/costs did before T-11669."""
+        before = self.request("/ui/team?db=test-generation")
+        self.assertEqual(before[0], 200, before)
+        took, (code, answer) = self.writer_during("/ui/team?db=test-generation", "team_line_settings")
+        self.assertTrue(took, "the writer waited for the reading of the team")
+        self.assertEqual(code, 200, answer)
+        self.assertEqual(answer, before[1])
+        self.assertEqual(hub.kv_get("owner reader"), "a write")
+
+    def test_a_writer_does_not_wait_for_the_owner_s_reading_of_the_pool(self):
+        """GET /ui/resources reads from a moment of the records too: under LOCK it held every writer for 20 seconds on
+        the owner's hub (18 December 2026, T-12016), and the Mac app's vault read ran out of time behind it."""
+        before = self.pool()
+        took, (code, answer) = self.writer_during("/ui/resources?db=test-generation", "resources_view")
+        self.assertTrue(took, "the writer waited for the reading of the pool")
+        self.assertEqual(code, 200, answer)
+        self.assertEqual(answer, before)
+        self.assertEqual(hub.kv_get("owner reader"), "a write")

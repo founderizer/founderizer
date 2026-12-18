@@ -67,7 +67,7 @@ def load_tests(loader, _tests, _pattern):
                                                     Install, Progress, RootThroughSudo, NoSecret, Shape, Table,
                                                     Parity, Connect, SecretGive, ShareStanding, ShareStandingNoWorker,
                                                     VaultReading, GoogleConnect,
-                                                    FolderGrant, Cloud, CompanyLogoFile, CopyWithAccessKey)
+                                                    FolderGrant, Cloud, CompanyLogoFile, CopyWithAccessKey, ReleaseA)
                               for name in cls.__dict__ if name.startswith("test_"))
 
 
@@ -226,12 +226,19 @@ class Client:
         return {t["name"]: t for t in self.send("tools/list")["result"]["tools"]}
 
     def call(self, _tool, /, _progress=False, **args):
+        """One tool's answer: the `data` of its envelope (SPEC-V34 3.A1.1), or its refusal."""
+        return self.envelope(_tool, _progress, **args)["data"]
+
+    def envelope(self, _tool, /, _progress=False, **args):
+        """One tool's whole envelope: {complete, data, source, trust} and its `meta` when it has one."""
         answer = self.send("tools/call", {"name": _tool, "arguments": args}, progress=_progress)
         result = answer["result"]
         text = result["content"][0]["text"]
         if result.get("isError"):
             raise Refused(text)
-        return json.loads(text)
+        out = json.loads(text)
+        assert set(out) - {"meta"} == {"complete", "data", "source", "trust"}, out
+        return out
 
 
 class WithServer(Servers):
@@ -328,8 +335,7 @@ class Shape(WithServer):
         self.assertGreater(len(routes), 50, "the owner API should have more routes than this: check the pattern")
         mine.update(self.norm(op["path"]) for op in owner_mcp.python_operations())
         missing = sorted(set(routes) - mine - set(owner_mcp.NOT_TOOLS))
-        # Release A ships the dedicated stop route first. Keep native Stop in NOT_TOOLS.
-        self.assertEqual(missing, ["/ui/chats/{}/stop-tool"], f"owner routes waiting for tools: {missing}")
+        self.assertEqual(missing, [], f"owner routes that are neither a tool nor in NOT_TOOLS: {missing}")
         src = hub_source()
         for route, why in owner_mcp.NOT_TOOLS.items():      # and a reason that names no real route is stale
             self.assertTrue(why.strip(), route)
@@ -437,10 +443,7 @@ class Shape(WithServer):
         # The words that a page's route reads and that fleet_read refuses on purpose: /ui/state's `since` is the cursor
         # of an app's cache (feature ui_state_stream), which needs `db` above 0 and gives a delta that only a cache of
         # the snapshot before it can apply. An agent reads the whole state.
-        # Release A adds these Hub filters before fleet_read can send them. Require each filter until the
-        # adapter lists it in PAGE_TAKES, then remove it here.
-        kept_out = {"state": {"since"}, "profiles": {"agent"},
-                    "responsibilities": {"agent", "before", "limit"}, "triggers": {"agent", "before", "limit"}}
+        kept_out = {"state": {"since"}}
         listed = [{"path": "knowledge/owner/none.md", "scope": "owner"}]
         with patch.object(hub.Handler, "route", recorded), patch.object(hub, "knowledge_entries", lambda: listed):
             for page, (path, about) in owner_mcp.PAGES.items():
@@ -462,11 +465,48 @@ class Shape(WithServer):
                 with contextlib.suppress(urllib.error.HTTPError):
                     urllib.request.urlopen(self.base + address + "?" + urllib.parse.urlencode(
                         dict(query, db="test-generation")), timeout=30).close()
+                if page in owner_mcp.PAGE_CLEAN:
+                    continue                # Release A's pages: their declared words, below
                 words, kept = read.get(page, set()), kept_out.get(page, set())
                 self.assertLessEqual(kept, words, f"{page}: {path} no longer reads a word that kept_out names")
-                self.assertEqual(sorted(words & set(owner_mcp.PAGE_QUERY) - kept),
-                                 sorted(owner_mcp.PAGE_TAKES.get(page, ())), f"{page}: the words that {path} reads")
+                # db is the generation of every read, which the adapter sends itself; a page takes it from the caller
+                # only where PAGE_TAKES names it (a cursor of Release A)
+                self.assertEqual(sorted(words & set(owner_mcp.PAGE_QUERY) - kept - {"db"}),
+                                 sorted(set(owner_mcp.PAGE_TAKES.get(page, ())) - {"db"}),
+                                 f"{page}: the words that {path} reads")
         self.assertLessEqual(set(owner_mcp.PAGE_TAKES), set(owner_mcp.PAGES))
+        # **Release A's pages** (PAGE_CLEAN) check the combination of their words before they read one (a slice needs
+        # its digest, a section takes its own words), so one call with every word reads none of them. Each page's
+        # words are the hub's own declared set instead, with db, and with clean_hidden, which the adapter sends
+        # itself through MCP; the staged filters of before (profiles' agent, the lists' agent, before and limit) are
+        # in PAGE_TAKES now.
+        src = hub_source()
+
+        def allowed(path_id, mode, word):
+            values = {"agent": "manager", "state": "open"}
+            try:
+                hub.need_read_params(path_id, dict({word: values.get(word, "1")}, **mode))
+            except hub.Refusal as e:
+                return "combination" not in str(e)
+            return True
+        modes = ({}, {"section": "talk"}, {"section": "versions"}, {"field": "x", "card_sha256": "0" * 64},
+                 {"section": "version_field", "field": "x", "card_sha256": "0" * 64, "version_index": "0"})
+        probed = set(owner_mcp.PAGE_QUERY) | {"clean_hidden"}
+        need = {word for mode in modes for word in probed if allowed("1", mode, word)}
+        needs = {word for word in probed if allowed(None, {}, word)}
+        self.assertIn('applied=sorted(query.keys() & {"clean_hidden", "limit", "before"})', src)
+        self.assertIn('page["applied"] = [key for key in ("clean_hidden", "after", "limit") if key in query]', src)
+        declared = {"needs": needs, "need": need, "task_detail": set(hub.PHONE_TASK_PARAMS),
+                    "ended_tasks": {"clean_hidden", "limit", "before"}, "team_agent": {"clean_hidden"},
+                    "team_lines": {"clean_hidden"}, "command": {"clean_hidden"},
+                    "chat_stop": {"clean_hidden", "after", "limit"}, "profiles": set(hub.PROFILES_READ),
+                    "goal": set(hub.GOAL_READ), "responsibilities": set(hub.DUTY_LIST_KEYS),
+                    "responsibility": set(hub.DUTY_DETAIL_KEYS), "triggers": set(hub.TRIGGERS_READ),
+                    "trigger": set(hub.TRIGGER_READ)}
+        self.assertEqual(set(declared), set(owner_mcp.PAGE_CLEAN))
+        for page, words in declared.items():
+            self.assertEqual(sorted(set(owner_mcp.PAGE_TAKES[page]) | {"clean_hidden"}),
+                             sorted(words | {"db"}), f"{page}: the words that its route declares")
         # The schema has no `name` in this release: see PAGE_QUERY's comment.
         schema = next(t for t in owner_mcp.tools() if t["name"] == "fleet_read")["inputSchema"]["properties"]
         self.assertEqual(set(schema), {"page"} | {w for page in owner_mcp.PAGES for w in owner_mcp.page_words(page)} - {"name"})
@@ -544,8 +584,14 @@ class FromNothing(WithServer):
         self.assertEqual((client.home / ".founderizer" / "hub").read_text().strip(), self.base)
         self.assertEqual(client.call("which_hub")["reads_owner_api"], True)
 
-        # 2. It reads the fleet it now owns.
-        seen = client.call("fleet_overview")
+        # 2. It reads the fleet it now owns: through MCP on a hub with owner_mcp_briefing, the bounded briefing by
+        # default (SPEC-V34 3.A3.1), and with compact false the overview of before
+        brief = client.envelope("fleet_overview")
+        self.assertEqual((brief["source"], brief["data"]["db"], brief["data"]["applied"]),
+                         ("hub", "test-generation", ["clean_hidden"]))
+        self.assertEqual({a["name"] for a in brief["data"]["agents"]["items"]}, {"manager", "vps", "studio", "lead"})
+        self.assertNotIn("_mcp_meta", brief["data"])
+        seen = client.call("fleet_overview", compact=False)
         self.assertEqual(seen["hub"], self.base)
         self.assertEqual({a["name"] for a in seen["agents"]}, {"manager", "vps", "studio", "lead"})
         self.assertEqual(seen["health"]["db"], "test-generation")
@@ -573,7 +619,7 @@ class FromNothing(WithServer):
         # the name as the owner typed it reaches the hub (owner feature agent_spelling), and the overview gives it, so
         # that the client names the agent as the owner reads it. Bugs: the tool drops the field, or the overview does
         self.assertEqual(self.origin_team()["agents"]["scout"]["spelling"], "ScOut")
-        listed = {a["name"]: a for a in client.call("fleet_overview")["agents"]}
+        listed = {a["name"]: a for a in client.call("fleet_overview", compact=False)["agents"]}
         self.assertEqual((listed["scout"].get("spelling"), "spelling" in listed["manager"]), ("ScOut", False))
         self.assertEqual(self.origin_team()["agents"]["scout"]["active"], False)
         self.assertIn("scout", [p["agent"] for p in client.call("fleet_read", page="profiles")["profiles"]])
@@ -614,6 +660,8 @@ class FromNothing(WithServer):
                 args["id"] = {"goal": goal, "responsibility": duty}.get(page, 1)
             if "{agent}" in path:
                 args["agent"] = "manager"
+            if "{request_id}" in path:
+                args["request_id"] = "00000000-0000-4000-8000-000000000001"
             if "{stop_uid}" in path:
                 args.update(stop_uid="00000000-0000-4000-8000-000000000001", db="test-generation")
             if "{name}" in path:
@@ -633,7 +681,7 @@ class FromNothing(WithServer):
                              r"\((400|404)\)", f"{page}: {words}")
         # Only a page about one named thing may be missing on this fleet, and every list must come back.
         self.assertLessEqual(set(missing), {"trigger", "conversation", "events", "artifacts", "knowledge",
-                                            "chat_link", "chat_stop"}, missing)
+                                            "chat_link", "chat_stop", "task_detail"}, missing)
         self.assertEqual(set(reached) | set(missing), set(owner_mcp.PAGES))
         self.assertLessEqual({"state", "machines", "servers", "team", "capacity", "health", "releases", "checks",
                               "triggers", "responsibilities", "resources", "profiles", "people", "conversations",
@@ -671,6 +719,39 @@ class FromNothing(WithServer):
         return (hub.q1("SELECT id FROM goals ORDER BY id DESC")["id"],
                 hub.q1("SELECT id FROM responsibilities ORDER BY id DESC")["id"],
                 hub.q1("SELECT id FROM needs ORDER BY id DESC")["id"])
+
+    def test_a_revision_command_and_a_press_of_stop_with_their_own_request_id_go_through_the_journal(self):
+        """SPEC-V34 3.A2.3 and DECISIONS.md 2.1, against the real hub: goal_state with its own request_id and the db of
+        fleet_overview is journaled, goes with compact_receipt and base_revision_auto, and is settled with the db and
+        the revision that the hub committed; its retry with no db goes from the journal and the hub replays it; a db of
+        another generation is refused before any request; a read with a db of no generation is the hub's change, and
+        journals nothing; a press of Stop for an agent that the hub does not have is Rule B, and its entry goes. Bugs:
+        a retry is the hub's command_reused because its revision moved; a command is journaled on a generation that
+        it never ran on; an entry stays for ever after the hub proved that it ran nothing."""
+        client = self.started()
+        goal, duty, _need = self.some_work()
+        db = client.call("fleet_overview")["db"]
+        rid = str(uuid.uuid4())
+        done = client.envelope("goal_state", id=goal, action="pause", request_id=rid, db=db)
+        self.assertEqual((done["data"]["goal"]["state"], done["data"]["replayed"]), ("paused", False))
+        place = client.home / ".founderizer" / owner_mcp.JOURNAL_FILE
+        journal = json.loads(place.read_text())
+        settled = journal["settled"]["\u001f".join(["goal_state", str(goal), rid])]
+        self.assertEqual((journal["unresolved"], settled["orig_db"], settled["orig_rev"]),
+                         ({}, db, done["data"]["committed_base_revision"]))
+        self.assertEqual(stat.S_IMODE(place.stat().st_mode), 0o600)
+        again = client.call("goal_state", id=goal, action="pause", request_id=rid)
+        self.assertEqual((again["replayed"], again["request_id"]), (True, rid))
+        with self.assertRaises(Refused) as caught:
+            client.call("goal_state", id=goal, action="pause", request_id=rid, db="another-generation")
+        self.assertIn(f"does not match the generation ({db})", str(caught.exception))
+        with self.assertRaises(Refused) as caught:
+            client.call("duty_state", id=duty, action="pause", request_id=str(uuid.uuid4()), db="another-generation")
+        self.assertIn("The hub's database generation changed", str(caught.exception))
+        self.assertEqual(hub.q1("SELECT state FROM responsibilities WHERE id=?", (duty,))["state"], "active")
+        with self.assertRaises(Refused):
+            client.call("stop_chat", agent="ghost", message=str(uuid.uuid4()), request_id=str(uuid.uuid4()), db=db)
+        self.assertEqual(json.loads(place.read_text())["unresolved"], {})
 
     def test_it_sets_a_goal_by_saying_it_hands_out_access_and_answers_a_needs_you_item(self):
         client = self.started()
@@ -1430,7 +1511,7 @@ class Install(unittest.TestCase):
         client.proc.stdin.close()                                   # the end of the input
         self.release()
         for mid in (first, second):
-            read = json.loads(client.answer(mid, 30)["result"]["content"][0]["text"])
+            read = json.loads(client.answer(mid, 30)["result"]["content"][0]["text"])["data"]
             self.assertEqual(read["claim_code"], "ABCD-EFGH-JKLM")
             values = client.progress(mid)
             self.assertEqual(values, list(range(1, len(values) + 1)), "the progress of a call increases by one")
@@ -1480,7 +1561,7 @@ class Install(unittest.TestCase):
         self.assertEqual((len(self.sent()), self.ended()), (1, 0), "the first command of the call ended early")
         second = client.post("tools/call", self.LOG)
         self.release()
-        read = json.loads(client.answer(second, 30)["result"]["content"][0]["text"])
+        read = json.loads(client.answer(second, 30)["result"]["content"][0]["text"])["data"]
         self.assertEqual(read["claim_code"], "ABCD-EFGH-JKLM")
         self.assertNotIn(first, client.answers)
         self.assertEqual((self.ran("id -un"), self.ran("tail -n")), (2, 1), "the cancelled call started a step")
@@ -2103,7 +2184,8 @@ class Progress(unittest.TestCase):
         folder = pathlib.Path(tempfile.mkdtemp(prefix="fleet-known-hosts-"))
         self.addCleanup(shutil.rmtree, str(folder), True)
         for keep in (patch.object(owner_mcp, "PROGRESS_EVERY", 0.02),
-                     patch.dict(owner_mcp.TOOLS, {"slow": {"run": slow}}),
+                     # a read (readOnlyHint true), so that a batch may hold more than one of it (SPEC-V34 3.A2.2)
+                     patch.dict(owner_mcp.TOOLS, {"slow": {"run": slow, "annotations": {"readOnlyHint": True}}}),
                      patch.object(owner_mcp, "KNOWN_HOSTS", folder / "known_hosts")):
             keep.start()
             self.addCleanup(keep.stop)
@@ -5154,6 +5236,27 @@ PARITY_KEPT = {"each member that a hub writes": _HUB, "the copy made byte by byt
                # the hub releases before the app: a member that only a later hub writes is kept
                "a member that a later hub adds": hub_zip(_CORE + ["later/member.json", "notes.txt"])}
 PARITY_RID = "6F1C2A3B-0000-4000-8000-00000000000A"
+# stop_chat's message, and the permanent stop_uid of its press (DECISIONS.md 2.1.3): canonical UUIDs, fixed
+PARITY_STOP_MESSAGE = "00000000-0000-4000-8000-0000000000aa"
+PARITY_STOP_UID = "00000000-0000-4000-8000-0000000000bb"
+
+
+def parity_stop_receipt(state, req, db=None):
+    """The hub's 11-key receipt of a press of stop_chat (DECISIONS.md 2.1.3) for its POST, with the generation that it
+    was sent with (or `db`, a masked one); None for every other request. Its request_id is the request's when the
+    case gave its own (PARITY_RID), and null for one that the program made (masked, as the hub's filter can mask it:
+    Rule A2), so that the fixture holds no id of chance."""
+    if req["method"] != "POST":
+        return None
+    body = json.loads(req["body"] or b"{}")
+    if body.get("db") != state["db"]:
+        return parity_json(409, {"error": "hub generation changed; refresh state before sending",
+                                 "code": "hub_changed_sending"})
+    rid = body["request_id"] if body.get("request_id") == PARITY_RID.lower() else None
+    return parity_json(200, {"ok": True, "request_id": rid, "client": "founderizer-mcp/1/x",
+                             "replayed": False, "db": db or body["db"], "stop_uid": PARITY_STOP_UID,
+                             "stop": {"state": "requested", "message": body["message"]}, "changed": True,
+                             "closed_older": [], "closed_older_count": 0, "closed_older_truncated": False})
 PARITY_SECRET = "bws://aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"       # an API key of the catalog
 PARITY_LOGIN = "bws://bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee"        # a login of the catalog
 PARITY_MADE = "bws://cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee"         # a login of the catalog, which an agent made
@@ -5626,11 +5729,15 @@ def parity_cases():
                       "app_lists": app_lists, "programs": programs,
                       "setup": {"files": files or {}, "folders": list(folders), "links": links or {}}})
 
+    # Every field from its schema, but a db (the stand-in hub's generation, so that a command bound to it goes) and
+    # stop_chat's message (a UUID, as the hub takes it)
+    given = {"db": "g1", "message": PARITY_STOP_MESSAGE}
     for t in owner_mcp.dump_tools()["tools"]:
         if t["kind"] in ("plain", "with_base", "with_revision"):
             props = t["inputSchema"]["properties"]
             case(f"{t['name']}: every field", t["name"],
-                 {k: parity_sample(k, v) for k, v in sorted(props.items()) if k != "request_id"})
+                 {k: given.get(k) if k == "db" or (k == "message" and t["name"] == "stop_chat") else parity_sample(k, v)
+                  for k, v in sorted(props.items()) if k != "request_id"})
     case("with_revision: no revision", "goal_state", {"id": 3, "action": "pause"},
          lambda s, r: parity_json(200, {"goal": {"id": 3}}) if r["path"] == "/ui/goals/3" else None)
     case("plain: the agent's own request id", "control_task", {"task": 7, "action": "pause", "request_id": PARITY_RID})
@@ -5689,6 +5796,59 @@ def parity_cases():
                  {"page": "owner_chat", "agent": "manager", "since": 1792134000.25},
                  {"page": "owner_chat", "agent": "manager", "after": 3}):
         case(f"fleet_read: {json.dumps(args, sort_keys=True)}", "fleet_read", args)
+    # Release A's pages (SPEC-V34 3.A3, 3.A4, DECISIONS.md 2.1.3): a cursor or a slice goes only with the caller's
+    # db, and with that db alone; a slice only with its digest, and a word of a slice only with the slice; whole
+    # numbers in their bounds; a request_id and a stop_uid as UUIDs; the receipt of a command is read with the
+    # client's label (X-Fleet-Client); a yes or a no goes as 1 or 0. The stand-in hub has no owner_mcp_briefing, so
+    # no clean_hidden goes.
+    for args in ({"page": "chat_stop", "stop_uid": PARITY_STOP_UID.upper(), "db": "g1", "limit": 5},
+                 {"page": "chat_stop", "stop_uid": PARITY_STOP_UID},
+                 {"page": "chat_stop", "stop_uid": "not-a-uuid", "db": "g1"},
+                 {"page": "command", "request_id": PARITY_RID},
+                 {"page": "command", "request_id": PARITY_RID, "db": "g0"},
+                 {"page": "needs", "before": 3}, {"page": "needs", "before": 0, "db": "g1"},
+                 {"page": "needs", "agent": "worker-1", "state": "open", "limit": 5},
+                 {"page": "trigger", "id": 2, "run_id": 4, "db": "g1"},
+                 {"page": "trigger", "id": 2, "char_offset": 10, "db": "g1"},
+                 {"page": "trigger", "id": 2, "before": 0},
+                 {"page": "trigger", "id": 2, "history_limit": 0, "include_runs": False, "compact_reasons": True},
+                 {"page": "goal", "id": 3, "revision_only": True},
+                 {"page": "goal", "id": 3, "revision_only": "yes"},
+                 {"page": "task_detail", "id": 9223372036854775807, "holds_after": 9223372036854775808, "db": "g1"},
+                 {"page": "profiles", "agent": "worker-1", "include_text": False},
+                 {"page": "responsibilities", "summary": True, "limit": 2, "before": 7, "db": "g1"}):
+        case(f"fleet_read: {json.dumps(args, sort_keys=True)}", "fleet_read", args)
+    # stop_chat (DECISIONS.md 2.1): its message is a UUID; its own request_id goes only with db or from the journal;
+    # the press goes with the generation that it was made on, never read again after a 409.
+    receipt = parity_stop_receipt
+    case("stop_chat: a press with no request_id", "stop_chat", {"agent": "worker-1", "message": PARITY_STOP_MESSAGE},
+         lambda s, r: receipt(s, r))
+    case("stop_chat: a press with its own request_id and db", "stop_chat",
+         {"agent": "worker-1", "message": PARITY_STOP_MESSAGE, "request_id": PARITY_RID, "db": "g1"},
+         lambda s, r: receipt(s, r))
+    case("stop_chat: its own request_id with no db", "stop_chat",
+         {"agent": "worker-1", "message": PARITY_STOP_MESSAGE, "request_id": PARITY_RID})
+    case("stop_chat: a message that is no UUID", "stop_chat", {"agent": "worker-1", "message": "m-1"})
+    case("stop_chat: a name that is no agent's", "stop_chat", {"agent": "Worker 1", "message": PARITY_STOP_MESSAGE})
+    case("stop_chat: a request_id of false", "stop_chat",
+         {"agent": "worker-1", "message": PARITY_STOP_MESSAGE, "request_id": False, "db": "g1"})
+    case("stop_chat: no such agent", "stop_chat",
+         {"agent": "worker-9", "message": PARITY_STOP_MESSAGE, "request_id": PARITY_RID, "db": "g1"},
+         lambda s, r: parity_json(404, {"error": "no such agent", "code": "no_such_agent"})
+         if r["method"] == "POST" else None)
+    case("stop_chat: a generation that changed", "stop_chat",
+         {"agent": "worker-1", "message": PARITY_STOP_MESSAGE, "db": "g0"})
+    case("stop_chat: a receipt of another generation", "stop_chat",
+         {"agent": "worker-1", "message": PARITY_STOP_MESSAGE, "request_id": PARITY_RID, "db": "g1"},
+         lambda s, r: receipt(s, r, db="[Registered login removed]"))
+    # A revision command with its own request_id (SPEC-V34 3.A2.3): with db, the read and the command go with that
+    # db alone; without db and with no entry of the journal, nothing goes.
+    case("trigger_state: its own request_id and db", "trigger_state",
+         {"id": 2, "action": "pause", "request_id": PARITY_RID, "db": "g1"})
+    case("goal_state: its own request_id with no db", "goal_state",
+         {"id": 3, "action": "pause", "request_id": PARITY_RID})
+    case("duty_state: a db of another generation", "duty_state", {"id": 4, "action": "pause", "db": "g0"})
+    case("duty_state: a db that is empty", "duty_state", {"id": 4, "action": "pause", "db": ""})
     case("search_history", "search_history", {"agent": "worker-1", "query": "a b", "limit": 3})
     case("see_costs", "see_costs", {"from": "2026-11-01", "minimum": 3})
     # The shared part of a command.
@@ -6769,7 +6929,8 @@ def parity_requests(requests, given):
 # (the Swift test gives the same time to OwnerContext.now).
 PARITY_NOW = 1763078400
 # The files of a home that the comparison leaves out, each by its name: the lock, and each program's own label.
-PARITY_OWN = (".founderizer/lock", ".founderizer/client", ".founderizer/cli-client", owner_mcp.COPIES_FILE)
+PARITY_OWN = (".founderizer/lock", ".founderizer/client", ".founderizer/cli-client", owner_mcp.COPIES_FILE,
+              ".founderizer/" + owner_mcp.JOURNAL_FILE, ".founderizer/" + owner_mcp.JOURNAL_LOCK)
 
 
 def parity_places(value, places):
@@ -8971,7 +9132,7 @@ class Parity(unittest.TestCase):
         named = {c["tool"] for c in parity_cases()}
         both = {t["name"] for t in owner_mcp.dump_tools()["tools"] if t["kind"] != "absent"}
         self.assertEqual(both - named, set())
-        self.assertEqual(len(both), 60 + 4 + 13)
+        self.assertEqual(len(both), 61 + 4 + 13)        # 78 shared (DECISIONS.md 2.1.6)
 
     def test_the_older_hub_rule_is_what_hub_py_answers(self):
         """`parity_older` is read from the hub, not from the program: its dispatch answers an unknown route with 404
@@ -9342,7 +9503,7 @@ class Table(unittest.TestCase):
         built = sum(1 for t in owner_mcp.tools() if getattr(t["run"], "kind", None))
         self.assertEqual(sum(len(kinds.get(k, [])) for k in self.TABLE_KINDS), built)
         self.assertEqual((len(owner_mcp.SWIFT_READS), len(owner_mcp.SWIFT_WRITES), len(owner_mcp.ABSENT), built),
-                         (4, 13, 7, 60))
+                         (4, 13, 7, 61))     # 61: stop_chat (DECISIONS.md 2.1.6)
         # A runtime tool that has no catalog entry must not enter the published tool map.
         stray = dict(owner_mcp.tools()[0], name="stray")
         with self.assertRaisesRegex(ValueError, "stray"):
@@ -9372,7 +9533,7 @@ class Table(unittest.TestCase):
         self.assertEqual([t["name"] for t in table if t["annotations"]["readOnlyHint"] and t["kind"] in self.TABLE_KINDS],
                          [])
         writes = {t["name"] for t in table if not t["annotations"]["readOnlyHint"] and t["kind"] != "absent"}
-        self.assertEqual(len(writes), 60 + 13)
+        self.assertEqual(len(writes), 61 + 13)
         self.assertTrue(set(owner_mcp.SWIFT_WRITES) <= writes)
 
     def test_a_lost_error_answer_says_that_the_request_can_have_arrived(self):
@@ -11106,6 +11267,721 @@ class Cloud(unittest.TestCase):
                          ("check", "198.51.100.30"))
         self.assertFalse([1 for one in self.sent() if self.starts(one["argv"], self.CHANGES + self.DELETES,
                                                                    self.NAME)])
+
+
+class ReleaseA(unittest.TestCase):
+    """**Release A of the owner MCP** (SPEC-V34 3.A1 to 3.A5, DECISIONS.md 2.1) in this process, with a stand-in for
+    the hub that records each request: the line's form and its bounds, the admission of a request and of a batch, the
+    bounded receipt of a write, the frame guard of a read, the features kept by generation, the checks of a page's
+    words, and the journal of the revision commands and of stop_chat (Rules A1a, A1b, A2, B and C). Each test names
+    the bugs that it catches."""
+
+    BASE = "http://100.64.0.9:8080"
+    RID = "00000000-0000-4000-8000-00000000c001"
+    MESSAGE = "00000000-0000-4000-8000-00000000c002"
+    UID = "00000000-0000-4000-8000-00000000c003"
+
+    def setUp(self):
+        self.home = pathlib.Path(tempfile.mkdtemp(prefix="fleet-release-a-"))
+        self.addCleanup(shutil.rmtree, str(self.home), True)
+        self.seen = []                  # (method, path, body, headers) of each request, in order
+        self.at_post = []               # the journal as each POST found it
+        self.features = ["owner_mcp_briefing", "chat_stop_tool"]
+        self.db = "g1"
+        self.routes = {}                # (method, route without its query): an Answer, or a function of (path, body)
+        session = {"format": "envelope_v1", "pack": 1, "caller": "mcp", "relayed": False}
+        for patcher in (patch.dict(owner_mcp.SESSION, session),
+                        patch.dict(owner_mcp.GENERATION, {"db": None, "features": None, "boot": None, "base": None}),
+                        patch.dict(owner_mcp.TOOLS, {t["name"]: t for t in owner_mcp.tools()}, clear=True),
+                        patch.object(owner_mcp, "HOME", self.home),
+                        patch.object(owner_mcp, "CLIENT_FILE", self.home / "client"),
+                        patch.object(owner_mcp, "HUB_FILE", self.home / "hub"),
+                        patch.object(owner_mcp, "call", self.hub),
+                        patch.dict(os.environ, {"FOUNDERIZER_HUB": self.BASE})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(setattr, owner_mcp.CURRENT, "outcome", None)
+
+    # ---- the stand-in hub, and the helpers
+    def hub(self, method, path, body=None, base=None, extra=None, **_kw):
+        self.seen.append((method, path, body, extra))
+        if method == "POST":
+            self.at_post.append(self.journal())
+        if method == "GET" and path == owner_mcp.STATE_HEAD:
+            return owner_mcp.Answer(200, {"db": self.db, "ui_features": list(self.features), "token": "boot1.k"},
+                                    b"", {})
+        found = self.routes.get((method, path.split("?")[0]))
+        if found is None:
+            return owner_mcp.Answer(404, {"error": "not found"}, b"", {})
+        return found(path, body) if callable(found) else found
+
+    @staticmethod
+    def answer(status, data):
+        return owner_mcp.Answer(status, data, b"", {})
+
+    def heads(self):
+        return sum(1 for one in self.seen if one[:2] == ("GET", owner_mcp.STATE_HEAD))
+
+    def posts(self):
+        return [one for one in self.seen if one[0] == "POST"]
+
+    def journal(self):
+        try:
+            return json.loads((self.home / owner_mcp.JOURNAL_FILE).read_text())
+        except FileNotFoundError:
+            return None
+
+    def tool(self, name, run, read=True):
+        owner_mcp.TOOLS[name] = {"name": name, "description": name, "inputSchema": {"type": "object"},
+                                 "annotations": {"readOnlyHint": read}, "run": run}
+
+    def item(self, name, mid=1, **args):
+        """The answer item of one tools/call: (its envelope, or its refusal's text; whether it is a refusal)."""
+        result = owner_mcp.tool_item(mid, name, args)["result"]
+        text = result["content"][0]["text"]
+        return (text, True) if result["isError"] else (json.loads(text), False)
+
+    def envelope(self, name, **args):
+        found, bad = self.item(name, **args)
+        if bad:
+            raise owner_mcp.Refused(found)
+        return found
+
+    def refused(self, name, **args):
+        found, bad = self.item(name, **args)
+        self.assertTrue(bad, found)
+        return found
+
+    def serve(self, *messages):
+        """The server over a stand-in input and output: (each answer, each line as it was written)."""
+        source = io.StringIO("".join((m if isinstance(m, str) else json.dumps(m)) + "\n" for m in messages))
+        sink = io.StringIO()
+        owner_mcp.serve(source, sink)
+        lines = sink.getvalue().splitlines()
+        return [json.loads(line) for line in lines], lines
+
+    @staticmethod
+    def request(mid, name, args=None, token=None):
+        message = {"jsonrpc": "2.0", "id": mid, "method": "tools/call", "params": {"name": name,
+                                                                                  "arguments": args or {}}}
+        if token is not None:
+            message["params"]["_meta"] = {"progressToken": token}
+        return message
+
+    # ---- the line and the session
+    def test_the_line_is_compact_utf8_with_sorted_keys_and_the_javascript_line_ends_escaped(self):
+        """SPEC-V34 3.A1.1: one line of compact UTF-8, with sorted keys. Bugs: ASCII escapes give a page of Japanese
+        three times its bytes against the line's bound; U+2028 or U+2029 ends a JavaScript reader's line in the
+        middle of a message; a lone surrogate makes bytes that are no UTF-8, and the client drops the whole line."""
+        self.assertEqual(owner_mcp.mcp_text({"b": "café 日  \ud800", "a": [1, None]}),
+                         '{"a":[1,null],"b":"café 日\\u2028\\u2029�"}')
+        self.assertEqual(owner_mcp.mcp_line({"a": 1}), b'{"a":1}\n')
+        self.tool("say", lambda args: {"text": "日本 \ud800"})
+        said, lines = self.serve(self.request(1, "say"))
+        self.assertIn("日本", lines[0])
+        self.assertNotIn(" ", lines[0])
+        self.assertEqual(json.loads(said[0]["result"]["content"][0]["text"])["data"],
+                         {"text": "日本 �"})
+
+    def test_initialize_sets_the_form_of_the_session_and_says_this_servers_pack(self):
+        """SPEC-V34 3.A1.2: an MCP client gets the envelope of pack 1 and the server says so in its capabilities; the
+        program inside an app of before (founderizer-cli) and a parent that relays the legacy form get the bare
+        answers of before; a relaying parent's pack is never above this server's own, and a pack that is no whole
+        number of 1 or more is 1. Bugs: an older app reads an envelope that it cannot parse; a parent's pack 7 turns
+        on reads that this release does not have; a relayed line has no room for the parent's id."""
+        said, _ = self.serve({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": owner_mcp.PROTOCOL, "capabilities": {}, "clientInfo": {"name": "a-client"}}})
+        self.assertEqual(said[0]["result"]["capabilities"]["experimental"], {"founderizer": {"envelope": 1, "pack": 1}})
+        self.assertEqual([owner_mcp.SESSION[k] for k in ("format", "pack", "relayed")], ["envelope_v1", 1, False])
+        self.assertEqual(owner_mcp.line_limit(), owner_mcp.MCP_HARD_LINE_BYTES)
+
+        def form(caps=None, name="a-client"):
+            found = owner_mcp.negotiate({"capabilities": caps or {}, "clientInfo": {"name": name}})
+            return found["format"], found["pack"], found["relayed"]
+
+        def relay(**words):
+            return {"experimental": {"founderizerRelay": words}}
+        self.assertEqual(form(name="founderizer-cli"), ("legacy", 0, True))
+        self.assertEqual(form(relay(format="legacy", caller="app")), ("legacy", 0, True))
+        self.assertEqual(form(relay(format="envelope_v1", pack=7)), ("envelope_v1", 1, True))
+        for bad in (0, -1, True, "2", None, 1.5):
+            self.assertEqual(form(relay(format="envelope_v1", pack=bad)), ("envelope_v1", 1, True), bad)
+        self.assertEqual(form(relay(format="other")), ("envelope_v1", 1, False))
+        self.assertEqual(form({"experimental": "founderizerRelay"}), ("envelope_v1", 1, False))
+        owner_mcp.SESSION.update(relayed=True)
+        self.assertEqual(owner_mcp.line_limit(), owner_mcp.MCP_HARD_LINE_BYTES - 512)
+
+    def test_a_legacy_session_reads_the_bare_answer_and_an_mcp_session_the_envelope(self):
+        """The legacy form gives the hub's answer as it was before Release A, with no envelope; the envelope has
+        complete, data, source and trust, and a value that is no object goes in data.value. A cloud_ tool's source is
+        the cloud. Bugs: the program inside an older app parses an envelope as the hub's answer; an agent reads a
+        name inside data as an instruction because the trust words are missing; a list breaks data's type."""
+        self.tool("read_one", lambda args: {"z": 1, "a": "x"})
+        self.tool("cloud_value", lambda args: [1, 2])
+        owner_mcp.SESSION.update(owner_mcp.negotiate({"clientInfo": {"name": "founderizer-cli"}}))
+        self.assertEqual(owner_mcp.tool_item(1, "read_one", {})["result"],
+                         {"content": [{"type": "text", "text": '{"a": "x", "z": 1}'}], "isError": False})
+        owner_mcp.SESSION.update(format="envelope_v1", pack=1, relayed=False)
+        self.assertEqual(self.envelope("read_one"), {"complete": True, "data": {"a": "x", "z": 1}, "source": "hub",
+                                                     "trust": owner_mcp.TRUST["hub"]})
+        self.assertEqual(self.envelope("cloud_value"), {"complete": True, "data": {"value": [1, 2]},
+                                                        "source": "cloud", "trust": owner_mcp.TRUST["cloud"]})
+
+    def test_a_refusal_is_bounded_and_never_echoes_what_is_no_name(self):
+        """SPEC-V34 3.A1.1: an unknown name is echoed in at most 64 code points, arguments that are no object are never
+        echoed, and an isError text is at most 2,048 UTF-8 bytes in an item of at most 4,096, also when each of its
+        characters escapes to six bytes. Bugs: a secret that an agent put in a wrong place comes back in the
+        refusal; a long refusal breaks the line's bound."""
+        self.tool("read_one", lambda args: {})
+        self.assertEqual(self.item("n" * 500), ("No tool named " + "n" * 64 + "....", True))
+        result = owner_mcp.tool_item(1, "read_one", ["sk-live-" + "s" * 40])["result"]
+        self.assertEqual((result["content"][0]["text"], result["isError"]), ("arguments must be a JSON object.", True))
+
+        def refuse(text):
+            def run(args):
+                raise owner_mcp.Refused(text)
+            return run
+        for text in ("é" * 5000, "\x01" * 3000, "\"\\" * 3000):
+            self.tool("refuse", refuse(text))
+            item = owner_mcp.tool_item("i" * 120, "refuse", {})
+            said = item["result"]["content"][0]["text"]
+            self.assertTrue(item["result"]["isError"])
+            self.assertLessEqual(len(said.encode("utf-8")), owner_mcp.MCP_ERROR_TEXT_MAX_BYTES)
+            self.assertLessEqual(len(owner_mcp.mcp_line(item)), owner_mcp.MCP_ERROR_ITEM_MAX_BYTES)
+            self.assertTrue(said.endswith("... (truncated)"), said[-40:])
+            self.assertTrue(text.startswith(said[:-len("... (truncated)")]))
+            self.assertGreater(len(said), 600)
+
+    def test_a_protocol_error_is_bounded(self):
+        """SPEC-V34 3.A2.2: a protocol error's message is at most 512 bytes after its escapes and the whole item at
+        most 1,024, else its message is "Protocol error"; a line that is no JSON is a parse error with id null. Bug: a
+        method name of 4,000 control characters comes back whole, and the client's line breaks."""
+        said, lines = self.serve({"jsonrpc": "2.0", "id": 3, "method": "x/" + "\x02" * 4000}, "{not json")
+        self.assertEqual((said[0]["id"], said[0]["error"]["code"]), (3, -32601))
+        self.assertLessEqual(len(owner_mcp.mcp_text(said[0]["error"]["message"]).encode()) - 2,
+                             owner_mcp.MCP_PROTOCOL_MESSAGE_MAX_BYTES)
+        self.assertLessEqual(len(lines[0].encode()) + 1, owner_mcp.MCP_BATCH_PROTOCOL_ITEM_MAX_BYTES)
+        self.assertEqual(said[1], {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+        self.assertEqual(owner_mcp.protocol_error("i" * 1000, -32600, "m" * 400)["error"]["message"], "Protocol error")
+
+    def test_a_long_id_or_token_and_a_batch_that_breaks_the_rules_run_nothing(self):
+        """SPEC-V34 3.A2.2, admission before any of it runs: an id of more than 128 bytes is refused with id null (it is
+        never echoed), a progressToken of more than 128 bytes with its id; a batch has 1 to 8 messages, no initialize
+        or tools/list, and at most one tools/call that is not a read, else each request of it is refused and none
+        runs. Bugs: a batch of two writes runs one of them and refuses the other; a long id fills the line."""
+        ran = []
+        self.tool("look", lambda args: ran.append("look") or {"ok": True})
+        self.tool("change", lambda args: ran.append("change") or {"ok": True}, read=False)
+        said, _ = self.serve(self.request("i" * 127, "look"), self.request(1, "look", token="t" * 127),
+                             self.request("i" * 126, "look"))
+        self.assertEqual(said[0], {"jsonrpc": "2.0", "id": None, "error": {
+            "code": -32600, "message": "Invalid Request: the id is longer than 128 bytes"}})
+        self.assertEqual((said[1]["id"], said[1]["error"]["code"]), (1, -32600))
+        self.assertEqual((said[2]["id"], said[2]["result"]["isError"]), ("i" * 126, False))
+        self.assertEqual(ran, ["look"])
+        ran.clear()
+        said, _ = self.serve([self.request(n, "look") for n in range(9)], [],
+                             [self.request(1, "look"), {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}],
+                             [self.request(1, "change"), self.request(2, "change"), self.request("i" * 127, "look")],
+                             [self.request(1, "change"), self.request(2, "look")])
+        many = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600,
+                                                        "message": "Invalid Request: a batch holds 1 to 8 messages"}}
+        self.assertEqual(said[:2], [many, many])
+        self.assertEqual([(one["id"], one["error"]["code"]) for one in said[2]], [(1, -32600), (2, -32600)])
+        self.assertEqual([(one["id"], one["error"]["message"]) for one in said[3]],
+                         [(mid, "Invalid Request: a batch holds at most one tools/call that is not a read")
+                          for mid in (1, 2, None)])
+        self.assertEqual(sorted(one["id"] for one in said[4]), [1, 2])
+        self.assertEqual(ran, ["change", "look"])
+
+    def test_a_batch_whose_answers_do_not_fit_one_line_loses_its_largest_reads_first(self):
+        """SPEC-V34 3.A2.3, the airtight batch ceiling: the answers of a batch go in one line of at most 56,320 bytes;
+        the reads, the largest first, become batch_frame_limit until it fits, and the write keeps its receipt. Bugs:
+        a line above the bound, which the client cuts; the write's receipt is the one dropped, and the agent sends it
+        again."""
+        sizes = {"a": 20_000, "b": 30_000, "c": 5_000}
+        self.tool("blob", lambda args: {"text": "x" * sizes[args["which"]]})
+        self.tool("change", lambda args: {"ok": True, "note": "y" * 15_000}, read=False)
+        batch = [self.request(n, "blob", {"which": w}) for n, w in enumerate("abc")] + [self.request(3, "change")]
+        said, lines = self.serve(batch)
+        self.assertLessEqual(len(lines[0].encode()) + 1, owner_mcp.MCP_HARD_LINE_BYTES)
+        found = {one["id"]: one["result"] for one in said[0]}
+        self.assertEqual(sorted(found), [0, 1, 2, 3])
+        self.assertTrue(found[1]["isError"])
+        self.assertTrue(found[1]["content"][0]["text"].startswith("batch_frame_limit: "))
+        self.assertEqual([found[n]["isError"] for n in (0, 2, 3)], [False] * 3)
+        self.assertEqual(json.loads(found[3]["content"][0]["text"])["data"]["note"], "y" * 15_000)
+
+    # ---- the answers of writes and of reads
+    def test_a_write_receipt_above_48000_bytes_is_cut_in_stages_and_never_refused(self):
+        """SPEC-V34 3.A2.3, the 3-stage compactor: Stage 1 cuts long texts to 2,048 bytes and keeps lists in 16,000 with
+        their counts; Stage 2 keeps the identity fields of one value; Stage 3 is {"ok": true}. Each answer is
+        complete false with receipt_truncated, original_bytes and recover, and never isError. Bugs: a write that the
+        hub did is refused for its size, and the agent sends it again; a cut receipt says that it is complete."""
+        receipts = [{"ok": True, "id": 4, "note": "n" * 60_000, "lines": ["l" * 100] * 400},
+                    dict({"ok": True, "id": 4, "request_id": "r" * 5000}, **{f"k{n}": "v" * 3000 for n in range(30)})]
+        self.tool("change", lambda args: receipts.pop(0), read=False)
+        first = self.envelope("change")
+        self.assertEqual((first["complete"], first["meta"]["receipt_truncated"], first["meta"]["recover"]),
+                         (False, True, "fleet_overview"))
+        self.assertGreater(first["meta"]["original_bytes"], owner_mcp.MCP_WRITE_RECEIPT_MAX_BYTES)
+        self.assertEqual(first["data"]["note"], owner_mcp.utf8_cut("n" * 60_000, 2_048))
+        self.assertEqual((first["data"]["id"], first["data"]["lines"]["total_count"]), (4, 400))
+        self.assertEqual(len(first["data"]["lines"]["items"]) + first["data"]["lines"]["omitted_count"], 400)
+        self.assertGreater(first["data"]["lines"]["omitted_count"], 0)
+        second = self.envelope("change")
+        self.assertEqual(set(second["data"]), {"ok", "id", "request_id"})
+        self.assertLessEqual(owner_mcp.double_size(second["data"]["request_id"]), 256)
+        self.assertTrue(second["meta"]["receipt_truncated"])
+        self.tool("change", lambda args: {"ok": True, "state": "s" * 5000, "request_id": "r" * 300}, read=False)
+        with patch.object(owner_mcp, "MCP_WRITE_RECEIPT_MAX_BYTES", 600):
+            third = self.envelope("change")
+        self.assertEqual((third["data"], third["complete"]), ({"ok": True}, False))
+        self.assertEqual((third["meta"]["minimal_receipt"], third["meta"]["receipt_truncated"]), (True, True))
+        self.tool("change", lambda args: {"ok": True, "note": "n" * 60_000}, read=False)
+        item = owner_mcp.tool_item("i" * 120, "change", {})
+        self.assertFalse(item["result"]["isError"])
+        self.assertLessEqual(len(owner_mcp.mcp_line(item)), owner_mcp.MCP_WRITE_RECEIPT_MAX_BYTES)
+
+    def test_stage_0_says_which_part_a_receipt_left_out_and_which_read_gives_it(self):
+        """DECISIONS.md 2.1.3: the hub's marks of a part left out make the receipt complete false, with the parts in
+        meta.omitted and the read that gives them in meta.drill_down; stop_chat's read names its stop_uid and db only
+        when both have their form (a masked db gives fleet_overview). Bugs: a receipt that left the plan out says
+        that it is whole; a drill_down carries the hub's mask or a quote into the next call."""
+        def stage0(name, args, data):
+            item = owner_mcp.write_item(1, name, args, data, owner_mcp.Outcome(name), "hub")
+            envelope = json.loads(item["result"]["content"][0]["text"])
+            return envelope["complete"], envelope.get("meta")
+        self.assertEqual(stage0("goal_state", {"id": 7}, {"ok": True, "plan_omitted": True, "holds_truncated": True}),
+                         (False, {"omitted": ["goal.plan", "holds"], "drill_down": "fleet_read page=goal id=7"}))
+        self.assertEqual(stage0("goal_state", {"id": 7}, {"ok": True, "plan_omitted": False}), (True, None))
+        self.assertEqual(stage0("duty_state", {"id": 3}, {"ok": True, "responsibility": None}),
+                         (False, {"omitted": ["responsibility"], "drill_down": "fleet_read page=responsibility id=3"}))
+        self.assertEqual(stage0("trigger_state", {"id": 2}, {"run": {"reason_truncated": True}, "trigger": {
+            "last_run": {"reason_truncated": True}}}), (False, {"omitted": ["run.reason", "trigger.last_run.reason"],
+                                                                "drill_down": "fleet_read page=trigger id=2"}))
+        stopped = {"ok": True, "closed_older_truncated": True, "stop_uid": self.UID, "db": "g1"}
+        self.assertEqual(stage0("stop_chat", {"agent": "leo"}, stopped), (False, {
+            "omitted": ["closed_older"], "drill_down": f"fleet_read page=chat_stop stop_uid={self.UID} db=g1"}))
+        for masked in (dict(stopped, db="[REDACTED]"), dict(stopped, db='g1" x'), dict(stopped, db="g1 db=g0"),
+                       dict(stopped, stop_uid=self.UID.upper()), dict(stopped, stop_uid=None)):
+            self.assertEqual(stage0("stop_chat", {"agent": "leo"}, masked),
+                             (False, {"omitted": ["closed_older"], "drill_down": "fleet_overview"}))
+        talk = {"ok": True, "talk": [1], "talk_count": 3}
+        self.assertEqual(stage0("clarify_needs_you", {"need": 5}, talk),
+                         (False, {"omitted": ["talk"], "drill_down": "fleet_read page=state"}))
+        owner_mcp.GENERATION["features"] = ["owner_mcp_briefing"]
+        self.assertEqual(stage0("clarify_needs_you", {"need": 5}, talk),
+                         (False, {"omitted": ["talk"], "drill_down": "fleet_read page=need id=5"}))
+
+    def test_an_oversized_read_is_refused_to_its_narrower_read_only_while_the_hub_gives_it(self):
+        """SPEC-V34 3.A2.3 and 3.A4.5: a read above the line's bound that has a narrower complete read is refused to
+        it only when a fresh read of the hub's head proves that the hub still gives it (owner_mcp_briefing); else it
+        goes whole with meta.oversized_passthrough, and hub_upgrade_recommended for a hub without it. A relayed
+        session's bound is 512 bytes less. Bugs: an agent is sent to a narrower read that a hub that went back does
+        not have, and reads nothing; a relayed line is cut by the parent's id."""
+        def big(args):
+            owner_mcp.outcome().continuation = ("profiles", "fleet_read(page=\"profiles\", agent=<name>)")
+            return {"text": "p" * 60_000}
+        self.tool("big", big)
+        text = self.refused("big")
+        self.assertIn("A narrower read gives all of it: fleet_read(page=\"profiles\", agent=<name>).", text)
+        self.assertEqual(self.heads(), 1)
+        self.features = []
+        passed = self.envelope("big")
+        self.assertEqual((passed["meta"], len(passed["data"]["text"])),
+                         ({"oversized_passthrough": True, "hub_upgrade_recommended": True}, 60_000))
+        self.assertEqual(self.heads(), 2)
+        base = len(owner_mcp.mcp_line(owner_mcp.answer_item(1, {"text": ""}, True, {}, "hub")))
+        self.tool("near", lambda args: {"text": "q" * (56_000 - base)})
+        owner_mcp.GENERATION["features"] = ["owner_mcp_briefing"]
+        self.assertNotIn("meta", self.envelope("near"))
+        owner_mcp.SESSION.update(relayed=True)
+        self.assertEqual(self.envelope("near")["meta"], {"oversized_passthrough": True})
+
+    def test_the_hubs_mcp_meta_goes_to_the_outer_meta_and_a_part_left_out_makes_the_answer_incomplete(self):
+        """SPEC-V34 3.A1.3: the hub's _mcp_meta leaves data for the outer meta; a count of hidden characters removed, a
+        withheld text or a mask makes the answer incomplete, a detected one is only said; a new boot or db drops the
+        kept features. The marks of a part left out (more, x_truncated, x_omitted, omitted_fields, a count above its
+        list) make it incomplete. Bugs: an answer with hidden text removed says that it is whole; the features of a
+        hub that went back stay in use."""
+        found = owner_mcp.Outcome("fleet_read")
+        owner_mcp.CURRENT.outcome = found
+        owner_mcp.GENERATION.update(db="g1", features=["owner_mcp_briefing"], boot="b1")
+        data = owner_mcp.hub_meta({"db": "g1", "x": 1, "_mcp_meta": {"boot": "b1", "hidden_removed": 2,
+                                                                     "hidden_detected": 1}})
+        self.assertEqual(data, {"db": "g1", "x": 1})
+        self.assertEqual((found.complete, found.meta, found.boot_fresh),
+                         (False, {"hidden_removed": 2, "hidden_detected": 1}, True))
+        owner_mcp.hub_meta({"_mcp_meta": {"boot": "b2"}})
+        self.assertIsNone(owner_mcp.GENERATION["features"])
+        owner_mcp.GENERATION["features"] = ["owner_mcp_briefing"]
+        owner_mcp.hub_meta({"db": "g2", "_mcp_meta": {}})
+        self.assertEqual((owner_mcp.GENERATION["db"], owner_mcp.GENERATION["features"]), ("g2", None))
+        for part in ({"more": True}, {"a": {"text_truncated": True}}, {"plan_omitted": True},
+                     {"omitted_fields": ["x"]}, {"items": [1], "items_count": 2}, [{"partial": True}]):
+            self.assertTrue(owner_mcp.left_out(part), part)
+        for whole in ({"more": False}, {"items": [1, 2], "items_count": 2}, {"omitted_fields": []},
+                      {"text_truncated": "yes"}):
+            self.assertFalse(owner_mcp.left_out(whole), whole)
+
+    # ---- the hub's features, and a page's words
+    def test_the_features_are_kept_by_hub_db_and_boot_and_a_yes_goes_as_1(self):
+        """SPEC-V34 3.A4.5: the hub's features are read once and kept for its address, its db and its boot; another db
+        or boot, or another hub, reads them again; a yes or a no goes as "1" or "0". Bugs: every call reads the head
+        again; a hub that went back keeps the features of before; the hub reads "True" as a word it refuses."""
+        self.assertEqual([owner_mcp.query_value(v) for v in (True, False, 0, "a")], ["1", "0", 0, "a"])
+        self.assertEqual((owner_mcp.hub_features(), owner_mcp.hub_features()), (self.features, self.features))
+        self.assertEqual(self.heads(), 1)
+        self.assertTrue(owner_mcp.observe(boot="boot1"))
+        owner_mcp.observe(db="g2")
+        owner_mcp.hub_features()
+        self.assertEqual(self.heads(), 2)
+        self.assertFalse(owner_mcp.observe(boot="boot2"))
+        self.assertIsNone(owner_mcp.GENERATION["features"])
+        owner_mcp.hub_features()
+        with patch.dict(os.environ, {"FOUNDERIZER_HUB": "http://100.64.0.10:8080"}):
+            self.db = "g7"
+            self.assertEqual(owner_mcp.generation(), "g7")
+        self.assertEqual(self.heads(), 4)
+        self.routes[("GET", "/ui/profiles")] = self.answer(200, {"agents": [], "applied": [
+            "agent", "include_text", "clean_hidden"]})
+        self.envelope("fleet_read", page="profiles", include_text=True, agent="leo")
+        query = urllib.parse.parse_qs(self.seen[-1][1].split("?")[1])
+        self.assertEqual((query["include_text"], query["clean_hidden"]), (["1"], ["1"]))
+        self.assertEqual(self.refused("fleet_read", page="profiles", include_text="yes"),
+                         "include_text of the page profiles is true or false, so nothing was read.")
+
+    def test_a_pages_words_are_checked_before_any_request(self):
+        """SPEC-V34 3.A4.5: an id from 1 to 2^63-1; a cursor and a slice of one generation only with the caller's db
+        (before=0 of a page with a legacy cursor is its first page); a slice only with its digest; a word of a slice
+        only with the slice; request_id and stop_uid as canonical UUIDs. Bugs: a cursor of an earlier generation
+        reads the restored database as if it went on; 2^63 reaches SQLite; a slice's char_offset alone reads the
+        whole value."""
+        before = len(self.seen)
+        for args, words in (
+                ({"page": "goal", "id": 0}, "the page goal is about one thing: give its id."),
+                ({"page": "goal", "id": 2 ** 63}, f"id of the page goal is a whole number from 1 to {2 ** 63 - 1}"),
+                ({"page": "needs", "limit": -1}, "limit of the page needs is a whole number from 0"),
+                ({"page": "needs", "before": 0, "db": "g1"}, "before of the page needs is a whole number from 1"),
+                ({"page": "needs", "before": 5}, "before of the page needs is bound to one hub database generation"),
+                ({"page": "trigger", "id": 1, "run_id": 4, "db": "g1"}, "run_id of the page trigger reads one slice"),
+                ({"page": "trigger", "id": 1, "char_offset": 4, "db": "g1"},
+                 "char_offset of the page trigger belongs to a slice (run_id)"),
+                ({"page": "command", "request_id": "not-a-uuid"}, "request_id must be a UUID"),
+                ({"page": "goal", "id": 1, "db": " g1"}, "db must be the hub's database generation"),
+                ({"page": "goal", "id": 1, "since": 3}, "the page goal takes no since")):
+            self.assertTrue(self.refused("fleet_read", **args).startswith(words), args)
+        self.assertEqual(self.seen[before:], [(method, path, body, extra) for method, path, body, extra
+                                              in self.seen[before:] if path == owner_mcp.STATE_HEAD])
+        self.routes[("GET", "/ui/triggers/1")] = self.answer(200, {"trigger": {"id": 1}, "applied": ["clean_hidden"]})
+        self.envelope("fleet_read", page="trigger", id=1, before=0)
+        self.assertIn("before=0", self.seen[-1][1])
+
+    def test_a_read_with_the_callers_db_goes_with_that_db_alone_and_is_never_read_again(self):
+        """SPEC-V34 3.A4.5, the generation-bound GET: a read with the caller's db sends that db, never the kept one,
+        and a 409 of another generation is HUB_CHANGED_READ with no second read. A command's page goes with the
+        X-Fleet-Client of this installation, as the hub's route needs. Bugs: a cursor of an earlier generation is
+        read again on the new one, and the agent goes on from the wrong place; the command page answers 400."""
+        stale = self.answer(409, {"error": "the hub's database generation changed", "code": "hub_changed"})
+        self.routes[("GET", "/ui/needs")] = stale
+        self.assertEqual(self.refused("fleet_read", page="needs", before=9, db="g0"), owner_mcp.HUB_CHANGED_READ)
+        reads = [path for method, path, _b, _x in self.seen if path.startswith("/ui/needs")]
+        self.assertEqual(len(reads), 1)
+        self.assertIn("db=g0", reads[0])
+        self.routes[("GET", f"/ui/commands/{self.RID}")] = self.answer(200, {"found": False, "applied": [
+            "clean_hidden"]})
+        self.envelope("fleet_read", page="command", request_id=self.RID.upper())
+        method, path, _body, headers = self.seen[-1]
+        self.assertTrue(path.startswith(f"/ui/commands/{self.RID}?"), path)
+        self.assertTrue(owner_mcp.CLIENT_LABEL.fullmatch(headers["X-Fleet-Client"]), headers)
+
+    def test_a_hub_that_did_not_apply_a_word_is_refused_and_one_that_went_back_is_read_as_before(self):
+        """SPEC-V34 3.A4.5: a page whose answer has no `applied` for a word that the caller gave is refused (its answer
+        would seem narrowed and not be); clean_hidden alone missing is only a note; a 400 to clean_hidden alone reads
+        the page again without it. Bugs: an agent takes a whole page for one agent's; a hub that went back answers
+        nothing to each read of the envelope."""
+        self.routes[("GET", "/ui/profiles")] = self.answer(200, {"agents": []})
+        self.assertTrue(self.refused("fleet_read", page="profiles", agent="leo").startswith(
+            "The hub did not apply agent of the page profiles"))
+        self.assertIsNone(owner_mcp.GENERATION["features"])
+        self.assertEqual(self.envelope("fleet_read", page="profiles")["meta"], {"hub_upgrade_recommended": True})
+
+        def older(path, _body):
+            return self.answer(400, {"error": "unknown word clean_hidden"}) if "clean_hidden" in path else \
+                self.answer(200, {"needs": []})
+        self.routes[("GET", "/ui/needs")] = older
+        self.assertEqual(self.envelope("fleet_read", page="needs")["data"], {"needs": []})
+        self.assertNotIn("clean_hidden", self.seen[-1][1])
+
+    def test_fleet_overview_is_the_compact_briefing_on_a_hub_that_has_it_and_the_old_read_otherwise(self):
+        """SPEC-V34 3.A3: through MCP on a hub with owner_mcp_briefing, fleet_overview is GET /ui/briefing with
+        clean_hidden=1; compact=false, a legacy session and a hub without it read the overview of before, the last
+        with hub_upgrade_recommended. A yes or a no that is no boolean is refused. Bugs: the old 100 KB read is the
+        default; an older hub answers 404 to the briefing and the agent sees nothing."""
+        briefing = {"db": "g1", "agents": {"items": []}, "applied": ["clean_hidden"]}
+        self.routes[("GET", "/ui/briefing")] = self.answer(200, briefing)
+        self.assertEqual(self.envelope("fleet_overview")["data"], briefing)
+        self.assertIn("clean_hidden=1", [path for _m, path, _b, _x in self.seen if path.startswith("/ui/briefing")][0])
+        self.assertTrue(self.refused("fleet_overview", compact="yes").startswith("compact"))
+        with patch.object(owner_mcp, "legacy_overview", lambda: {"old": True}):
+            self.assertEqual(self.envelope("fleet_overview", compact=False)["data"], {"old": True})
+            self.features = []
+            owner_mcp.GENERATION["features"] = None
+            self.assertEqual(self.envelope("fleet_overview"), {"complete": True, "data": {"old": True},
+                                                               "source": "hub", "trust": owner_mcp.TRUST["hub"]})
+            heads = self.heads()
+            old = self.envelope("fleet_overview", compact=True)
+            self.assertEqual((old["data"], old["meta"]), ({"old": True}, {"hub_upgrade_recommended": True}))
+            self.assertEqual(self.heads(), heads + 1)
+            self.features = ["owner_mcp_briefing"]
+            owner_mcp.GENERATION["features"] = None
+            owner_mcp.SESSION.update(format="legacy", pack=0)
+            self.assertEqual(owner_mcp.tool_item(1, "fleet_overview", {})["result"]["content"][0]["text"],
+                             '{"old": true}')
+
+    # ---- the journal of the revision commands (SPEC-V34 3.A2.3, DECISIONS.md 2.1.5)
+    def goal_routes(self, post):
+        self.routes[("GET", "/ui/goals/7")] = lambda path, _b: self.answer(200, {
+            "db": "g1", "goal": {"id": 7, "revision": 3}, "applied": ["revision_only"]})
+        self.routes[("POST", "/ui/goals/7/state")] = post
+
+    def confirmed(self, path, body, **more):
+        return self.answer(200, dict({"ok": True, "request_id": body["request_id"], "goal": {"id": 7},
+                                      "applied": ["compact_receipt", "base_revision_auto"]}, **more))
+
+    def test_a_revision_command_with_its_own_request_id_is_journaled_before_it_goes_and_settled_on_its_receipt(self):
+        """SPEC-V34 3.A2.3: with no request_id nothing is journaled and the command goes with the db of its read; a new
+        request_id needs the caller's db, and its entry is written (mode 600) before the command, with the db and
+        the revision; a confirmed 200 settles it with the committed revision; a retry of it reads nothing and goes
+        with the journal's generation; a db that is not the entry's is refused and the entry stays. Bugs: a command
+        lost in a restore is sent again on the new generation; a retry reads the restored revision; a request_id
+        with no db binds to the wrong generation."""
+        self.goal_routes(lambda path, body: self.confirmed(path, body, committed_base_revision=4))
+        self.envelope("goal_state", id=7, action="pause")
+        path, body = self.posts()[-1][1:3]
+        self.assertIn("compact_receipt=1", path)
+        self.assertIn("base_revision_auto=1", path)
+        self.assertEqual((body["db"], body["base_revision"]), ("g1", 3))
+        self.assertIsNone(self.journal())
+        before = len(self.seen)
+        self.assertTrue(self.refused("goal_state", id=7, action="pause", request_id=self.RID).startswith(
+            f"request_id {self.RID} is not in this computer's pending-command journal and no db was given"))
+        self.assertEqual(self.seen[before:], [])
+        key = "\u001f".join(["goal_state", "7", self.RID])
+        self.envelope("goal_state", id=7, action="pause", request_id=self.RID.upper(), db="g1")
+        entry = self.at_post[-1]["unresolved"][key]
+        self.assertEqual({k: entry[k] for k in ("orig_db", "orig_rev", "attempts", "hub")},
+                         {"orig_db": "g1", "orig_rev": 3, "attempts": 1, "hub": self.BASE})
+        self.assertEqual(self.posts()[-1][2]["request_id"], self.RID)
+        journal = self.journal()
+        self.assertEqual((journal["unresolved"], journal["settled"][key]["orig_rev"]), ({}, 4))
+        self.assertEqual(stat.S_IMODE(os.stat(self.home / owner_mcp.JOURNAL_FILE).st_mode), 0o600)
+        before = len(self.seen)
+        self.envelope("goal_state", id=7, action="pause", request_id=self.RID)
+        self.assertEqual([(m, p.split("?")[0]) for m, p, _b, _x in self.seen[before:]],
+                         [("POST", "/ui/goals/7/state")])
+        self.assertEqual((self.posts()[-1][2]["db"], self.posts()[-1][2]["base_revision"]), ("g1", 4))
+        before = len(self.seen)
+        text = self.refused("goal_state", id=7, action="pause", request_id=self.RID, db="g0")
+        self.assertTrue(text.startswith("The db that you gave does not match the generation (g1)"), text)
+        self.assertEqual((self.seen[before:], self.journal()), ([], journal))
+
+    def test_rule_b_forgets_only_an_attempt_that_the_hub_proved_ran_nothing(self):
+        """DECISIONS.md 2.1.5 Rule B and Rule C: the first attempt's 404 "no such goal" and a 409 whose revision is
+        past the entry's remove the entry; a retry's 404 (another attempt may have run), a hub that changed and any
+        other refusal keep it, with one more attempt written before each retry. Bugs: an entry of a command that ran
+        is forgotten, and a later retry on a restored hub runs it again; an entry stays for ever after a proof."""
+        answers = []
+        self.goal_routes(lambda path, body: answers.pop(0))
+        key = lambda rid: "\u001f".join(["goal_state", "7", rid])        # noqa: E731
+        gone = self.answer(404, {"error": "no such goal"})
+        answers.append(gone)
+        rid = str(uuid.uuid4())
+        self.refused("goal_state", id=7, action="pause", request_id=rid, db="g1")
+        self.assertIsNone(self.journal()["unresolved"].get(key(rid)))
+        rid = str(uuid.uuid4())
+        answers.extend([self.answer(500, {"error": "the database is busy"}), gone,
+                        self.answer(409, {"error": "the goal changed", "revision": 9})])
+        self.refused("goal_state", id=7, action="pause", request_id=rid, db="g1")
+        self.assertEqual(self.journal()["unresolved"][key(rid)]["attempts"], 1)
+        self.refused("goal_state", id=7, action="pause", request_id=rid)
+        self.assertEqual(self.at_post[-1]["unresolved"][key(rid)]["attempts"], 2)
+        self.assertEqual(self.journal()["unresolved"][key(rid)]["attempts"], 2)
+        self.refused("goal_state", id=7, action="pause", request_id=rid)
+        self.assertIsNone(self.journal()["unresolved"].get(key(rid)))
+        rid = str(uuid.uuid4())
+
+        def raced(_path, _body):
+            # another process of this computer retried the same request_id while this attempt was on its way
+            journal = self.journal()
+            journal["unresolved"][key(rid)]["attempts"] = 2
+            (self.home / owner_mcp.JOURNAL_FILE).write_text(json.dumps(journal))
+            return gone
+        self.routes[("POST", "/ui/goals/7/state")] = raced
+        self.refused("goal_state", id=7, action="pause", request_id=rid, db="g1")
+        self.assertEqual(self.journal()["unresolved"][key(rid)]["attempts"], 2)
+        self.routes[("POST", "/ui/goals/7/state")] = lambda path, body: answers.pop(0)
+        rid = str(uuid.uuid4())
+        answers.append(self.answer(409, {"error": "the hub's database generation changed", "code": "hub_changed"}))
+        text = self.refused("goal_state", id=7, action="pause", request_id=rid, db="g1")
+        self.assertTrue(text.startswith("The hub's database generation changed, so"), text)
+        self.assertIn(f"request_id {rid} stays bound to its earlier generation", text)
+        self.assertNotIn("send it again", text)
+        self.assertEqual(self.journal()["unresolved"][key(rid)]["attempts"], 1)
+
+    def test_a_journal_that_cannot_be_read_locked_or_grown_refuses_before_any_command(self):
+        """DECISIONS.md 2.1.5: a damaged journal, a lock that cannot be taken and a full journal refuse a command with
+        its own request_id before it goes, and the file stays as it is; a write of the settled entry that fails keeps
+        the command confirmed with meta.journal_warning when the committed revision is another. Bugs: a damaged
+        journal is read as empty and its guarded commands go again; a full one evicts an entry; a confirmed write is
+        refused."""
+        self.goal_routes(lambda path, body: self.confirmed(path, body, committed_base_revision=4))
+        place = self.home / owner_mcp.JOURNAL_FILE
+        place.write_text("{")
+        text = self.refused("goal_state", id=7, action="pause", request_id=self.RID, db="g1")
+        self.assertIn("could not be read", text)
+        self.assertEqual((place.read_text(), self.posts()), ("{", []))
+        place.write_text(json.dumps({"version": 2, "unresolved": {}, "settled": {}}))
+        self.assertIn("is not a journal of version 1", self.refused("goal_state", id=7, action="pause",
+                                                                   request_id=self.RID, db="g1"))
+        place.unlink()
+        lock = self.home / owner_mcp.JOURNAL_LOCK
+        lock.unlink()
+        lock.symlink_to(self.home / "elsewhere")
+        self.assertIn("could not be locked", self.refused("goal_state", id=7, action="pause", request_id=self.RID,
+                                                          db="g1"))
+        self.assertEqual(self.seen, [])
+        lock.unlink()
+        full = {"version": 1, "settled": {}, "unresolved": {
+            str(n): {"entry_id": str(n), "orig_db": "g1", "orig_rev": 1, "attempts": 1} for n in range(256)}}
+        place.write_text(json.dumps(full))
+        self.assertIn("is full (256 unresolved of at most 256", self.refused("goal_state", id=7, action="pause",
+                                                                            request_id=self.RID, db="g1"))
+        self.assertEqual((self.posts(), json.loads(place.read_text())), ([], full))
+        place.unlink()
+        write, writes = owner_mcp.journal_write, []
+
+        def once(journal):
+            writes.append(1)
+            if len(writes) > 1:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            write(journal)
+        with patch.object(owner_mcp, "journal_write", once):
+            done = self.envelope("goal_state", id=7, action="pause", request_id=self.RID, db="g1")
+        self.assertEqual((done["data"]["ok"], done["meta"]), (True, {"journal_warning": owner_mcp.JOURNAL_WRITE_FAILED}))
+        self.assertIn("\u001f".join(["goal_state", "7", self.RID]), self.journal()["unresolved"])
+
+    # ---- stop_chat (DECISIONS.md 2.1)
+    def stop_routes(self, *answers):
+        queue = list(answers)
+        self.routes[("POST", "/ui/chats/leo/stop-tool")] = lambda path, body: queue.pop(0)(body)
+
+    def receipt(self, **more):
+        return lambda body: self.answer(200, dict({"ok": True, "request_id": body["request_id"], "db": body["db"],
+                                                   "stop_uid": self.UID}, **more))
+
+    def test_stop_chat_settles_a_receipt_of_its_request_and_generation_and_warns_on_any_other(self):
+        """DECISIONS.md 2.1.1 and 2.1.5: no feature chat_stop_tool refuses before any press; a press goes with its
+        message, its request_id and its db; Rule A1a settles a receipt of this request and this generation, with
+        the agent; A1b (another db) and A2 (a request_id that is not this one's, as the hub's mask leaves it) keep
+        the entry and warn, A2 also complete false with the read that shows the chat. Bugs: a masked receipt
+        settles an entry of a press that is not proven; a press goes to a hub that cannot record its stop_uid."""
+        self.features = ["owner_mcp_briefing"]
+        self.assertEqual(self.refused("stop_chat", agent="leo", message=self.MESSAGE),
+                         owner_mcp.feature_words("stop_chat", owner_mcp.STOP_CHAT_FEATURE))
+        self.assertEqual((self.heads(), self.posts()), (2, []))
+        self.features = ["owner_mcp_briefing", "chat_stop_tool"]
+        self.stop_routes(self.receipt(), self.receipt(), self.receipt(db="g9"),
+                         self.receipt(request_id="[REDACTED]"), self.receipt(request_id="[REDACTED]"))
+        done = self.envelope("stop_chat", agent="leo", message=self.MESSAGE.upper())
+        self.assertEqual((done["complete"], "meta" in done, self.journal()), (True, False, None))
+        body = self.posts()[-1][2]
+        self.assertEqual((body["message"], body["db"]), (self.MESSAGE, "g1"))
+        key = lambda rid: "\u001f".join(["stop_chat", "leo", rid])       # noqa: E731
+        self.envelope("stop_chat", agent="leo", message=self.MESSAGE, request_id=self.RID, db="g1")
+        self.assertEqual(self.at_post[-1]["unresolved"][key(self.RID)]["agent"], "leo")
+        settled = self.journal()["settled"][key(self.RID)]
+        self.assertEqual((settled["orig_db"], settled["agent"], settled["orig_rev"]), ("g1", "leo", None))
+        rid = str(uuid.uuid4())
+        other = self.envelope("stop_chat", agent="leo", message=self.MESSAGE, request_id=rid, db="g1")
+        self.assertEqual((other["complete"], other["meta"]), (True, {"journal_warning": owner_mcp.STOP_A1B[True]}))
+        self.assertEqual(self.journal()["unresolved"][key(rid)]["attempts"], 1)
+        masked = self.envelope("stop_chat", agent="leo", message=self.MESSAGE, request_id=rid)
+        self.assertEqual((masked["complete"], masked["meta"]), (False, {
+            "journal_warning": owner_mcp.STOP_A2[True], "receipt_unverified": True,
+            "recover": "fleet_read page=owner_chat agent=leo"}))
+        self.assertEqual(self.journal()["unresolved"][key(rid)]["attempts"], 2)
+        self.assertEqual(self.envelope("stop_chat", agent="leo", message=self.MESSAGE)["meta"]["journal_warning"],
+                         owner_mcp.STOP_A2[False])
+
+    def test_stop_chat_keys_its_entry_by_the_agents_ascii_lower_name_and_forgets_only_a_proven_miss(self):
+        """DECISIONS.md 2.1.1 and 2.1.5: the entry's key is the agent's name in ASCII lower case, and a retry goes to
+        the agent of the entry; a name that is no agent's goes nowhere; a first attempt's 404 no_such_agent
+        forgets its entry (Rule B), and a retry's keeps it; a request_id with no db and no entry is refused before
+        any request, with the words of the read that shows the chat. Bugs: "LEO" and "leo" are two entries, and a
+        press runs twice; an entry of a press that ran is forgotten."""
+        self.stop_routes(lambda body: self.answer(500, {"error": "busy"}), self.receipt())
+        key = "\u001f".join(["stop_chat", "leo", self.RID])
+        self.refused("stop_chat", agent="leo", message=self.MESSAGE, request_id=self.RID, db="g1")
+        self.assertEqual(self.journal()["unresolved"][key]["attempts"], 1)
+        self.envelope("stop_chat", agent="LEO", message=self.MESSAGE, request_id=self.RID)
+        self.assertEqual(self.posts()[-1][1], "/ui/chats/leo/stop-tool")
+        self.assertIn(key, self.journal()["settled"])
+        before = len(self.seen)
+        self.assertTrue(self.refused("stop_chat", agent="LEO", message=self.MESSAGE).startswith(
+            "agent must be an agent's lowercase name"))
+        text = self.refused("stop_chat", agent="leo", message=self.MESSAGE, request_id=str(uuid.uuid4()))
+        self.assertIn("never its stop_uid", text)
+        self.assertEqual(self.seen[before:], [])
+        missing = lambda body: self.answer(404, {"error": "no such agent", "code": "no_such_agent"})  # noqa: E731
+        self.routes[("POST", "/ui/chats/max/stop-tool")] = lambda path, body: missing(body)
+        rid = str(uuid.uuid4())
+        self.refused("stop_chat", agent="max", message=self.MESSAGE, request_id=rid, db="g1")
+        self.assertNotIn("\u001f".join(["stop_chat", "max", rid]), self.journal()["unresolved"])
+        self.stop_routes(lambda body: self.answer(500, {"error": "busy"}), missing)
+        rid = str(uuid.uuid4())
+        self.refused("stop_chat", agent="leo", message=self.MESSAGE, request_id=rid, db="g1")
+        self.refused("stop_chat", agent="leo", message=self.MESSAGE, request_id=rid)
+        self.assertEqual(self.journal()["unresolved"]["\u001f".join(["stop_chat", "leo", rid])]["attempts"], 2)
+
+    def test_a_refusal_of_a_journal_tool_never_advises_to_send_an_outstanding_command_again(self):
+        """SPEC-V34 3.A1.2, the universal refusal invariant: a refusal of trigger_state, duty_state, goal_state or
+        stop_chat says no "send it again" or "call this tool again", and then the journal's warning; so does the
+        refusal of no hub; another tool's refusal stays as it is. Bug: an agent retries a command that may be
+        outstanding through an older build with no journal, and it runs twice after a restore."""
+        unsafe = "The hub did not answer in time; read the fleet before you send it again, or call this tool again."
+        for name in owner_mcp.JOURNAL_TOOLS:
+            def run(args):
+                raise owner_mcp.Refused(unsafe)
+            with patch.dict(owner_mcp.TOOLS[name], run=run):
+                text = self.refused(name)
+            self.assertNotIn("again", text.replace(owner_mcp.JOURNAL_SAFE, ""))
+            self.assertTrue(text.endswith(owner_mcp.JOURNAL_SAFE), text)
+        with patch.dict(owner_mcp.TOOLS["send_message"], run=run):
+            self.assertEqual(self.refused("send_message"), unsafe)
+        plain = "goal_state needs an action."
+        self.assertEqual(owner_mcp.journal_safe(plain), plain)
+        with patch.dict(os.environ, {"FOUNDERIZER_HUB": ""}):
+            text = self.refused("goal_state", id=7, action="pause")
+        self.assertTrue(text.startswith(owner_mcp.NO_HUB_YET) and text.endswith(owner_mcp.JOURNAL_SAFE), text)
+
+    # ---- save_company's logo (Release A 3.A5)
+    def test_save_company_reads_its_logo_only_in_the_places_of_the_file_tools(self):
+        """Release A 3.A5: logo_file goes through attach_file's boundary: a picture in ~/Documents is read, and one
+        in the home itself (or a folder of its settings) is refused with the words of the places, before any byte
+        is read. Bug: an agent sends a file of ~/.ssh or ~/Library as the company's logo."""
+        home = self.home / "u"
+        (home / "Documents").mkdir(parents=True)
+        (home / ".ssh").mkdir()
+        for place in (home / "logo.png", home / ".ssh" / "logo.png", home / "Documents" / "logo.png"):
+            place.write_bytes(company_png())
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), patch.object(owner_mcp, "WRITE_ROOTS_EXTRA", ()):
+            for outside in (home / "logo.png", home / ".ssh" / "logo.png"):
+                with self.assertRaises(owner_mcp.Refused) as refused:
+                    owner_mcp.company_logo(str(outside))
+                self.assertEqual(str(refused.exception), f"logo_file {owner_mcp.NO_READ_HERE}")
+            self.assertEqual(owner_mcp.company_logo(str(home / "Documents" / "logo.png"))[:2], (company_png(), None))
 
 
 if __name__ == "__main__":

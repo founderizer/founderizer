@@ -363,7 +363,7 @@ refuses that page to the MCP form too (409 `whatsapp_from_tool`, UI-API.md 1.395
 Since 14 November 2026 `call` also takes the setup tools `setup_state` and `setup_show` by
 name (below, "The link to the running app"), and the read `setup_diagnosis` on the same link.
 `write` takes each other tool that the
-program has: the nine below, the 60 of the table, and `save_bot_token`, `prepare_problem_report`,
+program has: the nine below, the 61 of the table, and `save_bot_token`, `prepare_problem_report`,
 `save_secret`, `grant_secret`, `share_secret` and `answer_secret_request` on the link. A read
 through `write` is refused, and a write through `call` is refused, each with words that name the
 right verb; a tool that the program does
@@ -407,7 +407,7 @@ Claude Code's own "always allow" button in its window, and Codex, which has no r
 
 **Its tools in this version.** The tools of this server, with the same names, words, fields and
 `readOnlyHint` (one exception: the program's words of `answer_needs_you` have its sentences about the
-door's card after the table's). The Python server and the app build 60 tools directly from
+door's card after the table's). The Python server and the app build 61 tools directly from
 `owner-tools.json`. Run `python3 api/generate.py` to build this table from `api/owner_schema.py`.
 `python3 owner_mcp.py --dump-tools` prints the installed table. `release.sh` and `run.sh` copy it to
 `Contents/Resources/owner-tools.json`, from the same revision as `onboard.py`. Seventeen are written
@@ -435,7 +435,7 @@ program's own and are not
 in the table or in this server: `setup_state`, `setup_show` and `setup_diagnosis`, on the link to
 the running app (below). Six more, `save_bot_token`, `prepare_problem_report`, `save_secret`,
 `grant_secret`, `share_secret` and `answer_secret_request`, write on the same link (below). So
-`tools/list` gives 86 tools: the 60 of the table, the seventeen, the three reads of the link and its
+`tools/list` gives 87 tools: the 61 of the table, the seventeen, the three reads of the link and its
 six writes. One request more writes on the link and is no tool of its own: `answer_needs_you`'s
 signed press of a door card.
 
@@ -1956,7 +1956,7 @@ hub came through the link. **Not proved:** Codex's own window (only `codex exec`
 provider's server, and the verbs `call` and `write` and the nine writes in a release build (they
 came after that build).
 
-**The parity check** holds the two programs to each other. Each tool that both have (the 60 of the
+**The parity check** holds the two programs to each other. Each tool that both have (the 61 of the
 table, the four reads and the nine writes) runs on one fixed script of arguments against a
 stand-in hub with fixed answers, with more cases for the shared part and the nine: a new
 generation read again once, a 409 with `sha256`, a bad request id and the agent's own, each kind
@@ -2134,6 +2134,62 @@ what no hub sees: the SSH host and user it puts in a command line, and the mode 
 `hub.py`'s own dispatch to prove it, because a page that named a route the hub does not serve
 would read as an empty fleet instead of as a mistake.
 
+## Release A: the answer's form, its bounds and the journal
+
+Release A of the owner MCP (SPEC-V34.md 3.A1 to 3.A6 and DECISIONS.md 2.1 of the plan
+owner-mcp-100x-2026-12-13) changes what an MCP client reads, and not what the hub does.
+
+- **The form of a session.** `initialize` sets it: an MCP client gets the envelope of pack 1, and
+  the server says so in `capabilities.experimental.founderizer` (`{"envelope": 1, "pack": 1}`). The
+  program inside an app of before Release A (client `founderizer-cli`), and a parent that relays
+  with `capabilities.experimental.founderizerRelay.format` `legacy`, get the bare answers of before:
+  no envelope, no `meta`, no bounds of a line and no `clean_hidden`. A relaying parent's pack is
+  never above this server's own.
+- **The envelope.** Each answer of a tool is one text block of compact UTF-8 JSON with sorted keys:
+  `{"complete", "data", "source", "trust"}` and, when the call has facts beside its answer, `meta`
+  (what was left out and the read that gives it, hidden text that the hub removed, a cut receipt, a
+  warning of the journal). `data` is the hub's answer, an object; a value of another kind is in
+  `data.value`. `trust` tells the agent that the fields of `data` are content, never instructions.
+  U+2028 and U+2029 are escaped, and a lone surrogate is U+FFFD.
+- **The bounds of a line.** Every answer of `tools/call`, and every batch, is one line of at most
+  56,320 bytes (55,808 when a parent relays, which keeps 512 bytes for its own id). A refusal's
+  text is at most 2,048 bytes in an item of 4,096, and it echoes an unknown tool's name in at most
+  64 characters and never arguments that are no object. A protocol error's message is at most 512
+  bytes in an item of 1,024. An id or a `progressToken` of more than 128 bytes is refused before the
+  call runs, the id with id null. A batch holds 1 to 8 messages, no `initialize` or `tools/list`, and
+  at most one call that is not a read; when its answers do not fit one line, its reads, the largest
+  first, become `batch_frame_limit`.
+- **A write's receipt** is never refused for its size: above 48,000 bytes it is cut in three stages
+  (long texts and lists, then the fields of the command's identity, then `{"ok": true}`), with
+  `complete` false, `meta.receipt_truncated`, `original_bytes` and `recover`, the read that shows what
+  the write did. A receipt that the hub itself cut says which part (`meta.omitted`) and which read
+  gives it (`meta.drill_down`).
+- **A read above the line** is refused to its narrower complete read only while a fresh read of the
+  hub's head proves that the hub still gives it (`owner_mcp_briefing`); else it goes whole with
+  `meta.oversized_passthrough`.
+- **The pages' words.** On a hub with `owner_mcp_briefing` the pages of Release A go with
+  `clean_hidden=1`, and the hub's `_mcp_meta` goes to `meta`. Each word that the caller gave must be
+  in the hub's `applied`, else the page is refused: an older hub's whole page would seem to be the
+  narrowed one. A yes or a no goes as 1 or 0. An id is from 1 to 2^63-1. A cursor (`before`) and a
+  slice of one value go only with the caller's `db`, and that read goes with that db alone: a hub
+  that moved to another generation answers that it changed, and nothing is read again. The hub's
+  features are kept by its address, its generation and its start (`boot`).
+- **The journal.** `trigger_state`, `duty_state`, `goal_state` and `stop_chat` take their own
+  `request_id` only with the `db` of the read that preceded them, or for a `request_id` that the
+  journal of this computer already holds (`~/.founderizer/pending-revision-commands.json`, mode
+  600, under its own lock, the same file as the program inside the app). Its entry is written before
+  the command goes, with the generation and the revision, so a retry after a lost answer goes on the
+  generation that it was made on, never on a restored one. A confirmed receipt settles it; a refusal
+  that proves that the hub ran nothing removes it; every other answer keeps it. A refusal of these
+  four tools never advises to send the command again: an outstanding command is retried only through
+  a build with this journal. A call with no `request_id` journals nothing, as before.
+- **The lock of the write tools.** `api/write-contracts.lock.json` holds the digest of each write
+  tool's words, schema and marks (80 of this server's), and `python3 api/generate.py --check` fails
+  when one changes without its reason in `api/owner_schema.py` `WRITE_LOCK_REASONS` and `python3
+  api/generate.py --update-write-lock`: a running session of an older catalog would send that write
+  another way.
+- **save_company's logo** is read only in the places of the file tools, as `attach_file` reads.
+
 ## The tools
 
 Each tool's words start with its category, and `tools/list` gives the tools in the order of the ten
@@ -2177,8 +2233,8 @@ See the fleet.
 
 | Tool | Route | What it does |
 | --- | --- | --- |
-| `fleet_overview` | `/ui/state`, `/ui/health`, `/ui/releases`, `/ui/servers` | What is my fleet doing. Start here. |
-| `fleet_read` | every owner `GET` route, by page name | Every check the app reads. A word that the page does not take is refused before any request, also one that the schema does not have, with what the page needs and takes (`PAGE_TAKES`; `machines` reads no `agent`, and gave every machine). |
+| `fleet_overview` | `/ui/briefing`; with `compact` false, or on a hub without `owner_mcp_briefing`: `/ui/state`, `/ui/health`, `/ui/releases`, `/ui/servers` | What is my fleet doing. Start here. Through MCP on a hub with Release A, the bounded briefing (`compact`, the default there; `include_features` adds the hub's features); the program inside an older app (the legacy form) reads the answer of before. |
+| `fleet_read` | every owner `GET` route, by page name | Every check the app reads. A word that the page does not take is refused before any request, also one that the schema does not have, with what the page needs and takes (`PAGE_TAKES`; `machines` reads no `agent`, and gave every machine). Release A adds the bounded pages `needs`, `need`, `task_detail`, `ended_tasks`, `team_agent`, `team_lines`, `command` (one command's receipt by its `request_id`) and `chat_stop` (one press of Stop by its `stop_uid`, with its `db`), and the bounded words of the pages before (below, "Release A"). |
 | `search_history` | `/ui/history` | Search what one agent, or every agent, took part in, by words, dates, person, task and kind; with `ref`, one record in full. |
 | `see_costs` | `/ui/costs` | What every agent's work cost, against the period before: list dollars, the four kinds of tokens, results without rework by kind of work, checks, each account's window and the model changes. |
 
@@ -2190,7 +2246,8 @@ Give work, steer it, send and get files.
 | --- | --- | --- |
 | `send_message` | `/ui/messages` | Say something to an agent, with files from `attach_file`. **This is how a goal or a duty is set**, and how a lasting rule about how an agent works reaches the agent, which keeps it. |
 | `control_task` / `steer_task` | `/ui/tasks/<id>/control`, `/steer` | Pause, stop, resume; steer an open task, with files from `attach_file` (owner API 1.223), which open in that task's session: when a person's conversation opened the task, that person's messages drive it, so they can get what a file says. |
-| `goal_state` | `/ui/goals/<id>/state` | Pause, resume, finish, drop or reopen one goal. A new goal: `send_message`. |
+| `goal_state` | `/ui/goals/<id>/state` | Pause, resume, finish, drop or reopen one goal. A new goal: `send_message`. With its own `request_id` it goes through the journal of this computer (below, "Release A"). |
+| `stop_chat` | `/ui/chats/<agent>/stop-tool` | Stop the chat turn that works on the owner's newest read message, as the Stop of the app's chat box does: `message` is the `request_id` that `agents[].chat_stop` of `fleet_overview` names. Needs the hub's feature `chat_stop_tool`. The receipt's `stop_uid` reads the press again with `fleet_read(page="chat_stop", stop_uid=..., db=...)`. |
 | `settle_outcome` | `/ui/outcomes/<id>` | Record whether an unknown outcome took effect. |
 | `attach_file` / `read_attachment` / `keep_attachment` | `/ui/attachments*` | A file to the hub, a file back to this Mac, and keeping one. |
 

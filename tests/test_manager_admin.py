@@ -209,10 +209,8 @@ def listed(function):
 def taken(op, field):
     """The values that the hub takes for one field of one operation, read from the hub, or None where this test does
     not know where the hub keeps them."""
-    # The Hub ships the outcome route before the owner tools get its page.
     def pages():
-        staged = {"chat_stop"} if ("/ui/chat-stops/{}", "ui_chat_stop_outcome") in dispatch("get") else set()
-        return set(owner_mcp.PAGES) | staged
+        return set(owner_mcp.PAGES)
 
     known = {("fleet_read", "page"): pages,
              ("/ui/triggers/{}/state", "action"): lambda: set(hub.TRIGGER_ACTIONS),
@@ -368,7 +366,8 @@ class ManagerOps(unittest.TestCase):
         pages machines and servers give a runtime's live Codex sign-in link and code, the servers page in a waiting
         job's prompt (the Door area's verifier and its reader, 28 November 2026): as an alone read, the manager could
         sign an agent in to an account of its own choosing."""
-        own = ("state", "owner_chat", "chat_stop", "conversation", "conversations", "events", "notes", "lessons",
+        own = ("command", "ended_tasks", "need", "needs", "task_detail", "team_agent", "team_lines",
+               "state", "owner_chat", "chat_stop", "conversation", "conversations", "events", "notes", "lessons",
                "chat_link", "agent_messages", "artifacts", "knowledge", "people", "machines", "servers")
         self.assertEqual({f"fleet_read page={page}": self.classes.get(f"fleet_read page={page}") for page in own},
                          {f"fleet_read page={page}": "owner" for page in own})

@@ -1897,7 +1897,8 @@ def team_line_settings(team, name):
     """What GET /ui/team gives the line of agent `name` beside team_view's keys (owner API 1.9): its settings in this
     team (a team.json read at one revision), and what its runtime reported. GET /ui/team/agents/<agent> gives the same
     dict as its `settings` (SPEC-V34 3.A4.1, the page team_agent), so the two reads cannot drift apart. The caller holds
-    LOCK, as for the rest of its read. `spelling` is there only where the owner typed one."""
+    LOCK or a moment of the records (state_moment), as for the rest of its read. `spelling` is there only where the
+    owner typed one."""
     a = team["agents"].get(name) or {}
     settings = dict(active=a.get("active", True) is not False, model=a.get("model"), effort=a.get("effort"),
                     can=list(a.get("can") or []), settings_pending=settings_pending(name),

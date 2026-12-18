@@ -17,6 +17,8 @@ ROOT = Path(KIT)
 SWIFT = "app/Sources/FleetCore/Generated/HubWireModels.generated.swift"
 CS = "app/windows/Founderizer.Core/Generated/HubWireModels.g.cs"
 OUTPUTS = (SWIFT, CS, "owner-tools.json", "api/REFERENCE.md")
+LOCK = "api/write-contracts.lock.json"          # the write-contract lock (SPEC-V34 3.A6, DECISIONS.md 2.1.6)
+LOCK_FIXTURE = "app/Tests/FleetOwnerAPITests/Fixtures/write-contracts.lock.json"
 
 
 def check(root):
@@ -113,7 +115,12 @@ class OwnerCatalog(unittest.TestCase):
             owner_mcp.TOOLS.update({t["name"]: t for t in owner_mcp.tools()})
             for page in owner_mcp.PAGES:
                 key = "page_" + page
-                args = {part: 1 if part == "id" else "example" for part in owner_mcp.OPERATIONS[key]["path_fields"]}
+                # request_id and stop_uid are UUIDs, which the adapter checks before any request
+                args = {part: 1 if part == "id" else "00000000-0000-4000-8000-000000000001"
+                        if part in ("request_id", "stop_uid") else "example"
+                        for part in owner_mcp.OPERATIONS[key]["path_fields"]}
+                if set(args) & set(owner_mcp.PAGE_PINNED.get(page, ())):
+                    args["db"] = "g"            # a stop_uid is bound to one generation: it goes only with db
                 with self.subTest(page=page):
                     result, failed = owner_mcp.call_tool("fleet_read", dict(args, page=page))
                     self.assertFalse(failed, result)
@@ -157,13 +164,72 @@ class OwnerCatalog(unittest.TestCase):
     def test_check_detects_one_byte_of_drift_without_repair(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            for name in (*OUTPUTS, "api/generate.py", "api/owner_schema.py"):
+            for name in (*OUTPUTS, "api/generate.py", "api/owner_schema.py", LOCK):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / name, root / name)
+            self.assertEqual(check(root).returncode, 0)
             damaged = root / SWIFT
             old = damaged.read_bytes().replace(b"\n", b"\r\n", 1)
             damaged.write_bytes(old)
             result = check(root)
             self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn(SWIFT, result.stderr)
+            self.assertEqual(result.stderr, f"{SWIFT} differs from the schema. Run python3 api/generate.py.\n")
             self.assertEqual(old, damaged.read_bytes())
+
+    @unittest.skipUnless((ROOT / LOCK).is_file(), "the write-contract lock belongs to the source checkout")
+    def test_the_lock_holds_each_write_tools_contract_and_a_change_without_its_reason_fails_the_check(self):
+        """SPEC-V34 3.A6 and DECISIONS.md 2.1.6: the lock holds the contract digest of each of the 80 write tools of
+        this server and 80 Swift write tools. Swift checks its two program-specific descriptions at runtime.
+        The two clients share the other catalog contracts. The Swift tests' copy is the same bytes. A write tool whose words change, a write
+        tool that is not in the lock and an entry of no write tool each fail --check, which repairs nothing. Bugs: a
+        write tool's schema changes under a running session of an older catalog, which then sends a command that the
+        hub reads another way; a new write tool goes out with no reason."""
+        from api import owner_schema
+
+        lock = json.loads((ROOT / LOCK).read_bytes())
+        self.assertEqual(lock["version"], 1)
+        catalog = owner_schema.catalog()
+        swift = {tool["name"]: owner_schema.write_contract(tool)
+                 for tool in catalog["tools"] + catalog["program_tools"]
+                 if tool["kind"] != "absent" and not tool["annotations"]["readOnlyHint"]}
+        self.assertEqual(len(swift), 80)
+        self.assertEqual(set(lock["swift"]), set(swift))
+        for name, digest in swift.items():
+            entry = lock["swift"][name]
+            self.assertTrue(entry["reason"].strip(), name)
+            self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$", name)
+            if name in ("answer_needs_you", "cloud_step"):
+                self.assertNotEqual(entry["sha256"], digest, name)
+            else:
+                self.assertEqual(entry["sha256"], digest, name)
+        self.assertEqual(lock["python"], owner_schema.write_lock())
+        writes = [t for t in owner_mcp.tools() if not t["annotations"]["readOnlyHint"]]
+        self.assertEqual(len(writes), 80)
+        self.assertEqual({t["name"]: owner_schema.write_contract(t) for t in writes},
+                         {name: entry["sha256"] for name, entry in lock["python"].items()})
+        self.assertEqual({lock["python"][name]["reason"] for name in ("goal_state", "stop_chat")},
+                         {owner_schema.WRITE_LOCK_REASONS["goal_state"], owner_schema.WRITE_LOCK_REASONS["stop_chat"]})
+        if (ROOT / LOCK_FIXTURE).is_file():
+            self.assertEqual((ROOT / LOCK_FIXTURE).read_bytes(), (ROOT / LOCK).read_bytes())
+        changed = ("\n_tools = tools\n\n\ndef tools():\n    found = _tools()\n    for one in found:\n"
+                   "        if one[\"name\"] == \"goal_state\":\n            one[\"description\"] += \" One more word.\"\n"
+                   "    return found\n")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in (*OUTPUTS, "api/generate.py", "api/owner_schema.py", LOCK):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, root / name)
+            schema = root / "api/owner_schema.py"
+            schema.write_text(schema.read_text() + changed)
+            result = check(root)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(f"{LOCK}: the contract of the write tool goal_state changed", result.stderr)
+            self.assertEqual((root / LOCK).read_bytes(), (ROOT / LOCK).read_bytes())
+            shutil.copyfile(ROOT / "api/owner_schema.py", schema)
+            held = json.loads((root / LOCK).read_bytes())
+            held["python"]["no_such_write"] = held["python"].pop("stop_chat")
+            (root / LOCK).write_text(json.dumps(held))
+            result = check(root)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(f"{LOCK}: the write tool stop_chat is not in the lock.", result.stderr)
+            self.assertIn(f"{LOCK}: no_such_write is no write tool of the catalog now.", result.stderr)

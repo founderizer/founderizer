@@ -81,8 +81,8 @@ class Juno(Servers):
                           [n["by"] for n in state["needs"]]), ([NAME], [NAME], [NAME]))
         read, naming = [], set()
         for page, (route, _what) in sorted(owner_mcp.PAGES.items()):
-            if "{id}" in route or "{name}" in route or page == "knowledge":
-                continue                    # a page about one task, goal, rule or account, or one file by its path
+            if any(p in route for p in ("{id}", "{name}", "{request_id}", "{stop_uid}")) or page == "knowledge":
+                continue                    # a page about one task, goal, rule, command, stop or account, or one file
             path = route.replace("{agent}", NAME) + "?db=test-generation" + \
                 ("&agent=" + NAME if page == "agent_messages" else "")
             status, answer = self.request(path, source=OWNER)
