@@ -1328,18 +1328,62 @@ def signin_peer(port, local, tables=None):
                           row[2].rpartition(":")[2] == f"{local:04X}", tables)
 
 
+class CdpTooLarge(Refused):
+    """A DevTools message above SigninCdp.MOST, read past and dropped (SigninCdp.message): `ident` is the top-level
+    "id" at its start (None for an event, or where its start has none), `session` is its "sessionId" when present in
+    the header before "result"/"error" or trailing footer (None otherwise), and `matched` says that it answers the call
+    that waits now (SigninCdp.call). `over`: a message above SigninCdp.DRAIN, whose connection is closed unread."""
+
+    def __init__(self, ident=None, over=False, session=None):
+        super().__init__("the agent's browser sent a DevTools message above " + ("128 MiB" if over else "8 MiB"))
+        self.ident, self.over, self.session, self.matched = ident, over, session, False
+
+
+def cdp_large_meta(head, tail=b""):
+    """(top-level integer "id" or None, top-level "sessionId" or None) from the start (`head`) and end (`tail`) of a
+    DevTools message. Never extracts an "id" from an event (a message with top-level "method") or from inside "params"."""
+    raw, end = bytes(head), bytes(tail)
+    prefix = re.split(rb'"(?:result|error|params)"\s*:', raw, maxsplit=1)[0]
+    sess = re.search(rb'[{,]\s*"sessionId"\s*:\s*"([A-Za-z0-9_.:-]{1,128})"', prefix)
+    if sess is None and end:
+        sess = re.search(
+            rb',\s*"sessionId"\s*:\s*"([A-Za-z0-9_.:-]{1,128})"\s*(?:,\s*"(?:id|method)"\s*:\s*(?:[0-9]{1,15}|"[^"]{1,128}")\s*)?\}\s*$',
+            end,
+        )
+    session = sess.group(1).decode("ascii") if sess else None
+    if re.search(rb'[{,]\s*"method"\s*:', prefix) or (
+        end and re.search(rb',\s*"method"\s*:\s*"[^"]{1,128}"\s*(?:,\s*"sessionId"\s*:\s*"[A-Za-z0-9_.:-]{1,128}"\s*)?\}\s*$', end)
+    ):
+        return None, session
+    found = re.search(rb'[{,]\s*"id"\s*:\s*([0-9]{1,15})\s*[,}]', prefix)
+    if found is None and end:
+        found = re.search(rb',\s*"id"\s*:\s*([0-9]{1,15})\s*(?:,\s*"sessionId"\s*:\s*"[A-Za-z0-9_.:-]{1,128}"\s*)?\}\s*$', end)
+    ident = int(found.group(1)) if found else None
+    return ident, session
+
+
 class SigninCdp:
     """**A DevTools connection to one agent's own Chrome** on 127.0.0.1:<port>, only where each socket that listens on
     that port is of the agent's uid, and only where the far end of the connection is of it too (D11: another user's
     answer proves nothing and gets no fill). One call at a time; the events that signin_settle reads, up to SIGNIN_KEPT
     bytes, are kept for `wait`. Every read has an end, and `limit` (monotonic) ends them all: a peer that sends a byte
-    now and then holds nobody past it. Raises Refused. (fleet.Cdp is the helper's copy of this client.)"""
+    now and then holds nobody past it. Raises Refused. (fleet.Cdp is the helper's copy of this client.)
+    A message above MOST is read past without a byte kept, across its continuation frames, up to DRAIN (message):
+    an answer of that size to the call that waits refuses that call alone (CdpTooLarge), and the connection goes on;
+    an event of that size is dropped where SKIP_LARGE is true (the broker's own sign-in), and ends the call
+    otherwise."""
 
     MOST = 1 << 23          # the largest message that it reads, 8 MiB
+    # the largest message that it reads past: 128 MiB. Wave 0 (9 December 2026): a page of 24,000 elements gave a
+    # 62.6 MiB answer to Accessibility.getFullAXTree, and chrome-devtools-mcp 1.12.0 lived on after
+    # CDP_MESSAGE_TOO_LARGE
+    DRAIN = 1 << 27
+    SKIP_LARGE = True
 
     def __init__(self, port, uid, timeout=10.0, tables=None, limit=None):
         self.port = port
         self.world_ids = {}
+        self.broken = False
         self.timeout, self.limit, self.last, self.rest, self.events, self.kept, self.size = \
             timeout, limit, 0, b"", [], 0, 0
         if signin_listeners(port, tables) != {uid}:
@@ -1372,7 +1416,7 @@ class SigninCdp:
             if signin_peer(port, self.sock.getsockname()[1], tables) != {uid}:
                 raise Refused(f"the far end of the connection to port {port} is not this agent's browser")
         except BaseException:
-            self.sock.close()
+            self.close()
             raise
 
     def end(self, seconds):
@@ -1414,7 +1458,12 @@ class SigninCdp:
         self.close()
 
     def close(self):
-        self.sock.close()
+        if getattr(self, "broken", False):
+            return
+        self.broken = True
+        self.rest = b""
+        with contextlib.suppress(OSError):
+            self.sock.close()
 
     def recv(self, end):
         left = end - time.monotonic()
@@ -1422,67 +1471,204 @@ class SigninCdp:
             raise Refused("the sign-in ran out of its time in the agent's browser"
                           if self.limit is not None and time.monotonic() >= self.limit else
                           "the agent's browser did not answer in time")
-        self.sock.settimeout(left)
         try:
+            self.sock.settimeout(left)
             return self.sock.recv(1 << 16)
         except (TimeoutError, socket.timeout):
             raise Refused("the agent's browser did not answer in time") from None
         except OSError as e:
+            self.close()
             raise Refused(f"the DevTools connection to the agent's browser failed: {e}") from None
 
-    def send(self, message, opcode=0x1):
+    def send(self, message, opcode=0x1, end=None):
+        if getattr(self, "broken", False):
+            raise Refused("the agent's browser ended the DevTools connection")
+        end = self.end(self.timeout) if end is None else end
+        left = end - time.monotonic()
+        if left <= 0:
+            raise Refused("the sign-in ran out of its time in the agent's browser"
+                          if self.limit is not None and time.monotonic() >= self.limit else
+                          "the agent's browser did not answer in time")
         data = message if isinstance(message, (bytes, bytearray)) else json.dumps(message).encode()
         size, mask = len(data), os.urandom(4)
         length = bytes([0x80 | size]) if size < 126 else bytes([0x80 | 126]) + size.to_bytes(2, "big") \
             if size < 65536 else bytes([0x80 | 127]) + size.to_bytes(8, "big")
         try:
+            self.sock.settimeout(left)
             self.sock.sendall(bytes([0x80 | opcode]) + length + mask +
                               websocket_mask(data, mask))
+        except (TimeoutError, socket.timeout):
+            self.close()
+            raise Refused("the agent's browser did not answer in time") from None
         except OSError as e:
+            self.close()
             raise Refused(f"the DevTools connection to the agent's browser failed: {e}") from None
 
     def take(self, n, end):
+        if getattr(self, "broken", False):
+            raise Refused("the agent's browser ended the DevTools connection")
         if len(self.rest) >= n:
             data, self.rest = self.rest[:n], self.rest[n:]
             return data
         data = bytearray(self.rest)
-        while len(data) < n:
-            part = self.recv(end)
-            if not part:
-                raise Refused("the agent's browser ended the DevTools connection")
-            data.extend(part)
+        self.rest = b""
+        try:
+            while len(data) < n:
+                part = self.recv(end)
+                if not part:
+                    self.close()
+                    raise Refused("the agent's browser ended the DevTools connection")
+                data.extend(part)
+        except BaseException:
+            if data:
+                data.clear()
+                self.close()
+            part = b""
+            raise
         self.rest = bytes(data[n:])
         return bytes(memoryview(data)[:n])
 
+    def skip(self, n, end, keep_tail=256):
+        """The next `n` bytes of the connection, read and dropped as they come (at most 64 KiB at a time), returning
+        only the last `keep_tail` bytes so tail metadata (e.g. a trailing "sessionId") can still be inspected."""
+        if getattr(self, "broken", False):
+            raise Refused("the agent's browser ended the DevTools connection")
+        tail = b""
+
+        def feed(chunk):
+            nonlocal tail
+            if keep_tail and chunk:
+                tail = (tail + chunk[-keep_tail:])[-keep_tail:]
+
+        if len(self.rest) >= n:
+            chunk, self.rest = self.rest[:n], self.rest[n:]
+            feed(chunk)
+            return tail
+        if self.rest:
+            feed(self.rest)
+            n -= len(self.rest)
+            self.rest = b""
+        try:
+            while n > 0:
+                part = self.recv(end)
+                if not part:
+                    raise Refused("the agent's browser ended the DevTools connection")
+                take_len = min(n, len(part))
+                feed(part[:take_len])
+                if len(part) > n:
+                    self.rest = bytes(part[n:])
+                n -= take_len
+        except BaseException:
+            part = tail = b""
+            self.close()
+            raise
+        return tail
+
     def message(self, end):
         """Chrome's next whole message; its first bytes before `end`, and a message that began is read whole within a
-        call's own time, so that the connection never stops in the middle of one. A ping gets its pong."""
-        body = bytearray()
+        call's own time, so that the connection never stops in the middle of one. A ping gets its pong. A message
+        above MOST is read to its end and dropped, with no byte of it kept beyond its first 128 and last 256 bytes
+        (its "id" and optional "sessionId": CdpTooLarge), so that the next message is read as before; one above DRAIN
+        or any mid-frame/mid-message error closes the connection so a partial frame is never parsed as later frame
+        headers."""
+        if getattr(self, "broken", False):
+            raise Refused("the agent's browser ended the DevTools connection")
+        body, data, started, large, head, tail, total = bytearray(), b"", False, False, b"", b"", 0
         while True:
-            first, second = self.take(2, end)
-            end = max(end, self.end(self.timeout))
-            size = second & 0x7F
-            if size >= 126:
-                size = int.from_bytes(self.take(2 if size == 126 else 8, end), "big")
-            if size + len(body) > self.MOST:
-                raise Refused("a DevTools message above 8 MiB")
-            mask = self.take(4, end) if second & 0x80 else None
-            data = self.take(size, end)
-            if mask:
-                data = websocket_mask(data, mask)
-            opcode = first & 0x0F
-            if opcode == 0x8:
-                raise Refused("the agent's browser ended the DevTools connection")
-            if opcode == 0x9:
-                self.send(data, 0xA)
-            elif opcode != 0xA:
-                body.extend(data)
-                if first & 0x80:
-                    self.size = len(body)
-                    try:
-                        return json.loads(body)
-                    except ValueError:
-                        raise Refused("the agent's browser sent a DevTools message that is not JSON") from None
+            try:
+                first, second = self.take(2, end)
+            except BaseException:
+                if started or large:
+                    body.clear()
+                    body, data, head, tail = bytearray(), b"", b"", b""
+                    self.close()
+                raise
+            try:
+                fin = bool(first & 0x80)
+                opcode = first & 0x0F
+                size = second & 0x7F
+                if (first & 0x70) or (second & 0x80) or opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA) or \
+                        (opcode >= 0x8 and (not fin or size >= 126)):
+                    self.close()
+                    raise Refused("the agent's browser sent an invalid DevTools frame")
+                if opcode < 0x8:
+                    end = max(end, self.end(self.timeout))
+                if size == 126:
+                    size = int.from_bytes(self.take(2, end), "big")
+                    if size < 126:
+                        self.close()
+                        raise Refused("the agent's browser sent an invalid DevTools frame")
+                elif size == 127:
+                    size = int.from_bytes(self.take(8, end), "big")
+                    if size < 65536 or size >> 63:
+                        self.close()
+                        raise Refused("the agent's browser sent an invalid DevTools frame")
+                if opcode == 0 and not (started or large):
+                    self.close()
+                    raise Refused("the agent's browser sent an unexpected DevTools frame")
+                if 0 < opcode < 0x8 and (started or large):
+                    self.close()
+                    raise Refused("the agent's browser sent an unexpected DevTools frame")
+                if opcode < 0x8 and (large or size + len(body) > self.MOST):
+                    total = (total if large else len(body)) + size
+                    if total > self.DRAIN:
+                        body.clear()
+                        body, data, head, tail = bytearray(), b"", b"", b""
+                        self.close()        # the rest of it is never read: no later message of this connection
+                        raise CdpTooLarge(over=True)
+                    if not large:
+                        large = True
+                        head, tail = bytes(body[:128]), bytes(body[-256:])
+                        body.clear()
+                        body, data = bytearray(), b""
+                    if len(head) < 128 and size > 0:
+                        want = min(size, 128 - len(head))
+                        part = self.take(want, end)
+                        head += part
+                        tail = (tail + part)[-256:]
+                        part = b""
+                        size -= want
+                    if size > 0:
+                        skipped_tail = self.skip(size, end)
+                        tail = (tail + skipped_tail)[-256:]
+                        skipped_tail = b""
+                    if first & 0x80:
+                        ident, sess = cdp_large_meta(head, tail)
+                        head = tail = b""
+                        raise CdpTooLarge(ident, session=sess)
+                    continue
+                data = self.take(size, end)
+                if opcode == 0x8:
+                    data = b""
+                    self.close()
+                    raise Refused("the agent's browser ended the DevTools connection")
+                if opcode == 0x9:
+                    self.send(data, 0xA)
+                    data = b""
+                elif opcode != 0xA:
+                    started = True
+                    body.extend(data)
+                    data = b""
+                    if first & 0x80:
+                        self.size = len(body)
+                        try:
+                            return json.loads(body)
+                        except ValueError:
+                            self.close()
+                            raise Refused("the agent's browser sent a DevTools message that is not JSON") from None
+                else:
+                    data = b""
+            except CdpTooLarge as e:
+                body.clear()
+                body, data, head, tail = bytearray(), b"", b"", b""
+                if e.over:
+                    self.close()
+                raise
+            except BaseException:
+                body.clear()
+                body, data, head, tail = bytearray(), b"", b"", b""
+                self.close()
+                raise
 
     def track_context(self, event):
         if not isinstance(event, dict):
@@ -1529,9 +1715,17 @@ class SigninCdp:
         self.last += 1
         end = self.end(self.timeout)
         self.send({"id": self.last, "method": method, "params": params or {},
-                   **({"sessionId": session} if session else {})})
+                   **({"sessionId": session} if session else {})}, end=end)
         while True:
-            answer = self.message(end)
+            try:
+                answer = self.message(end)
+            except CdpTooLarge as e:
+                if e.ident == self.last and not e.over and e.session == (session or None):
+                    e.matched = True        # this call's own answer: the call is refused, the connection goes on
+                    raise
+                if e.over or not self.SKIP_LARGE:
+                    raise
+                continue                    # an event that nobody here reads
             if isinstance(answer, dict) and answer.get("id") == self.last:
                 if "error" in answer:
                     raise Refused(f"the agent's browser refused {method}: "
@@ -1552,8 +1746,13 @@ class SigninCdp:
                 if end - time.monotonic() <= 0:
                     return
                 self.keep(self.message(end))
-            except Refused:
-                if time.monotonic() >= end:
+            except CdpTooLarge as e:
+                if e.over or not self.SKIP_LARGE:
+                    raise                   # an event above 8 MiB: none that signin_settle reads
+            except Refused as e:
+                if not getattr(self, "broken", False) and (
+                        time.monotonic() >= end or "did not answer in time" in str(e)
+                        or "ran out of its time" in str(e)):
                     return
                 raise
 
@@ -2309,6 +2508,34 @@ def browser_clear(cdp, clear):
             cdp.call("Target.closeTarget", {"targetId": own})
 
 
+def browser_command(channel, msg, guard=contextlib.nullcontext):
+    """The reply to one command of an agent's CDP client (BrowserChannel.command, under `guard`). An answer of Chrome's
+    above 8 MiB to that command was read past (SigninCdp.message) and gives CDP_MESSAGE_TOO_LARGE, with the command's
+    own id and session, so that the client goes on (Wave 0: chrome-devtools-mcp 1.12.0 does); any other refusal
+    CDP_COMMAND_FAILED, whose words name nothing of the page. A message of that size that answers no command, or one
+    above 128 MiB, is raised: its connection ends."""
+    try:
+        with guard():
+            return channel.command(msg)
+    except CdpTooLarge as e:
+        if not e.matched:
+            raise
+        error = {"code": -32000, "message": "CDP_MESSAGE_TOO_LARGE"}
+    except Refused:
+        if getattr(getattr(channel, "up", None), "broken", False):
+            raise
+        # An upstream diagnostic can include a URL, script or a file name.
+        error = {"code": -32000, "message": "CDP_COMMAND_FAILED"}
+    finally:
+        up = getattr(channel, "up", None)
+        if getattr(up, "_last_too_large", None) is not None:
+            up._last_too_large = None
+    reply = {"id": msg["id"], "error": error}
+    if "sessionId" in msg:
+        reply["sessionId"] = msg["sessionId"]
+    return reply
+
+
 def websocket_mask(data, mask):
     # Work in bounded words in C. Full chunks start at the same four-byte mask offset.
     size = 16384
@@ -2325,7 +2552,7 @@ def websocket_mask(data, mask):
 class BrowserClient(SigninCdp):
     """WebSocket server side. Accept bounded, masked text frames and handle control frames between fragments."""
     def __init__(self, sock):
-        self.sock, self.rest, self.limit = sock, b"", None
+        self.sock, self.rest, self.limit, self.broken = sock, b"", None, False
 
     def send(self, message, opcode=1):
         data = message if isinstance(message, (bytes, bytearray)) else json.dumps(message).encode()
@@ -2366,11 +2593,21 @@ class BrowserClient(SigninCdp):
 
 
 class BrowserUpstream(SigninCdp):
-    """Retain events during a request so a CDP client also receives unsolicited events."""
+    """Retain events during a request so a CDP client also receives unsolicited events. An event above MOST ends the
+    command that waits (SKIP_LARGE): the client is never left without an event that it may wait for."""
+    SKIP_LARGE = False
+
     def call(self, method, params=None, session=None):
+        self._last_too_large = None
         self.limit = time.monotonic() + self.timeout
         try:
             return super().call(method, params, session)
+        except CdpTooLarge as e:
+            # Keep a fresh unraised copy from the fields alone (no traceback, frames, or __context__).
+            copy = CdpTooLarge(e.ident, over=e.over, session=e.session)
+            copy.matched = e.matched
+            self._last_too_large = copy
+            raise
         finally:
             self.limit = None
 
@@ -3322,7 +3559,14 @@ class BrowserChannel:
                 return up.call(method, {"requestId": rid}, session)
             return None
         if method == "Fleet.visibility":
+            if hasattr(up, "_last_too_large"):
+                up._last_too_large = None
             result = signin_run(up, session, "Object.getOwnPropertyDescriptor(Document.prototype,'visibilityState').get.call(document)")
+            if getattr(up, "_last_too_large", None) is not None:
+                err, up._last_too_large = up._last_too_large, None
+                raise err
+            if getattr(up, "broken", False):
+                raise Refused("the agent's browser ended the DevTools connection")
             return {"visible": result == "visible"}
         if method == "Page.createIsolatedWorld":
             if str(p.get("worldName", "")).startswith("fleet-"):
@@ -4252,14 +4496,7 @@ class BrowserProxies:
 
             pending = {}
             def answer(msg, deadline):
-                try:
-                    with self.agent_command(uid):
-                        reply = channel.command(msg)
-                except Refused:
-                    # An upstream diagnostic can include a URL, script or a file name.
-                    reply = {"id": msg["id"], "error": {"code": -32000, "message": "CDP_COMMAND_FAILED"}}
-                    if "sessionId" in msg:
-                        reply["sessionId"] = msg["sessionId"]
+                reply = browser_command(channel, msg, lambda: self.agent_command(uid))
                 if reply is LOCATOR_WAIT:
                     if time.monotonic() < deadline and len(pending) < 32:
                         pending[msg.get("sessionId"), msg["id"]] = (msg, deadline)
@@ -4273,28 +4510,34 @@ class BrowserProxies:
                 client.send(reply)
 
             retry = time.monotonic()
-            while True:
-                if takeover_active(conf, user, screen):
-                    return
-                flush_events()
-                if pending and time.monotonic() >= retry:
-                    for key in list(pending):
-                        msg, deadline = pending.pop(key)
-                        answer(msg, deadline)
-                    retry = time.monotonic() + 0.15
-                ready = [] if client.rest or up.rest else select.select(
-                    [sock, up.sock], [], [], max(0, retry - time.monotonic()) if pending else 30)[0]
-                if up.rest or up.sock in ready:
-                    event = up.message(time.monotonic() + 15)
-                    out = channel.event(event)
-                    if out is not None:
-                        client.send(out)
-                if client.rest or sock in ready:
-                    msg = client.message(time.monotonic() + 15)
-                    if msg is not None:
-                        if not isinstance(msg, dict) or type(msg.get("id")) is not int:
-                            return
-                        answer(msg, time.monotonic() + 60)
+            try:
+                while True:
+                    if takeover_active(conf, user, screen) or getattr(up, "broken", False):
+                        return
+                    flush_events()
+                    if pending and time.monotonic() >= retry:
+                        for key in list(pending):
+                            msg, deadline = pending.pop(key)
+                            answer(msg, deadline)
+                        retry = time.monotonic() + 0.15
+                    ready = [] if client.rest or up.rest else select.select(
+                        [sock, up.sock], [], [], max(0, retry - time.monotonic()) if pending else 30)[0]
+                    if up.rest or up.sock in ready:
+                        event = up.message(time.monotonic() + 15)
+                        out = channel.event(event)
+                        if out is not None:
+                            client.send(out)
+                    if client.rest or sock in ready:
+                        msg = client.message(time.monotonic() + 15)
+                        if msg is not None:
+                            if not isinstance(msg, dict) or type(msg.get("id")) is not int:
+                                return
+                            answer(msg, time.monotonic() + 60)
+            except CdpTooLarge:
+                # a message above 8 MiB that answers no command of the client (an event), or one above 128 MiB: the
+                # client could not tell what it missed, so its connection ends, with the close of a message too big
+                with contextlib.suppress(OSError):
+                    client.send(struct.pack(">H", 1009), 8)
 
 
 
@@ -4349,10 +4592,8 @@ def signin(conf, job, uid, ports=None, tables=None):
 
             def keep(record):
                 browser_records(conf, user, confirmed["login"], record)
-                try:                            # the hub keeps what the clear needs: never the broker's scopes
-                    signin_keep(conf, job, {key: record[key] for key in ("origins", "cookies")})
-                except Refused as e:            # the login's own origin is kept already
-                    log(f"sign-in job {job}: {e}")
+                # the hub keeps what the clear needs: never the broker's scopes
+                signin_keep(conf, job, {key: record[key] for key in ("origins", "cookies")})
             with signin_free(conf):
                 scripted = browser_scripts(conf, user)
                 if origin in scripted or "*" in scripted:

@@ -1893,6 +1893,36 @@ def team_view(rev):
     return team, hashlib.sha256(data).hexdigest(), lines
 
 
+def team_line_settings(team, name):
+    """What GET /ui/team gives the line of agent `name` beside team_view's keys (owner API 1.9): its settings in this
+    team (a team.json read at one revision), and what its runtime reported. GET /ui/team/agents/<agent> gives the same
+    dict as its `settings` (SPEC-V34 3.A4.1, the page team_agent), so the two reads cannot drift apart. The caller holds
+    LOCK, as for the rest of its read. `spelling` is there only where the owner typed one."""
+    a = team["agents"].get(name) or {}
+    settings = dict(active=a.get("active", True) is not False, model=a.get("model"), effort=a.get("effort"),
+                    can=list(a.get("can") or []), settings_pending=settings_pending(name),
+                    web_hosts=list(a.get(WEB_HOSTS) or []),
+                    boxes=owner_boxes(team, a, name),      # owner API 1.216
+                    reported_model=reported_model(name),
+                    screen=screen_settings(a), reported_screen_model=reported_model(name, screen=True),
+                    title=a.get("title"), expertise=list(a.get("expertise") or []), account=a.get("account"),
+                    placement={"machine": a.get("machine"), "runtime": a.get("runtime"),
+                               "address": (team.get("addresses") or {}).get(a.get("machine")),
+                               "shared_with": sorted(n for n, x in team["agents"].items()       # owner API 1.12
+                                                     if n != name and x.get("machine") == a.get("machine"))},
+                    vault=a.get("vault", "none"), auth=key_view(name),
+                    vault_grant=vault_grant(name, team),
+                    vault_create=a.get("vault_create") is True,             # create_login, off by default
+                    vault_create_grant=vault_create_grant(name, team) if a else None,
+                    reviewer=a.get("reviewer") is True,     # gate step 7: work only from the manager
+                    runtime_switch=runtime_switch(name, team),     # owner feature runtime_switch
+                    switch_targets=runtime_switch_targets(name, team))  # runtime_switch_multi
+    spelled = agent_spelling(name, team["agents"])     # owner feature agent_spelling, as on /ui/state: only where
+    if spelled:                                         # there is one
+        settings["spelling"] = spelled
+    return settings
+
+
 def save_lines(base, lines):
     """The owner's reporting lines: checked against the team, committed through the hub and applied at once."""
     rev = kit_revision(fresh=True)

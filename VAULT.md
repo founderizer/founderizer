@@ -1549,7 +1549,14 @@ host.
     private group, and the broker checks the caller's UID. Playwright 1.61 can connect with
     `chromium.connectOverCDP("ws+unix:///run/fleet-browser/<agent>/cdp.sock:/devtools/browser/fleet", {noDefaults: true})`.
     Its protected-page locators accept accessible roles, names and visible text. The agent, Vault sign-in and Take-over all use
-    the browser account's persistent profile. Vault fills an existing login tab. After sign-in, the agent
+    the browser account's persistent profile. Vault fills an existing login tab; if the hub refuses the post-fill record
+    save (`signin_keep`), the broker has already written its local protection record (`browser_records`), closes its
+    DevTools connection before releasing `SIGNING`, and returns the hub's refusal instead of a false success. A DevTools
+    message from Chrome above 8 MiB is read past and not kept, up to 128 MiB: an answer to an agent's command gives that
+    command `CDP_MESSAGE_TOO_LARGE`, with its id and session, and the connection goes on; after the WebSocket upgrade,
+    any other such message from Chrome, and one above 128 MiB, ends the agent's connection with the WebSocket close code
+    1009 (before upgrade, during HTTP discovery, the connection simply closes; an oversized message from the agent client
+    is refused and closes the connection). After sign-in, the agent
     can click, fill fields, wait for content, inspect an accessibility snapshot and take a screenshot
     on the authenticated page. The owner's live view also works there. While Vault fills credentials, the
     broker blocks agent commands and withholds screen images from the client.

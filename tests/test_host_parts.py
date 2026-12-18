@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 import warnings
 from unittest.mock import patch
 
@@ -40,9 +41,9 @@ SEED = bytes(range(32))         # the test's own release key; never the product'
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite(cls(name) for cls in (Files, ModeAndLock, ScriptForms, Runners, PristineRunners,
                                                      Accounts, SshdFolder, SshdCalls, SelfUpdate,
-                                                     Reader, Scripts, NewApp, AppUnitAndSettings, AppRunner, AppVhost,
-                                                     ReleaseHelper, ReleaseHealth, Look, LookBoxLive, FleetMachine,
-                                                     Health, HealthLive, UserMemory, UserMemoryHealth)
+                                                     Reader, Tripwire, Scripts, NewApp, AppUnitAndSettings, AppRunner,
+                                                     AppVhost, ReleaseHelper, ReleaseHealth, Look, LookBoxLive,
+                                                     FleetMachine, Health, HealthLive, UserMemory, UserMemoryHealth)
                                for name in cls.__dict__ if name.startswith("test_"))
     # The release helper again where tarfile has no data filter, as on Debian 12
     suite.addTests(ReleaseHelperWithoutFilter(name) for name in ReleaseHelper.__dict__ if name.startswith("test_"))
@@ -1284,21 +1285,25 @@ class SelfUpdate(HostCase):
         self.assertEqual((d.kind, d.why), ("refused", "self-update is the door's own form"))
 
 
-class Reader(HostCase):
+class ReadCase(HostCase):
     """ops-read: the forced command of the second sshd."""
 
-    def run_read(self, req, ran=None):
+    def run_read(self, req, ran=None, program=None):
         env = {"SSH_ORIGINAL_COMMAND": base64.b64encode(json.dumps(req).encode()).decode() if req is not None else ""}
         calls = ran if ran is not None else []
 
         def fake(argv, **kw):
             calls.append((argv, kw.get("env")))
+            if program:
+                return program(argv, **kw)
             return subprocess.CompletedProcess(argv, 0, b"read\n", b"")
         with patch.dict(os.environ, env, clear=False), patch.object(READ.subprocess, "run", fake), \
                 patch.object(READ, "ROOT", self.tmp), contextlib.redirect_stdout(io.StringIO()) as out:
             code = READ.main()
         return code, out.getvalue(), calls
 
+
+class Reader(ReadCase):
     def test_a_login_with_no_request_gets_nothing(self):
         code, out, calls = self.run_read(None)
         self.assertEqual((code, calls), (3, []))
@@ -1312,6 +1317,125 @@ class Reader(HostCase):
         self.assertEqual((code, out), (0, "read\n"))
         self.assertEqual(calls[0][0], ["journalctl", "--no-pager", "-o", "short-iso", "-n", "50", "-u", "nginx"])
         self.assertEqual(calls[0][1]["PAGER"], "cat")
+
+    def test_service_states_use_only_stdout_and_accept_inactive_disabled_and_missing(self):
+        for op, status, state in (("active", 0, "active"), ("active", 3, "inactive"), ("active", 3, "failed"),
+                                  ("active", 4, "unknown"), ("enabled", 0, "enabled"), ("enabled", 0, "static"),
+                                  ("enabled", 1, "disabled"), ("enabled", 1, "masked"), ("enabled", 4, "not-found")):
+            unit = "getty@.service" if op == "enabled" else "getty@tty1.service"
+
+            def systemctl(argv, **kw):
+                self.assertEqual((kw["stdout"], kw["stderr"]), (subprocess.PIPE, subprocess.PIPE))
+                return subprocess.CompletedProcess(argv, status, (state + "\n").encode(), b"init.d note\n")
+
+            with self.subTest(op=op, state=state):
+                code, out, calls = self.run_read({"v": 1, "op": op, "args": [unit]}, program=systemctl)
+                self.assertEqual((code, out), (0, f"init.d note\n{state}\n"))
+                self.assertEqual(calls, [(["systemctl", "is-" + op, "--", unit], READ.ENV)])
+
+    def test_a_note_on_stderr_cannot_supply_a_missing_state_or_hide_a_failure(self):
+        for op, status, text in (("active", 1, b"active"), ("active", 3, b""), ("active", 4, b"error"),
+                                 ("enabled", 3, b"disabled"), ("enabled", 1, b""), ("enabled", 1, b"unknown"),
+                                 ("enabled", 4, b"not-found\nenabled")):
+            def systemctl(argv, **kw):
+                return subprocess.CompletedProcess(argv, status, text, b"disabled\n")
+            code, out, _ = self.run_read({"v": 1, "op": op, "args": ["example"]}, program=systemctl)
+            self.assertEqual((code, out), (1, f"{op} failed: systemctl gave no usable state\n"))
+
+    def test_service_reads_refuse_bad_units_job_ids_and_wrong_argument_counts_before_execution(self):
+        for op in ("active", "enabled", "show"):
+            tail = ["Id"] if op == "show" else []
+            units = ("1234", "", "--all", "/etc/passwd", "app*", "a..b", "two units", "app\nother")
+            for args in [[], ["app", *tail, "extra"]] + [[u, *tail] for u in units]:
+                with self.subTest(op=op, args=args):
+                    code, _, calls = self.run_read({"v": 1, "op": op, "args": args})
+                    self.assertEqual((code, calls), (3, []))
+        code, _, calls = self.run_read({"v": 1, "op": "show", "args": ["app"]})
+        self.assertEqual((code, calls), (3, []))
+
+    def test_the_door_checks_for_a_show_instance_but_accepts_enabled_templates_only_on_managed_hosts(self):
+        access = {"agents": {"ops-one": {"servers": {"web-1": "read"}}}, "hosts": {"web-1": {"business": "shop"}}}
+        for unit in ("getty@.service", "example@.timer", "example@"):
+            args = [unit, "Id"]
+            d = door_targets.decide(access, "ops-one", "web-1", "show", args)
+            self.assertEqual(d.kind, "refused")
+            self.assertIn("unit instance", d.why)
+            code, out, calls = self.run_read({"v": 1, "op": "show", "args": args})
+            self.assertEqual((code, out, calls), (3, f"refused: {d.why}\n", []))
+        for op, args in (("enabled", ["getty@.service"]), ("show", ["getty@tty1.service", "Id"]),
+                         ("active", ["1234.service"]), ("blame", [])):
+            d = door_targets.decide(access, "ops-one", "web-1", op, args)
+            self.assertEqual((d.kind, d.write), ("read", False))
+            self.assertNotIn(op, door_targets.DOOR_SELF_READS)
+        self.assertNotIn("unit-file", READ.READS)
+
+    def test_blame_takes_no_arguments(self):
+        code, out, calls = self.run_read({"v": 1, "op": "blame"})
+        self.assertEqual((code, out, calls), (0, "read\n", [(["systemd-analyze", "blame", "--no-pager"], READ.ENV)]))
+        code, _, calls = self.run_read({"v": 1, "op": "blame", "args": ["--user"]})
+        self.assertEqual((code, calls), (3, []))
+
+    def test_show_allows_exactly_the_properties_in_the_security_document(self):
+        with open(os.path.join(leftovers.ROOT, "SECURITY.md")) as f:
+            paragraph = f.read().split("**What `health` and the fixed reads show.**", 1)[1].split("\n\n", 1)[0]
+        documented = paragraph.split("It accepts only ", 1)[1].split(".", 1)[0]
+        self.assertCountEqual(re.findall(r"`([A-Za-z]+)`", documented), READ.SHOWN)
+        self.assertEqual((READ.PROPERTIES_MAX, len(READ.SHOWN)), (15, 15))
+        self.assertIn("always refuses `Description`", paragraph)
+
+    def test_show_rejects_all_other_properties_and_invalid_lists_before_reading_any_value(self):
+        for props in ("Description", "Id,Environment", "SetCredential", "LoadCredential", "ExecStartPre", "ExecMainPID",
+                      "Options", "StandardInputData", "id", "ID", "MainPID2", "Active_State", "Id,Id", "Id,",
+                      " Id", "Id=abc", "Id,,Result", "", ",".join(READ.SHOWN) + ",Id"):
+            with self.subTest(props=props):
+                code, _, calls = self.run_read({"v": 1, "op": "show", "args": ["app", props]})
+                self.assertEqual((code, calls), (3, []))
+
+    def show(self, **values):
+        def systemctl(argv, **kw):
+            prop = argv[3].removeprefix("--property=")
+            self.assertEqual(argv, ["systemctl", "show", "--no-pager", "--property=" + prop,
+                                    *(["--value"] if "--value" in argv else []), "--", "app"])
+            records = values[prop]
+            if isinstance(records, str):
+                records = [records]
+            prefix = "" if "--value" in argv else prop + "="
+            data = "".join(prefix + s + "\n" for s in records)
+            return subprocess.CompletedProcess(argv, 0, data.encode(), b"private diagnostic\n")
+        code, out, calls = self.run_read({"v": 1, "op": "show", "args": ["app", ",".join(values)]}, program=systemctl)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([argv[3] for argv, _ in calls if "--value" in argv], ["--property=" + p for p in values])
+        return out
+
+    def test_show_reads_all_fifteen_in_order_and_prints_only_file_and_program_paths(self):
+        values = dict(Id="app.service", LoadState="loaded", ActiveState="active", SubState="running",
+                      UnitFileState="enabled", Result="success", MainPID="1234", NRestarts="0",
+                      ActiveEnterTimestamp="today", ExecMainStartTimestamp="today", StateChangeTimestamp="today",
+                      FragmentPath="/etc/example.service", DropInPaths="/etc/example.d/a.conf")
+        self.put("/etc/app env", "PASSWORD=secret\n")
+        out = self.show(**values, EnvironmentFiles=["-/etc/app env (ignore_errors=yes)", "/etc/b (ignore_errors=no)"],
+                        ExecStart=["{ path=/opt/app dir/start ; argv[]=/opt/app dir/start --key secret ; }",
+                                   "{ path=systemd-tmpfiles ; argv[]=systemd-tmpfiles --create ; }"])
+        self.assertEqual(out, "".join(f"{p}={v}\n" for p, v in values.items()) +
+                         "EnvironmentFiles=/etc/app env /etc/b\nExecStart=/opt/app dir/start systemd-tmpfiles\n")
+
+    def test_show_hides_arguments_and_invalid_paths_even_if_an_argument_looks_like_another_record(self):
+        for entry, path in (("grub-common --key=secret", "grub-common"), ("/bin/app secret", "/bin/app"),
+                            ('"/opt/my app" secret', "/opt/my app"), ("app/secret", "-"), ("", "-"),
+                            ("{ path=app/secret ; argv[]=secret ; }", "-"), ("{ path= ; argv[]=secret ; }", "-"),
+                            ("{ path=/bin/app ; argv[]=app secret\nId=fake\n/secret\u2028fake\x1b }", "/bin/app"),
+                            ("{ path=app ; argv[]=app }\n{ path=/secret ; argv[]=fake ; }", "app")):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.show(ExecStart=entry), f"ExecStart={path}\n")
+        for entry in ("env/file", "KEY=secret", "/etc/env KEY=secret", "/etc/env\tsecret", ""):
+            self.assertEqual(self.show(EnvironmentFiles=entry), "EnvironmentFiles=-\n")
+        self.assertEqual(self.show(FragmentPath="/a\nId=fake\u2028b\u2029c\x1b\rd"), "FragmentPath=/a Id=fake b c  d\n")
+
+    def test_show_never_prints_systemctl_errors_or_partial_values_on_failure(self):
+        def systemctl(argv, **kw):
+            return subprocess.CompletedProcess(argv, 1, b"secret", b"secret")
+        code, out, _ = self.run_read({"v": 1, "op": "show", "args": ["app", "ExecStart"]}, program=systemctl)
+        self.assertEqual((code, out), (1, "show failed: no usable answer from systemctl\n"))
 
     def journal(self, pattern, entries, *args, after="", seconds=10):
         """Only journalctl is a stand-in. The login, the pipes, the matcher process and its limits are real."""
@@ -1652,6 +1776,236 @@ runpy.run_path({READ.__file__!r}, run_name="__main__")
         argv = calls[0][0]
         self.assertEqual(argv[:3], ["sudo", "-n", "/usr/local/sbin/ops-root"])
         self.assertEqual(json.loads(base64.b64decode(argv[3])), req)
+
+
+class Tripwire(ReadCase):
+    hosts = "/etc/ops-root/tripwire-hosts"
+    boot = ("boot", "web-1", "1700000000")
+    failed = "failed: no usable answer from the local Prometheus\n"
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(READ.LIST_OWNER, 0)
+        owner = patch.object(READ, "LIST_OWNER", os.getuid())
+        owner.start()
+        self.addCleanup(owner.stop)
+        self.put(self.hosts, "app-2\nweb-1\n")
+
+    def read(self, *args):
+        code, out, calls = self.run_read({"v": 1, "op": "tripwire", "args": list(args)})
+        self.assertEqual(calls, [])         # no external program or sudo
+        return code, out
+
+    def refused(self, *args):
+        with patch.object(READ, "tripwire_answer") as query:
+            code, out = self.read(*args)
+            self.assertEqual(code, 3, out)
+            self.assertTrue(out.startswith("refused: "), out)
+            query.assert_not_called()
+
+    def serve(self, answer):
+        port, asked = ReleaseHealth.serve(self, answer)
+        url = patch.object(READ, "TRIPWIRE_URL", f"http://127.0.0.1:{port}/api/v1/query")
+        url.start()
+        self.addCleanup(url.stop)
+        return asked
+
+    def test_only_the_fixed_now_and_boot_queries_reach_the_local_http_server(self):
+        self.assertEqual(READ.TRIPWIRE_URL, "http://127.0.0.1:9090/api/v1/query")
+        now = ('{__name__=~"up|node_boot_time_seconds|fleet_tripwire_up|fleet_tripwire_touches_total|'
+               'fleet_tripwire_last_touch_timestamp_seconds|fleet_tripwire_scan_timestamp_seconds|'
+               'fleet_appexec_starts_total|fleet_egress_up|fleet_egress_new|fleet_egress_new_count|'
+               'fleet_egress_enforce|fleet_egress_blocked_total|fleet_egress_blocked_last_seconds"}')
+        boot = [
+            ("boot_time", 'last_over_time(node_boot_time_seconds{job="node",host="web-1"}[30m])'),
+            ("appexec", 'last_over_time(fleet_appexec_starts_total{host="web-1"}[30m])'),
+            ("touches", 'last_over_time(fleet_tripwire_touches_total{host="web-1"}[30m])'),
+            ("last_touch", 'last_over_time(fleet_tripwire_last_touch_timestamp_seconds{host="web-1"}[30m])'),
+            ("egress_new", 'last_over_time(fleet_egress_new{host="web-1"}[30m])'),
+            ("egress_new_count", 'last_over_time(fleet_egress_new_count{host="web-1"}[30m])'),
+            ("touches_at", 'last_over_time(fleet_tripwire_touches_total{host="web-1"}[30m] @ 1700000000)'),
+            ("appexec_at", 'last_over_time(fleet_appexec_starts_total{host="web-1"}[20m] @ 1700000000)'),
+        ]
+
+        def answer(handler):
+            handler.send_response(200)
+            handler.end_headers()
+            handler.wfile.write(b'{ "status": "success",\n "data": {} }')
+
+        asked = self.serve(answer)
+        line = '{"status":"success","data":{}}\n'
+        proxy = "http://127.0.0.1:1"
+        with patch.dict(os.environ, {"http_proxy": proxy, "HTTP_PROXY": proxy, "NO_PROXY": "", "no_proxy": ""}):
+            for args in ((), ("987654321",)):
+                self.assertEqual(self.read("now", *args), (0, line))
+                self.assertEqual(self.read(*self.boot, *args), (0, "".join(n + "\t" + line for n, _ in boot)))
+                suffix = "&time=987654321" if args else ""
+                self.assertEqual(asked, ["/api/v1/query?query=" + urllib.parse.quote_plus(q) + suffix
+                                         for q in [now] + [q for _, q in boot]])
+                asked.clear()
+
+    def test_the_door_checks_the_form_and_the_host_alone_checks_list_membership(self):
+        os.unlink(self.tmp + self.hosts)
+        access = {"agents": {"ops-one": {"servers": {"app-2": "read"}}}, "hosts": {"app-2": {"business": "shop"}}}
+        d = door_targets.decide(access, "ops-one", "app-2", "tripwire", list(self.boot))
+        self.assertEqual((d.kind, d.write), ("read", False))
+        self.assertNotIn("tripwire", door_targets.DOOR_SELF_READS)
+        self.refused(*self.boot)
+        with patch.object(READ, "tripwire_answer", return_value=b"{}"):
+            self.assertEqual(self.read("now"), (0, "{}\n"))
+
+    def test_bad_arguments_host_names_epochs_and_times_are_refused_before_any_query(self):
+        cases = [(), ("other",), ("now", "1700000000", "extra"), ("boot",), ("boot", "web-1"),
+                 (*self.boot, "1700000000", "extra")]
+        for host in ('web"1', "web{1}", "web\n1", "web-1\n", "Web-1", "web_1", "-web", "", "a" * 64):
+            cases.append(("boot", host, "1700000000"))
+        for bad in ("", "12345678", "-123456789", "+123456789", "123456789.5", "12345678901",
+                    "\uff19" * 9, "123456789 "):
+            cases.extend([("now", bad), ("boot", "web-1", bad), (*self.boot, bad)])
+        for args in cases:
+            with self.subTest(args=args):
+                with self.assertRaises(READ.Refused):
+                    READ.check_read("tripwire", list(args))
+                self.refused(*args)
+
+    def test_boot_needs_a_whole_line_in_a_readable_regular_file_without_links(self):
+        path = self.tmp + self.hosts
+        self.put(self.hosts, "web-10\n web-1\nweb-1 trailing\n")
+        self.refused(*self.boot)
+        self.put(self.hosts, "web-1")
+        with patch.object(READ, "tripwire_answer", return_value=b"{}"):
+            self.assertEqual(self.read(*self.boot)[0], 0)
+        with patch.object(READ.os, "fdopen", side_effect=PermissionError()):
+            self.refused(*self.boot)
+        os.rename(path, path + ".real")
+        os.symlink(path + ".real", path)
+        self.refused(*self.boot)
+        os.unlink(path)
+        os.mkfifo(path)
+        self.refused(*self.boot)
+        os.unlink(path)
+        os.rename(path + ".real", path)
+        folder = os.path.dirname(path)
+        os.rename(folder, folder + ".real")
+        os.symlink(folder + ".real", folder)
+        self.refused(*self.boot)
+
+    def test_both_list_and_folder_need_the_right_owner_and_no_group_or_other_write(self):
+        path = self.tmp + self.hosts
+        fstat = os.fstat
+        for target in (path, os.path.dirname(path)):
+            original = os.stat(target)
+            for extra in (0o020, 0o002):
+                os.chmod(target, original.st_mode | extra)
+                self.refused(*self.boot)
+                os.chmod(target, original.st_mode)
+
+            def wrong_owner(fd):
+                info = fstat(fd)
+                if info.st_ino == original.st_ino:
+                    fields = list(info)
+                    fields[stat.ST_UID] += 1
+                    return os.stat_result(fields)
+                return info
+            with patch.object(READ.os, "fstat", wrong_owner):
+                self.refused(*self.boot)
+
+    def test_non_200_and_redirect_stop_at_the_failed_query_without_printing_the_body(self):
+        status = 200
+
+        def answer(handler):
+            handler.send_response(status)
+            handler.send_header("Location", "/elsewhere")
+            handler.end_headers()
+            handler.wfile.write(b'{"private":"diagnostic"}')
+        asked = self.serve(answer)
+        for status in (301, 302, 307, 308, 404, 500):
+            self.assertEqual(self.read("now"), (1, "now " + self.failed))
+            self.assertEqual(len(asked), 1)
+            asked.clear()
+
+    def test_a_large_or_incomplete_body_fails_even_with_a_valid_json_prefix(self):
+        def answer(handler):
+            handler.wfile.write(b"HTTP/1.1 200 OK\r\n" + body)
+        asked = self.serve(answer)
+        with patch.object(READ, "OUT_MAX", 8):
+            for body in (b"Content-Length: 9\r\n\r\n{}       ", b"Content-Length: 8\r\n\r\n{}",
+                         b"\r\n{}      extra", b"Transfer-Encoding: chunked\r\n\r\na\r\n{}        \r\n0\r\n\r\n"):
+                self.assertEqual(self.read("now"), (1, "now " + self.failed))
+            body = b"Content-Length: 8\r\n\r\n{}      "
+            self.assertEqual(self.read("now"), (0, "{}\n"))
+        self.assertEqual(len(asked), 5)
+
+    def test_network_and_json_errors_keep_the_two_completed_lines(self):
+        for failure in (ConnectionResetError("private"), http.client.IncompleteRead(b"secret"), b"broken", b"[]",
+                        b"null", b'{"a":' + b"[" * 5000):
+            with patch.object(READ, "tripwire_answer", side_effect=[b"{}", b"{}", failure]):
+                self.assertEqual(self.read(*self.boot), (1, "boot_time\t{}\nappexec\t{}\ntouches " + self.failed))
+
+    def test_deep_json_can_fail_when_serializing_the_third_answer(self):
+        dumps = json.dumps
+        count = 0
+
+        def encode(obj, **kw):
+            nonlocal count
+            if kw.get("allow_nan") is False:
+                count += 1
+                if count == 3:
+                    raise RecursionError()
+            return dumps(obj, **kw)
+
+        with patch.object(READ, "tripwire_answer", return_value=b"{}"), patch.object(READ.json, "dumps", encode):
+            self.assertEqual(self.read(*self.boot), (1, "boot_time\t{}\nappexec\t{}\ntouches " + self.failed))
+        self.assertEqual(count, 3)
+
+    def test_non_finite_numbers_fail_but_strings_and_finite_values_pass(self):
+        for value in (b"1e999", b"-1e999", b"NaN", b"Infinity", b"[-Infinity]"):
+            with patch.object(READ, "tripwire_answer", return_value=b'{"data":' + value + b"}"):
+                self.assertEqual(self.read("now"), (1, "now " + self.failed))
+        with patch.object(READ, "tripwire_answer", return_value=b'{"data": ["NaN", 1e308]}'):
+            self.assertEqual(self.read("now"), (0, '{"data":["NaN",1e+308]}\n'))
+
+    def test_a_query_has_its_own_alarm_even_when_bytes_keep_arriving(self):
+        def slow(handler):
+            handler.send_response(200)
+            handler.end_headers()
+            for _ in range(300):
+                handler.wfile.write(b" ")
+                handler.wfile.flush()
+                if self.stop.wait(0.01):
+                    return
+
+        self.serve(slow)
+        before = READ.signal.getsignal(READ.signal.SIGALRM)
+        start = time.monotonic()
+        with patch.object(READ, "TRIPWIRE_PER_QUERY", 0.1):
+            self.assertEqual(self.read("now"), (1, "now failed: no answer within 0.1 s for this query\n"))
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual(READ.signal.getsignal(READ.signal.SIGALRM), before)
+        self.assertEqual(READ.signal.getitimer(READ.signal.ITIMER_REAL), (0, 0))
+
+    def test_the_whole_read_stops_at_22_seconds_and_shortens_the_last_socket_and_alarm(self):
+        self.assertEqual((READ.TRIPWIRE_WAIT, READ.TRIPWIRE_PER_QUERY), (22, 8))
+        waits = []
+        clock = 0
+
+        def slow(host, port, timeout):
+            nonlocal clock
+            self.assertEqual((host, port), ("127.0.0.1", 9090))
+            waits.append(timeout)
+            clock += min(timeout, 7.5)
+            conn = unittest.mock.MagicMock()
+            response = conn.getresponse.return_value.__enter__.return_value
+            response.status, response.length = 200, None
+            response.read1.side_effect = [b"{}", b""]
+            return conn
+
+        with patch.object(http.client, "HTTPConnection", slow), patch.object(READ.time, "monotonic", lambda: clock), \
+                patch.object(READ.signal, "setitimer") as alarms:
+            self.assertEqual(self.read(*self.boot), (1, "boot_time\t{}\nappexec\t{}\n"
+                                                     "touches failed: no answer within 22 s for the whole read\n"))
+        self.assertEqual((waits, clock), ([8, 8, 7], 22))
+        self.assertEqual([c.args[1] for c in alarms.call_args_list if c.args[1]], [22, 8, 8, 7])
 
 
 class Look(HostCase):

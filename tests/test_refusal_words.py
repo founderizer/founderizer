@@ -35,6 +35,9 @@ OLD = {
     "hub_changed_sending": "hub generation changed; refresh state before sending",
     "team_changed": "team.json changed meanwhile; reload it",
     "team_changed_lines": "team.json changed meanwhile; reload the reporting lines",
+    "masked_settings_protected": "Registered login text is in this agent's saved {fields}: the owner tools do not show "
+                                 "it and do not change it. The owner changes it in Founderizer on the owner's "
+                                 "computer.",
     "no_such_agent": "no such agent",
     "no_such_server": "no such server",
     "no_such_task": "no such task",

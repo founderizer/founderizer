@@ -2447,6 +2447,39 @@ def offered(agent, model, effort, reading="models"):
             raise Refusal(409, f"{effort} is not an effort of {model or 'the default model'} on {agent}{when}.")
 
 
+def masked_settings_guard(agent, body):
+    """SPEC-V34 3.A1.3, for a command of the owner tools (request_hand "tool": an AI session, the owner MCP,
+    founderizer-cli) to POST /ui/team/agents/<agent>: 409 masked_settings_protected when a field that it sets has a
+    saved value in team.json that scrub() masks now (a login registered after the value was saved). Such a tool read
+    that value masked, and GET /ui/team/agents/<agent> gave it no sha256 then; with a base of another read (GET
+    /ui/team, GET /ui/team/lines, the sha256 of a team_changed refusal) the command would go over a value that it
+    never saw. So the route runs it before every other check of the command, and the answer names the fields alone: no
+    value, and no sha256, which the owner tools would offer as the base of the same command again (owner_mcp
+    wire_command, OwnerHub). An agent that team.json does not hold passes: the command's own 404 answers it."""
+    team, _, _ = team_view(kit_revision(fresh=True))
+    a = team["agents"].get(agent)
+    if a is None:
+        return
+    saved = {key: a.get(key) for key in body if key not in ("agent", "base_sha256")}
+    shown = scrub(saved)
+    masked = [key for key in saved if shown[key] != saved[key]]
+    if masked:
+        raise Refusal(409, code="masked_settings_protected", names={"fields": ", ".join(masked)})
+
+
+def refusal_scrubbed(e):
+    """Refusal `e` as a command of the owner tools reads it (SPEC-V34 3.A1.3): its words and its fields after scrub().
+    A refusal of an agent's settings can say a saved value of a field that the command does not set, which
+    masked_settings_guard does not look at: the agent's title (shown_role), its saved model (offered, for a command
+    that sets the effort alone), the details of its last check (activation_missing), another agent's title
+    (role_clash). `e` itself when scrub() masks nothing, so every other refusal stays as it was."""
+    said = refusal_body(e)
+    shown = scrub(said)
+    if shown == said:
+        return e
+    return Refusal(e.status, shown.pop("error"), extra=shown or None)
+
+
 def save_agent_settings(agent, body):
     """The owner's settings of one agent: checked, committed through the hub and applied at once. A change that the
     helper must load requests its idle update; until it reports them, no new session of the agent starts."""

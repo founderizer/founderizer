@@ -103,28 +103,7 @@ class UiTeamRoutes:
                     if r["owner"] in named}
             team = json.loads(git_blob(rev, "team.json"))
             for line in lines:              # owner API 1.9: the settings at this revision, and what the runtime reported
-                a = team["agents"].get(line["agent"]) or {}
-                line.update(active=a.get("active", True) is not False, model=a.get("model"), effort=a.get("effort"),
-                            can=list(a.get("can") or []), settings_pending=settings_pending(line["agent"]),
-                            web_hosts=list(a.get(WEB_HOSTS) or []),
-                            boxes=owner_boxes(team, a, line["agent"]),      # owner API 1.216
-                            reported_model=reported_model(line["agent"]),
-                            screen=screen_settings(a), reported_screen_model=reported_model(line["agent"], screen=True),
-                            title=a.get("title"), expertise=list(a.get("expertise") or []), account=a.get("account"),
-                            placement={"machine": a.get("machine"), "runtime": a.get("runtime"),
-                                       "address": (team.get("addresses") or {}).get(a.get("machine")),
-                                       "shared_with": sorted(n for n, x in team["agents"].items()       # owner API 1.12
-                                                             if n != line["agent"] and x.get("machine") == a.get("machine"))},
-                            vault=a.get("vault", "none"), auth=key_view(line["agent"]),
-                            vault_grant=vault_grant(line["agent"], team),
-                            vault_create=a.get("vault_create") is True,             # create_login, off by default
-                            vault_create_grant=vault_create_grant(line["agent"], team) if a else None,
-                            reviewer=a.get("reviewer") is True,     # gate step 7: work only from the manager
-                            runtime_switch=runtime_switch(line["agent"], team),     # owner feature runtime_switch
-                            switch_targets=runtime_switch_targets(line["agent"], team))  # runtime_switch_multi
-                spelled = agent_spelling(line["agent"], team["agents"])     # owner feature agent_spelling, as on
-                if spelled:                                                 # /ui/state: only where there is one
-                    line["spelling"] = spelled
+                line.update(team_line_settings(team, line["agent"]))
             machines = machine_readiness(team)
             covered = protected_logins()        # owner feature secrets: the catalog, its masks and its grants
             grants = {}
@@ -191,6 +170,69 @@ class UiTeamRoutes:
             answer.update(applied=["clean_hidden"], _mcp_meta=meta)
         return self.json(200, answer, {"Cache-Control": "no-store"})
 
+    def ui_team_agent_read(self, agent, query):
+        """GET /ui/team/agents/<agent> (SPEC-V34 3.A4.1, the page team_agent): one agent alone, as the base of
+        agent_settings, {db, revision, sha256, agent, line, settings, open_tasks, partial, masked}. `line` is {agent,
+        role, reports_to}, as GET /ui/team/lines gives it; `settings` is what GET /ui/team gives the agent's line beside
+        those (team_line_settings: its machine and runtime are in settings.placement); `open_tasks` is the number of its
+        open tasks. The team's accounts, logins, machines and integrations stay out, and so do the agent's own repos,
+        tools and Google levels (integrations_view), so `partial` is always true. The revision and the SHA-256 of
+        team.json are read together under LOCK, as GET /ui/team reads them, and the settings are of that revision.
+        scrub() runs on the agent, its line and its settings for every caller; when it masked any value, `sha256` is
+        null and `masked` true, so that no write takes masked settings as its base, and POST /ui/team/agents/<agent>
+        refuses a tool's change of a masked value (masked_settings_protected). Never cut or packed. 404 no_such_agent
+        for a name that team.json does not hold at that revision.
+
+        clean_hidden=1 (SPEC-V34 3.A1.3) adds `applied` and `_mcp_meta` {boot, hidden_detected?,
+        hidden_check_failed?, masked?}, as GET /ui/team/lines does: the hidden characters of each text of the line and
+        the settings after scrub(), counted and never removed, because the settings back a write. A `?` key is there
+        only when it is above zero or true. Without it, none of these keys is in the answer."""
+        if not self.ui_allowed():
+            return
+        generation = kv_get("db_id")
+        if query.get("db") != generation:
+            return self.json(409, refusal_words.answer("hub_changed"))
+        clean = query.get("clean_hidden")
+        if clean not in (None, "0", "1"):
+            return self.json(400, {"db": generation, "error": "clean_hidden must be 0 or 1"})
+        kit_reads_ahead(["team.json"])         # git outside LOCK
+        with LOCK:
+            rev = kit_revision(fresh=True)
+            try:
+                team, digest, lines = team_view(rev)
+            except Refusal as e:
+                return self.json(e.status, refusal_body(e))
+            line = next((l for l in lines if l["agent"] == agent), None)
+            if line is None:
+                return self.json(404, refusal_words.answer("no_such_agent"))
+            settings = team_line_settings(team, agent)
+            busy = q1(f"SELECT COUNT(*) c FROM tasks WHERE owner=? AND {OPEN_TASK}", (agent,))["c"]
+        seen = {"agent": agent, "settings": settings,
+                "line": {"agent": line["agent"], "role": line["role"], "reports_to": line["reports_to"]}}
+        shown = scrub(seen)
+        masked = shown != seen
+        answer = dict(db=generation, revision=rev, sha256=None if masked else digest, agent=shown["agent"],
+                      line=shown["line"], settings=shown["settings"], open_tasks=busy, partial=True, masked=masked)
+        if clean == "1":
+            meta, detected, texts = {"boot": CHANGE["boot"]}, 0, [shown["line"], shown["settings"]]
+            while texts:
+                value = texts.pop()
+                if isinstance(value, dict):
+                    texts += value.values()
+                elif isinstance(value, list):
+                    texts += value
+                elif isinstance(value, str):
+                    _, removed, _, failed = hidden_counted(value, "the agent's settings")
+                    detected += removed
+                    if failed:
+                        meta["hidden_check_failed"] = True
+            if detected:
+                meta["hidden_detected"] = detected
+            if masked:
+                meta["masked"] = True
+            answer.update(applied=["clean_hidden"], _mcp_meta=meta)
+        return self.json(200, answer, {"Cache-Control": "no-store"})
+
     def ui_team_lines(self):
         def read(data):
             base, lines = data.get("base_sha256"), data.get("lines")
@@ -207,7 +249,9 @@ class UiTeamRoutes:
                                kit=True)
 
     def ui_team_agent(self, agent):
-        """One agent's model, effort, capabilities and activation (owner API 1.9), committed like the reporting lines."""
+        """One agent's model, effort, capabilities and activation (owner API 1.9), committed like the reporting lines.
+        A command of the owner tools gets 409 masked_settings_protected for a field whose saved value scrub() masks, and
+        reads its refusals and its receipt after scrub() (SPEC-V34 3.A1.3; act below)."""
         def read(data):
             extra = sorted(set(data) - {"request_id", "db", "base_sha256", "active", "model", "effort", "can", "title",
                                         "expertise", "account", "screen", "vault", "runtime", "vault_create",
@@ -294,13 +338,29 @@ class UiTeamRoutes:
                 raise ValueError("give active, model, effort, can, title, expertise, account, screen, web_hosts, vault, "
                                  "runtime, vault_create or reviewer")
             return body
+
+        def act(body):
+            # SPEC-V34 3.A1.3: a command of the owner tools (an AI session's hand) sets no field whose saved value
+            # scrub() masks (masked_settings_guard, before every other check), and reads its refusal and its receipt
+            # after scrub(). The owner's own apps' commands run as before, byte for byte.
+            tool = CALL.hand == "tool"
+            if tool:
+                masked_settings_guard(agent, body)
+            try:
+                result = (save_vault(agent, body) if "vault" in body
+                          else save_runtime(agent, body) if "runtime" in body
+                          else save_vault_create(agent, body) if "vault_create" in body
+                          else save_reviewer(agent, body) if "reviewer" in body
+                          else save_agent_settings(agent, body))
+            except Refusal as e:
+                shown = refusal_scrubbed(e) if tool else e
+                if shown is e:
+                    raise
+                raise shown from None
+            return scrub(result) if tool else result
         # A switch of runtime, a stop (active false), a host list and a reviewer mark each refuse for the agent's open
         # or running work, which must still be so when their commit lands: they keep LOCK for it (ui_command, unlocked).
-        return self.ui_command(f"team/agents/{agent}", read, lambda body: save_vault(agent, body) if "vault" in body
-                               else save_runtime(agent, body) if "runtime" in body
-                               else save_vault_create(agent, body) if "vault_create" in body
-                               else save_reviewer(agent, body) if "reviewer" in body
-                               else save_agent_settings(agent, body),
+        return self.ui_command(f"team/agents/{agent}", read, act,
                                unlocked=lambda body: not {"runtime", "web_hosts", "reviewer"} & set(body) and
                                body.get("active") is not False)
 

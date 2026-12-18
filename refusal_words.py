@@ -38,6 +38,11 @@ WORDS = {
     # another change to team.json came first
     "team_changed": "team.json changed meanwhile; reload it",
     "team_changed_lines": "team.json changed meanwhile; reload the reporting lines",
+    # a command of the owner tools (an AI session's hand) that sets a value of an agent whose saved text holds a login
+    # registered later: the tool read it masked (SPEC-V34 3.A1.3, hub.masked_settings_guard)
+    "masked_settings_protected": "Registered login text is in this agent's saved {fields}: the owner tools do not show "
+                                 "it and do not change it. The owner changes it in Founderizer on the owner's "
+                                 "computer.",
     # a name that the hub does not hold
     "no_such_agent": "no such agent",
     "no_such_server": "no such server",

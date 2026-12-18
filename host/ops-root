@@ -32,6 +32,8 @@ import fcntl
 import fnmatch
 import grp
 import hashlib
+import http.client
+import ipaddress
 import itertools
 import json
 import os
@@ -49,6 +51,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 VERSION = 4                 # the floor: self-update takes only a file whose VERSION is not lower
@@ -293,9 +296,10 @@ def lock_file(path):
     return os.fdopen(fd, "r+b", buffering=0)
 
 
-def run(argv, stdin=None, timeout=900, env=None):
+def run(argv, stdin=None, timeout=900, env=None, *, tail=0):
     """(status, output): one program with the fixed environment, its output and errors together, cut to OUT_MAX.
-    stdin is bytes, or an open file that the program reads as it is."""
+    stdin is bytes, or an open file that the program reads as it is. On timeout, return only the timeout sentence
+    unless tail is set. Then keep up to tail characters, with the sentence last."""
     stream = stdin if hasattr(stdin, "fileno") else None
     try:
         r = subprocess.run(argv, input=None if stream else stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -303,8 +307,12 @@ def run(argv, stdin=None, timeout=900, env=None):
                            stdin=stream or (None if stdin is not None else subprocess.DEVNULL))
     except FileNotFoundError:
         return 127, f"{argv[0]} is not on this host"
-    except subprocess.TimeoutExpired:
-        return 124, f"{os.path.basename(argv[0])} took longer than {timeout} seconds"
+    except subprocess.TimeoutExpired as e:
+        message = f"{os.path.basename(argv[0])} took longer than {timeout} seconds"
+        if tail and e.stdout:       # stderr is in stdout. Keep the sentence last for callers that keep only the end.
+            partial = e.stdout[-4 * tail:].decode("utf-8", "replace").rstrip("\r\n")
+            message = f"{partial}\n{message}"[-tail:]
+        return 124, message
     return r.returncode, r.stdout[-OUT_MAX:].decode("utf-8", "replace")
 
 
@@ -405,6 +413,13 @@ def check_unit(args, kinds=("service",), name="this form"):
         raise Refused(f"{unit} is not a unit of this form on a machine of the fleet: each start, reload or stop of "
                       f"it removes every firewall rule of this host, ufw's too")
     return [unit]
+
+
+def check_seq(args):
+    name = one(args, "restart-seq", "a sequence name")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name):
+        raise Refused("restart-seq needs a sequence name of 1 to 63 lowercase letters, digits or hyphens")
+    return [name]
 
 
 def check_rollback(args):
@@ -771,6 +786,7 @@ def covered(old, new):
 
 CHECKS = {
     "restart": lambda a: check_unit(a, name="restart"),
+    "restart-seq": check_seq,
     "reload": lambda a: check_unit(a, name="reload"),
     "enable": lambda a: check_unit(a, ("service", "timer", "socket"), "enable"),
     "rollback": check_rollback,
@@ -829,11 +845,383 @@ def do_upgrade(req, data):
     return detached("upgrade", ["unattended-upgrade", "-v"])
 
 
+def restart_allowed(unit):
+    if unit == EGRESS_UNIT and any(busy for _name, _unit, _folder, busy in runners()):
+        raise Refused(f"a runner runs a job now, and its unit requires {EGRESS_UNIT}: restart it between jobs")
+
+
 @form("restart", window="restart", help="systemctl restart <service>")
 def do_restart(req, data):
-    if req["args"][0] == EGRESS_UNIT and any(busy for _name, _unit, _folder, busy in runners()):
-        raise Refused(f"a runner runs a job now, and its unit requires {EGRESS_UNIT}: restart it between jobs")
+    restart_allowed(req["args"][0])
     return checked(systemctl("restart", req["args"][0]), f"{req['args'][0]} restarted")
+
+
+SEQ_SHOW = 10
+SEQ_RESTART = 220
+SEQ_STOP = 150
+SEQ_RECHECKS = 3
+SEQ_PAUSE = 2
+SEQ_KEYS = {"lock_file", "lock_wait", "standby_unit", "api_unit", "standby_url", "api_url", "public_url",
+            "current_link", "release_env", "tries", "pause", "timeout"}
+
+
+def seq_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def seq_url(url, local):
+    """Return the port. Only the two readiness checks can use a loopback address."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if (not url.isascii() or re.search(r"[\x00-\x20\x7f\\#]", url) or parts.scheme not in ("http", "https")
+                or not re.fullmatch(r"(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::[0-9]+)?", parts.netloc)
+                or not parts.hostname or parts.port == 0):
+            raise ValueError
+        if local:
+            path = norm_abs(urllib.parse.unquote(parts.path)).lower()
+            if not ipaddress.ip_address(parts.hostname).is_loopback or path in ("/health", "/internal/health"):
+                raise ValueError
+        else:
+            try:
+                loopback = ipaddress.ip_address(parts.hostname).is_loopback
+            except ValueError:
+                loopback = parts.hostname.rstrip(".") == "localhost"
+            if loopback:
+                raise ValueError
+        return parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        raise Refused("restart-seq needs loopback IP readiness URLs and an outside HTTP or HTTPS URL") from None
+
+
+def seq_file(name):
+    """Open the host's sequence relative to the directory whose ownership we checked."""
+    check_seq([name])
+    uid = os.geteuid() if ROOT else 0
+
+    def trusted(fd):
+        info = os.fstat(fd)
+        if info.st_uid != uid or info.st_mode & 0o022:
+            raise Refused("only root can own or write the sequence file and its directory")
+        return info
+
+    try:
+        directory = _open_dir_nofollow(ETC + "/sequences")
+        try:
+            trusted(directory)
+            fd = os.open(name + ".json", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+        finally:
+            os.close(directory)
+        try:
+            info = trusted(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > OUT_MAX:
+                raise Refused("restart-seq needs a regular sequence file of at most 64 KiB")
+            seq = json.loads(os.read(fd, OUT_MAX + 1).decode("utf-8"), object_pairs_hook=seq_object)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, RecursionError):
+        raise Refused(f"cannot read a valid sequence file for {name}") from None
+
+    numbers = {"lock_wait", "tries", "pause", "timeout"}
+    if (not isinstance(seq, dict) or seq.keys() != SEQ_KEYS
+            or any(type(seq[k]) is not (int if k in numbers else str) for k in SEQ_KEYS)):
+        raise Refused("restart-seq has missing, unknown or invalid settings")
+    for key in ("lock_file", "current_link", "release_env"):
+        path = seq[key]
+        if not path.startswith("/") or path == "/" or path != norm_abs(path) or not path.isprintable():
+            raise Refused(f"{key} must be an absolute file path")
+    for key in ("standby_unit", "api_unit"):
+        seq[key], = check_unit([seq[key]], name="restart")
+    if seq["standby_unit"] == seq["api_unit"]:
+        raise Refused("restart-seq needs two different services")
+    if seq_url(seq["standby_url"], True) == seq_url(seq["api_url"], True):
+        raise Refused("restart-seq needs two different readiness ports")
+    seq_url(seq["public_url"], False)
+
+    wait, tries, pause, timeout = (seq[k] for k in ("lock_wait", "tries", "pause", "timeout"))
+    if not (1 <= wait <= 232 and 45 <= tries <= 50 and pause >= 2 and 10 <= timeout <= 11):
+        raise Refused("restart-seq needs lock_wait 1-232, tries 45-50, pause at least 2 and timeout 10-11")
+    # One live API check, both old processes, two restarts and one stop. Reserve a pause even for each
+    # last poll. The public GET precedes three GETs and six process reads around the stop.
+    start = SEQ_SHOW + SEQ_RESTART + tries * (timeout + SEQ_SHOW + pause)
+    rechecks = SEQ_RECHECKS * (timeout + 2 * SEQ_SHOW) + 2 * (SEQ_RECHECKS - 1) * SEQ_PAUSE
+    if wait + timeout + SEQ_SHOW + 2 * start + timeout + rechecks + SEQ_STOP > 2950:
+        raise Refused("restart-seq would take more than 2950 seconds")
+    return seq
+
+
+@contextlib.contextmanager
+def seq_lock(seq):
+    path = seq["lock_file"]
+    try:
+        fd = _open_nofollow(path, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        raise Refused("cannot open the release lock without following links") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise Refused("the release lock must be a regular file")
+        end = time.monotonic() + seq["lock_wait"]
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise Failed("the release lock is busy") from None
+                time.sleep(min(.2, left))
+        if time.monotonic() > end:
+            raise Failed("the release lock was busy past the deadline")
+        # A deploy may have replaced the file or a parent while we waited. Walk the whole path again.
+        directory = _open_dir_nofollow(os.path.dirname(path))
+        try:
+            if not os.path.samestat(info, os.stat(os.path.basename(path), dir_fd=directory, follow_symlinks=False)):
+                raise Failed("the release lock changed while waiting")
+        finally:
+            os.close(directory)
+        yield
+    finally:
+        os.close(fd)
+
+
+def seq_sha(seq):
+    """Read the two release markers under the same lock as the deploy. Never source the env file."""
+    link, env = seq["current_link"], seq["release_env"]
+    try:
+        target = os.path.normpath(os.path.join(os.path.dirname(link), os.readlink(P(link))))
+        sha = os.path.basename(target)
+        if env.startswith(link + "/"):
+            env = target + env[len(link):]
+        else:
+            # A separate env file may survive removal of the release directory.
+            os.close(_open_dir_nofollow(target))
+        fd = _open_nofollow(env, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > OUT_MAX:
+                raise Failed("cannot read the release settings")
+            text = os.read(fd, OUT_MAX + 1).decode("utf-8")
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        raise Failed("cannot read current and .release.env") from None
+    if not SHA1.fullmatch(sha) or re.findall(r"^[ \t]*APP_RELEASE_SHA[ \t]*=(.*)$", text, re.M) != [sha]:
+        raise Failed("current and .release.env do not give the same release SHA")
+    return sha
+
+
+class SeqSlow(Exception):
+    """A timed operation exceeded its deadline."""
+
+
+def seq_timed(label, timeout, work):
+    """One deadline for the whole operation, including all its blocking calls."""
+    over = True
+
+    def alarm(signum, frame):
+        if not over:
+            raise SeqSlow()
+
+    before = signal.signal(signal.SIGALRM, alarm)
+    try:
+        try:
+            end = time.monotonic() + timeout
+            over = False
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+            result = work()
+            if time.monotonic() >= end:
+                raise SeqSlow()
+            return result
+        finally:
+            over = True      # first: a late alarm during disarm must not raise past the deadline handler
+            # Discard an alarm already pending in the kernel before restoring the caller's handler.
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+            try:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, signal.SIG_IGN)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    except (SeqSlow, TimeoutError):
+        raise Failed(f"{label} timeout after {timeout:g} seconds") from None
+    finally:
+        signal.signal(signal.SIGALRM, signal.SIG_DFL if before is None else before)
+
+
+def seq_get(url, timeout):
+    """One direct GET. No proxy or redirect. A socket timeout alone lets a slow trickle run forever."""
+    def get():
+        parts = urllib.parse.urlsplit(url)
+        connection = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        with contextlib.closing(connection(parts.hostname, parts.port, timeout=timeout)) as conn:
+            conn.request("GET", path, headers={"User-Agent": "ops-root"})
+            with contextlib.closing(conn.getresponse()) as response:
+                if response.status != 200:
+                    raise Failed(f"HTTP {response.status}")
+                body = bytearray()
+                while len(body) <= OUT_MAX:
+                    piece = response.read1(OUT_MAX + 1 - len(body))
+                    if not piece:
+                        if response.length:
+                            raise Failed("incomplete HTTP answer")
+                        return bytes(body)
+                    body.extend(piece)
+                raise Failed("HTTP answer exceeds 64 KiB")
+
+    try:
+        return seq_timed("HTTP", timeout, get)
+    except Failed:
+        raise
+    except Exception:  # Even a malformed answer that breaks the HTTP reader must reach the standby cleanup.
+        raise Failed("cannot read the HTTP answer") from None
+
+
+def seq_ready(url, timeout, sha):
+    try:
+        answer = json.loads(seq_get(url, timeout), object_pairs_hook=seq_object)
+    except (ValueError, RecursionError):
+        raise Failed("invalid readiness JSON") from None
+    checks = answer.get("checks") if isinstance(answer, dict) else None
+    if (not isinstance(checks, dict) or not checks or any(value is not True for value in checks.values())
+            or answer.get("status") != "ready" or answer.get("releaseSha") != sha):
+        raise Failed("not ready on the target SHA")
+
+
+class SeqGone(Failed):
+    """The process that passed readiness has changed or stopped. No retry can restore that process."""
+
+
+def seq_show(unit):
+    fields = "Id,LoadState,ActiveState,MainPID,ExecMainStartTimestamp,ExecMainStartTimestampMonotonic,NRestarts"
+    try:
+        status, out = systemctl("show", "--all", "--property=" + fields, unit, timeout=SEQ_SHOW)
+    except OSError:
+        raise Failed(f"cannot run systemctl show for {unit}") from None
+    state = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    if not status and state.get("LoadState", "loaded") != "loaded":
+        raise SeqGone(f"{unit} is not loaded")
+    if status or not all(k in state for k in fields.split(",")):
+        raise Failed(f"cannot read systemctl show for {unit}")
+    if any(not re.fullmatch(r"[0-9]{1,20}", state[k])
+           for k in ("MainPID", "ExecMainStartTimestampMonotonic", "NRestarts")):
+        raise Failed(f"invalid systemctl show for {unit}")
+    return state
+
+
+def seq_process(state):
+    return (state["MainPID"], state["ExecMainStartTimestamp"], state["ExecMainStartTimestampMonotonic"])
+
+
+def seq_details(state):
+    return (f"{state['Id']} MainPID={state['MainPID']} ExecMainStartTimestamp={state['ExecMainStartTimestamp']} "
+            f"ActiveState={state['ActiveState']} NRestarts={state['NRestarts']}")
+
+
+@form("restart-seq", window="restart", help="restart an API with its standby using <name> from this host")
+def do_restart_seq(req, data):
+    seq = seq_file(req["args"][0])
+    standby, api = seq["standby_unit"], seq["api_unit"]
+    timeout = seq["timeout"]
+    lines = []
+
+    def log(text):
+        lines.append(time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + text)
+
+    def command(op, unit, seconds):
+        status, _ = systemctl(op, unit, timeout=seconds)
+        if status:
+            raise Failed(f"{unit} {op} failed with status {status}")
+
+    def services():
+        old, live = seq_show(standby), seq_show(api)
+        if old["Id"] == live["Id"]:
+            raise Refused("restart-seq needs two different services")
+        for state in (old, live):
+            restart_allowed(check_unit([state["Id"]], name="restart")[0])
+        return old, live
+
+    def start(step, unit, url, old):
+        log(f"{step} restart {seq_details(old)}")
+        since = time.monotonic_ns() // 1000
+        command("restart", unit, SEQ_RESTART)
+        for attempt in range(seq["tries"]):
+            if attempt:
+                time.sleep(seq["pause"])
+            try:
+                seq_ready(url, timeout, sha)
+                new = seq_show(unit)
+                pid, stamp, micros = seq_process(new)
+                # Compare the monotonic start in microseconds. The printed timestamp can round to seconds.
+                if (new["ActiveState"] != "active" or pid in ("0", old["MainPID"]) or not stamp
+                        or int(micros) <= since or int(micros) <= int(old["ExecMainStartTimestampMonotonic"])):
+                    raise Failed(f"no new active process for {unit}")
+                log(f"{step} ready {seq_details(new)} releaseSha={sha}")
+                return new
+            except Failed as error:
+                reason = str(error)
+        raise Failed(f"{unit} did not become ready: {reason}")
+
+    def settled(new, ask):
+        """Check the process after each answer, even a 503. A changed PID rules out a retry."""
+        for attempt in range(SEQ_RECHECKS):
+            if attempt:
+                time.sleep(SEQ_PAUSE)
+            try:
+                try:
+                    if ask:
+                        seq_ready(seq["api_url"], timeout, sha)
+                finally:
+                    now = seq_show(api)
+                    if now["ActiveState"] != "active" or seq_process(now) != seq_process(new):
+                        raise SeqGone(f"API process changed or stopped: {seq_details(now)}")
+                return now
+            except SeqGone:
+                raise
+            except Failed:
+                if attempt == SEQ_RECHECKS - 1:
+                    raise
+
+    def stop(step):
+        command("stop", standby, SEQ_STOP)
+        log(f"{step} standby stopped")
+
+    try:
+        with seq_lock(seq):
+            log("0 release lock acquired")
+            sha = seq_sha(seq)
+            log(f"1 target releaseSha={sha}")
+            # Include restart's runner check in the two initial status reads' time allowance.
+            old, live = seq_timed("unit checks", 2 * SEQ_SHOW, services)
+            log(f"1 check live API {seq_details(live)}")
+            if live["ActiveState"] != "active" or live["MainPID"] == "0":
+                raise Failed("live API is not active")
+            seq_ready(seq["api_url"], timeout, sha)
+            try:
+                start(2, standby, seq["standby_url"], old)
+            except (Failed, OSError) as error:
+                log(f"2 standby failed: {error}")
+                stop(2)
+                raise Failed("API unchanged") from None
+            try:
+                new = start(3, api, seq["api_url"], seq_show(api))
+                log("3 check public URL")
+                seq_get(seq["public_url"], timeout)
+                log("4 check API before standby stop")
+                settled(new, True)
+            except (Failed, OSError) as error:
+                raise Failed(f"{error}, standby left running") from None
+            stop(4)
+            final = settled(new, False)
+            log(f"4 final API {seq_details(final)}")
+    except (Failed, OSError) as error:
+        log(f"failed: {error}")
+        raise Failed("\n".join(lines)) from None
+    return "\n".join(lines)
 
 
 @form("reload", window="restart", help="systemctl reload <service>")
@@ -974,6 +1362,13 @@ def do_logrotate(req, data):
 @form("apt-clean", help="apt-get clean")
 def do_apt_clean(req, data):
     return checked(run(["apt-get", "clean"]), "apt's cache is empty")
+
+
+@form("apt-update", help="apt-get update")
+def do_apt_update(req, data):
+    # Fail on any source error and do not hold the host lock for retries.
+    argv = ["apt-get", "-o", "APT::Update::Error-Mode=any", "-o", "Acquire::Retries=0", "update"]
+    return checked(run(argv, timeout=300, tail=1500), "package lists refreshed")
 
 
 def check_container_runtime():

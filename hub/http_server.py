@@ -1250,6 +1250,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_servers_made_read(query)
         if len(parts) == 5 and parts[:3] == ["ui", "team", "agents"] and parts[4] == "move" and AGENT_NAME.fullmatch(parts[3]):
             return self.ui_agent_move_targets(parts[3], query)      # F1 P7 of the owner's feedback
+        if len(parts) == 4 and parts[:3] == ["ui", "team", "agents"] and AGENT_NAME.fullmatch(parts[3]):
+            return self.ui_team_agent_read(parts[3], query)         # SPEC-V34 3.A4.1, the page team_agent
         if parts == ["join"]:
             return self.join_script()
         if len(parts) >= 2 and parts[0] == "code":         # owner feature code_over_hub_port

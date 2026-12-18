@@ -6,7 +6,7 @@ The door sends one base64 JSON request as the SSH command, which sshd hands over
 
     {"v": 1, "op": <form>, "args": [<text>, ...]}
 
-A fixed read runs here, as ops-agent, which is in the log groups and reads no path outside the logs. Every other form
+A fixed read runs here as ops-agent, a member of the log groups. Only log takes a file name to read. Every other form
 goes to `sudo -n /usr/local/sbin/ops-root` with the same request and this session's stdin; on a host that gives the
 door reads only there is no sudoers line, and sudo refuses. No shell, no pager, no option of the caller's own.
 """
@@ -17,13 +17,15 @@ import grp
 import json
 import os
 import re
+import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
 import unicodedata
 
-ROOT = ""                           # a prefix for the log folder, which only the tests set
+ROOT = ""                           # a prefix for host paths, which only the tests set
 LOGS = "/var/log"
 OPS_ROOT = "/usr/local/sbin/ops-root"
 PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -41,6 +43,14 @@ ALERT_SUMMARY = 200                 # characters of an alert's summary
 ALERTS_MAX = 8 * 1024 * 1024        # bytes of the Alertmanager's answer that the read takes
 ALERTS_WAIT = 20                    # seconds for all of that answer, whatever the pace of its parts
 ALERTS_OUT = 200 * 1000             # characters of alert lines in one answer: under OUT_MAX, so no line is cut
+LIST_OWNER = 0                      # only the tests change the owner or the local Prometheus URL
+TRIPWIRE_URL = "http://127.0.0.1:9090/api/v1/query"
+TRIPWIRE_PER_QUERY = 8
+TRIPWIRE_WAIT = 22                  # with the door's 15 s connect timeout, leave 3 s under 40 s
+TRIPWIRE_NOW = ('{__name__=~"up|node_boot_time_seconds|fleet_tripwire_up|fleet_tripwire_touches_total|'
+                'fleet_tripwire_last_touch_timestamp_seconds|fleet_tripwire_scan_timestamp_seconds|'
+                'fleet_appexec_starts_total|fleet_egress_up|fleet_egress_new|fleet_egress_new_count|'
+                'fleet_egress_enforce|fleet_egress_blocked_total|fleet_egress_blocked_last_seconds"}')
 FINGERPRINT = re.compile(r"[0-9a-f]{1,64}")
 STARTED = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:\d\d)")     # RFC 3339, as Go writes it
 # What never goes into a column as it is: a control character, a line or a paragraph separator, half of a surrogate
@@ -49,6 +59,18 @@ STARTED = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:\d\
 UNSEEN = ("Cc", "Zl", "Zp", "Cs")
 TURNS = frozenset("\u061c\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2066\u2067\u2068\u2069\ufeff")
 UNIT = re.compile(r"[A-Za-z0-9][A-Za-z0-9@_.:-]{0,99}")
+STATES = {
+    "active": ((0, 3, 4), {"active", "reloading", "inactive", "failed", "activating", "deactivating",
+                           "maintenance", "refreshing", "unknown"}),
+    "enabled": ((0, 1, 4), {"enabled", "enabled-runtime", "linked", "linked-runtime", "alias", "masked",
+                            "masked-runtime", "static", "disabled", "indirect", "generated", "transient",
+                            "bad", "not-found"}),
+}
+PROPERTIES_MAX = 15
+# systemd-run can put the command and all its arguments in Description.
+SHOWN = ("Id", "LoadState", "ActiveState", "SubState", "UnitFileState", "Result", "MainPID", "NRestarts",
+         "ActiveEnterTimestamp", "ExecMainStartTimestamp", "StateChangeTimestamp", "FragmentPath", "DropInPaths",
+         "EnvironmentFiles", "ExecStart")
 SINCE = re.compile(r"\d{4}-\d\d-\d\d( \d\d:\d\d(:\d\d)?)?|-?[1-9][0-9]{0,3} ?(s|sec|min|m|h|hours?|d|days?)( ago)?|"
                    r"today|yesterday|now")
 PRIORITY = re.compile(r"[0-7]|emerg|alert|crit|err|warning|notice|info|debug")
@@ -143,6 +165,116 @@ def status_of(args):
     if len(args) != 1:
         raise Refused("status takes one unit")
     return ["systemctl", "status", "--no-pager", "--lines=50", "--", unit_of(args[0])]
+
+
+def service_unit(value):
+    if value.isdigit():                 # systemctl show takes a number as a job ID
+        raise Refused("give a unit name, not a job number")
+    return unit_of(value)
+
+
+def state_of(op, args):
+    if len(args) != 1:
+        raise Refused(f"{op} takes one unit")
+    return ["systemctl", "is-" + op, "--", service_unit(args[0])]
+
+
+def read_state(op, argv):
+    # For an init.d service, systemctl can write a note to stderr before it gives the state on stdout.
+    codes, words = STATES[op]
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=ENV, timeout=READ_SECONDS)
+    except OSError:
+        print(f"{op} failed: systemctl could not start")
+        return 1
+    word = r.stdout.decode("utf-8", "replace").strip()
+    if r.returncode not in codes or word not in words:
+        print(f"{op} failed: systemctl gave no usable state")
+        return 1
+    if r.stderr:
+        print(r.stderr[-(OUT_MAX - len(word) - 2):].decode("utf-8", "replace").rstrip("\n"))
+    print(word)
+    return 0
+
+
+def show_of(args):
+    if len(args) != 2:
+        raise Refused("show takes one unit and a comma-separated list of properties")
+    unit = service_unit(args[0])
+    if "@." in unit or unit.endswith("@"):
+        raise Refused("show needs a unit instance, such as getty@tty1.service")
+    props = args[1].split(",")
+    if len(props) > PROPERTIES_MAX or len(set(props)) != len(props) or any(
+            not re.fullmatch("[A-Za-z]+", p) or p not in SHOWN for p in props):
+        raise Refused(f"show takes 1 to {PROPERTIES_MAX} different properties from {', '.join(SHOWN)}")
+    return functools.partial(show, unit, props)
+
+
+def program_path(line):
+    """The path field can contain spaces. Never search argv for a path or a second command."""
+    if line.startswith("{"):
+        match = re.match(r"\{ *path=([^;{}]*); *argv\[\]=", line)
+        path = match[1].rstrip(" ") if match else ""
+    else:
+        # A plain command has only its first word for a path. Keep quoted or escaped spaces.
+        words = shlex.shlex(line, posix=True)
+        words.whitespace_split = True
+        words.commenters = ""
+        try:
+            path = next(words, "")
+        except ValueError:
+            return "-"
+    if not path or plain(path, OUT_MAX) != path or path in (".", "..") or ("/" in path and not path.startswith("/")):
+        return "-"
+    return path
+
+
+def environment_file(line):
+    path = re.sub(r" \(ignore_errors=(yes|no)\)$", "", line.removeprefix("-"))
+    if not re.fullmatch(r"/[^=;{}()]+", path) or plain(path, OUT_MAX) != path:
+        return "-"
+    return path
+
+
+def show(unit, props):
+    """Read one property at a time. These facts do not form an atomic snapshot."""
+    end = time.monotonic() + READ_SECONDS
+
+    def value(prop, named=False):
+        argv = ["systemctl", "show", "--no-pager", "--property=" + prop]
+        if not named:
+            argv.append("--value")
+        r = subprocess.run(argv + ["--", unit], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, env=ENV, timeout=end - time.monotonic())
+        if r.returncode or len(r.stdout) > OUT_MAX:
+            raise ValueError()
+        return r.stdout.decode("utf-8", "replace").removesuffix("\n")
+
+    lines = []
+    try:
+        for prop in props:
+            text = value(prop)
+            if prop == "ExecStart":
+                commands = text.split("\n")
+                # An argument can contain a newline and even a full fake command. Only systemctl adds the
+                # property name to each record without --value. If the records differ, keep only the first.
+                if len(commands) > 1 and value(prop, named=True) != "\n".join("ExecStart=" + c for c in commands):
+                    commands = commands[:1]
+                text = " ".join(program_path(c) for c in commands)
+            elif prop == "EnvironmentFiles":
+                text = " ".join(environment_file(s) for s in text.split("\n"))
+            else:
+                text = plain(text, OUT_MAX)
+            lines.append(f"{prop}={text}\n")
+        out = "".join(lines)
+        if len(out.encode()) > OUT_MAX:
+            raise ValueError()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print("show failed: no usable answer from systemctl")
+        return 1
+    sys.stdout.write(out)
+    return 0
 
 
 def du_of(args):
@@ -351,6 +483,7 @@ def alert_line(a):
 
 
 import http.client
+import urllib.parse
 import urllib.request
 
 
@@ -428,12 +561,145 @@ def alerts(args):
     return "\n".join(lines) or "no alert"
 
 
+def tripwire_of(args):
+    """The door checks the form. Only the host that runs it has the list and the local Prometheus."""
+    host = epoch = at = None
+    if args[:1] == ["now"] and len(args) in (1, 2):
+        if len(args) == 2:
+            at = args[1]
+    elif args[:1] == ["boot"] and len(args) in (3, 4):
+        host, epoch = args[1:3]
+        if not re.fullmatch("[a-z0-9][a-z0-9-]{0,62}", host):
+            raise Refused("tripwire boot needs a plain host name")
+        if len(args) == 4:
+            at = args[3]
+    else:
+        raise Refused("use tripwire now [<time>] or tripwire boot <host> <epoch> [<time>]")
+    if any(t is not None and not re.fullmatch("[0-9]{9,10}", t) for t in (epoch, at)):
+        raise Refused("tripwire takes 9 or 10 ASCII digits for each time in seconds")
+    return functools.partial(tripwire, host, epoch, at)
+
+
+def tripwire_host(host):
+    """Check the directory and file by their open descriptors. A FIFO must not make the login wait."""
+    def safe(info):
+        return info.st_uid == LIST_OWNER and not info.st_mode & 0o022
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    try:
+        with contextlib.ExitStack() as stack:
+            folder = os.open(ROOT + "/etc/ops-root", flags | os.O_DIRECTORY)
+            stack.callback(os.close, folder)
+            if not safe(os.fstat(folder)):
+                return False
+            fd = os.open("tripwire-hosts", flags | os.O_NONBLOCK, dir_fd=folder)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not safe(info):
+                return False
+            name = host.encode("ascii")
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                return any(line.removesuffix(b"\n") == name for line in f)
+    except OSError:
+        return False
+
+
+def boot_queries(host, epoch):
+    selector = f'{{host="{host}"}}'
+    return (
+        ("boot_time", f'last_over_time(node_boot_time_seconds{{job="node",host="{host}"}}[30m])'),
+        ("appexec", f"last_over_time(fleet_appexec_starts_total{selector}[30m])"),
+        ("touches", f"last_over_time(fleet_tripwire_touches_total{selector}[30m])"),
+        ("last_touch", f"last_over_time(fleet_tripwire_last_touch_timestamp_seconds{selector}[30m])"),
+        ("egress_new", f"last_over_time(fleet_egress_new{selector}[30m])"),
+        ("egress_new_count", f"last_over_time(fleet_egress_new_count{selector}[30m])"),
+        ("touches_at", f"last_over_time(fleet_tripwire_touches_total{selector}[30m] @ {epoch})"),
+        ("appexec_at", f"last_over_time(fleet_appexec_starts_total{selector}[20m] @ {epoch})"),
+    )
+
+
+def tripwire_answer(query, at, timeout):
+    """One direct GET. HTTPConnection uses no proxy and follows no redirects."""
+    url = urllib.parse.urlsplit(TRIPWIRE_URL)
+    params = {"query": query}
+    if at is not None:
+        params["time"] = at
+    with contextlib.closing(http.client.HTTPConnection(url.hostname, url.port, timeout=timeout)) as conn:
+        conn.request("GET", url.path + "?" + urllib.parse.urlencode(params))
+        with conn.getresponse() as r:
+            if r.status != 200 or (r.length is not None and r.length > OUT_MAX):
+                raise ValueError()
+            data = bytearray()
+            while len(data) < OUT_MAX:
+                part = r.read1(min(65536, OUT_MAX - len(data)))
+                if not part:
+                    break
+                data.extend(part)
+            # Reject a short body or a full buffer with no proof that the answer ended there.
+            if r.length or (len(data) == OUT_MAX and r.length is None):
+                raise ValueError()
+            return data
+
+
+def tripwire(host, epoch, at):
+    """Print one compact JSON object for now. Each boot line starts with the query name and a tab."""
+    def late(signum, frame):
+        raise Slow()
+
+    end = time.monotonic() + TRIPWIRE_WAIT
+    queries = boot_queries(host, epoch) if host else (("now", TRIPWIRE_NOW),)
+    name, wait = queries[0][0], TRIPWIRE_WAIT
+    before = signal.signal(signal.SIGALRM, late)
+    try:
+        if host:
+            signal.setitimer(signal.ITIMER_REAL, TRIPWIRE_WAIT)
+            if not tripwire_host(host):
+                raise Refused("tripwire boot needs a host in the root-owned /etc/ops-root/tripwire-hosts list")
+        for name, query in queries:
+            start = time.monotonic()
+            wait = min(TRIPWIRE_PER_QUERY, end - start)
+            if wait <= 0:
+                raise Slow()
+            # The socket timeout alone allows a slow stream to keep a query alive indefinitely.
+            signal.setitimer(signal.ITIMER_REAL, wait)
+            try:
+                obj = json.loads(tripwire_answer(query, at, wait))
+                if not isinstance(obj, dict):
+                    raise ValueError()
+                line = json.dumps(obj, allow_nan=False, separators=(",", ":"))
+            except (ValueError, RecursionError):
+                print(f"{name} failed: no usable answer from the local Prometheus")
+                return 1
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            if time.monotonic() >= start + wait:
+                raise Slow()
+            print(f"{name}\t{line}" if host else line, flush=True)
+        return 0
+    except (Slow, TimeoutError):
+        if time.monotonic() >= end or wait < TRIPWIRE_PER_QUERY:
+            print(f"{name} failed: no answer within {TRIPWIRE_WAIT} s for the whole read")
+        else:
+            print(f"{name} failed: no answer within {TRIPWIRE_PER_QUERY} s for this query")
+        return 1
+    except (OSError, OverflowError, http.client.HTTPException):
+        print(f"{name} failed: no usable answer from the local Prometheus")
+        return 1
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+
+
 READS = {
     "journal": {"check": read_journal, "help": "journalctl: unit= lines= since= until= priority= grep=<pattern> "
                                                "(PCRE2 on the shown text, newest matches first)"},
     "log": {"text": log_file, "check": lambda a: check_log(a), "help": "the last lines of a file under /var/log: "
                                                                         "<path> [lines]"},
     "status": {"check": lambda a: status_of(a), "help": "systemctl status <unit>"},
+    "active": {"check": lambda a: state_of("active", a), "help": "systemctl is-active <unit>"},
+    "enabled": {"check": lambda a: state_of("enabled", a), "help": "systemctl is-enabled <unit>"},
+    "show": {"check": show_of, "help": "show <unit> <Prop1,Prop2,...> reads facts one by one"},
+    "blame": {"argv": ["systemd-analyze", "blame", "--no-pager"], "help": "time each unit took to start"},
     "units": {"argv": ["systemctl", "list-units", "--no-pager", "--all"], "help": "systemctl list-units"},
     "timers": {"argv": ["systemctl", "list-timers", "--no-pager", "--all"], "help": "systemctl list-timers"},
     "failed": {"argv": ["systemctl", "list-units", "--no-pager", "--failed"], "help": "the failed units"},
@@ -448,6 +714,7 @@ READS = {
     "lsblk": {"argv": ["lsblk"], "help": "lsblk"},
     "findmnt": {"argv": ["findmnt"], "help": "findmnt"},
     "swap": {"argv": ["swapon", "--show"], "help": "swapon --show"},
+    "tripwire": {"check": tripwire_of, "help": "tripwire now [<time>] or tripwire boot <host> <epoch> [<time>]"},
     "alerts": {"text": alerts, "check": lambda a: none_given(a, "alerts"),
                "help": "the local Alertmanager's alerts, a line each: name, severity, state, fingerprint, start, "
                        "summary, then each other label as name=value, with a tab between them"},
@@ -482,13 +749,15 @@ def answer(req, stdin):
         argv = check_read(op, args)
         if callable(argv):
             return argv()
+        if op in STATES:
+            return read_state(op, argv)
         if argv is None:
             print(READS[op]["text"](args)[-OUT_MAX:])
             return 0
         r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            env=ENV, timeout=READ_SECONDS)
         sys.stdout.write(r.stdout[-OUT_MAX:].decode("utf-8", "replace"))
-        return 0 if r.returncode in (0, 3) else 1          # status 3: a unit that is not active is still a read
+        return 0 if r.returncode == 0 or (op != "blame" and r.returncode == 3) else 1
     # every other form is ops-root's, through the one sudoers line (a Fix host only)
     encoded = base64.b64encode(json.dumps(req).encode()).decode()
     r = subprocess.run(["sudo", "-n", OPS_ROOT, encoded], stdin=stdin, env=ENV)

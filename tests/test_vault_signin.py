@@ -2,18 +2,22 @@
 agent's Chrome over DevTools, only where that Chrome is the agent's own, and records what the sign-in left there; the
 hub keeps that record with the agent's use of the login and has the agent's helper clear it when that use ends. The
 DevTools side is a scripted stand-in here; the live checks on a throwaway server ran the real Chrome."""
+import base64
 import builtins
 import contextlib
 import errno
+import gc
 import json
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import tracemalloc
 import types
 import unittest
 from unittest.mock import patch
@@ -51,7 +55,7 @@ def unreadable_at_mode_0(module, path):
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (BrokerFill, HelperSide, SigninRecords, MacVaultNumber, LocatorBoundary):
+    for cls in (BrokerFill, CdpDrain, HelperSide, SigninRecords, MacVaultNumber, LocatorBoundary):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -1417,6 +1421,553 @@ class BrokerFill(unittest.TestCase):
         self.addCleanup(vault.SIGNING.discard, os.getuid())
         with self.assertRaisesRegex(vault.Refused, "runs already"):
             vault.signin(conf, 6, os.getuid())
+
+
+def frame(payload, fin=True, opcode=1, claim=None):
+    """One WebSocket frame as Chrome sends it (no mask) with `payload`; `claim` is the length that its head says, for
+    a frame whose bytes never come."""
+    size = len(payload) if claim is None else claim
+    length = bytes([size]) if size < 126 else bytes([126]) + size.to_bytes(2, "big") if size < 65536 else \
+        bytes([127]) + size.to_bytes(8, "big")
+    return bytes([(0x80 if fin else 0) | opcode]) + length + payload
+
+
+class Wire:
+    """The broker's end of a DevTools connection: `data` comes in parts of at most 64 KiB; `sent` and `closed` keep
+    what the broker did."""
+    def __init__(self, data):
+        self.data, self.sent, self.closed = memoryview(bytes(data)), [], False
+
+    def settimeout(self, _):
+        pass
+
+    def recv(self, size):
+        part = bytes(self.data[:min(size, 1 << 16)])
+        self.data = self.data[len(part):]
+        return part
+
+    def sendall(self, data):
+        self.sent.append(bytes(data))
+
+    def close(self):
+        self.closed = True
+
+
+def wire_client(data, cls=vault.SigninCdp):
+    """A connected `cls` on a Wire of `data`, made as its constructor makes it."""
+    c = cls.__new__(cls)
+    c.sock, c.rest, c.timeout, c.limit, c.last, c.events, c.kept, c.size, c.world_ids, c.port, c.browser, c.broken = \
+        Wire(data), b"", 5.0, None, 0, [], 0, 0, {}, 9300, "B1", False
+    return c
+
+
+class CdpDrain(unittest.TestCase):
+    """S2 of the plan linux-browser-100x (Wave 0: a page of 24,000 elements gave a 62.6 MiB answer to
+    Accessibility.getFullAXTree) + Door D230-26 `keep()` fix: a DevTools message above 8 MiB is read past across its
+    frames, with no byte of it kept beyond its head/tail metadata, up to 128 MiB; its call alone is refused, and the
+    connection goes on. A refused final hub `signin_keep` fails closed with the hub's refusal."""
+
+    BIG = 9 << 20
+
+    def answer(self, ident, size=BIG):
+        return b'{"id":%d,"result":{"data":"' % ident + b"a" * size + b'"}}'
+
+    def test_an_answer_above_8_mib_refuses_its_call_alone_and_the_connection_goes_on(self):
+        big = self.answer(1)
+        for wire in (frame(big),                                                        # one frame
+                     frame(big[:5 << 20], fin=False) + frame(big[5 << 20:], opcode=0),    # below 8 MiB, then above
+                     frame(big[:40], fin=False) + frame(b"", fin=False, opcode=0) +       # its "id" in the first 64
+                     frame(big[40:], opcode=0)):
+            c = wire_client(wire + frame(b'{"id":2,"result":{"ok":true}}'))
+            with self.assertRaises(vault.CdpTooLarge) as caught:
+                c.call("Accessibility.getFullAXTree")
+            self.assertEqual((caught.exception.ident, caught.exception.matched, caught.exception.over),
+                             (1, True, False))
+            self.assertEqual(c.call("Page.enable"), {"ok": True})
+            self.assertFalse(c.sock.closed)
+
+    def test_no_byte_of_a_large_message_is_kept_beyond_head_and_tail_metadata(self):
+        """A message above 8 MiB reads at most 128 bytes of head and 256 bytes of tail metadata, never buffering
+        payload; trailing sessionId in the footer matches, while an event carrying an `id` inside `params` never does."""
+        c, taken = wire_client(frame(self.answer(3)) + frame(b'{"id":4}')), []
+        take = c.take
+        c.take = lambda n, end: taken.append(n) or take(n, end)
+        with self.assertRaises(vault.CdpTooLarge) as caught:
+            c.message(vault.time.monotonic() + 5)
+        self.assertEqual(caught.exception.ident, 3)
+        self.assertLessEqual(max(taken), 128)
+        self.assertEqual(c.message(vault.time.monotonic() + 5), {"id": 4})
+        self.assertEqual((vault.SigninCdp.MOST, vault.SigninCdp.DRAIN), (1 << 23, 1 << 27))
+        # Trailing sessionId in footer matches the session-scoped pending call cleanly
+        trailing = b'{"id":1,"result":{"data":"' + b"a" * self.BIG + b'"},"sessionId":"S1"}'
+        up_s = wire_client(frame(trailing) + frame(b'{"id":2,"sessionId":"S1","result":{"ok":true}}'),
+                           vault.BrowserUpstream)
+        with self.assertRaises(vault.CdpTooLarge) as caught_s:
+            up_s.call("Accessibility.getFullAXTree", session="S1")
+        self.assertEqual((caught_s.exception.ident, caught_s.exception.session, caught_s.exception.matched),
+                         (1, "S1", True))
+        self.assertEqual(up_s.call("Page.enable", session="S1"), {"ok": True})
+        # An event containing an "id" inside "params" never falsely extracts ident=1
+        ev_with_id = b'{"method":"Network.dataReceived","params":{"id":1,"data":"' + b"a" * self.BIG + b'"}}'
+        up_ev = wire_client(frame(ev_with_id), vault.BrowserUpstream)
+        with self.assertRaises(vault.CdpTooLarge) as caught_ev:
+            up_ev.call("Page.enable")
+        self.assertEqual((caught_ev.exception.ident, caught_ev.exception.matched), (None, False))
+        # A truncated "id" at the 128-byte head boundary fails closed (never extracts a digit prefix)
+        trunc_head = b'{"sessionId":"' + b"a" * 105 + b'","id":123456,"result":{"data":"' + b"x" * self.BIG + b'"}}'
+        self.assertEqual(vault.cdp_large_meta(trunc_head[:128], trunc_head[-256:]), (None, "a" * 105))
+
+    def test_an_event_above_8_mib_is_dropped_in_a_sign_in_and_ends_the_agents_call(self):
+        event = b'{"method":"Network.dataReceived","params":{"x":"' + b"a" * self.BIG + b'"}}'
+        wire = frame(event) + frame(b'{"id":1,"result":{"ok":true}}')
+        self.assertEqual(wire_client(wire).call("Page.enable"), {"ok": True})
+        late = frame(self.answer(7, 1 << 23)) + frame(b'{"id":1,"result":{"ok":true}}')     # an old call's answer
+        self.assertEqual(wire_client(late).call("Page.enable"), {"ok": True})
+        for data in (wire, late):          # the agent's own client could not tell what it missed
+            up = wire_client(data, vault.BrowserUpstream)
+            with self.assertRaises(vault.CdpTooLarge) as caught:
+                up.call("Page.enable")
+            self.assertFalse(caught.exception.matched)
+
+    def test_a_message_above_128_mib_closes_the_connection_unread(self):
+        for wire in (frame(b"", claim=(1 << 27) + 1),
+                     frame(self.answer(1), fin=False) + frame(b"", opcode=0, claim=(1 << 27) - self.BIG)):
+            c = wire_client(wire + frame(b'{"id":1,"result":{}}'))
+            with self.assertRaises(vault.CdpTooLarge) as caught:
+                c.call("Accessibility.getFullAXTree")
+            self.assertEqual((caught.exception.over, caught.exception.matched, c.sock.closed, c.broken, c.rest),
+                             (True, False, True, True, b""))
+            with self.assertRaises(vault.Refused):
+                c.message(vault.time.monotonic() + 5)
+        with patch.object(vault.SigninCdp, "DRAIN", 1 << 24):      # up to and including exact DRAIN, connection goes on
+            exact = self.answer(1, (1 << 24) - 29)
+            self.assertEqual(len(exact), 1 << 24)
+            for wire in (frame(exact),                                                   # single frame at exact DRAIN
+                         frame(exact[:5 << 20], fin=False) + frame(exact[5 << 20:], opcode=0)):  # fragmented exact DRAIN
+                c = wire_client(wire + frame(b'{"id":2,"result":{}}'))
+                with self.assertRaises(vault.CdpTooLarge) as caught:
+                    c.call("Accessibility.getFullAXTree")
+                self.assertEqual((caught.exception.over, caught.exception.matched, c.broken, c.sock.closed),
+                                 (False, True, False, False))
+                self.assertEqual(c.call("Page.enable"), {})
+            # DRAIN + 1 closes unread
+            over = wire_client(frame(b"", claim=(1 << 24) + 1))
+            with self.assertRaises(vault.CdpTooLarge) as caught_over:
+                over.call("Accessibility.getFullAXTree")
+            self.assertEqual((caught_over.exception.over, over.broken, over.sock.closed), (True, True, True))
+
+    def test_fragmented_large_message_releases_fragment_bytes_and_metadata_holds_no_traceback(self):
+        """R10 P1-1 & Door D230-30 break-first test: after a fragmented message crosses MOST (or DRAIN), neither `up`
+        nor any frame in the raised `CdpTooLarge` traceback retains the earlier <=8 MiB fragment bytes (verified via
+        both `tracemalloc` and `gc`/frame-local inspection), and `_last_too_large` holds a fresh unraised `CdpTooLarge`
+        copy with no `__traceback__` or `__context__`."""
+        class StreamWire:
+            """Streams `(bytes_block, count)` chunks on demand without holding a multi-MiB buffer itself."""
+            def __init__(self, segments):
+                self.segments = list(segments)
+                self.cur, self.rem, self.sent, self.closed = b"", 0, [], False
+
+            def settimeout(self, _):
+                pass
+
+            def recv(self, size):
+                while not self.cur and self.segments:
+                    blk, cnt = self.segments[0]
+                    if cnt <= 1:
+                        self.segments.pop(0)
+                    else:
+                        self.segments[0] = (blk, cnt - 1)
+                    self.cur = blk
+                if not self.cur:
+                    return b""
+                n = min(size, 1 << 16, len(self.cur))
+                part, self.cur = self.cur[:n], self.cur[n:]
+                return part
+
+            def sendall(self, data):
+                self.sent.append(bytes(data))
+
+            def close(self):
+                self.closed = True
+
+        def make_stream(segments):
+            c = vault.BrowserUpstream.__new__(vault.BrowserUpstream)
+            c.sock, c.rest, c.timeout, c.limit, c.last, c.events, c.kept, c.size, c.world_ids, c.port, c.browser, \
+                c.broken = StreamWire(segments), b"", 5.0, None, 0, [], 0, 0, {}, 9300, "B1", False
+            return c
+
+        def frame_head(size, fin=True, opcode=1):
+            length = bytes([size]) if size < 126 else bytes([126]) + size.to_bytes(2, "big") if size < 65536 else \
+                bytes([127]) + size.to_bytes(8, "big")
+            return bytes([(0x80 if fin else 0) | opcode]) + length
+
+        def retained_large_in_traceback(exc, threshold=0):
+            found, names, tb = 0, [], exc.__traceback__
+            while tb is not None:
+                code = tb.tb_frame.f_code
+                if os.path.basename(code.co_filename) == "vault.py":
+                    names.append(code.co_name)
+                    for val in tb.tb_frame.f_locals.values():
+                        if isinstance(val, (bytes, bytearray, memoryview)) and len(val) > threshold:
+                            found += 1
+                tb = tb.tb_next
+            self.assertIn("message", names)
+            self.assertGreaterEqual(len(names), 2)
+            return found
+
+        def retained_in_upstream(obj, threshold=256):
+            seen, queue, bad_types, large_bufs = set(), [obj], 0, 0
+            while queue:
+                cur = queue.pop()
+                cid = id(cur)
+                if cid in seen or isinstance(cur, (type, types.ModuleType, types.FunctionType, types.CodeType)):
+                    continue
+                seen.add(cid)
+                if isinstance(cur, (types.TracebackType, types.FrameType)):
+                    bad_types += 1
+                elif isinstance(cur, BaseException):
+                    if cur.__traceback__ is not None or cur.__context__ is not None or cur.__cause__ is not None:
+                        bad_types += 1
+                    queue.extend(gc.get_referents(cur))
+                elif isinstance(cur, (bytes, bytearray, memoryview)) and len(cur) > threshold:
+                    large_bufs += 1
+                else:
+                    queue.extend(gc.get_referents(cur))
+            return bad_types, large_bufs
+
+        # Case A: 5 MiB first fragment + 4 MiB continuation crossing MOST (<= DRAIN) with trailing sessionId
+        blk = b"Q" * 4096
+        prefix = b'{"id":1,"result":{"data":"'
+        suffix = b'"},"sessionId":"S1"}'
+        frag1_size = len(prefix) + 4096 * 1280              # ~5 MiB
+        frag2_size = 4096 * 1024 + len(suffix)              # ~4 MiB
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        try:
+            up = make_stream([
+                (frame_head(frag1_size, fin=False, opcode=1) + prefix, 1), (blk, 1280),
+                (frame_head(frag2_size, fin=True, opcode=0), 1), (blk, 1024), (suffix, 1),
+                (frame(b'{"id":2,"sessionId":"S1","result":{"ok":true}}'), 1),
+            ])
+            gc.collect()
+            base_cur, _ = tracemalloc.get_traced_memory()
+            exc = None
+            try:
+                up.call("Accessibility.getFullAXTree", session="S1")
+            except vault.CdpTooLarge as e:
+                exc = e
+            self.assertIsNotNone(exc)
+            self.assertEqual((exc.ident, exc.session, exc.matched, exc.over), (1, "S1", True, False))
+            saved = up._last_too_large
+            self.assertIsInstance(saved, vault.CdpTooLarge)
+            self.assertIsNot(saved, exc)
+            self.assertEqual((saved.ident, saved.over, saved.session, saved.matched), (1, False, "S1", True))
+            self.assertIsNone(saved.__traceback__)
+            self.assertIsNone(saved.__context__)
+            self.assertIsNone(saved.__cause__)
+            gc.collect()
+            after_cur, _ = tracemalloc.get_traced_memory()
+            self.assertLess(after_cur - base_cur, 1 << 20)  # far below the 5 MiB first fragment even while exc lives
+            self.assertEqual(retained_large_in_traceback(exc), 0)
+            self.assertEqual(retained_in_upstream(up), (0, 0))
+            exc = None
+            gc.collect()
+            idle_cur, _ = tracemalloc.get_traced_memory()
+            self.assertLess(idle_cur - base_cur, 1 << 20)
+            self.assertEqual(up.call("Page.enable", session="S1"), {"ok": True})
+            self.assertIsNone(up._last_too_large)
+
+            # Case B: 5 MiB first fragment + continuation claiming 125 MiB (> DRAIN): body released before raising
+            up_over = make_stream([
+                (frame_head(frag1_size, fin=False, opcode=1) + prefix, 1), (blk, 1280),
+                (frame_head(125 << 20, fin=True, opcode=0), 1),
+            ])
+            gc.collect()
+            base_over, _ = tracemalloc.get_traced_memory()
+            exc_over = None
+            try:
+                up_over.call("Accessibility.getFullAXTree", session="S1")
+            except vault.CdpTooLarge as e:
+                exc_over = e
+            self.assertIsNotNone(exc_over)
+            self.assertEqual((exc_over.over, up_over.broken, up_over.sock.closed), (True, True, True))
+            saved_over = up_over._last_too_large
+            self.assertIsInstance(saved_over, vault.CdpTooLarge)
+            self.assertIsNot(saved_over, exc_over)
+            self.assertEqual((saved_over.ident, saved_over.over, saved_over.session, saved_over.matched),
+                             (None, True, None, False))
+            self.assertIsNone(saved_over.__traceback__)
+            self.assertIsNone(saved_over.__context__)
+            gc.collect()
+            after_over, _ = tracemalloc.get_traced_memory()
+            self.assertLess(after_over - base_over, 1 << 20)
+            self.assertEqual(retained_large_in_traceback(exc_over), 0)
+            self.assertEqual(retained_in_upstream(up_over), (0, 0))
+            exc_over = None
+
+            # Case C: browser_command clears up._last_too_large after translating CDP_MESSAGE_TOO_LARGE
+            up_cmd = make_stream([
+                (frame_head(frag1_size, fin=False, opcode=1) + prefix, 1), (blk, 1280),
+                (frame_head(4096 * 1024 + 3, fin=True, opcode=0), 1), (blk, 1024), (b'"}}', 1),
+            ])
+            ch = vault.BrowserChannel(up_cmd, {}, "fleet-beta", 8001)
+            self.assertEqual(vault.browser_command(ch, {"id": 4, "method": "Browser.getVersion"}),
+                             {"id": 4, "error": {"code": -32000, "message": "CDP_MESSAGE_TOO_LARGE"}})
+            self.assertIsNone(up_cmd._last_too_large)
+            gc.collect()
+            self.assertEqual(retained_in_upstream(up_cmd), (0, 0))
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+
+    def test_invalid_frames_close_the_connection_and_interleaved_ping_succeeds_during_large_drain(self):
+        """R10B P2-1/2/3 & Door D230-28 break-first test: invalid RFC 6455 frames fail closed and mark the connection
+        broken, while interleaved ping/pong control frames during a fragmented >8 MiB drain succeed cleanly."""
+        bad_frames = (
+            ("rsv1", b"\xc1\x02{}"),
+            ("server-masked", b"\x81\x82\x01\x02\x03\x04\x00\x00"),
+            ("reserved-opcode", b"\x83\x02{}"),
+            ("fragmented-control", b"\x09\x00"),
+            ("oversized-control", b"\x89\x7e\x00\x7e" + b"p" * 126),
+            ("non-minimal-16", b"\x81\x7e\x00\x7d" + b"x" * 125),
+            ("non-minimal-64", b"\x81\x7f" + (65535).to_bytes(8, "big")),
+            ("msb-64", b"\x81\x7f" + (1 << 63).to_bytes(8, "big")),
+            ("unexpected-cont", b"\x80\x02{}"),
+            ("new-data-mid-msg", frame(b"{", fin=False, opcode=1) + frame(b"{}", fin=True, opcode=1)),
+            ("new-data-mid-large", frame(self.answer(1)[:9 << 20], fin=False, opcode=1) + frame(b"{}", fin=True, opcode=1)),
+        )
+        for label, raw in bad_frames:
+            c = wire_client(raw)
+            with self.assertRaisesRegex(vault.Refused, "invalid DevTools frame|unexpected DevTools frame", msg=label):
+                c.message(vault.time.monotonic() + 5)
+            self.assertEqual((c.broken, c.sock.closed), (True, True), label)
+
+        # Interleaved ping and pong inside a fragmented >8 MiB response (both before and after crossing MOST)
+        big = self.answer(1)
+        for split in (5 << 20, 9 << 20):
+            wire = (frame(big[:split], fin=False, opcode=1) +
+                    frame(b"hi", fin=True, opcode=9) +
+                    frame(b"", fin=True, opcode=10) +
+                    frame(big[split:], fin=True, opcode=0) +
+                    frame(b'{"id":2,"result":{"ok":true}}'))
+            c = wire_client(wire)
+            with self.assertRaises(vault.CdpTooLarge) as caught:
+                c.call("Accessibility.getFullAXTree")
+            self.assertEqual((caught.exception.ident, caught.exception.matched, caught.exception.over),
+                             (1, True, False), split)
+            # Verify a masked pong (0x8A, len 2 | 0x80) carrying "hi" was sent
+            pongs = [s for s in c.sock.sent if s[:2] == b"\x8a\x82"]
+            self.assertEqual(len(pongs), 1, split)
+            self.assertEqual(bytes(vault.websocket_mask(pongs[0][6:], pongs[0][2:6])), b"hi", split)
+            self.assertEqual(c.call("Page.enable"), {"ok": True}, split)
+            self.assertEqual((c.broken, c.sock.closed), (False, False), split)
+
+        # Interleaved close inside a fragmented >8 MiB drain (both before and after crossing MOST) closes cleanly
+        for split in (5 << 20, 9 << 20):
+            close_mid = frame(big[:split], fin=False, opcode=1) + frame(b"", fin=True, opcode=8)
+            c2 = wire_client(close_mid)
+            with self.assertRaisesRegex(vault.Refused, "ended the DevTools connection"):
+                c2.message(vault.time.monotonic() + 5)
+            self.assertEqual((c2.broken, c2.sock.closed), (True, True), split)
+
+    def test_the_agents_client_gets_too_large_with_its_own_id_and_session(self):
+        class Channel:
+            def __init__(self, error):
+                self.error = error
+
+            def command(self, msg):
+                raise self.error
+        matched = vault.CdpTooLarge(1)
+        matched.matched = True
+        for msg in ({"id": 9, "sessionId": "S9", "method": "DOM.getDocument"}, {"id": 9, "method": "Browser.x"}):
+            reply = vault.browser_command(Channel(matched), msg)
+            self.assertEqual(reply, dict({"id": 9, "error": {"code": -32000, "message": "CDP_MESSAGE_TOO_LARGE"}},
+                                         **({"sessionId": "S9"} if "sessionId" in msg else {})))
+        refused = Channel(vault.Refused("https://shop.example/secret"))      # its words name nothing of the page
+        reply = vault.browser_command(refused, {"id": 3, "sessionId": "S"})
+        self.assertEqual(reply, {"id": 3, "sessionId": "S", "error": {"code": -32000, "message": "CDP_COMMAND_FAILED"}})
+        for error in (vault.CdpTooLarge(None), vault.CdpTooLarge(over=True)):
+            with self.assertRaises(vault.CdpTooLarge):
+                vault.browser_command(Channel(error), {"id": 9})
+        # the real channel gives the oversized answer to its own call through
+        up = wire_client(frame(self.answer(1)), vault.BrowserUpstream)
+        channel = vault.BrowserChannel(up, {}, "fleet-beta", 8001)
+        self.assertEqual(vault.browser_command(channel, {"id": 4, "method": "Browser.getVersion"}),
+                         {"id": 4, "error": {"code": -32000, "message": "CDP_MESSAGE_TOO_LARGE"}})
+        # a sessionId mismatch on an oversized reply does NOT falsely match the pending call
+        wrong_sess = b'{"id":1,"sessionId":"OTHER","result":{"data":"' + b"a" * self.BIG + b'"}}'
+        up2 = wire_client(frame(wrong_sess), vault.BrowserUpstream)
+        with self.assertRaises(vault.CdpTooLarge) as caught:
+            up2.call("Accessibility.getFullAXTree", session="MINE")
+        self.assertFalse(caught.exception.matched)
+        # a mid-frame EOF marks the upstream broken and browser_command re-raises (never hides desync)
+        partial = wire_client(frame(self.answer(1), claim=self.BIG + 1000)[:500], vault.BrowserUpstream)
+        ch_broken = vault.BrowserChannel(partial, {}, "fleet-beta", 8001)
+        with self.assertRaises(vault.Refused):
+            vault.browser_command(ch_broken, {"id": 5, "method": "Browser.getVersion"})
+        self.assertTrue(partial.broken)
+        self.assertTrue(partial.sock.closed)
+        # BrowserUpstream raises CdpTooLarge(over=True) and closes socket; main's byte-identical signin_run catches
+        # Refused and returns None while leaving the upstream broken and closed
+        up_over = wire_client(frame(b"", claim=(1 << 27) + 1), vault.BrowserUpstream)
+        with self.assertRaises(vault.CdpTooLarge) as over_err:
+            up_over.call("Page.getFrameTree")
+        self.assertTrue(over_err.exception.over)
+        self.assertTrue(up_over.broken)
+        self.assertTrue(up_over.sock.closed)
+        up_over2 = wire_client(frame(b"", claim=(1 << 27) + 1), vault.BrowserUpstream)
+        self.assertIsNone(vault.signin_run(up_over2, "S1", "1"))
+        self.assertTrue(up_over2.broken)
+        self.assertTrue(up_over2.sock.closed)
+        # Fleet.visibility propagates CdpTooLarge (unmatched -> raises for 1009 close; matched -> CDP_MESSAGE_TOO_LARGE)
+        # and broken upstream (never masks either as {'visible': False})
+        with tempfile.TemporaryDirectory() as td_vis:
+            conf_vis = {"agent": "beta", "socket": os.path.join(td_vis, "v.sock")}
+            targets_reply = frame(json.dumps({
+                "id": 1,
+                "result": {"targetInfos": [{"targetId": "T1", "type": "page", "url": ORIGIN + "/app"}]},
+            }).encode())
+            big_event = targets_reply + frame(
+                b'{"method":"Network.dataReceived","params":{"x":"' + b"a" * self.BIG + b'"}}')
+            big_reply = targets_reply + frame(
+                b'{"id":2,"sessionId":"S1","result":{"data":"' + b"a" * self.BIG + b'"}}')
+            broken_eof = targets_reply + frame(self.answer(2), claim=self.BIG + 1000)[:200]
+            for kind, wire_data in (("event", big_event), ("reply", big_reply), ("broken", broken_eof)):
+                up_vis = wire_client(wire_data, vault.BrowserUpstream)
+                ch_vis = vault.BrowserChannel(up_vis, conf_vis, "fleet-beta", 9001)
+                ch_vis.targets["T1"] = {"targetId": "T1", "type": "page", "url": ORIGIN + "/app"}
+                ch_vis.sessions["S1"] = "T1"
+                msg_vis = {"id": 9, "method": "Fleet.visibility", "sessionId": "S1", "params": {}}
+                if kind == "event":
+                    with self.assertRaises(vault.CdpTooLarge):
+                        vault.browser_command(ch_vis, msg_vis)
+                elif kind == "reply":
+                    rep_vis = vault.browser_command(ch_vis, msg_vis)
+                    self.assertEqual(rep_vis["error"]["message"], "CDP_MESSAGE_TOO_LARGE")
+                else:
+                    with self.assertRaises(vault.Refused):
+                        vault.browser_command(ch_vis, msg_vis)
+
+    def test_a_large_message_that_answers_no_command_ends_the_clients_connection_with_its_close(self):
+        """An event above 8 MiB that the proxy reads while no command waits: the client's connection ends with the
+        close of a message too big (1009), so the client sees why."""
+        agent, broker = socket.socketpair()
+        upstream, chrome = socket.socketpair()
+        self.addCleanup(lambda: [s.close() for s in (agent, broker, upstream, chrome)])
+        chrome.sendall(b"x")                    # the upstream connection has bytes to read
+
+        class Up:
+            def __init__(self, port, owner, timeout=12):
+                self.sock, self.rest, self.browser, self.events, self.kept = upstream, b"", "B1", [], 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def message(self, end):
+                raise vault.CdpTooLarge(None)
+        proxies = vault.BrowserProxies.__new__(vault.BrowserProxies)
+        proxies.lock, proxies.connections = threading.Lock(), {"fleet-beta": {}}
+        proxies.context = lambda up, user, conf: None
+        key = base64.b64encode(os.urandom(16)).decode()
+        agent.sendall(f"GET /devtools/browser/B1 HTTP/1.1\r\nHost: 127.0.0.1:9222\r\nUpgrade: websocket\r\n"
+                      f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+        with patch.object(vault, "browser_pair", lambda uid: ("fleet-beta", 8002)), \
+                patch.object(vault, "browser_ports", lambda user: (9312, 5911)), \
+                patch.object(vault, "takeover_active", lambda *a: False), patch.object(vault, "BrowserUpstream", Up):
+            proxies.serve_client({}, "fleet-beta", os.getuid(), broker)
+        agent.settimeout(2)
+        said = b""
+        while not said.endswith(b"\x88\x02\x03\xf1"):
+            part = agent.recv(1 << 16)
+            if not part:
+                break
+            said += part
+        head, _, frames = said.partition(b"\r\n\r\n")
+        self.assertEqual((head.split(b"\r\n")[0], frames), (b"HTTP/1.1 101 Switching Protocols", b"\x88\x02\x03\xf1"))
+
+    def test_refused_final_hub_save_refuses_signin_after_local_record_and_wipe(self):
+        """Door D230-26 break-first test for the `keep()` fix with main's byte-identical `signin_page`:
+        when the final post-fill hub `signin_keep` refuses:
+        (1) `browser_records` is written FIRST locally (holding post-fill origins/scopes);
+        (2) main's wipe (`SIGNIN_EMPTY`) already ran before `keep()` when `state != "none"`;
+        (3) `with cdp:` closes the vault's DevTools connection before `SIGNING` is cleared;
+        (4) `signin()` raises the hub's `Refused` instead of returning a false success."""
+        uid = os.getuid()
+        for check_state in ("form", "none"):
+            runtime = tempfile.TemporaryDirectory()
+            self.addCleanup(runtime.cleanup)
+            os.makedirs(os.path.join(runtime.name, "signed"), mode=0o700)
+            conf = {"agent": "beta", "socket": os.path.join(runtime.name, "vault.sock")}
+            events = []
+            keep_n = [0]
+            waves = [[{"method": "Page.frameNavigated", "sessionId": "S1",
+                       "params": {"frame": {"id": "F1", "url": "https://sso.example/done"}}}]]
+            cookies = ([], [{"name": "sid", "domain": ".sso.example", "path": "/", "value": "v", "httpOnly": False}])
+
+            class HubFailCdp(FakeCdp):
+                def __init__(self, *_a, **_k):
+                    super().__init__(page(checks=(check_state,)), waves, cookies)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    events.append(("cdp_exit", uid in vault.SIGNING))
+
+                def call(self, method, params=None, session=None):
+                    if method == "Runtime.evaluate" and "'emptied'" in (params or {}).get("expression", ""):
+                        events.append(("wipe", None))
+                    elif method == "Target.detachFromTarget":
+                        events.append(("detach", (params or {}).get("sessionId")))
+                    return super().call(method, params, session)
+
+            def flaky_keep(_conf, _job, rec):
+                keep_n[0] += 1
+                events.append((f"hub_keep_{keep_n[0]}", rec["origins"]))
+                if keep_n[0] >= 2:
+                    raise vault.Refused("the hub did not keep the record of this sign-in: outage")
+
+            orig_records = vault.browser_records
+
+            def spy_records(c, u, login=None, record=None):
+                res = orig_records(c, u, login, record)
+                if record is not None and len(record.get("origins", [])) > 1:
+                    events.append(("local_records", list(record["origins"])))
+                return res
+
+            orig_sp = vault.signin_page
+            with patch.object(vault, "LocalStore", lambda c: None), \
+                    patch.object(vault, "browser_pair", lambda u: ("fleet-beta", 8002)), \
+                    patch.object(vault, "signin_port", lambda u, p=None: 9312), \
+                    patch.object(vault, "confirm_job", lambda c, j, k: {"login": LOGIN, "job": j}), \
+                    patch.object(vault, "open_login", lambda c, r, t, s: (dict(LOGIN_VALUE), "Shop", None)), \
+                    patch.object(vault, "protect", lambda *a: None), \
+                    patch.object(vault, "browser_records", spy_records), \
+                    patch.object(vault, "signin_keep", flaky_keep), \
+                    patch.object(vault, "SigninCdp", HubFailCdp), \
+                    patch.object(vault, "signin_page", lambda *a, **k: orig_sp(*a, **dict(QUICK, step=0.05, **k))):
+                with self.assertRaisesRegex(vault.Refused, "did not keep the record of this sign-in: outage"):
+                    vault.signin(conf, 5, uid)
+            self.assertEqual(vault.SIGNING, set(), check_state)
+            marker = Path(runtime.name) / "signed" / "beta"
+            self.assertEqual(set(json.loads(marker.read_text())), {ORIGIN, "https://sso.example", ".sso.example"},
+                             check_state)
+            self.assertIn(("cdp_exit", True), events, check_state)
+            self.assertFalse(any(k == "detach" for k, _ in events), check_state)
+            self.assertLess(events.index(("local_records", [ORIGIN, "https://sso.example"])),
+                            events.index(("hub_keep_2", [ORIGIN, "https://sso.example"])), check_state)
+            self.assertLess(events.index(("hub_keep_2", [ORIGIN, "https://sso.example"])),
+                            events.index(("cdp_exit", True)), check_state)
+            if check_state != "none":
+                self.assertIn(("wipe", None), events, check_state)
+                self.assertLess(events.index(("wipe", None)),
+                                events.index(("local_records", [ORIGIN, "https://sso.example"])), check_state)
+            else:
+                self.assertNotIn(("wipe", None), events, check_state)
 
 
 class HelperSide(unittest.TestCase):

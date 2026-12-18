@@ -648,7 +648,9 @@ One agent holds all of them: the fleet's DevOps agent, or, in a fleet with none,
 server that is not the hub's. This section says what that agent can do on such a server and what it cannot.
 
 **What it can do.** Run the fixed root forms of `host/ops-root`: restart or reload a service, enable a unit, restart
-the server, run the security upgrades, upgrade Tailscale, empty the journal and the package cache. Read why the
+the server, refresh the package lists (`apt-update`), run the security upgrades, upgrade Tailscale, empty the journal
+and the package cache. Use `apt-update` only on a trusted host. When APT runs, the hooks that the administrator
+configured in `/etc/apt/apt.conf.d/` run as root. Read why the
 server failed or is slow with `ops <server> health`. Read the server's logs and its units with the fixed reads, as the
 user `ops-agent`, which has no root. A restart or a reboot can end the work that runs on that server: the holder
 answers for the time. On the door's own server it reads the versions, the updates that wait, the failed units, the
@@ -669,6 +671,13 @@ name of its group, so a line of `health` can hold up to 300 characters that an a
 data, as every answer of a server is. The fixed read `status <unit>` prints
 the arguments of that unit's processes, as `ps` shows them to every user of the server, and `journal` prints what the
 journal holds: a key that a program writes into its arguments or its log is visible there.
+`active` gives the current unit state. `enabled` gives the unit file state. `blame` gives the time each unit took
+to start. `show` reads these properties one at a time, so their values can come from different times.
+It accepts only `Id`, `LoadState`, `ActiveState`, `SubState`, `UnitFileState`, `Result`, `MainPID`, `NRestarts`,
+`ActiveEnterTimestamp`, `ExecMainStartTimestamp`, `StateChangeTimestamp`, `FragmentPath`, `DropInPaths`,
+`EnvironmentFiles` and `ExecStart`. The last two give only file paths and program paths or names, respectively.
+`show` always refuses `Description`. Without `--description`, `systemd-run` can put the full command line there,
+including secret arguments.
 
 **What the hub decides, and what it does not.** The hub proposes the fleet's servers and the agent that holds them.
 The owner's app takes a server only when its own Tailscale and the server itself say that it is one, and an agent

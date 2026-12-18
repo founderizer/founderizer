@@ -7,6 +7,8 @@ import hashlib
 import os
 import pwd
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -394,6 +396,91 @@ class PackageHold(unittest.TestCase):
             self.assertFalse(path.startswith("/proc"))
         self.assertEqual(self.writes, [(a, n) for n in self.SERVERS for a in ("hold", "unhold")])
         self.assertFalse(any(cmd[0] == "systemctl" for cmd in self.calls))
+
+
+class AptHost(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="ops-root-update-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        root = patch.object(ROOT, "ROOT", self.tmp)
+        root.start()
+        self.addCleanup(root.stop)
+
+    def update(self, *args, data=None):
+        return ROOT.call({"v": 1, "op": "apt-update", "args": list(args)}, data)
+
+
+class AptUpdate(AptHost):
+    def test_no_arguments_or_stdin_reach_the_command(self):
+        hook = "APT::Update::Post-Invoke=example"
+        with patch.object(ROOT, "run") as run:
+            for args in (["-o"], [hook], ["-o", hook], ["--help"], ["update"], ["one", "two"], [""]):
+                with self.subTest(args=args), self.assertRaisesRegex(ROOT.Refused, "apt-update takes no arguments"):
+                    self.update(*args)
+            with self.assertRaisesRegex(ROOT.Refused, "apt-update takes nothing on stdin"):
+                self.update(data=b"x")
+            run.assert_not_called()
+
+    def test_fixed_command_under_the_host_lock(self):
+        for key in ("kind", "write", "window", "reboot"):
+            self.assertEqual(ROOT.FORMS["apt-update"][key], ROOT.FORMS["apt-clean"][key])
+        self.assertEqual(ROOT.mode(), "rule-only")
+
+        def locked(argv, **kw):
+            with ROOT.lock_file(ROOT.LOCK_FILE) as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.assertEqual(argv, ["apt-get", "-o", "APT::Update::Error-Mode=any", "-o", "Acquire::Retries=0",
+                                    "update"])
+            self.assertEqual(kw["timeout"], 300)
+            self.assertEqual(kw["env"]["DEBIAN_FRONTEND"], "noninteractive")
+            self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kw["stderr"], subprocess.STDOUT)
+            return subprocess.CompletedProcess(argv, 0, b"Reading package lists...\n")
+
+        with patch.object(subprocess, "run", side_effect=locked) as command:
+            self.assertEqual(self.update(), "package lists refreshed")
+            command.assert_called_once()
+
+    def test_failed_fetch_is_a_failure(self):
+        error = "E: Failed to fetch https://packages.example.invalid/InRelease"
+        with patch.object(ROOT, "run", return_value=(100, error + "\n")), self.assertRaises(ROOT.Failed) as failed:
+            self.update()
+        self.assertEqual(str(failed.exception), error)
+
+
+class RunOutOfTime(AptHost):
+    def test_real_child_returns_only_the_timeout_sentence(self):
+        argv = [sys.executable, "-IS", "-c", "import time; print('partial', flush=True); time.sleep(10)"]
+        self.assertEqual(ROOT.run(argv, timeout=1),
+                         (124, f"{os.path.basename(sys.executable)} took longer than 1 seconds"))
+
+    def test_exec_and_apt_clean_discard_partial_output(self):
+        Path(self.tmp, "etc/ops-root").mkdir(parents=True)
+        Path(self.tmp, "etc/ops-root/mode").write_text("fix\n")
+        Path(self.tmp, "etc/debconf.conf").write_text("Name: config\n")
+        for op, args, program in (("exec", ["ls"], "systemd-run"), ("apt-clean", [], "apt-get")):
+            timeout = subprocess.TimeoutExpired(program, 900, output=b"partial\n")
+            with self.subTest(op=op), patch.object(subprocess, "run", side_effect=timeout), \
+                    patch.object(ROOT, "checked", wraps=ROOT.checked) as checked:
+                with self.assertRaises(ROOT.Failed) as failed:
+                    ROOT.call({"v": 1, "op": op, "args": args})
+                sentence = f"{program} took longer than 900 seconds"
+                self.assertEqual(checked.call_args.args[0], (124, sentence))
+                self.assertEqual(str(failed.exception), sentence)
+
+    def test_apt_update_keeps_the_tail_and_the_timeout_sentence_last(self):
+        partial = b"first line\n" + b"\xc3\xa9" * 2000 + b"\nGet: 1\nErr: 2 \xff\n"
+        timeout = subprocess.TimeoutExpired("apt-get", 300, output=partial)
+        with patch.object(subprocess, "run", side_effect=timeout), \
+                patch.object(ROOT, "checked", wraps=ROOT.checked) as checked:
+            with self.assertRaises(ROOT.Failed) as failed:
+                self.update()
+        answer = str(failed.exception)
+        self.assertEqual(checked.call_args.args[0], (124, answer))
+        self.assertEqual(len(answer), 1500)      # characters, including the timeout sentence
+        self.assertNotIn("first line", answer)
+        self.assertTrue(answer.endswith("Get: 1\nErr: 2 \ufffd\napt-get took longer than 300 seconds"))
+        self.assertNotIn("and was stopped", answer)
 
 
 if __name__ == "__main__":
