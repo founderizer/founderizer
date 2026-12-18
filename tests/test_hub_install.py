@@ -104,9 +104,35 @@ def load_tests(loader, _tests, _pattern):
     for cls in (Template, Repository, Claim, SecondClaim, AgentUsers, FleetId, VerifyStep, Prompt, PromptThroughSudo,
                 CheckMode, Systems, ZoneData, NoProviderCredential, ProviderToolsRefuse, RuntimeInstall, Firewall,
                 Harden, HardenMemory, HardenRestart, HubTcp, NetworkStep, PackageStops, PackageLists, AptUpdate,
-                ReleasesReach, PortStep, OwnerAccess):
+                ReleasesReach, PortStep, OwnerAccess, HubStartNoWait):
         suite.addTests(loader.loadTestsFromTestCase(cls))
     return suite
+
+
+class HubStartNoWait(unittest.TestCase):
+    """Bug (the I-249 reads of 16 December 2026): the hub's unit is Type=notify (lifecycle.HUB_WATCH), so a
+    `systemctl start` or `restart` that waits ends only at the hub's READY=1, after its migrations, up to 30 minutes,
+    and fails when the first try ends before it. A claim's 60 s and a cloud call's 120 s then read a hub that starts
+    as one that did not, and the reviewer's guard restarted it in the middle of its start. Each start and restart of
+    the hub's service by the setup asks with --no-block; each other word stays as it was."""
+
+    def test_the_setup_starts_the_hub_without_waiting_for_its_ready(self):
+        for word in ("start", "restart"):
+            self.assertEqual(REAL_SERVICE_CALL(word)[0], ["systemctl", "--user", word, "--no-block", hubsetup.HUB_SERVICE])
+        for word in ("is-active", "stop"):
+            self.assertEqual(REAL_SERVICE_CALL(word)[0], ["systemctl", "--user", word, hubsetup.HUB_SERVICE])
+
+    def test_a_cloud_hubs_start_from_root_does_not_wait_for_its_ready(self):
+        scripts = []
+
+        def run(script, timeout=None):
+            scripts.append(script)
+            return 0, "", ""
+        for word in ("start", "restart", "is-active", "stop"):
+            hubsetup.cloud_hub_service(word, "fleet", run, lambda _user: (1001, 1001))
+        self.assertEqual([script.split("systemctl --user ", 1)[1] for script in scripts],
+                         [f"start --no-block {hubsetup.HUB_SERVICE} 2>&1", f"restart --no-block {hubsetup.HUB_SERVICE} 2>&1",
+                          f"is-active {hubsetup.HUB_SERVICE} 2>&1", f"stop {hubsetup.HUB_SERVICE} 2>&1"])
 
 
 class RuntimeInstall(unittest.TestCase):
@@ -1292,7 +1318,7 @@ class SecondClaim(unittest.TestCase):
                 self.assertIs(signal.getsignal(number), mine)       # the program has its own handler again
                 self.nothing_changed()
                 self.assertTrue(hubsetup.health(LOOP, self.port, timeout=2)[0])
-                self.assertIn("is started again", " ".join(self.said))
+                self.assertIn("accepted the restart request", " ".join(self.said))
 
     def test_ctrl_c_while_the_claim_waits_starts_the_hub_again(self):
         before = signal.signal(signal.SIGINT, signal.default_int_handler)   # a run in the background ignores it

@@ -69,7 +69,7 @@ HEALTHY_VERIFY = (0, json.dumps([{"check": "disk", "state": "ok", "says": "40 Gi
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (CheckSchema, StartingHub, Updates, Unit, UnitFollowsCode, GitUnitFollowsCode, Compiled):
+    for cls in (CheckSchema, StartingHub, Updates, Unit, HubWatchdog, UnitFollowsCode, GitUnitFollowsCode, Compiled):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -520,6 +520,30 @@ PORT_HOLD = ('ExecStartPre=-/bin/sh -c "test -x /usr/local/lib/founderizer-ports
              '/usr/local/lib/founderizer-ports/holder; exit 0"')
 
 
+# The hub's unit as each release from the port piece until the hub's watchdog (December 2026) wrote it: the holder's
+# line before each start, Type=simple and no watchdog. Written out here a second time, apart from
+# lifecycle.hub_units_before.
+def unit_of_the_port_piece(kit, python, home):
+    return ("[Unit]\nDescription=Founderizer hub\nAfter=network-online.target\nStartLimitIntervalSec=0\n"
+            "[Service]\nType=simple\nWorkingDirectory=" + kit + "\n"
+            'Environment="PATH=' + home + '/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:'
+            '/sbin"\n'
+            'ExecStart="' + python + '" "-m" "hub"\n'
+            "Restart=always\nRestartSec=5\nKillMode=process\nTimeoutStopSec=15\nOOMPolicy=continue\n"
+            + PORT_HOLD + "\n[Install]\nWantedBy=default.target\n")
+
+
+# The lines that the hub's watchdog brought (lifecycle.HUB_WATCH), in [Service] after the holder's line, written out
+# here a second time.
+HUB_WATCH_LINES = [
+    "NotifyAccess=main", "TimeoutStartSec=30min", "WatchdogSec=90", "WatchdogSignal=SIGABRT", "TimeoutAbortSec=10",
+    "LimitCORE=0",
+    """ExecStopPost=-/bin/sh -c 'test "$$SERVICE_RESULT" = success && exit 0; umask 077; mkdir -p "$${1%%/*}" && """
+    """test ! -L "$$1" || exit 0; size=0; if test -e "$$1"; then test -f "$$1" && size=$$(wc -c < "$$1") || exit 0; """
+    """fi; line="$$(date +%%s) $$SERVICE_RESULT $$EXIT_CODE $$EXIT_STATUS"; test "$$((size + $${#line} + 1))" -le """
+    """65536 && echo "$$line" >> "$$1"' sh "%h/.local/state/founderizer/hub-ends\""""]
+
+
 class Unit(unittest.TestCase):
     KIT_AT, PYTHON, HOME = "/home/fleet/founderizer", "/usr/bin/python3", "/home/fleet"
 
@@ -607,9 +631,10 @@ class Unit(unittest.TestCase):
         before = unit_of_before(self.KIT_AT, self.PYTHON, self.HOME).splitlines()
         now = self.unit().splitlines()
         self.assertEqual([line for line in now if line not in before],
-                         ['ExecStart="/usr/bin/python3" "-m" "hub"', "OOMPolicy=continue", PORT_HOLD], new_text)
+                         ["Type=notify", 'ExecStart="/usr/bin/python3" "-m" "hub"', "OOMPolicy=continue", PORT_HOLD,
+                          *HUB_WATCH_LINES], new_text)
         self.assertEqual([line for line in before if line not in now],
-                         ['ExecStart="/usr/bin/python3" "/home/fleet/founderizer/hub.py"'], new_text)
+                         ["Type=simple", 'ExecStart="/usr/bin/python3" "/home/fleet/founderizer/hub.py"'], new_text)
         path = lifecycle.service_path(self.HOME)
         agent = lifecycle.service_unit("dev-lead", [self.PYTHON, self.KIT_AT + "/fleet.py", "run", "dev-lead"],
                                        self.KIT_AT, path)
@@ -637,7 +662,8 @@ class Unit(unittest.TestCase):
         of today is never one of them: the hub would write its own text again at every start."""
         before = lifecycle.hub_units_before(self.KIT_AT, self.PYTHON, self.HOME)
         self.assertEqual(before, [unit_of_before(self.KIT_AT, self.PYTHON, self.HOME),
-                                  unit_of_the_module_form(self.KIT_AT, self.PYTHON, self.HOME)])
+                                  unit_of_the_module_form(self.KIT_AT, self.PYTHON, self.HOME),
+                                  unit_of_the_port_piece(self.KIT_AT, self.PYTHON, self.HOME)])
         self.assertNotIn(self.unit(), before)
         self.assertNotIn(lifecycle.hub_unit(self.KIT_AT, self.PYTHON, self.HOME), before)
         spaced = lifecycle.hub_units_before("/srv/my fleet/100%", self.PYTHON, self.HOME)[0]
@@ -735,6 +761,248 @@ class Unit(unittest.TestCase):
         self.assertIn("WorkingDirectory=" + os.path.realpath(real) + "\n", written)
         self.assertEqual(asked[1:], [["systemctl", "--user", "daemon-reload"],
                                      ["systemctl", "--user", "enable", "fleet-hub.service"]])
+
+
+def systemd_word(text, home):
+    """One word of a unit's command line as systemd gives it to the program: "$$" is "$", "%%" is "%" and "%h" the
+    home `home` of the unit's user. A lone "$" or another "%" letter would be systemd's own (%S, the state folder, is
+    another folder before systemd 254), so the test fails on one."""
+    out, at = [], 0
+    while at < len(text):
+        two = text[at:at + 2]
+        if two in ("$$", "%%"):
+            out.append(two[0])
+        elif two == "%h":
+            out.append(home)
+        elif text[at] in "$%":
+            raise AssertionError(f"systemd would read {text[at:at + 8]!r} itself")
+        else:
+            out.append(text[at])
+            at += 1
+            continue
+        at += 2
+    return "".join(out)
+
+
+class HubWatchdog(unittest.TestCase):
+    """The hub's watchdog (lifecycle.HUB_WATCH, the hub stall of 14 December 2026): a hub that stops pinging for 90 s
+    gets SIGABRT and its service starts it again 5 s later, and the end leaves a line in a file that outlives the
+    restart, for lifecycle.hub_ends_take, which the hub's start calls (faults.error_hub_ends_taken)."""
+    KIT_AT, PYTHON, HOME = "/home/fleet/founderizer", "/usr/bin/python3", "/home/fleet"
+
+    def unit(self):
+        return lifecycle.hub_unit(self.KIT_AT, self.PYTHON, self.HOME)
+
+    def section(self, text, name):
+        """The lines of one section, in the unit's own order."""
+        lines = text.splitlines()
+        start = lines.index(f"[{name}]") + 1
+        end = next((at for at in range(start, len(lines)) if lines[at].startswith("[")), len(lines))
+        return lines[start:end]
+
+    def stop_post(self):
+        line = next(one for one in self.section(self.unit(), "Service") if one.startswith("ExecStopPost="))
+        words = shlex.split(line[len("ExecStopPost=-"):])
+        self.assertEqual(words[:2], ["/bin/sh", "-c"])
+        self.assertEqual(words[3], "sh")
+        return words[2], words[4]
+
+    def test_the_hub_unit_has_the_watchdog_and_its_restart(self):
+        unit = self.unit()
+        service = self.section(unit, "Service")
+        for line in ("Type=notify", "NotifyAccess=main", "TimeoutStartSec=30min", "WatchdogSec=90",
+                     "WatchdogSignal=SIGABRT", "TimeoutAbortSec=10", "LimitCORE=0", "Restart=always", "RestartSec=5",
+                     "KillMode=process", "OOMPolicy=continue"):
+            self.assertEqual(service.count(line), 1, line)
+        self.assertIn("StartLimitIntervalSec=0", self.section(unit, "Unit"))
+        self.assertFalse([one for one in service if one.startswith(("Type=simple", "StartLimit", "Restart=on-"))])
+
+    def test_the_hub_ends_itself_by_a_clean_signal_so_its_restart_is_always(self):
+        """After a restart in place whose exec failed, and at the end of each stop, the hub ends by its own SIGTERM
+        (after_serving). systemd counts SIGTERM as a clean end, which Restart=on-failure does not start again (a
+        probe on systemd 255, 14 December 2026: Restart=always started such a process again, NRestarts=2 in 6 s).
+        So the hub's unit keeps Restart=always, and no RestartForceExitStatus decides for it."""
+        source = inspect.getsource(hub.after_serving)
+        self.assertIn("os.kill(os.getpid(), signal.SIGTERM)", source)
+        service = self.section(self.unit(), "Service")
+        self.assertEqual([one for one in service if one.startswith("Restart")], ["Restart=always", "RestartSec=5"])
+
+    def test_only_the_hub_has_the_watchdog(self):
+        path = lifecycle.service_path(self.HOME)
+        units = [lifecycle.service_unit(name, [self.PYTHON, "x.py"], self.KIT_AT, path) for name in
+                 ("git", "channels", "dev-lead")] + [lifecycle.git_unit(["/usr/bin/git", "daemon"], self.KIT_AT, path)]
+        for unit in units:
+            self.assertIn("\nType=simple\n", unit)
+            for word in ("notify", "Watchdog", "TimeoutStartSec", "TimeoutAbortSec", "LimitCORE", "RestartSteps",
+                         "RestartMaxDelaySec", "ExecStopPost", "hub-ends"):
+                self.assertNotIn(word, unit)
+
+    def test_the_hub_code_says_ready_before_its_unit_waits_for_it(self):
+        """Type=notify waits for READY=1 from the hub, for TimeoutStartSec, and then ends it: a unit text of this
+        kind may only come with hub code that sends it (the hub writes its own unit at its start,
+        hub.unit_follows_code)."""
+        self.assertIn("Type=notify", self.section(self.unit(), "Service"))
+        said = [p.name for p in Path(KIT, "hub").glob("*.py") if "READY=1" in p.read_text(encoding="utf-8")]
+        self.assertTrue(said, "no file of the hub package sends READY=1")
+
+    def test_the_hub_code_pings_the_watchdog_and_gives_an_exec_the_starts_time(self):
+        """WatchdogSec=90 ends a hub that sends no WATCHDOG=1 for 90 s: a unit text of this kind may only come with
+        hub code that pings it (hub/http_server.py, WatchdogPinger, started by main once it serves), else every hub
+        ends in a loop of restarts. The watchdog stays armed over a restart in place (exec, the same process), so
+        exec_again first sets the watchdog to the start's time (sd_before_exec, WATCHDOG_EXEC_USEC), and the new
+        code's READY=1 sets the unit's period again (sd_ready): a long migration of the new code is no stall."""
+        service = self.section(self.unit(), "Service")
+        self.assertIn("WatchdogSec=90", service)
+        self.assertIn("TimeoutStartSec=30min", service)
+        self.assertIn('self.send("WATCHDOG=1")', inspect.getsource(hub.WatchdogPinger.run))
+        start = inspect.getsource(hub.main)
+        self.assertLess(start.index("sd_ready()"), start.index("sd_watchdog_start("))
+        self.assertLess(start.index("sd_watchdog_start("), start.index("server.serve_forever()"))
+        again = inspect.getsource(hub.exec_again)
+        self.assertLess(again.index("sd_before_exec()"), again.index("os.execve("))
+        self.assertGreaterEqual(hub.WATCHDOG_EXEC_USEC, 30 * 60 * 10 ** 6)
+        self.assertIn("WATCHDOG_USEC={WATCHDOG_EXEC_USEC}", inspect.getsource(hub.sd_before_exec))
+        self.assertIn("WATCHDOG_USEC={usec}", inspect.getsource(hub.sd_ready))
+
+    def run_stop_post(self, home, result, code="killed", status="ABRT"):
+        script, target = self.stop_post()
+        env = {"PATH": "/usr/bin:/bin", "SERVICE_RESULT": result, "EXIT_CODE": code, "EXIT_STATUS": status}
+        done = subprocess.run(["/bin/sh", "-c", systemd_word(script, home), "sh", systemd_word(target, home)],
+                              env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.stdout + done.stderr, "")     # its status is no matter: "-" before the command
+        return Path(systemd_word(target, home))
+
+    def home(self):
+        base = tempfile.mkdtemp(prefix="fleet-hub-ends-")
+        self.addCleanup(shutil.rmtree, base, True)
+        return os.path.join(base, "my home 100%")
+
+    def test_an_end_that_was_no_success_leaves_one_line_for_the_next_start(self):
+        home = self.home()
+        ends = self.run_stop_post(home, "success", "killed", "TERM")
+        self.assertFalse(ends.parent.exists(), "a planned stop writes nothing")
+        before = int(time.time())
+        ends = self.run_stop_post(home, "watchdog")
+        self.assertEqual(ends, Path(lifecycle.hub_ends_path(home)))
+        self.run_stop_post(home, "exit-code", "exited", "1")
+        lines = ends.read_text().splitlines()
+        self.assertEqual([one.split()[1:] for one in lines], [["watchdog", "killed", "ABRT"],
+                                                             ["exit-code", "exited", "1"]])
+        self.assertLessEqual(before, int(lines[0].split()[0]))
+        self.assertLessEqual(int(lines[1].split()[0]), int(time.time()))
+        self.assertEqual(os.stat(ends).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(ends.parent).st_mode & 0o777, 0o700)
+
+    def test_the_file_of_ends_stops_growing_at_64_kib(self):
+        home = self.home()
+        ends = Path(lifecycle.hub_ends_path(home))
+        ends.parent.mkdir(mode=0o700, parents=True)
+        # A partial last line can lose the result when the reader stops at byte 65536.
+        ends.write_text("x" * 65534 + "\n")
+        self.run_stop_post(home, "watchdog")
+        self.assertEqual(ends.stat().st_size, 65535)
+        ends.write_text("x" * 65499 + "\n")
+        self.run_stop_post(home, "watchdog")
+        size = ends.stat().st_size
+        self.assertEqual(ends.read_text()[65500:].split()[1:], ["watchdog", "killed", "ABRT"])
+        self.run_stop_post(home, "watchdog")
+        self.assertEqual(ends.stat().st_size, size)
+        self.assertEqual([e["result"] for e in lifecycle.hub_ends_take(home)], ["watchdog"])
+        ends.write_text("x" * 65536)
+        self.run_stop_post(home, "watchdog")
+        self.assertEqual(ends.stat().st_size, 65536)
+
+    def test_the_stop_hook_ignores_links_and_pipes(self):
+        home = self.home()
+        ends = Path(lifecycle.hub_ends_path(home))
+        ends.parent.mkdir(mode=0o700, parents=True)
+        other = ends.with_name("other")
+        other.write_text("unchanged")
+        ends.symlink_to(other)
+        self.run_stop_post(home, "watchdog")
+        self.assertEqual(other.read_text(), "unchanged")
+        other.unlink()
+        self.run_stop_post(home, "watchdog")
+        self.assertFalse(other.exists())
+        self.assertEqual(lifecycle.hub_ends_take(home), [])
+        self.assertTrue(ends.is_symlink())
+        ends.unlink()
+        os.mkfifo(ends)
+        self.run_stop_post(home, "watchdog")
+        self.assertEqual(lifecycle.hub_ends_take(home), [])
+        self.assertTrue(ends.is_fifo())
+
+    def test_the_unit_and_its_reader_name_one_file_on_every_systemd(self):
+        """Bug (the I-249 reads of 16 December 2026): the unit named %S, which a user manager before systemd 254 (Ubuntu
+        22.04, Debian 12) reads as ~/.config, while the reader named ~/.local/state, or $XDG_STATE_HOME of its own
+        caller: the lines went where nothing read them. The unit names %h, the home of the hub's user on every version,
+        and the reader that same home's file, whatever its caller's environment says."""
+        _script, target = self.stop_post()
+        self.assertTrue(target.startswith("%h/"), target)
+        self.assertNotIn("%S", self.unit())
+        home = self.home()
+        with patch.dict(os.environ, {"XDG_STATE_HOME": os.path.join(home, "elsewhere")}):
+            self.assertEqual(lifecycle.hub_ends_path(home), systemd_word(target, home))
+        self.assertEqual(lifecycle.hub_ends_path(home), os.path.join(home, ".local/state/founderizer/hub-ends"))
+
+    def test_the_restart_waits_5_s_after_each_end_however_many_came_before(self):
+        """Bug (the I-249 reads of 16 December 2026): RestartSteps and RestartMaxDelaySec raise the wait with systemd's
+        count of automatic restarts, which no time of good running lowers: from the fifth end, months apart, each one
+        waited 5 minutes. The hub's unit has neither, so each end waits the frame's RestartSec=5."""
+        service = self.section(self.unit(), "Service")
+        self.assertFalse([one for one in service if one.startswith(("RestartSteps", "RestartMaxDelaySec"))], service)
+        self.assertIn("RestartSec=5", service)
+
+    def test_the_next_start_takes_each_recorded_end_once_and_empties_the_file(self):
+        """The reader of the file (lifecycle.hub_ends_take), which the hub's start calls (faults.error_hub_ends_taken):
+        each line that the unit's own ExecStopPost wrote, oldest first, with systemd's result; then the file is gone,
+        and a second take finds nothing. With no file there is nothing to take."""
+        home = self.home()
+        self.assertEqual(lifecycle.hub_ends_take(home), [])
+        self.run_stop_post(home, "watchdog")
+        self.run_stop_post(home, "timeout", "", "")
+        self.run_stop_post(home, "exit-code", "exited", "1")
+        ends = lifecycle.hub_ends_take(home)
+        self.assertEqual([(end["result"], end["code"], end["status"]) for end in ends],
+                         [("watchdog", "killed", "ABRT"), ("timeout", "", ""), ("exit-code", "exited", "1")])
+        self.assertTrue(all(isinstance(end["at"], int) and abs(end["at"] - time.time()) < 300 for end in ends))
+        self.assertFalse(os.path.exists(lifecycle.hub_ends_path(home)))
+        self.assertFalse(os.path.exists(lifecycle.hub_ends_path(home) + ".taking"))
+        self.assertEqual(lifecycle.hub_ends_take(home), [])
+        self.run_stop_post(home, "watchdog")
+        self.assertEqual([end["result"] for end in lifecycle.hub_ends_take(home)], ["watchdog"], "a later end")
+
+    def test_a_take_that_stopped_halfway_is_read_first_and_odd_lines_are_left_out(self):
+        """A take that ended between its rename and its removal left hub-ends.taking: the next take gives its ends
+        first, then the new file's, and loses none. A line that is not the unit's form is no end. The file of ends
+        itself stays readable only by its user, and a file of ends that cannot be read gives no ends and stays."""
+        home = self.home()
+        path = Path(lifecycle.hub_ends_path(home))
+        path.parent.mkdir(mode=0o700, parents=True)
+        Path(str(path) + ".taking").write_text("100 watchdog killed ABRT\nnot a line\n\n200 Bad killed ABRT\n")
+        path.write_text("300 signal killed SEGV\n400 exit-code exited 1 and more\n")
+        self.assertEqual([(end["at"], end["result"]) for end in lifecycle.hub_ends_take(home)],
+                         [(100, "watchdog"), (300, "signal")])
+        self.assertEqual(os.listdir(path.parent), [])
+        path.mkdir()                    # a folder in its place: no read, no rename over it
+        self.assertEqual(lifecycle.hub_ends_take(home), [])
+        self.assertTrue(path.is_dir())
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "no systemd-analyze here")
+    def test_systemd_reads_every_line_of_the_hub_unit(self):
+        """systemd-analyze verify of the unit as the installer writes it: no line that it does not know, and none
+        that it refuses. Every key of the hub's unit is older than systemd 249, the oldest that the installer takes
+        (Ubuntu 22.04), so this holds there too."""
+        base = tempfile.mkdtemp(prefix="fleet-hub-unit-")
+        self.addCleanup(shutil.rmtree, base, True)
+        unit = Path(base, lifecycle.HUB_UNIT)
+        unit.write_text(lifecycle.hub_unit(base, sys.executable, base))
+        done = subprocess.run(["systemd-analyze", "--user", "verify", str(unit)], capture_output=True, text=True,
+                              timeout=60, env=dict(os.environ, XDG_RUNTIME_DIR=base, SYSTEMD_LOG_LEVEL="notice"))
+        said = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 0, said)
+        for word in ("Unknown key", "nknown section", "Invalid", "Failed to parse", "ignoring"):
+            self.assertNotIn(word, said)
 
 
 # ---------------------------------------------------------------- a hub that an earlier release installed

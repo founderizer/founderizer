@@ -1818,7 +1818,7 @@ QUIET_KEYS = ("tick_ok", "releases_swept", "releases_found", "bridge_seen", "bri
               # the health block of the error report (W15): its records, counts, holds and marks of a start
               "error_reports_release", "error_reports_watch", "error_reports_early_at", "error_reports_earlies",
               "error_reports_health_hold", "error_reports_starts", "error_reports_oom", "error_reports_running",
-              "error_reports_restart", "error_reports_warnings", "error_reports_took",
+              "error_reports_restart", "error_reports_warnings", "error_reports_took", "error_reports_hub_stalled",
               # the funnel's steps that our side took, and its hold (the SMB audit's Q8: error_report_funnel)
               "error_reports_funnel", "error_reports_funnel_hold",
               # the hub's release control hold and newest Mac build seen for the pull route

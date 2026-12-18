@@ -26,6 +26,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -277,13 +278,88 @@ def hub_start(python):
     return [python, "-m", "hub"]
 
 
-def _unit(name, argv, folder, path_env, more):
+HUB_ENDS = ".local/state/founderizer/hub-ends"   # in the home of the hub's user (systemd's %h): HUB_WATCH writes it
+HUB_ENDS_MOST = 65536       # bytes, including the last line and its newline
+HUB_END = re.compile(r"([0-9]{1,12}) ([a-z][a-z-]{0,31})(?: ([a-z]{1,16}))?(?: ([A-Za-z0-9]{1,16}))?")
+
+
+def hub_ends_path(home):
+    """The file where the hub's unit writes one line for each end of the hub that was not a success (HUB_WATCH):
+    `~/.local/state/founderizer/hub-ends` of the hub's user, which the unit names as `%h/...`. systemd's %h is that home
+    on every version, where its %S is ~/.config before systemd 254 and ~/.local/state from it."""
+    return os.path.join(home, HUB_ENDS)
+
+
+def hub_ends_take(home):
+    """The ends of the hub that its unit recorded (HUB_WATCH) since the last take, oldest first, each {"at": its epoch,
+    "result": systemd's SERVICE_RESULT ("watchdog", "timeout", "exit-code", "signal", "core-dump", ...), "code": its
+    EXIT_CODE or "", "status": its EXIT_STATUS or ""}; and the file is emptied. For the hub's start, before it serves:
+    the process that the watchdog ended cannot say it, and this file outlives the restart.
+
+    The file is renamed to `hub-ends.taking` and then read and removed, so that a line that the unit appends during
+    the take goes into a new file and the next take. A `.taking` that an earlier take left (it ended between its
+    rename and its removal) is read first: an end can then be given twice. What a take returns is gone from the file,
+    so an end that its caller does not record before that caller ends is lost. A line of another form is left
+    out; at most HUB_ENDS_MOST bytes are read of each file. Only a regular file is taken: a folder or a link in its
+    place, or a file that cannot be read, gives no ends and stays."""
+    path = hub_ends_path(home)
+    taking, ends = path + ".taking", []
+    for rename in (False, True):
+        try:
+            if not stat.S_ISREG(os.lstat(path if rename else taking).st_mode):
+                break           # only a file of the unit's: no folder or link is renamed, read or removed
+            if rename:
+                os.rename(path, taking)
+            # Recheck the open file. A replacement link or pipe must not redirect or delay startup.
+            with os.fdopen(os.open(taking, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    break
+                text = f.read(HUB_ENDS_MOST).decode("ascii", "replace")
+            os.unlink(taking)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            break
+        for line in text.splitlines():
+            found = HUB_END.fullmatch(line.strip())
+            if found:
+                ends.append({"at": int(found[1]), "result": found[2], "code": found[3] or "", "status": found[4] or ""})
+    return ends
+
+
+# The hub's own watchdog (the hub stall of 14 December 2026: a deadlock held it 9.5 minutes, until a stop by hand).
+# Type=notify: systemd counts the hub as started at its READY=1 (after its migrations), and arms the watchdog only
+# then; TimeoutStartSec gives a long migration room. A restart in place (exec, the same process) keeps the watchdog
+# armed: the hub sets it to the start's time before the exec (hub sd_before_exec) and back at the new code's READY=1. WatchdogSec: with no WATCHDOG=1 from the hub's pinger for 90 s,
+# systemd sends SIGABRT, and faulthandler writes the stack of each thread to the journal; KILL 10 s later, and no
+# core file. Restart=always (the frame's) then starts it 5 s later, at each end. No RestartSteps: systemd counts its
+# automatic restarts for as long as the unit is not stopped, and no time of good running lowers that count, so its
+# steps would keep every later end, months apart, at the longest wait. NotifyAccess=main: a child process of the hub
+# that inherits NOTIFY_SOCKET is not heard. ExecStopPost runs after every end of the process, the watchdog's too,
+# and writes one line "<epoch> <SERVICE_RESULT> <EXIT_CODE> <EXIT_STATUS>" with O_APPEND (sh's >>) to hub-ends
+# (hub_ends_path) when the end was no success, for hub_ends_take, which the hub's start calls
+# (faults.error_hub_ends_taken): the dying process cannot say it. A planned stop and the hub's own SIGTERM
+# (stop_serving) are a success, and write nothing. Only a whole line that fits in HUB_ENDS_MOST goes into a regular
+# file. Skip links and pipes before opening the file, so a failed stop never waits for a pipe. "-": a fault of the line
+# changes nothing for the restart. "$$" and "%%" are a "$"
+# and a "%" for the shell, as systemd reads a command line, and %h is the home of the hub's user.
+HUB_WATCH = ("NotifyAccess=main\nTimeoutStartSec=30min\nWatchdogSec=90\nWatchdogSignal=SIGABRT\nTimeoutAbortSec=10\n"
+             "LimitCORE=0\n"
+             "ExecStopPost=-/bin/sh -c 'test \"$$SERVICE_RESULT\" = success && exit 0; umask 077; "
+             "mkdir -p \"$${1%%/*}\" && test ! -L \"$$1\" || exit 0; size=0; "
+             "if test -e \"$$1\"; then test -f \"$$1\" && size=$$(wc -c < \"$$1\") || exit 0; fi; "
+             "line=\"$$(date +%%s) $$SERVICE_RESULT $$EXIT_CODE $$EXIT_STATUS\"; "
+             "test \"$$((size + $${#line} + 1))\" -le " + str(HUB_ENDS_MOST) +
+             " && echo \"$$line\" >> \"$$1\"' sh \"%h/" + HUB_ENDS + "\"\n")
+
+
+def _unit(name, argv, folder, path_env, more, kind="simple"):
     """One unit's text: the frame that every fleet-<name>.service has, `folder` as the WorkingDirectory line says
-    it, and `more` as the lines of this unit alone."""
+    it, `more` as the lines of this unit alone, and `kind` its Type (notify: the hub, HUB_WATCH)."""
     def quote(x):
         return json.dumps(x.replace("%", "%%"))
     return ("[Unit]\nDescription=Founderizer " + name + "\nAfter=network-online.target\nStartLimitIntervalSec=0\n"
-            "[Service]\nType=simple\nWorkingDirectory=" + folder + "\n"
+            "[Service]\nType=" + kind + "\nWorkingDirectory=" + folder + "\n"
             "Environment=" + quote("PATH=" + path_env) + "\nExecStart=" + " ".join(map(quote, argv)) + "\n"
             "Restart=always\nRestartSec=5\nKillMode=process\nTimeoutStopSec=15\n" + more +
             "[Install]\nWantedBy=default.target\n")
@@ -321,8 +397,8 @@ def service_unit(name, argv, kit, path_env, more=""):
     CODE_ONLY_UNIT_ENV)."""
     more = ("OOMPolicy=continue\n" if name == "hub" else "") + \
         ("UMask=0077\n" if name == "channels" else "") + \
-        (PORT_HOLD if name in ("hub", "git") else "") + more
-    return _unit(name, argv, kit.replace("%", "%%"), path_env, more)
+        (PORT_HOLD if name in ("hub", "git") else "") + (HUB_WATCH if name == "hub" else "") + more
+    return _unit(name, argv, kit.replace("%", "%%"), path_env, more, "notify" if name == "hub" else "simple")
 
 
 def hub_unit(kit, python, home):
@@ -348,7 +424,9 @@ def hub_units_before(kit, python, home):
        two texts before it, without StartLimitIntervalSec. No release carried them, and they are not here.)
     2. From 16 November 2026 until the release that brought the holder of the hub's ports (the port piece, November
        2026): the module form and OOMPolicy=continue, and no ExecStartPre line. Its folder is a real path, written
-       with a space as a space."""
+       with a space as a space.
+    3. From the port piece until the hub's watchdog (December 2026): the holder's line before each start, Type=simple
+       and no watchdog (HUB_WATCH)."""
     def quote(x):
         return json.dumps(x.replace("%", "%%"))
     first = ("[Unit]\nDescription=Founderizer hub\nAfter=network-online.target\nStartLimitIntervalSec=0\n"
@@ -367,7 +445,10 @@ def hub_units_before(kit, python, home):
               "ExecStart=" + quote(python) + " " + quote("-m") + " " + quote("hub") + "\n"
               "Restart=always\nRestartSec=5\nKillMode=process\nTimeoutStopSec=15\nOOMPolicy=continue\n"
               "[Install]\nWantedBy=default.target\n")
-    return [first, second]
+    third = second.replace("OOMPolicy=continue\n", 'OOMPolicy=continue\nExecStartPre=-/bin/sh -c "test -x '
+                           '/usr/local/lib/founderizer-ports/holder && exec /usr/bin/sudo -n '
+                           '/usr/local/lib/founderizer-ports/holder; exit 0"\n')
+    return [first, second, third]
 
 
 def unit_of_a_release(text, kit, python, home):

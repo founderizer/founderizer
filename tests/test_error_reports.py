@@ -13,6 +13,7 @@ import http.server
 import inspect
 import io
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -31,6 +32,7 @@ import uuid
 import diagnostics
 import errorreports
 import hub
+import lifecycle
 import owner_mcp
 import releases
 from test_diagnostics import HUB_FILE, canary, fail_with, strings
@@ -587,6 +589,13 @@ class OnTheHub(OwnerAPI):
         self.addCleanup(hub._error_report.update, runs=None, code=None, head=None, flushed=None)
         hub._code_time.clear()
         self.addCleanup(hub._code_time.clear)
+        # a HOME of this test's own: error_reports_started takes the file of ends of the hub at `~`
+        # (lifecycle.hub_ends_take), and a test must never take a real hub's
+        self.home = os.path.join(self.tmp.name, "home")
+        os.makedirs(self.home)
+        home = unittest.mock.patch.dict(os.environ, HOME=self.home)
+        home.start()
+        self.addCleanup(home.stop)
 
     def sweep(self, t0):
         with hub.LOCK:
@@ -1628,6 +1637,131 @@ class HealthOnTheHub(OnTheHub):
             hub.error_report_early("a test")
         self.sweep(t0 + 360)
         self.assertEqual(len(self.sent), 2)     # the early one went, before the day
+
+    def stall_start(self, lines, restored=False):
+        """A start of the hub after a planned stop, with `lines` in the file of ends that its unit recorded."""
+        ends = lifecycle.hub_ends_path(self.home)
+        os.makedirs(os.path.dirname(ends), exist_ok=True)
+        with open(ends, "w") as f:
+            f.write(lines)
+        with hub.LOCK:
+            hub.error_reports_stopping()        # a planned stop: only the recorded end can ask for a report
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hub.error_reports_started(restored=restored)
+        hub.error_reports_serving()
+        self.assertFalse(os.path.exists(ends))
+        return out.getvalue()
+
+    def yes_at(self, t):
+        """The owner's yes, as if it had come at `t`: a stall that the unit recorded before it counts for nothing."""
+        with hub.LOCK:
+            hub.kv_set("error_reports_on_at", repr(t))
+
+    def timers(self, t):
+        with hub.LOCK:
+            one = next(one for one in hub.error_health_checks(t) if one["code"] == "timers")
+        return one["hub"], one["since"]
+
+    def test_the_owners_yes_and_a_restored_start_clear_the_mark_of_a_stall(self):
+        """A report holds only what came after the owner's yes (error_reports_counts_start): a stall of the hub before
+        reports went off and on again in its day fails `timers` no more, since no time before that yes. A start on
+        restored records clears the copy's mark: a stall of another server must not fail `timers` on this one."""
+        self.switch(True)
+        t0 = hub.now()
+        self.sweep(t0)
+        self.yes_at(t0 - 60)
+        self.stall_start(f"{int(t0) - 20} watchdog killed ABRT\n")
+        self.assertEqual(self.timers(t0 + 60), (True, int(t0) - 20))
+        self.switch(False)
+        self.switch(True)
+        self.look(t0 + 60)                      # the first look after the yes
+        self.assertEqual(self.timers(t0 + 60), (False, None))
+        yes = math.floor(hub.kv_time("error_reports_on_at"))
+        self.stall_start(f"{yes} timeout killed ABRT\n")
+        self.assertEqual(self.timers(t0 + 60), (True, yes))
+        self.stall_start("", restored=True)
+        self.assertEqual(self.timers(t0 + 60), (False, None))
+        with hub.LOCK:                          # a copy's mark, while reports are off on this server
+            hub.kv_set("error_reports_hub_stalled", json.dumps({"at": t0 - 10, "until": t0 + errorreports.DAY}))
+        self.switch(False)
+        self.stall_start("", restored=True)
+        self.assertIsNone(hub.kv_get("error_reports_hub_stalled"))
+
+    def test_a_stall_before_the_owners_yes_is_only_said_in_the_journal(self):
+        """A report holds only what came after the owner's yes (error_reports_on_at): an end that the unit recorded
+        before that second, while reports were off, prints its WARNING and asks for no early report and fails no
+        `timers`; an end in the second of the yes or after it does both."""
+        self.switch(True)
+        t0 = hub.now()
+        self.sweep(t0)
+        self.look(t0)
+        yes = math.floor(hub.kv_time("error_reports_on_at"))
+        said = self.stall_start(f"{yes - 1} watchdog killed ABRT\n")
+        self.assertIn("WARNING: the hub's service ended the hub at", said)
+        self.assertIsNone(self.look(t0 + 60))
+        self.assertEqual(self.timers(t0 + 60), (False, None))
+        self.assertIsNone(hub.kv_get("error_reports_hub_stalled"))
+        self.stall_start(f"{yes - 1} watchdog killed ABRT\n{yes} watchdog killed ABRT\n")
+        self.assertIsNotNone(self.look(t0 + 60))
+        self.assertEqual(self.timers(t0 + 60), (True, yes))
+
+    def test_a_stall_older_than_a_day_is_only_said_in_the_journal(self):
+        """An end that the unit recorded more than a DAY before this start (a hub that stayed down, or a file of ends
+        that a copy brought) prints its WARNING and asks for no early report and fails no `timers`; one of a DAY or
+        less does both."""
+        self.switch(True)
+        t0 = hub.now()
+        self.sweep(t0)
+        self.look(t0)
+        old = int(t0) - errorreports.DAY - 60
+        self.yes_at(old - 60)                   # only the day keeps it out
+        said = self.stall_start(f"{old} watchdog killed ABRT\n")
+        self.assertIn("WARNING: the hub's service ended the hub at", said)
+        self.assertIsNone(self.look(t0 + 60))
+        self.assertEqual(self.timers(t0 + 60), (False, None))
+        self.assertIsNone(hub.kv_get("error_reports_hub_stalled"))
+        said = self.stall_start(f"{old} watchdog killed ABRT\n{int(t0) - 60} timeout killed ABRT\n")
+        self.assertEqual(said.count("WARNING"), 2)
+        self.assertIsNotNone(self.look(t0 + 60))
+        self.assertEqual(self.timers(t0 + 60), (True, int(t0) - 60))
+
+    def test_a_bad_consent_time_cannot_stop_a_start_or_authorize_a_stall(self):
+        self.switch(True)
+        t0 = hub.now()
+        self.sweep(t0)
+        self.look(t0)
+        for bad in ("nan", "inf", "broken", None):
+            with self.subTest(bad=bad):
+                with hub.LOCK:
+                    hub.kv_set("error_reports_on_at", bad)
+                self.assertIn("WARNING", self.stall_start(f"{int(t0)} watchdog killed ABRT\n"))
+                self.assertIsNone(hub.kv_get("error_reports_hub_stalled"))
+                self.assertIsNone(hub.kv_get("error_reports_early_at"))
+
+    def test_a_start_after_the_watchdog_ended_the_hub_reports_early_and_fails_timers_for_a_day(self):
+        """The hub stall of 14 December 2026: the unit's watchdog (lifecycle.HUB_WATCH) ends a hub that stopped
+        pinging, and the dying process can say nothing. Its next start takes the ends that the unit recorded
+        (lifecycle.hub_ends_take): an end by the watchdog or by the start's timeout asks for an early report and fails
+        the check `timers` on the hub's own server for a DAY, since that end; another end does neither. The file is
+        emptied at each start, also while reports are off."""
+        self.switch(True)
+        t0 = hub.now()
+        self.sweep(t0)                          # the day's report, and the first look
+        self.yes_at(t0 - 60)
+        self.assertIn("error_reports_hub_stalled", hub.QUIET_KEYS)     # a mark of the hub's own: no change for the apps
+        start, timers = self.stall_start, self.timers
+        start(f"{int(t0) - 30} exit-code exited 1\n")
+        self.assertIsNone(self.look(t0 + 60))
+        self.assertEqual(timers(t0 + 60), (False, None))
+        for result, at in (("watchdog", int(t0) - 20), ("timeout", int(t0) - 10)):
+            start(f"{at} {result} killed ABRT\n")
+            self.assertIsNotNone(self.look(t0 + 60), result)
+            self.assertEqual(timers(t0 + 60), (True, int(t0) - 20), result)
+        self.assertEqual(timers(t0 + errorreports.DAY - 60)[0], True)
+        self.assertEqual(timers(t0 + errorreports.DAY + 60)[0], False)  # a day after the start: it passes again
+        self.switch(False)
+        start(f"{int(t0)} watchdog killed ABRT\n")
 
     def test_a_release_that_does_not_end_done_sends_the_report_early(self):
         """The plan's 3.3 and the contract's behind_hours: the third run of a release that did not end done, and 6 hours

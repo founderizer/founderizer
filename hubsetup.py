@@ -5516,12 +5516,21 @@ def cloud_no_login(run):
     return "no SSH: sshd is stopped and masked, and root's password is locked"
 
 
+def hub_service_words(word):
+    """The words of `systemctl --user <word>` for the hub's service: a start or a restart with --no-block. The hub's
+    unit is Type=notify (lifecycle.HUB_WATCH), so a start that waits ends only at the hub's READY=1, after its
+    migrations, for up to its TimeoutStartSec of 30 minutes, and fails when the first try ends before it, which the
+    unit's own restart can fix 5 s later. With --no-block systemctl confirms only that systemd took the job.
+    The installer and the claim check GET /health separately."""
+    return [word, "--no-block"] if word in ("start", "restart") else [word]
+
+
 def cloud_hub_service(word, hub_user, run, account):
     """(exit status, what it said) of `systemctl --user <word> fleet-hub.service` as the hub's user, from root: the hub
     is a user service of its own user (fleet.py `service hub`), as on every hub."""
     uid = account(hub_user)[0]
     code, out, err = run(f"runuser -u {shlex.quote(hub_user)} -- env XDG_RUNTIME_DIR=/run/user/{uid} "
-                         f"systemctl --user {word} {HUB_SERVICE} 2>&1", timeout=120)
+                         f"systemctl --user {' '.join(hub_service_words(word))} {HUB_SERVICE} 2>&1", timeout=120)
     return code, " ".join(((out or "") + " " + (err or "")).split())
 
 
@@ -6220,7 +6229,7 @@ def cloud_reclaim(csr_pem, *, owner_key=None, owner_key_sha256=None, revoke=(), 
         finally:
             if stopped:
                 code, said = cloud_hub_service("start", hub_user, run, account)
-                say("the hub started again: it takes the new owner at its start" if code == 0 else
+                say("systemd accepted the start request. The hub takes the new owner at startup." if code == 0 else
                     f"the hub's service did not start again ({said[-200:] or code}): start it with `runuser -u "
                     f"{hub_user} -- systemctl --user start {HUB_SERVICE}`")
     return {"fleet_id": conf["fleet_id"], "hub_ca_pem": ca_pem, "owner_cert_pem": cert["cert_pem"],
@@ -6888,7 +6897,8 @@ def service_call(word):
     systemctl finds that user's service manager. It is this user's own folder in every case, as hub.sh's as_user
     gives it: `runuser -u fleet --` from a root login keeps root's value, /run/user/0, which this user cannot open,
     and the hub's service then reads as not active."""
-    return ["systemctl", "--user", word, HUB_SERVICE], dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}")
+    return (["systemctl", "--user", *hub_service_words(word), HUB_SERVICE],
+            dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}"))
 
 
 def hub_service(word, wait=60):
@@ -7164,7 +7174,7 @@ class HubPause:
             if fault:
                 print("Founderizer: " + fault, file=sys.stderr, flush=True)
             elif ended:
-                say(f"the hub's service {HUB_SERVICE} is started again.")
+                say(f"systemd accepted the restart request for {HUB_SERVICE}.")
             elif kind is None:
                 owner = claimed_by(self.out, self.hub_ip, self.port)
                 say(f"the hub's service {HUB_SERVICE} runs again and answers at http://{self.where}. It read "
@@ -8231,7 +8241,7 @@ class ReviewerPause(HubPause):
                 guard.stdin.close()
         self.give_back()
         with contextlib.suppress(OSError):
-            say("the hub's service runs again" if code == 0 else
+            say("systemd accepted the restart request for the hub's service" if code == 0 else
                 f"the hub's service did not start again ({said[-200:] or code}): start it as {self.hub_user} with "
                 f"systemctl --user restart {HUB_SERVICE}")
         return False

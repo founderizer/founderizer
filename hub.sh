@@ -1004,8 +1004,15 @@ services() {
             || stop "Could not write the fleet-$name service. Run it by hand to see why: \
 runuser -u $HUB_USER -- python3 $kit/fleet.py service $name"
         as_user systemctl --user enable "fleet-$name.service" >/dev/null 2>&1 || true
-        as_user systemctl --user restart "fleet-$name.service" \
-            || stop "fleet-$name did not start. Look at: runuser -u $HUB_USER -- systemctl --user status fleet-$name"
+        # The hub's unit is Type=notify (lifecycle.HUB_WATCH): a restart that waits ends only at its READY=1, after
+        # its migrations, and fails when its first try ends before it. --no-block: the reads below judge its start.
+        # fleet-channels is After=fleet-hub.service (channels.unit_text), so its restart's job waits for the hub's
+        # start job, until that READY=1: it gets --no-block too.
+        if [ "$name" = hub ] || [ "$name" = channels ]; then
+            as_user systemctl --user restart --no-block "fleet-$name.service"
+        else
+            as_user systemctl --user restart "fleet-$name.service"
+        fi || stop "fleet-$name did not start. Look at: runuser -u $HUB_USER -- systemctl --user status fleet-$name"
     done
     i=0
     while [ "$i" -lt 20 ]; do
@@ -1013,12 +1020,17 @@ runuser -u $HUB_USER -- python3 $kit/fleet.py service $name"
         sleep 1
         i=$((i + 1))
     done
-    as_user systemctl --user is-active -q fleet-hub || stop "fleet-hub is not running. Look at: \
-runuser -u $HUB_USER -- systemctl --user status fleet-hub"
+    # still in its start (activating): its migrations, or the unit's restart 5 s after a first try that ended; the
+    # install's later reads of GET /health wait for its answer
+    # Read the state and exit code together. READY may arrive after the last quiet poll.
+    if ! hub_state=$(as_user systemctl --user is-active fleet-hub); then
+        [ "$hub_state" = activating ] \
+            || stop "fleet-hub is not running. Look at: runuser -u $HUB_USER -- systemctl --user status fleet-hub"
+    fi
     if [ "$names" = "hub channels" ]; then
-        say "  fleet-hub and fleet-channels are enabled and running"
+        say "  systemd accepted the start requests for fleet-hub and fleet-channels"
     else
-        say "  fleet-hub, fleet-git and fleet-channels are enabled and running"
+        say "  systemd accepted the start requests for fleet-hub, fleet-git and fleet-channels"
     fi
 }
 

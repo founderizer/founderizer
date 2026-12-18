@@ -1779,7 +1779,7 @@ def error_reports_counts_start():
     reading = errorreports.machine_reading()
     kv_set("error_reports_oom", json.dumps({"boot": reading["boot"], "kills": reading["kills"]}) if reading else None)
     for key in ("error_reports_starts", "error_reports_release", "error_reports_watch", "error_reports_warnings",
-                "error_reports_early_at"):
+                "error_reports_early_at", "error_reports_hub_stalled"):
         kv_set(key, None)
 
 
@@ -2229,15 +2229,50 @@ def error_health_checks(t0):
               "servers": len(e["servers"]),
               "since": min(e["since"]) if e["since"] and all(finite(t) for t in e["since"]) else None}
              for code, e in checks.items()]
-    record = kv_json("error_reports_warnings", dict)
+    record, stalled = kv_json("error_reports_warnings", dict), error_hub_stalled(t0)
     for code in dict.fromkeys(WARNING_CODES.values()):
         marks = (record or {}).get(code)
         marks = marks if isinstance(marks, dict) else {}
-        times = list(marks.values())
-        found.append({"code": errorreports.word(code, errorreports.CHECKS), "hub": None if record is None else
-                      "" in marks, "servers": len([k for k in marks if k != ""]),
+        times, on_hub = list(marks.values()), None if record is None else "" in marks
+        if code == "timers" and stalled is not None:    # the unit's watchdog ended the hub (error_reports_started)
+            times, on_hub = times + [stalled], True
+        found.append({"code": errorreports.word(code, errorreports.CHECKS), "hub": on_hub,
+                      "servers": len([k for k in marks if k != ""]),
                       "since": min(times) if times and all(finite(t) for t in times) else None})
     return found
+
+
+# The ends of the hub that its unit records (lifecycle.HUB_WATCH) and that are a stall of the hub: the watchdog's, after
+# 90 s with no WATCHDOG=1, and the timeout, with no READY=1 in TimeoutStartSec, or a stop that went past
+# TimeoutStopSec=15 (a hub that did not answer its stop). The others (exit-code, signal, core-dump) are a stop that
+# the hub did not plan, which error_reports_started already sees.
+HUB_STALL_ENDS = ("watchdog", "timeout")
+
+
+def error_hub_stalled(t0):
+    """Inside LOCK: the time of the oldest stall of the hub (HUB_STALL_ENDS) while the DAY of the check `timers` that it
+    fails runs (error_reports_hub_stalled, set by error_reports_started), else None. A mark whose day ends more than a
+    DAY ahead, from a clock that was ahead, counts as none."""
+    mark = kv_json("error_reports_hub_stalled", dict) or {}
+    at, until = mark.get("at"), mark.get("until")
+    return at if finite(at) and finite(until) and t0 < until <= t0 + errorreports.DAY else None
+
+
+def error_hub_ends_taken():
+    """main(), at each start, before it serves: the ends of the hub that its unit recorded since the last start
+    (lifecycle.hub_ends_take, which empties the file, so once a start), with a WARNING in the journal for each stall
+    (HUB_STALL_ENDS). Returns the stalls. A fault here stops no start, and gives none."""
+    try:
+        ends = lifecycle.hub_ends_take(os.path.expanduser("~"))
+    except Exception:
+        print_fault()
+        return []
+    stalls = [end for end in ends if end["result"] in HUB_STALL_ENDS]
+    for end in stalls:
+        at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(end["at"]))
+        print(f"WARNING: the hub's service ended the hub at {at} ({end['result']}: no word that it worked, or that it "
+              f"stopped, came in time)", flush=True)
+    return stalls
 
 
 def error_health_release(version, t0, restarting=False):
@@ -2304,16 +2339,34 @@ def error_reports_started(restored=False):
     LOCK to clear the mark, SERVING["execed"]). The mark that the hub runs is set again only once
     the stop signal has its handler (error_reports_serving), so that a stop in the start's own seconds reads as
     planned; a crash in those seconds is then not seen. A start on restored records sends none: their marks are the
-    copy's."""
+    copy's.
+
+    A stall of the hub that its unit ended (error_hub_ends_taken: its watchdog, or a timeout of its start or of its
+    stop) sends an early report too, and fails the check `timers` on the hub's own server for a DAY from this start,
+    since the oldest such end (error_hub_stalled). An end more than a DAY before this start, before the second of
+    the owner's yes, or with no valid time of that yes (error_reports_on_at) gets only a WARNING in the journal.
+    The unit's file of ends is emptied at each start, also while reports are off or the records are
+    restored; a start on restored records clears the copy's mark. An end is lost when a stop of the hub or a failed
+    write falls between the take (error_hub_ends_taken) and the mark that records it."""
+    stalls = error_hub_ends_taken()
     with LOCK:
         unplanned, restart = bool(kv_get("error_reports_running")), kv_json("error_reports_restart", dict)
         kv_set("error_reports_running", None)
         kv_set("error_reports_restart", None)
+        if restored:            # the copy's mark of a stall would fail `timers` on this server
+            kv_set("error_reports_hub_stalled", None)
         if not error_reports_on():
             return
         kv_set("error_reports_starts", kv_count("error_reports_starts") + 1)
         if restored:
             return
+        t0, on_at = now(), kv_time("error_reports_on_at")
+        stalls = [end for end in stalls if finite(on_at) and end["at"] >= math.floor(on_at)
+                  and t0 - end["at"] <= errorreports.DAY]
+        if stalls:
+            since = min([min(end["at"], t0) for end in stalls] + [error_hub_stalled(t0) or t0])
+            kv_set("error_reports_hub_stalled", json.dumps({"at": since, "until": t0 + errorreports.DAY}))
+            error_report_early("the hub's service ended a stall of the hub")
         runs = kit_revision(fresh=True) if restart is not None else None
         if runs and restart.get("to") and runs != restart["to"] and not same_code(restart["to"], runs):
             error_report_early("the hub started on other code than its restart onto new code went to")
