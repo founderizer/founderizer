@@ -1509,7 +1509,11 @@ if shutil.which('age') and shutil.which('age-keygen'):
     check("the hub's copy does not contain the password", password not in text)
     tool("vps", "deliver_result", task_id=tid, outcome="completed", what_was_done="Handed over", where_output_is="sealed:1", how_checked="The tool said so")
 else:
-    print('note: age is not installed, sealed-handover checks skipped')
+    if os.environ.get("FLEET_REQUIRE_AGE") == "1":
+        check("age and age-keygen are installed for sealed-handover checks (FLEET_REQUIRE_AGE=1)", False,
+              f"age={shutil.which('age')!r}, age-keygen={shutil.which('age-keygen')!r}")
+    else:
+        print('note: age is not installed, sealed-handover checks skipped')
 raw("GET", "/site/price", headers={"User-Agent": "Mozilla/5.0 (Macintosh) AppleWebKit/537.36 Chrome/141.0 Safari/537.36"})
 raw("GET", "/api/price", headers={"User-Agent": "curl/8.7.1"})
 b = board()

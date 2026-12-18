@@ -448,7 +448,16 @@ messages with `read_messages`.
 
 On a Mac, every session of an agent runs as the agent's one desktop user. So each task session starts in a Seatbelt
 profile of its own (`/usr/bin/sandbox-exec`, architecture plan R21), and only after a self-test of the box on that
-Mac has passed. In the box, a task session cannot read, write, link, clone or move the owner's Founderizer folders
+Mac has passed — with one narrow exception approved by the owner on 2 December 2026: an open (shell-enabled on both
+the task and agent config), non-runner, non-closed Mac browser task (`needs="browser"`, with no separate Fleet
+step/MCP browser server) of a runtime with `browser_tabs` (Claude Code with `--chrome`) starts outside the Seatbelt
+box, because Claude Code omits Claude in Chrome when `CLAUDE_CODE_OAUTH_TOKEN` is set and the Seatbelt profile closes
+Chrome's native host (`fleet.py`). Before that unboxed start, `drop_window_links` still strips any symlinks left by
+earlier boxed attempts at the window's runner folder, log ring, or outputs. The cost of this exception is that such an
+unboxed browser session can read every Mac desktop path listed below (fleet keys, vault socket, Keychain, browsers,
+and other windows' files). Every other Mac task session — non-browser tasks, app-server runner tasks, Codex browser
+tasks, shell-off or closed browser tasks, and tasks using a separate Fleet browser server — stays inside the box. In
+the box, a task session cannot read, write, link, clone or move the owner's Founderizer folders
 (`~/.founderizer` and `~/Library/Application Support/Founderizer`, with the socket of the owner's tools, and their
 `-dev`/`-Dev` copies of a development build), Fleet Vault's store and this Mac's vault socket
 (`~/Library/Application Support/Fleet Vault`, `~/Library/Application Support/AgentFleet`), or connect to a socket

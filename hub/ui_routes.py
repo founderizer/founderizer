@@ -2006,58 +2006,64 @@ class UiRoutes:
                 # kit_flying) refuses its commit (KIT_BUSY_RESTORE) or makes it skip its pass to the next tick, so
                 # it writes nothing of the fleet's files until the copy's files are staged, and the copy goes over
                 # nothing. No path holds LOCK and then waits for KIT, so this waits for nobody in turn.
-                part = CFG["db_path"] + RESTORE_SUFFIX + ".part"
+                part, reply = CFG["db_path"] + RESTORE_SUFFIX + ".part", None
                 try:
                     # The look of step (c) goes first, waited for outside KIT and LOCK (the validator's CH-S14), for up
                     # to CODE_RESTORE_LOOK seconds: a look holds CODE_KEYED_LOOK and may wait for LOCK, and no holder of
                     # it waits for KIT or for anything that this restore holds (route 2's builds run outside it), so no
                     # look runs during the staging.
                     if not CODE_KEYED_LOOK.acquire(timeout=CODE_RESTORE_LOOK):
-                        return self.json(503, {"error": CODE_RESTORE_BUSY},
-                                         {"Retry-After": str(CODE_RESTORE_RETRY)})
-                    with config_keyed_looked(), KIT:
-                        with LOCK:
-                            FLIGHT["thread"], FLIGHT["restore"] = threading.get_ident(), True
-                        try:
-                            try:
-                                bundle = read_bundle(path, part)
-                            except Refusal as e:
-                                return self.json(e.status, refusal_body(e))
-                            with kit_lock():    # it commits the copy's files, in the turn of the hub's writes (KIT)
-                                # The flight ends only now that the staging holds LOCK: a tick's pass between the unpack
-                                # and this moment would commit, and the copy would go over it (the validator's H-3).
-                                FLIGHT["thread"], FLIGHT["restore"] = None, False
-                                early = restore_settled(request_id, asked, client, replace)   # records can have come
-                                if early is not None:
-                                    return self.json(*early)
-                                try:
-                                    staged = bundle_staged(bundle, CFG["db_path"], commit_kit_file, replace)
-                                except Refusal as e:
-                                    retry = getattr(e, "retry", None)
-                                    return self.json(e.status, refusal_body(e),
-                                                     {"Retry-After": str(retry)} if retry else None)
-                                result = dict(staged, ok=True, restarting=bool(CFG.get("hub_restart", HUB_RESTART)))
-                                session = (self.headers.get("X-Fleet-Session") or "").strip() or None
-                                if session is not None and not OWNER_SESSION.fullmatch(session):
-                                    session = None      # the restore ran: its record keeps no session that is no name
-                                q("INSERT INTO ui_controls(request_id,route,body,client,created,result,hand,session) "
-                                  "VALUES(?,?,?,?,?,?,?,?)",
-                                  (request_id, "restore", asked, client, now(), json.dumps(result),
-                                   request_hand(client, self.request_device(), None, None, session),
-                                   session))
-                                log("owner", f"restored fleet {staged['fleet_id']} from a copy "
-                                             f"({staged['records_bytes']} bytes of records, {len(staged['files'])} "
-                                             f"files)" + (" over this hub's own work" if replace else ""))
-                                restart_hub_soon(None, None, always=True)
-                        finally:
+                        reply = (503, {"error": CODE_RESTORE_BUSY}, {"Retry-After": str(CODE_RESTORE_RETRY)})
+                    else:
+                        with config_keyed_looked(), KIT:
                             with LOCK:
-                                FLIGHT["thread"], FLIGHT["restore"] = None, False
+                                FLIGHT["thread"], FLIGHT["restore"] = threading.get_ident(), True
+                            try:
+                                try:
+                                    bundle = read_bundle(path, part)
+                                except Refusal as e:
+                                    reply = (e.status, refusal_body(e))
+                                if reply is None:
+                                    with kit_lock():    # commits the copy's files, in the turn of hub writes (KIT)
+                                        # The flight ends only now that the staging holds LOCK: a tick's pass between
+                                        # the unpack and this moment would commit, and the copy would go over it (H-3).
+                                        FLIGHT["thread"], FLIGHT["restore"] = None, False
+                                        early = restore_settled(request_id, asked, client, replace)
+                                        if early is not None:
+                                            reply = early
+                                        else:
+                                            try:
+                                                staged = bundle_staged(bundle, CFG["db_path"], commit_kit_file, replace)
+                                            except Refusal as e:
+                                                retry = getattr(e, "retry", None)
+                                                reply = (e.status, refusal_body(e),
+                                                         {"Retry-After": str(retry)} if retry else None)
+                                            else:
+                                                result = dict(staged, ok=True,
+                                                              restarting=bool(CFG.get("hub_restart", HUB_RESTART)))
+                                                session = (self.headers.get("X-Fleet-Session") or "").strip() or None
+                                                if session is not None and not OWNER_SESSION.fullmatch(session):
+                                                    session = None
+                                                q("INSERT INTO ui_controls(request_id,route,body,client,created,"
+                                                  "result,hand,session) VALUES(?,?,?,?,?,?,?,?)",
+                                                  (request_id, "restore", asked, client, now(), json.dumps(result),
+                                                   request_hand(client, self.request_device(), None, None, session),
+                                                   session))
+                                                log("owner", f"restored fleet {staged['fleet_id']} from a copy "
+                                                             f"({staged['records_bytes']} bytes of records, "
+                                                             f"{len(staged['files'])} files)"
+                                                             + (" over this hub's own work" if replace else ""))
+                                                restart_hub_soon(None, None, always=True)
+                                                reply = (200, dict(result, replayed=False))
+                            finally:
+                                with LOCK:
+                                    FLIGHT["thread"], FLIGHT["restore"] = None, False
                 finally:
                     with contextlib.suppress(FileNotFoundError):    # staged: it has its name, and this finds none
                         os.remove(part)
             finally:
                 shutil.rmtree(folder, ignore_errors=True)
-        return self.json(200, dict(result, replayed=False))
+        return self.json(*reply)
 
     def body_to(self, path, n):
         """The `n` bytes of this request's body into the new file `path` (O_EXCL, O_NOFOLLOW, mode 600), read in pieces
