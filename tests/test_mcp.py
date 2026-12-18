@@ -1878,13 +1878,13 @@ class ProgramRoutes(HubSide):
             hub.ins("INSERT INTO secrets(label,salt,hash,len) VALUES(?,?,?,?)",
                     ("canary", "canary-salt", hashlib.sha256(("canary-salt" + value).encode()).hexdigest(), len(value)))
         tail = "npm error " * 300               # a long reason, of which the check keeps one line of 500 characters
-        errors["dev"] = (f"node 26.13.0 does not start:\nthis machine has no libatomic.so.1 (the system package "
+        errors["dev"] = (f"node {fleet.NODE_VERSION} does not start:\nthis machine has no libatomic.so.1 (the system package "
                          f"libatomic1) {token} \x1b[1mbold\x1b[0m\u202e {tail}")
         hub.TEAM["agents"]["ops"]["tools"] = []
         code, data = self.post("/ui/mcp/check", name="odoo", server=ODOO)
         self.assertEqual((code, data["checked"], data["answers"], data["needs"]), (200, True, False, "machine"), data)
         self.assertEqual([(m["agent"], m["state"], m["path"]) for m in data["machines"]], [("dev", "failed", None)])
-        line = (f"node 26.13.0 does not start: this machine has no libatomic.so.1 (the system package libatomic1) "
+        line = (f"node {fleet.NODE_VERSION} does not start: this machine has no libatomic.so.1 (the system package libatomic1) "
                 f"{hub.MASK} [1mbold[0m {tail}")
         self.assertEqual(data["machines"][0]["says"], "dev (w1): mcp-server-odoo could not be installed: " +
                          line[:500].rstrip() + ".")
@@ -2398,7 +2398,8 @@ class Programs(unittest.TestCase):
     def test_the_helper_installs_a_package_once_and_never_one_younger_than_seven_days(self):
         import datetime
         today = datetime.date(2026, 11, 15)
-        tools = {"uv": str(self.home / "programs" / "tools" / "uv"), "node": str(self.home / "programs" / "tools" / "node")}
+        tools = {"uv": str(self.home / "programs" / "tools" / "uv"),
+                 "node": str(self.home / "programs" / "tools" / f"node-{fleet.NODE_VERSION}-linux-x64")}
         for registry, entry in (("pypi", ODOO), ("npm", FILES)):
             asked, run = self.install_steps(registry)
             said = io.StringIO()
@@ -2668,7 +2669,8 @@ class Programs(unittest.TestCase):
 
     def test_an_install_checks_its_lock_and_keeps_the_newest_earlier_version(self):
         import datetime
-        tools = {"uv": str(self.home / "programs" / "tools" / "uv"), "node": str(self.home / "programs" / "tools" / "node")}
+        tools = {"uv": str(self.home / "programs" / "tools" / "uv"),
+                 "node": str(self.home / "programs" / "tools" / f"node-{fleet.NODE_VERSION}-linux-x64")}
         asked, run = self.install_steps("npm")
         checked, dropped = [], []
         real_check, real_drop = fleet.npm_lock_check, fleet.drop_old_packages
@@ -2692,8 +2694,30 @@ class Programs(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in Path(fleet.package_folder(package)).parent.iterdir()),
                          sorted(Path(fleet.package_folder(p)).name for p in (package, older)))
 
-    def node_ready(self, folder, version, target="linux-x64"):
-        """A ready.json in folder as an npm install leaves it, its program run by the Node of `version`."""
+    def test_npm_never_runs_from_a_node_that_is_not_the_pinned_one(self):
+        """T-12086 item 2, blind read: the Node is checked before npm runs, not only before ready.json is written: a
+        tools/node-<pin>-<target> that is a link starts no npm and leaves no ready.json."""
+        import datetime
+        real = self.tmp / "real-node"
+        (real / f"node-v{fleet.NODE_VERSION}-linux-x64" / "bin").mkdir(parents=True)
+        link = self.home / "programs" / "tools" / f"node-{fleet.NODE_VERSION}-linux-x64"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(real)
+
+        def npm(*a, **k):
+            raise AssertionError("npm ran from a Node that is not the pinned one")
+        with patch.object(fleet, "program_run", npm), \
+                patch.object(fleet, "program_tool", lambda kind, *a, **k: str(link)), \
+                patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(fleet.Refused, "is not the pinned Node"):
+            fleet.ensure_package(FILES["package"], today=datetime.date(2026, 11, 15))
+        self.assertIsNone(fleet.package_ready(lifecycle.mcp_package("x", FILES["package"])))
+
+    def node_ready(self, folder, version, target=None):
+        """A ready.json in folder as an npm install leaves it, its program run by the Node of `version`, of this
+        machine's own target (gh_platform) unless target says another."""
+        target = target or fleet.NODE_BUILDS.get(fleet.gh_platform(), ("linux-x64",))[0]
         node = self.home / "programs" / "tools" / f"node-{version}-{target}" / f"node-v{version}-{target}" / "bin" / "node"
         ready = {"program": [str(node), str(Path(folder) / "node_modules" / "@acme" / "files-mcp" / "bin" / "cli.js")],
                  "path": str(node.parent) + ":/usr/bin:/bin"}
@@ -2702,58 +2726,420 @@ class Programs(unittest.TestCase):
         return ready
 
     def test_an_npm_install_run_by_another_node_is_not_in_place(self):
-        """CVE-2026-143945 (T-11996): a ready.json whose Node is not the pinned one is no install of this pin, so the
-        start installs the package again with the pinned Node. A PyPI install has no Node and stays as it was."""
+        """CVE-2026-143945 (T-11996, T-12086): a ready.json whose Node is not this machine's pinned one is no install of
+        this pin, so the start installs the package again with the pinned Node: another version, and also the pinned
+        version of another system or processor. A PyPI install has no Node and stays as it was."""
         package = lifecycle.mcp_package("x", FILES["package"])
         folder = fleet.package_folder(package)
-        for version in ("26.13.0", "26.15.10", "6.15.1"):
-            with self.subTest(version=version):
-                self.node_ready(folder, version)
-                self.assertIsNone(fleet.package_ready(package))
-        for target in ("linux-x64", "darwin-arm64"):
-            ready = self.node_ready(folder, fleet.NODE_VERSION, target)
+        with patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"):
+            for version in ("26.13.0", "26.15.10", "6.15.1"):
+                with self.subTest(version=version):
+                    self.node_ready(folder, version)
+                    self.assertIsNone(fleet.package_ready(package))
+            for target in ("linux-arm64", "darwin-arm64", "darwin-x64"):
+                with self.subTest(target=target):
+                    self.node_ready(folder, fleet.NODE_VERSION, target)
+                    self.assertIsNone(fleet.package_ready(package))
+            ready = self.node_ready(folder, fleet.NODE_VERSION, "linux-x64")
             self.assertEqual(fleet.package_ready(package), ready)
         odoo = lifecycle.mcp_package("x", ODOO["package"])
         ready = self.ready(ODOO)
         self.assertEqual(fleet.package_ready(odoo), ready)
 
-    def test_a_new_node_pin_installs_npm_packages_beside_the_old_ones(self):
-        """The install of the Node pin before (26.13.0) stays as it was, ready.json and all, for each session that
-        still runs it: the pinned Node's install goes into a folder of its own, and no removal of older versions
-        takes a folder of another Node (T-11996)."""
+    def test_the_pinned_node_is_this_machines_one_path_with_no_link_on_its_way(self):
+        """T-12086 item 2: pinned_node accepts only programs/tools/node-<pin>-<target>/node-v<pin>-<target>/bin/node of
+        this machine's own target, and only when no link is on its way down from programs/: a node program that is a
+        link, a tools/ folder or a Node folder that is a link, a programs/ that is a link, a Node folder of another
+        processor or system, and the same names in another folder are all refused."""
+        v = fleet.NODE_VERSION
+        programs = self.home / "programs"
+        want = programs / "tools" / f"node-{v}-linux-x64" / f"node-v{v}-linux-x64" / "bin" / "node"
+        elsewhere = self.tmp / "elsewhere"
+
+        def real_node(root):
+            path = root / "tools" / f"node-{v}-linux-x64" / f"node-v{v}-linux-x64" / "bin" / "node"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\n")
+            return path
+
+        def fresh():
+            for path in (programs, elsewhere):
+                if path.is_symlink():
+                    path.unlink()
+                shutil.rmtree(path, ignore_errors=True)
+        with patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"):
+            fresh()
+            self.assertTrue(fleet.pinned_node(str(want)))           # the path itself, before its unpack too
+            real_node(programs)
+            self.assertTrue(fleet.pinned_node(str(want)))
+            # (a) a link anywhere on the way: the program, its Node folder, tools/, and programs/ itself
+            fresh()
+            other = real_node(elsewhere)
+            want.parent.mkdir(parents=True)
+            want.symlink_to(other)
+            self.assertFalse(fleet.pinned_node(str(want)), "a node program that is a link")
+            fresh()
+            real_node(elsewhere)
+            programs.mkdir(parents=True)
+            (programs / "tools").symlink_to(elsewhere / "tools")
+            self.assertFalse(fleet.pinned_node(str(want)), "a tools folder that is a link")
+            fresh()
+            real_node(elsewhere)
+            (programs / "tools").mkdir(parents=True)
+            (programs / "tools" / f"node-{v}-linux-x64").symlink_to(elsewhere / "tools" / f"node-{v}-linux-x64")
+            self.assertFalse(fleet.pinned_node(str(want)), "a Node folder that is a link")
+            fresh()
+            real_node(elsewhere)
+            programs.symlink_to(elsewhere)
+            self.assertFalse(fleet.pinned_node(str(want)), "a programs folder that is a link")
+            fresh()
+            # (b) the pinned version of another processor or system, and the right names elsewhere
+            for target in ("linux-arm64", "darwin-arm64", "darwin-x64"):
+                wrong = programs / "tools" / f"node-{v}-{target}" / f"node-v{v}-{target}" / "bin" / "node"
+                self.assertFalse(fleet.pinned_node(str(wrong)), target)
+            self.assertFalse(fleet.pinned_node(str(elsewhere / f"node-v{v}-linux-x64" / "bin" / "node")))
+            self.assertFalse(fleet.pinned_node(str(programs / "tools" / f"node-{v}-linux-x64" / ".." /
+                                                   f"node-{v}-linux-x64" / f"node-v{v}-linux-x64" / "bin" / "node")))
+        with patch.object(fleet, "gh_platform", lambda run=None: "linux_arm64"):
+            self.assertFalse(fleet.pinned_node(str(want)), "an x64 Node on an arm64 machine")
+        with patch.object(fleet, "gh_platform", lambda run=None: None):
+            self.assertFalse(fleet.pinned_node(str(want)), "a machine for which Founderizer installs no Node")
+
+    def test_an_older_helper_that_shares_the_os_user_cannot_reach_an_install_of_this_pin(self):
+        """T-12086 item 1: the removal steps of the two helpers before this one, frozen here as they were, run on a
+        home where this helper installed two versions of a package that sessions run: neither takes either install.
+        The helper of PR #78 removes only names that end in ~node26.15.1 (`mine`), the one before only names with no
+        leading dot, and each removes only the folder of its own name in its install and its browser untick: an
+        install of this pin sits in <name>/.pins/node<pin>/, which none of those names is."""
+        def frozen_drop(package, catalog, folder, mine):
+            # drop_old_packages of origin/main 6f85d5c86 (mine of PR #78) and of the release before it (mine: all)
+            kept = {folder(t["package"]) for t in catalog.values() if t.get("package")} | {folder(package)}
+            parent = os.path.dirname(folder(package))
+            others = sorted((p for p in (os.path.join(parent, n) for n in os.listdir(parent)) if p not in kept and
+                             os.path.isdir(p) and not os.path.basename(p).startswith(".") and
+                             mine(os.path.basename(p))), key=os.path.getmtime) if os.path.isdir(parent) else []
+            kept |= set(others[-1:])
+            for left in os.listdir(parent) if os.path.isdir(parent) else ():
+                path = os.path.join(parent, left)
+                if path not in kept and os.path.isdir(path) and not left.startswith(".") and mine(left):
+                    shutil.rmtree(path, ignore_errors=True)
+
+        def pr78_folder(p):
+            return str(self.home / "programs" / "npm" / p["name"].replace("/", "+") /
+                       (f"{p['version']}@{p['as_of']}~node26.15.1"))
+
+        def older_folder(p):
+            return str(self.home / "programs" / "npm" / p["name"].replace("/", "+") / f"{p['version']}@{p['as_of']}")
+        package = lifecycle.mcp_package("x", FILES["package"])
+        running = [dict(package, version="2.1.0"), dict(package, version="2.0.0")]
+        with patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"):
+            for age, one in enumerate(running):
+                folder = Path(fleet.package_folder(one))
+                self.node_ready(folder, fleet.NODE_VERSION)
+                (folder / "node_modules" / "@acme" / "files-mcp" / "bin").mkdir(parents=True)
+                (folder / "node_modules" / "@acme" / "files-mcp" / "bin" / "cli.js").write_text("// cli\n")
+                os.utime(folder, (time.time() - (age + 1) * 100,) * 2)
+            self.assertIn(os.sep + os.path.join(".pins", f"node{fleet.NODE_VERSION}") + os.sep,
+                          fleet.package_folder(package))
+            before = {fleet.package_folder(one): (Path(fleet.package_folder(one)) / "ready.json").read_text()
+                      for one in running}
+            newer = dict(package, version="2.2.0")      # what the older helper's checkout names now
+            frozen_drop(newer, {}, pr78_folder, lambda name: name.endswith("~node26.15.1"))
+            frozen_drop(newer, {}, older_folder, lambda name: True)
+            for folder in (pr78_folder(newer), older_folder(newer)):    # its install's and its untick's own rmtree
+                shutil.rmtree(folder, ignore_errors=True)
+            for one in running:
+                for theirs in (pr78_folder(one), older_folder(one)):
+                    self.assertFalse(fleet.package_folder(one).startswith(theirs.rstrip(os.sep) + os.sep))
+                    self.assertNotEqual(fleet.package_folder(one), theirs)
+            self.assertEqual({f: (Path(f) / "ready.json").read_text() for f in before}, before)
+            self.assertEqual([fleet.package_ready(one) is not None for one in running], [True, True])
+
+    def test_an_install_of_the_layout_before_moves_into_its_folder_with_no_second_download(self):
+        """T-12086 item 1: an install of the pinned Node in PR #78's folder (<leaf>~node<pin>) that nothing runs moves
+        into <name>/.pins/node<pin>/<leaf>, its program's path written again in its ready.json, with no download. One
+        that a process still runs from stays where it is and is not moved; then a new install runs instead."""
+        package = lifecycle.mcp_package("x", FILES["package"])
+        top = self.home / "programs" / "npm" / "@acme+files-mcp"
+        old = top / f"2.1.0@2026-11-08~node{fleet.NODE_VERSION}"
+
+        def make_old():
+            cli = old / "node_modules" / "@acme" / "files-mcp" / "bin" / "cli.js"
+            cli.parent.mkdir(parents=True)
+            cli.write_text("// cli\n")
+            node = self.node_ready(self.tmp / "pin", fleet.NODE_VERSION)["program"][0]
+            (old / "ready.json").write_text(json.dumps({"program": [node, os.path.realpath(cli)],
+                                                        "path": str(Path(node).parent) + ":/usr/bin:/bin"}))
+            return node
+
+        def offline(*a, **k):
+            raise fleet.Refused("the download of node failed: the registry cannot be reached")
+        import datetime
+        with patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
+                patch.object(fleet, "program_tool", offline), patch.object(fleet, "program_run", offline), \
+                contextlib.redirect_stdout(io.StringIO()):
+            node = make_old()
+            with patch.object(fleet, "process_paths", lambda proc=None: [(["node", str(old / "x.js")], [])]), \
+                    self.assertRaisesRegex(fleet.Refused, "cannot be reached"):
+                fleet.ensure_package(FILES["package"], today=datetime.date(2026, 11, 15))
+            self.assertTrue((old / "ready.json").is_file())                 # in use: it stays as it was
+            shutil.rmtree(fleet.package_folder(package), ignore_errors=True)
+            with patch.object(fleet, "process_paths", lambda proc=None: []):
+                ready = fleet.ensure_package(FILES["package"], today=datetime.date(2026, 11, 15))
+        new = Path(fleet.package_folder(package))
+        self.assertEqual(new, top / ".pins" / f"node{fleet.NODE_VERSION}" / "2.1.0@2026-11-08")
+        self.assertFalse(os.path.lexists(old))
+        self.assertEqual(ready["program"], [node, os.path.join(os.path.realpath(new), "node_modules", "@acme",
+                                                               "files-mcp", "bin", "cli.js")])
+        self.assertTrue(os.path.isfile(ready["program"][1]))
+        self.assertEqual(json.loads((new / "ready.json").read_text())["program"], ready["program"])
+
+    def old_pins(self):
+        """A home with the programs of an older Node pin and a newer one beside the pin of now: {name: path}."""
+        v, programs = fleet.NODE_VERSION, self.home / "programs"
+        made = {}
+        for name, version in (("old node", "26.13.0"), ("node", v), ("newer node", "99.0.0")):
+            made[name] = programs / "tools" / f"node-{version}-linux-x64"
+            (made[name] / f"node-v{version}-linux-x64" / "bin").mkdir(parents=True)
+            (made[name] / f"node-v{version}-linux-x64" / "bin" / "node").write_text("#!/bin/sh\n")
+            (made[name] / "ready").write_text(f"node {version}\n")
+        top = programs / "npm" / "chrome-devtools-mcp"
+        for name, folder, version in (("legacy", top / "1.12.0@2026-11-10", "26.13.0"),
+                                      ("old pin", top / ".pins" / "node26.13.0" / "1.12.0@2026-11-10", "26.13.0"),
+                                      ("legacy too", programs / "npm" / "@acme+files-mcp" / "2.0.0@2026-11-01",
+                                       "26.13.0"),
+                                      ("newer pin", top / ".pins" / "node99.0.0" / "1.12.0@2026-11-10", "99.0.0"),
+                                      ("newer suffix", top / "1.12.0@2026-11-10~node99.0.0", "99.0.0"),
+                                      ("this pin's #78 folder", top / f"1.12.0@2026-11-10~node{v}", v)):
+            made[name] = folder
+            self.node_ready(folder, version, "linux-x64")
+        return made
+
+    def test_the_sweep_takes_the_old_pins_folders_that_nothing_runs_from_each_one_marked_first(self):
+        """T-12086 item 5: tools/node-<older>-* and each npm install of an older pin or of a layout before .pins go
+        once nothing runs from them; the pin of now and a newer pin stay, in every layout (the #78 helper of another
+        agent of the same OS user runs this pin's <leaf>~node<pin>: blind read of T-12086). A removal that stops
+        midway leaves no folder marked ready: its ready.json or ready is gone before its files are touched."""
+        made = self.old_pins()
+        marked = []                         # each folder that rmtree reached, and whether its mark was still there
+
+        def stops_midway(path, **kw):
+            marked.append((os.fspath(path), any(os.path.exists(os.path.join(path, m)) for m in ("ready", "ready.json"))))
+        with patch.object(fleet, "process_paths", lambda proc=None: []), \
+                patch.object(fleet.shutil, "rmtree", stops_midway):
+            fleet.drop_old_node_pins()
+        self.assertEqual(sorted(marked), sorted((str(made[n]), False) for n in ("old node", "legacy", "old pin",
+                                                                                "legacy too")))
+        for name in ("old node", "legacy", "old pin", "legacy too"):
+            mark = made[name] / ("ready" if "node" in name else "ready.json")
+            self.assertFalse(mark.exists(), name)
+        self.assertTrue((made["this pin's #78 folder"] / "ready.json").exists())
+        with patch.object(fleet, "process_paths", lambda proc=None: []), contextlib.redirect_stdout(io.StringIO()):
+            gone = fleet.drop_old_node_pins()
+        self.assertEqual(sorted(gone), sorted(str(made[n]) for n in ("old node", "legacy", "old pin", "legacy too")))
+        self.assertEqual({n: p.exists() for n, p in made.items()},
+                         {"old node": False, "node": True, "newer node": True, "legacy": False, "old pin": False,
+                          "legacy too": False, "newer pin": True, "newer suffix": True, "this pin's #78 folder": True})
+        self.assertFalse((self.home / "programs" / "npm" / "chrome-devtools-mcp" / ".pins" / "node26.13.0").exists())
+
+    def test_the_sweep_follows_no_link_out_of_the_programs(self):
+        """T-12086 item 5, blind read: a .pins, an npm or a tools folder that is a link (one that the same OS user
+        planted) leads no removal outside the programs: what is behind it stays."""
+        outside = self.tmp / "outside"
+        for link, behind in ((Path("npm") / "evil" / ".pins", outside / "pins" / "node26.13.0" / "1.0.0@2026-11-01"),
+                             (Path("npm"), outside / "npm" / "evil" / "1.0.0@2026-11-01"),
+                             (Path("tools"), outside / "tools" / "node-26.13.0-linux-x64")):
+            with self.subTest(link=str(link)):
+                shutil.rmtree(self.home / "programs", ignore_errors=True)
+                shutil.rmtree(outside, ignore_errors=True)
+                behind.mkdir(parents=True)
+                (behind / ("ready" if link.name == "tools" else "ready.json")).write_text("{}")
+                at = self.home / "programs" / link
+                at.parent.mkdir(parents=True, exist_ok=True)
+                at.symlink_to(outside / link.parts[0] if link.name != ".pins" else outside / "pins")
+                with patch.object(fleet, "process_paths", lambda proc=None: []), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(fleet.drop_old_node_pins(), [])
+                self.assertTrue(behind.is_dir())
+                self.assertEqual(len(os.listdir(behind)), 1)
+
+    def test_the_sweep_keeps_what_a_process_runs_from_also_behind_a_process_title(self):
+        """T-12086 item 5: an install whose path is in a process's arguments stays, so does a Node that a process
+        runs, and with it each install whose ready.json names it when that process's arguments name no install (a
+        server that set process.title): /proc's exe and maps, or lsof's txt, still name its Node."""
+        made = self.old_pins()
+        old_node = str(made["old node"] / "node-v26.13.0-linux-x64" / "bin" / "node")
+        # a Node that the ready.json of an install that stays names stays with it
+        for rows, kept in (([(["node", str(made["legacy too"] / "cli.js")], [])], {"legacy too", "old node"}),
+                           ([(["chrome-devtools-mcp"], [old_node, "/usr/lib/libc.so.6"])],
+                            {"old node", "legacy", "old pin", "legacy too"}),
+                           ([([], [str(made["old pin"])])], {"old pin", "old node"})):    # its working folder
+            with self.subTest(rows=rows):
+                shutil.rmtree(self.home / "programs", ignore_errors=True)
+                made = self.old_pins()
+                with patch.object(fleet, "process_paths", lambda proc=None: rows), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    fleet.drop_old_node_pins()
+                for name in ("old node", "legacy", "old pin", "legacy too"):
+                    self.assertEqual(made[name].exists(), name in kept, name)
+
+    def test_the_sweep_keeps_every_folder_when_the_processes_cannot_be_read(self):
+        """T-12086 item 5: fail closed. A /proc that does not show the helper itself, a ps or an lsof that fails,
+        hangs or lists nothing: nothing goes, and the helper's log says why."""
+        def ps(answers):
+            def run(argv, **kw):
+                answer = answers[argv[0]]
+                if isinstance(answer, BaseException):
+                    raise answer
+                return subprocess.CompletedProcess(argv, answer[0], answer[1], "")
+            return run
+        good_ps, good_lsof = (0, f"{os.getpid()} python3 helper\n"), (0, f"p{os.getpid()}\nn/usr/bin/python3\n")
+        empty = self.tmp / "proc"
+        empty.mkdir()
+        ways = [dict(proc=str(empty)),
+                dict(proc=str(self.tmp / "none"), run=ps({"ps": (1, ""), "lsof": good_lsof})),
+                dict(proc=str(self.tmp / "none"), run=ps({"ps": (0, ""), "lsof": good_lsof})),
+                dict(proc=str(self.tmp / "none"),
+                     run=ps({"ps": subprocess.TimeoutExpired("ps", 30), "lsof": good_lsof})),
+                dict(proc=str(self.tmp / "none"), run=ps({"ps": good_ps, "lsof": (1, "")})),
+                dict(proc=str(self.tmp / "none"), run=ps({"ps": good_ps, "lsof": OSError("no lsof")}))]
+        for way in ways:
+            with self.subTest(way=way):
+                shutil.rmtree(self.home / "programs", ignore_errors=True)
+                made = self.old_pins()
+                said = io.StringIO()
+                with patch.object(fleet, "PROC", way["proc"]), \
+                        patch.object(fleet.subprocess, "run", way.get("run", ps({}))), contextlib.redirect_stdout(said):
+                    self.assertEqual(fleet.drop_old_node_pins(), [])
+                self.assertTrue(all(p.exists() for p in made.values()))
+                self.assertIn("every program folder counts as in use, none goes", said.getvalue())
+        with patch.object(fleet, "PROC", str(self.tmp / "none")), \
+                patch.object(fleet.subprocess, "run", ps({"ps": good_ps, "lsof": good_lsof})):
+            self.assertEqual(fleet.process_paths(), [(["python3 helper"], ["/usr/bin/python3"])])
+
+    @unittest.skipUnless(os.path.exists("/proc/self/maps"), "Linux's /proc")
+    def test_a_real_process_whose_title_names_no_install_keeps_its_node_and_installs(self):
+        """T-12086 item 5, on this machine's own /proc: a program that runs from an older Node's folder with arguments
+        that name no install (as process.title leaves them) keeps that Node and the installs whose ready.json names
+        it, by its exe and maps; once it ends, they go."""
+        made = self.old_pins()
+        node = made["old node"] / "node-v26.13.0-linux-x64" / "bin" / "node"
+        shutil.copy2(shutil.which("sleep"), node)
+        title = subprocess.Popen(["sleep", "60"], executable=str(node), cwd=str(self.tmp))
+        self.addCleanup(lambda: (title.kill(), title.wait()))
+        with contextlib.redirect_stdout(io.StringIO()):
+            fleet.drop_old_node_pins()
+            self.assertEqual([made[n].exists() for n in ("old node", "legacy", "old pin")], [True, True, True])
+            title.kill()
+            title.wait()
+            fleet.drop_old_node_pins()
+        self.assertEqual([made[n].exists() for n in ("old node", "legacy", "old pin")], [False, False, False])
+
+    def test_an_install_takes_other_versions_of_its_pin_that_nothing_runs_and_keeps_one_that_runs(self):
+        """T-12086 item 4: after an npm install, the other versions in its pin's folder that no server names go once
+        no process runs from them, each one's ready.json first; one that runs stays, newest earlier or not, and a
+        version that a server names stays. A PyPI install keeps the newest earlier one, as before."""
+        package = lifecycle.mcp_package("x", FILES["package"])
+        others = {v: Path(fleet.package_folder(dict(package, version=v))) for v in ("2.0.0", "1.9.0", "1.8.0")}
+        for age, folder in enumerate([Path(fleet.package_folder(package)), *others.values()]):
+            self.node_ready(folder, fleet.NODE_VERSION)
+            os.utime(folder, (time.time() - (age + 1) * 100,) * 2)
+        named = {"files-old": {"package": dict(package, version="1.8.0")}}
+        rows = [(["node", str(others["1.9.0"] / "node_modules" / "x.js")], [])]
+        with patch.object(fleet, "process_paths", lambda proc=None: rows):
+            fleet.drop_old_packages(package, named)
+        self.assertEqual({v: f.exists() for v, f in others.items()}, {"2.0.0": False, "1.9.0": True, "1.8.0": True})
+        self.assertTrue(Path(fleet.package_folder(package)).exists())
+
+    def test_an_unfinished_install_that_a_process_runs_from_is_not_removed(self):
+        """T-12086 item 5: the folder of an install that stopped before its ready.json goes before the next install,
+        but not while a process runs from it, and not when the processes cannot be read."""
         import datetime
         package = lifecycle.mcp_package("x", FILES["package"])
-        parent = self.home / "programs" / "npm" / "@acme+files-mcp"
-        legacy = {name: parent / name for name in ("2.1.0@2026-11-08", "2.0.0@2026-11-01", "1.9.0@2026-10-01")}
-        for age, (name, folder) in enumerate(legacy.items()):
-            self.node_ready(folder, "26.13.0")
-            (folder / "node_modules").mkdir()
-            (folder / "node_modules" / "kept").write_text(name)
-            os.utime(folder, (time.time() - (age + 1) * 100,) * 2)
-        before = {name: (folder / "ready.json").read_text() for name, folder in legacy.items()}
-        tools = {"node": str(self.home / "programs" / "tools" / f"node-{fleet.NODE_VERSION}-linux-x64")}
-        asked, run = self.install_steps("npm")
-        with patch.object(fleet, "program_run", run), \
-                patch.object(fleet, "program_tool", lambda kind, *a, **k: tools[kind]), \
-                patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
-                contextlib.redirect_stdout(io.StringIO()):
-            ready = fleet.ensure_package(FILES["package"], today=datetime.date(2026, 11, 15))
-        new = Path(fleet.package_folder(package))
-        self.assertNotIn(new, legacy.values())
-        self.assertEqual(new.name, f"2.1.0@2026-11-08~node{fleet.NODE_VERSION}")
-        self.assertEqual([a[a.index("--prefix") + 1] for a, _ in asked], [str(new)] * 2)
-        self.assertTrue(ready["program"][0].startswith(tools["node"] + os.sep), ready)
-        for name, folder in legacy.items():
-            self.assertEqual(((folder / "ready.json").read_text(), (folder / "node_modules" / "kept").read_text()),
-                             (before[name], name))
-        # the removal of older versions takes only installs of this Node: none of an earlier or a later pin
-        mine = {v: Path(fleet.package_folder(dict(package, version=v))) for v in ("2.0.0", "1.9.0")}
-        later = parent / "2.1.0@2026-11-08~node99.0.0"
-        for age, folder in enumerate([*mine.values(), later]):
-            folder.mkdir()
-            os.utime(folder, (time.time() - (age + 1) * 10,) * 2)
-        fleet.drop_old_packages(package, {})
-        self.assertEqual(sorted(parent.iterdir()), sorted([new, mine["2.0.0"], later, *legacy.values()]))
+        folder = Path(fleet.package_folder(package))
+        (folder / "node_modules").mkdir(parents=True)
+        for rows in ([(["node", str(folder / "node_modules" / "x.js")], [])], fleet.ProcessesUnknown("no ps")):
+            def paths(proc=None, rows=rows):
+                if isinstance(rows, Exception):
+                    raise rows
+                return rows
+            with self.subTest(rows=rows), patch.object(fleet, "process_paths", paths), \
+                    patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
+                    patch.object(fleet, "program_tool", side_effect=AssertionError("no install while it runs")), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaisesRegex(fleet.Refused, "still runs from the unfinished install"):
+                fleet.ensure_package(FILES["package"], today=datetime.date(2026, 11, 15))
+            self.assertTrue((folder / "node_modules").is_dir())
+
+    def test_a_start_with_no_registry_names_each_server_that_did_not_load_and_runs_no_older_node(self):
+        """Ada's review of T-12005, may-stay note (a), and (d): the first start after an update on a machine that
+        cannot reach the registry ends its installs with one line of the helper's log that names each server, and
+        the browser tool that start_programs installs ahead for a Linux agent whose Browser box is ticked, with the
+        reason. The install of the older Node stays unused: no fallback to it (package_ready)."""
+        (self.kit / "team.json").write_text(json.dumps(dict(TEAM, mcp={"files": FILES})))
+        legacy = self.home / "programs" / "npm" / "@acme+files-mcp" / "2.1.0@2026-11-08"
+        self.node_ready(legacy, "26.13.0")
+
+        def offline(*a, **k):
+            raise fleet.Refused("the download of node failed: the registry cannot be reached")
+        said = io.StringIO()
+        with patch.object(fleet, "checkout_conf", return_value={"tools": ["files"]}), \
+                patch.object(fleet, "program_tool", offline), patch.object(fleet.sys, "platform", "linux"), \
+                patch.dict(fleet.PACKAGE_INSTALLS, clear=True), contextlib.redirect_stdout(said):
+            fleet.start_programs("dev", {"role": "worker", "can": ["shell", "browser"]}).join(30)
+        line = [x for x in said.getvalue().splitlines() if "not loaded on this machine" in x]
+        self.assertEqual(len(line), 1, said.getvalue())
+        self.assertIn("files (the download of node failed: the registry cannot be reached)", line[0])
+        self.assertIn("the browser tool (the download of node failed", line[0])
+        self.assertIsNone(fleet.package_ready(lifecycle.mcp_package("x", FILES["package"])))
+        self.assertTrue((legacy / "ready.json").is_file())
+
+    def test_the_helpers_start_installs_the_browser_tool_ahead_only_for_a_linux_browser(self):
+        """Ada's review of T-12005, may-stay note (d): start_programs installs BROWSER_MCP_PACKAGE for a worker or a
+        lead on Linux whose Browser box is ticked, so that its first browser task does not wait an Installing round;
+        not on a Mac (the owner's Chrome), not without the box, and not for the manager."""
+        (self.kit / "team.json").write_text(json.dumps(dict(TEAM, mcp={})))
+        for platform, conf, wanted in (("linux", {"role": "worker", "can": ["browser"]}, True),
+                                       ("linux", {"role": "lead", "can": ["shell", "browser"]}, True),
+                                       ("linux", {"role": "worker", "can": ["shell"]}, False),
+                                       ("darwin", {"role": "worker", "can": ["browser"]}, False),
+                                       ("linux", {"role": "manager", "can": ["browser"]}, False)):
+            asked = []
+
+            def install(package):
+                asked.append(package["name"])
+                thread = threading.Thread(target=lambda: None)
+                thread.start()
+                return {"thread": thread, "error": None}
+            with self.subTest(platform=platform, conf=conf), patch.object(fleet.sys, "platform", platform), \
+                    patch.object(fleet, "checkout_conf", return_value={"tools": []}), \
+                    patch.object(fleet, "package_install", install), contextlib.redirect_stdout(io.StringIO()):
+                thread = fleet.start_programs("dev", conf)
+                if thread:
+                    thread.join(30)
+            self.assertEqual(asked, [fleet.BROWSER_MCP_PACKAGE["name"]] if wanted else [])
+
+    def test_the_helper_sweeps_the_old_pins_first_in_its_slow_round_and_at_most_every_ten_minutes(self):
+        import ast
+        import inspect
+        import textwrap
+        calls = [n for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(fleet.Helper.loop_round))))
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+        sweep = [n.lineno for n in calls if n.func.attr == "sweep_programs"]
+        manage = [n.lineno for n in calls if n.func.attr == "doing" and n.args and
+                  isinstance(n.args[0], ast.Constant) and n.args[0].value == "manage"]
+        self.assertTrue(sweep and manage)
+        self.assertLess(min(sweep), min(manage))
+        h = fleet.Helper.__new__(fleet.Helper)
+        ran = []
+        with patch.object(fleet, "drop_old_node_pins", lambda held=False: ran.append(1) or []):
+            h.sweep_programs()
+            h.programs_thread.join(10)
+            h.sweep_programs()                  # within PLACES_EVERY: no second sweep
+            h.programs_at -= fleet.PLACES_EVERY
+            h.sweep_programs()
+            h.programs_thread.join(10)
+        self.assertEqual(ran, [1, 1])
 
     def test_the_pinned_node_says_exactly_its_own_version(self):
         """A Node folder whose program starts but is not the pinned release (another --version) is refused, at the
@@ -2817,7 +3203,7 @@ class Programs(unittest.TestCase):
         sent, said = [], []
         http = lambda method, path, data=None, timeout=40: (sent.append(data), (200, {"taken": True}))[1]
         lost = "the install of mcp-server-odoo 0.9.0 failed: no network"
-        why = "node 26.13.0 does not start: this machine has no libatomic.so.1 (the system package libatomic1)"
+        why = f"node {fleet.NODE_VERSION} does not start: this machine has no libatomic.so.1 (the system package libatomic1)"
         folder = fleet.package_folder(lifecycle.mcp_package("x", ODOO["package"]))
         with patch.object(fleet, "http", http), patch.object(helper, "say", said.append), \
                 patch.dict(fleet.PACKAGE_INSTALLS, clear=True), \
@@ -2826,7 +3212,7 @@ class Programs(unittest.TestCase):
             fleet.PACKAGE_INSTALLS[folder] = {"error": lost, "thread": None, "check": None}
             helper.mcp_program({"probe": "p-2", "command": "mcp-server-odoo", "package": ODOO["package"]})
             # a pinned tool that did not start: each start runs it again, so that reason can be gone by then
-            fleet.PACKAGE_INSTALLS[folder] = {"error": why, "thread": None, "check": ("node 26.13.0", "/x/node")}
+            fleet.PACKAGE_INSTALLS[folder] = {"error": why, "thread": None, "check": (f"node {fleet.NODE_VERSION}", "/x/node")}
             helper.mcp_program({"probe": "p-3", "command": "mcp-server-odoo", "package": ODOO["package"]})
             ready = self.ready(ODOO)
             helper.mcp_program({"probe": "p-4", "command": "mcp-server-odoo", "package": ODOO["package"]})

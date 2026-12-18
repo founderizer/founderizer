@@ -1144,6 +1144,7 @@ INTERRUPT_FIRST_STEP, INTERRUPT_STEP = 0.05, 0.2
 RETIRE_QUIET = 10           # seconds that the previous runtime's chat must stay quiet before it closes (runtime_switch)
 RUNTIME_HELPERS = ("codex-code-mode",)     # a live Codex session's own helper process
 PROC = "/proc"                              # Linux process files; macOS has none and uses ps
+PS_TIMEOUT = 30         # seconds for a ps or an lsof of process_paths, which can hold npm's lock
 
 
 def process_table(task, generation):
@@ -9978,6 +9979,28 @@ class Helper:
             with contextlib.suppress(OSError):
                 os.rmdir(folder)        # only when it is empty
 
+    def sweep_programs(self):
+        """At the first round of each start of the helper, and then at most every PLACES_EVERY seconds: the npm
+        installs and the Nodes of an older pin that nothing runs from any more go (drop_old_node_pins), in a thread of their own, one at a time, so that a session that ran
+        them and has ended since leaves none for good."""
+        thread = getattr(self, "programs_thread", None)
+        if (thread and thread.is_alive()) or \
+                time.monotonic() - getattr(self, "programs_at", -PLACES_EVERY) < PLACES_EVERY:
+            return
+        self.programs_at = time.monotonic()
+
+        def drop():
+            try:
+                gone = drop_old_node_pins()
+            except Exception as e:      # a failure here must not end the helper: the next sweep tries again
+                print(time.strftime("%H:%M:%S"), f"MCP: the programs of an older pin: {type(e).__name__}", flush=True)
+                return
+            if gone:
+                print(time.strftime("%H:%M:%S"), f"MCP: {len(gone)} program folder{'s' if len(gone) > 1 else ''} of "
+                      f"an older Node or layout went: {', '.join(os.path.basename(g) for g in gone)}", flush=True)
+        self.programs_thread = threading.Thread(target=drop, name="drop-old-pins", daemon=True)
+        self.programs_thread.start()
+
     def own_user(self):
         """True where this helper runs as its agent's own OS user: the `user` of its team entry (an agent keeps its user
         after a rename), else fleet-<agent> (hub.agent_os_user). Units of a user's systemd are that user's: two agents
@@ -10037,7 +10060,8 @@ class Helper:
         is off after his untick, and after the hub's own take of a browser that it gave by default at a Shell box that
         went off. Once no open task holds its units and systemd says that both have ended (sweep_browser),
         this goes: its Chrome profile (browser_profile, in the helper's own folder: its cookies and the sign-ins of its
-        websites), the DevTools MCP package that only its browser runs, its browser and screen-sharing units, and the
+        websites), each install of the DevTools MCP package that only its browser runs and that no process runs from
+        (programs_in_use), its browser and screen-sharing units, and the
         helper's own lists of its browser (its clears, its fresh tasks, whose pages it holds). Only what the helper
         made goes: no folder of the agent's home. The fleet's Node stays for the agent's other tools, and so does the package where an MCP
         server of the owner's names the same package. A tick of the box later installs and starts all of it again, and
@@ -10051,12 +10075,27 @@ class Helper:
         if os.path.isdir(profile) and not os.path.islink(profile):
             shutil.rmtree(profile, ignore_errors=True)
             gone.append("its Chrome profile")
-        folder = package_folder(BROWSER_MCP_PACKAGE)
+        # every install of the package, of each version and layout, of the pin of now or an older one (the folder
+        # before .pins too), but the one that an MCP server of the owner's names, a newer pin's, and one that a process
+        # of this OS user still runs from: the one keep rule of each removal (programs_in_use), each one's ready.json
+        # first (drop_marked). Under npm's lock, not waited for: while an install runs, a later round takes them.
         catalog = lifecycle.tool_catalog(checkout_team() if team is None else team)
-        if os.path.isdir(folder) and not any(isinstance(tool.get("package"), dict) and
-                                             package_folder(tool["package"]) == folder for tool in catalog.values()):
-            shutil.rmtree(folder, ignore_errors=True)
-            gone.append("its browser tool")
+        owners = {package_folder(tool["package"]) for tool in catalog.values() if isinstance(tool.get("package"), dict)}
+        with contextlib.suppress(OSError), open(os.path.join(programs_dir(), "npm.lock"), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                installs = []
+                print(time.strftime("%H:%M:%S"), "MCP: an npm install runs: the browser tool's installs stay until a "
+                      "later round", flush=True)
+            else:
+                installs = [f for f in package_installs(BROWSER_MCP_PACKAGE["name"]) if f not in owners]
+            used = programs_in_use(installs, node_folders()) if installs else set()
+            for folder in installs:
+                if folder not in used:
+                    drop_marked(folder, "ready.json")
+                    if not os.path.lexists(folder) and "its browser tool" not in gone:
+                        gone.append("its browser tool")
         units = [os.path.join(home, ".config", "systemd", "user", unit) for unit in lifecycle.BROWSER_UNITS]
         if any(os.path.exists(path) for path in units):
             for path in units:
@@ -11936,6 +11975,9 @@ class Helper:
         rhythm = self._advance_rhythm()
         try:
             if rhythm:
+                # first, so that neither a step below nor the poll keeps it from running when the hub cannot be
+                # reached: a Node of an older pin that nothing runs any more goes also from a helper that reaches no hub
+                self.sweep_programs()
                 self.doing("manage")
                 self.keep_session()     # the tmux session is not this helper's to assume (keep_session says why)
                 self.one_window_each()  # and no window keeps a name that a second one has
@@ -16231,22 +16273,49 @@ def program_unpack(kind, version, digest, folder, name, fetch=None):
             f.write(f"{kind} {version} {digest}\n")
 
 
+NODE_PINS = ".pins"     # the hidden folder of a package's npm installs, one folder node<version> for each Node pin
+
+
+def package_leaf(package):
+    """The name of an install's own folder: <version>@<as_of>, with +<bin> when team.json names the program to run,
+    so that another choice of it is another install (no name, version or program holds "~")."""
+    return f"{package['version']}@{package['as_of']}" + (f"+{package['bin']}" if package.get("bin") else "")
+
+
 def package_folder(package):
-    """The folder of one package of a program server: ~/.fleet/programs/<registry>/<name>/<version>@<as_of>, with
-    +<bin> when team.json names the program to run, so that another choice of it is another install, and for npm
-    with ~node<NODE_VERSION>, the Node that its ready.json runs (no name, version or program holds "~"), so that a new
-    pin of Node is a new install beside the one before, which no step here removes (drop_old_packages)."""
-    return os.path.join(programs_dir(), package["registry"], package["name"].replace("/", "+"),
-                        f"{package['version']}@{package['as_of']}" + (f"+{package['bin']}" if package.get("bin") else "")
-                        + (f"~node{NODE_VERSION}" if package["registry"] == "npm" else ""))
+    """The folder of one package of a program server: ~/.fleet/programs/<registry>/<name>/<package_leaf>. An npm
+    install sits in the hidden folder of the Node that its ready.json runs, <name>/.pins/node<NODE_VERSION>/<leaf>: a
+    helper of an older release that shares this OS user removes only folders of <name> itself whose name has no
+    leading dot, and only by their old names (drop_old_packages, ensure_package and the browser's untick before
+    T-12086), so it never reaches an install of this pin; a new pin of Node is a new install beside the one before,
+    which drop_old_node_pins takes once nothing runs from it."""
+    top = os.path.join(programs_dir(), package["registry"], package["name"].replace("/", "+"))
+    if package["registry"] == "npm":
+        return os.path.join(top, NODE_PINS, f"node{NODE_VERSION}", package_leaf(package))
+    return os.path.join(top, package_leaf(package))
+
+
+def node_program(run=subprocess.run):
+    """The one path of the pinned Node's program on this machine (program_tool):
+    programs/tools/node-<NODE_VERSION>-<target>/node-v<NODE_VERSION>-<target>/bin/node for this system's own target;
+    None where Founderizer installs no Node."""
+    target = (NODE_BUILDS.get(gh_platform(run)) or (None,))[0]
+    if not target:
+        return None
+    return os.path.join(programs_dir(), "tools", f"node-{NODE_VERSION}-{target}", f"node-v{NODE_VERSION}-{target}",
+                        "bin", "node")
 
 
 def pinned_node(program):
-    """True when program is the node of the pinned Node's own folder, node-v<NODE_VERSION>-<target>/bin/node, for a
-    target of NODE_BUILDS (program_tool)."""
-    top = os.path.dirname(os.path.dirname(program))
-    return (os.path.basename(program) == "node" and os.path.basename(os.path.dirname(program)) == "bin" and
-            os.path.basename(top) in {f"node-v{NODE_VERSION}-{target}" for target, _ in NODE_BUILDS.values()})
+    """True only when program is the pinned Node of this machine (node_program), exactly that path, with no link on
+    its way down from programs/: its realpath is the same path under the realpath of programs/, and programs/ itself
+    is no link. A Node of another version, system or processor, a link to a Node elsewhere, and a tools/ or a Node
+    folder that is a link are refused, so an npm install that runs one is not in place (package_ready)."""
+    want = node_program()
+    root = programs_dir()
+    if not want or program != want or os.path.islink(root):
+        return False
+    return os.path.realpath(program) == os.path.join(os.path.realpath(root), os.path.relpath(want, root))
 
 
 def package_ready(package):
@@ -16316,9 +16385,17 @@ def ensure_package(package, fetch=None, run=subprocess.run, today=None):
         ready = package_ready(package)
         if ready:
             return ready
+        if package["registry"] == "npm":
+            ready = move_sibling(package)       # this pin's install of the layout before .pins: no second download
+            if ready:
+                return ready
         if shutil.disk_usage(programs_dir()).free < PROGRAM_ROOM:
             raise Refused(f"the disk of {programs_dir()} has less than {PROGRAM_ROOM >> 20} MB free")
-        shutil.rmtree(folder, ignore_errors=True)       # an install that stopped before its ready.json
+        if os.path.lexists(folder):             # an install that stopped before its ready.json
+            if programs_in_use([folder]):
+                raise Refused(f"a program still runs from the unfinished install of {package['name']} "
+                              f"{package['version']}, so it stays until that program ends")
+            drop_marked(folder, "ready.json")
         os.makedirs(folder, mode=0o700)
         home = os.path.expanduser("~")
         what = f"the install of {package['name']} {package['version']}"
@@ -16345,6 +16422,8 @@ def ensure_package(package, fetch=None, run=subprocess.run, today=None):
         else:
             node = os.path.join(program_tool("node", fetch, run),
                                 f"node-v{NODE_VERSION}-{NODE_BUILDS[gh_platform(run)][0]}")
+            if not pinned_node(os.path.join(node, "bin", "node")):     # before npm runs, and never a ready.json
+                raise Refused(f"the Node of {what} is not the pinned Node {NODE_VERSION} of this machine")
             empty = os.path.join(folder, ".npmrc")
             open(empty, "w").close()
             # The options also as npm's own variables, which an npm that npm starts for a dependency inherits, and
@@ -16382,7 +16461,7 @@ def ensure_package(package, fetch=None, run=subprocess.run, today=None):
                 raise Refused(f"the program of {package['name']} is outside its package")
             program = [os.path.join(node, "bin", "node"), chosen]
             path = os.path.join(node, "bin") + ":" + PROGRAM_PATH
-        ready = {"program": program, "path": path}
+        ready ={"program": program, "path": path}
         with open(os.path.join(folder, "ready.json"), "w", encoding="utf-8") as f:
             json.dump(ready, f)
         # one line for each install that ran (a package in place returned above), as soon as it is in place: the log
@@ -16546,40 +16625,369 @@ def package_waits(name, package, notes, waits, seen=None):
 
 def drop_old_packages(package, catalog):
     """The folders of other versions of this package that no server of this checkout's catalog names any more. For
-    npm, only installs of the pinned Node (~node<NODE_VERSION>, package_folder): one of another Node, or from before
-    the Node was in the name, is never removed here."""
+    npm, the other installs of the pinned Node's own folder (.pins/node<NODE_VERSION>, package_folder) from which no
+    process of this OS user runs (programs_in_use), each one's ready.json first (drop_marked), and then the installs
+    and the Nodes of older pins (drop_old_node_pins): no install of an older Node is kept as the newest earlier one.
+    For PyPI, the newest earlier one stays, for a session that still runs it. Called with the registry's lock held
+    (ensure_package)."""
     kept = {package_folder(t["package"]) for t in catalog.values() if t.get("package")} | {package_folder(package)}
     parent = os.path.dirname(package_folder(package))
-    mine = (lambda name: package["registry"] != "npm" or name.endswith(f"~node{NODE_VERSION}"))
+    if package["registry"] == "npm":
+        others = program_folders(parent, lambda n: os.path.join(parent, n) in kept)
+        used = programs_in_use(others, node_folders()) if others else set()
+        for path in others:
+            if path not in used:
+                drop_marked(path, "ready.json")
+        try:
+            drop_old_node_pins(held=True)
+        except Exception as e:          # the install itself is good: the helper's sweep tries again
+            print(time.strftime("%H:%M:%S"), f"MCP: the programs of an older pin: {type(e).__name__}", flush=True)
+        return
     others = sorted((p for p in (os.path.join(parent, n) for n in os.listdir(parent)) if p not in kept and
-                     os.path.isdir(p) and not os.path.basename(p).startswith(".") and mine(os.path.basename(p))),
+                     os.path.isdir(p) and not os.path.basename(p).startswith(".")),
                     key=os.path.getmtime) if os.path.isdir(parent) else []
     kept |= set(others[-1:])        # the newest earlier one stays, for a session that still runs it
     for left in os.listdir(parent) if os.path.isdir(parent) else ():
         path = os.path.join(parent, left)
-        if path not in kept and os.path.isdir(path) and not left.startswith(".") and mine(left):
+        if path not in kept and os.path.isdir(path) and not left.startswith("."):
             shutil.rmtree(path, ignore_errors=True)
+
+
+def unmarked(path):
+    """A path of /proc without the " (deleted)" that Linux puts after a file that was removed while it is open."""
+    return path[:-len(" (deleted)")] if path.endswith(" (deleted)") else path
+
+
+class ProcessesUnknown(Exception):
+    """The processes of this OS user cannot be read (process_paths): every program folder counts as in use."""
+
+
+def process_paths(proc=None):
+    """[(args, files)] for each live process of this OS user. args: the texts of its arguments, which a server that
+    sets process.title writes over; files: the paths that it runs from, which no title changes: its working folder,
+    its program and each file that it maps (Linux: /proc/<pid>/cwd, exe and maps; macOS: lsof's cwd and txt, beside
+    ps's arguments). ProcessesUnknown where they cannot be read: a /proc that cannot be read or that does not show
+    this helper's own process (one of another PID namespace), and a ps or an lsof that fails, runs longer than
+    PS_TIMEOUT seconds, or lists nothing (each would list the helper itself)."""
+    proc, uid = proc or PROC, os.getuid()
+    if os.path.isdir(proc):
+        try:
+            pids = [n for n in os.listdir(proc) if n.isdigit()]
+        except OSError as e:
+            raise ProcessesUnknown(f"{proc} cannot be read ({type(e).__name__})") from None
+        if str(os.getpid()) not in pids:
+            raise ProcessesUnknown(f"{proc} does not show this helper's own process")
+        rows = []
+        for pid in pids:
+            base = os.path.join(proc, pid)
+            try:
+                if os.stat(base).st_uid != uid:
+                    continue
+            except OSError:
+                continue                # it ended
+            args, files = [], []
+            with contextlib.suppress(OSError), open(os.path.join(base, "cmdline"), "rb") as f:
+                args = [a for a in f.read().decode("utf-8", "replace").split("\0") if a]
+            for name in ("cwd", "exe"):
+                with contextlib.suppress(OSError):
+                    files.append(unmarked(os.readlink(os.path.join(base, name))))
+            with contextlib.suppress(OSError), open(os.path.join(base, "maps"), "rb") as f:
+                for line in f.read().decode("utf-8", "replace").splitlines():
+                    parts = line.split(None, 5)
+                    if len(parts) == 6 and parts[5].startswith(os.sep):
+                        files.append(unmarked(parts[5]))
+            rows.append((args, files))
+        return rows
+    try:
+        ps = subprocess.run(["ps", "-ww", "-U", str(uid), "-o", "pid=,command="], capture_output=True, text=True,
+                            errors="replace", timeout=PS_TIMEOUT, stdin=subprocess.DEVNULL)
+        lsof = subprocess.run(["lsof", "-nP", "-a", "-u", str(uid), "-d", "txt,cwd", "-Fpn"], capture_output=True,
+                              text=True, errors="replace", timeout=PS_TIMEOUT, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ProcessesUnknown(f"ps or lsof failed ({type(e).__name__})") from None
+    args = {}
+    for line in ps.stdout.splitlines():
+        parts = line.split(None, 1)
+        if parts and parts[0].isdigit():
+            args[parts[0]] = parts[1:]
+    if ps.returncode != 0 or not args:
+        raise ProcessesUnknown(f"ps exited {ps.returncode} with {len(args)} processes")
+    files, pid = {}, None
+    for line in lsof.stdout.splitlines():
+        if line.startswith("p"):
+            pid = line[1:]
+            files.setdefault(pid, [])
+        elif line.startswith("n") and pid is not None:
+            files[pid].append(line[1:])
+    if lsof.returncode != 0 or not any(files.values()):
+        raise ProcessesUnknown(f"lsof exited {lsof.returncode} with {sum(map(len, files.values()))} paths")
+    return [(args.get(p, []), files.get(p, [])) for p in sorted(set(args) | set(files))]
+
+
+def folder_hits(folders, texts):
+    """The ones of folders that one of texts names: the folder itself, or a path in it, by its path or its realpath."""
+    marks = {f: {f.rstrip(os.sep) + os.sep, os.path.realpath(f).rstrip(os.sep) + os.sep} for f in folders}
+    return {f for f, ms in marks.items() for t in texts if any(m in t or t + os.sep == m for m in ms)}
+
+
+def programs_in_use(folders, nodes=()):
+    """**The one keep rule of every removal of a program folder** (drop_old_packages, drop_old_node_pins, the move of
+    an install, ensure_package's unfinished install and the browser's untick): the ones of folders and nodes (each a
+    tools/node-<version>-<target>) that a live process of this OS user runs from (process_paths), and every install
+    of folders whose ready.json names one of those Nodes that a process runs with no argument in programs/npm: a
+    server that sets process.title hides its install's path, and only its Node shows in its program and its maps.
+    Where the processes cannot be read, all of them, and a line of the helper's log says why."""
+    folders, nodes = list(folders), list(nodes)
+    if not folders and not nodes:
+        return set()
+    try:
+        rows = process_paths()
+    except ProcessesUnknown as e:
+        print(time.strftime("%H:%M:%S"), f"MCP: {e}: every program folder counts as in use, none goes", flush=True)
+        return set(folders) | set(nodes)
+    npm, used, hidden = [os.path.join(programs_dir(), "npm")], set(), set()
+    for args, files in rows:
+        hit = folder_hits(folders + nodes, set(args) | set(files))
+        used |= hit
+        if not folder_hits(npm, set(args)):
+            hidden |= hit & set(nodes)
+    if hidden:
+        used |= {f for f in folders if any(names_folder(ready_paths(f), node) for node in hidden)}
+    return used
+
+
+def unlinked(path):
+    """True when path is reached from programs_dir() with no link on the way, programs_dir() itself no link: a link
+    that the same OS user planted (a .pins, an npm or a tools that is a link) leads no removal out of the programs."""
+    root = programs_dir()
+    return not os.path.islink(root) and os.path.realpath(path) == os.path.normpath(
+        os.path.join(os.path.realpath(root), os.path.relpath(path, root)))
+
+
+def program_folders(parent, keep=lambda name: False):
+    """The folders in parent, but hidden ones, links, and the ones whose name keep(name) keeps; none where it cannot
+    be read, or where parent is reached through a link (unlinked)."""
+    if not unlinked(parent):
+        return []
+    try:
+        names = sorted(os.listdir(parent))
+    except OSError:
+        return []
+    return [os.path.join(parent, n) for n in names if not n.startswith(".") and not keep(n) and
+            os.path.isdir(os.path.join(parent, n)) and not os.path.islink(os.path.join(parent, n))]
+
+
+def older_node(version, pin_too=False):
+    """True when version (a Node version's text, for example 26.13.0) is lower than NODE_VERSION, compared number by
+    number, or with pin_too the pin itself; False for a newer one and for a text that is no version."""
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+)*", version):
+        return False
+    have, pin = tuple(int(x) for x in version.split(".")), tuple(int(x) for x in NODE_VERSION.split("."))
+    return have < pin or (pin_too and have == pin)
+
+
+def node_folders():
+    """Every tools/node-<version>-<target> of this OS user's programs, the pinned one too."""
+    return program_folders(os.path.join(programs_dir(), "tools"), lambda n: not n.startswith("node-"))
+
+
+def npm_installs(pins=lambda version: True, old=lambda version: True):
+    """The npm installs of this OS user's programs: in each package's .pins/node<version> where pins(version) holds,
+    and in the layouts before it, where old(version) holds: <leaf>~node<version> (26.15.1, PR #78), and <leaf> with no
+    suffix (26.13.0 and before) as version None."""
+    found = []
+    for top in program_folders(os.path.join(programs_dir(), "npm")):
+        found += program_folders(top, lambda n: not old(n.rsplit("~node", 1)[1] if "~node" in n else None))
+        for pin in program_folders(os.path.join(top, NODE_PINS), lambda n: not (n.startswith("node") and pins(n[4:]))):
+            found += program_folders(pin)
+    return found
+
+
+def package_installs(name):
+    """Every npm install of the package name (BROWSER_MCP_PACKAGE's, say) of the pin of now or an older one, in each
+    layout (npm_installs): a newer pin's, and a name whose version cannot be read, stay out."""
+    top = os.path.join(programs_dir(), "npm", name.replace("/", "+"))
+    return [f for f in npm_installs(lambda v: older_node(v, pin_too=True), lambda v: v is None or
+                                    older_node(v, pin_too=True)) if os.path.dirname(f) == top or
+            os.path.dirname(os.path.dirname(os.path.dirname(f))) == top]
+
+
+def old_node_pin_folders():
+    """(installs, nodes) of an older Node pin, which drop_old_node_pins takes: each npm install of an older pin, in
+    .pins/node<version> or in a layout before it (npm_installs), and each tools/node-<version>-<target> of a lower
+    version. The install and the Node of a newer pin stay: another agent of the same OS user whose helper is newer
+    runs them. So does a name whose version cannot be read."""
+    installs = npm_installs(older_node, lambda v: v is None or older_node(v))
+    nodes = [f for f in node_folders() if (m := re.match(r"node-([^-]+)-", os.path.basename(f))) and
+             older_node(m.group(1))]
+    return installs, nodes
+
+
+def ready_paths(folder):
+    """The paths that the ready.json of an npm install runs, its program: its Node and the package's program, as read
+    from the JSON; none where it cannot be read."""
+    try:
+        with open(os.path.join(folder, "ready.json"), encoding="utf-8") as f:
+            ready = json.load(f)
+    except (OSError, ValueError):
+        return []
+    program = ready.get("program") if isinstance(ready, dict) else None
+    return [p for p in program if isinstance(p, str) and p] if isinstance(program, list) else []
+
+
+def names_folder(paths, folder):
+    """True when one of paths is folder or a path inside it."""
+    inside = folder.rstrip(os.sep) + os.sep
+    return any(p == folder or p.startswith(inside) for p in paths)
+
+
+def drop_marked(folder, mark):
+    """Removes folder, its mark first (ready.json of an npm install, ready of a Node: package_ready, program_tool), so
+    that a removal that stops midway leaves no folder that a helper takes as complete. A link is not followed."""
+    if os.path.islink(folder):
+        return
+    with contextlib.suppress(OSError):
+        os.remove(os.path.join(folder, mark))
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def move_install(old, new):
+    """An npm install of the pinned Node in the layout before .pins (old: <name>/<leaf>~node<NODE_VERSION>) moved into
+    its folder of now (new, package_folder) with no second download: only when its ready.json runs this machine's
+    pinned Node (pinned_node) and a program in old itself, and new does not exist. Its ready.json goes first, the
+    folder is renamed, and its ready.json, the program's path now in new, is written last, once that program is
+    there. The caller holds npm's lock and has checked that nothing runs from old (programs_in_use). True when it
+    moved."""
+    try:
+        with open(os.path.join(old, "ready.json"), encoding="utf-8") as f:
+            ready = json.load(f)
+    except (OSError, ValueError):
+        return False
+    program = ready.get("program") if isinstance(ready, dict) else None
+    real = os.path.realpath(old)
+    if os.path.islink(old) or os.path.lexists(new) or not (
+            isinstance(program, list) and len(program) == 2 and all(isinstance(p, str) for p in program) and
+            isinstance(ready.get("path"), str) and pinned_node(program[0]) and program[1].startswith(real + os.sep)):
+        return False
+    os.makedirs(os.path.dirname(new), mode=0o700, exist_ok=True)
+    os.remove(os.path.join(old, "ready.json"))
+    os.rename(old, new)
+    moved = dict(ready, program=[program[0], os.path.join(os.path.realpath(new), os.path.relpath(program[1], real))])
+    if not os.path.isfile(moved["program"][1]):
+        return False                    # no ready.json: the next install makes it again (ensure_package)
+    with open(os.path.join(new, "ready.json.part"), "w", encoding="utf-8") as f:
+        json.dump(moved, f)
+    os.replace(os.path.join(new, "ready.json.part"), os.path.join(new, "ready.json"))
+    return True
+
+
+def sibling_of(folder):
+    """The folder of the same install of the pinned Node in the layout before .pins (PR #78):
+    <name>/<leaf>~node<NODE_VERSION> beside <name>/.pins/node<NODE_VERSION>/<leaf>."""
+    pin = os.path.dirname(folder)
+    return os.path.join(os.path.dirname(os.path.dirname(pin)), f"{os.path.basename(folder)}~node{NODE_VERSION}")
+
+
+def move_sibling(package):
+    """ensure_package, npm's lock held: this package's install of the pinned Node in the layout before .pins moved
+    into its folder of now when nothing runs from it (move_install), so an update downloads nothing again. What it
+    runs (package_ready), or None: there was none, or a process still runs from it (a new install then, and the old
+    one stays until the pin changes: drop_old_node_pins), or it could not be moved."""
+    folder = package_folder(package)
+    old = sibling_of(folder)
+    if not os.path.isdir(old) or os.path.lexists(folder) or programs_in_use([old], node_folders()):
+        return None
+    try:
+        moved = move_install(old, folder)
+    except OSError as e:
+        print(time.strftime("%H:%M:%S"), f"MCP: the install of {package['name']} could not be moved: "
+              f"{type(e).__name__}", flush=True)
+        return None
+    if moved:
+        print(time.strftime("%H:%M:%S"), f"MCP: {package['name']} {package['version']} moved into the folder of "
+              f"Node {NODE_VERSION}, with no download", flush=True)
+    return package_ready(package) if moved else None
+
+
+def drop_old_node_pins(held=False):
+    """**No Node of an older pin and no npm install of an old layout stays on the machine once nothing runs from it**
+    (T-12086, after the rules of T-6211..T-6326). Each npm install of an older pin (old_node_pin_folders) and each
+    tools/node-<version>-<target> of a lower version goes, only when no process of this OS user runs from it
+    (programs_in_use, which keeps every one where the processes cannot be read); a Node that the ready.json of an
+    install that stays names stays with it. The pin of now and a newer one stay, in every layout: the PR #78 helper of
+    another agent of the same OS user runs <leaf>~node<NODE_VERSION>, and taking it would make that helper download
+    it again at each start (blind read of T-12086). Only ensure_package moves it, once, for a package that it needs
+    (move_sibling); once the pin changes, it is an older pin's and goes.
+    Each folder's ready mark goes before its files (drop_marked). At the helper's start and every PLACES_EVERY
+    seconds (Helper.sweep_programs), and after each npm install (drop_old_packages, which holds npm's lock: held).
+    Under the locks of npm's installs and of the tools' unpacks, and not at all while another holds one, so that
+    nothing goes that an install is making. The paths that went or moved."""
+    root = programs_dir()
+    installs, nodes = old_node_pin_folders()
+    if not installs and not nodes:
+        return []
+    gone = []
+    with contextlib.ExitStack() as locks:
+        for name in (() if held else ("npm.lock",)) + ("tools.lock",):
+            lock = locks.enter_context(open(os.path.join(root, name), "a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return []               # an install or an unpack runs: the next sweep
+        used = programs_in_use(installs, node_folders())
+        for folder in installs:
+            if folder not in used:
+                drop_marked(folder, "ready.json")
+                if not os.path.lexists(folder):
+                    gone.append(folder)
+        named = [ready_paths(folder) for folder in npm_installs()]      # the Nodes that the installs that stay run
+        for folder in nodes:
+            if folder not in used and not any(names_folder(paths, folder) for paths in named):
+                drop_marked(folder, "ready")
+                if not os.path.lexists(folder):
+                    gone.append(folder)
+        for top in program_folders(os.path.join(root, "npm")):        # a pin's folder that is empty now
+            for pin in program_folders(os.path.join(top, NODE_PINS), lambda n: n == f"node{NODE_VERSION}"):
+                with contextlib.suppress(OSError):
+                    os.rmdir(pin)
+    return gone
 
 
 def start_programs(agent, conf):
     """At the start of the helper of a worker or a lead: the packages of the owner's program servers that this
-    checkout's team.json gives the agent, installed in a thread of their own (ensure_package), so that its first
-    task session finds them in place. A failure is a line of the helper's log; the session's start tries again and
-    says it. The thread, or None when there is nothing to install."""
+    checkout's team.json gives the agent, and on a Linux server whose Browser box is ticked the browser's own tool
+    (BROWSER_MCP_PACKAGE), installed in a thread of their own (ensure_package), so that its first task session, and
+    its first browser task, find them in place. Once each install has ended, one line of the helper's log names each
+    one that is not in place, with its reason (a registry that cannot be reached, say): its sessions start without
+    it, never with a Node of an older pin (package_ready), and each start tries the install again. The thread, or
+    None when there is nothing to install."""
     if conf.get("role") not in ("worker", "lead"):
         return None
     catalog = team_catalog()
     packages = [(name, catalog[name]["package"]) for name in checkout_conf(agent).get("tools") or []
                 if isinstance(name, str) and (catalog.get(name) or {}).get("package")]
+    if sys.platform.startswith("linux") and "browser" in (conf.get("can") or []):
+        packages.append(("the browser tool", BROWSER_MCP_PACKAGE))
     if not packages:
         return None
 
     def install():
-        for _, package in packages:
-            with contextlib.suppress(ValueError):
+        missing = []
+        for name, package in packages:
+            try:
                 package = lifecycle.mcp_package("server", package)
-                if not package_ready(package):
-                    package_install(package)["thread"].join()
+            except ValueError as e:
+                missing.append(f"{name} ({e})")
+                continue
+            if not package_ready(package):
+                package_install(package)["thread"].join()
+            if not package_ready(package):
+                with PACKAGE_INSTALLS_LOCK:
+                    error = (PACKAGE_INSTALLS.get(package_folder(package)) or {}).get("error")
+                missing.append(f"{name} ({error or 'not installed'})")
+        if missing:
+            print(time.strftime("%H:%M:%S"), f"MCP: not loaded on this machine: {'; '.join(missing)}. Sessions start "
+                  f"without them, and each start tries the install again", flush=True)
     thread = threading.Thread(target=install, name="mcp-programs", daemon=True)
     thread.start()
     return thread

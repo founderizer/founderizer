@@ -15,6 +15,7 @@ import pwd
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
 import sqlite3
@@ -206,6 +207,36 @@ class SweepBrowser(unittest.TestCase):
         h.said.clear()
         fleet.Helper.browser_data_gone(h, team={})                   # nothing there: nothing said
         self.assertEqual(h.said, [])
+
+    def test_an_untick_takes_every_install_of_the_browser_tool_that_nothing_runs_from(self):
+        """Ada's review of T-12005, may-stay note (b), and T-12086 item 5: the untick takes the browser tool's install
+        of each layout (the folder before the Node was in its name, PR #78's ~node folder, an older pin's and this
+        pin's), by the one keep rule of every removal: one that a process runs from stays, a newer pin's stays, and
+        where the processes cannot be read every one stays."""
+        top = os.path.join(fleet.programs_dir(), "npm", fleet.BROWSER_MCP_PACKAGE["name"])
+        self.addCleanup(shutil.rmtree, top, True)
+        leaf = f"{fleet.BROWSER_MCP_PACKAGE['version']}@{fleet.BROWSER_MCP_PACKAGE['as_of']}"
+        names = {"now": fleet.package_folder(fleet.BROWSER_MCP_PACKAGE),
+                 "legacy": os.path.join(top, leaf), "pr78": os.path.join(top, f"{leaf}~node{fleet.NODE_VERSION}"),
+                 "old pin": os.path.join(top, ".pins", "node26.13.0", leaf),
+                 "newer pin": os.path.join(top, ".pins", "node99.0.0", leaf)}
+        legacy_in_use = [(["node", os.path.join(names["legacy"], "x.js")], [])]
+        cases = (([], {"newer pin"}), (legacy_in_use, {"newer pin", "legacy"}),
+                 (fleet.ProcessesUnknown("no ps"), set(names)))
+        for rows, kept in cases:
+            for folder in names.values():
+                os.makedirs(folder, exist_ok=True)
+                open(os.path.join(folder, "ready.json"), "w").close()
+
+            def paths(proc=None, rows=rows):
+                if isinstance(rows, Exception):
+                    raise rows
+                return rows
+            calls, call = systemd()
+            with self.subTest(rows=rows), patch.object(fleet, "process_paths", paths), \
+                    patch.object(fleet, "systemctl_user", call), contextlib.redirect_stdout(io.StringIO()):
+                fleet.Helper.browser_data_gone(helper(dict(CLAUDE, can=["shell"])), team={})
+                self.assertEqual({n for n, f in names.items() if os.path.exists(f)}, kept)
 
     def test_nothing_is_decided_on_what_is_not_known(self):
         # Before the first poll, a worker's hub that names no open task, a tmux that does not answer, a Mac (whose
