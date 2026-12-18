@@ -666,8 +666,11 @@ class MemoryIsNotAPermission(Base):
                       "apart_switch_rows")
     # seen_notes_row reads which version a start showed: the base of a whole write, never a permission; the switch of
     # people.apart names the notes versions that a person's session wrote, and decides nothing by them
+    # repeat_hand reads only which agent and which task wrote notes in a duty case's work (agent_notes.duty_case,
+    # .agent, .by, .task), never a note's words, and such a row only gives that agent a hand in the case: it refuses a
+    # voucher's 'prevented', and opens nothing
     NOTES_READERS = ("notes_", "agent_notes_text", "t_see_notes", "t_write_notes", "seen_notes_row",
-                     "apart_switch_rows")
+                     "apart_switch_rows", "repeat_hand")
 
     def tables_read_by(self, table, allowed):
         """The hub's own functions that name this table in SQL, minus the ones allowed to."""

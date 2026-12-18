@@ -44,7 +44,8 @@ def show(*memory_ids, task, when):
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (Duties, Cases, Records, Notes, Memory, Loop, Limits, Sweep, Reviews, Edits, CaseLists, OwnWork):
+    for cls in (Duties, Cases, Records, Notes, Memory, Loop, Limits, Sweep, RepeatExplained, Reviews, Edits, CaseLists,
+                OwnWork):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -2242,6 +2243,1856 @@ class Sweep(Base):
         self.assertEqual(self.woken(), before)
         self.assertIsNone(hub.kv_get("duty_sweep_sig"))
 
+
+
+# The audit of round 18 (repeat_hand): each column of the hub's tables whose name says that it names a task or a case,
+# read by repeat_hand ("read: ...") or no hand ("no: why"). A hand is a record that ties a task of the case to another
+# task or agent that does work; a record about one task, or supervision, is none.
+TASK_CASE_NAME = re.compile(r"^(task|parent|job|follows|opened_in|about)$|_task$|_task_id$|_case$|^case_id$|_about$")
+_ONE = "no: a record about one task (its sessions, calls, holds, labels or history), tied to the case only by the reads"
+_READ_17 = "read: a link of the case's own records, rounds 1-17"
+TASK_CASE_COLUMNS = {
+    **{c: _READ_17 for c in (
+        "tasks.duty_case", "tasks.parent", "tasks.follows", "tasks.job", "duty_cases.opened_in",
+        "duty_steps.duty_case", "duty_steps.task", "duty_joins.duty_case", "duty_reports.duty_case",
+        "duty_reports.from_case", "duty_reports.task", "duty_reports.from_task", "duty_reports.told_task",
+        "report_joins.duty_case", "report_questions.task", "case_notices.duty_case", "case_notices.told_task",
+        "case_reminders.duty_case", "case_reminders.task", "case_reminders.told_task", "agent_notes.duty_case",
+        "agent_notes.task")},
+    "reports.from_task": "read: a found task's report_up, with became_task (round 18)",
+    "reports.became_task": "read: the task that a found task's report became is found (round 18)",
+    "agent_messages.sender_task": "read: a found task's message, with agent_messages.task (round 18)",
+    "agent_messages.task": "read: the task that a found task's message went into is found, but a task above it "
+                           "(agent_messages.route 'above'; its parent now only for route NULL, round 23); written once "
+                           "with event_id, and kept when an agent's removal deletes the event (round 24). migrate fills "
+                           "an older message's once (message_task_fill): its own event, else the record of its way of "
+                           "delivery (report_questions.task, the asking message of an answer, the to_task of the "
+                           "sender's call in calls.args); else route 'unknown', and a found task that sent one makes "
+                           "every agent but the manager a hand (round 26)",
+    "events.task": "no: the task of one event; the task that a message went into is read from agent_messages.task, "
+                   "since an agent's removal deletes its events (round 24)",
+    "events.about": "no: the team task that a lead's news line is about, filed under the lead's own task "
+                    "(filed_about): supervision, which gives the team's task no work (round 19)",
+    "reports.about": "no: report_up's words of what it is about (T-7, C-3, an agent), which give no task work; the "
+                     "task that a found task's report became is read by became_task (round 19)",
+    "owner_reports.about": "no: the owner's message that an agent's report to the owner answers",
+    "ui_requests.about": "no: the owner's page (a task or a job) that the owner's message is about",
+    "memories.about": "no: a lesson's own tag, words of its agent",
+    "memory_fts.about": "no: the search copy of memories.about",
+    "tasks.case_id": "no: a verify case, not a duty's case",
+    "evidence.case_id": "no: a verify case, not a duty's case",
+    "memories.by_task": "no: the task that wrote a lesson; the closer's lesson is closed_by's",
+    "memory_shown.task": "no: a start that showed a lesson",
+    "questions.task": "no: the asker's own task; the answer is its requester's supervision",
+    "prompts.task": "no: the task's permission prompt; its decision is supervision",
+    "notes.task": "no: the owner's progress notes of its own task",
+    "steers.task": "no: the owner's words into a task",
+    "reminders.task": "no: the task that its own agent comes back to",
+    "triggers.task": "no: the template of a rule's tasks (text), not a task",
+    "trigger_runs.task": "no: the task that a run started, which tasks.trigger_run names back",
+    "trigger_runs.parent_task": "no: the lead's batch task, which tasks.parent holds too: a task that the case's "
+                                "task points at",
+    "trigger_runs.blocked_task": "no: the rule's own earlier task that a waiting run waits for; the next run's task "
+                                 "is a new event, with its own tie to a case",
+    "trigger_history.saved_by_task": "no: the session that saved its own rule",
+    "goals.next_task": "no: the manager's plan, and the manager confirms any fix",
+    "goal_steps.task": "no: the manager's order of a step; a step's task is no task below another step's",
+    "spends.task": "no: money of a goal's task",
+    "standing.setup_task": "no: a KPI's own setup task",
+    "standing.off_task": "no: a KPI's own off-target task",
+    "standing.parent_task": "no: the lead's still-off step of a KPI, supervision",
+    "sealed.task": "no: a login handed over gives access, not work; the task that opens it has its own links",
+    "sealed.bound_task": "no: the task that opened a handed login, with its own links",
+    "sealed.job": "no: a vault job, not a task",
+    "needs.door_task": "no: an owner's card about one task",
+    "needs.door_task_id": "no: an owner's card about one task",
+    "needs.takeover_task": "no: an owner's card about one task",
+    "jobs.task": "no: a vault job of one task",
+    "parent_holds.parent": "no: the owner's hold of a task's subtasks, which tasks.parent holds",
+    "capp_tokens.parent": "no: a connected app's token, not a task",
+    "conversation_messages.task": "no: a person's conversation's message about one task",
+    "removed_tasks.task": "no: a removed person's task",
+    # columns that main gained after the series (decided at its port onto the hub package, December 2026)
+    "questions.answer_task": "no: B5's answer task of a person's question (answer_admit_rows): its holder's answer is "
+                             "supervision, as for questions.task",
+    "page_rows.about": "no: the person whose row of a shared page another session writes now (page_write_row), not a "
+                       "task",
+    "page_record.about": "no: the same person, in the page's record of that write",
+    **{f"{t}.task": _ONE for t in (
+        "acts", "agent_limits", "attempts", "calls", "door_record", "history", "holds", "home_items", "mac_setups",
+        "outcomes", "placements", "session_credentials", "signin_records", "task_labels", "thread_events",
+        "page_rows", "page_record", "task_output_files", "task_repo_refs")},
+}
+
+
+class RepeatExplained(Base):
+    """A repeat whose cause is fixed ends its mark once its case says so with the change itself: closed handled, a
+    'cause' and a 'prevented' record, and 'prevented' names a completed task of a case of this duty, the repeat's own
+    case included, as a real fix most often is. Before, the mark stayed for the whole window, and each mark started a
+    review of its holder for nothing (an old pair, fixed and recorded, marked five reviews in a row)."""
+    KEY = "pool/signed-out"
+
+    def setUp(self):
+        super().setUp()
+        self.r = self.duty(watch=[{"kind": "check", "check": CHECK}])
+        self.first = self.repeat("The pool is signed out")
+        hub.q("UPDATE duty_cases SET state='closed', closed=?, outcome='handled' WHERE id=?", (self.clock, self.first))
+        self.clock += 86400
+        self.second = self.repeat("The pool is signed out again")
+        self.fix = self.task_row("completed", self.second)       # the preventive change, a task of the repeat itself
+        self.session = self.task_row("working")                  # the holder's own session, of no case
+
+    def repeat(self, title):
+        with hub.transaction():
+            return hub.duty_new_case(self.r, self.KEY, title, "test", "hub", self.clock)
+
+    def task_row(self, state, case=None, owner="vps", created=None):
+        return hub.ins("INSERT INTO tasks(title,details,done_when,needs,owner,requester,state,created,attempt,"
+                       "duty_case) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       ("Retire the signed-out accounts", "x", "y", "none", owner, "manager", state,
+                        self.clock if created is None else created, 1, case))
+
+    def close(self, case, outcome="handled"):
+        hub.q("UPDATE duty_cases SET state='closed', closed=?, outcome=? WHERE id=?", (self.clock, outcome, case))
+
+    def record(self, who, step, text, case=None, task=None):
+        args = dict(request_id=str(uuid.uuid4()), case=hub.cref(self.case(case or self.second)), step=step, text=text)
+        if who != "manager":
+            args["task_id"] = hub.tref(task or self.session)
+        return self.tool(who, "record_step", **args)
+
+    def mark(self):
+        self.sweep(self.clock)
+        return hub.duty_row(self.r["id"])["marker_kind"]
+
+    def explain(self, fix, case=None, voucher="manager"):
+        """Closed handled, with its cause as its holder writes it after the close, and 'prevented' naming this fix as
+        the agent that checks the holder's results writes it (the manager, for a holder with no lead)."""
+        case = case or self.second
+        hub.q("DELETE FROM duty_steps WHERE duty_case=?", (case,))
+        self.close(case)
+        for who, step, text in (("vps", "cause", "Accounts signed out when the provider rotated its keys"),
+                                (voucher, "prevented", f"{hub.tref(fix)} renews the keys before they rotate")):
+            task = self.task_row("working", owner=who) if who not in ("vps", "manager") else None
+            text, error = self.record(who, step, text, case=case, task=task)
+            self.assertFalse(error, text)
+
+    def lead(self, peer=False):
+        """A lead above the holder, and with peer the other worker as the holder's peer under it."""
+        hub.TEAM["agents"]["lead"] = {"role": "lead", "runtime": "claude", "machine": "vps", "can": ["shell"]}
+        hub.TEAM["agents"]["vps"]["reports_to"] = "lead"
+        if peer:
+            hub.TEAM["agents"]["studio"]["reports_to"] = "lead"
+
+    def test_a_repeat_whose_fix_is_recorded_after_it_closed_loses_its_mark_and_a_newer_one_brings_it_back(self):
+        self.assertEqual(self.case(self.second)["repeated"], 1)
+        self.assertEqual(self.mark(), "repeat")
+        self.close(self.second)
+        self.assertEqual(self.mark(), "repeat")             # closed handled with no record: still a repeat
+        for who, step, text in (("vps", "cause", "Accounts signed out when the provider rotated its keys"),
+                                ("manager", "prevented", f"{hub.tref(self.fix)} renews the keys before they rotate")):
+            text, error = self.record(who, step, text)      # the holder's review and the manager's check, after it closed
+            self.assertFalse(error, text)
+        self.assertIsNone(self.mark())
+        # The same key once more: the newest repeat is not explained, so the mark is back at once.
+        self.clock += 86400
+        third = self.repeat("The pool is signed out a third time")
+        self.assertEqual(self.case(third)["repeated"], 1)
+        self.assertEqual(self.mark(), "repeat")
+        self.assertIn(hub.cref(self.case(third)), hub.duty_row(self.r["id"])["marker_detail"])
+
+    def test_a_fix_of_the_earlier_case_ends_the_mark_only_when_it_was_made_after_the_repeat_opened(self):
+        opened = self.case(self.second)["opened"]
+        # the earlier case's fix, done before the key came back: the repeat just proved that it did not work
+        self.explain(self.task_row("completed", self.first, created=opened - 3600))
+        self.assertEqual(self.mark(), "repeat")
+        # a new fix, made in the earlier case after the repeat opened (and at the very second it opened), counts
+        for created in (opened, opened + 3600):
+            with self.subTest(created=created - opened):
+                self.explain(self.task_row("completed", self.first, created=created))
+                self.assertIsNone(self.mark())
+        # the repeat's own case is not: a task of its own made before it opened is its fix all the same
+        self.explain(self.task_row("completed", self.second, created=opened - 1))
+        self.assertIsNone(self.mark())
+
+    def test_a_fix_made_in_the_task_that_opened_the_repeat_with_open_case_ends_the_mark(self):
+        self.explain(self.fix)                               # the earlier repeat is explained: only the new one counts
+        self.assertIsNone(self.mark())
+        self.clock += 86400
+        running = self.task_row("working")                   # the holder's session finds the key back, an hour later
+        self.clock += 3600
+        text, error = self.tool("vps", "open_case", request_id=str(uuid.uuid4()), responsibility=hub.rref(self.r["id"]),
+                                key=self.KEY, title="The pool is signed out a third time", repeat=True,
+                                task_id=hub.tref(running))
+        self.assertFalse(error, text)
+        case = hub.q1("SELECT * FROM duty_cases WHERE opened_in=?", (running,))
+        self.assertEqual(case["repeated"], 1)
+        task = hub.q1("SELECT * FROM tasks WHERE id=?", (running,))
+        self.assertEqual(task["duty_case"], case["id"])      # the task that opened it joined it ...
+        self.assertLess(task["created"], case["opened"])     # ... and was made before it opened
+        self.assertEqual(self.mark(), "repeat")
+        hub.q("UPDATE tasks SET state='completed' WHERE id=?", (running,))
+        self.explain(running, case=case["id"])
+        self.assertIsNone(self.mark())
+
+    def test_an_explained_repeat_of_another_key_hides_no_unexplained_one(self):
+        with hub.transaction():
+            other = hub.duty_new_case(self.r, "pool/expired", "The pool's cards expired", "test", "hub", self.clock)
+        self.close(other)
+        self.clock += 3600
+        with hub.transaction():
+            later = hub.duty_new_case(self.r, "pool/expired", "The pool's cards expired again", "test", "hub",
+                                      self.clock)
+        self.assertEqual(self.case(later)["repeated"], 1)
+        self.explain(self.task_row("completed", later), case=later)     # the newest repeat is explained
+        for state, outcome in (("open", None), ("closed", "failed")):   # the older one of the other key is not
+            with self.subTest(state=state, outcome=outcome):
+                hub.q("UPDATE duty_cases SET state=?, outcome=? WHERE id=?", (state, outcome, self.second))
+                self.assertEqual(self.mark(), "repeat")
+                detail = hub.duty_row(self.r["id"])["marker_detail"]
+                self.assertIn(hub.cref(self.case(self.second)), detail)
+                self.assertIn(self.KEY, detail)
+        self.explain(self.fix)                                          # both explained: no mark
+        self.assertIsNone(self.mark())
+        # a newer repeat of either key, unexplained, flags at once, by its own name
+        self.clock += 3600
+        newest = self.repeat("The pool is signed out a third time")
+        self.assertEqual(self.mark(), "repeat")
+        self.assertIn(hub.cref(self.case(newest)), hub.duty_row(self.r["id"])["marker_detail"])
+
+    def test_a_completed_task_of_no_case_or_of_another_duty_ends_no_mark(self):
+        other = self.duty(text="Weekly report. Write it every Monday.")
+        with hub.transaction():
+            elsewhere = hub.duty_new_case(other, "report/late", "The report is late", "test", "hub", self.clock)
+        for name, fix in (("an owner-chat or plain task", self.task_row("completed")),
+                          ("a task of another duty's case", self.task_row("completed", elsewhere))):
+            with self.subTest(name):
+                self.explain(fix)
+                self.assertEqual(self.mark(), "repeat")
+        self.explain(self.fix)                               # the same records with the repeat's own fix: it goes
+        self.assertIsNone(self.mark())
+
+    def test_cause_and_prevented_count_only_from_the_manager_or_an_agent_whose_shell_box_is_on_now(self):
+        """A Shell-off holder gets no duty review and holds no tool that fixes a duty: its own records of its repeat
+        would hide the manager's only sign of it. Rows written before its typed record_step refused them included."""
+        self.explain(self.fix)                                  # the holder's cause, while its Shell box is on
+        self.assertIsNone(self.mark())
+        hub.TEAM["agents"]["vps"]["can"] = []                   # its Shell box is off now: its cause counts no more
+        self.assertTrue(hub.shell_off("vps"))
+        self.assertEqual(self.mark(), "repeat")
+        hub.q("UPDATE duty_steps SET by='manager' WHERE duty_case=? AND key='cause'", (self.second,))
+        self.assertIsNone(self.mark())                          # the same cause by the manager ends it
+
+    def test_the_holders_own_prevented_naming_its_case_session_ends_no_mark(self):
+        """The reader's finding of round 7, 30 November 2026: every handled repeat has a completed task of its own
+        case, the holder's case session, so a holder whose Shell box is on cleared a real repeat with words alone by
+        naming that task in 'prevented'. The holder's 'prevented' is a proposal; the same line by the manager counts."""
+        session = self.task_row("working", self.second)         # the holder's session of the repeat itself
+        hub.q("UPDATE tasks SET state='completed' WHERE id=?", (session,))
+        self.close(self.second)
+        text, error = self.record("vps", "cause", "Accounts signed out when the provider rotated its keys", task=session)
+        self.assertFalse(error, text)
+        text, error = self.record("vps", "prevented", f"{hub.tref(session)} looked at it", task=session)
+        self.assertTrue(error, text)                            # refused: its proposal goes under a label of its own
+        self.assertIn("Record your proposal under another label of your own", text)
+        self.assertIn("this case is closed and takes no other label, so send it to", text)
+        self.assertIsNone(hub.q1("SELECT 1 FROM duty_steps WHERE duty_case=? AND key='prevented'", (self.second,)))
+        self.assertEqual(self.mark(), "repeat")
+        self.assertFalse(self.record("manager", "prevented", f"{hub.tref(session)} looked at it")[1])
+        self.assertIsNone(self.mark())
+
+    def test_the_holder_cannot_write_prevented_on_an_open_case_and_writes_its_proposal_under_another_label(self):
+        self.assertEqual(self.case(self.second)["state"], "open")
+        text, error = self.record("vps", "prevented", f"{hub.tref(self.fix)} renews the keys")
+        self.assertTrue(error, text)
+        self.assertIn("Record your proposal under another label of your own", text)
+        self.assertFalse(self.record("vps", "proposed fix", f"{hub.tref(self.fix)} renews the keys")[1])
+        self.assertEqual({s["key"] for s in hub.duty_steps_of(self.second)}, {"proposed fix"})
+        self.assertFalse(self.record("manager", "prevented", f"{hub.tref(self.fix)} renews the keys")[1])
+
+    def test_a_fix_refused_at_its_check_ends_no_mark_even_when_the_manager_names_it(self):
+        self.explain(self.fix)
+        self.assertIsNone(self.mark())
+        for accepted, mark in ((0, "repeat"), (1, None), (None, None)):
+            with self.subTest(accepted=accepted):
+                hub.q("UPDATE tasks SET accepted=? WHERE id=?", (accepted, self.fix))
+                self.assertEqual(self.mark(), mark)
+
+    def test_the_r4_shape_ends_once_the_holder_writes_cause_and_its_checker_writes_prevented(self):
+        """R-4 of 30 November 2026: C-412 closed handled, its key came back as C-914, and C-914's own completed task
+        was the fix. The holder records 'cause'; the one that checks its results records 'prevented': its lead, or the
+        manager for a holder with no lead."""
+        for voucher in ("manager", "lead"):
+            with self.subTest(voucher=voucher):
+                if voucher == "lead":
+                    self.lead()
+                self.assertEqual(hub.repeat_voucher("vps"), voucher)
+                hub.q("DELETE FROM duty_steps WHERE duty_case=?", (self.second,))
+                self.assertEqual(self.mark(), "repeat")
+                self.explain(self.fix, voucher=voucher)
+                self.assertIsNone(self.mark())
+
+    def test_a_leads_prevented_counts_and_a_peers_does_not(self):
+        self.lead(peer=True)
+        self.explain(self.fix, voucher="lead")
+        self.assertIsNone(self.mark())
+        hub.q("UPDATE duty_steps SET by='studio' WHERE duty_case=? AND key='prevented'", (self.second,))
+        self.assertEqual(self.mark(), "repeat")                 # the holder's peer checks none of its results
+        hub.q("UPDATE duty_steps SET by='lead' WHERE duty_case=? AND key='prevented'", (self.second,))
+        self.assertIsNone(self.mark())
+        hub.TEAM["agents"]["lead"]["can"] = []                  # a lead that cannot act checks nothing: the manager does
+        self.assertEqual(hub.repeat_voucher("vps"), "manager")
+        self.assertEqual(self.mark(), "repeat")
+
+    def test_cause_and_prevented_on_a_closed_case_set_no_first_step(self):
+        self.close(self.second)
+        self.assertIsNone(self.case(self.second)["first_step"])
+        self.explain(self.fix)
+        self.assertIsNone(self.case(self.second)["first_step"])
+        self.assertIsNone(self.mark())
+
+    def test_words_alone_or_a_fix_that_is_no_fix_end_no_mark(self):
+        running = self.task_row("working")
+        cause = "Accounts signed out when the provider rotated its keys"
+        fix = f"{hub.tref(self.fix)} renews the keys before they rotate"
+        for outcome, steps in (("handled", {"cause": cause, "prevented": "We now renew the keys before they rotate"}),
+                               ("handled", {"cause": cause, "prevented": f"{hub.tref(running)} renews the keys"}),
+                               ("handled", {"cause": cause, "prevented": "T-99999 renews the keys"}),
+                               ("handled", {"cause": cause, "prevented": f"X{hub.tref(self.fix)} renews the keys"}),
+                               ("handled", {"prevented": fix}),
+                               ("handled", {"cause": cause}),
+                               ("no_action", {"cause": cause, "prevented": fix})):
+            with self.subTest(outcome=outcome, steps=steps):
+                hub.q("DELETE FROM duty_steps WHERE duty_case=?", (self.second,))
+                self.close(self.second, outcome)
+                for step, text in steps.items():
+                    text, error = self.record("manager", step, text)
+                    self.assertFalse(error, text)
+                self.assertEqual(self.mark(), "repeat")
+        # the same records with the real fix, closed handled: the mark goes, so each refusal above was its own rule
+        hub.q("DELETE FROM duty_steps WHERE duty_case=?", (self.second,))
+        self.close(self.second)
+        for step, text in (("cause", cause), ("prevented", fix)):
+            self.assertFalse(self.record("manager", step, text)[1])
+        self.assertIsNone(self.mark())
+
+    def test_a_closed_case_takes_only_cause_and_prevented_of_a_recent_repeat_from_its_holder_or_the_manager(self):
+        closed = f"{hub.cref(self.case(self.second))} is closed. A closed case keeps its records; a new event is a " \
+                 f"new case."
+        self.close(self.second)
+        for who, step in (("vps", "cause"), ("vps", "prevented"), ("manager", "cause"), ("manager", "prevented")):
+            text, error = self.record(who, step, f"{step} written by {who}")
+            self.assertEqual(bool(error), (who, step) == ("vps", "prevented"), text)   # the holder's is refused
+        keys = {s["key"]: s["text"] for s in hub.duty_steps_of(self.second)}
+        self.assertEqual(keys, {"cause": "cause written by manager", "prevented": "prevented written by manager"})
+        # any other key, a case that is no repeat, and a reader that is not its holder keep today's refusal
+        text, error = self.record("vps", "the fix", "Renewed the keys")
+        self.assertTrue(error)
+        self.assertEqual(text, closed)
+        text, error = self.record("vps", "Cause", "Rotated keys")
+        self.assertTrue(error)
+        self.assertEqual(text, closed)
+        text, error = self.record("vps", "cause", "Rotated keys", case=self.first)
+        self.assertTrue(error)
+        self.assertIn(f"{hub.cref(self.case(self.first))} is closed.", text)
+        hub.TEAM["agents"]["lead"] = {"role": "lead", "runtime": "claude", "machine": "vps", "can": ["shell"]}
+        hub.TEAM["agents"]["vps"]["reports_to"] = "lead"
+        self.assertTrue(hub.case_reader("lead", self.case(self.second), hub.duty_row(self.r["id"])))
+        text, error = self.record("lead", "cause", "Rotated keys", task=self.task_row("working", owner="lead"))
+        self.assertTrue(error)
+        self.assertEqual(text, closed)
+        text, error = self.record("lead", " prevented ", "Rotated keys", task=self.task_row("working", owner="lead"))
+        self.assertFalse(error, text)                           # the holder's lead vouches for the fix, step normalised
+        self.assertEqual(hub.q1("SELECT by FROM duty_steps WHERE duty_case=? AND key='prevented'", (self.second,))["by"],
+                         "lead")
+        # a repeat opened before the window is an old one: closed for good
+        hub.q("UPDATE duty_cases SET opened=? WHERE id=?",
+              (self.clock - hub.DUTY_REPEAT_DAYS * 86400 - 60, self.second))
+        for who, step in (("vps", "cause"), ("lead", "prevented")):
+            text, error = self.record(who, step, "Renewed the keys",
+                                      task=self.task_row("working", owner=who) if who == "lead" else None)
+            self.assertTrue(error)
+            self.assertEqual(text, closed)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM duty_steps WHERE duty_case=?", (self.first,))["n"], 0)
+
+    def test_a_lead_that_holds_the_duty_cannot_write_prevented_so_moving_the_duty_to_its_report_clears_nothing(self):
+        """The reader's probe of round 8, 30 November 2026: a lead that holds the duty recorded 'cause' and
+        'prevented' (naming its own case task) as holder, which rightly ended no mark, since the manager checks its
+        results; then it moved the duty to its own report with set_duty, became that agent's voucher, and its old row
+        cleared the mark with nobody vouching. Now its 'prevented' is refused, and a row that it wrote before this
+        rule names its own task, which no voucher confirms."""
+        hub.TEAM["agents"]["lead"] = {"role": "lead", "runtime": "claude", "machine": "vps", "can": ["shell"]}
+        hub.TEAM["agents"]["studio"]["reports_to"] = "lead"
+        hub.q("UPDATE responsibilities SET agent='lead' WHERE id=?", (self.r["id"],))
+        self.assertEqual(hub.repeat_voucher("lead"), "manager")
+        own = self.task_row("completed", self.second, owner="lead")    # the lead's own case task of the repeat
+        self.close(self.second)
+        text, error = self.record("lead", "cause", "Accounts signed out when the provider rotated its keys", task=own)
+        self.assertFalse(error, text)
+        text, error = self.record("lead", "prevented", f"{hub.tref(own)} renews the keys", task=own)
+        self.assertTrue(error, text)
+        self.assertIn("Record your proposal under another label of your own", text)
+        self.assertIsNone(hub.q1("SELECT 1 FROM duty_steps WHERE duty_case=? AND key='prevented'", (self.second,)))
+        # the row as round 7 stored it, from before this refusal
+        hub.q("INSERT INTO duty_steps(duty_case,key,text,task,by,ts) VALUES(?,'prevented',?,?,'lead',?)",
+              (self.second, f"{hub.tref(own)} renews the keys", own, self.clock))
+        self.assertEqual(self.mark(), "repeat")
+        session = self.task_row("working", owner="lead")
+        self.assertFalse(self.tool("lead", "see_responsibilities", task_id=hub.tref(session))[1])
+        text, error = self.tool("lead", "set_duty", request_id=str(uuid.uuid4()), task_id=hub.tref(session),
+                                responsibility=hub.rref(self.r["id"]), agent="studio")
+        self.assertFalse(error, text)
+        self.assertEqual(hub.duty_row(self.r["id"])["agent"], "studio")
+        self.assertEqual(hub.repeat_voucher("studio"), "lead")
+        self.assertEqual(self.mark(), "repeat")                          # the mark stays
+        text, error = self.record("lead", "prevented", f"{hub.tref(own)} renews the keys", task=session)
+        self.assertTrue(error, text)                                     # the voucher now, with a hand in the case
+        self.assertIn("you own a task of it, so only the manager", text)
+        self.assertEqual(self.mark(), "repeat")
+        self.assertFalse(self.record("manager", "prevented", f"{hub.tref(own)} renews the keys")[1])
+        self.assertIsNone(self.mark())
+
+    def test_a_voucher_naming_its_own_completed_task_clears_no_mark_and_the_manager_naming_it_does(self):
+        """The reader's second finding of round 8: the manager gave the holder's lead a task in the repeat's case,
+        the lead completed it (the hub accepts a case task itself) and then named it in 'prevented'. The one that
+        checks the holder's results checks no work of its own: here its task of another case of the duty, made after
+        the repeat opened, since a task of the repeat's own case refuses it outright (the next test)."""
+        self.lead()
+        with hub.transaction():
+            other = hub.duty_new_case(self.r, "pool/other", "Another pool event", "test", "hub", self.clock)
+        own = self.task_row("completed", other, owner="lead")
+        self.explain(own, voucher="lead")
+        self.assertEqual(self.mark(), "repeat")
+        self.explain(self.fix, voucher="lead")                           # the holder's fix, vouched by its lead
+        self.assertIsNone(self.mark())
+        self.explain(own, voucher="manager")                             # the manager may name the lead's task
+        self.assertIsNone(self.mark())
+
+    def lead_row(self, case, text):
+        """A 'prevented' row by the lead as record_step stored it before round 9 refused it."""
+        hub.q("DELETE FROM duty_steps WHERE duty_case=? AND key='prevented'", (case,))
+        hub.q("INSERT INTO duty_steps(duty_case,key,text,task,by,ts) VALUES(?,'prevented',?,NULL,'lead',?)",
+              (case, text, self.clock))
+
+    def test_a_voucher_that_owns_a_task_of_the_repeats_case_confirms_no_fix_of_it(self):
+        """Round 9, (2): a voucher with any task of the repeated case, in any state, had a hand in it."""
+        self.lead()
+        self.explain(self.fix, voucher="lead")
+        self.assertIsNone(self.mark())
+        for state in ("working", "completed", "failed"):
+            with self.subTest(state=state):
+                theirs = self.task_row(state, self.second, owner="lead")
+                self.assertEqual(self.mark(), "repeat")                   # the lead's row counts no more
+                text, error = self.record("lead", "prevented", f"{hub.tref(self.fix)} renews the keys",
+                                          task=self.task_row("working", owner="lead"))
+                self.assertTrue(error, text)
+                self.assertIn("and you own a task of it, so only the manager (", text)
+                self.assertIn("send it to", text)
+                hub.q("DELETE FROM tasks WHERE id=?", (theirs,))
+                self.lead_row(self.second, f"{hub.tref(self.fix)} renews the keys")
+                self.assertIsNone(self.mark())                            # without that task it counts again
+        self.task_row("working", self.second, owner="lead")
+        self.assertFalse(self.record("manager", "prevented", f"{hub.tref(self.fix)} renews the keys")[1])
+        self.assertIsNone(self.mark())                                    # the manager confirms it all the same
+
+    def test_a_voucher_that_wrote_the_repeats_cause_confirms_no_fix_of_it(self):
+        """Round 9, (3): the cause and the confirmation of its fix come from two different agents, but the manager's."""
+        self.lead()
+        cause = "Accounts signed out when the provider rotated its keys"
+        task = self.task_row("working", owner="lead")
+        self.assertFalse(self.record("lead", "cause", cause, task=task)[1])     # on the open case
+        self.close(self.second)
+        text, error = self.record("lead", "prevented", f"{hub.tref(self.fix)} renews the keys", task=task)
+        self.assertTrue(error, text)
+        self.assertIn("and you wrote its cause, so only the manager (", text)
+        self.lead_row(self.second, f"{hub.tref(self.fix)} renews the keys")
+        self.assertEqual(self.mark(), "repeat")
+        self.assertFalse(self.record("vps", "cause", cause)[1])                 # the holder's cause replaces it
+        self.assertEqual(self.mark(), "repeat")                                 # and the lead still wrote one
+        self.assertFalse(self.record("manager", "prevented", f"{hub.tref(self.fix)} renews the keys")[1])
+        self.assertIsNone(self.mark())
+
+    def test_a_voucher_whose_cause_the_holder_wrote_again_still_confirms_no_fix(self):
+        """The reader's probe of round 11, 30 November 2026: the lead writes the cause on the open repeat, the holder
+        writes it again (the case line asks the holder for it), which replaces the row and its writer, and the case
+        closes. The lead still wrote a cause of it: its 'prevented' naming the holder's completed fix is refused, the
+        mark stays, and the manager's ends it."""
+        self.lead()
+        cause = "Accounts signed out when the provider rotated its keys"
+        task = self.task_row("working", owner="lead")
+        self.assertFalse(self.record("lead", "cause", cause, task=task)[1])
+        self.assertFalse(self.record("vps", "cause", cause + ", seen again")[1])
+        self.assertEqual(hub.q1("SELECT by FROM duty_steps WHERE duty_case=? AND key='cause'", (self.second,))["by"],
+                         "vps")
+        self.close(self.second)
+        text, error = self.record("lead", "prevented", f"{hub.tref(self.fix)} renews the keys", task=task)
+        self.assertTrue(error, text)
+        self.assertIn("and you wrote its cause, so only the manager (", text)
+        self.assertIsNone(hub.q1("SELECT 1 FROM duty_steps WHERE duty_case=? AND key='prevented'", (self.second,)))
+        self.assertEqual(self.mark(), "repeat")
+        self.lead_row(self.second, f"{hub.tref(self.fix)} renews the keys")      # a row from before: ends nothing
+        self.assertEqual(self.mark(), "repeat")
+        self.assertFalse(self.record("manager", "prevented", f"{hub.tref(self.fix)} renews the keys")[1])
+        self.assertIsNone(self.mark())
+
+    def test_a_voucher_whose_task_opened_the_repeat_and_then_another_case_confirms_no_fix_of_it(self):
+        """The reader's probe of round 12, 30 November 2026: the lead opens the repeat with open_case from its own
+        task, then another case from the same task, which takes the task out of both cases (tasks.duty_case NULL)
+        while duty_cases.opened_in still names it. The holder's fix completes, the case closes handled with the
+        holder's cause, and the lead's 'prevented' is refused: it opened the case. The manager's ends the mark."""
+        self.lead()
+        self.explain(self.fix)                               # the earlier repeat is explained: only the new one counts
+        self.assertIsNone(self.mark())
+        self.clock += 86400
+        mine = self.task_row("working", owner="lead")
+        for key, extra in ((self.KEY, {"repeat": True}), ("other/key", {})):
+            text, error = self.tool("lead", "open_case", request_id=str(uuid.uuid4()),
+                                    responsibility=hub.rref(self.r["id"]), key=key, title="The pool is signed out",
+                                    task_id=hub.tref(mine), **extra)
+            self.assertFalse(error, text)
+        repeat = hub.q1("SELECT * FROM duty_cases WHERE opened_in=? AND key=?", (mine, self.KEY))
+        self.assertEqual((repeat["repeated"], repeat["holder"]), (1, "vps"))
+        self.assertIsNone(hub.q1("SELECT duty_case FROM tasks WHERE id=?", (mine,))["duty_case"])
+        fix = self.task_row("completed", repeat["id"])
+        self.close(repeat["id"])
+        self.assertFalse(self.record("vps", "cause", "Accounts signed out when the provider rotated its keys",
+                                     case=repeat["id"])[1])
+        text, error = self.record("lead", "prevented", f"{hub.tref(fix)} renews the keys", case=repeat["id"], task=mine)
+        self.assertTrue(error, text)
+        self.assertIn("and you opened it, so only the manager (", text)
+        self.assertIsNone(hub.q1("SELECT 1 FROM duty_steps WHERE duty_case=? AND key='prevented'", (repeat["id"],)))
+        self.assertEqual(self.mark(), "repeat")
+        self.lead_row(repeat["id"], f"{hub.tref(fix)} renews the keys")      # a row written all the same
+        self.assertEqual(self.mark(), "repeat")
+        self.assertFalse(self.record("manager", "prevented", f"{hub.tref(fix)} renews the keys", case=repeat["id"])[1])
+        self.assertIsNone(self.mark())
+
+    def refused_then_manager(self, hand, case=None, task=None):
+        """The holder's fix and cause on the closed repeat; the lead's 'prevented' is refused for its hand, a row of it
+        written all the same ends no mark, and the manager's does."""
+        case = case or self.second
+        fix = self.fix if case == self.second else self.task_row("completed", case)
+        self.close(case)
+        self.assertFalse(self.record("vps", "cause", "Accounts signed out when the provider rotated its keys",
+                                     case=case)[1])
+        text, error = self.record("lead", "prevented", f"{hub.tref(fix)} renews the keys", case=case,
+                                  task=task or self.task_row("working", owner="lead"))
+        self.assertTrue(error, text)
+        self.assertIn(f"and {hand}, so only the manager (", text)
+        self.assertIsNone(hub.q1("SELECT 1 FROM duty_steps WHERE duty_case=? AND key='prevented'", (case,)))
+        self.assertEqual(self.mark(), "repeat")
+        self.lead_row(case, f"{hub.tref(fix)} renews the keys")
+        self.assertEqual(self.mark(), "repeat")
+        self.assertFalse(self.record("manager", "prevented", f"{hub.tref(fix)} renews the keys", case=case)[1])
+        self.assertIsNone(self.mark())
+
+    def test_a_voucher_that_wrote_any_step_that_stands_confirms_no_fix(self):
+        """Round 13, duty_steps.by: a step of any label, not only 'cause', is a hand. Its task is taken off the row,
+        so only the writer column says it."""
+        self.lead()
+        self.assertFalse(self.record("lead", "found", "Keys rotated again",
+                                     task=self.task_row("working", owner="lead"))[1])
+        hub.q("UPDATE duty_steps SET task=NULL WHERE duty_case=?", (self.second,))
+        hub.q("DELETE FROM duty_history WHERE kind='step'")            # only the current row says it
+        self.refused_then_manager("you wrote a step of it")
+
+    def test_a_voucher_whose_step_another_agent_wrote_again_still_confirms_no_fix(self):
+        """Round 13, duty_history: the holder writes the lead's 'found' again, which replaces its writer and its task;
+        the duty's history still has the lead's line."""
+        self.lead()
+        self.assertFalse(self.record("lead", "found", "Keys rotated again",
+                                     task=self.task_row("working", owner="lead"))[1])
+        self.assertFalse(self.record("vps", "found", "Keys rotated again, seen twice")[1])
+        self.assertEqual(hub.q1("SELECT by FROM duty_steps WHERE duty_case=? AND key='found'", (self.second,))["by"],
+                         "vps")
+        self.refused_then_manager("you wrote a step of it")
+
+    def test_a_voucher_that_owns_a_task_a_step_names_confirms_no_fix(self):
+        """Round 13, duty_steps.task: the manager records a step that names a task of the lead's, which no
+        tasks.duty_case ties to the case."""
+        self.lead()
+        theirs = self.task_row("working", owner="lead")
+        args = dict(request_id=str(uuid.uuid4()), case=hub.cref(self.case(self.second)), step="found",
+                    text="Keys rotated again", task_id=hub.tref(theirs))
+        text, error = self.tool("manager", "record_step", **args)
+        self.assertFalse(error, text)
+        self.assertEqual(hub.q1("SELECT task FROM duty_steps WHERE duty_case=? AND key='found'", (self.second,))["task"],
+                         theirs)
+        self.refused_then_manager("you own a task that one of its steps names")
+
+    def test_a_voucher_that_owns_a_task_of_the_case_confirms_no_fix_round_13(self):
+        """tasks.duty_case, as round 9 read it, through the same steps as the other columns."""
+        self.lead()
+        self.task_row("completed", self.second, owner="lead")
+        self.refused_then_manager("you own a task of it")
+
+    def test_a_voucher_that_opened_the_case_confirms_no_fix_round_13(self):
+        """duty_cases.opened_in, as round 12 read it, with no other tie: no task of the case and no step."""
+        self.lead()
+        mine = self.task_row("failed", owner="lead")
+        hub.q("UPDATE duty_cases SET opened_in=? WHERE id=?", (mine, self.second))
+        self.refused_then_manager("you opened it")
+
+    def test_a_label_that_begins_like_prevented_is_a_hand(self):
+        """A history line reads "<case> <label>: <text>", so a label "prevented: x" reads like a 'prevented'. Once the
+        case has such a label, each such line of the agent counts as a hand."""
+        self.lead()
+        self.assertFalse(self.record("lead", "prevented: draft", "Renew the keys",
+                                     task=self.task_row("working", owner="lead"))[1])
+        self.assertFalse(self.record("vps", "prevented: draft", "Renew the keys before they rotate")[1])
+        self.refused_then_manager("you wrote a step of it")
+
+    def hand(self):
+        return hub.repeat_hand("lead", self.case(self.second))
+
+    def test_a_lead_whose_own_duty_joined_the_repeat_confirms_no_fix_round_14(self):
+        """The reader's probe of round 13 (T-4265, Probe2): the lead's own duty opens the same key while the repeat is
+        open, so open_case joins it to the repeat and the lead's duty works in it. The join sets no opened_in and no
+        tasks.duty_case, and its history line sits under the lead's duty; the lead's 'prevented' was accepted."""
+        self.lead()
+        mine = self.duty(agent="lead", text="Watch the pool's sign-ins for the lead's team. Each day.")
+        text, error = self.tool("lead", "open_case", request_id=str(uuid.uuid4()), responsibility=hub.rref(mine["id"]),
+                                key=self.KEY, title="The pool is signed out",
+                                task_id=hub.tref(self.task_row("working", owner="lead")))
+        self.assertFalse(error, text)
+        self.assertEqual([dict(x) for x in hub.q("SELECT duty_case, responsibility, holder FROM duty_joins")],
+                         [{"duty_case": self.second, "responsibility": mine["id"], "holder": "lead"}])
+        self.assertIsNone(hub.q1("SELECT 1 FROM tasks WHERE duty_case=? AND owner='lead'", (self.second,)))
+        self.refused_then_manager("a duty of yours works in it")
+
+    def test_each_record_of_a_join_is_read_after_the_joined_duty_moves(self):
+        """duty_joins: the holder at the join stays a hand after the duty moves; on a join from before that column,
+        the 'case_joined' line names whoever made the join; and the joined duty's holder now is a hand."""
+        self.lead()
+        mine = self.duty(agent="lead", text="Watch the pool's sign-ins for the lead's team. Each day.")
+        self.assertFalse(self.tool("lead", "open_case", request_id=str(uuid.uuid4()),
+                                   responsibility=hub.rref(mine["id"]), key=self.KEY, title="The pool is signed out",
+                                   task_id=hub.tref(self.task_row("working", owner="lead")))[1])
+        hub.q("UPDATE responsibilities SET agent='studio' WHERE id=?", (mine["id"],))
+        self.assertEqual(self.hand(), "a duty of yours works in it")             # duty_joins.holder
+        hub.q("UPDATE duty_joins SET holder=NULL")
+        self.assertEqual(self.hand(), "a duty of yours works in it")             # its case_joined line
+        hub.q("DELETE FROM duty_history WHERE kind='case_joined'")
+        self.assertIsNone(self.hand())
+        hub.q("UPDATE responsibilities SET agent='lead' WHERE id=?", (mine["id"],))
+        self.assertEqual(self.hand(), "a duty of yours works in it")             # its holder now
+        hub.q("UPDATE responsibilities SET agent='studio' WHERE id=?", (mine["id"],))
+        hub.q("UPDATE duty_joins SET holder='studio'")
+        self.assertIsNone(self.hand())               # another agent's join is no hand of the lead's
+        hub.q("UPDATE duty_joins SET holder='lead'")
+        self.refused_then_manager("a duty of yours works in it")
+
+    def test_the_joins_holder_column_is_added_to_an_older_database(self):
+        hub.q("ALTER TABLE duty_joins DROP COLUMN holder")
+        self.assertEqual(hub.migrate(), [])
+        self.assertIn("holder", {c["name"] for c in hub.q("PRAGMA table_info(duty_joins)")})
+
+    def test_a_voucher_that_opened_the_case_with_no_task_confirms_no_fix(self):
+        """duty_cases.by: open_case writes its caller, and with no task_id nothing else ties it to the case."""
+        self.lead()
+        hub.q("UPDATE duty_cases SET by='lead' WHERE id=?", (self.second,))
+        self.refused_then_manager("you opened it")
+
+    def report(self, **cols):
+        row = dict(from_duty=self.r["id"], from_case=self.first, from_task=self.task_row("completed"), ticket="t-1",
+                   to_duty=self.r["id"], symptom="Signed out", component="pool", ids="[]", created=self.clock)
+        row.update(cols)
+        return hub.ins(f"INSERT INTO duty_reports({','.join(row)}) VALUES({','.join('?' * len(row))})",
+                       tuple(row.values()))
+
+    def test_a_voucher_that_owns_a_task_of_a_report_of_the_case_confirms_no_fix(self):
+        """duty_reports.task, .from_task, .told_task of a report joined to the case or sent from it, and
+        report_questions.task of such a report: a report from the lead's own task counts too (round 14)."""
+        self.lead()
+        for case_col in ("duty_case", "from_case"):
+            for col in ("task", "from_task", "told_task", "question"):
+                with self.subTest(case_col=case_col, col=col):
+                    hub.q("DELETE FROM duty_reports")
+                    hub.q("DELETE FROM report_questions")
+                    theirs = self.task_row("completed", owner="lead")
+                    rid = self.report(**{case_col: self.second, **({} if col == "question" else {col: theirs})})
+                    self.assertIsNone(self.hand()) if col == "question" else None
+                    if col == "question":
+                        hub.q("INSERT INTO report_questions(message,report,task,created) VALUES(?,?,?,?)",
+                              (900 + rid, rid, theirs, self.clock))
+                    self.assertEqual(self.hand(), "you own a task of a report of it")
+        hub.q("DELETE FROM report_questions")
+        hub.q("DELETE FROM duty_reports")
+        self.assertIsNone(self.hand())
+        self.report(duty_case=self.second, from_task=self.task_row("completed", owner="lead"))
+        self.refused_then_manager("you own a task of a report of it")
+
+    def test_a_voucher_that_told_the_cases_tickets_confirms_no_fix(self):
+        """case_notices.by and .told_task."""
+        self.lead()
+        notice = hub.ins("INSERT INTO case_notices(duty_case,from_duty,ticket,words,by,created) VALUES(?,?,?,?,?,?)",
+                         (self.second, self.r["id"], "t-1", "Being fixed", "lead", self.clock))
+        self.assertEqual(self.hand(), "you told its tickets")
+        hub.q("UPDATE case_notices SET by='vps', told_task=? WHERE id=?",
+              (self.task_row("completed", owner="lead"), notice))
+        self.refused_then_manager("you told its tickets")
+
+    def test_a_voucher_that_owns_a_task_of_the_cases_time_confirms_no_fix(self):
+        """case_reminders.task and .told_task."""
+        self.lead()
+        mine = self.task_row("completed", owner="lead")
+        rem = hub.ins("INSERT INTO case_reminders(responsibility,key,duty_case,task,due,created) VALUES(?,?,?,?,?,?)",
+                      (self.r["id"], self.KEY, self.second, mine, self.clock, self.clock))
+        self.assertEqual(self.hand(), "you own a task of its time")
+        hub.q("UPDATE case_reminders SET task=?, told_task=? WHERE id=?", (self.session, mine, rem))
+        self.refused_then_manager("you own a task of its time")
+
+    def test_a_voucher_that_wrote_notes_in_the_cases_work_confirms_no_fix(self):
+        """agent_notes.duty_case, by its agent, its writer or the owner of its task."""
+        self.lead()
+        note = hub.ins("INSERT INTO agent_notes(agent,text,revision,created,by,task,duty_case,why) "
+                       "VALUES('lead','Check the pool',1,?,'lead',NULL,?,'x')", (self.clock, self.second))
+        self.assertEqual(self.hand(), "you wrote notes in its work")
+        hub.q("UPDATE agent_notes SET agent='vps', by='vps', task=? WHERE id=?",
+              (self.task_row("completed", owner="lead"), note))
+        self.assertEqual(self.hand(), "you wrote notes in its work")
+        hub.q("UPDATE agent_notes SET task=? WHERE id=?", (self.session, note))
+        self.assertIsNone(self.hand())
+        hub.q("UPDATE agent_notes SET by='lead' WHERE id=?", (note,))
+        self.refused_then_manager("you wrote notes in its work")
+
+    def join(self, rid, case):
+        text, error = self.tool("vps", "join_report", request_id=str(uuid.uuid4()), report=hub.dref(rid),
+                                case=hub.cref(self.case(case)), task_id=hub.tref(self.session))
+        self.assertFalse(error, text)
+
+    def test_a_report_moved_off_the_repeat_keeps_the_hands_of_its_tasks_round_15(self):
+        """The reader's probe of round 14 (T-4265, probe_round14): a report of the lead's own task joins the open
+        repeat, the repeat closes handled without covering it, and join_report moves it to a newer open case. That
+        overwrote duty_reports.duty_case, and the lead's 'prevented' on the repeat was accepted. The same for a
+        report whose ticket the lead's session told, and one whose question the lead's session answered."""
+        self.lead()
+        for col in ("from_task", "told_task", "question"):
+            with self.subTest(col=col):
+                hub.q("DELETE FROM duty_reports")
+                hub.q("DELETE FROM report_questions")
+                hub.q("DELETE FROM report_joins")
+                hub.q("UPDATE duty_cases SET state='open', outcome=NULL WHERE id=?", (self.second,))
+                hub.q("UPDATE duty_cases SET state='closed', outcome='handled' WHERE id<>?", (self.second,))
+                theirs = self.task_row("completed", owner="lead")
+                rid = self.report(**({"question": {}, "from_task": {"from_task": theirs}}.get(col)
+                                     or {"told_task": theirs}))
+                if col == "question":
+                    hub.q("INSERT INTO report_questions(message,report,task,created) VALUES(?,?,?,?)",
+                          (900 + rid, rid, theirs, self.clock))
+                self.join(rid, self.second)
+                self.assertEqual(self.hand(), "you own a task of a report of it")
+                self.close(self.second)
+                with hub.transaction():
+                    third = hub.duty_new_case(self.r, f"pool/other-{col}", "Another pool fault", "test", "hub",
+                                              self.clock)
+                self.join(rid, third)
+                self.assertEqual(hub.q1("SELECT duty_case FROM duty_reports WHERE id=?", (rid,))["duty_case"], third)
+                self.assertEqual({j["duty_case"] for j in hub.q("SELECT duty_case FROM report_joins WHERE report=?",
+                                                                 (rid,))}, {self.second, third})
+                self.assertEqual(self.hand(), "you own a task of a report of it")       # the repeat's hand stays
+                self.assertEqual(hub.repeat_hand("lead", self.case(third)), "you own a task of a report of it")
+        self.refused_then_manager("you own a task of a report of it")
+
+    def test_a_report_joined_before_report_joins_keeps_its_case_after_a_move(self):
+        """migrate fills report_joins from duty_reports.duty_case, once for each report and again at each start
+        with nothing new; a later move then keeps the hand, as for a report joined after it."""
+        self.lead()
+        rid = self.report(duty_case=self.second, joined=self.clock, from_task=self.task_row("completed", owner="lead"))
+        hub.q("DROP TABLE report_joins")           # a database from before it
+        self.assertEqual(hub.build_schema(), [])    # the table, and migrate's fill
+        self.assertEqual(hub.migrate(), [])         # a second start adds nothing
+        self.assertEqual([tuple(j) for j in hub.q("SELECT report, duty_case, ts FROM report_joins")],
+                         [(rid, self.second, self.clock)])
+        hub.q("UPDATE duty_reports SET duty_case=NULL WHERE id=?", (rid,))      # as a move overwrites it
+        self.refused_then_manager("you own a task of a report of it")
+
+    def test_the_leads_step_from_a_task_of_no_case_then_its_prevented_ends_no_mark(self):
+        """The reader's probe of round 12 (T-4262): the lead records 'found' in a new open repeat from its own task,
+        which no tasks.duty_case ties to it; the holder's fix completes, the case closes handled with the holder's
+        cause, and the lead's 'prevented' from the same task was accepted and ended the mark."""
+        self.lead()
+        self.explain(self.fix)
+        self.assertIsNone(self.mark())
+        self.clock += 86400
+        repeat = self.repeat("The pool is signed out a third time")
+        mine = self.task_row("working", owner="lead")
+        self.assertFalse(self.record("lead", "found", "Rotated keys again", case=repeat, task=mine)[1])
+        self.refused_then_manager("you wrote a step of it", case=repeat, task=mine)
+
+    def test_a_lead_that_gave_the_cases_work_still_confirms_its_fix(self):
+        """Giving the case's work with create_task case_id is no hand: that is the voucher's place. Its own
+        'prevented', written twice, is none either."""
+        self.lead()
+        session = self.task_row("working", owner="lead")
+        text, error = self.tool("lead", "create_task", owner="vps", title="Renew the keys before they rotate",
+                                done_when="The keys renew themselves", case_id=hub.cref(self.case(self.second)),
+                                task_id=hub.tref(session))
+        self.assertFalse(error, text)
+        given = hub.q1("SELECT id, owner FROM tasks WHERE duty_case=? AND id<>? ORDER BY id DESC",
+                       (self.second, self.fix))
+        self.assertEqual(given["owner"], "vps")
+        hub.q("UPDATE tasks SET state='completed' WHERE id=?", (given["id"],))
+        self.close(self.second)
+        self.assertFalse(self.record("vps", "cause", "Accounts signed out when the provider rotated its keys")[1])
+        for words in ("renews the keys", "renews the keys before they rotate"):
+            text, error = self.record("lead", "prevented", f"{hub.tref(given['id'])} {words}", task=session)
+            self.assertFalse(error, text)
+        self.assertIsNone(hub.repeat_hand("lead", self.case(self.second)))
+        self.assertIsNone(self.mark())
+
+    def studio_leads(self):
+        """The holder's peer studio becomes its lead (a team change, or set_duty to an agent under studio)."""
+        hub.TEAM["agents"]["studio"]["role"] = "lead"
+        hub.TEAM["agents"]["vps"]["reports_to"] = "studio"
+        self.assertEqual(hub.repeat_voucher("vps"), "studio")
+
+    def refused_for_studio(self):
+        self.close(self.second)
+        self.assertFalse(self.record("vps", "cause", "Accounts signed out when the provider rotated its keys")[1])
+        text, error = self.record("studio", "prevented", f"{hub.tref(self.fix)} renews the keys",
+                                  task=self.task_row("working", owner="studio"))
+        self.assertTrue(error, text)
+        self.assertIn("and you own a task below one of its tasks, so only the manager (", text)
+        self.assertEqual(self.mark(), "repeat")
+        self.assertFalse(self.record("manager", "prevented", f"{hub.tref(self.fix)} renews the keys")[1])
+        self.assertIsNone(self.mark())
+
+    def test_a_peer_task_that_the_cases_session_gave_is_a_hand_of_its_owner_once_it_is_the_voucher(self):
+        """Round 16, the reader's probe of round 15: the holder's case session gives its peer studio a peer task,
+        which carries no tasks.duty_case (create_task writes it only with case_id). Later studio becomes the holder's
+        voucher; its 'prevented' was accepted."""
+        case_task = self.task_row("working", self.second)
+        text, error = self.tool("vps", "create_task", owner="studio", title="Check the pool's keys",
+                                done_when="The keys are read", task_id=hub.tref(case_task))
+        self.assertFalse(error, text)
+        peer = hub.q1("SELECT id, parent, duty_case FROM tasks WHERE owner='studio' ORDER BY id DESC")
+        self.assertEqual((peer["parent"], peer["duty_case"]), (case_task, None))
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (case_task, peer["id"]))
+        self.studio_leads()
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def test_a_task_two_levels_below_a_task_that_a_step_names_is_a_hand(self):
+        """Depth 2, from a root that only duty_steps.task ties to the case: the holder's own session names it in a
+        step, a sub-agent's task of the holder's sits under it, and studio's task under that one."""
+        self.assertFalse(self.record("vps", "found", "The provider rotated its keys")[1])     # names self.session
+        middle = self.task_row("completed")
+        low = self.task_row("completed", owner="studio")
+        hub.q("UPDATE tasks SET parent=? WHERE id=?", (self.session, middle))
+        hub.q("UPDATE tasks SET parent=? WHERE id=?", (middle, low))
+        self.studio_leads()
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        hub.q("UPDATE tasks SET parent=NULL WHERE id=?", (middle,))            # the same task, cut from the chain
+        self.assertIsNone(hub.repeat_hand("studio", self.case(self.second)))
+        hub.q("UPDATE tasks SET parent=? WHERE id=?", (self.session, middle))
+        self.refused_for_studio()
+
+    def test_a_leads_batch_task_above_the_cases_task_is_no_hand(self):
+        """A task ABOVE a task of the case is no hand: open_case puts a lead's report's case task under the lead's
+        batch task (lead_batch_rows), and the lead, its voucher, still confirms the fix. A task of the lead's own
+        below that batch task, beside the case task, is none either."""
+        self.lead()
+        hub.TEAM["agents"]["lead"]["active"] = True
+        case_task = self.task_row("completed", self.second)
+        with hub.LOCK, hub.transaction():
+            batch = hub.lead_batch_rows("lead", self.clock)
+            hub.DB.execute("UPDATE tasks SET parent=? WHERE id=? AND parent IS NULL", (batch, case_task))
+        self.assertEqual(hub.get_task(batch)["owner"], "lead")
+        beside = self.task_row("working", owner="lead")
+        hub.q("UPDATE tasks SET parent=? WHERE id=?", (batch, beside))
+        self.assertIsNone(hub.repeat_hand("lead", self.case(self.second)))
+        self.close(self.second)
+        self.assertFalse(self.record("vps", "cause", "Accounts signed out when the provider rotated its keys")[1])
+        text, error = self.record("lead", "prevented", f"{hub.tref(self.fix)} renews the keys", task=beside)
+        self.assertFalse(error, text)
+        self.assertIsNone(self.mark())
+        # its own 'prevented' names its task; a task below that one is still no hand
+        below = self.task_row("working", owner="lead")
+        hub.q("UPDATE tasks SET parent=? WHERE id=?", (beside, below))
+        self.assertIsNone(hub.repeat_hand("lead", self.case(self.second)))
+        self.assertIsNone(self.mark())
+
+    def follow_up(self, field, case_task):
+        """The holder, from a session of its own that no record ties to the case, gives its peer studio a task that
+        follows a task of the case, or is a part of its job: the create_task row, with its parent the giving session."""
+        other = self.task_row("working")
+        text, error = self.tool("vps", "create_task", owner="studio", title="Fix what the case task left",
+                                done_when="The keys renew", task_id=hub.tref(other), **{field: hub.tref(case_task)})
+        self.assertFalse(error, text)
+        t = hub.q1("SELECT * FROM tasks WHERE owner='studio' ORDER BY id DESC")
+        self.assertEqual((t["parent"], t[field], t["duty_case"]), (other, case_task, None))
+        hub.q("UPDATE tasks SET state='completed' WHERE id=?", (t["id"],))
+        return t["id"]
+
+    def test_a_task_that_follows_a_task_of_the_case_is_a_hand_of_its_owner(self):
+        """Round 17, the reader's probe of round 16: the holder gives its peer studio, from a session with no tie to
+        the case, a task with create_task follows=<a case task>. studio does that fix, becomes the holder's voucher,
+        and its 'prevented' was accepted."""
+        self.follow_up("follows", self.task_row("completed", self.second))
+        self.studio_leads()
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def test_a_part_of_the_job_of_a_task_of_the_case_is_a_hand_of_its_owner(self):
+        """Round 17: the same with create_task job=<a case task>."""
+        self.follow_up("job", self.task_row("completed", self.second))
+        self.studio_leads()
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def test_a_subtask_of_a_follow_up_of_a_task_of_the_case_is_a_hand(self):
+        """Round 17, links in a mix: a task of the holder's follows a task of the case, and the session of that
+        follow-up gives studio a task (parent; create_task puts it in that session's job too). Cut the follows link
+        and the hand goes."""
+        case_task = self.task_row("completed", self.second)
+        follow = self.task_row("working")
+        hub.q("UPDATE tasks SET follows=? WHERE id=?", (case_task, follow))
+        text, error = self.tool("vps", "create_task", owner="studio", title="Check the pool's keys",
+                                done_when="The keys are read", task_id=hub.tref(follow))
+        self.assertFalse(error, text)
+        low = hub.q1("SELECT id, parent, follows, duty_case FROM tasks WHERE owner='studio' ORDER BY id DESC")
+        self.assertEqual((low["parent"], low["follows"], low["duty_case"]), (follow, None, None))
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (follow, low["id"]))
+        self.studio_leads()
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        hub.q("UPDATE tasks SET follows=NULL WHERE id=?", (follow,))          # the same tasks, cut from the case
+        self.assertIsNone(hub.repeat_hand("studio", self.case(self.second)))
+        hub.q("UPDATE tasks SET follows=? WHERE id=?", (case_task, follow))
+        self.refused_for_studio()
+
+    def test_a_task_that_a_task_of_the_case_follows_or_joins_is_no_hand(self):
+        """Round 17, the other direction: studio's earlier task that a task of the case follows, and studio's task
+        whose job a task of the case joined, are no hand; nor is a follow-up of a case task that studio only gave (it
+        is its requester, not its owner). studio, the voucher, still confirms the fix."""
+        earlier = self.task_row("completed", owner="studio")
+        first = self.task_row("completed", owner="studio")
+        case_task = self.task_row("completed", self.second)
+        hub.q("UPDATE tasks SET follows=?, job=? WHERE id=?", (earlier, first, case_task))
+        mine = self.task_row("working", owner="studio")
+        text, error = self.tool("studio", "create_task", owner="vps", title="Fix what the case task left",
+                                done_when="The keys renew", task_id=hub.tref(mine), follows=hub.tref(case_task))
+        self.assertFalse(error, text)
+        given = hub.q1("SELECT owner, requester, follows FROM tasks WHERE owner='vps' ORDER BY id DESC")
+        self.assertEqual(tuple(given), ("vps", "studio", case_task))
+        self.studio_leads()
+        self.assertIsNone(hub.repeat_hand("studio", self.case(self.second)))
+        self.close(self.second)
+        self.assertFalse(self.record("vps", "cause", "Accounts signed out when the provider rotated its keys")[1])
+        text, error = self.record("studio", "prevented", f"{hub.tref(self.fix)} renews the keys", task=mine)
+        self.assertFalse(error, text)
+        self.assertIsNone(self.mark())
+
+    def report_became(self, decider, owner, from_task, session=None):
+        """from_task's session reports a risk with report_up, and decider (from its task session, a lead's) makes it
+        owner's task with create_task and decide_report decision=task: the made task, with no follows or duty_case,
+        and with no parent or job but the decider's session."""
+        where = {"task_id": hub.tref(session)} if session else {}
+        text, error = self.tool("vps", "report_up", task_id=hub.tref(from_task), kind="risk",
+                                request_id=str(uuid.uuid4()),
+                                text="The provider rotates its keys every 30 days; our accounts never renew them")
+        self.assertFalse(error, text)
+        rid = hub.q1("SELECT id FROM reports WHERE from_task=?", (from_task,))["id"]
+        text, error = self.tool(decider, "create_task", owner=owner, title="Renew the pool's keys",
+                                done_when="The keys renew before they rotate", **where)
+        self.assertFalse(error, text)
+        made = hub.q1("SELECT * FROM tasks WHERE owner=? ORDER BY id DESC", (owner,))
+        self.assertEqual((made["parent"], made["follows"], made["job"], made["duty_case"]),
+                         (session, None, session, None))
+        text, error = self.tool(decider, "decide_report", report_id=hub.upref(rid), decision="task",
+                                became_task=hub.tref(made["id"]), **where)
+        self.assertFalse(error, text)
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (from_task, made["id"]))
+        return rid, made["id"]
+
+    def test_a_task_that_a_report_of_a_task_of_the_case_became_is_a_hand_of_its_owner(self):
+        """Round 18, the reader's probe of round 17: the holder's case session reports a risk, the manager makes it
+        studio's task and records it on the report (reports.became_task). studio, later the holder's voucher, did
+        that work, and its 'prevented' was accepted. Cut the link and the hand goes."""
+        rid, made = self.report_became("manager", "studio", self.task_row("working", self.second))
+        self.studio_leads()
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        hub.q("UPDATE reports SET became_task=NULL WHERE id=?", (rid,))         # the same rows, cut from the case
+        self.assertIsNone(hub.repeat_hand("studio", self.case(self.second)))
+        hub.q("UPDATE reports SET became_task=? WHERE id=?", (made, rid))
+        self.refused_for_studio()
+
+    def test_a_report_of_a_follow_up_of_a_task_of_the_case_counts_at_any_depth(self):
+        """Round 18, links in a mix: a follow-up of a case task reports, and the task that it became gives studio a
+        subtask: studio owns a task below the case."""
+        follow = self.task_row("working")
+        hub.q("UPDATE tasks SET follows=? WHERE id=?", (self.task_row("completed", self.second), follow))
+        _, made = self.report_became("manager", "vps", follow)
+        low = self.task_row("completed", owner="studio")
+        hub.q("UPDATE tasks SET parent=? WHERE id=?", (made, low))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+
+    def test_the_voucher_that_decides_a_report_of_the_case_is_no_hand(self):
+        """Round 18: the voucher that decides the case session's report and makes it the holder's task is its
+        decider and requester, not its owner: no hand, and its 'prevented' ends the mark."""
+        self.studio_leads()
+        batch = self.task_row("working", owner="studio")         # the lead's session of the case's task
+        case_task = self.task_row("working", self.second)
+        hub.q("UPDATE tasks SET parent=?, requester='studio' WHERE id=?", (batch, case_task))
+        _, made = self.report_became("studio", "vps", case_task, session=batch)
+        self.assertEqual(hub.q1("SELECT requester FROM tasks WHERE id=?", (made,))["requester"], "studio")
+        self.assertIsNone(hub.repeat_hand("studio", self.case(self.second)))
+        self.close(self.second)
+        self.assertFalse(self.record("vps", "cause", "Accounts signed out when the provider rotated its keys")[1])
+        text, error = self.record("studio", "prevented", f"{hub.tref(self.fix)} renews the keys",
+                                  task=self.task_row("working", owner="studio"))
+        self.assertFalse(error, text)
+        self.assertIsNone(self.mark())
+
+    def message(self, sender, task, to, text, **more):
+        text, error = self.tool(sender, "message_agent", task_id=hub.tref(task), agent=to, text=text,
+                                request_id=str(uuid.uuid4()), **more)
+        self.assertFalse(error, text)
+        m = hub.q1("SELECT m.id, e.task FROM agent_messages m JOIN events e ON e.id=m.event_id WHERE m.sender_task=? "
+                   "ORDER BY m.id DESC", (task,))
+        return m["id"], m["task"]
+
+    def test_a_task_that_a_message_of_a_task_of_the_case_went_into_is_a_hand_of_its_owner(self):
+        """Round 18, the audit's agent_messages.sender_task: the holder gives studio a task from a session of its own
+        with no tie to the case, and its case session then sends the case's work into that running task
+        (message_agent to_task). studio's task did the case's work; studio, later the voucher, is refused."""
+        other = self.task_row("working")
+        text, error = self.tool("vps", "create_task", owner="studio", title="Rotate the pool's keys",
+                                done_when="The keys are new", task_id=hub.tref(other))
+        self.assertFalse(error, text)
+        given = hub.q1("SELECT id FROM tasks WHERE owner='studio' ORDER BY id DESC")["id"]
+        case_task = self.task_row("working", self.second)
+        _, landed = self.message("vps", case_task, "studio", "Renew them every 30 days too", to_task=hub.tref(given))
+        self.assertEqual(landed, given)
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?,?)", (other, given, case_task))
+        self.studio_leads()
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def route(self, message):
+        return hub.q1("SELECT route FROM agent_messages WHERE id=?", (message,))["route"]
+
+    def test_case_work_named_into_a_task_that_the_holder_gave_its_later_lead_is_a_hand(self):
+        """Round 20, the reader's probe D1 of round 19: the holder gives its peer studio a task from a session with no
+        tie to the case; studio then becomes its lead, so the message that the case's session sends into that task by
+        to_task goes to an agent that supervises it. The task did the case's work all the same: a to_task counts."""
+        other = self.task_row("working")
+        text, error = self.tool("vps", "create_task", owner="studio", title="Rotate the pool's keys",
+                                done_when="The keys are new", task_id=hub.tref(other))
+        self.assertFalse(error, text)
+        given = hub.q1("SELECT id FROM tasks WHERE owner='studio' ORDER BY id DESC")["id"]
+        self.studio_leads()
+        case_task = self.task_row("working", self.second)
+        sent, landed = self.message("vps", case_task, "studio", "Renew the keys every 30 days, for the case",
+                                    to_task=hub.tref(given))
+        self.assertEqual(landed, given)
+        self.assertEqual(self.route(sent), "named")
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?,?)", (other, given, case_task))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def test_case_work_named_into_the_leads_part_of_the_same_step_is_a_hand(self):
+        """Round 20: the lead's part of the same step is no hand when the hub chose it for a message (a question),
+        but the sender that names it with to_task chose where its words do work: that counts, as every to_task."""
+        self.studio_leads()
+        lead_task, case_task = self.step_parts(self.second)
+        sent, landed = self.message("vps", case_task, "studio", "Renew the pool's keys, for the case",
+                                    to_task=hub.tref(lead_task))
+        self.assertEqual(landed, lead_task)
+        self.assertEqual(self.route(sent), "named")
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (lead_task, case_task))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def test_a_question_answered_as_a_peer_still_blocks_the_later_lead(self):
+        """Round 20 keeps the reader's note E of round 19 as a choice: a question of the case's task that the hub
+        linked into a peer's part of the same step has the rows of case work sent the same way. The peer did not
+        supervise the sender as it went, so it counts, also after the peer became the lead: a hand too many, on the
+        safe side, since the manager still confirms the fix."""
+        lead_task, case_task = self.step_parts(self.second)
+        sent, landed = self.message("vps", case_task, "studio", "Which accounts does the pool hold?")
+        self.assertEqual(landed, lead_task)
+        self.assertEqual(self.route(sent), "linked")
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (lead_task, case_task))
+        self.studio_leads()
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def test_a_message_into_the_found_tasks_parent_is_no_hand_from_before_the_route_column_too(self):
+        """Round 20: a message from before the route column counts unless it went into the found task's parent now:
+        the session that gave the task, a lead's batch task. Since round 23 only such a row (route NULL) reads the
+        parent now; a stored route is read as stored."""
+        self.studio_leads()
+        batch = self.task_row("working", owner="studio")
+        case_task = self.task_row("working", self.second)
+        hub.q("UPDATE tasks SET parent=?, requester='studio' WHERE id=?", (batch, case_task))
+        sent, landed = self.message("vps", case_task, "studio", "The pool is signed out again")
+        self.assertEqual((landed, self.route(sent)), (batch, "above"))
+        hub.q("UPDATE agent_messages SET route=NULL WHERE id=?", (sent,))
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (batch, case_task))
+        self.assertIsNone(hub.repeat_hand("studio", self.case(self.second)))
+
+    def test_case_work_answered_into_the_leads_batch_stays_a_hand_when_a_later_case_makes_the_batch_its_parent(self):
+        """Round 23, the reader's probe P1 of round 22: a report's task of the case, with no parent, answers studio's
+        question from its batch with the case's work (route 'answer': a hand). Later the task opens another case, and
+        open_case makes the batch its parent. A stored route is read as stored: the 'parent now' test applies only to
+        a message from before the route column, so the hand stays and studio is refused."""
+        self.studio_leads()
+        case_task = self.task_row("working")
+        hub.q("UPDATE tasks SET requester='studio' WHERE id=?", (case_task,))
+        hub.ins("INSERT INTO duty_reports(from_duty,from_case,from_task,ticket,to_duty,symptom,component,ids,task,"
+                "duty_case,created) VALUES(?,?,?,'t1',?,'s','c','[]',?,?,?)",
+                (self.r["id"], self.first, self.session, self.r["id"], case_task, self.second, self.clock))
+        with hub.transaction():
+            batch = hub.lead_batch_rows("studio", self.clock)
+        asked, landed = self.message("studio", batch, "vps", "What does the case need from me?")
+        sent, landed = self.message("vps", case_task, "studio", "For the case: renew the pool's keys every 30 days",
+                                    in_reply_to=f"AM-{asked}")
+        self.assertEqual((landed, self.route(sent)), (batch, "answer"))
+        before = hub.repeat_hand("studio", self.case(self.second))
+        self.assertEqual(before, "you own a task below one of its tasks")
+        text, error = self.tool("vps", "open_case", request_id="r23-open", responsibility=f"R-{self.r['id']}",
+                                key="pool/other", title="Another line", task_id=hub.tref(case_task))
+        self.assertFalse(error, text)
+        self.assertEqual(hub.q1("SELECT parent FROM tasks WHERE id=?", (case_task,))[0], batch)
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (batch, case_task))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), before)
+        self.refused_for_studio()
+
+    def test_an_answer_or_a_message_to_its_lead_from_a_task_of_the_case_is_no_hand(self):
+        """Round 18, the other side of messages: the case session's message that goes into its lead's task (the
+        session that gave it), and its answer to a question that the lead asked from that task, give no work: studio,
+        the voucher, still confirms the fix. Since round 20 the
+        answer into another task of the lead's that asked is work
+        (test_case_work_sent_as_an_answer_into_a_task_that_the_lead_asked_from_is_a_hand_of_the_lead)."""
+        self.studio_leads()
+        batch = self.task_row("working", owner="studio")
+        case_task = self.task_row("working", self.second)
+        hub.q("UPDATE tasks SET parent=?, requester='studio' WHERE id=?", (batch, case_task))
+        sent, landed = self.message("vps", case_task, "studio", "The pool is signed out again")
+        self.assertEqual((landed, self.route(sent)), (batch, "above"))
+        asked, landed = self.message("studio", batch, "vps", "Which accounts?")
+        self.assertEqual((landed, self.route(asked)), (case_task, "linked"))     # studio gave it
+        sent, landed = self.message("vps", case_task, "studio", "All of the pool's", in_reply_to=f"AM-{asked}")
+        self.assertEqual((landed, self.route(sent)), (batch, "above"))
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (batch, case_task))
+        self.assertIsNone(hub.repeat_hand("studio", self.case(self.second)))
+        self.close(self.second)
+        self.assertFalse(self.record("vps", "cause", "Accounts signed out when the provider rotated its keys")[1])
+        text, error = self.record("studio", "prevented", f"{hub.tref(self.fix)} renews the keys",
+                                  task=self.task_row("working", owner="studio"))
+        self.assertFalse(error, text)
+        self.assertIsNone(self.mark())
+
+    def test_case_work_sent_as_an_answer_into_a_task_that_the_lead_asked_from_is_a_hand_of_the_lead(self):
+        """Round 20, the reader's probe D2 of round 19: studio, already the holder's lead, asks from a task of its own
+        with no tie to the case (requester the manager, no parent) whether it can take something; the case's task
+        answers with the case's work, which goes into that task. The two agents' relation said "supervised", but the
+        task did the case's work: an answer into the task that asked counts, whoever asked. The rows of an answer
+        with only facts are the same, so this one is refused too: the safe side, as the manager still confirms."""
+        self.studio_leads()
+        asking = self.task_row("working", owner="studio")
+        asked, landed = self.message("studio", asking, "vps", "I have time today: anything I can take?")
+        self.assertIsNone(landed)
+        case_task = self.task_row("working", self.second)
+        sent, landed = self.message("vps", case_task, "studio", "Yes: renew the pool's keys every 30 days",
+                                    in_reply_to=f"AM-{asked}")
+        self.assertEqual(landed, asking)
+        self.assertEqual(self.route(sent), "answer")
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (asking, case_task))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def holder_gives_from_its_session(self):
+        """Round 21: the holder vps, from its own session (no case), gives studio a task and a third worker x the case's
+        task (create_task case_id). Both are subtasks of that session. Returns (studio's task, the case's task)."""
+        hub.TEAM["agents"]["x"] = {"role": "worker", "runtime": "codex", "machine": "vps", "can": ["shell"]}
+        text, error = self.tool("vps", "create_task", owner="studio", title="Rotate the pool's keys",
+                                done_when="The keys are new", task_id=hub.tref(self.session))
+        self.assertFalse(error, text)
+        given = hub.q1("SELECT id FROM tasks WHERE owner='studio' ORDER BY id DESC")["id"]
+        text, error = self.tool("vps", "create_task", owner="x", title="Retire the signed-out accounts",
+                                done_when="Retired", task_id=hub.tref(self.session),
+                                case_id=hub.cref(self.case(self.second)))
+        self.assertFalse(error, text)
+        case_task = hub.q1("SELECT id FROM tasks WHERE owner='x' ORDER BY id DESC")["id"]
+        self.studio_leads()
+        hub.TEAM["agents"]["x"]["reports_to"] = "studio"
+        hub.q("UPDATE tasks SET state='working' WHERE id IN (?,?)", (given, case_task))
+        return given, case_task
+
+    def test_case_work_linked_beside_the_case_task_into_a_task_that_the_holder_gave_is_a_hand(self):
+        """Round 21, the reader's finding of round 20 (G2): x's case session sends the case's work to studio with no
+        to_task, and the hub links it into studio's task beside it, under the holder's session. studio leads x by then,
+        but the task was the holder's give, and a linked task counts: studio is refused."""
+        given, case_task = self.holder_gives_from_its_session()
+        sent, landed = self.message("x", case_task, "studio", "For the case: renew the pool's keys every 30 days")
+        self.assertEqual(landed, given)
+        self.assertEqual(self.route(sent), "linked")
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?,?)", (self.session, given, case_task))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def test_a_step_part_that_the_holder_gave_is_a_hand_with_no_shared_parent(self):
+        """Round 21: the same give as a part of one goal step, with no parent shared: studio's part was requested by
+        the owner of a task above the case's task (the holder's session); the step link counts."""
+        given, case_task = self.holder_gives_from_its_session()
+        g = hub.ins("INSERT INTO goals(title,text,state,revision,limits,created,updated,request_id) "
+                    "VALUES('Pool','x','active',1,'{}',?,?,'g1')", (self.clock, self.clock))
+        s = hub.ins("INSERT INTO goal_steps(goal,n,text,state,created,updated) VALUES(?,1,'Keep the pool','open',?,?)",
+                    (g, self.clock, self.clock))
+        hub.q("UPDATE tasks SET step=?, goal_id=? WHERE id IN (?,?)", (s, g, given, case_task))
+        hub.q("UPDATE tasks SET parent=NULL WHERE id=?", (given,))
+        sent, landed = self.message("x", case_task, "studio", "For the case: renew the pool's keys every 30 days")
+        self.assertEqual(landed, given)
+        self.assertEqual(self.route(sent), "linked")
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?,?)", (self.session, given, case_task))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def test_a_question_into_the_leads_step_part_under_its_own_batch_is_a_hand(self):
+        """Round 22, the lead's decision on the readers' findings of round 21 (H1 to H3, O1): round 21 kept the 'step'
+        link no hand where the lead's own batch gave the case's task, and every such exception since round 18 opened a
+        new escape. Now a question that the hub links into the lead's part of the same step counts like any message
+        that does not go above the found task: the lead, only asked, is refused, the safe side, as the manager still
+        writes 'prevented'."""
+        self.studio_leads()
+        batch = self.task_row("completed", owner="studio")
+        lead_task, case_task = self.step_parts(self.second)
+        hub.q("UPDATE tasks SET parent=?, requester='studio' WHERE id=?", (batch, case_task))
+        hub.q("UPDATE tasks SET requester='studio' WHERE id=?", (lead_task,))
+        sent, landed = self.message("vps", case_task, "studio", "Which accounts does the pool hold?")
+        self.assertEqual((landed, self.route(sent)), (lead_task, "linked"))
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (lead_task, case_task))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def step_parts(self, case=None):
+        """The lead studio's own task and a task of the case, parts of one step of a goal (the manager's plan), each
+        given by the manager: linked_tasks puts a message of the case's task to studio into studio's part."""
+        g = hub.ins("INSERT INTO goals(title,text,state,revision,limits,created,updated,request_id) "
+                    "VALUES('Pool','x','active',1,'{}',?,?,'g1')", (self.clock, self.clock))
+        s = hub.ins("INSERT INTO goal_steps(goal,n,text,state,created,updated) VALUES(?,1,'Keep the pool','open',?,?)",
+                    (g, self.clock, self.clock))
+        mine, theirs = self.task_row("working", owner="studio"), self.task_row("working", case)
+        hub.q("UPDATE tasks SET step=?, goal_id=? WHERE id IN (?,?)", (s, g, mine, theirs))
+        return mine, theirs
+
+    def test_a_question_to_its_lead_that_lands_in_the_leads_part_of_the_same_step_is_a_hand(self):
+        """Round 22: round 19 took the case task's question to its lead, which goes into the lead's own part of the
+        same step, for supervision and no hand. No row tells such a question from case work sent the same way (the
+        readers' findings of rounds 20 and 21), so it counts: the lead, later the voucher, is refused, the safe side, as
+        the manager still writes 'prevented'. The same message from before the route column counts too."""
+        self.studio_leads()
+        lead_task, case_task = self.step_parts(self.second)
+        sent, landed = self.message("vps", case_task, "studio", "Which accounts does the pool hold?")
+        self.assertEqual((landed, self.route(sent)), (lead_task, "linked"))
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (lead_task, case_task))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        hub.q("UPDATE agent_messages SET route=NULL WHERE id=?", (sent,))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def test_case_work_sent_as_an_answer_into_a_peers_task_is_a_hand_of_the_peer(self):
+        """Round 19, the reader's finding of round 18: studio, still the holder's peer, asks from its own task whether
+        it can help; the case's task answers with the case's work, which goes into studio's task (the answer's route).
+        studio, later the holder's lead and voucher, did the case's work, as with to_task, and is refused."""
+        asking = self.task_row("working", owner="studio")
+        asked, landed = self.message("studio", asking, "vps", "I have time today: anything I can take?")
+        self.assertIsNone(landed)
+        case_task = self.task_row("working", self.second)
+        sent, landed = self.message("vps", case_task, "studio", "Yes: renew the pool's keys every 30 days",
+                                    in_reply_to=f"AM-{asked}")
+        self.assertEqual(landed, asking)
+        self.assertEqual(self.route(sent), "answer")
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (asking, case_task))
+        self.studio_leads()
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def test_a_message_to_the_requester_of_a_found_task_that_lands_in_its_other_task_is_a_hand(self):
+        """Round 22: round 19 took a message of the case's task that the hub links into its requester's own other task
+        (here its part of the same step) for supervision and no hand. Only a task above the found task is no hand now:
+        the requester, later the lead and voucher, is refused, the safe side. Its message into the task above the case's
+        task stays no hand (test_an_answer_or_a_message_to_its_lead_from_a_task_of_the_case_is_no_hand)."""
+        other, case_task = self.step_parts(self.second)
+        hub.q("UPDATE tasks SET requester='studio' WHERE id=?", (case_task,))
+        sent, landed = self.message("vps", case_task, "studio", "Done: the pool's keys are new")
+        self.assertEqual((landed, self.route(sent)), (other, "linked"))
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (other, case_task))
+        self.studio_leads()
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def test_case_work_named_into_a_task_of_an_agent_removed_later_stays_a_hand(self):
+        """Round 24, the reader's probe R1 of round 23: the case's task sends the case's work by to_task into ops's
+        task, whose report becomes studio's task. The owner then removes ops: its events go (AGENT_REMOVAL events.agent),
+        the message stays as history, and the task that it went into, stored on it, keeps studio's hand. A message from
+        before agent_messages.task takes its event's task in migrate."""
+        hub.TEAM["agents"]["ops"] = {"role": "worker", "runtime": "claude", "machine": "vps", "can": ["shell"]}
+        other = self.task_row("working")
+        text, error = self.tool("vps", "create_task", owner="ops", title="Rotate the pool's keys",
+                                done_when="The keys are new", task_id=hub.tref(other))
+        self.assertFalse(error, text)
+        given = hub.q1("SELECT id FROM tasks WHERE owner='ops' ORDER BY id DESC")["id"]
+        case_task = self.task_row("working", self.second)
+        sent, landed = self.message("vps", case_task, "ops", "For the case: renew the keys every 30 days",
+                                    to_task=hub.tref(given))
+        self.assertEqual((landed, self.route(sent)), (given, "named"))
+        self.assertEqual(hub.q1("SELECT task FROM agent_messages WHERE id=?", (sent,))["task"], given)
+        hub.q("UPDATE agent_messages SET task=NULL WHERE id=?", (sent,))   # a message from before the column
+        self.assertEqual(hub.migrate(), [])
+        self.assertEqual(hub.q1("SELECT task FROM agent_messages WHERE id=?", (sent,))["task"], given)
+        text, error = self.tool("ops", "report_up", task_id=hub.tref(given), kind="risk", request_id=str(uuid.uuid4()),
+                                text="The provider rotates its keys every 30 days; our accounts never renew them")
+        self.assertFalse(error, text)
+        rid = hub.q1("SELECT id FROM reports WHERE from_task=?", (given,))["id"]
+        text, error = self.tool("vps", "create_task", owner="studio", title="Renew the pool's keys",
+                                done_when="The keys renew before they rotate", task_id=hub.tref(other))
+        self.assertFalse(error, text)
+        became = hub.q1("SELECT id FROM tasks WHERE owner='studio' ORDER BY id DESC")["id"]
+        text, error = self.tool("vps", "decide_report", report_id=hub.upref(rid), decision="task",
+                                became_task=hub.tref(became), task_id=hub.tref(other))
+        self.assertFalse(error, text)
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?,?,?)", (other, given, case_task, became))
+        self.studio_leads()
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.assertIsNone(hub.remove_refusal(hub.TEAM, "ops"))
+        del hub.TEAM["agents"]["ops"]
+        with hub.transaction():
+            hub.remove_rows("ops", self.clock, "vps")
+        self.assertIsNone(hub.q1("SELECT 1 FROM events WHERE id=(SELECT event_id FROM agent_messages WHERE id=?)",
+                                 (sent,)))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), "you own a task below one of its tasks")
+        self.refused_for_studio()
+
+    def removed_before_the_upgrade(self, call_words=True):
+        """Round 25, the reader's probe N1 of round 24: R1's case, but the old hub delivered the message (no task, no
+        route, no fill mark) and removed ops, which deleted its event, before the upgrade's migrate. call_words False:
+        the sender's call kept no words either. Returns (message, ops's task, studio's hand before)."""
+        hub.TEAM["agents"]["ops"] = {"role": "worker", "runtime": "claude", "machine": "vps", "can": ["shell"]}
+        other = self.task_row("working")
+        text, error = self.tool("vps", "create_task", owner="ops", title="Rotate the pool's keys",
+                                done_when="The keys are new", task_id=hub.tref(other))
+        self.assertFalse(error, text)
+        given = hub.q1("SELECT id FROM tasks WHERE owner='ops' ORDER BY id DESC")["id"]
+        case_task = self.task_row("working", self.second)
+        sent, landed = self.message("vps", case_task, "ops", "For the case: renew the keys every 30 days",
+                                    to_task=hub.tref(given))
+        self.assertEqual(landed, given)
+        text, error = self.tool("ops", "report_up", task_id=hub.tref(given), kind="risk", request_id=str(uuid.uuid4()),
+                                text="The provider rotates its keys every 30 days; our accounts never renew them")
+        self.assertFalse(error, text)
+        rid = hub.q1("SELECT id FROM reports WHERE from_task=?", (given,))["id"]
+        text, error = self.tool("vps", "create_task", owner="studio", title="Renew the pool's keys",
+                                done_when="The keys renew before they rotate", task_id=hub.tref(other))
+        self.assertFalse(error, text)
+        became = hub.q1("SELECT id FROM tasks WHERE owner='studio' ORDER BY id DESC")["id"]
+        text, error = self.tool("vps", "decide_report", report_id=hub.upref(rid), decision="task",
+                                became_task=hub.tref(became), task_id=hub.tref(other))
+        self.assertFalse(error, text)
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?,?,?)", (other, given, case_task, became))
+        self.studio_leads()
+        before = hub.repeat_hand("studio", self.case(self.second))
+        self.assertEqual(before, "you own a task below one of its tasks")
+        hub.q("UPDATE agent_messages SET task=NULL, route=NULL WHERE id=?", (sent,))     # the old hub's row
+        hub.q("DELETE FROM kv WHERE k=?", (hub.MESSAGE_TASK_FILLED,))                     # and no fill yet
+        if not call_words:
+            hub.q("UPDATE calls SET args='{}' WHERE agent='vps' AND name='message_agent'")
+        self.assertIsNone(hub.remove_refusal(hub.TEAM, "ops"))
+        del hub.TEAM["agents"]["ops"]
+        with hub.transaction():
+            hub.remove_rows("ops", self.clock, "vps")
+        self.assertIsNone(hub.q1("SELECT 1 FROM events WHERE id=(SELECT event_id FROM agent_messages WHERE id=?)",
+                                 (sent,)))
+        self.assertEqual(hub.migrate(), [])                                               # the upgrade
+        return sent, given, before
+
+    def test_a_message_whose_recipient_left_before_the_upgrade_takes_the_task_its_sender_named(self):
+        """Round 25 (probe N1 of round 24): the event is gone, so migrate reads the task from the sender's call
+        (calls.args to_task) and the hand stays. The fill runs once: a later start reads no event and no call again."""
+        sent, given, before = self.removed_before_the_upgrade()
+        self.assertEqual(tuple(hub.q1("SELECT task, route FROM agent_messages WHERE id=?", (sent,))),
+                         (given, "named"))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), before)
+        self.refused_for_studio()
+        hub.q("UPDATE agent_messages SET task=NULL WHERE id=?", (sent,))
+        self.assertEqual(hub.migrate(), [])
+        self.assertIsNone(hub.q1("SELECT task FROM agent_messages WHERE id=?", (sent,))["task"])
+
+    def test_a_message_whose_task_cannot_be_known_makes_every_agent_but_the_manager_a_hand(self):
+        """Round 26 (the lead's decision on round 25): with no event and no words of the sender's call, migrate cannot
+        know the task. The message says route 'unknown' and adds no task to the walk; since a found task sent it, every
+        agent but the manager has a hand, one with no tie to the case too, and only the manager's 'prevented' ends the
+        mark."""
+        sent, given, before = self.removed_before_the_upgrade(call_words=False)
+        self.assertEqual(tuple(hub.q1("SELECT task, route FROM agent_messages WHERE id=?", (sent,))),
+                         (None, "unknown"))
+        lost = ("a message of its work went into a task that the records no longer show, so only the manager "
+                "confirms its fix")
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), lost)     # its task is no longer found
+        self.assertEqual(hub.repeat_hand("lead", self.case(self.second)), lost)
+        self.assertIsNone(hub.repeat_hand(hub.manager_name(), self.case(self.second)))
+        self.close(self.second)
+        self.assertFalse(self.record("vps", "cause", "Accounts signed out when the provider rotated its keys")[1])
+        text, error = self.record("studio", "prevented", f"{hub.tref(self.fix)} renews the keys",
+                                  task=self.task_row("working", owner="studio"))
+        self.assertTrue(error, text)
+        self.assertIn(lost, text)
+        self.assertEqual(self.mark(), "repeat")
+        self.assertFalse(self.record("manager", "prevented", f"{hub.tref(self.fix)} renews the keys")[1])
+        self.assertIsNone(self.mark())
+        hub.q("UPDATE agent_messages SET route=NULL WHERE id=?", (sent,))   # the same message with no 'unknown': none
+        self.assertIsNone(hub.repeat_hand("studio", self.case(self.second)))
+
+    def test_an_unknown_message_adds_no_task_to_the_walk(self):
+        """Round 26, the systems reader's measure of round 25: each 'unknown' message joined every earlier task of
+        its recipient into the walk, which then recursed from them (57 s a call with 10% of messages so). Now it adds
+        none, and the walk's result is read for one with the sender index alone."""
+        sent, given, before = self.removed_before_the_upgrade(call_words=False)
+        walks, real = [], hub.q1
+
+        def spy(sql, args=()):
+            if "WITH RECURSIVE" in sql:
+                walks.append((sql, args))
+            return real(sql, args)
+        with patch.object(hub, "q1", spy):
+            hub.repeat_hand("lead", self.case(self.second))
+        self.assertEqual(len(walks), 1)                                  # one read of the walk for both
+        found = hub.q(walks[0][0].split("SELECT MAX(", 1)[0] + "SELECT id FROM walk", walks[0][1])
+        self.assertNotIn(given, {r["id"] for r in found})                # ops's task is not found through it
+        plan = [r["detail"] for r in hub.q("EXPLAIN QUERY PLAN " + walks[0][0], walks[0][1])]
+        self.assertEqual([d for d in plan if d.startswith("SCAN") and d not in ("SCAN b", "SCAN w", "SCAN roots")],
+                         [], "\n".join(plan))                            # the last read scans the walk alone
+        self.assertTrue(any("INDEX agent_message_unknown" in d for d in plan), "\n".join(plan))
+        walks.clear()
+        hub.q("UPDATE agent_messages SET route='named' WHERE route='unknown'")
+        with patch.object(hub, "q1", spy):
+            self.assertIsNone(hub.repeat_hand("lead", self.case(self.second)))
+        self.assertEqual(len(walks), 1)
+
+    def old_question(self, to, landing_created, event_created):
+        """Round 26, the reader's probes Q1 and Q2 of round 25: the rows of a question about a report as a hub before
+        agent_messages.task left them (t_ask_reporter, then report_question_start at a later tick): the message at ask
+        time, its report_questions row, the reporter's new task (admit_task's own now()) and the event (the sweep's
+        t0). Returns (message, task); its task and route as this hub delivers it, for the hand before."""
+        case_task = self.task_row("completed", self.second)
+        asked = self.clock
+        sent = hub.ins("INSERT INTO agent_messages(sender,sender_task,recipient,text,in_reply_to,created,request_id,"
+                       "depth,waits) VALUES(?,?,?,?,NULL,?,?,0,1)",
+                       ("vps", case_task, to, "Which accounts did the ticket name?", asked, str(uuid.uuid4())))
+        tid = self.task_row("completed", owner=to, created=asked + landing_created)
+        hub.q("INSERT INTO report_questions(message,report,task,created) VALUES(?,?,?,?)", (sent, 999, tid, asked))
+        event = hub.ins(hub.EVENT, (to, "say", tid, f"[message from vps, who works your report D-999, on "
+                                                    f"{hub.tref(case_task)} id=AM-{sent}: x] Which accounts?",
+                                    asked + event_created, "{}"))
+        hub.q("UPDATE agent_messages SET event_id=?, task=?, route='report' WHERE id=?", (event, tid, sent))
+        return sent, tid
+
+    def upgraded(self, sent, remove=None):
+        """The message as the old hub left it, `remove` removed on the old hub, then the upgrade's migrate."""
+        hub.q("UPDATE agent_messages SET task=NULL, route=NULL WHERE id=?", (sent,))
+        hub.q("DELETE FROM kv WHERE k=?", (hub.MESSAGE_TASK_FILLED,))
+        if remove:
+            self.assertIsNone(hub.remove_refusal(hub.TEAM, remove))
+            del hub.TEAM["agents"][remove]
+            with hub.transaction():
+                hub.remove_rows(remove, self.clock, "vps")
+        self.assertEqual(hub.migrate(), [])
+        return tuple(hub.q1("SELECT task, route FROM agent_messages WHERE id=?", (sent,)))
+
+    def test_a_report_question_delivered_at_a_later_tick_keeps_its_task(self):
+        """Round 26, probe Q1: the question waited for a place in the pool, so its event (kept, the right task) is
+        later than the message. It is still the message's own: the recipient's, after it, from its sender, naming it."""
+        self.studio_leads()
+        sent, tid = self.old_question("studio", 300, 300)
+        before = hub.repeat_hand("studio", self.case(self.second))
+        self.assertEqual(before, "you own a task below one of its tasks")
+        self.assertEqual(self.upgraded(sent), (tid, "own"))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), before)
+        self.refused_for_studio()
+
+    def test_a_report_question_whose_reporter_left_before_the_upgrade_keeps_its_task(self):
+        """Round 26, probe Q2: the reporter ops was removed on the old hub, which deleted the event. The question's
+        report_questions.task, written at delivery and kept through the removal, says the task; studio's task below it
+        stays a hand."""
+        hub.TEAM["agents"]["ops"] = {"role": "worker", "runtime": "claude", "machine": "vps", "can": ["shell"]}
+        self.studio_leads()
+        sent, tid = self.old_question("ops", 0.004, 0)
+        below = self.task_row("completed", owner="studio")
+        hub.q("UPDATE tasks SET parent=? WHERE id=?", (tid, below))
+        hub.q("UPDATE report_questions SET report=1000")       # no report of the case: the message alone ties ops's task
+        before = hub.repeat_hand("studio", self.case(self.second))
+        self.assertEqual(before, "you own a task below one of its tasks")
+        self.assertEqual(self.upgraded(sent, remove="ops"), (tid, "report"))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), before)
+
+    def test_an_event_of_another_message_or_agent_at_the_same_id_is_not_the_messages_own(self):
+        """Round 26: a later event at the message's event id (given again after a delete) is the message's own only
+        when it is the recipient's, from the sender and names no other message."""
+        self.studio_leads()
+        sent, tid = self.old_question("studio", 300, 300)
+        event = hub.q1("SELECT event_id FROM agent_messages WHERE id=?", (sent,))["event_id"]
+        for agent, text in (("lead", f"[message from vps id=AM-{sent}] x"), ("studio", "[message from ops] x"),
+                            ("studio", f"[message from vps id=AM-{sent + 1}] x"), ("studio", "")):
+            hub.q("UPDATE events SET agent=?, text=? WHERE id=?", (agent, text, event))
+            hub.q("DELETE FROM report_questions WHERE message=?", (sent,))
+            self.assertEqual(self.upgraded(sent), (None, "unknown"), (agent, text))
+
+    def test_the_fill_reads_the_senders_calls_of_a_bounded_time_only(self):
+        """Round 26, the systems reader's measure of round 25: the calls lookup had no upper bound on ts, and its LIKE
+        ran over every later call of the sender (2 s a lost message with 1.2M calls). It reads the call_agent index
+        from the message to MESSAGE_CALL_SECONDS after it, and a call after that is not read."""
+        plan = " ".join(r["detail"] for r in hub.q("EXPLAIN QUERY PLAN " + hub.MESSAGE_CALL_SQL, ("a", 0, 1, "%x%")))
+        self.assertIn("USING INDEX call_agent (agent=? AND ts>? AND ts<?)", plan)
+        sent, given, before = self.removed_before_the_upgrade()
+        hub.q("UPDATE agent_messages SET task=NULL, route=NULL WHERE id=?", (sent,))
+        hub.q("DELETE FROM kv WHERE k=?", (hub.MESSAGE_TASK_FILLED,))
+        created = hub.q1("SELECT created FROM agent_messages WHERE id=?", (sent,))["created"]
+        hub.q("UPDATE calls SET ts=? WHERE agent='vps' AND name='message_agent'", (created + hub.MESSAGE_CALL_SECONDS + 1,))
+        self.assertEqual(hub.migrate(), [])
+        self.assertEqual(tuple(hub.q1("SELECT task, route FROM agent_messages WHERE id=?", (sent,))), (None, "unknown"))
+
+    def test_an_answer_whose_asking_task_had_ended_stays_with_no_task(self):
+        """Round 26 (C): an answer went into the task that asked only while it was open, else to the chat window. With
+        its event lost, the asking task's delivered time tells it: no task, and no 'unknown' over-block."""
+        hub.TEAM["agents"]["ops"] = {"role": "worker", "runtime": "claude", "machine": "vps", "can": ["shell"]}
+        case_task = self.task_row("completed", self.second)
+        asked = hub.ins("INSERT INTO agent_messages(sender,sender_task,recipient,text,created,request_id,depth) "
+                        "VALUES('vps',?,'ops','Which keys?',?,?,0)", (case_task, self.clock, str(uuid.uuid4())))
+        ops_task = self.task_row("completed", owner="ops")
+        answer = hub.ins("INSERT INTO agent_messages(sender,sender_task,recipient,text,in_reply_to,created,request_id,"
+                         "depth,event_id) VALUES('ops',?,'vps','The pool keys',?,?,?,1,?)",
+                         (ops_task, asked, self.clock + 10, str(uuid.uuid4()), 10 ** 6))
+        hub.q("UPDATE tasks SET delivered=? WHERE id=?", (self.clock + 5, case_task))
+        self.assertEqual(self.upgraded(answer), (None, None))
+        hub.q("UPDATE tasks SET delivered=? WHERE id=?", (self.clock + 20, case_task))
+        self.assertEqual(self.upgraded(answer), (case_task, "answer"))
+
+    def test_the_fill_reads_no_task_above_the_senders_direct_parent_now(self):
+        """Round 27 (the reader's probe R1 of round 26): the case task answers a lead's question into its batch B2;
+        a later open_case makes the case task a subtask of the lower lead's batch B1, whose parent is B2. The sender
+        was renamed on the old hub, so the event is no longer the message's own, and the fill reads the answer arm.
+        B2 is not the sender task's direct parent (B1 is), so the fill stores the arm's kind and never 'above' from
+        today's chain (round 28): both leads keep their hand and the lower lead's 'prevented' is refused."""
+        hub.TEAM["agents"]["chief"] = {"role": "lead", "runtime": "claude", "machine": "hub", "can": ["shell"]}
+        hub.TEAM["agents"]["studio"]["role"] = "lead"
+        hub.TEAM["agents"]["studio"]["reports_to"] = "chief"
+        hub.TEAM["agents"]["vps"]["reports_to"] = "studio"
+        case_task = self.task_row("working")
+        hub.q("UPDATE tasks SET requester='studio' WHERE id=?", (case_task,))
+        hub.ins("INSERT INTO duty_reports(from_duty,from_case,from_task,ticket,to_duty,symptom,component,ids,task,"
+                "duty_case,created) VALUES(?,?,?,'t1',?,'s','c','[]',?,?,?)",
+                (self.r["id"], self.first, self.session, self.r["id"], case_task, self.second, self.clock))
+        with hub.transaction():
+            b2 = hub.lead_batch_rows("chief", self.clock)
+        asked, _ = self.message("chief", b2, "vps", "What does the case need from me?")
+        sent, landed = self.message("vps", case_task, "chief", "For the case: renew the pool's keys every 30 days",
+                                    in_reply_to=f"AM-{asked}")
+        self.assertEqual(landed, b2)
+        text, error = self.tool("vps", "open_case", request_id=str(uuid.uuid4()), responsibility=f"R-{self.r['id']}",
+                                key="pool/other", title="Another line", task_id=hub.tref(case_task))
+        self.assertFalse(error, text)
+        b1 = hub.q1("SELECT parent FROM tasks WHERE id=?", (case_task,))["parent"]
+        self.assertEqual(tuple(hub.q1("SELECT parent, owner FROM tasks WHERE id=?", (b1,))), (b2, "studio"))
+        self.assertEqual(self.upgraded(sent), (b2, "own"))                 # the event is the message's own
+        before = hub.repeat_hand("studio", self.case(self.second)), hub.repeat_hand("chief", self.case(self.second))
+        self.assertEqual(before[0], "you own a task below one of its tasks")
+        with hub.transaction():
+            hub.rename_rows("vps", "vps2", self.clock)                    # on the old hub: the event's words stay
+        hub.TEAM["agents"]["vps2"] = hub.TEAM["agents"].pop("vps")
+        self.assertEqual(self.upgraded(sent), (b2, "answer"))              # the answer arm: no 'above' from today
+        after = hub.repeat_hand("studio", self.case(self.second)), hub.repeat_hand("chief", self.case(self.second))
+        self.assertEqual(after, before)
+        self.close(self.second)
+        self.assertFalse(self.record("vps2", "cause", "Accounts signed out when the provider rotated its keys")[1])
+        text, error = self.record("studio", "prevented", f"{hub.tref(self.fix)} renews the keys",
+                                  task=self.task_row("working", owner="studio"))
+        self.assertTrue(error, text)
+        self.assertEqual(self.mark(), "repeat")
+
+    def old_answer_into_a_lead_batch(self):
+        """Round 28 (the reader's probes S1 and S2 of round 27): the case task T (vps, no parent) answers studio's
+        question into studio's batch B, which is not above T at the send nor at the upgrade. Returns (T, B, message)."""
+        self.studio_leads()
+        case_task = self.task_row("working")
+        hub.q("UPDATE tasks SET requester='studio' WHERE id=?", (case_task,))
+        hub.ins("INSERT INTO duty_reports(from_duty,from_case,from_task,ticket,to_duty,symptom,component,ids,task,"
+                "duty_case,created) VALUES(?,?,?,'t1',?,'s','c','[]',?,?,?)",
+                (self.r["id"], self.first, self.session, self.r["id"], case_task, self.second, self.clock))
+        with hub.transaction():
+            batch = hub.lead_batch_rows("studio", self.clock)
+        asked, _ = self.message("studio", batch, "vps", "What does the case need from me?")
+        sent, landed = self.message("vps", case_task, "studio", "For the case: renew the pool's keys every 30 days",
+                                    in_reply_to=f"AM-{asked}")
+        self.assertEqual(landed, batch)
+        self.assertIsNone(hub.q1("SELECT parent FROM tasks WHERE id=?", (case_task,))["parent"])
+        return case_task, batch, sent
+
+    def a_later_open_case_keeps_the_filled_hand(self, rename):
+        """The old hub's answer, filled at the upgrade; after it, T opens another case, which makes B its parent
+        (tasks.parent is written only from NULL). The hand that counted at the upgrade stays, and studio's
+        'prevented' is refused."""
+        case_task, batch, sent = self.old_answer_into_a_lead_batch()
+        live = hub.repeat_hand("studio", self.case(self.second))
+        self.assertEqual(live, "you own a task below one of its tasks")
+        who = "vps2" if rename else "vps"
+        if rename:
+            with hub.transaction():
+                hub.rename_rows("vps", "vps2", self.clock)                # on the old hub: the event is not its own
+            hub.TEAM["agents"]["vps2"] = hub.TEAM["agents"].pop("vps")
+        self.assertEqual(self.upgraded(sent), (batch, "answer" if rename else "own"))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), live)
+        text, error = self.tool(who, "open_case", request_id=str(uuid.uuid4()), responsibility=f"R-{self.r['id']}",
+                                key="pool/other", title="Another line", task_id=hub.tref(case_task))
+        self.assertFalse(error, text)
+        self.assertEqual(hub.q1("SELECT parent FROM tasks WHERE id=?", (case_task,))["parent"], batch)
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (batch, case_task))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), live)
+        self.close(self.second)
+        self.assertFalse(self.record(who, "cause", "Accounts signed out when the provider rotated its keys")[1])
+        text, error = self.record("studio", "prevented", f"{hub.tref(self.fix)} renews the keys",
+                                  task=self.task_row("working", owner="studio"))
+        self.assertTrue(error, text)
+        self.assertEqual(self.mark(), "repeat")
+
+    def test_an_answer_filled_by_its_arm_keeps_its_hand_after_a_later_open_case(self):
+        """Probe S1: the sender was renamed on the old hub, so the fill reads the answer arm: (B, 'answer')."""
+        self.a_later_open_case_keeps_the_filled_hand(rename=True)
+
+    def test_an_answer_filled_from_its_own_event_keeps_its_hand_after_a_later_open_case(self):
+        """Probe S2: the event is the message's own: (B, 'own')."""
+        self.a_later_open_case_keeps_the_filled_hand(rename=False)
+
+    def test_the_fill_keeps_route_null_only_for_the_senders_direct_parent_at_the_upgrade(self):
+        """Round 28: when B already is the sender task's direct parent at the upgrade, it stays its parent (written
+        only from NULL), so the fill keeps the route NULL, and the walk drops it as for a message from before the
+        route column."""
+        case_task, batch, sent = self.old_answer_into_a_lead_batch()
+        text, error = self.tool("vps", "open_case", request_id=str(uuid.uuid4()), responsibility=f"R-{self.r['id']}",
+                                key="pool/other", title="Another line", task_id=hub.tref(case_task))
+        self.assertFalse(error, text)
+        self.assertEqual(hub.q1("SELECT parent FROM tasks WHERE id=?", (case_task,))["parent"], batch)
+        self.assertEqual(self.upgraded(sent), (batch, None))
+        with hub.transaction():
+            hub.rename_rows("vps", "vps2", self.clock)
+        hub.TEAM["agents"]["vps2"] = hub.TEAM["agents"].pop("vps")
+        self.assertEqual(self.upgraded(sent), (batch, None))              # the answer arm: the same
+
+    def test_a_message_to_who_is_the_manager_only_at_the_upgrade_keeps_its_task(self):
+        """Probe S3 of round 27: on the old hub the case task names ops's task G (to_task), and G gives studio a
+        subtask. Then the sender is renamed (its event is no longer the message's own) and ops becomes the manager.
+        The fill does not skip the row by today's role: the named arm finds G, and studio's task below it stays a
+        hand."""
+        hub.TEAM["agents"]["ops"] = {"role": "worker", "runtime": "claude", "machine": "vps", "can": ["shell"]}
+        other = self.task_row("working")
+        text, error = self.tool("vps", "create_task", owner="ops", title="Rotate the pool's keys",
+                                done_when="The keys are new", task_id=hub.tref(other))
+        self.assertFalse(error, text)
+        given = hub.q1("SELECT id FROM tasks WHERE owner='ops' ORDER BY id DESC")["id"]
+        case_task = self.task_row("working", self.second)
+        sent, landed = self.message("vps", case_task, "ops", "For the case: renew the keys every 30 days",
+                                    to_task=hub.tref(given))
+        self.assertEqual(landed, given)
+        below = self.task_row("completed", owner="studio")
+        hub.q("UPDATE tasks SET parent=? WHERE id=?", (given, below))
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?,?)", (other, given, case_task))
+        self.studio_leads()
+        live = hub.repeat_hand("studio", self.case(self.second))
+        self.assertEqual(live, "you own a task below one of its tasks")
+        with hub.transaction():
+            hub.rename_rows("vps", "vps2", self.clock)
+        hub.TEAM["agents"]["vps2"] = hub.TEAM["agents"].pop("vps")
+        hub.TEAM["agents"]["ops"]["role"] = "manager"                      # a team change on the old hub
+        self.assertEqual(self.upgraded(sent), (given, "named"))
+        self.assertEqual(hub.repeat_hand("studio", self.case(self.second)), live)
+        hub.q("UPDATE calls SET args='{}' WHERE name='message_agent'")    # no record of its way: 'unknown', no skip
+        self.assertEqual(self.upgraded(sent), (None, "unknown"))
+
+    def test_the_walk_below_the_case_reads_each_link_by_an_index(self):
+        """Round 18, the systems reader's measure of round 17: with no index on tasks.job, the walk's OR scanned the
+        whole tasks table for each task that it found (1.3 s at 100k tasks, 53 s with a 2,000-task subtree), on every
+        tick for each confirmed repeat. Its recursive step reads every link by an index, and scans only the walk."""
+        walks = []
+        real = hub.q1
+
+        def spy(sql, args=()):
+            if "WITH RECURSIVE" in sql:
+                walks.append((sql, args))
+            return real(sql, args)
+        self.task_row("completed", owner="studio")              # a task of studio's, so the walk runs
+        with patch.object(hub, "q1", spy):
+            self.assertIsNone(hub.repeat_hand("studio", self.case(self.second)))
+        self.assertEqual(len(walks), 1)
+        rows = hub.q("EXPLAIN QUERY PLAN " + walks[0][0], walks[0][1])
+        plan, below = [r["detail"] for r in rows], {r["id"] for r in rows if r["detail"] == "RECURSIVE STEP"}
+        for r in rows:                                          # each line under the recursive step, at any depth
+            if r["parent"] in below:
+                below.add(r["id"])
+        step = [r["detail"] for r in rows if r["parent"] in below]
+        self.assertEqual([d for d in step if d.startswith("SCAN") and d != "SCAN b"], [], "\n".join(plan))
+        for index in ("task_parent", "task_follows", "state_job_link", "report_from_task", "agent_message_sender"):
+            self.assertTrue(any(f"INDEX {index} " in d for d in step), "\n".join(plan))
+        # the roots read case_reminders and agent_notes by their case too (round 19), as do the two reads before them
+        self.assertEqual([d for d in plan if d.startswith("SCAN") and ("case_reminders" in d or "agent_notes" in d)],
+                         [], "\n".join(plan))
+        for sql in ("SELECT 1 FROM case_reminders WHERE duty_case=1", "SELECT 1 FROM agent_notes WHERE duty_case=1"):
+            self.assertNotIn("SCAN", " ".join(r["detail"] for r in hub.q("EXPLAIN QUERY PLAN " + sql)), sql)
+
+    def test_every_column_that_names_a_task_or_a_case_is_read_or_no_hand_with_why(self):
+        """Round 18, the audit of the reader's finding of round 17: each column of the schema and of migrate whose
+        name says that it names a task or a case is in TASK_CASE_COLUMNS, read by repeat_hand or no hand with why.
+        A new such column fails here until it is decided."""
+        found = set()
+        for t in hub.q("SELECT name FROM sqlite_master WHERE type='table'"):
+            for col in hub.q(f"PRAGMA table_info(\"{t['name']}\")"):
+                if TASK_CASE_NAME.search(col["name"]):
+                    found.add(f"{t['name']}.{col['name']}")
+        self.assertEqual(sorted(found - set(TASK_CASE_COLUMNS)), [], "decide each new column in TASK_CASE_COLUMNS")
+        self.assertEqual(sorted(set(TASK_CASE_COLUMNS) - found), [], "a column that is gone leaves TASK_CASE_COLUMNS")
+
+    def test_a_voucher_that_closed_the_repeat_confirms_no_fix_of_it(self):
+        """Round 11: the agent that closed the repeat had a hand in it, as its closed_by says."""
+        self.lead()
+        self.explain(self.fix, voucher="lead")
+        self.assertIsNone(self.mark())
+        hub.q("UPDATE duty_cases SET closed_by='lead' WHERE id=?", (self.second,))
+        self.assertEqual(self.mark(), "repeat")
+        text, error = self.record("lead", "prevented", f"{hub.tref(self.fix)} renews the keys",
+                                  task=self.task_row("working", owner="lead"))
+        self.assertTrue(error, text)
+        self.assertIn("and you closed it, so only the manager (", text)
+        self.assertFalse(self.record("manager", "prevented", f"{hub.tref(self.fix)} renews the keys")[1])
+        self.assertIsNone(self.mark())
+
+    def test_a_lead_that_held_the_duty_when_the_repeat_opened_confirms_no_fix_after_moving_it_to_its_report(self):
+        """The reader's probe of round 9, 30 November 2026: the lead holds the duty and the repeat opens under it; it
+        records the cause, moves the duty to its own report with set_duty and so becomes the report's voucher; the
+        report completes a trivial task in another case of the duty made after the repeat opened, and the lead names
+        it in 'prevented'. It held the duty when the repeat opened: refused, and such a row ends no mark."""
+        hub.TEAM["agents"]["lead"] = {"role": "lead", "runtime": "claude", "machine": "vps", "can": ["shell"]}
+        hub.TEAM["agents"]["studio"]["reports_to"] = "lead"
+        self.explain(self.fix)                                  # the older repeat is explained: only the new one counts
+        self.assertIsNone(self.mark())
+        hub.q("UPDATE responsibilities SET agent='lead' WHERE id=?", (self.r["id"],))
+        self.assertEqual(hub.repeat_voucher("lead"), "manager")
+        self.clock += 3600
+        repeat = self.repeat("The pool is signed out a third time")
+        self.assertEqual(self.case(repeat)["holder"], "lead")
+        self.assertEqual(self.case(self.second)["holder"], "vps")
+        self.close(repeat)
+        session = self.task_row("working", owner="lead")
+        self.assertFalse(self.record("lead", "cause", "Something, anything", case=repeat, task=session)[1])
+        self.assertFalse(self.tool("lead", "see_responsibilities", task_id=hub.tref(session))[1])
+        text, error = self.tool("lead", "set_duty", request_id=str(uuid.uuid4()), task_id=hub.tref(session),
+                                responsibility=hub.rref(self.r["id"]), agent="studio")
+        self.assertFalse(error, text)
+        self.assertEqual(hub.repeat_voucher("studio"), "lead")
+        self.clock += 60
+        with hub.transaction():
+            other = hub.duty_new_case(self.r, "pool/unrelated", "Something else", "test", "hub", self.clock)
+        self.assertEqual(self.case(other)["holder"], "studio")
+        trivial = self.task_row("completed", other, owner="studio")
+        text, error = self.record("lead", "prevented", f"{hub.tref(trivial)} done", case=repeat, task=session)
+        self.assertTrue(error, text)
+        self.assertIn("and you held the duty when it opened, so only the manager (", text)
+        self.assertIsNone(hub.q1("SELECT 1 FROM duty_steps WHERE duty_case=? AND key='prevented'", (repeat,)))
+        self.lead_row(repeat, f"{hub.tref(trivial)} done")      # a row written all the same
+        self.assertEqual(self.mark(), "repeat")                  # the mark stays
+        self.assertIn(hub.cref(self.case(repeat)), hub.duty_row(self.r["id"])["marker_detail"])
+        # The holder column alone keeps it: with the cause by the manager, the same row counts once the case names
+        # another holder, and a NULL holder (a case from before the column) counts it no more (round 10). The lead's
+        # own cause stays in the duty's history (round 11), so that line goes too, as on a case from before it.
+        self.assertFalse(self.record("manager", "cause", "Something, anything", case=repeat)[1])
+        self.assertEqual(self.mark(), "repeat")
+        hub.q("DELETE FROM duty_history WHERE by='lead' AND kind='step' AND detail LIKE ?",
+              (hub.cref(self.case(repeat)) + " cause:%",))
+        self.assertEqual(self.mark(), "repeat")
+        hub.q("UPDATE duty_cases SET holder='vps' WHERE id=?", (repeat,))
+        self.assertIsNone(self.mark())
+        hub.q("UPDATE duty_cases SET holder=NULL WHERE id=?", (repeat,))
+        self.assertEqual(self.mark(), "repeat")
+
+    def test_a_renamed_lead_that_held_the_duty_when_the_repeat_opened_still_confirms_no_fix(self):
+        """The reader's finding of round 9, 30 November 2026: the lead held the duty when the repeat opened, wrote
+        nothing of it, moved the duty to its own report, and the report wrote the cause. The owner renamed the lead,
+        and duty_cases.holder kept the old name, so the renamed lead's 'prevented' naming its report's task cleared
+        the mark. The holder column follows the rename (AGENT_COLUMNS)."""
+        hub.TEAM["agents"]["lead"] = {"role": "lead", "runtime": "claude", "machine": "vps", "can": ["shell"]}
+        hub.TEAM["agents"]["studio"]["reports_to"] = "lead"
+        self.explain(self.fix)                                  # the older repeat is explained: only the new one counts
+        hub.q("UPDATE responsibilities SET agent='lead' WHERE id=?", (self.r["id"],))
+        self.clock += 3600
+        repeat = self.repeat("The pool is signed out a third time")
+        self.assertEqual(self.case(repeat)["holder"], "lead")
+        hub.q("UPDATE responsibilities SET agent='studio' WHERE id=?", (self.r["id"],))
+        fix = self.task_row("completed", repeat, owner="studio")         # the report's fix, in the repeat's case
+        self.close(repeat)
+        self.assertFalse(self.record("studio", "cause", "Accounts signed out when the provider rotated its keys",
+                                     case=repeat, task=fix)[1])
+        with hub.transaction():
+            hub.rename_rows("lead", "boss", self.clock)
+        hub.TEAM["agents"]["boss"] = hub.TEAM["agents"].pop("lead")
+        hub.TEAM["agents"]["studio"]["reports_to"] = "boss"
+        self.assertEqual(self.case(repeat)["holder"], "boss")
+        self.assertEqual(hub.repeat_voucher("studio"), "boss")
+        text, error = self.record("boss", "prevented", f"{hub.tref(fix)} renews the keys", case=repeat,
+                                  task=self.task_row("working", owner="boss"))
+        self.assertTrue(error, text)
+        self.assertIn("and you held the duty when it opened, so only the manager (", text)
+        hub.q("INSERT INTO duty_steps(duty_case,key,text,task,by,ts) VALUES(?,'prevented',?,NULL,'boss',?)",
+              (repeat, f"{hub.tref(fix)} renews the keys", self.clock))
+        self.assertEqual(self.mark(), "repeat")                          # a row written all the same counts for nothing
+        hub.q("DELETE FROM duty_steps WHERE duty_case=? AND key='prevented'", (repeat,))
+        self.assertFalse(self.record("manager", "prevented", f"{hub.tref(fix)} renews the keys", case=repeat)[1])
+        self.assertIsNone(self.mark())
+
+    def test_a_repeat_from_before_the_holder_column_takes_prevented_from_the_manager_alone(self):
+        """The reader's finding of round 9, and the real C-914: a case from before duty_cases.holder has NULL there,
+        which says nothing of who held its duty when it opened, so a voucher's 'prevented' neither counts nor is taken,
+        and the manager's clears it. In C-914 the holder wrote 'cause' and the manager names the holder's own
+        completed task of the case, its fix."""
+        self.lead()
+        hub.q("UPDATE duty_cases SET holder=NULL WHERE id=?", (self.second,))
+        self.close(self.second)
+        self.assertFalse(self.record("vps", "cause", "Accounts signed out when the provider rotated its keys")[1])
+        fix = f"{hub.tref(self.fix)} renews the keys before they rotate"
+        session = self.task_row("working", owner="lead")
+        text, error = self.record("lead", "prevented", fix, task=session)
+        self.assertTrue(error, text)
+        self.assertIn(", which is from before the hub kept who held the duty when a case opened, so only the manager (",
+                      text)
+        self.assertIn("send it to", text)
+        self.assertIsNone(hub.q1("SELECT 1 FROM duty_steps WHERE duty_case=? AND key='prevented'", (self.second,)))
+        self.lead_row(self.second, fix)                         # a voucher's row written all the same
+        self.assertEqual(self.mark(), "repeat")
+        hub.q("UPDATE duty_cases SET holder='vps' WHERE id=?", (self.second,))
+        self.assertIsNone(self.mark())                          # the same row, on a case that names its holder
+        hub.q("UPDATE duty_cases SET holder=NULL WHERE id=?", (self.second,))
+        self.assertEqual(self.mark(), "repeat")
+        hub.q("DELETE FROM duty_steps WHERE duty_case=? AND key='prevented'", (self.second,))
+        text, error = self.record("manager", "prevented", fix)
+        self.assertFalse(error, text)
+        self.assertIsNone(self.mark())
+        # an open case from before the column refuses the voucher too, and says the label to use
+        with hub.transaction():
+            other = hub.duty_new_case(self.r, "pool/other", "Another pool event", "test", "hub", self.clock)
+        hub.q("UPDATE duty_cases SET holder=NULL WHERE id=?", (other,))
+        text, error = self.record("lead", "prevented", fix, case=other, task=session)
+        self.assertTrue(error, text)
+        self.assertIn("on " + hub.cref(self.case(other)) + " too, which is from before", text)
+        self.assertIn("for example \"proposed fix\", while the case is open.", text)
+
+    def test_the_holder_column_is_added_to_an_older_database_and_its_rows_stay_null(self):
+        hub.q("UPDATE duty_cases SET holder=NULL")
+        hub.q("ALTER TABLE duty_cases DROP COLUMN holder")          # a database from before the column
+        self.assertNotIn("holder", {c["name"] for c in hub.q("PRAGMA table_info(duty_cases)")})
+        self.assertEqual(hub.migrate(), [])
+        self.assertIn("holder", {c["name"] for c in hub.q("PRAGMA table_info(duty_cases)")})
+        self.assertIsNone(self.case(self.second)["holder"])
+        self.close(self.second)
+        self.clock += 3600
+        self.assertEqual(self.case(self.repeat("The pool is signed out a third time"))["holder"], "vps")
 
 
 class Reviews(Base):

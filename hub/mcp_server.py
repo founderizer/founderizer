@@ -1289,7 +1289,10 @@ TOOLS = [
      "Record one step of a case: what you did, in one line, under a short label of your own (\"found\", "
      "\"fixed\", \"released\", \"told the customer\", \"stops it next time\"). The same label again replaces "
      "that line. Nothing is required: the duty's own words say which steps this case needs, and the records are "
-     "what the owner reads afterwards.",
+     "what the owner reads afterwards. On a closed handled repeat, \"cause\" and \"prevented\" clear its mark; "
+     "\"prevented\" names T-<n>, a completed task of that case or another case of the duty opened at or after "
+     "the repeat. Only the manager or the holder's result checker records it, never for its own task or a case "
+     "it held at opening, has a task in, or wrote the cause of. A holder proposes under its own label.",
      S({"request_id": REQUEST_ID,
         "case": {"type": "string", "description": "Case id, for example R-1/C-3"},
         "step": {"type": "string", "description": "A short label for this step, at most 60 characters"},
@@ -2915,6 +2918,9 @@ def typed_args(agent, name, a):
             raise ToolError("step must be one word of 1 to 40 characters a-z 0-9 _.")
         if step == CASE_REMINDER_STEP:      # the hub's own line of a case: the time that set_reminder set
             raise ToolError(f"{CASE_REMINDER_STEP} is the hub's own step, which set_reminder writes. Use another word.")
+        if step in REPEAT_STEPS:            # repeat_explained counts no Shell-off writer's record
+            raise ToolError("cause and prevented end a repeat's mark, so the duty's line records them, not a "
+                            "Shell-off session. Use another word.")
         return dict(out, step=step, text=typed_line({}, typed_list(a.get("ids"), "ids")))
     values = typed_values(a.get("values"))
     path = reviewer_lists(agent, read_row("SELECT lists FROM responsibilities WHERE id=?",

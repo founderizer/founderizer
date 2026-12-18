@@ -4028,6 +4028,128 @@ def linked_tasks(agent, tid, to):
     return {k: v for k, v in out.items() if named_task(agent, k)}
 
 
+def delivery_route(sender_task, landing, linked=None, kind=None):
+    """agent_messages.route, inside the transaction that delivers the message: how the hub chose `landing`, the task
+    that the message went into (its event's task). 'above' when `landing` is the sender's task's parent at any depth
+    (the session that gave it, a lead's batch task), whatever the route; else `kind` when it went into the linked task
+    that the hub chose or the sender named (linked); else 'answer', into the task that asked. None for no task.
+    repeat_hand reads it: only 'above' gives no work."""
+    in_transaction("delivery_route")
+    if landing is None:
+        return None
+    seen, at = set(), sender_task
+    while at and at not in seen:
+        seen.add(at)
+        row = DB.execute("SELECT parent FROM tasks WHERE id=?", (at,)).fetchone()
+        at = row["parent"] if row else None
+        if at == landing:
+            return "above"
+    if linked and linked[0] == landing:
+        return kind
+    return "answer"
+
+
+MESSAGE_TASK_FILLED = "message_task_filled"     # kv: migrate's message_task_fill ran over this database's messages
+
+
+MESSAGE_CALL_SQL = ("SELECT args FROM calls WHERE agent=? AND ts BETWEEN ? AND ? AND name='message_agent' AND ok=1 "
+                    "AND args LIKE ?")
+MESSAGE_CALL_SECONDS = 60      # message_task_fill: a message_agent call is recorded within this after its message
+
+
+def message_task_fill():
+    """In migrate's transaction, once: agent_messages.task of each message delivered before that column (rounds 25 and
+    26 of the repeat check). Its event says the task while it is the message's own (own_message_event). An
+    agent's removal deleted the events of a recipient that left before the upgrade and kept the newest one of all with
+    no words (remove_rows), and a later delete of the newest events can give a deleted id again. Such a message reads
+    its task from the record that its way of delivery keeps, as delivery chose it:
+    - a question about a report: report_questions.task, written at its delivery and kept through a removal;
+    - an answer, into the task that asked (in_reply_to, a kept row; an answer to a report's question is one too): that
+      task while it was open, else the chat window, no task;
+    - a message whose sender named the task: calls.args "to_task" of the sender's message_agent call, found by the
+      sender, the request_id and a time from the message to MESSAGE_CALL_SECONDS after it (call_agent), so one
+      message reads a bounded number of calls;
+    - a message into a task above the sender's: no hand.
+    A found task keeps route NULL only when it is the sender task's direct parent at the upgrade, which is final
+    (tasks.parent is written only from NULL); any other one says the arm's kind ('own', 'report', 'answer', 'named'),
+    never 'above', so no later open_case that gives the sender task a parent drops it (round 27's probes S1, S2).
+    With its own event lost, a message to whoever is the manager today goes through the arms too: today's role is not
+    the role at the send (probe S3). Any other one, such as a task that the hub linked, or the chat window when no
+    record tells it, says route 'unknown', task NULL: repeat_hand then gives every agent but the manager a hand, the
+    safe side. A message whose own event has no task stays NULL. A database with no message yet is filled at the
+    first migrate that finds one; after that the kv mark ends it, so no later start reads an event id given again."""
+    in_transaction("message_task_fill")
+    if DB.execute("SELECT 1 FROM kv WHERE k=?", (MESSAGE_TASK_FILLED,)).fetchone() or \
+            not DB.execute("SELECT 1 FROM agent_messages LIMIT 1").fetchone():
+        return
+    rows = DB.execute("SELECT m.id, m.sender, m.sender_task, m.recipient, m.request_id, m.created, m.route, "
+                      "e.id AS event, e.agent AS event_agent, e.created AS event_created, e.task AS event_task, "
+                      "e.text AS event_text, rq.message AS question, rq.task AS question_task, p.sender AS asker, "
+                      "p.sender_task AS asked_in, a.owner AS asked_owner, a.delivered AS asked_delivered, "
+                      "st.parent AS sender_parent FROM agent_messages m LEFT JOIN events e ON e.id=m.event_id "
+                      "LEFT JOIN tasks st ON st.id=m.sender_task "
+                      "LEFT JOIN report_questions rq ON rq.message=m.id LEFT JOIN agent_messages p ON p.id=m.in_reply_to "
+                      "LEFT JOIN tasks a ON a.id=p.sender_task WHERE m.task IS NULL AND m.event_id IS NOT NULL").fetchall()
+    for r in rows:
+        route, kind = r["route"], None
+        if own_message_event(r):
+            task, kind = r["event_task"], "own"
+            if task is None:
+                continue    # its own event went into no task: no hand, nothing to fill
+        elif r["question"] is not None:
+            task, kind = r["question_task"], "report"
+        elif route == "above":
+            continue        # a task above the sender's gives no hand
+        elif r["asker"] == r["recipient"] and r["asked_in"] is not None:
+            if r["asked_owner"] != r["recipient"] or \
+                    (r["asked_delivered"] is not None and r["asked_delivered"] < r["created"]):
+                continue    # the task that asked had ended: the answer went to the chat window
+            task, kind = r["asked_in"], "answer"
+        else:
+            task, kind = named_in_call(r), "named"
+            if task is not None and not DB.execute("SELECT 1 FROM tasks WHERE id=? AND owner=?",
+                                                   (task, r["recipient"])).fetchone():
+                task = None
+        if task is None:
+            route = "unknown"
+        elif r["sender_parent"] is not None and task == r["sender_parent"]:
+            route = None    # the sender task's direct parent, final: tasks.parent is written only from NULL
+        else:
+            route = kind    # never 'above', so no later open_case that gives the sender task a parent drops it
+        if task is not None or route != r["route"]:
+            DB.execute("UPDATE agent_messages SET task=?, route=? WHERE id=?", (task, route, r["id"]))
+    DB.execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (MESSAGE_TASK_FILLED, str(now())))
+
+
+def own_message_event(r):
+    """True when the event that message_task_fill read for message `r` is its own delivery: the recipient's, made at
+    or after the message (a question about a report waits for a place in the pool), and its header's: from the
+    message's sender ("[message from <sender>", agent_delivery) and, where the header names a message, this one
+    (id=AM-<id>). A removal's kept line has no words, and an id given again to another event fails one of them."""
+    if r["event"] is None or r["event_agent"] != r["recipient"] or r["event_created"] < r["created"]:
+        return False
+    text = r["event_text"] or ""
+    named = re.match(r"\[[^\]]*?\bid=AM-(\d+)", text)
+    return text.startswith(f"[message from {r['sender']}") and (named is None or int(named.group(1)) == r["id"])
+
+
+def named_in_call(m):
+    """The task that the sender of agent message `m` named in its message_agent call (calls.args "to_task"), found by
+    the sender, the request_id of the message and a time from the message to MESSAGE_CALL_SECONDS after it (call_record
+    writes the row when the call ends; call_agent reads the window); None when no call that went through names one."""
+    for c in DB.execute(MESSAGE_CALL_SQL, (m["sender"], m["created"], m["created"] + MESSAGE_CALL_SECONDS,
+                                           f"%{m['request_id']}%")).fetchall():
+        try:
+            a = json.loads(c["args"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(a, dict) and wakeups.request_ref(a.get("request_id")) == m["request_id"] and \
+                str(a.get("agent")).strip() == m["recipient"] and a.get("to_task") not in (None, ""):
+            found = re.search(r"\d+", str(a["to_task"]))
+            return int(found.group(0)) if found else None
+    return None
+
+
 def given_task(agent, to, task_id):
     """True for an open task of the worker or lead `to` that `agent` gave it."""
     return role_of(to) in ("worker", "lead") and bool(
@@ -4373,9 +4495,12 @@ def t_message_agent(agent, a):
                                (agent, tid, to, text, parent_id, t0, command[1], parent["depth"] + 1 if parent else 0,
                                 1 if waits else None)).lastrowid
                 am = DB.execute("SELECT * FROM agent_messages WHERE id=?", (n,)).fetchone()
-                DB.execute("UPDATE agent_messages SET event_id=? WHERE id=?",
-                           (agent_delivery(am, parent, t0, linked, as_data=None if line is None else
-                                           SHELL_CHAT_LABEL if chat else SHELL_LINE_LABEL), n))
+                event = agent_delivery(am, parent, t0, linked, as_data=None if line is None else
+                                       SHELL_CHAT_LABEL if chat else SHELL_LINE_LABEL)
+                landing = DB.execute("SELECT task FROM events WHERE id=?", (event,)).fetchone()["task"]
+                DB.execute("UPDATE agent_messages SET event_id=?, route=?, task=? WHERE id=?",
+                           (event, delivery_route(tid, landing, linked,
+                                                     "named" if to_task not in (None, "") else "linked"), landing, n))
                 if parent and parent["waits"] and not parent["wait_end"]:
                     DB.execute("UPDATE agent_messages SET wait_end=? WHERE id=?", (f"answered by AM-{n}", parent["id"]))
                 DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)", (t0, agent, f"sent AM-{n} to {to}"))

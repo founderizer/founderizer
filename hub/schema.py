@@ -221,7 +221,23 @@ def migrate(schema_stepped=False):
         # plan C1: the attempt's turn state, as JSON (turn_state), kept from every record the helper sends
         "attempts": {"turn": "TEXT"},
         # plan C8: the sender's task waits for the answer, and why that wait ended
-        "agent_messages": {"waits": "INTEGER", "wait_end": "TEXT"},
+        "agent_messages": {"waits": "INTEGER", "wait_end": "TEXT",
+                           # no longer written and read by nothing (round 22 of the repeat check, 1 December 2026):
+                           # kept so that a hub database that has it migrates as before
+                           "supervised": "INTEGER",
+                           # how the hub chose the task that the message went into (delivery_route): 'above' (a task
+                           # above the sender's, by parent), 'linked' (the hub's link of linked_tasks), 'named'
+                           # (to_task), 'answer' (into the task that asked), 'report' (a question about a report); NULL
+                           # for no task, and on a message from before this column. Written once, with event_id, but
+                           # by migrate's message_task_fill, once, for a message from before this column: 'own' (its
+                           # event's task), the arm's kind, NULL for the sender task's direct parent, and 'unknown' for
+                           # a message whose task went with its event.
+                           "route": "TEXT",
+                           # the task that the message went into (its event's task), written once with event_id and
+                           # route: repeat_hand reads it, since an agent's removal deletes the event (AGENT_REMOVAL
+                           # events.agent) and keeps this row (round 24 of the repeat check). NULL for no task; a
+                           # message from before this column takes it in migrate (message_task_fill).
+                           "task": "INTEGER"},
         "events": {"read_at": "REAL", "helper_ack": "REAL",
                    "handed": "REAL",            # plan P0: the first poll answer that carried a conversation's signal
                    #                              or, since 19 November 2026, a task's start (attempt_began)
@@ -494,7 +510,10 @@ def migrate(schema_stepped=False):
         "steers": {"connection": "INTEGER", "hand": "TEXT", "session": "TEXT"},     # request_hand, as ui_requests
         "ui_controls": {"hand": "TEXT", "session": "TEXT"},                         # request_hand, as ui_requests
         # the task that open_case opened the case in: a task that opened two carries neither (t_open_case)
-        "duty_cases": {"opened_in": "INTEGER"},
+        # and the duty's holder when the case opened (duty_new_case): an older row has NULL (repeat_hand)
+        "duty_cases": {"opened_in": "INTEGER", "holder": "TEXT"},
+        # the joined duty's holder at the join (t_open_case): an older row has NULL (repeat_hand)
+        "duty_joins": {"holder": "TEXT"},
         "owner_devices": {"kind": "TEXT"},      # owner API 1.149: the kind of app that took the device's key
         # the handover design of 12 November 2026: the reporter's own short words for the report's reader
         # (report_words), and when the customer saw the defect, a UTC day or minute (report_seen); since 19 November
@@ -690,6 +709,17 @@ def migrate(schema_stepped=False):
              "linked_at IS NOT NULL", problems)
     # and version 1's values were recorded at their own time, so an old link's next run is no first run after it
     sql_step("UPDATE kpi_points SET recorded=at WHERE recorded IS NULL", problems)
+    # the task of each message delivered before agent_messages.task (repeat_hand), once
+    try:
+        with transaction():
+            if not DB.in_transaction:
+                DB.execute("BEGIN")
+            message_task_fill()
+    except sqlite3.Error as e:
+        problems.append(f"the task of older agent messages: {e}")
+    # the case of each report joined before report_joins (repeat_hand): its only join that a record still names
+    sql_step("INSERT OR IGNORE INTO report_joins(report,duty_case,ts) SELECT id, duty_case, COALESCE(joined, created) "
+             "FROM duty_reports WHERE duty_case IS NOT NULL", problems)
     # the recovery box of a phone (owner feature recovery_copy) that a receipt kept before its digest took its place
     sql_step("UPDATE ui_controls SET body='{}' WHERE route GLOB 'owner/devices/*/recovery' AND body GLOB '{\"sealed\":*'",
              problems)
@@ -796,6 +826,15 @@ def migrate(schema_stepped=False):
         # (case_left_open in duty_sweep, waits_on_parts in the silence loop). Both are migrated columns, so here.
         "CREATE INDEX IF NOT EXISTS task_duty_case ON tasks(duty_case) WHERE duty_case IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS task_parent ON tasks(parent) WHERE parent IS NOT NULL",
+        # repeat_hand's walk below a case's tasks, on every tick for each confirmed repeat: each arm of its step reads
+        # by an index (task_parent, task_follows, state_job_link of state_cursor_schema for tasks.job, this one,
+        # agent_message_sender); with no index on job, the OR scanned the whole tasks table for each task found (1.3 s
+        # at 100k tasks, the reader's measure of round 17)
+        "CREATE INDEX IF NOT EXISTS report_from_task ON reports(from_task) WHERE from_task IS NOT NULL",
+        # repeat_hand's roots and the two reads before them, on the same ticks: with no index on duty_case, each call
+        # scanned both tables whole (12-15 ms, the systems reader's measure of round 18)
+        "CREATE INDEX IF NOT EXISTS case_reminder_case ON case_reminders(duty_case)",
+        "CREATE INDEX IF NOT EXISTS agent_note_case ON agent_notes(duty_case) WHERE duty_case IS NOT NULL",
         # person access plan, section 5: every history read of an agent's session leaves out a narrowed pair's tasks
         "CREATE INDEX IF NOT EXISTS task_scope_person ON tasks(scope_person) WHERE scope_person IS NOT NULL",
         # b5-privacy.md P8: a person's session reads the agent's history rows of its own person (history_label_sql),
@@ -815,6 +854,9 @@ def migrate(schema_stepped=False):
         "CREATE INDEX IF NOT EXISTS agent_message_event ON agent_messages(event_id) WHERE event_id IS NOT NULL",
         # person_remove clears the messages that the sessions of the person's tasks sent, under the lock
         "CREATE INDEX IF NOT EXISTS agent_message_sender ON agent_messages(sender_task) WHERE sender_task IS NOT NULL",
+        # repeat_hand: whether any message's task was lost before the upgrade (route 'unknown', message_task_fill), and
+        # which found task sent one; few or none, so its read of the walk runs only when one exists
+        "CREATE INDEX IF NOT EXISTS agent_message_unknown ON agent_messages(sender_task) WHERE route='unknown'",
         # the files of each steer (steer_view, for the state and the task page) and of a message, by its request id
         "CREATE INDEX IF NOT EXISTS attachment_message ON attachments(message) WHERE message IS NOT NULL",
         # the files of a conversation message (carried_files("cm"), the history's stream of conversation messages)

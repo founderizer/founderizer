@@ -329,6 +329,8 @@ AGENT_COLUMNS = (
     ("triggers", "agent"), ("triggers", "paused_by"), ("triggers", "created_by"), ("trigger_code", "by"),
     ("trigger_history", "by"), ("session_credentials", "agent"), ("responsibilities", "agent"),
     ("responsibilities", "created_by"), ("duty_cases", "by"), ("duty_cases", "closed_by"), ("duty_steps", "by"),
+    ("duty_cases", "holder"),       # who held the duty when the case opened: a renamed former holder stays excluded
+    ("duty_joins", "holder"),       # who held a duty when it joined the case: the same, for that duty
     ("agent_notes", "agent"), ("agent_notes", "by"), ("duty_history", "by"), ("memories", "agent"),
     ("attachments", "agent"),       # CHAT-APPS.md 20: the agent that sent a file up, whose message may carry it
     ("knowledge_summaries", "agent"),
@@ -1148,6 +1150,8 @@ AGENT_REMOVAL = {
     ("restart_holds", "by"): "stays", ("triggers", "paused_by"): "stays", ("triggers", "created_by"): "stays",
     ("trigger_code", "by"): "stays", ("trigger_history", "by"): "stays", ("responsibilities", "created_by"): "stays",
     ("duty_cases", "by"): "stays", ("duty_cases", "closed_by"): "stays", ("duty_steps", "by"): "stays",
+    ("duty_cases", "holder"): "stays",      # read by its case's id (repeat_hand): it keeps a new agent of the name out
+    ("duty_joins", "holder"): "stays",      # read by its case's id (repeat_hand), as duty_cases.holder
     ("agent_notes", "by"): "stays", ("knowledge_summaries", "agent"): "stays", ("memories", "dropped_by"): "stays",
     ("memory_folds", "by"): "stays", ("resource_grants", "by"): "stays", ("deposits", "agent"): "stays",
     ("withdrawals", "agent"): "stays", ("placements", "agent"): "stays", ("standing", "author"): "stays",
@@ -1274,11 +1278,14 @@ def remove_rows(agent, t0, machine=None, above=None):
         if isinstance(told, dict) and items & told.keys():
             DB.execute("UPDATE kv SET v=? WHERE k=?", (json.dumps({i: d for i, d in told.items() if i not in items}),
                                                      r["k"]))
-    # An event's id is never given again. SQLite gives a deleted newest id to the next row, and a helper that started
-    # at the newest event (the poll's `last`) reads only the ids above it, so the next event of another agent at that
-    # id never reached it; and the records that name an event by its id (a message, a report, a steer, a line of a
-    # conversation, a run of a check, a goal, a connected app's receipt) named the new one. So when the newest event of
-    # all is the agent's, its row stays as a read line of no agent, with no words, and the delete takes the others.
+    # The removal gives none of its events' ids to the next event at once. SQLite gives a deleted newest id to the next
+    # row, and a helper that started at the newest event (the poll's `last`) reads only the ids above it, so the next
+    # event of another agent at that id never reached it; and the records that name an event by its id (a message, a
+    # report, a steer, a line of a conversation, a run of a check, a goal, a connected app's receipt) named the new
+    # one. So when the newest event of all is the agent's, its row stays as a read line of no agent, with no words and
+    # no task, and the delete takes the others. An id that it deleted can still be given again later, when another
+    # delete takes the events above it (a check's run lines, an owner's notice): so a record that names an event reads
+    # it only as its own while its agent and time match (message_task_fill).
     DB.execute("UPDATE events SET agent=?, kind='say', task=NULL, text='', extra='{}', read_at=COALESCE(read_at, ?) "
                "WHERE id=(SELECT MAX(id) FROM events) AND agent=?", (spent_name(agent, t0), t0, agent))
     # The marks of its machine checks name a check by its id, which the next check of another agent can take before

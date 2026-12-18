@@ -393,12 +393,12 @@ CREATE TABLE IF NOT EXISTS responsibilities(id INTEGER PRIMARY KEY, agent TEXT N
 CREATE TABLE IF NOT EXISTS duty_cases(id INTEGER PRIMARY KEY, responsibility INTEGER NOT NULL, key TEXT NOT NULL,
   title TEXT NOT NULL, source TEXT NOT NULL, state TEXT NOT NULL, opened REAL NOT NULL, by TEXT NOT NULL,
   first_step REAL, closed REAL, closed_by TEXT, outcome TEXT, note TEXT, repeated INTEGER NOT NULL DEFAULT 0,
-  opened_in INTEGER);
+  opened_in INTEGER, holder TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS duty_case_open ON duty_cases(responsibility, key) WHERE state='open';
 CREATE INDEX IF NOT EXISTS duty_case_key ON duty_cases(responsibility, key, state);
 CREATE INDEX IF NOT EXISTS duty_case_next ON duty_cases(responsibility, key, id);
 CREATE TABLE IF NOT EXISTS duty_joins(duty_case INTEGER NOT NULL, responsibility INTEGER NOT NULL, ts REAL NOT NULL,
-  PRIMARY KEY(duty_case, responsibility));
+  holder TEXT, PRIMARY KEY(duty_case, responsibility));
 CREATE TABLE IF NOT EXISTS duty_steps(id INTEGER PRIMARY KEY, duty_case INTEGER NOT NULL, key TEXT NOT NULL,
   text TEXT NOT NULL, task INTEGER, by TEXT NOT NULL, ts REAL NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS duty_step_key ON duty_steps(duty_case, key);
@@ -414,6 +414,12 @@ CREATE INDEX IF NOT EXISTS duty_report_to ON duty_reports(to_duty);
 CREATE INDEX IF NOT EXISTS duty_report_ticket ON duty_reports(from_duty, ticket, created);
 CREATE INDEX IF NOT EXISTS duty_report_to_time ON duty_reports(to_duty, created);
 CREATE INDEX IF NOT EXISTS duty_report_from_time ON duty_reports(from_duty, created);
+-- Every case that a report was ever joined to (join_report), one row each and never changed or removed: a report whose
+-- case closed without covering it may join another case, and duty_reports.duty_case then names only the newest one.
+-- repeat_hand reads the earlier cases here (migrate fills it from duty_case for a report joined before this table).
+CREATE TABLE IF NOT EXISTS report_joins(report INTEGER NOT NULL, duty_case INTEGER NOT NULL, ts REAL NOT NULL,
+  PRIMARY KEY(report, duty_case));
+CREATE INDEX IF NOT EXISTS report_join_case ON report_joins(duty_case);
 -- A notice of an open case to the tickets of its joined reports (tell_tickets, lanes/tell-the-tickets-of-an-open-case.md):
 -- one row for each ticket, and the session of the reporting duty that told it (`told_task`, 0 for a retired duty).
 -- The reports stay open and joined, so the case's close still covers them.

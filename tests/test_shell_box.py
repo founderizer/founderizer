@@ -712,6 +712,8 @@ def lists_repo(test, files):
 class Lists(unittest.TestCase):
     """F4 and K2: an owner knowledge file of lists, read at the hub's commit, and failing closed."""
     def setUp(self):
+        # These tests read only the checkout. A previous OwnerAPI test can leave its closed database in hub.DB.
+        self.enterContext(patch.object(hub, "DB", None))
         lists_repo(self, {LISTS_PATH: LISTS, "knowledge/owner/broken.md": BROKEN,
                           "knowledge/owner/headings.md": HEADINGS,
                           "knowledge/notes.md": LISTS})       # an agent's file, not the owner's
@@ -1273,6 +1275,73 @@ class Tools(Fleet):
                                                            "outcome": "handled", "values": {"cause": "ours"}}, context)
         self.assertFalse(error, text)
         self.assertEqual(hub.q1("SELECT state, note FROM duty_cases WHERE id=?", (case,))["note"], "cause=ours")
+
+    def test_a_shell_off_holder_cannot_clear_the_mark_of_its_own_repeat(self):
+        """The reader's case of 30 November 2026: a Shell-off holder's session of a repeat recorded 'cause' with no
+        ids and 'prevented' naming its own task, closed the case handled and delivered, and the repeat's mark, the
+        manager's only sign of it, was gone at the next tick. The typed form refuses both steps, and a row that such
+        an agent wrote anyway ends no mark; the same rows by the manager do."""
+        r = self.duty(watch=[{"kind": "clock", "schedule": EVERY}])
+        with hub.transaction():
+            hub.duty_new_case(r, "pool/out", "The pool is out", "test", "hub", hub.now())
+        hub.q("UPDATE duty_cases SET state='closed', closed=?, outcome='handled'", (hub.now(),))
+        with hub.transaction():
+            case = hub.duty_new_case(r, "pool/out", "The pool is out again", "test", "hub", hub.now())
+        self.assertEqual(hub.case_row(case)["repeated"], 1)
+        tid, context = self.task("desk", responsibility=r["id"], duty_case=case)
+
+        def mark():
+            with hub.LOCK:
+                hub.duty_sweep(hub.now())
+            return hub.duty_row(r["id"])["marker_kind"]
+        self.assertEqual(mark(), "repeat")
+        for step, ids in (("cause", []), ("prevented", [hub.tref(tid)])):
+            text, error = hub.call_tool("desk", "record_step", {"request_id": str(uuid.uuid4()), "task_id": context[1],
+                                                                "step": step, "ids": ids}, context)
+            self.assertTrue(error, text)
+            self.assertIn("cause and prevented end a repeat's mark", text)
+        self.assertIsNone(hub.q1("SELECT 1 FROM duty_steps WHERE duty_case=? AND key IN ('cause','prevented')",
+                                 (case,)))
+        text, error = hub.call_tool("desk", "close_case", {"request_id": str(uuid.uuid4()), "task_id": context[1],
+                                                           "outcome": "handled", "values": {}}, context)
+        self.assertFalse(error, text)
+        hub.q("UPDATE tasks SET state='completed' WHERE id=?", (tid,))
+        for step, text in (("cause", "no typed facts"), ("prevented", f"ids {hub.tref(tid)}")):     # as before
+            hub.q("INSERT INTO duty_steps(duty_case,key,text,task,by,ts) VALUES(?,?,?,?,?,?)",
+                  (case, step, text, tid, "desk", hub.now()))
+        self.assertEqual(mark(), "repeat")
+        hub.q("UPDATE duty_steps SET by=? WHERE duty_case=?", (hub.manager_name(), case))
+        self.assertIsNone(mark())
+
+    def test_the_rows_of_a_removed_shell_off_writer_end_no_mark(self):
+        """The systems reader's case of 30 November 2026: a Shell-off holder's rows, written before the typed refusal,
+        kept the repeat's mark; once the agent was removed, the hub no longer read its Shell box as off, its rows
+        counted and the mark went. A row counts only when its writer is the manager or a current agent whose Shell box
+        is on."""
+        r = self.duty(watch=[{"kind": "clock", "schedule": EVERY}])
+        with hub.transaction():
+            hub.duty_new_case(r, "pool/out", "The pool is out", "test", "hub", hub.now())
+        hub.q("UPDATE duty_cases SET state='closed', closed=?, outcome='handled'", (hub.now(),))
+        with hub.transaction():
+            case = hub.duty_new_case(r, "pool/out", "The pool is out again", "test", "hub", hub.now())
+        tid, _ = self.task("desk", responsibility=r["id"], duty_case=case)
+        hub.q("UPDATE tasks SET state='completed' WHERE id=?", (tid,))
+        hub.q("UPDATE duty_cases SET state='closed', closed=?, outcome='handled' WHERE id=?", (hub.now(), case))
+        for step, text in (("cause", "The pool had no spare."), ("prevented", f"A spare, {hub.tref(tid)}")):
+            hub.q("INSERT INTO duty_steps(duty_case,key,text,task,by,ts) VALUES(?,?,?,?,?,?)",
+                  (case, step, text, tid, "desk", hub.now()))
+
+        def mark():
+            with hub.LOCK:
+                hub.duty_sweep(hub.now())
+            return hub.duty_row(r["id"])["marker_kind"]
+        self.assertTrue(hub.shell_off("desk"))
+        self.assertEqual(mark(), "repeat")
+        hub.TEAM["agents"].pop("desk")                  # removed: duty_steps.by stays "desk"
+        self.assertFalse(hub.shell_off("desk"))
+        self.assertEqual(mark(), "repeat")
+        hub.q("UPDATE duty_steps SET by=? WHERE duty_case=?", (hub.manager_name(), case))
+        self.assertIsNone(mark())
 
     def test_the_state_gives_the_cases_of_three_days_with_their_typed_values_in_words(self):
         """The card Work of an agent's chat panel names its newest finished things by their cases (UI-API.md, newest
