@@ -47,6 +47,7 @@ CODE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))     # the
 PARTS = (
     "db",
     "auth",
+    "ui_features",
     "needs_you",
     "faults",
     "scrub",
