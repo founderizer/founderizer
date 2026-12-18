@@ -832,7 +832,8 @@ class Sender(PushCase):
         self.give(self.enrolled())
         self.raise_item()
         hub.CFG["release_channel"] = "http://127.0.0.1:1"
-        ping = self.sent()
+        with patch("socket.create_connection", side_effect=ConnectionRefusedError("refused")):
+            ping = self.sent()
         self.assertEqual(ping["state"], "queued")
         self.assertAlmostEqual(hub._ping_hold["until"], hub.now() + push.RETRY_DEFAULT, delta=5)
         self.assertIn("cannot be reached", ping["error"])
@@ -1353,7 +1354,9 @@ class MemberRoute(PushCase):
             self.assertEqual((e.local, len(self.side.got)), (True, before))
         for one in (tokens["valid"] + tokens["refused"]) if tokens else ():     # each value of the phone's form goes
             self.assertTrue(push.member_push(one["push"]), one["name"])
-        e = self.refusal(lambda: push.send_member("http://127.0.0.1:1", ENTITLEMENT, SEALED, self.PAYLOAD))
+        # refused by the patch, not by a closed port: on an agent's host the gate accepts a connection to most of them
+        with patch("socket.create_connection", side_effect=ConnectionRefusedError("refused")):
+            e = self.refusal(lambda: push.send_member("http://127.0.0.1:1", ENTITLEMENT, SEALED, self.PAYLOAD))
         self.assertIn("cannot be reached", str(e))
         self.assertIs(e.local, False)           # an outage of the network: each ping waits, none is dropped
 

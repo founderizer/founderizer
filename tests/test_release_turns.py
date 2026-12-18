@@ -11,8 +11,10 @@ Run: python3 -m unittest -v test_release_turns.py
 The rollback read against an older release: python3 test_release_turns.py --before <commit>
 """
 
+import contextlib
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
@@ -365,6 +367,26 @@ class Turns(test_releases.HubUpdates):
         hub.q("UPDATE agents SET last_seen=? WHERE name='vps'", (hub.now() - 3600,))
         self.assertEqual(hub.fleet_idle(), (True, []))          # an offline helper's run reaches nothing here
 
+    def test_the_owner_s_update_while_a_turn_runs_starts_where_its_restart_switches_in_place(self):
+        """Reader B of T-9919, 4: where the hub's restart runs in place (release_switches), the automatic sweep takes a
+        release while turns run, and the owner's press of Update still got the 409 "an update waits until no turn
+        runs". The press starts its run there too; with a check that runs, it still gets that 409."""
+        working = self.task_for()
+        windows("vps", hub.tref(working))
+        turn(working, running=True)
+        self.assertEqual(hub.fleet_idle(), (False, [working]))
+        ran = []
+        with patch.object(hub, "restart_keeps_port", return_value=True), \
+                patch.object(hub, "release_work", side_effect=lambda *a, **k: ran.append(a)):
+            code, answer = self.press("update")
+            self.finish()
+            self.assertEqual((code, answer.get("started"), len(ran)), (200, True, 1), answer)
+            run = self.sent_check(state="sent")         # a helper's check runs: the switch cannot take the run
+            code, answer = self.press("update")
+            self.assertEqual(code, 409, answer)
+            self.assertIn("waits until no turn runs", answer["error"])
+            hub.q("UPDATE trigger_runs SET state='done' WHERE id=?", (run,))
+
     def test_a_conversation_whose_signal_the_hub_holds_runs_no_turn(self):
         """A peer writes while the agent is at its usage limit, which holds the signal of the conversation's window
         until the reset, as settings that wait do: the conversation task of the message has no turn state, and its
@@ -489,6 +511,198 @@ class Turns(test_releases.HubUpdates):
         self.assertIsNone(hub.release_waiting())
         self.assertFalse(hub.release_holds_starts())
         self.assertIn(hub.tref(later), self.delivered("task"))
+
+    def test_a_release_is_taken_while_a_turn_runs_and_holds_no_start_where_the_restart_switches_in_place(self):
+        """T-9166: where the hub's restart runs in place (restart_keeps_port), it waits for a moment with no open
+        request (switch_in_place), so the run takes a release while turns run and holds no session start meanwhile.
+        A check that runs still keeps the release waiting, and (T-9324, Milo's T-9308 F1) holds no start either: no
+        hold is cleared by hand here. The run ends done only at the start after its exec (Sage's T-9306 F1)."""
+        self.assertEqual(self.press("entitlement", token=self.token())[0], 200)
+        working = self.task_for()
+        windows("vps", hub.tref(working))
+        turn(working, running=True)
+        released = self.publish(self.code(2))
+        held, real_copy = [], hub.records_copy
+
+        def copy(path):                     # in the run's thread, after its turn check
+            held.append((hub.release_applying(), hub.release_holds_sessions(), hub.release_holds_starts()))
+            return real_copy(path)
+        with self.channel(manifest(released)), patch.object(hub, "restart_keeps_port", return_value=True), \
+                patch.object(releases, "Update", test_releases.update_with(self.runner())), \
+                patch.object(hub, "records_copy", copy):
+            run = self.sent_check()
+            hub.release_sweep(hub.now())
+            self.finish()
+            self.assertEqual(self.newest()["state"], "verified", "taken while a check runs")
+            self.assertIsNotNone(hub.release_waiting())         # it waits for the check
+            self.assertFalse(hub.release_holds_starts())        # and holds no start meanwhile
+            self.assertIsNone(hub.release_hold_until())
+            during = self.task_for()
+            self.assertIn(hub.tref(during), self.delivered("task"))
+            hub.q("UPDATE trigger_runs SET state='done' WHERE id=?", (run,))
+            later = self.task_for()
+            hub.release_sweep(hub.now())
+            self.finish()
+            self.assertEqual(hub.fleet_idle(), (False, [working]))      # the turn still runs
+            self.assertEqual((self.newest()["state"], self.newest()["step"]), ("updating", "restart"))
+            hub.settle_releases()           # the start after the exec
+        self.assertEqual(self.newest()["state"], releases.DONE)
+        self.assertEqual(held, [(True, False, False)])
+        self.assertIn(hub.tref(later), self.delivered("task"))
+        self.assertFalse(hub.release_holds_starts())
+
+    def test_a_release_whose_restart_switches_in_place_ends_done_only_at_the_start_after_its_exec(self):
+        """T-9324 (Sage's T-9306 F1, Milo's T-9308 F3): the run marked its release done, asked the machines for their
+        update and told the manager, and only then began the restart, which waits for a gap: the records said done
+        and the helpers took the new code while the old hub served on. The row now stays at updating, step restart,
+        and the start that follows the exec ends it done and does the rest; a start on restored records ends nothing
+        done."""
+        self.assertEqual(self.press("entitlement", token=self.token())[0], 200)
+        working = self.task_for()
+        windows("vps", hub.tref(working))
+        turn(working, running=True)
+        released = self.publish(self.code(2))
+        told = lambda: [e["text"] for e in hub.q("SELECT text FROM events WHERE agent='manager' AND kind='say' AND "
+                                                 "text LIKE '%This fleet took release%'")]
+        with self.channel(manifest(released)), patch.object(hub, "restart_keeps_port", return_value=True), \
+                patch.object(releases, "Update", test_releases.update_with(self.runner())), \
+                patch.object(hub, "request_update", return_value="requested") as asked, \
+                patch.object(hub, "restart_hub_soon") as restart:
+            hub.release_sweep(hub.now())
+            self.finish()
+            row = self.newest()
+            self.assertEqual((row["state"], row["step"]), ("updating", "restart"))
+            self.assertIsNotNone(row["reached"])
+            self.assertEqual((told(), asked.call_count), ([], 0))
+            self.assertEqual(restart.call_count, 1)
+            self.assertTrue(hub.kv_get("release_switch"))
+            hub.settle_releases()           # the new code's start, in this process after the exec
+            row = self.newest()
+            self.assertEqual(row["state"], releases.DONE)
+            self.assertEqual(len(told()), 1)
+            self.assertGreater(asked.call_count, 0)
+            self.assertEqual(restart.call_count, 1)             # the start restarts nothing
+            self.assertIsNone(hub.kv_get("release_switch"))
+            # a start on restored records: the copy's runs are history, so the row ends as a cut run
+            hub.q("UPDATE releases SET state='updating', step='restart' WHERE id=?", (row["id"],))
+            hub.kv_set("release_switch", json.dumps({"id": row["id"], "step": "follow", "says": "x",
+                                                     "automatic": True}))
+            hub.settle_releases(ask=False)
+            self.assertEqual(self.newest()["state"], releases.FAILED)
+            self.assertIsNone(hub.kv_get("release_switch"))
+
+    def test_a_failed_service_restart_does_not_report_that_the_new_code_runs(self):
+        rid = hub.ins("INSERT INTO releases(seen,revision,version,state,step,started) VALUES(?,?,?,?,?,?)",
+                      (hub.now(), "a" * 40, "2026.12.101", "updating", "push", hub.now()))
+        row = hub.q1("SELECT * FROM releases WHERE id=?", (rid,))
+        with patch.dict(hub.CFG, hub_restart=hub.HUB_RESTART), patch.object(hub, "RESTART_DELAY", 0), \
+                patch.object(hub, "restart_wanted", return_value=True), patch.object(hub, "kit_holds", return_value=True), \
+                patch.object(hub, "switch_in_place", return_value=False), patch.object(hub, "error_report_restarting"), \
+                patch.object(hub, "error_report_before_restart"), patch.object(hub, "error_report_runs_old") as old, \
+                patch.object(hub.subprocess, "run", side_effect=OSError("restart failed")), \
+                patch.object(hub, "request_update"), patch.object(hub, "emit") as told:
+            with hub.LOCK:
+                hub.release_switch_waits(row, "follow", "taken", True, {"pinned": "b" * 40, "reached": "c" * 40},
+                                         "c" * 40)
+            for thread in self.restarts():
+                thread.join(5)
+        old.assert_called_once_with("b" * 40)
+        row = hub.q1("SELECT * FROM releases WHERE id=?", (rid,))
+        self.assertEqual((row["state"], row["step"]), (releases.FAILED, "restart"))
+        self.assertNotIn("This fleet took release", str(told.call_args_list))
+        self.assertIsNone(hub.kv_get("release_switch"))
+
+    def test_two_runs_that_wait_for_one_restart_both_end_done_at_its_start(self):
+        """Reader B of T-9324, 5: a second run that waited for the hub's restart (a write that took a newer release in)
+        wrote over the first one's word, and the first row was left at updating, to fail at "merge" later."""
+        ids = []
+        for n in (1, 2):
+            ids.append(hub.ins("INSERT INTO releases(seen,revision,version,state,step,started,attempted) "
+                               "VALUES(?,?,?,?,?,?,?)", (hub.now(), str(n) * 40, f"2026.12.10{n}", "updating", "push",
+                                                         hub.now(), hub.now())))
+        with patch.object(hub, "restart_hub_soon"), patch.object(hub, "request_update", return_value="requested"), \
+                patch.object(hub, "kit_holds", return_value=True):
+            with hub.LOCK:
+                for one in ids:
+                    row = hub.q1("SELECT * FROM releases WHERE id=?", (one,))
+                    hub.release_switch_waits(row, "follow", "x", True, {"reached": "c" * 40, "pinned": "c" * 40},
+                                             "c" * 40)
+            hub.settle_releases()           # the start after the exec
+        self.assertEqual([hub.q1("SELECT state FROM releases WHERE id=?", (one,))["state"] for one in ids],
+                         [releases.DONE, releases.DONE])
+        self.assertIsNone(hub.kv_get("release_switch"))
+
+    def test_a_row_whose_end_fails_at_the_start_ends_no_other_row_s_wait(self):
+        """Reader B of T-9919, 3: release_switch_ends cleared its key first and caught nothing, so the first row whose
+        end failed stopped the start and left each later row at updating, with its word gone. Each row ends alone now,
+        and the key is cleared after the last one."""
+        ids = []
+        for n in (1, 2):
+            ids.append(hub.ins("INSERT INTO releases(seen,revision,version,state,step,started,attempted) "
+                               "VALUES(?,?,?,?,?,?,?)", (hub.now(), str(n) * 40, f"2026.12.11{n}", "updating", "push",
+                                                         hub.now(), hub.now())))
+        real, calls = hub.finish_release, []
+
+        def first_fails(rid, *a, **k):
+            calls.append(rid)
+            if rid == ids[0]:
+                raise RuntimeError("the first row's end fails")
+            return real(rid, *a, **k)
+        with patch.object(hub, "restart_hub_soon"), patch.object(hub, "request_update", return_value="requested"), \
+                patch.object(hub, "kit_holds", return_value=True):
+            with hub.LOCK:
+                for one in ids:
+                    row = hub.q1("SELECT * FROM releases WHERE id=?", (one,))
+                    hub.release_switch_waits(row, "follow", "x", True, {"reached": "c" * 40, "pinned": "c" * 40},
+                                             "c" * 40)
+            with patch.object(hub, "finish_release", side_effect=first_fails), \
+                    contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                with hub.LOCK:
+                    ended = hub.release_switch_ends()
+        self.assertEqual(calls, ids)
+        self.assertEqual([row["id"] for row in ended], [ids[1]])
+        self.assertEqual(hub.q1("SELECT state FROM releases WHERE id=?", (ids[1],))["state"], releases.DONE)
+        self.assertIsNone(hub.kv_get("release_switch"))
+
+    def test_a_release_back_to_code_that_ends_no_wait_does_not_wait_for_its_restart(self):
+        """Reader A of T-9324, 3: code from before this change keeps the port, but its start does not end a release's
+        wait, so the row would fail at "merge" with its commit in place. Such a release ends as before."""
+        older = lambda path=None, line=None: line != getattr(hub, "ENDS_SWITCH", None)    # noqa: E731
+        with patch.object(hub, "restart_wanted", return_value=True), \
+                patch.object(hub, "restart_keeps_port", return_value=True), \
+                patch.object(hub, "code_keeps_port", side_effect=older):
+            self.assertFalse(hub.release_switch_due("a" * 40, "b" * 40))
+        with patch.object(hub, "restart_wanted", return_value=True), \
+                patch.object(hub, "restart_keeps_port", return_value=True), \
+                patch.object(hub, "code_keeps_port", return_value=True):
+            self.assertTrue(hub.release_switch_due("a" * 40, "b" * 40))
+
+    def test_a_release_that_a_write_took_in_lands_while_a_turn_runs_where_the_restart_switches_in_place(self):
+        """T-9324 (Milo's T-9308 F2): a release that a write took in (commit_kit_file), or that a look found, still
+        waited for fleet_idle in release_lands and release_look_sweep, and its `found` time held every new start for
+        RELEASE_POLL, as in 1004. Where the restart switches in place it lands while turns run and holds no start."""
+        row = {"id": 0, "state": "updating", "step": "push", "says": None, "version": "2026.12.1005",
+               "revision": "a" * 40, "pinned": "b" * 40, "automatic": 1}
+        place = {"attempt": {"commit": "c" * 40, "ref": hub.CONFIG_BRANCH}, "tip": "c" * 40}
+        with patch.object(hub, "fleet_idle", return_value=(False, [1])), patch.object(hub, "checks_running",
+                                                                                      return_value=[]), \
+                patch.object(hub, "copies_going", return_value=[]), \
+                patch.object(hub, "restart_keeps_port", return_value=True), \
+                patch.object(hub, "release_stands", return_value=True), patch.object(hub, "kit_holds", return_value=False), \
+                patch.object(hub, "may_take", return_value=None), patch.object(hub, "move_kit", return_value=None), \
+                patch.object(hub, "finish_release") as finish:
+            with hub.LOCK:
+                self.assertEqual(hub.release_lands(row, place), "done")
+            self.assertEqual(finish.call_args[0][1], releases.DONE)
+            with patch.object(hub, "release_sent", return_value=[row]), \
+                    patch.object(hub, "start_release_work") as look, patch.dict(hub._release, found=hub.now()):
+                self.assertIsNone(hub.release_hold_until())
+                self.assertFalse(hub.release_holds_starts())
+                with hub.LOCK:
+                    self.assertTrue(hub.release_look_sweep(hub.now()))
+                look.assert_called_once_with(True, automatic=True, look=True)
+        with patch.dict(hub._release, found=hub.now()):
+            self.assertIsNotNone(hub.release_hold_until())      # a restart through the service still holds them
 
     def test_the_first_look_at_a_release_that_waits_reads_no_gitconfig_of_the_hub_s_user(self):
         """Door's readers of rounds 15 and 16 (MUST 1): a release that waits for a running turn is first looked at
@@ -702,6 +916,10 @@ class Turns(test_releases.HubUpdates):
             finally:
                 go.set()
                 self.finish()
+                probe = hub._release_probe["thread"]    # the fallback reads the database after the poll ends
+                if probe is not None:
+                    probe.join(30)
+                    self.assertFalse(probe.is_alive())
 
     def test_a_new_attempt_whose_start_a_release_holds_does_not_keep_that_release_waiting(self):
         """19 November 2026, the owner's fleet: while a release waited for a running turn and held new sessions, a

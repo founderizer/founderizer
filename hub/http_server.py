@@ -19,6 +19,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
     # or the last byte that came (heard); whether a byte of its next request came, until that request ends (asking);
     # and the place of a request that waits for news (waits_long), which handle_one_request gives back.
     quiet_since, asking, long_held = 0.0, False, None
+    long_counted = False    # this request is a long wait for news, counted in LONG_WAITS_OPEN (switch_gap)
     stream_ended = False        # a newer stream of the same key ends this one (Handler.ui_stream, STREAMS_PER_KEY)
     # The owner device that ui_allowed took this request for, or None for the owner's computer: set at each call of it,
     # because one handler serves every request of a keep-alive connection, and a device until a call sets it.
@@ -129,12 +130,13 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         the answer 503 (busy_refused). A helper asks such a request again after a pause (fleet.ask_permission, Helper's
         poll)."""
         slots = getattr(self.server, "long_slots", None)
-        if slots is None or not self.waits_long():
+        if not self.waits_long():
             return True
-        if slots.acquire(blocking=False):
-            self.long_held = slots
-            return True
-        return self.busy_refused("a long wait got 503: as many wait as the hub lets wait")
+        if slots is not None and not slots.acquire(blocking=False):
+            return self.busy_refused("a long wait got 503: as many wait as the hub lets wait")
+        self.long_held, self.long_counted = slots, True
+        calls_waiting(1)
+        return True
 
     def busy_refused(self, line):
         """The 503 of a request that finds each place of its kind taken, sent at once, and the end of its connection,
@@ -158,6 +160,9 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             if self.long_held is not None:
                 self.long_held.release()
                 self.long_held = None
+            if self.long_counted:
+                self.long_counted = False
+                calls_waiting(-1)
             if self.in_call:
                 self.in_call = False
                 calls_end()
@@ -1626,7 +1631,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 shared = os_user_held(agent)           # one OS user for each agent: no session of it starts
                 held = manager_held(agent)             # owner feature runtime_switch: until its new session runs
                 pending = (worker or answers) and settings_pending(agent)   # owner API 1.9: wait for the new settings
-                updating = release_applying()       # owner feature releases: an update run holds every new session
+                updating = release_holds_sessions()     # owner feature releases: an update run holds every new session
                 holding = release_holds_starts()    # plan P0: so does a release that waits for the running turns
                 once = START_ONCE in helper_features(agent)     # plan C6: a start that it took, it never makes again
                 # owner feature runtime_switch: an open chat window runs the old runtime, so a chat waits for the new one
@@ -1790,7 +1795,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 # plan P0: an update run that began after this round's filter read `updating` holds from here what it
                 # holds there. release_work marks the run under LOCK, after its look, before the run checks the
                 # turns, under LOCK too, so no start or line of this answer goes out that the run's check did not see.
-                if not updating and release_applying():
+                if not updating and release_holds_sessions():
                     rows = [r for r in rows if not (r["kind"] in ("task", "conversation") or
                                                     tasked(r) and r["kind"] == "say" and r["task"])]
                 # and a hold that began after it read `holding` (a write that took a release in, commit_kit_file; a
@@ -3411,12 +3416,15 @@ def main():
     error_reports_serving()     # W15: from here a stop is planned, and a start that finds the mark follows a crash
     sd_ready()                  # systemd (Type=notify): the start's work is done, after an exec too
     sd_watchdog_start(lambda: server.turned, LOCK)  # WATCHDOG=1 while the accept loop turns and LOCK moves
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        cloud_stop()
-        with LOCK:
-            error_reports_stopping()
-        print("\nstopped")
-        return
-    after_serving(server)       # the new code in this process, or the end of it (stop_serving)
+    while True:
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            cloud_stop()
+            with LOCK:
+                error_reports_stopping()
+            print("\nstopped")
+            return
+        if after_serving(server) is not False:  # the new code in this process, or the end of it (stop_serving)
+            return
+        # a request stayed open through a release's restart in place: serve on, and switch_in_place tries again

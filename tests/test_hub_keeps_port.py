@@ -10,6 +10,7 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -23,7 +24,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import hub
 from leftovers import ROOT, hub_code_files, hub_source, parent_pipe, scratch_home
@@ -283,8 +284,10 @@ class Pieces(unittest.TestCase):
     def test_the_new_code_reads_back_only_what_it_compiled_after_the_exec(self):
         """An exec keeps the process and its start time (process_started), so the new code takes the moment of the
         exec from the code before it, and main()'s read-back (compiled_checked) reads only the files that it wrote."""
-        with patch.dict(os.environ, {hub.EXEC_AT: "1794850000.25"}):
+        # Restore the exec marker so a later test can detect an unplanned stop.
+        with patch.dict(hub.SERVING, execed=False), patch.dict(os.environ, {hub.EXEC_AT: "1794850000.25"}):
             self.assertEqual(hub.code_started(), 1794850000.25)
+            self.assertTrue(hub.SERVING["execed"])
             self.assertNotIn(hub.EXEC_AT, os.environ)       # no program that the hub starts gets it
             self.assertStarted(hub.code_started())
         with patch.dict(os.environ, {hub.EXEC_AT: "not a time"}):
@@ -372,13 +375,14 @@ class Pieces(unittest.TestCase):
         self.assertEqual((hub.SERVING["exec"], hub.SERVING["exit"]), (False, True))
         server.serve_forever(poll_interval=0.05)            # it ends at once, as for server.shutdown()
 
-    def after(self, exec_asked, exit_asked, drained=True, stop_at_lock=False):
-        """after_serving with stand-ins for what ends the process: [the steps it took]. stop_at_lock: a SIGTERM
-        comes while it waits for LOCK."""
+    def after(self, exec_asked, exit_asked, drained=True, stop_at_lock=False, locked=True, cut=False):
+        """after_serving with stand-ins for what ends the process: [the steps it took], and "back" where it returned
+        to serve on. stop_at_lock: a SIGTERM comes while it waits for LOCK; locked: whether LOCK comes in time; cut: a
+        restart that drains and cuts as before T-9166 (restart_in_place cut)."""
         steps = []
         server = Mock()
         server.socket.close.side_effect = lambda: steps.append("close")
-        hub.SERVING.update(server=server, exec=exec_asked, exit=exit_asked)
+        hub.SERVING.update(server=server, exec=exec_asked, exit=exit_asked, cut=cut)
 
         class Ended(Exception):
             pass
@@ -390,24 +394,64 @@ class Pieces(unittest.TestCase):
             steps.append("lock")
             if stop_at_lock:
                 hub.SERVING["exit"] = True
+            return locked
 
         def quiet(fresh):
             steps.append(f"quiet {fresh}" + (" after CLOSING" if hub.CLOSING.is_set() else ""))
-        with patch.object(hub, "calls_drained", side_effect=lambda: steps.append("drain") or drained), \
+        with patch.object(hub, "wait_for_calls", side_effect=lambda *a, **k: steps.append("drain") or drained), \
+                patch.object(hub, "lock_within", side_effect=lambda most, give_up: lock(most), create=True), \
+                patch.object(hub, "error_reports_stopping"), \
                 patch.object(hub, "quiet_connections_end", side_effect=quiet), \
                 patch.object(hub, "LOCK", Mock(acquire=Mock(side_effect=lock))), \
                 patch.object(hub, "exec_again", side_effect=lambda s: steps.append("exec")), \
                 patch.object(hub.signal, "signal", side_effect=lambda *a: steps.append("default")), \
                 patch.object(hub.os, "kill", side_effect=lambda pid, sig: steps.append(f"kill {sig.name}")), \
-                patch.object(hub.os, "_exit", side_effect=ended), contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(Ended):
-                hub.after_serving(server)
+                patch.object(hub.os, "_exit", side_effect=ended), contextlib.redirect_stdout(io.StringIO()) as said:
+            try:
+                back = hub.after_serving(server)
+            except Ended:
+                pass
+            else:
+                self.assertIs(back, False)
+                self.assertTrue(hub.SWITCH_BACK.is_set())               # switch_in_place's word
+                self.assertFalse(hub.STOPPING.is_set() or hub.CLOSING.is_set() or hub.SERVING["exec"])
+                steps.append("back")
         hub.CLOSING.clear()
+        hub.STOPPING.clear()
+        hub.SWITCH_BACK.clear()
+        hub.SERVING["cut"] = False
+        self.said = said.getvalue()
         return steps
 
+    def test_the_exec_of_a_restart_in_place_says_when_each_step_ended_from_the_hold(self):
+        """T-9324 (T-9309's evening run sw12, AM-6704): 14.3 seconds passed between the gap and the exec, with no try
+        again, where about 1.2 seconds is usual, and no line of the hub named the step. The exec's line now gives the
+        end of each step of after_serving, in seconds from the hold (restart_in_place); a stop of the service, which
+        runs no exec, prints none."""
+        said = "The hub's restart in place runs its new code now"
+        hub.SERVING["held_at"] = time.monotonic() - 3
+        try:
+            self.assertIn("exec", self.after(True, False))
+        finally:
+            hub.SERVING["held_at"] = None
+        lines = [line for line in self.said.splitlines() if line.startswith(said)]
+        self.assertEqual(len(lines), 1, self.said)
+        names = re.findall(r"(\w+) \+(\d+\.\d\d) s", lines[0])
+        self.assertEqual([n for n, _ in names], ["loop", "woken", "quiet", "drained", "lock", "records", "cloud"])
+        seconds = [float(s) for _, s in names]
+        self.assertGreaterEqual(seconds[0], 3.0)                # counted from the hold, not from the loop's end
+        self.assertEqual(seconds, sorted(seconds))
+        self.assertIn("exec", self.after(True, False))          # no hold time: counted from the loop's end
+        self.assertTrue([line for line in self.said.splitlines() if line.startswith(said + "; its steps ended at "
+                                                                                      "loop +0.00 s")], self.said)
+        self.after(False, True)
+        self.assertNotIn(said, self.said)
+
     def test_after_the_stop_the_hub_runs_its_new_code_or_ends_by_the_signal(self):
-        self.assertEqual(self.after(True, False), ["quiet False", "drain", "quiet True after CLOSING", "lock",
-                                                   "default", "exec", "kill SIGTERM"])
+        # a release's restart in place: the drain and LOCK first (switch_quiet), then the exec with CLOSING set; the kept
+        # connections end only then, in the last pass (T-9919, reader B of T-9324, 1)
+        self.assertEqual(self.after(True, False), ["drain", "lock", "quiet True after CLOSING", "default",
+                                                   "exec", "kill SIGTERM"])
         # a stop of the service: the port closes at once, so a client is refused now and not reset after the drain
         ends = ["close", "quiet False", "drain", "close", "quiet True after CLOSING", "lock", "close", "default",
                 "kill SIGTERM"]
@@ -415,10 +459,16 @@ class Pieces(unittest.TestCase):
         self.assertEqual(self.after(True, True), ends)      # and it wins over a restart that the release asked for
         # a stop that comes while it waits for LOCK: no exec, and the port closes then
         self.assertEqual(self.after(True, False, stop_at_lock=True),
-                         ["quiet False", "drain", "quiet True after CLOSING", "lock", "close", "default",
+                         ["drain", "lock", "close", "close", "quiet True after CLOSING", "close", "default",
                           "kill SIGTERM"])
-        self.assertEqual(self.after(True, False, drained=False)[:4],
-                         ["quiet False", "drain", "quiet True after CLOSING", "lock"])
+        # T-9166: a request still open, or LOCK still taken, after SWITCH_MOST: no exec and nothing cut; the hub serves
+        # on with its old code, and switch_in_place tries again. A stop of the service still drains and ends. T-9919
+        # (reader B of T-9324, 1): such a try ends no kept connection ("quiet False"), whose client may be sending.
+        self.assertEqual(self.after(True, False, drained=False), ["drain", "back"])
+        self.assertEqual(self.after(True, False, locked=False), ["drain", "lock", "back"])
+        with patch.object(hub, "CALLS_OPEN", [1]):          # a request that began after the drain, before LOCK
+            self.assertEqual(self.after(True, False), ["drain", "lock", "back"])
+        self.assertEqual(self.after(False, True, drained=False)[:3], ["close", "quiet False", "drain"])
         # the connected apps' socket takes no new request from the stop's start on
         capp = Mock()
         with patch.dict(hub.CONNECT, {"server": capp}):
@@ -466,6 +516,8 @@ class Pieces(unittest.TestCase):
                         thread.join(5)
             return list(ran), asked.call_count
         with patch.object(hub, "RESTART_DELAY", 0), patch.object(hub.subprocess, "run", run), \
+                patch.object(hub, "SWITCH_BOUND", 0), \
+                patch.object(hub, "log"), \
                 patch.object(hub, "kv_get", return_value="c0de" * 16), patch.dict(hub.CFG, clear=False), \
                 contextlib.redirect_stdout(io.StringIO()) as said:
             hub.CFG.pop("hub_restart", None)
@@ -477,6 +529,295 @@ class Pieces(unittest.TestCase):
             hub.CFG["hub_restart"] = ["true"]               # a fleet's own command: as before, never in place
             self.assertEqual(restart(True), ([["true"]], 0))
             self.assertEqual(restart(True, always=False), ([["true"]], 0))
+
+    def test_a_switch_that_served_on_tries_again_and_none_that_cannot_run_in_place_is_tried(self):
+        """T-9166: switch_in_place tries the restart in place again after each try that served on (SWITCH_BACK), at the
+        first gap after its pause, and gives the restart to the service only when no try can run in place."""
+        tries, pauses, waits = [], [], []
+
+        class Back(threading.Event):
+            def wait(self, timeout=None):       # T-9324 (Milo F10): a try waits for the word up to SWITCH_BOUND
+                waits.append(timeout)
+                return super().wait(min(timeout, 0.2))
+
+        def in_place(cut=False):
+            tries.append(cut)
+            if len(tries) < 3:
+                hub.SWITCH_BACK.set()               # after_serving: a request stayed open
+            return True
+        with patch.object(hub, "restart_in_place", side_effect=in_place), \
+                patch.object(hub, "SWITCH_BACK", Back()), patch.object(hub, "log"), \
+                patch.object(hub, "LOCK", threading.RLock()), \
+                patch.object(hub.time, "sleep", side_effect=pauses.append), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(hub.switch_in_place(again=(5, 10)))
+            self.assertFalse(hub.SWITCH_BACK.is_set())
+        # the third try heard nothing back (Back's wait ends early): it cuts (reader A of T-9324, 2)
+        self.assertEqual((tries, pauses), ([False, False, False, True], [5, 10]))
+        self.assertEqual(len(waits), 3)
+        self.assertTrue(all(w > hub.SWITCH_BOUND - 5 for w in waits), waits)
+        with patch.object(hub, "restart_in_place", return_value=False):
+            self.assertFalse(hub.switch_in_place())
+
+    def test_a_switch_tries_only_at_a_gap_and_a_long_wait_for_news_takes_no_gap_away(self):
+        """T-9166 (A-456): tries at set times meet a client whose 7 s call begins 1 s before each, for ever. A try
+        begins only when no request is open (switch_gap), so it holds nothing while one is; a long wait for news
+        (a helper's poll) counts as none, because STOPPING answers it at once; with no gap, the output says so."""
+        began, said = [], io.StringIO()
+
+        def in_place(cut=False):
+            if not cut:                         # the try hears nothing back, and cuts at the bound (reader A, 2)
+                began.append(hub.CALLS_OPEN[0] - hub.LONG_WAITS_OPEN[0])
+            return True
+        hub.calls_begin()                       # a tool call
+        hub.calls_begin()                       # and a helper's poll, which waits for news
+        hub.calls_waiting(1)
+        try:
+            self.assertFalse(hub.switch_gap(0.05))
+            with patch.object(hub, "restart_in_place", side_effect=in_place), \
+                    patch.object(hub, "SWITCH_GAP_SAID", 0.1), patch.object(hub, "SWITCH_BOUND", 2), \
+                    patch.object(hub, "log"), patch.object(hub, "LOCK", threading.RLock()), \
+                    contextlib.redirect_stdout(said):
+                switch = threading.Thread(target=hub.switch_in_place)
+                switch.start()
+                time.sleep(0.5)
+                self.assertEqual(began, [])                 # no try while the tool call is open
+                hub.calls_end()                             # it ends: the poll still waits, and a try begins
+                switch.join(5)
+            self.assertFalse(switch.is_alive())
+            self.assertEqual(began, [0])
+            self.assertIn("no moment with no open request came", said.getvalue())
+            self.assertTrue(hub.switch_gap(0))
+        finally:
+            hub.calls_waiting(-1)
+            hub.calls_end()
+        self.assertEqual((hub.CALLS_OPEN[0], hub.LONG_WAITS_OPEN[0]), (0, 0))
+
+    def test_one_switch_waits_at_a_time_and_no_release_run_starts_meanwhile(self):
+        """T-9166: a switch that waits for its moment can wait long; a second restart starts no second loop (the first
+        exec runs the code on the disk then), and no check or update starts meanwhile: the exec would cut it."""
+        self.assertFalse(hub.release_running())
+        with hub.SWITCHING, patch.object(hub, "restart_in_place") as second:
+            self.assertTrue(hub.release_running())
+            self.assertTrue(hub.switch_in_place())
+            with patch.object(hub, "LOCK", threading.Lock()), self.assertRaises(hub.Refusal):
+                hub.start_release_work(True, automatic=True)
+        second.assert_not_called()
+        self.assertFalse(hub.release_running())
+
+    def test_a_restore_s_and_a_teams_restart_drain_and_cut_as_before_and_never_wait_for_a_gap(self):
+        """T-9324 (Sage's T-9306 F2, Milo's T-9308 F4): a restore's records move in only at the next start, so each
+        write that the old code takes before its exec is lost. Its restart and a Teams code's (always) go in place at
+        once, as before T-9166: no wait for a gap, and a request still open after DRAIN_MOST is cut. A release's
+        restart still waits for its gap."""
+        with patch.object(hub, "RESTART_DELAY", 0), patch.object(hub, "switch_in_place", return_value=True) as switch, \
+                patch.object(hub, "restart_in_place", return_value=True) as in_place, patch.dict(hub.CFG, clear=False), \
+                patch.object(hub, "kv_get", return_value="c0de" * 16), contextlib.redirect_stdout(io.StringIO()):
+            hub.CFG.pop("hub_restart", None)
+            hub.restart_hub_soon(None, None, always=True)
+            for thread in threading.enumerate():
+                if thread.name == "release-restart":
+                    thread.join(5)
+            self.assertEqual((switch.call_count, in_place.call_args_list), (0, [call(cut=True)]))
+            with patch.object(hub, "error_report_restarting"), patch.object(hub, "error_report_before_restart"), \
+                    patch.object(hub, "same_code", return_value=False):
+                hub.restart_hub_soon("a" * 40, "b" * 40)
+                for thread in threading.enumerate():
+                    if thread.name == "release-restart":
+                        thread.join(5)
+            self.assertEqual((switch.call_count, in_place.call_count), (1, 1))
+        # after_serving of such a restart: a request still open drains for DRAIN_MOST and is cut, with no serve-on
+        self.assertEqual(self.after(True, False, drained=False, cut=True),
+                         ["quiet False", "drain", "quiet True after CLOSING", "lock", "default", "exec",
+                          "kill SIGTERM"])
+        # and a try of the release's switch that comes after the restore's cut takes it back no more
+        with patch.object(hub, "restart_keeps_port", return_value=True), patch.object(hub, "stop_serving"):
+            self.assertTrue(hub.restart_in_place(cut=True))
+            hub.restart_in_place()
+            self.assertTrue(hub.SERVING["cut"])
+        hub.SERVING["cut"] = False
+
+    def test_a_sigterm_whose_mark_the_serve_on_took_still_stops_the_hub(self):
+        """T-9324 (Sage F6, Milo F7): Stopping.clear() forgets a SIGTERM's mark, so one that came between the check
+        and the clear left the hub serving on, its stop to run later without STOPPING. It now stops."""
+        with patch.object(hub.STOPPING, "clear", side_effect=lambda: hub.SERVING.update(exit=True)):
+            steps = self.after(True, False, drained=False)
+        self.assertNotIn("back", steps)
+        self.assertEqual(steps[-2:], ["default", "kill SIGTERM"])
+        self.assertNotIn("exec", steps)
+        hub.SERVING["exit"] = False
+
+    def test_a_switch_that_finds_no_gap_restarts_as_before_after_its_bound_with_a_log_line(self):
+        """T-9324 (Sage F1 and F5, Milo F3): a gap that never comes kept the new code on the disk and the old code
+        serving, with no end and no alert. After SWITCH_BOUND the hub's log says so, and the restart drains and cuts
+        as before T-9166 (restart_in_place cut); with tries that each serve on, the same."""
+        for gaps in (False, True):
+            tries, logged = [], []
+
+            def in_place(cut=False):
+                tries.append(cut)
+                if not cut:
+                    hub.SWITCH_BACK.set()           # after_serving: a request stayed open
+                return True
+            if not gaps:
+                hub.calls_begin()                   # a call open for ever: no gap
+            try:
+                with patch.object(hub, "restart_in_place", side_effect=in_place), \
+                        patch.object(hub, "SWITCH_BOUND", 0.4), patch.object(hub, "SWITCH_GAP_SAID", 0.1), \
+                        patch.object(hub, "log", side_effect=lambda who, text: logged.append(text)), \
+                        patch.object(hub, "LOCK", threading.RLock()), contextlib.redirect_stdout(io.StringIO()):
+                    switch = threading.Thread(target=hub.switch_in_place, kwargs={"again": (0.05,)}, daemon=True)
+                    switch.start()
+                    switch.join(5)
+                    self.assertFalse(switch.is_alive(), "no bound")
+            finally:
+                if not gaps:
+                    hub.calls_end()
+            self.assertEqual(tries[-1], True)
+            self.assertEqual(tries.count(True), 1)
+            self.assertEqual(bool(tries[:-1]), gaps)
+            self.assertEqual(len(logged), 1)
+            self.assertIn("found no moment with no open request in 0.4 seconds", logged[0])
+            hub.SWITCH_BACK.clear()
+
+    def test_a_late_word_of_after_serving_still_brings_the_next_try(self):
+        """T-9324 (Milo F10): after_serving's word that the hub serves on can come late; switch_in_place
+        had returned then, and nobody tried again until the next release. It waits on to SWITCH_BOUND."""
+        tries = []
+
+        def in_place(cut=False):
+            tries.append(cut)
+            if len(tries) == 1:
+                threading.Timer(0.3, hub.SWITCH_BACK.set).start()     # a late answer
+            return True
+        with patch.object(hub, "restart_in_place", side_effect=in_place), \
+                patch.object(hub, "SWITCH_BOUND", 1.5), patch.object(hub.time, "sleep"), patch.object(hub, "log"), \
+                patch.object(hub, "LOCK", threading.RLock()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(hub.switch_in_place(again=(0,)))
+        self.assertEqual(tries, [False, False, True])      # the second heard nothing by the bound: the cut
+        hub.SWITCH_BACK.clear()
+
+    def test_a_restore_s_cut_that_comes_while_a_try_serves_on_is_kept(self):
+        """Reader B of T-9324, 3: a restore's cut (restart_in_place cut) between after_serving's read of SERVING cut and
+        its STOPPING.clear() was lost: the clear took its stop back, and the old code served on with the restore's
+        records waiting. The serve-on and a restart's stop now take their turns (SWITCH_TURN)."""
+        real, cuts = hub.STOPPING.clear, []
+
+        def clear():
+            cuts.append(threading.Thread(target=hub.restart_in_place, kwargs={"cut": True}, daemon=True))
+            cuts[0].start()
+            cuts[0].join(0.3)               # the cut runs now, or waits for the serve-on's turn
+            real()
+        server = Mock()
+        hub.SERVING.update(server=server, exec=True, exit=False, cut=False)
+        with patch.object(hub, "wait_for_calls", return_value=False), patch.object(hub, "quiet_connections_end"), \
+                patch.object(hub, "restart_keeps_port", return_value=True), \
+                patch.object(hub.STOPPING, "clear", side_effect=clear), contextlib.redirect_stdout(io.StringIO()):
+            self.assertIs(hub.after_serving(server), False)
+            cuts[0].join(5)
+        self.assertEqual((hub.SERVING["exec"], hub.SERVING["cut"], hub.STOPPING.is_set()), (True, True, True))
+        hub.SERVING.update(cut=False, held_at=None)
+        hub.SWITCH_BACK.clear()
+
+    def test_no_check_or_update_starts_between_a_restart_s_stop_and_its_exec(self):
+        """Reader B of T-9324, 4: a cut's thread ends at once, and its drain and wait for LOCK take up to twice
+        DRAIN_MOST; release_running() was False then, so a check or an update could begin and be cut by the exec."""
+        with patch.object(hub, "restart_keeps_port", return_value=True):
+            hub.SERVING.update(server=Mock(), exec=False)
+            self.assertTrue(hub.restart_in_place(cut=True))
+        try:
+            self.assertTrue(hub.release_running())
+            with patch.object(hub, "LOCK", threading.Lock()), self.assertRaises(hub.Refusal):
+                hub.start_release_work(True, automatic=True)
+        finally:
+            hub.SERVING.update(cut=False, held_at=None)
+
+    def test_a_sigterm_ends_a_try_s_wait_within_a_moment(self):
+        """Reader A of T-9324, 1: a SIGTERM during a try waited for the try's 2 * SWITCH_MOST and then for the drain,
+        against systemd's TimeoutStopSec. Its mark (SERVING exit) ends the try's wait for a request and for LOCK."""
+        for held in ("request", "lock"):
+            with self.subTest(held=held):
+                lock = threading.Lock()
+                if held == "request":
+                    hub.calls_begin()
+                else:
+                    lock.acquire()          # another thread's write holds LOCK
+                timer = threading.Timer(0.2, hub.SERVING.update, kwargs={"exit": True})
+                try:
+                    with patch.object(hub, "LOCK", lock), patch.object(hub, "quiet_connections_end"):
+                        timer.start()
+                        began = time.monotonic()
+                        self.assertFalse(hub.switch_quiet(2))
+                        self.assertLess(time.monotonic() - began, 1)
+                finally:
+                    timer.join()
+                    hub.SERVING["exit"] = False
+                    if held == "request":
+                        hub.calls_end()
+                    else:
+                        lock.release()
+                self.assertFalse(hub.CLOSING.is_set())
+
+    def test_a_try_that_hears_nothing_by_the_bound_cuts(self):
+        """Reader A of T-9324, 2: a try whose stop said nothing back by the bound returned, and a word of serve-on
+        that came later left the old code serving and the release updating. It now cuts as at the bound."""
+        tries = []
+
+        def in_place(cut=False):
+            tries.append(cut)               # and no word comes back (SWITCH_BACK)
+            return True
+        with patch.object(hub, "restart_in_place", side_effect=in_place), \
+                patch.object(hub, "SWITCH_BOUND", 0.3), patch.object(hub, "SWITCH_GAP_SAID", 0.1), \
+                patch.object(hub, "log"), patch.object(hub, "LOCK", threading.RLock()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            switch = threading.Thread(target=hub.switch_in_place, kwargs={"again": (0.05,)}, daemon=True)
+            switch.start()
+            switch.join(5)
+        self.assertFalse(switch.is_alive())
+        self.assertEqual(tries, [False, True])
+        hub.SWITCH_BACK.clear()
+
+    def test_a_late_gap_does_not_extend_the_switch_deadline(self):
+        # A gap at second 299 leaves one second for the answer, even on the first try.
+        with patch.object(hub.time, "monotonic", side_effect=[0, 0, 299, 299]), \
+                patch.object(hub, "switch_gap", return_value=True), patch.object(hub, "SWITCH_BOUND", 300), \
+                patch.object(hub, "restart_in_place", return_value=True), patch.object(hub, "switch_cut") as cut, \
+                patch.object(hub.SWITCH_BACK, "wait", return_value=False) as wait, contextlib.redirect_stdout(io.StringIO()):
+            hub.switch_in_place()
+        wait.assert_called_once_with(1)
+        cut.assert_called_once_with()
+
+    def test_the_cut_does_not_wait_for_a_busy_records_lock_to_log(self):
+        lock = threading.Lock()
+        with patch.object(hub, "LOCK", lock), patch.object(hub, "log"), \
+                patch.object(hub, "restart_in_place", return_value=True) as restart, contextlib.redirect_stdout(io.StringIO()):
+            with lock:
+                worker = threading.Thread(target=hub.switch_cut, daemon=True)
+                worker.start()
+                worker.join(1)
+                blocked = worker.is_alive()
+            worker.join(2)
+        self.assertFalse(blocked)
+        restart.assert_called_once_with(cut=True)
+
+    def test_a_request_after_the_drain_releases_only_the_switch_s_hold(self):
+        lock = hub.TeamLock()
+        with patch.object(hub, "LOCK", lock), patch.object(hub, "wait_for_calls", return_value=True), \
+                patch.object(hub, "CALLS_OPEN", [1]):
+            with lock:
+                self.assertFalse(hub.switch_quiet(0))
+                self.assertFalse(hub.CLOSING.is_set())
+                self.assertTrue(lock._is_owned())
+                self.assertEqual(lock.freed, 0)
+            self.assertFalse(lock._is_owned())
+            self.assertGreater(lock.freed, 0)    # the watchdog sees progress only at the outer exit
+
+    def test_a_log_error_frees_the_records_lock_before_the_cut(self):
+        lock = hub.TeamLock()
+        with patch.object(hub, "LOCK", lock), patch.object(hub, "log", side_effect=OSError("disk full")), \
+                patch.object(hub, "print_fault"), patch.object(hub, "restart_in_place",
+                                                             side_effect=lambda cut: cut and not lock._is_owned()):
+            self.assertTrue(hub.switch_cut())
+        self.assertGreater(lock.freed, 0)
 
     def test_the_child_processes_of_the_code_before_are_waited_for_and_no_other(self):
         sleeper = os.posix_spawn("/bin/sleep", ["sleep", "0.3"], dict(os.environ))
@@ -715,6 +1056,78 @@ class Serving(OwnerAPI):
         hub.quiet_connections_end(fresh=False)
         self.assertEqual(reader.read(1), b"")
         self.assertTrue(hub.calls_drained(5))
+
+    def test_a_try_that_serves_on_keeps_the_kept_connections(self):
+        """Reader B of T-9324, 1 (Milo's T-9308 F5): each try ended the kept connections that waited for their next
+        request before it knew that it would switch; a request that a client sent on one then got no answer. A try
+        that serves on leaves them open now, and the next request on one is answered."""
+        base = self.serve()
+        port = int(base.rsplit(":", 1)[1])
+        kept = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(kept.close)
+        reader = kept.makefile("rb")
+
+        def health():
+            kept.sendall(f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+            first, length = reader.readline(), 0
+            for line in iter(reader.readline, b"\r\n"):
+                if not line:
+                    return first            # the connection ended
+                if line.lower().startswith(b"content-length:"):
+                    length = int(line.split(b":")[1])
+            reader.read(length)
+            return first
+        self.assertIn(b"200", health())
+        self.assertTrue(hub.calls_drained(5))               # the kept connection waits for its next request
+        hold, entered = self.hold_health()
+        threading.Thread(target=lambda: get(base + "/ui/health"), daemon=True).start()
+        self.assertTrue(entered.wait(10))
+        self.assertFalse(hub.switch_quiet(0.3))             # a request stays open: the hub serves on
+        self.assertFalse(hub.CLOSING.is_set())
+        hold.set()
+        try:
+            again = health()
+        except OSError as e:
+            again = repr(e).encode()
+        self.assertIn(b"200", again)
+
+    def test_a_try_waits_for_a_kept_connection_whose_next_request_comes(self):
+        """Reader B of T-9919, 2: the first bytes of a kept connection's next request came (asking), and its line had
+        not begun a request yet (CALLS_OPEN 0). A try that switched then set CLOSING, and the request ended with no
+        answer. It counts as an open request now: the try serves on, and the request is answered."""
+        port = int(self.serve().rsplit(":", 1)[1])
+        kept = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(kept.close)
+        reader = kept.makefile("rb")
+
+        def answer():
+            first, length = reader.readline(), 0
+            for line in iter(reader.readline, b"\r\n"):
+                if not line:
+                    return first
+                if line.lower().startswith(b"content-length:"):
+                    length = int(line.split(b":")[1])
+            reader.read(length)
+            return first
+        kept.sendall(f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        self.assertIn(b"200", answer())
+        kept.sendall(b"GET /hea")                           # its next request's line comes in pieces
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with hub.CALLS:
+                if any(h.client_address[1] == kept.getsockname()[1] and h.asking for h in hub.CONNECTIONS):
+                    break
+            time.sleep(0.01)
+        quiet = hub.switch_quiet(0.3)
+        if quiet:
+            hub.LOCK.release()
+        self.assertEqual((quiet, hub.CLOSING.is_set()), (False, False))
+        kept.sendall(f"lth HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        try:
+            again = answer()
+        except OSError as e:
+            again = repr(e).encode()
+        self.assertIn(b"200", again)
 
     def test_a_connection_whose_handling_fails_ends_its_counts(self):
         before = (hub.CALLS_OPEN[0], len(hub.CALLS_FRESH), len(hub.CONNECTIONS))

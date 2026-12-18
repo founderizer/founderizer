@@ -812,6 +812,23 @@ class LateDecision(Tools, Runtime):
         self.assertTrue(error, text)            # a late decision decides nothing, so it is still a refusal
         return text
 
+    def test_a_hook_from_before_polls_is_an_open_request_and_no_gap_for_the_release_s_switch(self):
+        """T-9324 (Sage's T-9306 F3): every POST /hook/permission counted as a long wait, which a stop answers at once,
+        so switch_gap saw a gap. A hook that names no `poll` waits hook_wait, and STOPPING does not end it: each try
+        of the switch then held new connections for nothing. It counts as an open request now."""
+        tid = self.task()
+        seen, wait = [], hub.TOPICS.wait
+
+        def waiting(*args, **how):
+            with hub.CALLS:
+                seen.append(hub.CALLS_OPEN[0] - hub.LONG_WAITS_OPEN[0])
+            return wait(*args, **how)
+        with patch.object(hub.TOPICS, "wait", waiting):
+            self.hook(tid)
+        self.assertTrue(seen)
+        self.assertGreaterEqual(min(seen), 1)
+        self.assertEqual(hub.LONG_WAITS_OPEN[0], 0)
+
     def test_an_expiry_names_the_way_forward_and_a_late_word_reaches_the_session(self):
         tid = self.task()
         decision = self.hook(tid)

@@ -3174,6 +3174,9 @@ class HelperRoutes:
         task, attempt = conversation_hook(agent, task, data.get("attempt"))         # AUTONOMY.md P2
         data = dict(data, attempt=attempt)
         poll = data.get("poll") is True
+        if not poll and self.long_counted:  # a hook from before plan C7: STOPPING does not end its wait of hook_wait,
+            self.long_counted = False       # so it is an open request, and no gap (switch_gap; Sage's T-9306 F3)
+            calls_waiting(-1)
         tool = str(data.get("tool_name") or "tool")[:80]
         tool_input = data.get("tool_input") or {}
         whole = json.dumps(tool_input, sort_keys=True)

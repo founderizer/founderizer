@@ -199,8 +199,10 @@ class TeamAtStartup(unittest.TestCase):
         self.assertEqual(hub.team_problem({}), "team.json does not validate: team.json needs agents")
         # A file broken in a way no rule of validate_team reaches is named by its exception, and never ends the hub
         odd = json.loads(json.dumps(TEAM))
-        odd["agents"]["vps"]["reports_to"] = ["manager"]
-        self.assertEqual(hub.team_problem(odd), "team.json does not validate: TypeError: unhashable type: 'list'")
+        bad_name = odd["agents"]["vps"]["reports_to"] = ["manager"]
+        with self.assertRaises(TypeError) as error:    # Python 3.15 adds the dictionary operation to the message
+            odd["agents"][bad_name]
+        self.assertEqual(hub.team_problem(odd), f"team.json does not validate: TypeError: {error.exception}")
 
 
 class Servers(OwnerAPI):
@@ -3836,21 +3838,31 @@ class CodeOverHubPort(OwnerAPI):
         broken_ps.write_text("#!/bin/sh\nexit 1\n")         # procps's exit 1 of a fault of its own
         broken_ps.chmod(0o755)
         proc, real_open = Path(self.root, "proc"), open
+        child_stats = {}
 
         def member(script):
             one = subprocess.Popen(["sh", "-c", script], start_new_session=True)
+            self.addCleanup(one.wait)
             self.addCleanup(lambda: one.poll() is None and os.killpg(one.pid, signal.SIGKILL))
             time.sleep(0.2)
             Path(proc, str(one.pid)).mkdir(parents=True)
             Path(proc, str(one.pid), "cgroup").write_text(
                 "0::/user.slice/user-1000.slice/user@1000.service/app.slice/fleet-git.service\n")
-            Path(proc, str(one.pid), "stat").symlink_to(f"/proc/{one.pid}/stat")    # its live state
+            stat = Path(proc, str(one.pid), "stat")
+            if Path("/proc/self/stat").is_file():
+                stat.symlink_to(f"/proc/{one.pid}/stat")
+            else:   # macOS has no /proc. Read the actual child's state when the hub asks for it.
+                child_stats[str(stat)] = one
             return one
 
         def ended(pidfds=True, pressed=None):
             def reads(path, *args, **kw):
                 if pressed and str(path).endswith(pressed):
                     raise OSError(errno.EMFILE, "Too many open files")
+                if str(path) in child_stats:
+                    child = child_stats[str(path)]
+                    state = "S" if child.poll() is None else "Z"
+                    return io.StringIO(f"{child.pid} (sh) {state}\n")
                 return real_open(path, *args, **kw)
             with patch.object(hub, "CODE_GIT_KILL", [str(kill)]), patch.object(hub, "CODE_GIT_SYSTEMD", True), \
                     patch.object(hub, "KIT_PROC", str(proc)), patch.object(hub, "KIT_PS", str(broken_ps)), \
@@ -3873,6 +3885,7 @@ class CodeOverHubPort(OwnerAPI):
                 patch.object(hub, "KIT_PROC", str(Path(self.root, "no-proc"))):
             self.assertFalse(hub.config_git_sessions_ended())
         alive = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(alive.wait)
         self.addCleanup(alive.kill)
         with patch.object(hub, "KIT_PROC", str(Path(self.root, "no-proc"))), \
                 patch.object(hub, "KIT_PS", str(broken_ps)):

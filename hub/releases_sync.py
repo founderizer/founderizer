@@ -1016,7 +1016,7 @@ PASSED = "passed"
 RELEASE_STATES = ("verified", "held", "updating", PASSED) + releases.STATES
 # the one check or update that may run at a time; and of the looks for a sent release (release_look_sweep): that one is
 # due now, when the last one began, and since when a release that a look found waits for the turns that run
-_release = {"thread": None, "applying": False, "look": False, "looked": 0.0, "found": None}
+_release = {"thread": None, "applying": False, "switch": False, "look": False, "looked": 0.0, "found": None}
 RELEASE_SENT_MOST = 8           # the pushes of one release that are kept (release_attempts): the newest
 _release_lock = threading.Lock()
 
@@ -1890,8 +1890,13 @@ def fleet_idle():
 
 
 def release_running():
-    """True while a check or an update of this fleet is going."""
-    return _release["thread"] is not None and _release["thread"].is_alive()
+    """True while a check or an update of this fleet is going, or the hub's restart that restart_hub_soon asked for
+    has not run yet (teams_restarts), or the restart in place of an update waits for its moment (SWITCHING): a run
+    that began then would be cut halfway by that exec; and from the stop of a restart in place to its exec
+    (SERVING exec), whose drain and wait for LOCK take up to 2 * DRAIN_MOST after a cut's thread ended (reader B of
+    T-9324, 4)."""
+    return _release["thread"] is not None and _release["thread"].is_alive() or SWITCHING.locked() or \
+        teams_restarts() or bool(SERVING["exec"])
 
 
 def release_applying():
@@ -2146,16 +2151,35 @@ def release_holds_starts():
     those turns end without new sessions beginning new ones. After that the release still takes the first moment no
     turn runs (release_sweep), and holds nothing: a turn that does not end cannot stop the fleet's new work. A wait
     that began after now (the clock went back) holds nothing."""
-    if release_applying():
+    if release_holds_sessions():
         return True
     return release_hold_until() is not None
 
 
+def release_switches():
+    """True when an update run need not wait for the turns that run now: the hub's restart at its end runs in place
+    and waits for a moment with no open request (switch_in_place), and no helper runs a check. A running turn is a
+    session that calls the hub now and then; between two calls nothing of it is open at the hub, and a session
+    survives the restart (test_release_turns.SessionSurvivesRestart)."""
+    return restart_keeps_port() and not checks_running()
+
+
+def release_holds_sessions():
+    """release_applying, but for a run whose restart switches in place (release_switches when it began): no session
+    start and no line waits for that run, because its restart cuts no request."""
+    return release_applying() and not _release["switch"]
+
+
 def release_hold_until():
-    """When the last timed hold on new sessions will end."""
+    """When the last timed hold on new sessions will end. None where the hub's restart runs in place
+    (restart_keeps_port): the hold lets the running turns end, and that restart waits for no turn (switch_in_place).
+    What else keeps such a release waiting, a helper's check or a copy on its way, no new session begins or ends
+    sooner, so it holds nothing (Milo's reading T-9308, F1 and F2). restart_keeps_port reads the code on the disk, so
+    only a hold that would be is checked so: each delivery reads this."""
     waits, t0 = release_waiting(), now()
-    return max((since + RELEASE_POLL for since in (waits and waits["since"], _release["found"])
-                if since is not None and 0 <= t0 - since < RELEASE_POLL), default=None)
+    until = max((since + RELEASE_POLL for since in (waits and waits["since"], _release["found"])
+                 if since is not None and 0 <= t0 - since < RELEASE_POLL), default=None)
+    return None if until is not None and restart_keeps_port() else until
 
 
 def release_found(since):
@@ -2295,7 +2319,7 @@ def start_release_work(applying, automatic=False, fetch=None, take=False, look=F
             raise Refusal(409, "this fleet is already checking or updating; wait for that to finish")
         if applying and not automatic:      # the automatic sweep polls first: a release it finds may wait (plan P0)
             idle, busy = fleet_idle()
-            if not idle:
+            if not idle and not release_switches():     # it waits for a gap, as the sweep (reader B, 4)
                 raise Refusal(409, "this fleet is working, and an update waits until no turn runs: "
                                    + (", ".join(tref(t) for t in busy[:6]) if busy else "a check runs now"))
             going = copies_going()
@@ -2304,7 +2328,7 @@ def start_release_work(applying, automatic=False, fetch=None, take=False, look=F
         thread = threading.Thread(target=release_work, name="release-update", daemon=True,
                                   args=(applying, automatic, fetch, take, look))
         # before start: see release_applying. An update run holds every start only after its look (release_work)
-        _release["thread"], _release["applying"] = thread, False
+        _release["thread"], _release["applying"], _release["switch"] = thread, False, False
         thread.start()
     changed()                   # a run that goes on is on the owner's Updates page at once (live_changes)
     return {"started": True, "applying": bool(applying), "automatic": bool(automatic),
@@ -2349,7 +2373,7 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
             return              # a release that a run sent before is on the ref: it ended now, or waits for the turns
         if applying:
             with LOCK:
-                _release["applying"] = True
+                _release["applying"], _release["switch"] = True, release_switches()
                 TOPICS.bump(EVERY_AGENT)
         answer, row = poll_release(fetch)
         if take and not applying and row is not None and row["state"] == "verified" and releases_automatic():
@@ -2379,7 +2403,7 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
                 return                                  # else its runs failed here: it rests at this poll
             idle, busy = fleet_idle()
             going = copies_going()          # a copy on its way holds the update as a turn does (copies_going)
-            idle = idle and not going
+            idle = (idle or _release["switch"] and release_switches()) and not going
             fresh = automatic and (row["state"] == "verified" or again is True)    # taken as a new release
             probed = again is True and release_unreached(row)       # a run that a passed probe starts
             bundled = release_unreached(row) and release_bundled(row)   # or the second route took its commit (W12)
@@ -2741,7 +2765,7 @@ def release_lands(row, place, start=False):
         # follow that failed before waits for nothing either: the first look at a moment that no turn runs tries it
         # again. Else a follow that failed at each try held new sessions for up to RELEASE_POLL at each busy poll.
         problem = None if here else may_take(kit_dir(), commit, run=git_plain_run, floor=kit_floor())
-        if not problem and not start and not (fleet_idle()[0] and not copies_going()):
+        if not problem and not start and not ((fleet_idle()[0] or release_switches()) and not copies_going()):
             if not here and (row["state"], row["step"]) == (releases.FAILED, "follow"):
                 return None     # a write that takes it in (commit_kit_file) waits as a found release: below
             says = releases._said(f"release {row['version']} arrived. This fleet goes over to it when no task runs.")
@@ -2753,7 +2777,8 @@ def release_lands(row, place, start=False):
             return "waits"
         if not problem:
             if _release["thread"] is threading.current_thread():
-                _release["applying"] = True     # the thread of a look or a run: from here it holds every start
+                # the thread of a look or a run: from here it holds every start, but where its restart switches in place
+                _release["applying"], _release["switch"] = True, release_switches()
                 TOPICS.bump(EVERY_AGENT)
             problem = None if here else move_kit(commit)
     result = {"pinned": row["pinned"], "reached": commit}
@@ -2795,7 +2820,7 @@ def release_look_sweep(t0):
         release_found(None)
         return False
     if _release["found"] is not None:
-        due = fleet_idle()[0] and not copies_going()
+        due = (fleet_idle()[0] or release_switches()) and not copies_going()
     else:
         due = _release["look"] or (not (releases_automatic() and (entitlement_token() or installed_hub()))
                                    and not 0 <= t0 - _release["looked"] < RELEASE_POLL)
@@ -2829,6 +2854,9 @@ def settle_releases(says=None, ask=True, ended=None):
     meet the same failure at every later start. `ended`: after an error, the row of the run that it cut off before its
     own push, which ends so too, also when it keeps the push of an earlier run."""
     start = says is None
+    if start:
+        with LOCK:
+            release_switch_ends(ask)    # the run that waited for this start's exec, before anything else reads it
     for row in release_sent() if start and ask else ():
         try:
             release_settles(row, start=True)
@@ -2942,6 +2970,9 @@ def finish_release(rid, state, step, says, automatic, result=None, cause=None, p
     cause = cause if state != releases.DONE and cause in releases.CAUSES else None
     # The hub process is restart_hub_soon below.
     here = kit_revision(fresh=True) if placed in ("on", "start") and state == releases.DONE else reached
+    if state == releases.DONE and placed != "start" and \
+            release_switch_due((result or {}).get("pinned") or row["pinned"], here):
+        return release_switch_waits(row, step, says, automatic, result, here)
     asked = release_asks(here, skip=placed is not None) if reached else []
     q("UPDATE releases SET state=?, step=?, says=?, pinned=COALESCE(?,pinned), reached=?, finished=?, automatic=?, "
       "cause=?, attempted=CASE WHEN ? THEN NULL ELSE attempted END WHERE id=?",
@@ -2976,6 +3007,76 @@ def finish_release(rid, state, step, says, automatic, result=None, cause=None, p
     if placed != "start":
         restart_hub_soon(row["pinned"], here)
     return row
+
+
+def release_switch_due(pinned, reached):
+    """True when the hub's restart onto `reached` will run in place and wait for a moment with no open request
+    (switch_in_place), so the end of the run that took it waits for that restart (release_switch_waits), and the code
+    on the disk ends that wait at its start (ENDS_SWITCH): a release back to code from before T-9324 would leave the row
+    to its start's cut runs, failed at "merge" with its commit in place (reader A of T-9324, 3)."""
+    return restart_wanted(pinned, reached) and restart_keeps_port() and code_keeps_port(line=ENDS_SWITCH)
+
+
+def release_switch_waits(row, step, says, automatic, result, here):
+    """Inside LOCK: the end of a run that took its release (finish_release, done), where the hub's restart switches in
+    place. The row stays at updating, step restart, until the new code runs: the start that follows the exec ends it
+    done (release_switch_ends, placed "start"), and only then are the machines asked for their update and the manager
+    told. Until 15 December 2026 the row said done and the machines were asked first, while the old code served on
+    until a gap came, with no bound (Sage's reading T-9306 F1, Milo's T-9308 F3). The wait itself is bounded
+    (SWITCH_BOUND). A second run that ends so before that restart (a write that took a newer release in) waits beside
+    the first, which its exec ends too (release_switch_said): one key for one run lost the first (reader B, 5)."""
+    pinned = (result or {}).get("pinned") or row["pinned"]
+    said = [one for one in release_switch_said() if one.get("id") != row["id"]]
+    kv_set("release_switch", json.dumps(said + [{"id": row["id"], "step": step, "says": says,
+                                                 "automatic": bool(automatic)}]))
+    q("UPDATE releases SET state='updating', step='restart', says=?, pinned=?, reached=?, automatic=?, cause=NULL, "
+      "attempted=NULL WHERE id=?",
+      (releases._said(f"release {row['version']} is in place. This fleet goes over to it when the hub restarts, at "
+                      f"the first moment with no open request."), pinned, (result or {}).get("reached"),
+       1 if automatic else 0, row["id"]))
+    log("hub" if automatic else "owner", f"release {row['version']} ({(row['revision'] or '')[:12]}) is in place, and "
+        f"ends done when the hub runs it after its restart")
+    restart_hub_soon(pinned, here)
+    return q1("SELECT * FROM releases WHERE id=?", (row["id"],))
+
+
+def release_switch_said():
+    """The runs that wait for the hub's restart (release_switch_waits): [{"id", "step", "says", "automatic"}], oldest
+    first; none for a key that is missing or damaged."""
+    try:
+        said = json.loads(kv_get("release_switch") or "null")
+    except ValueError:
+        return []
+    said = [said] if isinstance(said, dict) else said if isinstance(said, list) else []
+    return [one for one in said if isinstance(one, dict)]
+
+
+def release_switch_ends(ask=True, failed=False):
+    """Inside LOCK: the end of the runs that waited for the hub's restart (release_switch_waits), at the start that
+    follows it: done, as finish_release ends one at a start (placed "start", no restart), for each whose row still
+    waits and whose commit this checkout holds. If the service restart failed, the old code still runs. Record the
+    failure without sending a success message. Leave restored records (`ask` False) and rows that moved on
+    to settle_releases. Each row ends
+    alone, a fault printed, and the key clears last (reader B of T-9919, 3). [The rows ended]."""
+    ended = []
+    for one in release_switch_said() if ask else ():
+        try:
+            row = q1("SELECT * FROM releases WHERE id=?", (one.get("id"),))
+            if not row or (row["state"], row["step"]) != ("updating", "restart") or not row["reached"]:
+                continue
+            result = {"pinned": row["pinned"], "reached": row["reached"]}
+            if failed:
+                ended.append(finish_release(row["id"], releases.FAILED, "restart",
+                                            "The hub could not restart. It still runs the previous code.",
+                                            one.get("automatic"), result, placed="on"))
+            elif kit_holds(row["reached"]):
+                ended.append(finish_release(row["id"], releases.DONE, one.get("step"), one.get("says"),
+                                            one.get("automatic"), result, placed="start"))
+        except Exception:
+            print_fault()
+    if kv_get("release_switch") is not None:
+        kv_set("release_switch", None)
+    return ended
 
 
 def rules_sections(text):
@@ -3097,7 +3198,7 @@ def restart_hub_soon(pinned, reached, always=False):
     The restart of the hub's own service (HUB_RESTART) runs in this process where it can (restart_in_place), so
     that the port stays open; else, and for a fleet's own restart command, it runs the command as before. The new
     code compiles part by part at its start (the hub package, R16), so no writer runs before the restart."""
-    if not always and same_code(pinned, reached) and not teams_lock_moved(pinned, reached):
+    if not always and not restart_wanted(pinned, reached):
         return None
     argv = CFG.get("hub_restart", HUB_RESTART)
     if not argv:
@@ -3125,7 +3226,9 @@ def restart_hub_soon(pinned, reached, always=False):
         if old_bridge:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(BRIDGE_RESTART, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
-        if argv == HUB_RESTART and restart_in_place():
+        # A restore's and a Teams code's restart (always) go in place at once, as before T-9166: a restore's records
+        # move in only at the start, so each write the old code took meanwhile would be lost (Sage F2, Milo F4)
+        if argv == HUB_RESTART and (restart_in_place(cut=True) if always else switch_in_place()):
             return                      # main() runs the new code in this process, on the same open port
         try:
             done = subprocess.run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
@@ -3138,6 +3241,7 @@ def restart_hub_soon(pinned, reached, always=False):
                            f"{says[:200]}. Restart {' '.join(argv)} by hand.")
                 if not always:                      # a restore's and a Teams code's restart go onto no new release
                     error_report_runs_old(pinned)   # W15: its reports name the code that still runs
+                    release_switch_ends(failed=True)
     threading.Thread(target=run, name="release-restart", daemon=True).start()
     return argv
 
@@ -3161,9 +3265,18 @@ LISTEN_FD = "FLEET_HUB_LISTEN_FD"       # the number of the listening socket, in
 CHILDREN = "FLEET_HUB_CHILDREN"         # the child processes of the code before it, which the new code waits for
 EXEC_AT = "FLEET_HUB_EXEC_AT"           # the moment of the exec, when the new code began (code_started)
 KEEPS_PORT = b'LISTEN_FD = "FLEET_HUB_LISTEN_FD"'   # the line of a code that takes the socket (code_keeps_port)
+ENDS_SWITCH = b"def release_switch_ends("       # the line of a code whose start ends a release's wait (T-9324)
 DRAIN_MOST = 5          # seconds that a stop waits for the open requests, and then for LOCK (TimeoutStopSec is 15)
 FRESH_MOST = 1          # seconds that it waits for a connection that it accepted and that has sent no request yet
 REAP_EVERY = 5          # seconds between two looks at the child processes of the code before (reap_children)
+SWITCH_MOST = 2         # seconds that a release's restart in place waits for the open requests, then for LOCK
+SWITCH_AGAIN = (10,)    # seconds before switch_in_place looks for its next gap, after each try that served again
+SWITCH_GAP_SAID = 600   # seconds with no gap after which the hub's output says that the switch still waits
+SWITCH_BOUND = 300      # seconds after the first look for a gap at which the switch restarts as before (switch_cut)
+SWITCH_BACK = threading.Event()     # after_serving: a request stayed open, so the hub serves again with its old code
+SWITCHING = threading.Lock()        # held by the one switch_in_place that waits for its moment
+SWITCH_TURN = threading.Lock()      # a restart_in_place's stop, or after_serving's serve-on: one, then the other
+SWITCH_STOP_LOOK = 0.1  # seconds between two looks of a try (switch_quiet) at a SIGTERM's mark (SERVING exit)
 
 
 class Stopping(threading.Event):
@@ -3191,9 +3304,10 @@ class Stopping(threading.Event):
 
 STOPPING = Stopping()                       # the hub takes no new connection: a long wait answers now
 # main()'s server; a restart in place; a stop (SIGTERM); and whether this process's code began by exec (code_started)
-SERVING = {"server": None, "exec": False, "exit": False, "execed": False}
+SERVING = {"server": None, "exec": False, "exit": False, "execed": False, "cut": False, "held_at": None}
 CALLS = threading.Condition()
 CALLS_OPEN = [0]        # the requests that a Handler reads or answers now (Handler.parse_request)
+LONG_WAITS_OPEN = [0]   # of those, the long waits for news (Handler.waits_long), which a stop answers at once
 # The socket of each connection that the hub's server accepted and that sent no request yet (HubServer.process_request,
 # Handler.fresh_ends), under CALLS. The socket itself and not a count: each end of it is a discard, which can come
 # twice or for a socket that was never added, so an interrupt at any step counts it neither twice nor for ever.
@@ -3226,6 +3340,19 @@ def calls_end():
         CALLS.notify_all()
 
 
+def calls_waiting(n):
+    """A long wait for news begins (1) or ends (-1): switch_gap does not wait for it, because STOPPING answers it."""
+    with CALLS:
+        LONG_WAITS_OPEN[0] += n
+        CALLS.notify_all()
+
+
+def switch_gap(most):
+    """True as soon as no request is open but long waits for news (a gap), at the latest after `most` seconds."""
+    with CALLS:
+        return CALLS.wait_for(lambda: CALLS_OPEN[0] - LONG_WAITS_OPEN[0] <= 0, most)
+
+
 def fresh_end(sock):
     """The connection of this socket sent its first request, or ended: it is fresh no more (CALLS_FRESH)."""
     with CALLS:
@@ -3234,22 +3361,34 @@ def fresh_end(sock):
             CALLS.notify_all()
 
 
+def calls_asking():
+    """Under CALLS: the kept connections whose next request's first bytes came (Handler.heard, reader B of T-9919, 2)."""
+    return sum(1 for h in CONNECTIONS if h.conn_state == "idle" and h.asking)
+
+
 def calls_drained(most=DRAIN_MOST, fresh=FRESH_MOST):
     """True when no request is open and no accepted connection waits for its first request, at the latest after
     `most` seconds. A request that is still open then is cut, as every open request was cut before: a tool call that
     waits for a helper's job, or a clone of the fleet's code; its client asks again, and the new code answers it. A
     connection that has sent nothing counts only for its first `fresh` seconds: one that came just before the stop
     sends its request in that time, and one that a client opens and leaves silent (a browser's) holds no stop."""
+    return wait_for_calls(most, fresh, switching=False)
+
+
+def wait_for_calls(most, fresh, *, switching):
+    """A switch also waits for the next request on a kept connection. Check for SIGTERM at short intervals
+    because the signal handler does not notify CALLS. A service stop always gets its full drain time."""
     begun = time.monotonic()
     with CALLS:
         while True:
             fresh_left = begun + fresh - time.monotonic()
-            if CALLS_OPEN[0] <= 0 and (not CALLS_FRESH or fresh_left <= 0):
+            if CALLS_OPEN[0] + (calls_asking() if switching else 0) <= 0 and (not CALLS_FRESH or fresh_left <= 0):
                 return True
             left = begun + most - time.monotonic()
-            if left <= 0:
+            if left <= 0 or switching and SERVING["exit"]:
                 return False
-            CALLS.wait(min(left, fresh_left) if CALLS_FRESH and fresh_left > 0 else left)
+            wait = min(left, fresh_left) if CALLS_FRESH and fresh_left > 0 else left
+            CALLS.wait(min(wait, SWITCH_STOP_LOOK) if switching else wait)
 
 
 def stop_serving():
@@ -3268,12 +3407,12 @@ def stop_serving():
     return True
 
 
-def code_keeps_port(path=None):
+def code_keeps_port(path=None, line=KEEPS_PORT):
     """True when the hub's code on the disk now, which the next start runs, takes the socket by LISTEN_FD: a file of
     the hub package in the code's folder holds that line (R16), or, where a release went back to code from before the
     package, its one hub.py. A release that goes back to code from before this one does not: that code would bind the
     port that this process holds, fail, and leave the hub down until systemd started it again. `path`: the one file to
-    read."""
+    read; `line`: another line to look for (ENDS_SWITCH)."""
     folder = os.path.join(CODE_DIR, "hub")
     try:
         paths = [path] if path else [os.path.join(folder, name) for name in sorted(os.listdir(folder))
@@ -3283,24 +3422,149 @@ def code_keeps_port(path=None):
     for one in paths or [os.path.join(CODE_DIR, "hub.py")]:
         try:
             with open(one, "rb") as f:
-                if KEEPS_PORT in f.read():
+                if line in f.read():
                     return True
         except OSError:
             continue
     return False
 
 
-def restart_in_place():
+def restart_wanted(pinned, reached):
+    """True when a release from `pinned` to `reached` needs the hub's restart: its code or its Teams lock moved."""
+    return not same_code(pinned, reached) or teams_lock_moved(pinned, reached)
+
+
+def restart_in_place(cut=False):
     """The release's restart of the hub in this process, with its port open (the lines above this function). True
     when the server stops for it: main() then runs the new code (after_serving). False where it cannot be so, and the
     caller restarts the service as before: no server serves in this process (a test's hub, or a start that has not
     come so far), this Python does not say how it was started (sys.orig_argv, since Python 3.10), or the code on the
     disk does not take the socket (code_keeps_port), or a copy is on its way back (RESTORE_LOCK): its push may still
-    run, so the service's restart takes its place (Door's MUST 1 of round 11)."""
-    if SERVING["server"] is None or not getattr(sys, "orig_argv", None) or not code_keeps_port() or \
-            RESTORE_LOCK.locked():      # a copy on its way back: the service's restart, never an exec beside it
+    run, so the service's restart takes its place (Door's MUST 1 of round 11). `cut`: the drain of DRAIN_MOST and the
+    exec, and a request still open then is cut (SERVING cut), as before T-9166; else after_serving waits for a moment
+    with no open request and serves on when none comes (switch_quiet)."""
+    held = time.monotonic()
+    if not restart_keeps_port(False):
         return False
-    return stop_serving()
+    with SWITCH_TURN:                   # after_serving's serve-on reads the cut and clears the stop in one step
+        SERVING["held_at"] = held       # the steps' line before the exec counts from here (switch_steps_said)
+        if cut:
+            SERVING["cut"] = True   # and a try of switch_in_place that comes after it takes it back no more
+        return stop_serving()
+
+
+def restart_keeps_port(configured=True):
+    """True when this hub's restart onto a release runs in its own process, with its port open (restart_in_place).
+    `configured`: and the fleet's restart command is the hub's own (CFG hub_restart), which a release runs so."""
+    if configured and CFG.get("hub_restart", HUB_RESTART) != HUB_RESTART:
+        return False
+    return SERVING["server"] is not None and bool(getattr(sys, "orig_argv", None)) and code_keeps_port() and \
+        not RESTORE_LOCK.locked()       # a copy on its way back: the service's restart, never an exec beside it
+
+
+def switch_in_place(again=SWITCH_AGAIN):
+    """The release's restart in place at a moment when no request is open (switch_quiet), tried until one comes: the
+    exec of the new code ends this thread. A try holds new connections in the kernel's queue for SWITCH_MOST seconds
+    at most; when a request is still open then, the hub serves again with its old code and cuts nothing, and the next
+    try comes after a pause of `again`. At the deadline the restart drains and cuts any remaining requests.
+    False when no try can run in place (restart_in_place), and the caller restarts the service as before.
+    Until 14 December 2026 the release waited for a moment with no running turn, which a fleet with 3 to 6 turns at
+    every moment of an evening never had, and a restart cut a request still open after DRAIN_MOST. One switch waits at
+    a time: a second restart finds SWITCHING held and returns True, because the exec of the first runs the code that is
+    on the disk then; and no check or update starts meanwhile (release_running)."""
+    if not SWITCHING.acquire(blocking=False):
+        return True
+    try:
+        return switch_tries(again)
+    finally:
+        SWITCHING.release()
+
+
+def switch_tries(again):
+    """Each try begins at a gap (switch_gap), never at a set time, so a client whose calls come at the same times
+    cannot meet every try; with no gap, nothing is held and the old code serves on. SWITCH_BOUND seconds after the
+    first look, with no try that switched, the restart runs as before T-9166 (switch_cut): the release waits for it
+    (release_switch_waits), so its wait has an end (Sage F1 and F5, Milo F3). A word of after_serving that comes late
+    still brings the next try (Milo F10): only the exec ends this thread. A try that hears nothing by the bound says
+    so and cuts as at the bound (switch_cut), so a word that comes later still finds the cut and serves on no more
+    (reader A of T-9324, 2): until then the old code served on, and its release stayed updating."""
+    tries, deadline = 0, time.monotonic() + SWITCH_BOUND
+    while True:
+        while not switch_gap(max(0, min(SWITCH_GAP_SAID, deadline - time.monotonic()))):
+            if time.monotonic() >= deadline:
+                return switch_cut()
+            print(f"The hub's restart onto its new code waits: no moment with no open request came in "
+                  f"{SWITCH_GAP_SAID} seconds, so its code of before serves on.", flush=True)
+        if time.monotonic() >= deadline:
+            return switch_cut()
+        SWITCH_BACK.clear()
+        if not restart_in_place():
+            return False
+        if not SWITCH_BACK.wait(max(0, deadline - time.monotonic())):
+            print("The hub's restart onto its new code began, and its stop said nothing back by the switch's bound.",
+                  flush=True)
+            return switch_cut()
+        pause = again[min(tries, len(again) - 1)]
+        tries += 1
+        print(f"The hub's restart onto its new code waits: a request was still open after {SWITCH_MOST} seconds, "
+              f"so it serves on and tries again at the first gap after {pause} seconds (try {tries}).", flush=True)
+        time.sleep(max(0, min(pause, deadline - time.monotonic())))
+
+
+def switch_cut():
+    """The switch found no moment to run in SWITCH_BOUND seconds: the hub's log says so, and the restart runs in place
+    as before T-9166 (restart_in_place cut), where a request still open after DRAIN_MOST is cut. False when it cannot
+    run in place, and the caller restarts the service."""
+    message = (f"the hub's restart onto its new code found no moment with no open request in {SWITCH_BOUND} "
+               f"seconds, so it restarts now, and a request still open after {DRAIN_MOST} seconds is cut")
+    # A busy records lock can itself be the reason no gap came. Keep the deadline in that case too.
+    with contextlib.ExitStack() as held:
+        if LOCK.acquire(blocking=False):
+            held.push(LOCK)         # use the lock's normal exit without taking it again
+            try:
+                log("hub", message)
+            except Exception:
+                print_fault()
+        else:
+            print(message, flush=True)
+    return restart_in_place(cut=True)
+
+
+def switch_quiet(most=SWITCH_MOST):
+    """after_serving of a restart in place, once the server takes no new connection: True, with LOCK held and CLOSING
+    set, when no request is open within `most` seconds and LOCK is free within `most` more, so that no request is open
+    and none can begin when the exec comes. False, with nothing held, when a request stays open (one that the drain
+    of DRAIN_MOST would cut) or LOCK stays taken: the hub then serves again, and that request ends as with no restart.
+    A connection that sends its first request after the drain counts too: CLOSING is set under CALLS only when none is
+    open. A kept connection that waits for its next request stays open until CLOSING (after_serving's last pass ends
+    it): a try that serves on ended it before, and a request that its client sent at that moment got no answer
+    (Milo's T-9308 F5, reader B of T-9324, 1). A SIGTERM ends the wait within SWITCH_STOP_LOOK seconds, so its stop
+    keeps the time of the drain (reader A of T-9324, 1). A kept connection whose next request's bytes came counts
+    as open (calls_asking, reader B of T-9919, 2); later bytes meet an ended idle one, as at any server's close."""
+    if not wait_for_calls(most, FRESH_MOST, switching=True):
+        return False
+    with contextlib.ExitStack() as held:
+        if not lock_within(most, lambda: SERVING["exit"]):
+            return False
+        held.push(LOCK)
+        with CALLS:
+            if CALLS_OPEN[0] + calls_asking() > 0:
+                return False
+            CLOSING.set()
+            quiet_connections_mark(fresh=True)      # after_serving's last pass ends them
+        held.pop_all()              # after_serving keeps this one hold through exec or exit
+        return True
+
+
+def lock_within(most, give_up):
+    """True when this thread took LOCK within `most` seconds; False after them, or as soon as `give_up()` is true."""
+    end = time.monotonic() + most
+    while True:
+        left = end - time.monotonic()
+        if LOCK.acquire(timeout=max(0, min(SWITCH_STOP_LOOK, left))):
+            return True
+        if left <= 0 or give_up():
+            return False
 
 
 def inherited_listener(host, port, environ=None):
@@ -3437,13 +3701,29 @@ def quiet_connections_end(fresh):
     connection and send their next request on a new one, which waits in the queue. A request that arrives at the same
     moment is cut, as at any stop. The hub's port only: the connected apps' socket takes no new request after the
     stop's start (after_serving), and its open ones are not waited for."""
+    for h in quiet_connections_mark(fresh):
+        with contextlib.suppress(OSError):
+            h.connection.shutdown(socket.SHUT_RDWR)
+
+
+def quiet_connections_mark(fresh):
+    """The connections that quiet_connections_end ends, marked `late` under CALLS: switch_quiet marks them in the hold
+    of CALLS that reads no request open, so a next request's bytes came before it (calls_asking) or meet an end."""
     with CALLS:
         quiet = [h for h in CONNECTIONS if h.conn_state == "idle" or fresh and h.conn_state in ("fresh", "head")]
         for h in quiet:
             h.late = True       # Linux still reads what waits in the socket after a shutdown: parse_request refuses it
-    for h in quiet:
-        with contextlib.suppress(OSError):
-            h.connection.shutdown(socket.SHUT_RDWR)
+    return quiet
+
+
+def switch_steps_said(held, steps):
+    """The line that after_serving prints just before the exec of a restart in place: each step's end, in seconds from
+    the moment the hold began (restart_in_place, SERVING held_at; else the end of the serve loop). T-9309's evening
+    run sw12 found 14.3 seconds between the gap and the exec with no try again, where about 1.2 seconds is usual: this
+    line names the step that takes them. `steps`: (name, monotonic time) in their order."""
+    start = steps[0][1] if held is None else held
+    return "The hub's restart in place runs its new code now; its steps ended at " + \
+        ", ".join(f"{name} +{moment - start:.2f} s" for name, moment in steps) + " from the hold."
 
 
 def after_serving(server):
@@ -3455,7 +3735,9 @@ def after_serving(server):
     new code in this process (exec_again), unless a stop came meanwhile, or it ends by SIGTERM, as systemd's stop
     ended it before. From the last check of a stop on, SIGTERM has its default action, so a stop at that moment ends
     the process, or the new code's start before its handler is in place. An exec that fails ends the process, and
-    its service starts it again."""
+    its service starts it again. A release's restart in place (SERVING exec) first waits for a moment with no open
+    request (switch_quiet); when none comes, it returns False with the old code serving on (main() serves again)."""
+    steps = [("loop", time.monotonic())]
     if STOPPING.signalled:
         STOPPING.set()                  # the Event of a SIGTERM's mark, outside the handler (on_stop_signal)
     with CHANGES:
@@ -3463,7 +3745,23 @@ def after_serving(server):
     with PAGE_CHANGES:
         PAGE_CHANGES.notify_all()       # GET /ui/pages/PG-<id>/wait reads STOPPING when it wakes
     TOPICS.wake_all()                   # and so does every other long wait (WaitTopics), after a SIGTERM too
-    capp = CONNECT["server"]            # once: another thread can set it to None (capp_close)
+    steps.append(("woken", time.monotonic()))
+    trying = SERVING["exec"] and not SERVING["exit"] and not SERVING["cut"]
+    switched = trying and switch_quiet()
+    steps.append(("quiet", time.monotonic()))
+    back = False
+    if trying and not switched:
+        with SWITCH_TURN:               # a restore's cut that came meanwhile, or comes now, goes on below (reader B, 3)
+            back = not SERVING["cut"]
+            if back:
+                STOPPING.clear()        # a request stayed open: serve on with the old code (switch_in_place)
+                SERVING["exec"] = False
+    if back:
+        if not SERVING["exit"]:
+            SWITCH_BACK.set()
+            return False
+        STOPPING.set()                  # a SIGTERM before the clear, whose mark it took (Sage F6, Milo F7): stop
+    capp = CONNECT["server"]           # once: another thread can set it to None (capp_close)
     if capp is not None:                # the connected apps' socket takes no new request either; its own loop ends
         capp._BaseServer__shutdown_request = True       # as shutdown() ends it, without its wait
     global CLOUD_SOCKET_ACTIVE
@@ -3473,21 +3771,27 @@ def after_serving(server):
         cloud_srv._BaseServer__shutdown_request = True
     if SERVING["exit"]:
         server.socket.close()
-    quiet_connections_end(fresh=False)
-    if not calls_drained():
+    if not switched:                    # a switch drained in switch_quiet, and the last pass below ends its kept ones
+        quiet_connections_end(fresh=False)
+    if not switched and not calls_drained():
         print(f"The hub stops with {CALLS_OPEN[0]} request(s) still open after {DRAIN_MOST} seconds.", flush=True)
     if SERVING["exit"]:
         server.socket.close()           # a stop that came during the drain of a restart in place
     with CALLS:
         CLOSING.set()                   # a connection whose thread or head comes after this ends there (Handler)
     quiet_connections_end(fresh=True)
-    if LOCK.acquire(timeout=DRAIN_MOST):
+    steps.append(("drained", time.monotonic()))
+    if switched or LOCK.acquire(timeout=DRAIN_MOST):
+        steps.append(("lock", time.monotonic()))
         error_reports_stopping()        # a stop that the hub planned: its next start sends no early report for it
+    steps.append(("records", time.monotonic()))
     if SERVING["exit"]:
         server.socket.close()           # a stop that came during the wait for LOCK
     cloud_stop(unlink=bool(SERVING["exit"]))    # drain cloud Unix socket thread & release FD cleanly before exec/exit
+    steps.append(("cloud", time.monotonic()))
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     if SERVING["exec"] and not SERVING["exit"] and not RESTORE_LOCK.locked():   # never an exec beside a restore
+        print(switch_steps_said(SERVING["held_at"], steps), flush=True)
         try:
             exec_again(server)
         except OSError as e:
@@ -4093,7 +4397,8 @@ def release_sweep(t0):
         if release_waiting():
             kv_set("release_waits", None)       # plan P0: nothing waits while the owner turned it off, or on a hub
         return                                  # that takes no release by itself (a test's or a scratch hub)
-    if release_waiting() and not release_running() and fleet_idle()[0] and not copies_going():
+    if release_waiting() and not release_running() and (fleet_idle()[0] or release_switches()) and \
+            not copies_going():
         try:
             start_release_work(True, automatic=True)        # plan P0: the first moment no turn runs takes it
         except Refusal:

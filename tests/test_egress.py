@@ -144,8 +144,10 @@ class Lookups(unittest.TestCase):
         with socket.socket() as closed:                 # a port that nothing listens on: the gate, starting at boot
             closed.bind(("127.0.0.1", 0))
             port = closed.getsockname()[1]
-        with patch.object(vault, "egress_diag", lambda *a: os.getuid()):
+        with patch.object(vault, "egress_diag", lambda *a: os.getuid()), \
+                patch("socket.create_connection", side_effect=ConnectionRefusedError("refused")) as connect:
             self.assertEqual(vault.egress_lookup_check(("127.0.0.1", port))["tcp"], None)
+        self.assertEqual(connect.call_args.args[0], ("127.0.0.1", port))    # it went to the listener that it was given
         self.assertTrue(vault.EGRESS_LOOKUP[socket.IPPROTO_TCP])
 
     def test_the_relay_port_and_the_swap_proxy_ask_the_kernel_first(self):

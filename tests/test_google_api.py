@@ -313,7 +313,8 @@ class GoogleApiTest(unittest.TestCase):
         with socket.socket() as closed:                         # a port where nothing listens
             closed.bind(("127.0.0.1", 0))
             port = closed.getsockname()[1]
-        with patch.dict(google.HOSTS, {"founderizer": f"http://127.0.0.1:{port}"}):
+        with patch.dict(google.HOSTS, {"founderizer": f"http://127.0.0.1:{port}"}), \
+                patch("socket.create_connection", side_effect=ConnectionRefusedError("refused")):
             self.assertEqual(str(self.refused(google.client_secret)), "platform.founderizer.com cannot be reached now")
 
     def test_revoke(self):
@@ -760,7 +761,8 @@ class GoogleApiTest(unittest.TestCase):
         port = free.getsockname()[1]
         free.close()
         google.HOSTS["gmail"] = "http://127.0.0.1:%d" % port
-        error = self.refused(google.gmail_send, ACCESS, "RAW")
+        with patch("socket.create_connection", side_effect=ConnectionRefusedError("refused")):
+            error = self.refused(google.gmail_send, ACCESS, "RAW")
         self.assertEqual((error.unknown, error.status), (False, None))
 
     def test_errors_hold_no_secret(self):

@@ -3159,15 +3159,37 @@ class HubUpdates(Repositories, HubRoutes):
         hub.CFG["release_channel"] = "https://channel.invalid"
         hub.CFG["release_upstream"] = self.upstream
         hub.CFG["hub_restart"] = ["true"]
+        self.restarts_before = set(self.restarts())
+        delay = patch.object(hub, "RESTART_DELAY", 0)    # the test command never stops this process
+        delay.start()
+        self.addCleanup(delay.stop)
         hub._revision_cache.update(at=0.0, value=None)
         hub._code_diffs.clear()
         hub._release["thread"] = None
         git("remote", "set-url", "origin", self.origin, cwd=self.kit)
         self.no_release_file()
 
+    @staticmethod
+    def restarts():
+        return [thread for thread in threading.enumerate() if thread.name == "release-restart"]
+
+    def wait_for_restarts(self):
+        """A pending restart blocks the next update, even when both updates are in the same test."""
+        for thread in self.restarts():
+            if thread not in self.restarts_before:
+                thread.join(hub.RESTART_DELAY + hub.RESTART_REPORT_WAIT + 5)
+                self.assertFalse(thread.is_alive(), "the restart thread did not finish")
+
+    def finish(self):
+        super().finish()
+        self.wait_for_restarts()
+
     def tearDown(self):
-        HubRoutes.tearDown(self)
-        hub._code_diffs.clear()
+        try:
+            self.wait_for_restarts()    # direct calls to restart_hub_soon also use the test database
+        finally:
+            HubRoutes.tearDown(self)
+            hub._code_diffs.clear()
 
     def run_update(self, released, run=None, **how):
         """The owner's click, with the channel offering this release and the two checks answered from a table."""
@@ -4571,6 +4593,7 @@ class HubUpdates(Repositories, HubRoutes):
         reached = self.newest()["reached"]
         self.assertEqual(hub.restart_hub_soon(self.pinned, reached), ["true"])
         self.assertIsNone(hub.restart_hub_soon(reached, reached))
+        self.wait_for_restarts()
         self.pinned = reached
 
         def document(work):
@@ -4581,7 +4604,6 @@ class HubUpdates(Repositories, HubRoutes):
         self.assertIsNone(hub.restart_hub_soon(one["pinned"], one["reached"]))
         hub.CFG["hub_restart"] = []
         self.assertIsNone(hub.restart_hub_soon(self.pinned, "0" * 40))
-        time.sleep(hub.RESTART_DELAY + 0.5)         # the restart threads of this test end before the database does
 
     def test_the_hub_restart_takes_an_old_bridge_to_the_new_code_until_the_bridge_sends_its_code(self):
         """A bridge from before its own code check runs the code it started with until its server restarts, so the
@@ -4764,7 +4786,6 @@ class TeamsCode(HubUpdates):
         self.assertEqual((self.fetched, locks, self.checked, hub._teams["thread"]), ([], [], [], None))
         self.assertEqual(self.logged("%Teams%"), [])
         self.assertFalse(self.teams.exists())
-        time.sleep(hub.RESTART_DELAY + 0.5)         # the restart threads of the updates end before the database does
 
     def test_an_update_waits_for_its_package_96_runs_in_a_row_at_most_and_only_while_parts_run(self):
         """With Teams on, a run takes the package of its release before its checks, so that the schema check in the
@@ -4830,7 +4851,6 @@ class TeamsCode(HubUpdates):
         with patch.object(releases, "Update", update_with(down)):
             said = hub.teams_package_for(manifest(came, "2026.10.6"), self.origin, bundled=True)
         self.assertEqual((said["state"], said["step"]), (releases.KEPT, "hold"), said["says"])
-        time.sleep(hub.RESTART_DELAY + 0.5)
 
     def test_the_package_arrives_and_the_hub_restarts_one_time_when_no_turn_runs(self):
         """The first licence on a fleet that runs: the sweep gets the package of the code that runs, checks it before
@@ -4958,7 +4978,6 @@ class TeamsCode(HubUpdates):
         self.licence()
         self.assertEqual(hub.restart_hub_soon(one["pinned"], one["reached"]), ["true"])
         self.assertIsNone(hub.restart_hub_soon(one["reached"], one["reached"]))
-        time.sleep(hub.RESTART_DELAY + 0.5)
 
     def test_a_restart_onto_a_package_whose_part_never_ends_its_import_does_not_come(self):
         """The hub's start loads its parts before it serves, so a part whose import does not end would hold the port
@@ -5028,7 +5047,6 @@ class TeamsCode(HubUpdates):
             self.assertEqual(one["state"], releases.DONE)
             self.assertIsNone(hub.restart_hub_soon(one["pinned"], one["reached"]))
         self.assertEqual((self.fetched, hub._teams["thread"]), ([], None))
-        time.sleep(hub.RESTART_DELAY + 0.5)
 
     def test_a_fault_of_the_sweep_s_thread_waits_one_poll(self):
         """A full disk at the sweep's folder of its own ended its thread with no record of the try. The bug: the next
@@ -5072,7 +5090,6 @@ class TeamsCode(HubUpdates):
         self.assertEqual((one["state"], one["step"], len(self.fetched), self.packages()),
                          (releases.KEPT, "hold", 1, []))
         self.assertIn("does not take it again", one["says"])
-        time.sleep(hub.RESTART_DELAY + 0.5)
 
     def test_a_check_that_ends_at_its_limit_is_tried_again_and_only_the_third_in_a_row_refuses_the_package(self):
         """The check of a package runs at nice 19 on a copy of the whole records, so a server that is busy at that
