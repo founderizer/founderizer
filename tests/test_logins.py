@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -128,6 +129,91 @@ class HelperLogins(unittest.TestCase):
                 patch.object(fleet, "http", return_value=(200, {"ciphertext": encrypted, "label": "pilot-site-a"})):
             self.assertEqual(fleet.read_login("sealed:9", "studio"), dict(LOGIN, label="pilot-site-a"))
         self.assertEqual(run.call_args.args[0][0], "age")
+
+
+class SignupFill(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "needs Node to run the fill script")
+    def fill(self, *fields):
+        """Each field gives its type and optionally its autocomplete, initial value and form number."""
+        js = fleet.FILL_JS % (json.dumps("user@example.com"), json.dumps("example-password"))
+        script = """
+            const submissions = [];
+            const forms = [0, 1].map(id => ({
+                querySelector(selector) {
+                    if (selector !== 'input[type=email],input[type=text],input:not([type])') throw Error(selector);
+                    return inputs.find(i => i.form === this && ['email', 'text', ''].includes(i.type));
+                },
+                requestSubmit() { submissions.push(id); },
+                submit() { submissions.push(id); }
+            }));
+            class HTMLInputElement {
+                constructor([type, autocomplete = '', value = '', form = 0]) {
+                    this.type = type; this.autocomplete = autocomplete; this.form = forms[form];
+                    this.text = value; this.events = [];
+                }
+                set value(v) { this.text = v; }
+                dispatchEvent(e) { if (e.bubbles) this.events.push(e.type); }
+            }
+            const window = {HTMLInputElement};
+            const inputs = %s.map(field => new HTMLInputElement(field));
+            const document = {
+                querySelector(selector) { return this.querySelectorAll(selector)[0]; },
+                querySelectorAll(selector) {
+                    if (selector !== 'input[type=password]') throw Error(selector);
+                    return inputs.filter(i => i.type === 'password');
+                }
+            };
+            const status = %s;
+            console.log(JSON.stringify([inputs.map(i => i.text), submissions, status, inputs.map(i => i.events)]));
+        """ % (json.dumps(fields), js)
+        run = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return json.loads(run.stdout)
+
+    def test_login_still_fills_and_submits_once(self):
+        for kind in ("email", "text", ""):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.fill([kind], ["password", "current-password"]),
+                                 [["user@example.com", "example-password"], [0], "filled",
+                                  [["input", "change"], ["input", "change"]]])
+
+    def test_signup_preserves_name_and_email_and_does_not_submit(self):
+        for count in (1, 2):
+            with self.subTest(passwords=count):
+                fields = [["password", "new-password"]] * count
+                self.assertEqual(self.fill(["text", "name", "Pat"], ["email"], *fields),
+                                 [["Pat", ""] + ["example-password"] * count, [], "filled-password-only",
+                                  [[], []] + [["input", "change"]] * count])
+
+    def test_confirmation_and_new_password_only_in_the_same_form(self):
+        self.assertEqual(self.fill(["text", "name", "Pat"], ["password", "current-password"],
+                                   ["password", "section-account new-password"], ["password", "new-password"],
+                                   ["password"], ["password", "new-password", "", 1]),
+                         [["Pat", "", "example-password", "example-password", "", ""], [], "filled-password-only",
+                          [[], [], ["input", "change"], ["input", "change"], [], []]])
+
+    def test_signup_in_another_form_does_not_change_login(self):
+        self.assertEqual(self.fill(["email"], ["password"], ["password", "new-password", "", 1]),
+                         [["user@example.com", "example-password", ""], [0], "filled",
+                          [["input", "change"], ["input", "change"], []]])
+
+    def test_no_password_leaves_the_form_alone(self):
+        self.assertEqual(self.fill(["text", "name", "Pat"]), [["Pat"], [], "no-form", [[]]])
+
+    def test_password_only_stops_at_one_tab_without_checking_signin_or_typing_a_code(self):
+        login = dict(url="https://example.com/setup", username="pilot", password="example-password", totp="unused")
+        answer = subprocess.CompletedProcess([], 0, "filled-password-only\n", "")
+        with patch.object(fleet, "vault_mode", return_value="file"), \
+                patch.object(fleet, "read_login", return_value=login), patch.object(fleet.time, "sleep") as wait, \
+                patch.object(fleet.subprocess, "run", return_value=answer) as run:
+            result = fleet.do_signin("bws://x", "studio")
+        run.assert_called_once()
+        wait.assert_not_called()
+        script = run.call_args.kwargs["input"]
+        self.assertIn('if (URL of t) starts with "https://example.com/" then', script)
+        self.assertIn('if r is "filled-password-only" then return r', script)
+        self.assertIn("not submitted", result)
+        self.assertNotIn(login["password"], result)
 
 
 if __name__ == "__main__":

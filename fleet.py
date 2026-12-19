@@ -20001,11 +20001,16 @@ def apple_string(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-FILL_JS = ("(function(u,p){var pw=document.querySelector('input[type=password]');if(!pw){return 'no-form';}"
-           "var f=pw.form;var user=null;if(f){user=f.querySelector('input[type=email],input[type=text],input:not([type])');}"
+# The first password still selects the form. A new password and its confirmation can follow a current password.
+# Fill only marked fields in that form and leave submission to the person setting up the account.
+FILL_JS = ("(function(u,p){var fields=Array.from(document.querySelectorAll('input[type=password]'));"
+           "var pw=fields[0];if(!pw){return 'no-form';}var f=pw.form;"
            "function set(el,v){var d=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value');"
            "d.set.call(el,v);el.dispatchEvent(new Event('input',{bubbles:true}));"
            "el.dispatchEvent(new Event('change',{bubbles:true}));}"
+           r"var newPasswords=fields.filter(el=>el.form===f&&/(^|\s)new-password(\s|$)/i.test(el.autocomplete));"
+           "if(newPasswords.length){newPasswords.forEach(el=>set(el,p));return 'filled-password-only';}"
+           "var user=null;if(f){user=f.querySelector('input[type=email],input[type=text],input:not([type])');}"
            "if(user&&u){set(user,u);}set(pw,p);if(f){if(f.requestSubmit){f.requestSubmit();}else{f.submit();}}"
            "return 'filled';})(%s,%s)")
 OTP_FIELD = ("input[autocomplete=one-time-code],input[name*=otp i],input[id*=otp i],input[name*=totp i],"
@@ -20020,6 +20025,7 @@ OTP_JS = ("(function(c){var el=document.querySelector('%s');if(!el){return 'no-f
           "var f=el.form;if(f){if(f.requestSubmit){f.requestSubmit();}else{f.submit();}}return 'filled';})(%%s)" % OTP_FIELD)
 # Submit only one form. Return its stable Chrome tab ID and check only that tab.
 # Submitting all matching tabs can race when the site replaces its session cookie.
+# A password-only fill must also stop the search before another tab can submit a login.
 CHROME_SCRIPT = """tell application "Google Chrome"
 	repeat with w in windows
 		repeat with t in tabs of w
@@ -20027,6 +20033,7 @@ CHROME_SCRIPT = """tell application "Google Chrome"
 				if (URL of t) starts with %s then
 					set r to (execute t javascript %s)
 					if r is %s then return id of t
+					if r is "filled-password-only" then return r
 				end if
 			end if
 		end repeat
@@ -20046,8 +20053,11 @@ def chrome_tab(origin, js, expect, tab_id=0):
                           "Allow JavaScript from Apple Events in Chrome on this machine.")
         code = re.search(r"\(-?\d+\)", r.stderr)
         raise Refused(f"Chrome could not be scripted {code.group(0) if code else ''}".strip())
+    answer = r.stdout.strip()
+    if answer == "filled-password-only":
+        return answer
     try:
-        return int(r.stdout.strip() or 0)
+        return int(answer or 0)
     except ValueError:
         return 0
 
@@ -20405,6 +20415,8 @@ def do_signin(name, agent, task="", job=None):
         raise Refused(PROVIDER_REFUSAL)
     origin = f"{parts.scheme}://{parts.netloc}"
     filled = chrome_tab(origin, FILL_JS % (json.dumps(login["username"]), json.dumps(login["password"])), "filled")
+    if filled == "filled-password-only":
+        return f"Filled only the new password fields on {origin}. The form was not submitted."
     if not filled:
         raise Refused(f"no Chrome tab on {origin} shows a sign-in form. Open the site's sign-in page first, then ask again.")
     time.sleep(3)
