@@ -2235,6 +2235,7 @@ def tick():
     step(door_grants_sweep, t0)         # a grant that the owner's Mac's door rounds gave the door holds no restart
     step(door_changes_sweep, t0)        # and a hold or a fleet holder that they gave it gets no more words
     step(goal_sweep, t0)
+    step(backlog_sweep, t0, when=(BACKLOG_OPEN_SQL, ()))     # spec A-204 4.4: open backlog items
     # owner API 1.316: a card that waits for a manager that does not answer
     step(need_wait_sweep, t0, when=(NEEDS_AWAITING, ()))
     # owner API 1.428: a card the owner set aside for later whose time arrived

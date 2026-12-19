@@ -68,6 +68,7 @@ PARTS = (
     "memory",
     "team_changes",
     "standing",
+    "backlog",
     "mcp_server",
     "triggers",
     "sweeps",

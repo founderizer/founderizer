@@ -65,6 +65,8 @@ CAPABILITY_PACKS = {
                           "see_earlier_work", "read_output")),
     "pages": ("artifacts, the pages that the owner opens in the app and works from: write one for numbers, a plan or a "
               "list that a person looks at again and again, keep its rows, read or share one, end it", PAGE_TOOLS),
+    "backlog": ("the team's backlog: planned items between goals and tasks, their blockers and links, what needs "
+                "attention, and their keeper's hand-over", BACKLOG_TOOLS),
 }
 # The words to the owner (R20: until 1 December 2026 the bullets "Short, like a text to a friend" and "Write to the
 # owner only when it changes what they do" of RULES.md, which every session read): in the two tools that carry them,
@@ -178,6 +180,9 @@ def auto_packs(agent, context=None):
         on.add("google_workspace")
     if pages_kept(agent) and not contact_session(agent, context):
         on.add("pages")
+    if (backlog_any_open() if role == "manager" else role in ("worker", "lead") and not shell_off(agent) and
+            not contact_session(agent, context) and not is_reviewer(agent) and backlog_kept(agent)):
+        on.add("backlog")
     kind, ref = session_place(agent, context) if context is not None else (None, None)
     t = read_row("SELECT duty_case, responsibility, trigger_id, needs, source_conversation FROM tasks WHERE id=?",
                  (ref,)) if kind == "task" else None
@@ -2071,6 +2076,42 @@ TOOLS = [
     ("all", "end_page", t_end_page,
      "End an artifact that you keep: it takes no more changes.",
      S({"page": {"type": "string", "description": "PG-<id> or folder name"}}, ["page"])),
+    ("all", "backlog_list", t_backlog_list,
+     "List the backlog items that you read, one line each, in one view (default ready; all with query).",
+     S({"view": {"type": "string", "enum": list(BACKLOG_VIEWS)},
+        "query": {"type": "string", "description": "Words in title, summary, lane, wave, slug or reason"},
+        "keeper": {"type": "string"}, "assignee": {"type": "string"}, "unassigned": {"type": "boolean"},
+        "lane": {"type": "string"}, "wave": {"type": "string"}, "wip_group": {"type": "string"},
+        "affects": {"type": "string", "description": "Items linked to this ref (T-7, N-3, G-2, B-5, knowledge/...)"},
+        "exclude_wip_busy": {"type": "boolean"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}})),
+    ("all", "backlog_get", t_backlog_get,
+     "Read one backlog item whole: its fields, live links, notices, what it unblocks, and its newest record.",
+     S({"id": {"type": "string", "description": "B-<id>, its number, or its slug"}}, ["id"])),
+    ("all", "backlog_save", t_backlog_save,
+     "Create a backlog item (no id) or change one: fields, state, keeper, links. Unset fields stay. Item text is "
+     "internal: no customer text or personal data.",
+     S({"request_id": REQUEST_ID,
+        "id": {"type": "string", "description": "B-<id> or slug of an item to change"},
+        "base_revision": {"type": "integer", "description": "Refuse if the item changed since this revision"},
+        "title": {"type": "string"}, "summary": {"type": "string"}, "done_when": {"type": "string"},
+        "state": {"type": "string", "enum": list(BACKLOG_STATES)},
+        "priority": {"type": "string", "enum": list(BACKLOG_PRIORITIES)},
+        "scope": {"type": "string", "enum": ["board", "fleet"], "description": "Manager: fleet for do_not_build"},
+        "keeper": {"type": "string", "description": "Hand the item to this agent of your line"},
+        "assignee": {"type": "string", "description": "\"\" clears"},
+        "slug": {"type": "string"}, "lane": {"type": "string"}, "wave": {"type": "string"},
+        "wip_group": {"type": "string", "description": "One active item per group on a board"},
+        "due_at": {"type": "string", "description": "ISO date or time; \"\" clears"},
+        "recheck_at": {"type": "string", "description": "ISO date or time; \"\" clears"},
+        "decision_reason": {"type": "string", "description": "Why dropped or do_not_build"},
+        "worked_by": {"type": "string", "description": "T-<id> that works on it: links it, queued -> active"},
+        "add_links": {"type": "array", "items": {"type": "object", "properties": {
+            "relation": {"type": "string", "enum": list(BACKLOG_RELATIONS)}, "kind": {"type": "string"},
+            "ref": {"type": "string"}, "label": {"type": "string"}}, "required": ["relation", "kind", "ref"]}},
+        "remove_links": {"type": "array", "items": {"type": "object", "properties": {
+            "relation": {"type": "string"}, "kind": {"type": "string"}, "ref": {"type": "string"}},
+            "required": ["relation", "kind", "ref"]}},
+        "ack_notices": {"type": "boolean", "description": "Clear the item's notices"}}, ["request_id"])),
 ]
 # The tools of the chat window. see_responsibilities and recall only read, so the owner can ask an agent in chat what
 # it is responsible for and what it has learned; a duty is still written by the manager (owner API 1.13) and a memory
@@ -2960,7 +3001,7 @@ def tools_for(agent, context=None, cut=True):
     role = agents()[agent].get("role")
     read_only = ("list_my_tasks", "see_team", "see_goals", "see_capacity", "see_triggers", "search_knowledge",
                  "read_knowledge", "see_responsibilities", "see_earlier_work", "see_history", "recall", "see_standing",
-                 "search_history", "read_history", "read_output", "read_page", *GOOGLE_READS, "gmail_read_thread",
+                 "search_history", "read_history", "read_output", "read_page", "backlog_list", "backlog_get", *GOOGLE_READS, "gmail_read_thread",
                  "repo_files", "repo_read", "repo_search", "repo_checks")
     chat = chat_context(agent, context)
     conversation = conversation_tools(agent, context) if conversation_context(agent, context) else None
@@ -3013,6 +3054,8 @@ def tools_for(agent, context=None, cut=True):
              if chat else
              not (role in ("worker", "lead") and name in WORKER_CHAT_ONLY) and name not in CONVERSATION_ONLY + CHAT_ONLY) and
             (name not in PAGE_TOOLS or name in page_tools) and      # agent artifacts: the one rule of each session
+            # spec A-204 6: no backlog for a session that a contact drives, nor for a reviewer
+            (name not in BACKLOG_TOOLS or (not contact_session(agent, context) and not is_reviewer(agent))) and
             # lanes/agent-kpis.md: while kpis is on, a lead takes its own see_history, with kpis (spec 7.6)
             not (name == "see_history" and role == "lead" and r == ("worker" if setting("kpis") else "lead")) and
             # lanes/agent-kpis.md: set_kpi for a parent's own work, while the setting kpis is on (spec 10)

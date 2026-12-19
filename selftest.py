@@ -236,7 +236,9 @@ EVERY_AGENT = ["read_messages", "search_knowledge", "read_knowledge", "write_kno
                # the owner, 19 November 2026: the note of a secret, which an agent that holds the secret writes
                "note_secret",
                # R20: the capability packs, in every session whose list starts lean
-               "enable_capabilities", "call_capability"]
+               "enable_capabilities", "call_capability",
+               # spec A-204: the backlog pack
+               "backlog_list", "backlog_get", "backlog_save"]
 MANAGER_TOOLS = EVERY_AGENT + ["create_task", "cancel_task", "restart_task", "answer", "check_result",
                                "decide_permission", "see_team", "see_capacity", "see_goals",
                                "update_goal", "record_spend", "raise_needs_you", "withdraw_need", "request_secret",

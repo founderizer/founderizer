@@ -1167,7 +1167,7 @@ class Tools(Fleet):
         set_agent_model="a lead's team tool, which changes another agent: a ticket's text must not reach it",
         **{name: TEAM for name in ("see_team", "see_capacity")},
             **{name: OWN_WORDS for name in ("report_progress", "ask_my_requester", "report_up", "start_task")},
-            **{name: STEERS for name in ("write_knowledge", "write_skill", "set_target", "set_kpi")},
+            **{name: STEERS for name in ("write_knowledge", "write_skill", "set_target", "set_kpi", "backlog_save")},
             **{name: OUT for name in ("attach_file", "post_to_chat")},
             **{name: READER for name in ("ask_reporter", "join_report", "tell_tickets")},
             **{name: WINDOW for name in ("ask_owner", "request_work", "open_work")},
@@ -1177,6 +1177,10 @@ class Tools(Fleet):
             # R20: a Shell-off session keeps its fixed list whole, so it has no pack to turn on or to call into
             **{name: "its list is fixed: a capability pack would widen it" for name in ("enable_capabilities",
                                                                                          "call_capability")},
+            # the backlog pack (spec A-204 6): its reads give other agents' planned work, which no start of such an
+            # agent gives, and auto_packs turns the pack on for no agent whose Shell box is off
+            **{name: "its list is fixed: a capability pack would widen it" for name in ("backlog_get",
+                                                                                         "backlog_list")},
             # Agent artifacts stage 1 (piece 1, dormant): held from Shell-off sessions (write_page needs a shell
             # checkout; row/read/share/end stay off Shell-off until typed-only artifact access is designed)
             **{name: "agent artifacts stage 1: held from Shell-off sessions" for name in (

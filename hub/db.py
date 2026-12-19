@@ -979,6 +979,37 @@ CREATE INDEX IF NOT EXISTS page_keeper_bytes_agent ON page_keeper_bytes(agent);
 -- team.json (zero git commit churn) or /ui/state (zero poll bloat). Follows agent rename and delete.
 CREATE TABLE IF NOT EXISTS company_layout(agent TEXT PRIMARY KEY, x REAL NOT NULL, y REAL NOT NULL,
   updated REAL NOT NULL) WITHOUT ROWID;
+-- The backlog pack (spec A-204, hub/backlog.py): a team's planned items B-<id>, kept on their keeper's board, with
+-- their typed links, sticky notices and bounded record. 'blocked' is derived, never stored. keeper and assignee follow
+-- a rename (AGENT_COLUMNS) and move when the agent goes (backlog_move_keeper). The texts are internal notes: no
+-- customer text (rules/backlog.md), and the details of notices and events hold refs, states and agent names only.
+CREATE TABLE IF NOT EXISTS backlog_items(id INTEGER PRIMARY KEY, slug TEXT, title TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '', done_when TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'board', priority TEXT NOT NULL DEFAULT 'p2', keeper TEXT NOT NULL, assignee TEXT,
+  lane TEXT NOT NULL DEFAULT '', wave TEXT NOT NULL DEFAULT '', wip_group TEXT NOT NULL DEFAULT '', due_at REAL,
+  recheck_at REAL, decision_reason TEXT NOT NULL DEFAULT '', had_blocker INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL, updated REAL NOT NULL, created_by TEXT NOT NULL,
+  updated_by TEXT NOT NULL, closed_at REAL);
+CREATE INDEX IF NOT EXISTS idx_backlog_keeper_state ON backlog_items(keeper, state, priority, id);
+CREATE INDEX IF NOT EXISTS idx_backlog_assignee_state ON backlog_items(assignee, state);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_backlog_wip_active ON backlog_items(keeper, wip_group)
+  WHERE state = 'active' AND wip_group != '';
+CREATE INDEX IF NOT EXISTS idx_backlog_clocks ON backlog_items(due_at, recheck_at)
+  WHERE state IN ('queued','active','parked');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_backlog_slug_live ON backlog_items(keeper, slug)
+  WHERE slug IS NOT NULL AND state NOT IN ('done','dropped');
+CREATE INDEX IF NOT EXISTS idx_backlog_fleet_dnb ON backlog_items(scope, state)
+  WHERE scope = 'fleet' AND state = 'do_not_build';
+CREATE TABLE IF NOT EXISTS backlog_links(id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, relation TEXT NOT NULL,
+  target_kind TEXT NOT NULL, target_ref TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', created REAL NOT NULL,
+  created_by TEXT NOT NULL, UNIQUE(item_id, relation, target_kind, target_ref));
+CREATE INDEX IF NOT EXISTS idx_backlog_links_item ON backlog_links(item_id);
+CREATE INDEX IF NOT EXISTS idx_backlog_links_target ON backlog_links(target_kind, target_ref);
+CREATE TABLE IF NOT EXISTS backlog_notices(item_id INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL,
+  at REAL NOT NULL, PRIMARY KEY(item_id, kind));
+CREATE TABLE IF NOT EXISTS backlog_events(id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, at REAL NOT NULL,
+  by TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_backlog_events_item ON backlog_events(item_id, id DESC);
 
 """
 TOOL_KINDS = ("read", "edit", "delete", "move", "search", "execute", "think", "fetch", "other")

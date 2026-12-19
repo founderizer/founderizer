@@ -3316,6 +3316,10 @@ def main():
         kv_set("bridge_key_rotate", "1")
         kv_set("restored_at", now())
         capp_restored()         # the copy's tokens can be of a connection that the owner ended after the copy
+        try:                    # the backlog's next pass takes the copy's attention as seen (spec A-204 4.4)
+            backlog_restored()
+        except Exception:
+            print_fault()
     own_says = restored_own(db_path)        # after a restore: the hub's own server keeps this machine's own records
     if not kv_get("db_id"):
         kv_set("db_id", uuid.uuid4().hex[:12])      # helpers use it to notice a new or wiped database

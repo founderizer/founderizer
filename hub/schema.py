@@ -2238,6 +2238,11 @@ def start_text(agent, task_id, resume=False, note="", row=None, opening=None, fi
             # never in a window's brief, a narrowed task, a browser step or a person's session while people.apart is on
             + ("" if first is not None or bare or apart is not None else packs_start_text(agent, task_id))
             + (pages_start_text(agent) if kpis and not bare else "")      # and the artifacts that it keeps
+            # and the items of its backlog that need it (spec A-204 4.5): ids and tags only, never raises
+            # only where the session's tools hold the pack: no run of a duty with a person (W1), no contact's session
+            + (backlog_start_text(agent) if first is None and kpis and not bare and apart is None and not w1 and
+               not shell_off(agent) and not is_reviewer(agent) and not (task_id is not None and contact_session(
+                   agent, ("", f"T-{task_id}", 0))) else "")
             # 3. standing items (L3), with the sentence that puts crowded ones in order in a task's own session
             + ("" if bare else standing_start_text(agent, kpis=kpis, tidy=first is None, reader=steer_reader(
                 lambda: task_person(task_id) if task_id is not None else None)))

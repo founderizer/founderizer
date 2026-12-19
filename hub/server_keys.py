@@ -345,6 +345,9 @@ AGENT_COLUMNS = (
     ("standing", "agent"), ("standing", "author"), ("standing", "ended_by"),     # 'owner' and 'P-<id>' are no agent
     ("kpi_changes", "by"),                                                       # a KPI's changer, 'owner' or an agent
     ("standing", "measured_by"),                                                 # who writes a KPI's check
+    # the backlog pack (spec A-204): its keeper and assignee, and who wrote each row
+    ("backlog_items", "keeper"), ("backlog_items", "assignee"), ("backlog_items", "created_by"),
+    ("backlog_items", "updated_by"), ("backlog_links", "created_by"), ("backlog_events", "by"),
     ("case_notices", "by"),                                                      # who told the tickets of a case
     # history search (AUTONOMY.md P6): whose history a row is, and the other party, which can be an agent. Its index
     # holds the agent's key and not its name (history_key), so a rename leaves the index as it is.
@@ -1134,6 +1137,10 @@ AGENT_REMOVAL = {
     ("jobs", "agent"): "spent", ("tool_commands", "agent"): "spent",
     ("egress_hosts", "agent"): "spent", ("egress_names", "agent"): "spent",     # the outgoing gate's records
     ("egress_vias", "agent"): "spent",
+    # the backlog pack: its items move up its line (backlog_move_keeper); who wrote a row stays as words
+    ("backlog_items", "keeper"): "move", ("backlog_items", "assignee"): "move",
+    ("backlog_items", "created_by"): "stays", ("backlog_items", "updated_by"): "stays",
+    ("backlog_links", "created_by"): "stays", ("backlog_events", "by"): "stays",
     ("home_items", "agent"): "delete", ("home_readings", "agent"): "delete",    # its home went with its OS user
     ("tasks", "owner"): "history", ("tasks", "requester"): "history", ("agent_messages", "sender"): "history",
     ("agent_messages", "recipient"): "history", ("history", "agent"): "history", ("conversations", "agent"): "history",
@@ -1304,6 +1311,8 @@ def remove_rows(agent, t0, machine=None, above=None):
     # artifacts stage 1 (H9): the deleted agent's artifacts go to the agent above it, else to the manager, else they
     # end under its spent name (pages_move_keeper)
     pages_move_keeper(agent, above or (agents().get(agent) or {}).get("reports_to"), t0)
+    # and its backlog items the same way, never refused (spec A-204 4.3)
+    backlog_move_keeper(agent, above or (agents().get(agent) or {}).get("reports_to"), t0)
     for table, column in REMOVED_OWN:
         DB.execute(f"DELETE FROM {table} WHERE {column}=?", (agent,))
     history_streams_back()

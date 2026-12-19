@@ -91,7 +91,14 @@ def _unix_request(sock_path, method, path, headers=None, body=None):
         payload = json.dumps(body).encode("utf-8") if isinstance(body, (dict, list)) else body
         if payload is not None:
             hdrs.setdefault("Content-Type", "application/json")
-        conn.request(method, path, body=payload, headers=hdrs)
+        try:
+            conn.request(method, path, body=payload, headers=hdrs)
+        except (BrokenPipeError, ConnectionResetError):
+            # The hub can answer a refused request (hub/http_server.py _cloud_gate_route, S2/S6) and close before it
+            # reads the body, while http.client writes the body in a second send (http/client.py _send_output). Its
+            # answer is already in this socket: read it, so the test asserts the real refusal. A request that the hub
+            # never answered still fails below, in getresponse().
+            pass
         resp = conn.getresponse()
         raw = resp.read()
         try:
@@ -101,6 +108,38 @@ def _unix_request(sock_path, method, path, headers=None, body=None):
         return resp.status, parsed
     finally:
         conn.close()
+
+
+class UnixRequestClientTests(unittest.TestCase):
+    def test_answer_sent_before_the_body_was_read_is_still_returned(self):
+        tmp = Path(tempfile.mkdtemp(prefix="fz-cloud-hub-pipe-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        sock_path = str(tmp / "s.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(srv.close)
+        srv.bind(sock_path)
+        srv.listen(1)
+        answer = b'{"error": "refused"}'
+
+        def serve():        # reads the headers only, answers 403 and closes, as the hub's S6 refusal does
+            peer, _ = srv.accept()
+            with peer:
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = peer.recv(65536)
+                    if not chunk:
+                        return
+                    data += chunk
+                peer.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+                             b"Connection: close\r\n\r\n%s" % (len(answer), answer))
+
+        server = threading.Thread(target=serve, daemon=True)
+        server.start()
+        # a body far larger than the socket's buffer: its write is still going when the server closes, every time
+        st, body = _unix_request(sock_path, "POST", "/ui/owner/enroll", body=b"x" * (16 << 20))
+        server.join(5)
+        self.assertEqual(st, 403)
+        self.assertEqual(body, {"error": "refused"})
 
 
 class CloudCATests(unittest.TestCase):
@@ -811,6 +850,7 @@ class CloudUnixAuthTests(CloudUnixAuthBase):
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(UnixRequestClientTests))
     suite.addTests(loader.loadTestsFromTestCase(CloudCATests))
     for name in (
         "test_owner_vs_device_boundary_presence_draws_and_dynamic_feature_flag",
