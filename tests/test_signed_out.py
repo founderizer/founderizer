@@ -238,7 +238,11 @@ class SignedOut(test_agent_auth.Routes):
         task = hub.q1("SELECT attempt, restarts FROM tasks WHERE id=?", (refused,))
         self.assertEqual((task["attempt"], task["restarts"] or 0), (2, 0))      # not counted: no crash loop
         start = hub.q1("SELECT text FROM events WHERE agent='alpha' AND kind='task' AND task=?", (refused,))["text"]
-        self.assertIn("ended at \"Not logged in\" and did nothing", start)
+        # The sign-in can also run out part-way through a turn, so the note never says the turns did nothing
+        self.assertIn("your last session stopped at \"Not logged in\", at the start of a turn or part-way through "
+                      "one, so its last turn may have done some of its steps. First check what was already done "
+                      "(rule 9)", start)
+        self.assertNotIn("did nothing", start)
         self.assertEqual(self.poll(), ["say", "task"])              # the new session, and the line that waited
         self.assertIn(f"T-{refused} starts again in a new session, because its turns ended at the sign-in",
                       self.said("manager")[-1][0])
@@ -299,6 +303,9 @@ class SignedOut(test_agent_auth.Routes):
         start = hub.q1("SELECT text FROM events WHERE agent='alpha' AND kind='task' AND task=? ORDER BY id DESC",
                        (t,))["text"]
         self.assertIn("Claude Code refused the account that you were signed in with", start)
+        self.assertIn("your last session stopped at that refusal, at the start of a turn or part-way through one",
+                      start)
+        self.assertNotIn("did nothing", start)
         self.records(t, LINE, ORG_REFUSED, {"type": "result", "stop_reason": "error"}, attempt=2,
                      session="33333333-2222-4333-8444-555555555555")
         self.assertTrue(hub.needs_sign_in("alpha"))                 # the same account, still refused

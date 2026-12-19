@@ -680,8 +680,10 @@ READS_OFF = ("This fleet does not take a read as a check yet: it is still tested
              "often it looks.")
 # Only in the hub's memory. marks: {rule: {"times", "manual": [run ids]}} of the rules that wait for a read;
 # running: the rules whose read runs; fails: failed reads in a row; unread: marks in a row that no read took;
-# last: (the second, the count of items) of the last good read; quiet: (the rule's revision, its good reads since the
-# last quiet run), a count of one revision only, because an edit, a pause and a resume each end a series; faults:
+# last: (the second, the count of items) of the last good read; quiet: (revision, n, first_t0): the rule's revision,
+# the n quiet reads that wrote no row since the rule's last row, and the second of the first of them. A read of another
+# revision starts it again at 1 (an edit, a pause and a resume each end a series); read_good drops it at a new base and
+# after each decision of a run, and read_failed_run after each failed run; a hub restart loses it; faults:
 # reads in a row that a fault of the hub's own code ended with no decision, which count as times with no read;
 # manual: {rule: the run of its open Check now or Run task now}, which a rule has one of at most (check_now).
 READ = {"marks": {}, "running": set(), "fails": {}, "unread": {}, "last": {}, "quiet": {}, "faults": {}, "manual": {}}
@@ -1397,10 +1399,10 @@ def liveness(t0):
                 runtime_fact((agents().get(owner) or {}).get("runtime"), "account_refusals", ())
             new_attempt(t, SIGNED_IN, (f"{runtime} refused the account that you were signed in with, and you are "
                                        f"signed in again" if account else f"You were not signed in to {runtime}, and "
-                                       f"you are signed in again") + f". Continue {tref(tid)}: the turns of your last "
-                        f"session ended at " + ("that refusal" if account else "\"Not logged in\"") + " and did "
-                        "nothing. First check what was already done (rule 9): never repeat an outside action that "
-                        "already happened.")
+                                       f"you are signed in again") + f". Continue {tref(tid)}: your last session "
+                        f"stopped at " + ("that refusal" if account else "\"Not logged in\"") + ", at the start of a "
+                        "turn or part-way through one, so its last turn may have done some of its steps. First check "
+                        "what was already done (rule 9): never repeat an outside action that already happened.")
             kv_set(SIGN_IN_REFUSED + str(tid), None)
             log("hub", f"{tref(tid)} starts again in a new session on {owner}: its turns ended at the sign-in")
             continue

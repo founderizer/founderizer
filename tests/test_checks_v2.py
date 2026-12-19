@@ -952,6 +952,41 @@ class ReadRuns(Reads):
         self.assertEqual((last["state"], last["runs"] or 1, last["created"]), ("quiet", 1 + n, at))
         self.assertEqual(self.new_tasks(), [])
 
+    def test_a_check_now_ends_the_count_of_quiet_reads(self):
+        # T-7995: a Check now's quiet run is a row of its own that no later row folds into, so the quiet reads before
+        # it are no part of the quiet row after it
+        self.box.add(self.clock + 10 ** 6)
+        t = self.save(check={"read": "gmail_label", "args": {"hours": 1}}, schedule={"kind": "every", "minutes": 30})
+        self.minutes(t, 5)
+        with hub.LOCK:
+            run = hub.trigger_action(t["id"], t["revision"], "check_now", "owner", self.clock)[1]
+        self.minutes(t, 1)
+        done = hub.q1("SELECT state, check_now FROM trigger_runs WHERE id=?", (run["id"],))
+        self.assertEqual((done["state"], done["check_now"]), ("quiet", 1))
+        last, first, n = self.quiet_row_after(t, 2)
+        self.assertEqual((last["state"], last["runs"] or 1, last["created"]), ("quiet", n, first))
+        self.assertEqual(self.new_tasks(), [])
+
+    def test_a_waiting_decision_ends_the_count_of_quiet_reads(self):
+        # T-7995: a run that waits is decided again later outside the read (its held lines), so its waiting decision
+        # ends the quiet reads before it: they are no part of the quiet row after the wake-up
+        self.box.add(self.clock + 10 ** 6)
+        t = self.save(check={"read": "gmail_label", "args": {"hours": 1}}, schedule={"kind": "every", "minutes": 30})
+        self.minutes(t, 5)
+        limit = hub.ins("INSERT INTO agent_limits(agent,since,until,reset_known) VALUES('support',?,?,1)",
+                        (self.clock, self.clock + 600))           # it ends before the next due time
+        self.box.add(self.clock + 10 ** 6)                      # a new mail while the agent is at its limit
+        self.minutes(t, 1)
+        held = self.runs(t)[-1]
+        self.assertEqual(held["state"], "waiting")
+        self.assertEqual(held["retry_at"], self.clock - 1800 + 600)
+        hub.q("UPDATE agent_limits SET ended=? WHERE id=?", (held["retry_at"], limit))
+        # the limit is over: the held run wakes the agent first, and the read of that time is the first quiet one
+        woke = self.minutes(t, 1)
+        self.assertEqual(hub.q1("SELECT state FROM trigger_runs WHERE id=?", (held["id"],))["state"], "started")
+        last, first, n = self.quiet_row_after(t, 2)
+        self.assertEqual((last["state"], last["runs"] or 1, last["created"]), ("quiet", 1 + n, woke))
+        self.assertEqual(len(self.new_tasks()), 1)
 
     def test_the_base_row_keeps_its_reason_when_quiet_runs_fold_into_it(self):
         # T-7884: a quiet run that folds into the base row keeps the base's reason, so the row still says why what was
