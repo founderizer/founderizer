@@ -3107,11 +3107,16 @@ def t_report_up(agent, a):
                                        t0, json.dumps(marked))).lastrowid
             DB.execute("UPDATE reports SET event_id=? WHERE id=?", (event, rid))
         DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)", (t0, agent, f"reported {upref(rid)} up to {to}"))
-        answer = (f"{upref(rid)} is on {to}'s list of proposals, which it takes to the owner once a week. "
-                  f"{tref(tid)} is untouched: go on with it." if proposal and not head else
-                  f"{upref(rid)} is with {to}. {tref(tid)} is untouched: go on with it." if not head else
-                  f"{upref(rid)} says the same as {upref(head['id'])}, which {to} has not decided yet, so it is one "
-                  f"line for {to} and your own answer comes back to you. {tref(tid)} is untouched: go on with it.")
+        if proposal and not head:
+            answer = f"{upref(rid)} is on {to}'s list of proposals, which it takes to the owner once a week."
+        elif not head:
+            answer = f"{upref(rid)} is with {to}."
+        elif harness:
+            answer = f"{upref(rid)} joined {upref(head['id'])} for {to}."
+        else:
+            answer = (f"{upref(rid)} says the same as {upref(head['id'])}, which {to} has not decided yet, so it is one "
+                      f"line for {to} and your own answer comes back to you.")
+        answer += f" {tref(tid)} is untouched: go on with it."
         if lowered:
             answer += f" You asked for now: {lowered}"
         if kind == "lesson_for_others":
@@ -4639,11 +4644,20 @@ def resume_lines(t0):
                    + (f"; and {len(asks) - RESUME_ROWS} more" if len(asks) > RESUME_ROWS else "") + ". answer.")
     reports = managers_reports()
     if reports:
-        harness = any(r["kind"] == "harness" for r in reports[:RESUME_ROWS])
-        title = "Open reports" if harness else "Reports waiting for your decision"
-        out.append(f"{title} ({len(reports)}):")
-        out += [report_line(r) for r in reports[:RESUME_ROWS]]
-        out.append("  decide_report is optional for harness reports." if harness else "  decide_report.")
+        shown = reports[:RESUME_ROWS]
+        if any(r["kind"] == "harness" for r in shown):
+            out.append(f"Open reports ({len(reports)}):")
+            for r in shown:
+                line = report_line(r)
+                if r["kind"] == "harness":
+                    line += " [hub] decide_report is optional for harness reports."
+                elif r["kind"] not in ("lesson_for_others", "proposal"):
+                    line += " [hub] decide_report is required."
+                out.append(line)
+        else:
+            out.append(f"Reports waiting for your decision ({len(reports)}):")
+            out += [report_line(r) for r in shown]
+            out.append("  decide_report.")
     # a join item (Teams design 4, S9) is the hub's own, and the owner's alone: the manager has nothing to do with it
     needs = [r for r in q("SELECT * FROM needs WHERE answer IS NULL AND kind IS NOT ? ORDER BY id", (JOIN_KIND,))
              if not need_marked(r)]     # B5's way up: its card is its answer session's, and its title the asker's

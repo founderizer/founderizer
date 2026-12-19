@@ -111,6 +111,8 @@ class Reporting(Base):
             self.assertFalse(err, answer)
         self.assertEqual([(r["id"], r["repeats"]) for r in hub.managers_reports()], [(1, 1), (2, 0)])
         self.assertEqual(hub.q1("SELECT collapsed_into FROM reports WHERE id=3")["collapsed_into"], 1)
+        self.assertIn("UP-3 joined UP-1 for manager.", answer)
+        self.assertNotIn("answer", answer)
 
     def test_harness_text_stays_in_reports_even_on_replay_and_out_of_diagnostics_and_error_reports(self):
         marker = "private-harness-731"
@@ -209,6 +211,7 @@ class Reporting(Base):
         text, err = self.report("studio", task=other, text=FOUND.upper())       # the same words, loudly
         self.assertFalse(err, text)
         self.assertIn("says the same as UP-1", text)
+        self.assertIn("your own answer comes back to you", text)
         self.assertEqual(len(hub.open_reports("manager")), 1)                   # one line for the manager
         self.assertEqual(hub.q1("SELECT repeats FROM reports WHERE id=1")["repeats"], 2)
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM reports")["n"], 3)      # and three rows
@@ -372,6 +375,9 @@ class Sweep(Base):
         brief = hub.manager_resume_text()
         self.assertIn("UP-1 [harness] from vps", brief)
         self.assertIn("optional for harness reports", brief)
+        self.assertNotIn("Reports waiting for your decision", brief)
+        self.assertNotIn("decide_report is required", brief)
+        self.assertNotIn("  decide_report.", brief.splitlines())
         self.read()
         self.read()
         self.assertEqual(self.chases(), [])
@@ -590,6 +596,18 @@ class Circles(Base):
 
 
 class Resume(Base):
+    def test_only_the_harness_row_in_a_mixed_list_has_an_optional_decision(self):
+        self.assertFalse(self.report()[1])
+        self.assertFalse(self.report(kind="harness", text="The tool timed out.")[1])
+        lines = hub.manager_resume_text().splitlines()
+        normal, = [line for line in lines if "UP-1 [outside_task]" in line]
+        harness, = [line for line in lines if "UP-2 [harness]" in line]
+        self.assertIn("decide_report is required", normal)
+        self.assertNotIn("optional", normal)
+        self.assertIn("decide_report is optional", harness)
+        self.assertNotIn("required", harness)
+        self.assertNotIn("  decide_report.", lines)
+
     def test_the_brief_says_where_each_thing_stood_and_is_shorter_than_see_team(self):
         goal = hub.ins("INSERT INTO goals(title,text,state,revision,limits,created,updated,request_id,next_step) "
                        "VALUES('Open the shop','Sell the first thing.','active',1,'{}',?,?,?,'Price the first ten')",
