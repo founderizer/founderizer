@@ -2918,6 +2918,39 @@ class WaLinkBuild(unittest.TestCase):
             self.assertEqual(f.read().strip(), new_source)
         self.assertGreaterEqual(tuple(int(n) for n in channels.GO_VERSION.split(".")), (1, 27, 5))
 
+    def test_the_x_net_move_alone_rebuilds_a_wa_link_of_x_net_0_59_0(self):
+        """golang.org/x/net v0.59.0 has advisories that wa-link reaches (GO-2026-6603, 6610, 6611, 6612 and 6617,
+        fixed in v0.60.0; GO-2026-7051, fixed in v0.64.0) and one that it imports (GO-2026-7052, fixed in v0.64.0).
+        The release's wa-link requires v0.64.0 or later, and an install whose wa-link was built from the same source
+        with x/net v0.59.0 in go.mod and go.sum builds it again, because both files are part of its source digest."""
+        old = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, old)
+        for name in os.listdir(channels.WA_SOURCE):
+            if name in ("go.mod", "go.sum") or name.endswith(".go"):
+                for folder in (self.source, old):
+                    shutil.copy(os.path.join(channels.WA_SOURCE, name), folder)
+        with open(os.path.join(old, "go.mod")) as f:
+            mod = f.read()
+        found = re.findall(r"^\s*golang\.org/x/net v(\d+)\.(\d+)\.(\d+)\b", mod, re.M)
+        self.assertEqual(len(found), 1, "go.mod requires golang.org/x/net once")
+        self.assertGreaterEqual(tuple(int(n) for n in found[0]), (0, 64, 0))
+        with open(os.path.join(old, "go.sum")) as f:
+            kept = "".join(line for line in f if not line.startswith("golang.org/x/net "))
+        write_files(old, {
+            "go.mod": re.sub(r"^(\s*golang\.org/x/net) v\S+", r"\1 v0.59.0", mod, flags=re.M),
+            "go.sum": kept + "golang.org/x/net v0.59.0 h1:5zfYln+w5XCxwrnMMJPufRgNoXEaGxl0wo5GqPXyues=\n"
+                             "golang.org/x/net v0.59.0/go.mod h1:2DA/G1UfVbCpQPeWTmMPGY7Cs2PkBkwu743bVX5PIVg=\n"})
+        new_source, old_source = channels.wa_link_source(self.source), channels.wa_link_source(old)
+        self.assertNotEqual(new_source, old_source, "go.mod and go.sum are part of wa-link's source digest")
+        os.makedirs(os.path.dirname(self.program))
+        write_files(os.path.dirname(self.program), {"wa-link": "#!/bin/sh\nexit 1\n", "wa-link.source": old_source})
+        os.chmod(self.program, 0o755)
+        self.assertEqual(self.program_for(), self.program)
+        self.assertEqual(self.urls, [f"https://go.dev/dl/go{channels.GO_VERSION}.{channels.go_platform()}.tar.gz"],
+                         "the wa-link of x/net v0.59.0 is built again")
+        with open(self.program + ".source") as f:
+            self.assertEqual(f.read().strip(), new_source)
+
 
 class WaLinkBuildWithoutFilter(WaLinkBuild):
     """The same build where tarfile has no data filter, as on Debian 12 (Python 3.11.2): go_members holds Go's archive

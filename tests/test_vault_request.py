@@ -573,6 +573,7 @@ class BrokerRequests(VaultBroker):
         path, other, program = self.dir / "vault.json", {"worker_uid": os.getuid() + 1}, self.dir / "open" / "curl"
         own = dict(self.conf)                   # the fleet's own store, as every broker has
         rown = dict(own, curl=self.rconf["curl"])
+        path.touch(0o644)                       # load_config refuses a file that the group can write (a umask of 0002)
         for good in (dict(own, **other), dict(rown, **other)):
             path.write_text(json.dumps(good))
             self.assertEqual(vault.load_config(str(path)), good)
