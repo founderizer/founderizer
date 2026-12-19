@@ -1773,6 +1773,12 @@ def phone_chat(agent, query, app=None):
     if agent not in agents():
         return 404, refusal_words.answer("no_such_agent"), None
     try:
+        form = chat_read_form(query)        # SPEC-V34 B3.5: None for mode 1, the read of before
+        if form is not None and form["paged"]:
+            return 200, chat_read(agent, form, generation, app), {"Cache-Control": "no-store"}
+    except Refusal as e:
+        return e.status, refusal_body(e), None
+    try:
         since = float(query.get("since") or 0)
         if not math.isfinite(since):        # 1e400 or nan: the page's cursor would be Infinity or NaN, not JSON
             raise ValueError(since)
@@ -1780,8 +1786,267 @@ def phone_chat(agent, query, app=None):
         return 400, {"error": "since must be the cursor of the page before"}, None
     with LOCK:
         items = mobile_chat(agent, since, pages_for(app))      # the word under the same LOCK as the rows
-    return 200, scrub({"db": generation, "agent": agent, "items": items,
-                       "cursor": items[-1]["ts"] if items else since}), {"Cache-Control": "no-store"}
+    answer = owner_b_scrub({"db": generation, "agent": agent, "items": items,
+                            "cursor": items[-1]["ts"] if items else since}, form)
+    return 200, answer if form is None else owner_clean_only(answer, form), {"Cache-Control": "no-store"}
+
+
+# GET /ui/mobile/chat/<agent> in three modes that never mix (SPEC-V34 B3.5). Mode 1, the read of before (no
+# clean_hidden=1, no mcp_pack=2, none of CHAT_READ), for the phones and a connected app's read_chat, which sends since=0:
+# {db, agent, items, cursor}, byte for byte. Mode 2, clean_hidden=1 alone: mode 1's page, whole, with step 2, `_mcp_meta`
+# and applied ["clean_hidden"]. Mode 3, mcp_pack=2 or any of CHAT_READ: limit (1 to 100, 30) and one of since (0 or
+# more), before_cursor and after_cursor (opaque, [db, ts, kind_rank, id]: kind_rank 0 for a message, whose id is its
+# request_id, 1 for a report, whose id is a number), in the order (ts, kind_rank, id), so reports 9 and 10 of one moment
+# stay 9 before 10. A page back (no since, since=0 or before_cursor) has more_before and prev_cursor, a page forward
+# (since above 0 or after_cursor) more_after and next_cursor, so a forward page that packing cut loses no item of the
+# moment of its last one. `cursor` stays the time of its last item. item_id with item_kind, item_sha256, char_offset and
+# char_limit reads one item's text in slices, bound to its digest: 409 message_changed when it is no longer that text.
+CHAT_READ = ("limit", "before_cursor", "after_cursor", "item_id")
+CHAT_SLICE = ("item_kind", "item_sha256", "char_offset", "char_limit")
+CHAT_ITEM_KINDS = ("message", "report")          # by kind_rank
+
+
+def chat_read_form(query):
+    """The mode of GET /ui/mobile/chat/<agent> that the call asks for (SPEC-V34 B3.5): None for mode 1, a form of
+    clean_hidden=1 alone for mode 2, else mode 3's form, checked: a Refusal 400."""
+    form = owner_b_form(query, CHAT_READ, "the owner's chat")
+    if [key for key in CHAT_SLICE if key in query] and "item_id" not in query:
+        raise Refusal(400, "item_kind, item_sha256, char_offset and char_limit go with item_id")
+    if form is None or not form["paged"]:
+        return form
+    if "item_id" in query:
+        if [key for key in ("since", "before_cursor", "after_cursor", "limit") if key in query]:
+            raise Refusal(400, "item_id reads one item: give it with item_kind, item_sha256, char_offset and "
+                               "char_limit alone")
+        kind = query.get("item_kind")
+        if kind not in CHAT_ITEM_KINDS:
+            raise Refusal(400, "item_kind must be message or report")
+        if not query.get("db"):
+            raise Refusal(400, "a slice of an item needs db, the generation of the page that gave it")
+        item = owner_read_number(query, "item_id", 1, OWNER_READ_MAX) if kind == "report" else \
+            owner_b_text(query, "item_id", 128)
+        form.update(item=(kind, item), digest=owner_b_digest(query, "item_sha256"), chars=owner_b_chars(query))
+        return form
+    given = [key for key in ("since", "before_cursor", "after_cursor") if key in query]
+    if len(given) > 1:
+        raise Refusal(400, "give one of since, before_cursor and after_cursor")
+    try:
+        since = float(query.get("since") or 0)
+    except ValueError:
+        since = -1.0
+    if not math.isfinite(since) or since < 0:
+        raise Refusal(400, "since must be the cursor of the page before: a time of 0 or more")
+    token = None
+    for key in ("before_cursor", "after_cursor"):
+        if key in query:
+            db, ts, rank, item = owner_token_read(query, key, 4)
+            if owner_token_time(ts) is None or type(rank) is not int or rank not in (0, 1) or not (
+                    isinstance(item, str) and 0 < len(item) <= 128 if rank == 0 else owner_token_number(item)):
+                raise Refusal(400, f"{key} is not a cursor that this hub gave")
+            token = (key, db, (ts, rank, item))
+    form.update(item=None, since=since, token=token, limit=owner_b_limit(query, 100, MOBILE_CHAT))
+    return form
+
+
+def chat_key(item):
+    """The order of mode 3 (SPEC-V34 B3.5): (ts, kind_rank, id)."""
+    return item["ts"], CHAT_ITEM_KINDS.index(item["kind"]), item["id"]
+
+
+def chat_read(agent, form, generation, app):
+    """GET /ui/mobile/chat/<agent> in mode 3 (chat_read_form): its answer, or a Refusal (409 hub_changed for a cursor
+    of another generation, 404 and 409 message_changed for a slice)."""
+    if form["item"] is not None:
+        return chat_item_slice(agent, form, generation)
+    token = form["token"]
+    if token is not None and token[1] != generation:
+        raise Refusal(409, code="hub_changed")
+    forward = form["since"] > 0 or token is not None and token[0] == "after_cursor"
+    # a page forward reads the rows of its cursor's moment on (created > a time just below it), a page back all
+    bound = form["since"] if form["since"] > 0 else math.nextafter(token[2][0], -math.inf) if forward else 0
+    with LOCK:
+        items = mobile_chat(agent, bound, pages_for(app), whole=True)
+    items.sort(key=chat_key)
+    if token is not None:
+        items = [i for i in items if (chat_key(i) > token[2] if forward else chat_key(i) < token[2])]
+    eligible = items[:form["limit"]] if forward else items[-form["limit"]:]
+    whole = owner_b_scrub(eligible, form)   # step 1, on the whole items: their digests are of these texts
+    shown = OwnerShown(form["clean"], form["where"])
+    rows, forks = [], []
+    for item in whole:
+        mine = shown.fork()
+        rows.append(mine.walk(item))
+        forks.append(mine)
+    texts = {(item["kind"], item["id"]): item.get("text") for item in whole}
+    order = rows if forward else rows[::-1]         # a page back keeps its newest items
+    since = token[2][0] if token is not None else form["since"]
+
+    def answer(kept):
+        page = kept if forward else kept[::-1]
+        total = shown.fork()
+        for mine in (forks[:len(kept)] if forward else forks[len(forks) - len(kept):]):
+            total.add(mine)
+        more = len(kept) < len(items)
+        out = {"db": generation, "agent": agent, "items": page, "cursor": page[-1]["ts"] if page else since}
+        end = (page[-1] if forward else page[0]) if page else None
+        mark = owner_token([generation, end["ts"], CHAT_ITEM_KINDS.index(end["kind"]), end["id"]]) if more and end \
+            else None
+        out.update({"more_after": more, "next_cursor": mark} if forward else {"more_before": more, "prev_cursor": mark})
+        out["applied"] = form["applied"]
+        if form["clean"]:
+            out["_mcp_meta"] = total.meta(form.get("masked"))
+        return out
+
+    def fit(item, room, first):
+        if mcp_double_bytes(item) - 2 <= min(OWNER_PACK_ITEM_MOST, room) or not isinstance(item.get("text"), str):
+            return item
+        text = texts[(item["kind"], item["id"])]
+        cut = owner_preview(item, "text", min(OWNER_PACK_ITEM_MOST, room),
+                            {"text_chars": len(text), "item_sha256": reason_digest(text), "text_truncated": True})
+        return cut if first or mcp_double_bytes(cut) - 2 <= room else None
+    return answer(owner_pack(order, answer, fit) if form["packed"] else order)
+
+
+def chat_item_slice(agent, form, generation):
+    """item_id of GET /ui/mobile/chat/<agent> (SPEC-V34 B3.5): characters of one message's or report's text after
+    scrub(), from char_offset, up to char_limit (packed only with mcp_pack=2) (at least one while any is left), bound
+    to item_sha256: 409 message_changed when the text is no longer the one that the digest names, 404 for no such item
+    of this chat."""
+    kind, item = form["item"]
+    with LOCK:
+        row = read_row("SELECT u.text FROM ui_requests u JOIN events e ON e.id=u.event_id WHERE u.request_id=? AND "
+                       "u.recipient=?", (item, agent)) if kind == "message" else \
+            read_row("SELECT text FROM owner_reports WHERE id=? AND agent=?", (item, agent))
+    if row is None:
+        raise Refusal(404, "no such item in this chat")
+    whole = scrub(row["text"] or "")
+    if reason_digest(whole) != form["digest"]:
+        raise Refusal(409, code="message_changed")
+    offset, limit = form["chars"]
+
+    def answer(start, n):
+        shown = OwnerShown(form["clean"], form["where"])
+        out = dict({"db": generation, "agent": agent, "item_id": item, "item_kind": kind, "item_sha256": form["digest"]},
+                   **owner_slice_fields(whole, start, n, offset, shown), applied=form["applied"])
+        if form["clean"]:
+            out["_mcp_meta"] = shown.meta(whole != (row["text"] or ""))
+        return out
+    return owner_slice(whole, offset, limit, answer, form["packed"])
+
+
+# GET /ui/tasks/<id>/events (SPEC-V34 B3.4). Without clean_hidden=1, mcp_pack=2 and the words of EVENTS_READ, the read of
+# before: after (0 to OWNER_READ_MAX, checked before SQLite) and limit (1 to 500, 200). tail=1, in place of after, gives
+# the newest records (limit 1 to 100, 20), oldest first, with first_id, last_id and more_before. Both stay whole without
+# mcp_pack=2; with it, both are packed after the public form of each record (thread_event_public) and scrub(), and a
+# record above OWNER_PACK_ITEM_MOST bytes, or above what the page has left, is its public head with event_truncated,
+# payload_chars and payload_sha256: the characters and digest of the whole record as canonical JSON (duty_json), which
+# event_id with payload_sha256, char_offset and char_limit reads in slices (409 event_changed for another record).
+EVENTS_READ = ("tail", "event_id", "payload_sha256", "char_offset", "char_limit")
+EVENTS_HEAD = ("id", "attempt", "session", "seq", "ts", "type")
+
+
+def thread_event_public(r):
+    """A thread_events row as GET /ui/tasks/<id>/events gives it, before scrub(): its record, its place, and a read of
+    a page as page_read_record shows it."""
+    event = dict(json.loads(r["data"]), id=r["id"], attempt=r["attempt"], session=r["session"], seq=r["seq"],
+                 ts=r["ts"], type=r["type"])
+    return page_read_record(event) if event["type"] == "tool_call" else event
+
+
+def events_read_form(query):
+    """The Release B form of GET /ui/tasks/<id>/events that the call asks for (owner_b_form; after and limit are words
+    of before), checked: a Refusal 400."""
+    form = owner_b_form(query, EVENTS_READ, "a task's thread record")
+    if [key for key in ("payload_sha256", "char_offset", "char_limit") if key in query] and "event_id" not in query:
+        raise Refusal(400, "payload_sha256, char_offset and char_limit go with event_id")
+    if form is None:
+        return None
+    if "event_id" in query:
+        if [key for key in ("after", "limit", "tail") if key in query]:
+            raise Refusal(400, "event_id reads one record: give it with payload_sha256, char_offset and char_limit "
+                               "alone")
+        form.update(event=owner_read_number(query, "event_id", 1, OWNER_READ_MAX),
+                    digest=owner_b_digest(query, "payload_sha256"), chars=owner_b_chars(query))
+        return form
+    tail = owner_read_flag(query, "tail")
+    if tail and "after" in query:
+        raise Refusal(400, "tail=1 reads the newest records: give it without after")
+    form.update(event=None, tail=tail, after=0 if tail or "after" not in query else
+                owner_read_number(query, "after", 0, OWNER_READ_MAX),
+                limit=owner_b_limit(query, 100, 20) if tail else owner_b_limit(query, 500, 200))
+    return form
+
+
+def events_read(task_id, form, generation):
+    """GET /ui/tasks/<id>/events in its Release B form (events_read_form) for a task that is there: its answer, or a
+    Refusal (404 and 409 event_changed for a slice)."""
+    if form["event"] is not None:
+        return event_slice(task_id, form, generation)
+    tail, after, limit = form["tail"], form["after"], form["limit"]
+    if tail:
+        rows = q("SELECT * FROM thread_events WHERE task=? ORDER BY id DESC LIMIT ?", (task_id, limit + 1))
+    else:
+        rows = q("SELECT * FROM thread_events WHERE task=? AND id>? ORDER BY id LIMIT ?", (task_id, after, limit + 1))
+    let_go = raw_gone(task_id)
+    whole = owner_b_scrub([thread_event_public(r) for r in rows[:limit]], form)       # step 1, on the whole records
+    shown = OwnerShown(form["clean"], form["where"])
+    events, forks = [], []
+    for event in whole:
+        mine = shown.fork()
+        events.append(mine.walk(event))
+        forks.append(mine)
+    texts = {event["id"]: duty_json(event) for event in whole}
+
+    def answer(kept):
+        page = kept[::-1] if tail else kept
+        total = shown.fork()
+        for mine in forks[:len(kept)]:
+            total.add(mine)
+        out = {"db": generation, "task": task_id, "events": page}
+        if tail:
+            out.update(first_id=page[0]["id"] if page else None, last_id=page[-1]["id"] if page else None,
+                       more_before=len(kept) < len(rows))
+        else:
+            out.update(next=page[-1]["id"] if page else after, more=len(kept) < len(rows))
+        if let_go:
+            out["let_go"] = True
+        out["applied"] = form["applied"]
+        if form["clean"]:
+            out["_mcp_meta"] = total.meta(form.get("masked"))
+        return out
+
+    def fit(event, room, first):
+        if mcp_double_bytes(event) - 2 <= min(OWNER_PACK_ITEM_MOST, room):
+            return event
+        text = texts[event["id"]]
+        cut = dict({key: event.get(key) for key in EVENTS_HEAD}, event_truncated=True, payload_chars=len(text),
+                   payload_sha256=reason_digest(text))
+        return cut if first or mcp_double_bytes(cut) - 2 <= room else None
+    return answer(owner_pack(events, answer, fit) if form["packed"] else events)
+
+
+def event_slice(task_id, form, generation):
+    """event_id of GET /ui/tasks/<id>/events (SPEC-V34 B3.4): characters of one record of this task as canonical JSON
+    (duty_json of its public form after scrub()), from char_offset, up to char_limit (packed only with mcp_pack=2) (at
+    least one while any is left), bound to payload_sha256: 409 event_changed for a record that is no longer that one,
+    404 for no such record of the task."""
+    r = q1("SELECT * FROM thread_events WHERE task=? AND id=?", (task_id, form["event"]))
+    if r is None:
+        raise Refusal(404, "no such record of this task")
+    public = thread_event_public(r)
+    whole = duty_json(scrub(public))
+    if reason_digest(whole) != form["digest"]:
+        raise Refusal(409, code="event_changed")
+    offset, limit = form["chars"]
+
+    def answer(start, n):
+        shown = OwnerShown(form["clean"], form["where"])
+        out = dict({"db": generation, "task": task_id, "event_id": form["event"], "payload_sha256": form["digest"]},
+                   **owner_slice_fields(whole, start, n, offset, shown), applied=form["applied"])
+        if form["clean"]:
+            out["_mcp_meta"] = shown.meta(whole != duty_json(public))
+        return out
+    return owner_slice(whole, offset, limit, answer, form["packed"])
 
 
 # Release A opt-in mobile reads. Keep the two original reads separate: a phone (and a connected app)
@@ -2806,6 +3071,7 @@ MANAGER_OPS = {
         "fleet_read page=chat_stop", "fleet_read page=command", "fleet_read page=ended_tasks",
         "fleet_read page=need", "fleet_read page=needs", "fleet_read page=task_detail",
         "fleet_read page=team_agent", "fleet_read page=team_lines",
+        "fleet_read page=tasks", "fleet_read page=knowledge_list",
         "fleet_read page=conversations", "fleet_read page=events", "fleet_read page=notes", "fleet_read page=lessons",
         "fleet_read page=chat_link", "fleet_read page=agent_messages", "fleet_read page=artifacts",
         "fleet_read page=knowledge", "fleet_read page=people", "fleet_read page=profile_orders",

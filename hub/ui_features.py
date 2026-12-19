@@ -254,6 +254,7 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                                     # for a reply that reads well aloud (UI-API.md 1.348)
                "owner_mcp_briefing",  # Release A Hub reads for briefing, commands, team, needs, tasks, duties,
                                       # triggers, goals and profiles, plus bounded write receipts
+               "owner_mcp_queries",   # Owner MCP 100x Release B filters, cursors and packed reads
                "chat_stop_tool",    # owner computer only, while each chat stop has a permanent identifier
                "chat_stop",         # the owner, 21 November 2026 ("Yes, add Stop (Recommended)": "While the agent
                                     # works on your message or your answer, Stop stands where Send stands. A press

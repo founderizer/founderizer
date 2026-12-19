@@ -61,6 +61,9 @@ OLD = {
     "masked_profile_protected": "This profile holds a registered login, so the hub masks it, and an AI session or a "
                                 "program cannot replace it. The owner changes it in the app.",
     "run_changed": "This run's reason changed. Read the trigger again before you get more of it.",
+    "event_changed": "This record of the task changed. Read the task's records again before you get more of it.",
+    "message_changed": "This message changed. Read the chat again before you get more of it.",
+    "history_changed": "This history record changed. Search the history again before you get more of it.",
     "signature_unchecked": "the hub could not check the signature of this yes now; answer it again",
     "server_silent": "{server} sent no reading in the last 10 minutes: check that it is on",
     "server_no_service": "{server} has no server service: it did not join with a join code",
@@ -381,6 +384,11 @@ SITES = {
     'ui_team': {'hub_changed': 1},
     'ui_trigger': {'hub_changed': 1},
     'trigger_reason_slice': {'run_changed': 1},       # SPEC-V34 3.A4.4
+    # SPEC-V34 Release B: a cursor of another generation, and a slice whose digest names an item that changed
+    'chat_read': {'hub_changed': 1}, 'chat_item_slice': {'message_changed': 1},       # B3.5
+    'event_slice': {'event_changed': 1},                                              # B3.4
+    'history_cursor_page': {'hub_changed': 1}, 'history_ref_page': {'hub_changed': 1},
+    'history_record_slice': {'history_changed': 1},                                   # B4.2
     'ui_triggers': {'hub_changed': 1},
     'ui_vault': {'hub_changed': 1},
     'ui_wait': {'hub_changed': 1},
@@ -645,7 +653,7 @@ class Places(unittest.TestCase):
                 for function, codes in sorted(SITES.items()) for code, count in sorted(codes.items())
                 if found.get(function, {}).get(code, 0) < count]
         self.assertEqual(lost, [])
-        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 252)
+        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 258)
 
     def test_the_english_of_a_sentence_of_the_table_is_written_nowhere_else_in_hub_py(self):
         """One code for each sentence: a place that writes the sentence by hand again has no code. A new place of one

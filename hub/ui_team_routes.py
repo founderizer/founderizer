@@ -4,7 +4,7 @@
 # door, profiles, resources, memory, duties and knowledge (UiTeamRoutes, a base of Handler).
 
 import contextlib, google, hashlib, hmac, ipaddress, json, lifecycle, mcp, re, refusal_words, releases, secrets, socket
-import struct
+import sqlite3, struct
 
 
 class UiTeamRoutes:
@@ -1880,12 +1880,18 @@ class UiTeamRoutes:
     def ui_resources(self, query):
         """GET /ui/resources (owner feature resource_grants): what a duty can need, as the owner already holds it. Each
         resource with the secrets it uses, the owner's standing for it (grantable up to a level, or kept) and the
-        agents that hold it now. No value and no token: a secret is its reference and its name."""
+        agents that hold it now. No value and no token: a secret is its reference and its name. The Release B form
+        (SPEC-V34 B3.1, resources_read_form) filters before any resource is built and pages the resources and the
+        accounts, each list alone; clean_hidden=1 alone keeps the answer of before and adds step 2 and `_mcp_meta`."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
+        try:
+            form = resources_read_form(query)
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
         kit_reads_ahead(["team.json"])         # git outside LOCK
         rev = kit_revision(fresh=True)          # before the moment, as GET /ui/team
         # a moment of the records: under LOCK this read held every writer for 20 seconds on the owner's hub, and the Mac
@@ -1895,10 +1901,16 @@ class UiTeamRoutes:
                 team, sha, _ = team_view(rev)
             except Refusal as e:
                 return self.json(e.status, refusal_body(e))
-            result = dict(resources_view(team), db=generation, revision=rev, sha256=sha)
-            result["github"] = {"unreached": github_unreached(r["what"] for r in result["resources"]
-                                                              if r["kind"] == "repo")}
-        return self.json(200, scrub(result), {"Cache-Control": "no-store"})
+            if form is not None and form["paged"]:
+                result, count = resources_read(team, form, generation, rev, sha)
+            else:
+                result = dict(resources_view(team), db=generation, revision=rev, sha256=sha)
+                result["github"] = {"unreached": github_unreached(r["what"] for r in result["resources"]
+                                                                  if r["kind"] == "repo")}
+        result = owner_b_scrub(result, form)
+        if form is not None:
+            result = resources_page(result, count, form) if form["paged"] else owner_clean_only(result, form)
+        return self.json(200, result, {"Cache-Control": "no-store"})
 
     def ui_resource(self):
         """POST /ui/resources (owner feature resource_grants): the standing of one resource. policy {"max", "to"} lets
@@ -2032,16 +2044,23 @@ class UiTeamRoutes:
     def ui_history(self, query):
         """GET /ui/history (owner feature history, AUTONOMY.md P6): one agent's history, or every agent's, searched by
         words, dates, person, task and kind, the best first; with ref, that record in full. The owner reads every
-        record, his own chats included. A read changes nothing he sees: the index it brings up to date is quiet."""
+        record, his own chats included. A read changes nothing he sees: the index it brings up to date is quiet. The
+        Release B form (SPEC-V34 B4.2, history_read_form): exclude_kind, the packed page and its cursor, ref pages
+        and refs, and the slices of a record."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
         try:
+            form = history_read_form(query)
+            if form is not None:
+                return self.json(200, history_read(query, form, generation), {"Cache-Control": "no-store"})
             result = history_view(query)
         except ToolError as e:
             return self.json(400, refusal_body(e))
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
         return self.json(200, scrub(dict(result, db=generation)), {"Cache-Control": "no-store"})
 
     def ui_costs(self, query):
@@ -2260,6 +2279,44 @@ class UiTeamRoutes:
                 raise Refusal(400, page)
             return save_profile(agent, body["base_sha256"], body["sections"])
         return self.ui_command(f"profiles/{agent}", read, act, unlocked=True)
+
+    def ui_knowledge_list(self, query):
+        """GET /ui/knowledge/list. An unread catalog must not return a cached list or a false empty page."""
+        if not self.ui_allowed():
+            return
+        try:
+            limit = owner_list_limit(query, {"prefix", "query", "after_path"}, 100, 200)
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
+        scopes = ("owner", "internal") if self.ui_device is None else ("owner",)
+        try:
+            catalog = knowledge_entries()
+            if isinstance(catalog, UnreadCatalog):
+                return self.json(503, refusal_words.answer("knowledge_unread"))
+            with LOCK:
+                updated = dict(DB.execute("SELECT path, updated_at FROM owner_knowledge"))
+        except sqlite3.Error:
+            return self.json(503, refusal_words.answer("knowledge_unread"))
+        prefix, term = query.get("prefix", ""), query.get("query", "").casefold()
+        totals, rows = {"owner": 0, "internal": 0}, []
+        with logins_held(secret_key()):
+            for entry in catalog:
+                scope = entry["scope"]
+                if scope not in scopes:
+                    continue
+                stamp = updated.get(entry["path"]) if scope == "owner" else None
+                row = dict(knowledge_public(entry), updated_at=stamp)
+                item, shown = owner_list_item(row, query, "a knowledge file")
+                path = item["path"]
+                if not path.startswith(prefix) or (term not in path.casefold() and term not in item["title"].casefold()):
+                    continue
+                totals[scope] += 1
+                if "after_path" not in query or path > query["after_path"]:
+                    rows.append((scope, item, shown))
+        rows.sort(key=lambda r: (r[1]["path"], r[0]))
+        page = owner_list_page(query, limit, rows, "next_after_path", "path", owner=[], internal=[],
+                               total_owner=totals["owner"], total_internal=totals["internal"])
+        return self.json(200, page, {"Cache-Control": "no-store"})
 
     def ui_knowledge(self, query):
         """One knowledge file with its text (owner feature owner_knowledge): /ui/state lists the files without their

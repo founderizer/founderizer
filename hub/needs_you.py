@@ -3491,10 +3491,11 @@ def mobile_tagged(answer):
     return dict({k: v for k, v in answer.items() if k not in ("time", "token", "seq")}, agents=agents)
 
 
-def mobile_chat(agent, since, pages=False):
+def mobile_chat(agent, since, pages=False, whole=False):
     """One agent's conversation for the phone: the owner's messages and the agent's reports in one list, oldest
     first. Without a cursor it gives the last page; with one, the page after it. pages: pages_for of the app that reads
-    it: the artifacts linked to each report only then."""
+    it: the artifacts linked to each report only then. whole: every item after `since`, for the pages of mode 3
+    (chat_read, SPEC-V34 B3.5)."""
     said = q("SELECT u.*, e.read_at FROM ui_requests u JOIN events e ON e.id=u.event_id "
              "WHERE u.recipient=? AND u.created>? ORDER BY u.created", (agent, since))
     files = {}                              # owner feature attachments: the files that each message carries
@@ -3525,6 +3526,8 @@ def mobile_chat(agent, since, pages=False):
                    **({"pages": linked_pages[r["id"]]} if linked_pages.get(r["id"]) else {}))
               for r in reports]
     items.sort(key=lambda i: i["ts"])
+    if whole:
+        return items
     return items[:MOBILE_CHAT] if since else items[-MOBILE_CHAT:]
 
 

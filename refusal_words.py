@@ -77,6 +77,11 @@ WORDS = {
                                 "program cannot replace it. The owner changes it in the app.",
     # a slice of a trigger run's reason whose reason_sha256 names a reason that is no longer the run's (SPEC-V34 3.A4.4)
     "run_changed": "This run's reason changed. Read the trigger again before you get more of it.",
+    # a slice of one item of a Release B read whose digest names an item that is no longer there as it was (SPEC-V34
+    # B3.4, B3.5, B4.2): a task's thread record, a message or report of the owner's chat, a record of the history
+    "event_changed": "This record of the task changed. Read the task's records again before you get more of it.",
+    "message_changed": "This message changed. Read the chat again before you get more of it.",
+    "history_changed": "This history record changed. Search the history again before you get more of it.",
     "signature_unchecked": "the hub could not check the signature of this yes now; answer it again",
     # a server and its service
     "server_silent": "{server} sent no reading in the last 10 minutes: check that it is on",

@@ -1694,6 +1694,58 @@ def outcome_text(task_id, closed=False, notes_of=None, notes=True):
                      for o in q("SELECT * FROM outcomes WHERE task=? ORDER BY id", (task_id,)))
 
 
+def hold_resume_status(task_id, *, via=None, rows=None):
+    """The checks of resume_plan without a session, event or write. A direct read masks the result here.
+    The two callers with task and hold rows already in hand need the decision before masking. The list
+    masks the complete row, and resume_plan uses the original reason and mode for the command.
+    Unknown outcomes block a normal resume. A check is still possible when the owner has the findings."""
+    if rows is None:
+        with LOCK:
+            task = read_row("SELECT state, goal_id FROM tasks WHERE id=?", (task_id,))
+            status = hold_resume_status(task_id, via=via, rows=(task, active_hold(task_id)))
+        return scrub(status)
+    t, h = rows
+
+    def decision(action, reason=None, scope="task", target=task_id, mode=None):
+        return dict(scope=scope, can_resume=mode is not None, mode_required=mode, permitted_action=action,
+                    target_id=target, blocking_reason=reason)
+
+    if not t:
+        return decision("none", f"There is no task {tref(task_id)}.", target=None)
+    if t["state"] in TERMINAL or not h:
+        return decision("none", f"{tref(task_id)} is not paused or stopped.", target=None)
+    if h["state"] != "stopped":
+        return decision("resend_stop", f"{tref(task_id)} is not confirmed as stopped: its hold is "
+                        f"{h['state'].replace('_', ' ')}. Send Pause or Stop again, and resume after the stop is confirmed.")
+    if via != "goal":
+        g = read_row("SELECT id, state, paused_by FROM goals WHERE id=?", (t["goal_id"],)) if t["goal_id"] else None
+        if g and g["state"] != "active":
+            if g["paused_by"] == "budget":
+                action, advice = "raise_goal_budget", "The task resumes when the owner raises the goal's limit."
+            elif g["state"] == "paused":
+                action, advice = "resume_goal", "Resume the goal, not the task."
+            else:
+                action, advice = "reopen_goal", "Reopen the goal to work on it again."
+            state = f"paused by the {g['paused_by']}" if g["state"] == "paused" else g["state"]
+            return decision(action, f"{tref(task_id)} belongs to G-{g['id']}, which is {state}. {advice}", "goal", g["id"])
+        goal = read_row("SELECT goal FROM goal_holds WHERE hold=?", (h["id"],))
+        if goal:
+            return decision("resume_goal", f"{tref(task_id)} is held by its goal. Resume the goal, not the task.",
+                            "goal", goal["goal"])
+    if via != "parent":
+        parent = read_row("SELECT parent FROM parent_holds WHERE hold=?", (h["id"],))
+        if parent:
+            return decision("resume_parent", f"{tref(task_id)} is held with its parent task. Resume the parent.",
+                            "parent", parent["parent"])
+    unknown = read_rows("SELECT id, title, checker FROM outcomes WHERE task=? AND state='unknown' ORDER BY id", (task_id,))
+    if unknown:
+        action = "settle_outcomes" if all(o["checker"] == "owner" for o in unknown) else "resume_check"
+        reason = "First settle the unknown outcomes: " + "; ".join(f"O-{o['id']} {o['title']}" for o in unknown)
+        return decision(action, reason + ". Confirm each one as done or not done, or resume with an agent check.",
+                        mode="check")
+    return decision("resume", mode="normal")
+
+
 def resume_plan(task_id, mode, by, via=None, note="", why=""):
     """Every check of a resume, and what it will write: {task, hold, by, mode, how, attempt, events}. It writes
     nothing. Unknown outcomes need a recorded check first, or an agent check (mode "check"). Only a confirmed stop is
@@ -1701,30 +1753,11 @@ def resume_plan(task_id, mode, by, via=None, note="", why=""):
     resume, which pass via="goal" or via="parent". note: more words for the session. why: more words for the
     requester, who hears of a resume that is not its own."""
     t = q1("SELECT * FROM tasks WHERE id=?", (task_id,))
-    if not t:
-        raise ToolError(f"There is no task {tref(task_id)}.")
     h = active_hold(task_id)
-    if t["state"] in TERMINAL or not h:
-        raise ToolError(f"{tref(task_id)} is not paused or stopped.")
-    if h["state"] != "stopped":
-        raise ToolError(f"{tref(task_id)} is not confirmed as stopped: its hold is {h['state'].replace('_', ' ')}. "
-                        f"Send Pause or Stop again, and resume after the stop is confirmed.")
-    if via != "goal":
-        g = q1("SELECT id, state, paused_by FROM goals WHERE id=?", (t["goal_id"],)) if t["goal_id"] else None
-        if g and g["state"] != "active":
-            raise ToolError(f"{tref(task_id)} belongs to G-{g['id']}, which is " +
-                            (f"paused by the {g['paused_by']}. " if g["state"] == "paused" else f"{g['state']}. ") +
-                            ("The task resumes when the owner raises the goal's limit." if g["paused_by"] == "budget"
-                             else "Resume the goal, not the task." if g["state"] == "paused"
-                             else "Reopen the goal to work on it again."))
-        if q1("SELECT 1 FROM goal_holds WHERE hold=?", (h["id"],)):
-            raise ToolError(f"{tref(task_id)} is held by its goal. Resume the goal, not the task.")
-    if via != "parent" and q1("SELECT 1 FROM parent_holds WHERE hold=?", (h["id"],)):
-        raise ToolError(f"{tref(task_id)} is held with its parent task. Resume the parent.")
-    unknown = q("SELECT * FROM outcomes WHERE task=? AND state='unknown' ORDER BY id", (task_id,))
-    if unknown and mode != "check":
-        raise ToolError("First settle the unknown outcomes: " + "; ".join(f"O-{o['id']} {o['title']}" for o in unknown) +
-                        ". Confirm each one as done or not done, or resume with an agent check.")
+    status = hold_resume_status(task_id, via=via, rows=(t, h))
+    unknown = status["mode_required"] == "check"
+    if not status["can_resume"] or (unknown and mode != "check"):
+        raise ToolError(status["blocking_reason"])
     # R7b: a step reads its outcomes' titles and states, and no note (another session's evidence); it has no
     # resolve_outcome either, so its line checks, as a Shell-off session's does. told, the requester's, keeps them
     step = browser_step(task_id)
@@ -1732,7 +1765,7 @@ def resume_plan(task_id, mode, by, via=None, note="", why=""):
     checked = outcome_text(task_id, notes=not step, notes_of=t["owner"] if apart_task_person(task_id) is not None
                            else None)
     if unknown and (shell_off(t["owner"]) or step):     # no resolve_outcome in its sessions: its line checks
-        finds = "the owner settles each one in the app" if all(o["checker"] == "owner" for o in unknown) else \
+        finds = "the owner settles each one in the app" if status["permitted_action"] == "settle_outcomes" else \
             "your line finds out"
         text = (f"{tref(task_id)} is resumed by {holder(by)}. It is not known yet whether these actions took effect: "
                 f"{checked}. Do not repeat any of them: {finds}, and this task takes a completed result after that. "

@@ -2847,11 +2847,12 @@ def history_damaged(e):
 
 
 def history_query(agent, phrases, since, until, people, task, kinds, owner_chats, limit, scope=OWNER_VIEW,
-                  apart=None, w1=None):
+                  apart=None, w1=None, exclude=None):
     """The history rows that match, best first, or the newest first when there are no words; at most limit + 1, so
     the caller knows whether there are more. agent None is every agent's (the owner's search). scope: the session's
     list (session_scope), or OWNER_VIEW for a read of the owner's. apart: history_reader's reader, or None. w1:
-    w1_history_reader's reader of a session, or None for the owner's read."""
+    w1_history_reader's reader of a session, or None for the owner's read. exclude: kinds that no row has (the owner's
+    exclude_kind, SPEC-V34 B4.2), in the SQL, so before the ranking and the limit."""
     where, args = [], []
     for cond, cond_args in (history_scope_sql(agent, scope), history_label_sql(apart), w1_history_sql(w1),
                             history_marked_sql(scope, apart, w1)):
@@ -2869,6 +2870,9 @@ def history_query(agent, phrases, since, until, people, task, kinds, owner_chats
     if kinds:
         where.append(f"h.kind IN ({','.join('?' * len(kinds))})")
         args += kinds
+    if exclude:
+        where.append(f"h.kind NOT IN ({','.join('?' * len(exclude))})")
+        args += exclude
     if not owner_chats:
         where.append(HISTORY_NO_OWNER_CHAT)
     cond = " AND ".join(where) or "1=1"
@@ -2940,9 +2944,9 @@ def history_snippet(text, phrases, width=HISTORY_SNIPPET):
     return ("…" if start else "") + flat[start:start + width] + ("…" if start + width < len(flat) else "")
 
 
-def history_found(agent, a, owner_chats, limit, scope=OWNER_VIEW, apart=None, w1=None):
+def history_found(agent, a, owner_chats, limit, scope=OWNER_VIEW, apart=None, w1=None, exclude=None):
     """(the rows, the words, the filters in words, whether more matched) of one search's arguments, for an agent's
-    search or the owner's (agent None). scope, apart and w1: as history_query's."""
+    search or the owner's (agent None). scope, apart, w1 and exclude: as history_query's."""
     phrases = history_terms(a.get("query"))
     since = history_when(a["from"], "from") if a.get("from") not in (None, "") else None
     until = history_when(a["to"], "to", end=True) if a.get("to") not in (None, "") else None
@@ -2956,7 +2960,7 @@ def history_found(agent, a, owner_chats, limit, scope=OWNER_VIEW, apart=None, w1
     task = parse_task(a["task"]) if a.get("task") not in (None, "") else None
     kinds = history_kinds(a.get("kind"))
     rows = history_healed(lambda: history_query(agent, phrases, since, until, people, task, kinds, owner_chats, limit,
-                                                scope, apart, w1))
+                                                scope, apart, w1, exclude))
     said = [x for x in (f"from {a['from']}" if since is not None else "", f"to {a['to']}" if until is not None else "",
                         f"with {a['person']}" if people else "", f"in {tref(task)}" if task else "",
                         f"of kind {', '.join(kinds)}" if kinds else "") if x]
@@ -3411,20 +3415,21 @@ def history_own_words(h):
     return text[found.end():] if found and found.end() < len(text) else text
 
 
-def history_messages_query(tokens, limit):
+def history_messages_query(tokens, limit, kept=HISTORY_MESSAGE_KINDS):
     """The records that hold every word, the last one also as the start of a word, the newest first: one row for each
     record (the row of the first agent that took part in it), at most limit + 1. It reads the index and the rows only:
     no index work comes before it, so an answer comes at once also while older records are still taken in. A record
-    that is not in the index yet is found by the next search after the tick took it in."""
-    kinds = ",".join("?" * len(HISTORY_MESSAGE_KINDS))
+    that is not in the index yet is found by the next search after the tick took it in. kept: the kinds that it reads
+    (HISTORY_MESSAGE_KINDS but those of exclude_kind, SPEC-V34 B4.2)."""
+    kinds = ",".join("?" * len(kept))
     one = "SELECT MIN(h.id) FROM {src} WHERE h.kind IN (" + kinds + ") AND {match} " \
           "GROUP BY h.src, COALESCE(h.src_id, -h.id)"
     reads = [(one.format(src="history h", match=" AND ".join("h.text LIKE ?" for _ in tokens)),
-              (*HISTORY_MESSAGE_KINDS, *[f"%{t}%" for t in tokens]))]
+              (*kept, *[f"%{t}%" for t in tokens]))]
     if HISTORY_FTS[0]:          # the index first, and the words read linearly when it answers that it is damaged
         words = " AND ".join(f'text : "{t}"' + ("*" if i == len(tokens) - 1 else "") for i, t in enumerate(tokens))
         src = "history_fts f CROSS JOIN history h ON h.id=f.rowid"      # the index first, as in history_query
-        reads.insert(0, (one.format(src=src, match="history_fts MATCH ?"), (*HISTORY_MESSAGE_KINDS, words)))
+        reads.insert(0, (one.format(src=src, match="history_fts MATCH ?"), (*kept, words)))
     for inner, args in reads:
         try:
             return read_rows(f"SELECT h.* FROM history h WHERE h.id IN ({inner}) ORDER BY h.at DESC, h.id DESC "
@@ -3443,22 +3448,37 @@ def history_messages_view(query, limit):
     tokens = history_all_terms(query.get("query"))
     index = {"full_text": bool(HISTORY_FTS[0]), "behind": history_behind(), "zone": goal_settings()[2].key}
     rows = history_healed(lambda: history_messages_query(tokens, limit)) if tokens else []
-    out = []
-    for h in rows[:limit]:
-        message = read_row("SELECT request_id FROM ui_requests WHERE rowid=?", (h["src_id"],)) \
-            if h["src"] == "owner_message" and h["ref"].startswith("OM-") else None
-        out.append({"id": h["id"], "ref": h["ref"], "kind": h["kind"], "agent": h["agent"], "at": h["at"],
-                    "task": tref(h["task"]) if h["task"] else None, "owner_chat": bool(h["owner_chat"]),
-                    "message": message["request_id"] if message else None,
-                    "snippet": history_snippet(mask_secrets(history_own_words(h)), tokens)})
     return {"agent": None, "mode": "messages", "query": query.get("query") or "", "index": index,
-            "more": len(rows) > limit, "results": out}
+            "more": len(rows) > limit, "results": [history_message_hit(h, tokens) for h in rows[:limit]]}
 
 
-def history_view(query):
-    """GET /ui/history: one agent's history, or every agent's, for the owner: the search, or with ref one record in
-    full. The owner reads every record, his own chats included. With mode=messages, the search of the owner's search
-    card (history_messages_view)."""
+def history_message_hit(h, tokens):
+    """One result of the owner's search card (history_messages_view) for history row `h`, its snippet at `tokens`."""
+    message = read_row("SELECT request_id FROM ui_requests WHERE rowid=?", (h["src_id"],)) \
+        if h["src"] == "owner_message" and h["ref"].startswith("OM-") else None
+    return {"id": h["id"], "ref": h["ref"], "kind": h["kind"], "agent": h["agent"], "at": h["at"],
+            "task": tref(h["task"]) if h["task"] else None, "owner_chat": bool(h["owner_chat"]),
+            "message": message["request_id"] if message else None,
+            "snippet": history_snippet(mask_secrets(history_own_words(h)), tokens)}
+
+
+def history_hit(h, phrases, names):
+    """One result of the owner's search (history_view) for history row `h`, its snippet at `phrases`."""
+    return {"ref": h["ref"], "kind": h["kind"], "agent": h["agent"], "at": h["at"], "person": h["person"],
+            "person_name": history_party(h["person"], names) or None,
+            "task": tref(h["task"]) if h["task"] else None, "owner_chat": bool(h["owner_chat"]),
+            "snippet": history_snippet(mask_secrets(history_words(h)), phrases)}
+
+
+def history_record_shown(r, names):
+    """One record of a ref as GET /ui/history gives it in full (history_records' record `r`)."""
+    return {"ref": r["ref"], "kind": r["kind"], "agent": r["agent"], "at": r["at"], "person": r["person"],
+            "person_name": history_party(r["person"], names) or None, "task": tref(r["task"]) if r["task"] else None,
+            "owner_chat": bool(r["owner_chat"]), "text": mask_secrets(r["text"])}
+
+
+def history_view_args(query):
+    """(mode, agent, limit) of GET /ui/history, checked: a ToolError for a value that the read does not take."""
     mode = query.get("mode") or None
     if mode not in (None, "messages"):
         raise ToolError("mode must be messages, or left out")
@@ -3473,6 +3493,14 @@ def history_view(query):
             raise ValueError()
     except ValueError:
         raise ToolError("limit must be 1 to 100") from None
+    return mode, agent, limit
+
+
+def history_view(query):
+    """GET /ui/history: one agent's history, or every agent's, for the owner: the search, or with ref one record in
+    full. The owner reads every record, his own chats included. With mode=messages, the search of the owner's search
+    card (history_messages_view)."""
+    mode, agent, limit = history_view_args(query)
     if mode:
         return history_messages_view(query, limit)
     history_catch_up(HISTORY_SEARCH_STEP)
@@ -3481,16 +3509,392 @@ def history_view(query):
     if query.get("ref"):
         ref = history_ref(query["ref"])
         return {"agent": agent, "ref": ref, "index": index,
-                "records": [{"ref": r["ref"], "kind": r["kind"], "agent": r["agent"], "at": r["at"],
-                             "person": r["person"], "person_name": history_party(r["person"], names) or None,
-                             "task": tref(r["task"]) if r["task"] else None, "owner_chat": bool(r["owner_chat"]),
-                             "text": mask_secrets(r["text"])} for r in history_records(agent, ref)]}
+                "records": [history_record_shown(r, names) for r in history_records(agent, ref)]}
     rows, phrases, _, more = history_found(agent, query, True, limit)
     return {"agent": agent, "query": query.get("query") or "", "index": index, "more": more,
-            "results": [{"ref": h["ref"], "kind": h["kind"], "agent": h["agent"], "at": h["at"], "person": h["person"],
-                         "person_name": history_party(h["person"], names) or None,
-                         "task": tref(h["task"]) if h["task"] else None, "owner_chat": bool(h["owner_chat"]),
-                         "snippet": history_snippet(mask_secrets(history_words(h)), phrases)} for h in rows]}
+            "results": [history_hit(h, phrases, names) for h in rows]}
+
+
+# GET /ui/history in its Release B form (SPEC-V34 B4.2). exclude_kind leaves kinds out in the SQL of the search, before
+# its ranking and its limit. With mcp_pack=2 a search page is packed into OWNER_PACK_MOST bytes (at least one hit while
+# one matched), its query is echoed in HISTORY_QUERY_MOST bytes (query_truncated), and the hits that it read and did not
+# give are in `cursor`: [db, mode, terms, [ids...]], at most HISTORY_CURSOR_IDS ids, whose page reads those rows again
+# (history_healed) and gives a row that is gone, or that a heal gave a new id, as {id, deleted: true}. terms: the first
+# phrases of the search, each at most HISTORY_TERM_CHARS characters, in HISTORY_TERMS_MOST bytes of JSON, for the
+# snippets of each page alike. A ref read with ref_limit, ref_cursor or mcp_pack=2 pages its records by (at, id), with
+# the agent filter in its cursor [db, agent, ref, at, id], or by place for a record of a session or a call (TR-, CR-),
+# which has no row of its own: [db, agent, ref, "pos:<index>", null]; record_id (or null and record_index) names each.
+# refs reads up to HISTORY_REFS_MOST refs at once. A long record of a packed page is its start (text_preview) with
+# record_sha256, which record_id, or ref with record_index, reads in slices (409 history_changed, 404 for a gone one).
+HISTORY_B_READ = ("exclude_kind", "cursor", "ref_cursor", "refs", "ref_limit", "record_id", "record_index",
+                  "record_sha256", "char_offset", "char_limit")
+HISTORY_FILTERS = ("agent", "query", "from", "to", "person", "task", "kind", "ref", "mode", "limit")
+HISTORY_TERM_CHARS = 32             # characters of one phrase of a cursor's terms
+HISTORY_TERMS_MOST = 256            # bytes of the JSON of a cursor's terms
+HISTORY_QUERY_MOST = 256            # double-encoded bytes of the query that a packed page echoes
+HISTORY_CURSOR_IDS = 99             # ids of one cursor at most
+HISTORY_REFS_MOST = 10              # refs of one batch
+
+
+def history_read_form(query):
+    """The Release B form of GET /ui/history that the call asks for (owner_b_form), with its read: record (a slice of
+    an indexed record), direct (a slice of a TR- or CR- record), cursor, refs, ref, or search. Checked: a Refusal
+    400; a ToolError for a ref or an agent that the history takes in no form."""
+    form = owner_b_form(query, HISTORY_B_READ, "the history")
+    if [key for key in ("record_sha256", "char_offset", "char_limit") if key in query] and not (
+            "record_id" in query or "record_index" in query):
+        raise Refusal(400, "record_sha256, char_offset and char_limit go with record_id or record_index")
+    if form is None or not form["paged"]:
+        return form
+
+    def given(*keys):
+        return [key for key in keys if query.get(key) not in (None, "")]
+    agent = query.get("agent") or None
+    if agent is not None and not AGENT_NAME.match(agent):
+        raise ToolError("agent must be an agent's name, or left out for every agent")
+    if "record_id" in query:
+        if given(*HISTORY_FILTERS, "exclude_kind", "cursor", "ref_cursor", "refs", "ref_limit", "record_index"):
+            raise Refusal(400, "record_id reads one record: give it with record_sha256, char_offset and char_limit "
+                               "alone")
+        form.update(read="record", record=owner_read_number(query, "record_id", 1, OWNER_READ_MAX),
+                    digest=owner_b_digest(query, "record_sha256"), chars=owner_b_chars(query))
+    elif "record_index" in query:
+        ref = history_ref(query.get("ref"))
+        if ref[:3] not in ("TR-", "CR-") or given("query", "from", "to", "person", "task", "kind", "mode", "limit",
+                                                  "exclude_kind", "cursor", "ref_cursor", "refs", "ref_limit"):
+            raise Refusal(400, "record_index reads one record of a session or a call: give it with ref (TR- or "
+                               "CR-), agent, record_sha256, char_offset and char_limit alone")
+        form.update(read="direct", ref=ref, agent=agent, digest=owner_b_digest(query, "record_sha256"),
+                    index=owner_read_number(query, "record_index", 0, OWNER_READ_MAX), chars=owner_b_chars(query))
+    elif "cursor" in query:
+        if given("agent", "query", "from", "to", "person", "task", "kind", "ref", "limit", "ref_cursor", "refs",
+                 "ref_limit", "exclude_kind"):
+            raise Refusal(400, "cursor carries its search: give it alone, with db")
+        db, mode, terms, ids = owner_token_read(query, "cursor", 4)
+        if mode not in (None, "messages") or query.get("mode") not in (None, "", mode) or \
+                not isinstance(terms, list) or len(terms) > HISTORY_PHRASES or \
+                any(not isinstance(t, str) or len(t) > HISTORY_TERM_CHARS for t in terms) or \
+                not isinstance(ids, list) or not 0 < len(ids) <= HISTORY_CURSOR_IDS or \
+                any(owner_token_number(i) is None for i in ids):
+            raise Refusal(400, "cursor is not a cursor that this hub gave")
+        form.update(read="cursor", token=(db, mode, terms, ids))
+    elif "refs" in query:
+        refs = [r.strip() for r in query["refs"].split(",") if r.strip()]
+        if given("ref", "query", "ref_cursor", "mode", "from", "to", "person", "task", "kind"):
+            raise Refusal(400, "refs reads several refs: give it without ref, query, the filters and the cursors")
+        if not 0 < len(refs) <= HISTORY_REFS_MOST:
+            raise Refusal(400, f"refs is 1 to {HISTORY_REFS_MOST} refs with commas")
+        form.update(read="refs", refs=refs, agent=agent,
+                    ref_limit=owner_read_number(query, "ref_limit", 1, HISTORY_READ) if "ref_limit" in query
+                    else HISTORY_READ)
+    elif query.get("ref") or "ref_cursor" in query:
+        if given("mode"):
+            raise ToolError("mode=messages takes query and limit only")
+        after = None
+        ref = history_ref(query["ref"]) if query.get("ref") else None
+        if "ref_cursor" in query:
+            db, held, ref_held, at, last = owner_token_read(query, "ref_cursor", 5)
+            spot = re.fullmatch(r"pos:(0|[1-9][0-9]{0,18})", at) if isinstance(at, str) else None
+            if not (held is None or isinstance(held, str) and AGENT_NAME.match(held)) or \
+                    not isinstance(ref_held, str) or not (spot and last is None and int(spot.group(1)) <= OWNER_READ_MAX
+                                                          or owner_token_time(at) is not None and
+                                                          owner_token_number(last) is not None):
+                raise Refusal(400, "ref_cursor is not a cursor that this hub gave")
+            if ref not in (None, ref_held) or agent not in (None, held):
+                raise Refusal(400, "ref_cursor goes on with its own ref and agent")
+            if bool(spot) != (ref_held[:3] in ("TR-", "CR-")):        # a place for TR- and CR- alone, else (at, id)
+                raise Refusal(400, "ref_cursor is not a cursor that this hub gave")
+            ref, agent, after = history_ref(ref_held), held, (db, int(spot.group(1)) if spot else (at, last))
+        form.update(read="ref", ref=ref, agent=agent, after=after,
+                    ref_limit=owner_read_number(query, "ref_limit", 1, HISTORY_READ) if "ref_limit" in query
+                    else HISTORY_READ)
+    else:
+        kinds = [k.strip().lower() for k in query.get("exclude_kind", "").split(",") if k.strip()]
+        if "exclude_kind" in query and (not kinds or [k for k in kinds if k not in HISTORY_KINDS]):
+            raise Refusal(400, f"exclude_kind is one of {', '.join(HISTORY_KINDS)}, or several of them with commas")
+        form.update(read="search", exclude=kinds or None)
+    return form
+
+
+def history_read(query, form, generation):
+    """GET /ui/history in its Release B form (history_read_form): its whole answer, after scrub(), or a Refusal (409
+    hub_changed for a cursor of another generation, 409 history_changed and 404 for a slice)."""
+    if not form["paged"]:
+        return owner_clean_only(owner_b_scrub(dict(history_view(query), db=generation), form), form)
+    return {"record": history_record_slice, "direct": history_record_slice, "cursor": history_cursor_page,
+            "refs": history_refs_page, "ref": history_ref_page, "search": history_search_page}[form["read"]](
+        query, form, generation)
+
+
+def history_index():
+    """The `index` of an answer of GET /ui/history: whether it is full text, how many records it has still to take in,
+    and the fleet's time zone."""
+    return {"full_text": bool(HISTORY_FTS[0]), "behind": history_behind(), "zone": goal_settings()[2].key}
+
+
+def history_cursor_terms(phrases):
+    """The terms of a search's cursor (SPEC-V34 B4.2): its first phrases, each cut to HISTORY_TERM_CHARS characters,
+    while their JSON stays within HISTORY_TERMS_MOST bytes; a phrase that alone is larger is left out."""
+    terms = []
+    for phrase in phrases[:HISTORY_PHRASES]:
+        term = phrase[:HISTORY_TERM_CHARS]
+        if len(json.dumps(terms + [term], separators=(",", ":"))) <= HISTORY_TERMS_MOST:
+            terms.append(term)
+    return terms
+
+
+def history_hits(answer, form, generation, mode, terms):
+    """A page of hits after scrub(): `answer` holds them in `results`, each with its id under mcp_pack=2. Step 2 with
+    clean_hidden=1; with mcp_pack=2 the hits are packed (at least one while any is left) and the ids of those not given
+    go in `cursor`."""
+    shown = OwnerShown(form["clean"], form["where"])
+    head = {key: shown.walk(value) for key, value in answer.items() if key != "results"}
+    hits, forks = [], []
+    for hit in answer["results"]:
+        mine = shown.fork()
+        hits.append(mine.walk(hit))
+        forks.append(mine)
+    if form["packed"] and isinstance(head.get("query"), str):
+        cut = owner_read_cut(head["query"], HISTORY_QUERY_MOST)
+        if cut != head["query"]:
+            head = dict(head, query=cut, query_truncated=True)
+
+    def page(kept):
+        out, total = dict(head, results=kept), shown.fork()
+        total.add(shown)
+        for mine in forks[:len(kept)]:
+            total.add(mine)
+        if form["packed"]:
+            left = [hit["id"] for hit in hits[len(kept):]]
+            out["cursor"] = owner_token([generation, mode, terms, left]) if left else None
+        out["applied"] = form["applied"]
+        if form["clean"]:
+            out["_mcp_meta"] = total.meta(form.get("masked"))
+        return out
+    return page(owner_pack(hits, page) if form["packed"] else hits)
+
+
+def history_search_page(query, form, generation):
+    """A search of GET /ui/history in its Release B form: exclude_kind, and with mcp_pack=2 the packed page and its
+    cursor."""
+    mode, agent, limit = history_view_args(query)
+    exclude, names = form["exclude"] or (), {}
+    if mode:
+        tokens = history_all_terms(query.get("query"))
+        index = history_index()
+        kept = tuple(k for k in HISTORY_MESSAGE_KINDS if k not in exclude)
+        rows = history_healed(lambda: history_messages_query(tokens, limit, kept)) if tokens and kept else []
+        more, rows, phrases = len(rows) > limit, rows[:limit], tokens
+        head = {"agent": None, "mode": "messages", "query": query.get("query") or "", "index": index, "more": more}
+    else:
+        history_catch_up(HISTORY_SEARCH_STEP)
+        index = history_index()
+        rows, phrases, _, more = history_found(agent, query, True, limit, exclude=form["exclude"])
+        head = {"agent": agent, "query": query.get("query") or "", "index": index, "more": more}
+    # Do not put words from a masked query into the base64 cursor.
+    terms = phrases
+    if form["packed"]:
+        terms = history_cursor_terms(phrases) if scrub(head["query"]) == head["query"] else []
+    results = [history_message_hit(h, terms) if mode else
+               dict({"id": h["id"]} if form["packed"] else {}, **history_hit(h, terms, names)) for h in rows]
+    answer = owner_b_scrub(dict(head, results=results, db=generation), form)
+    return history_hits(answer, form, generation, mode, terms)
+
+
+def history_cursor_page(query, form, generation):
+    """A page of a search's cursor (SPEC-V34 B4.2): the rows of its ids, read again and healed (history_healed), in
+    the cursor's order; a row that is gone, or that a heal gave a new id, is {id, deleted: true}."""
+    db, mode, terms, ids = form["token"]
+    if db != generation:
+        raise Refusal(409, code="hub_changed")
+    names, marks = {}, ",".join("?" * len(ids))
+
+    def read():
+        with LOCK:
+            found = {r["id"]: r for r in read_rows(f"SELECT * FROM history WHERE id IN ({marks})", ids)}
+        return [found[i] for i in ids if i in found]
+    rows = {h["id"]: h for h in history_healed(read)}
+    results = [{"id": i, "deleted": True} if i not in rows else history_message_hit(rows[i], terms) if mode else
+               dict({"id": i}, **history_hit(rows[i], terms, names)) for i in ids]
+    answer = owner_b_scrub(dict({"mode": mode} if mode else {}, index=history_index(), results=results,
+                                db=generation), form)
+    out = history_hits(answer, form, generation, mode, terms)
+    out["more"] = bool(out.get("cursor"))
+    return out
+
+
+def history_ref_rows(agent, ref, after, limit):
+    """(up to `limit` records of `ref` after the cursor's place `after`, whether more are after them, how many it has):
+    an indexed ref's rows by (at, id), with record_id; a record of a session or a call (TR-, CR-), which no row holds,
+    by its place, with record_id null and record_index. As history_records reads them for the owner (no scope)."""
+    if ref[:3] in ("TR-", "CR-"):
+        recs = history_records(agent, ref)
+        start = after + 1 if isinstance(after, int) else 0
+        return [dict(r, record_id=None, record_index=start + n) for n, r in enumerate(recs[start:start + limit])], \
+            start + limit < len(recs), len(recs)
+    where = "FROM history h WHERE h.ref=? AND h.kind<>'tool'" + (" AND h.agent=?" if agent else "")
+    args = (ref, *([agent] if agent else []))
+    tail = " AND (h.at>? OR (h.at=? AND h.id>?))" if after else ""
+
+    def read():
+        with LOCK:
+            return read_rows(f"SELECT * {where}{tail} ORDER BY h.at, h.id LIMIT ?",
+                             (*args, *((after[0], after[0], after[1]) if after else ()), limit + 1))
+    rows = history_healed(read)
+    with LOCK:
+        total = read_row(f"SELECT COUNT(*) AS n {where}", args)["n"]
+    return [dict(r, text=history_words(r), record_id=r["id"]) for r in rows[:limit]], len(rows) > limit, total
+
+
+def history_ref_item(agent, ref, after, limit, names, generation):
+    """One ref's page (history_ref_rows) as GET /ui/history gives it, before scrub(): {ref, total_records, records,
+    more, next_ref_cursor}, each record with record_id (and record_index), and the cursor of its last record."""
+    recs, more, total = history_ref_rows(agent, ref, after, limit)
+    records = [dict(history_record_shown(r, names), record_id=r["record_id"],
+                    **({"record_index": r["record_index"]} if "record_index" in r else {})) for r in recs]
+    return {"ref": ref, "total_records": total, "records": records, "more": more,
+            "next_ref_cursor": history_ref_token(generation, agent, records[-1]) if more and records else None}
+
+
+def history_ref_token(generation, agent, record):
+    """The ref_cursor after `record` (SPEC-V34 B4.2): [db, agent, ref, at, id], or the place of a TR- or CR- record."""
+    if record.get("record_id") is None:
+        return owner_token([generation, agent, record["ref"], f"pos:{record['record_index']}", None])
+    return owner_token([generation, agent, record["ref"], record["at"], record["record_id"]])
+
+
+def history_records_packed(items, form, generation, agent, page):
+    """Step 2 and packing of the records of one or several refs (`items`, after scrub(), each {ref, records, more,
+    next_ref_cursor, ...}): page(items, truncated) is the whole answer. With mcp_pack=2 a record above
+    OWNER_PACK_ITEM_MOST bytes, or above what the page has left, is its preview (owner_preview: text_preview,
+    text_chars, record_sha256 of its whole text after scrub(), record_truncated), at least one record is given while
+    any is left, and a ref whose records the page cut has `more`, a cursor after its last record given, and its place
+    in `truncated`."""
+    shown = OwnerShown(form["clean"], form["where"])
+    rows, forks = [], []
+    for item in items:
+        mine = shown.fork()
+        rows.append(dict(mine.walk({k: v for k, v in item.items() if k != "records"}),
+                         records=[mine.walk(r) for r in item.get("records", [])]) if item.get("found", True)
+                    else mine.walk(item))
+        forks.append(mine)
+    texts = {(r["ref"], r["record_id"], r.get("record_index")): r["text"] for item in items
+             for r in item.get("records", [])}
+    done, truncated = [dict(row, records=[]) if "records" in row else row for row in rows], []
+
+    def answer():
+        out, total = page(done, truncated), shown.fork()
+        for mine in forks:
+            total.add(mine)
+        out["applied"] = form["applied"]
+        if form["clean"]:
+            out["_mcp_meta"] = total.meta(form.get("masked"))
+        return out
+    if not form["packed"]:
+        done = rows
+        return answer()
+
+    def fit(record, room, first):
+        if mcp_double_bytes(record) - 2 <= min(OWNER_PACK_ITEM_MOST, room) or not isinstance(record.get("text"), str):
+            return record
+        text = texts[(record["ref"], record["record_id"], record.get("record_index"))]
+        cut = owner_preview(record, "text", min(OWNER_PACK_ITEM_MOST, room),
+                            {"text_chars": len(text), "record_sha256": reason_digest(text), "record_truncated": True})
+        return cut if first or mcp_double_bytes(cut) - 2 <= room else None
+    for n, row in enumerate(rows):
+        if "records" not in row:
+            continue
+
+        def trial(kept, n=n):
+            done[n] = dict(row, records=kept)
+            return answer()
+        kept = owner_pack(row["records"], trial, fit, floor=not any(d.get("records") for d in done))
+        cut = len(kept) < len(row["records"])
+        done[n] = dict(row, records=kept)
+        if cut:
+            done[n].update(more=True, next_ref_cursor=history_ref_token(generation, agent, kept[-1]) if kept else None)
+            truncated.append(row["ref"])
+    return answer()
+
+
+def history_ref_page(query, form, generation):
+    """A ref of GET /ui/history in its Release B form: its records by (at, id), or by place for TR- and CR-, from
+    ref_cursor, at most ref_limit; with mcp_pack=2, packed."""
+    after = form["after"]
+    if after is not None:
+        if after[0] != generation:
+            raise Refusal(409, code="hub_changed")
+        after = after[1]
+    history_catch_up(HISTORY_SEARCH_STEP)
+    names, index = {}, history_index()
+    item = owner_b_scrub(history_ref_item(form["agent"], form["ref"], after, form["ref_limit"], names, generation),
+                         form)
+
+    def page(done, truncated):
+        return dict({"agent": form["agent"], "ref": done[0]["ref"], "index": index}, **{
+            k: v for k, v in done[0].items() if k != "ref"}, db=generation)
+    return history_records_packed([item], form, generation, form["agent"], page)
+
+
+def history_refs_page(query, form, generation):
+    """refs of GET /ui/history (SPEC-V34 B4.2): the first page of each ref, {ref, found: true, total_records,
+    records, more, next_ref_cursor}, or {ref, found: false, error}, and truncated_refs: the refs whose records the
+    packing cut."""
+    history_catch_up(HISTORY_SEARCH_STEP)
+    names, items = {}, []
+    for given in form["refs"]:
+        try:
+            ref = history_ref(given)
+        except ToolError as e:
+            items.append({"ref": given, "found": False, **refusal_body(e)})
+            continue
+        item = history_ref_item(form["agent"], ref, None, form["ref_limit"], names, generation)
+        items.append(dict({"ref": ref, "found": True}, **{k: v for k, v in item.items() if k != "ref"})
+                     if item["total_records"] else {"ref": ref, "found": False, "error": "No record has this ref."})
+    items, index = owner_b_scrub(items, form), history_index()
+
+    def page(done, truncated):
+        return {"agent": form["agent"], "index": index, "refs": done, "truncated_refs": list(truncated),
+                "db": generation}
+    result = history_records_packed(items, form, generation, form["agent"], page)
+    # A malformed ref in an error can itself exceed the entire page budget.
+    if form["packed"] and mcp_double_bytes(result) > OWNER_PACK_MOST:
+        raise Refusal(400, "The refs are too long for a packed page.")
+    return result
+
+
+def history_record_slice(query, form, generation):
+    """record_id, or ref with record_index, of GET /ui/history (SPEC-V34 B4.2): characters of one record's text after
+    scrub(), from char_offset, up to char_limit (packed only with mcp_pack=2) (at least one while any is left), bound
+    to record_sha256: 409 history_changed for a text that is no longer that one, 404 for a record that is gone."""
+    if form["read"] == "record":
+        def read():
+            with LOCK:
+                return read_rows("SELECT * FROM history WHERE id=?", (form["record"],))
+        rows = history_healed(read)
+        if not rows:
+            raise Refusal(404, "no such record: it is gone, or the history holds it again under another id")
+        ref, text, place = rows[0]["ref"], history_words(rows[0]), {"record_id": form["record"]}
+    else:
+        recs = history_records(form["agent"], form["ref"])
+        if form["index"] >= len(recs):
+            raise Refusal(404, "no such record of this ref")
+        ref, text = form["ref"], recs[form["index"]]["text"]
+        place = {"record_id": None, "record_index": form["index"]}
+    raw = mask_secrets(text)
+    whole = scrub(raw)
+    if reason_digest(whole) != form["digest"]:
+        raise Refusal(409, code="history_changed")
+    offset, limit = form["chars"]
+
+    def answer(start, n):
+        shown = OwnerShown(form["clean"], form["where"])
+        out = dict({"db": generation, "ref": scrub(ref)}, **place, record_sha256=form["digest"],
+                   **owner_slice_fields(whole, start, n, offset, shown), applied=form["applied"])
+        if form["clean"]:
+            out["_mcp_meta"] = shown.meta(whole != raw)
+        return out
+    return owner_slice(whole, offset, limit, answer, form["packed"])
 
 
 # ---------------------------------------------------------------- knowledge/, written by the agent that reads it

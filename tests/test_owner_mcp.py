@@ -443,7 +443,11 @@ class Shape(WithServer):
         # The words that a page's route reads and that fleet_read refuses on purpose: /ui/state's `since` is the cursor
         # of an app's cache (feature ui_state_stream), which needs `db` above 0 and gives a delta that only a cache of
         # the snapshot before it can apply. An agent reads the whole state.
-        kept_out = {"state": {"since"}}
+        # Remove the Release B filters here when fleet_read lists them in PAGE_TAKES.
+        kept_out = {"state": {"since"}, "resources": {"agent", "needs", "limit", "section"},
+                    "machines": {"agent", "limit"}, "servers": {"limit", "section"},
+                    "events": {"char_offset", "char_limit"},
+                    "owner_chat": {"limit", "item_id", "item_sha256", "char_offset", "char_limit"}}
         listed = [{"path": "knowledge/owner/none.md", "scope": "owner"}]
         with patch.object(hub.Handler, "route", recorded), patch.object(hub, "knowledge_entries", lambda: listed):
             for page, (path, about) in owner_mcp.PAGES.items():
@@ -465,6 +469,11 @@ class Shape(WithServer):
                 with contextlib.suppress(urllib.error.HTTPError):
                     urllib.request.urlopen(self.base + address + "?" + urllib.parse.urlencode(
                         dict(query, db="test-generation")), timeout=30).close()
+                if page == "events":
+                    # The slice parameters above require event_id. Also exercise the original forward poll.
+                    with contextlib.suppress(urllib.error.HTTPError):
+                        urllib.request.urlopen(self.base + address + "?db=test-generation&after=1&limit=1",
+                                               timeout=30).close()
                 if page in owner_mcp.PAGE_CLEAN:
                     continue                # Release A's pages: their declared words, below
                 words, kept = read.get(page, set()), kept_out.get(page, set())

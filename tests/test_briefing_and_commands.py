@@ -516,7 +516,10 @@ class Briefing(Reads):
             self.assertEqual(data["applied"], on, query)
             self.assertEqual("_mcp_meta" in data, "clean_hidden" in on, query)
             self.assertEqual("ui_features" in data, "include_features" in on, query)
-            self.assertNotIn("continuation", data["open_tasks"], query)      # no owner_mcp_queries on this hub
+            if "mcp_pack" in on:
+                self.assertEqual(data["open_tasks"]["continuation"], "tasks", query)
+            else:
+                self.assertNotIn("continuation", data["open_tasks"], query)
 
     def test_a_bad_flag_is_400_and_the_generation_is_lenient(self):
         for query in ("clean_hidden=2", "clean_hidden=true", "include_features=yes", "mcp_pack=1", "mcp_pack=3",
@@ -561,13 +564,12 @@ class Briefing(Reads):
 
     def test_mcp_pack_gives_the_tasks_continuation_only_with_owner_mcp_queries(self):
         self.fleet(1)
-        features = hub.app_features
-        with patch.object(hub, "app_features", lambda pages: features(pages) + ["owner_mcp_queries"]):
-            self.assertEqual(self.brief("mcp_pack=2")[1]["open_tasks"]["continuation"], "tasks")
-            self.assertNotIn("continuation", self.brief()[1]["open_tasks"])
-        data = self.brief("mcp_pack=2")[1]
-        self.assertEqual(data["applied"], ["mcp_pack"])
-        self.assertNotIn("continuation", data["open_tasks"])
+        self.assertEqual(self.brief("mcp_pack=2")[1]["open_tasks"]["continuation"], "tasks")
+        self.assertNotIn("continuation", self.brief()[1]["open_tasks"])
+        with patch.object(hub, "UI_FEATURES", [f for f in hub.UI_FEATURES if f != "owner_mcp_queries"]):
+            data = self.brief("mcp_pack=2")[1]
+            self.assertEqual(data["applied"], ["mcp_pack"])
+            self.assertNotIn("continuation", data["open_tasks"])
 
     def test_an_adversarial_fleet_stays_within_both_bounds_for_every_flag(self):
         text = STORED * 4000

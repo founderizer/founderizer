@@ -6,6 +6,166 @@ import base64, canvas_assistant, cloud_hub, contextlib, diagnostics, hashlib, hm
 import os, push, re, refusal_words, releases, shutil, sqlite3, threading, time, uuid
 
 
+def owner_list_limit(query, filters, default, maximum):
+    """Common options of the Release B task and knowledge lists. Both reads require the caller's generation."""
+    if not query.get("db") or query["db"] != kv_get("db_id"):
+        raise Refusal(409, code="hub_changed")
+    if query.keys() - filters - {"db", "limit", "clean_hidden", "mcp_pack"}:
+        raise Refusal(400, "Unknown list parameter.")
+    owner_read_flag(query, "clean_hidden")
+    if "mcp_pack" in query and query["mcp_pack"] != "2":
+        raise Refusal(400, "mcp_pack must be 2")
+    return owner_read_number(query, "limit", 1, maximum) if "limit" in query else default
+
+
+def owner_list_item(row, query, where):
+    """Mask a whole item before the optional display filter. Keep counts for this item only until it fits."""
+    safe = scrub(row)
+    shown = OwnerShown(query.get("clean_hidden") == "1", where)
+    shown.masked = safe != row
+    return shown.walk(safe), shown
+
+
+def owner_list_page(query, limit, rows, cursor, field, **page):
+    """Pack in cursor order, even when the response has two lists. Each trial includes the cursor and its own
+    metadata. Defer a whole item to the next page if possible. Knowledge has no smaller view of one entry."""
+    shown = OwnerShown(query.get("clean_hidden") == "1", "a list")
+    page.update(db=query["db"], more=False, applied=sorted(query.keys() - {"db"}))
+    page[cursor] = None
+    if shown.clean:
+        page["_mcp_meta"] = shown.meta()
+    for i, (name, item, counts) in enumerate(rows[:limit]):
+        more = i + 1 < len(rows)
+        trial = dict(page, more=more)
+        trial[name] = page[name] + [item]
+        trial[cursor] = item[field] if more else None
+        if shown.clean:
+            shown.add(counts)
+            trial["_mcp_meta"] = shown.meta()
+        if "mcp_pack" in query and owner_read_bytes(trial) > OWNER_PACK_MOST:
+            if i:
+                break
+            if name == "tasks":
+                task_list_preview(trial, item)
+            return trial
+        page = trial
+    return page
+
+
+def task_list_preview(page, item):
+    """One oversized task. Reserve the actual response with empty previews before spending the remaining bytes.
+    A long hold can itself exhaust the budget. Only in that case use its task-detail previews too."""
+    cut = item["fields_truncated"] = []
+    previews = []
+    for part, keys, prefix in ((item, ("title", "outcome", "waiting_on"), ""),
+                               (item.get("hold") or {}, ("note", "detail", "blocking_reason"), "hold.")):
+        texts = [key for key in keys if isinstance(part.get(key), str) and part[key]]
+        for key in sorted(texts, key=lambda k: owner_read_bytes(part[k]), reverse=True):
+            if owner_read_bytes(part[key]) <= 1500 and owner_read_bytes(page) <= OWNER_PACK_MOST:
+                break
+            cut.append(prefix + key)
+            previews.append((part, key, part[key], prefix + key))
+            part[key] = ""
+        if owner_read_bytes(page) <= OWNER_PACK_MOST:
+            break
+    room = OWNER_PACK_MOST - owner_read_bytes(page)
+    empty = owner_read_bytes("")
+    for i, (part, key, text, label) in enumerate(previews):
+        part[key] = owner_read_cut(text, min(1500, room // (len(previews) - i) + empty))
+        if part[key] == text:
+            cut.remove(label)
+        room -= owner_read_bytes(part[key]) - empty
+
+
+def task_list_delivery(row):
+    """Cancellation also stamps delivered. Only a requester check decides acceptance."""
+    if row["state"] == "canceled":
+        return "canceled"
+    if row["accepted"] == 1:
+        return "accepted"
+    if row["accepted"] == 0:
+        return "rejected_by_requester"
+    if row["state"] in TERMINAL:
+        return "delivered_awaiting_review" if row["delivered"] is not None else "none"
+    return "in_progress"
+
+
+def task_list_rows(query, limit):
+    """Newest first. Read the task and its last open hold together. A resume filter can skip a whole batch,
+    so continue until the next eligible task proves there is another page, or the records end."""
+    import datetime
+    terms, args = [], []
+    if "state" in query:
+        states = set(query["state"].split(","))
+        if states - set(TERMINAL) - {"submitted", "working", "input-required", "auth-required"}:
+            raise Refusal(400, "state must list task states separated by commas")
+        terms.append("t.state IN (" + ",".join("?" for _ in states) + ")")
+        args.extend(states)
+    for name in ("held", "resumable"):
+        if name in query and query[name] not in ("true", "false"):
+            raise Refusal(400, f"{name} must be true or false")
+    if "held" in query:
+        terms.append("h.id IS NOT NULL" if query["held"] == "true" else "h.id IS NULL")
+    elif query.get("resumable") == "true":
+        terms.append("h.id IS NOT NULL")
+    for name, column in (("agent", "owner"), ("requester", "requester")):
+        if name in query:
+            terms.append(f"t.{column}=?")
+            args.append(query[name])
+    activity = "COALESCE(h.confirmed,h.created,t.last_activity,t.created)"
+    if "day" in query:
+        if "since" in query:
+            raise Refusal(400, "Choose day or since.")
+        zone = goal_settings()[2]
+        try:
+            day = query["day"]
+            if day == "today":
+                date = datetime.datetime.fromtimestamp(now(), zone).date()
+            else:
+                date = datetime.date.fromisoformat(day)
+                if date.isoformat() != day:
+                    raise ValueError()
+        except ValueError:
+            raise Refusal(400, "day must be today or YYYY-MM-DD") from None
+        start = datetime.datetime.combine(date, datetime.time(), zone)
+        end = (start + datetime.timedelta(days=1)).timestamp() if date != datetime.date.max else start.timestamp() + 86400
+        terms.append(activity + ">=? AND " + activity + "<?")
+        args.extend((start.timestamp(), end))
+    if "since" in query:
+        if not SQLITE_NUMBER.fullmatch(query["since"]) or not math.isfinite(float(query["since"])):
+            raise Refusal(400, "since must be a finite epoch time")
+        terms.append(activity + ">=?")
+        args.append(float(query["since"]))
+    before = owner_read_number(query, "before", 1, OWNER_READ_MAX) if "before" in query else None
+    columns = ("id", "title", "owner", "requester", "state", "outcome", "accepted", "waiting_on", "created",
+               "started", "last_activity", "delivered", "checked_at", "attempt")
+    hold_keys = ("id", "kind", "by", "note", "detail", "state", "created", "confirmed", "attempt")
+    sql = ("SELECT " + ", ".join("t." + k for k in columns) + ", t.goal_id, " +
+           ", ".join(f"h.{k} AS hold_{k}" for k in hold_keys) +
+           " FROM tasks t LEFT JOIN holds h ON h.id=(SELECT id FROM holds WHERE task=t.id AND state<>'released' "
+           "ORDER BY id DESC LIMIT 1)")
+    result = []
+    with state_moment():
+        while True:
+            where = terms + (["t.id<?"] if before is not None else [])
+            params = args + ([before] if before is not None else [])
+            batch = read_rows(sql + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY t.id DESC LIMIT ?",
+                              params + [limit + 1])
+            for row in batch:
+                hold = None
+                if row["hold_id"] is not None:
+                    hold = {k: row["hold_" + k] for k in hold_keys}
+                    hold.update(hold_resume_status(row["id"], rows=(row, hold)))
+                if "resumable" in query and bool(hold and hold["can_resume"]) != (query["resumable"] == "true"):
+                    continue
+                result.append(dict({k: row[k] for k in columns}, delivery_state=task_list_delivery(row), hold=hold))
+                if len(result) > limit:
+                    return result
+            if len(batch) <= limit:
+                return result
+            before = batch[-1]["id"]
+
+
 class UiRoutes:
     """The routes of the owner's apps (ui_*) and what only they use: methods of Handler, which
     takes them as its first base. Each one runs as a method of Handler (self is its request)."""
@@ -550,6 +710,21 @@ class UiRoutes:
         return self.send(200, f"A-{aid} {link['name']} ({CHAT_FILE_KINDS[link['mime']]}, {size}) is on the hub for one "
                               f"hour. Give A-{aid} in files of the message that sends it.\n", plain)
 
+    def ui_tasks(self, query):
+        """GET /ui/tasks. The owner's computer and an enrolled device see the same task and hold fields."""
+        if not self.ui_allowed():
+            return
+        try:
+            limit = owner_list_limit(query, {"state", "held", "resumable", "agent", "requester", "day", "since",
+                                             "before"}, 30, 100)
+            tasks = task_list_rows(query, limit)
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
+        with logins_held(secret_key()):
+            rows = [("tasks", *owner_list_item(task, query, "a task")) for task in tasks]
+        page = owner_list_page(query, limit, rows, "next_before", "id", tasks=[])
+        return self.json(200, page, {"Cache-Control": "no-store"})
+
     def ui_tasks_older(self, query):
         """GET /ui/tasks/older: the blocks of the ended tasks that a window read of the state leaves out, or one of them
         (older_read; owner API 1.254)."""
@@ -903,16 +1078,22 @@ class UiRoutes:
         return state_answer(answer, query.get("base"), logins)
 
     def ui_machines(self, query):
-        """Machine status, Fleet revision and update state for every agent (owner API 1.2)."""
+        """Machine status, Fleet revision and update state for every agent (owner API 1.2). The Release B form
+        (SPEC-V34 B3.2, machines_read_form) pages the rows by agent name; clean_hidden=1 alone keeps the answer of
+        before and adds step 2 and `_mcp_meta`."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
+        try:
+            form = machines_read_form(query)
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
         with LOCK:
             desired, rows = machine_rows()
-        return self.json(200, scrub(dict(db=generation, desired_revision=desired, machines=rows)),
-                         {"Cache-Control": "no-store"})
+        answer = owner_b_scrub(dict(db=generation, desired_revision=desired, machines=rows), form)
+        return self.json(200, answer if form is None else machines_read(answer, form), {"Cache-Control": "no-store"})
 
     def ui_machine_check(self, agent):
         """Check this machine now: the helper runs its usual status collection at once (no AI turn, no change)."""
@@ -1196,15 +1377,21 @@ class UiRoutes:
 
     # ---- servers (owner feature servers)
     def ui_servers(self, query):
-        """The servers with their readings, availability and newest job, and the state of the newest join code."""
+        """The servers with their readings, availability and newest job, and the state of the newest join code. The
+        Release B form (SPEC-V34 B3.3, servers_read_form) pages the servers and the apps by name, each list alone."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
+        try:
+            form = servers_read_form(query)     # SPEC-V34 B3.3: None for the call of before
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
         with LOCK:
             view = servers_view()
-        return self.json(200, scrub(dict(db=generation, time=now(), **view)), {"Cache-Control": "no-store"})
+        answer = owner_b_scrub(dict(db=generation, time=now(), **view), form)
+        return self.json(200, answer if form is None else servers_read(answer, form), {"Cache-Control": "no-store"})
 
     def ui_servers_join(self):
         """POST /ui/servers/join: a join code and its line, given once. The hub keeps neither: a repeat gives null. The
@@ -2285,27 +2472,38 @@ class UiRoutes:
         return self.ui_command(f"needs/{need_id}/later", read, lambda body: need_later_set(body, hand=hand))
 
     def ui_events(self, task_id, query):
-        """One task's runtime thread records, in hub order, from a cursor."""
+        """One task's runtime thread records, in hub order, from a cursor. The Release B form (SPEC-V34 B3.4,
+        events_read_form): tail=1, the event_id slice, clean_hidden=1 and mcp_pack=2."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
-        if not re.fullmatch(r"[1-9][0-9]*", task_id):
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", task_id) or int(task_id) > OWNER_READ_MAX:
             return self.json(400, {"error": "invalid task id"})
         try:
-            after = int(query.get("after") or 0)
-            limit = int(query.get("limit") or 200)
-            if after < 0 or not 1 <= limit <= 500:
-                raise ValueError()
-        except ValueError:
-            return self.json(400, {"error": "after must be 0 or more and limit 1 to 500"})
+            form = events_read_form(query)
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
+        if form is None:
+            try:
+                after = int(query.get("after") or 0)
+                limit = int(query.get("limit") or 200)
+                if after < 0 or not 1 <= limit <= 500:
+                    raise ValueError()
+            except ValueError:
+                return self.json(400, {"error": "after must be 0 or more and limit 1 to 500"})
+            if after > OWNER_READ_MAX:          # SQLite's INTEGER holds no more (SPEC-V34 3.A4.5): 400, not 500
+                return self.json(400, {"error": f"after must be at most {OWNER_READ_MAX}"})
         if not q1("SELECT id FROM tasks WHERE id=?", (int(task_id),)):
             return self.json(404, refusal_words.answer("no_such_task"))
+        if form is not None:
+            try:
+                return self.json(200, events_read(int(task_id), form, generation), {"Cache-Control": "no-store"})
+            except Refusal as e:
+                return self.json(e.status, refusal_body(e))
         rows = q("SELECT * FROM thread_events WHERE task=? AND id>? ORDER BY id LIMIT ?", (int(task_id), after, limit + 1))
-        events = [dict(json.loads(r["data"]), id=r["id"], attempt=r["attempt"], session=r["session"], seq=r["seq"],
-                       ts=r["ts"], type=r["type"]) for r in rows[:limit]]
-        events = [page_read_record(event) if event["type"] == "tool_call" else event for event in events]
+        events = [thread_event_public(r) for r in rows[:limit]]
         answer = dict(db=generation, task=int(task_id), events=events, next=events[-1]["id"] if events else after,
                       more=len(rows) > limit)
         if raw_gone(int(task_id)):

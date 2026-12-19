@@ -1770,6 +1770,296 @@ def app_servers_view(team):
              "mode_door": door_says(h), "mode_door_at": door_says_at(h)} for h in names]
 
 
+# ---- the owner's Release B collection reads (SPEC-V34 B3 and B4)
+#
+# GET /ui/resources, /ui/machines, /ui/servers, /ui/tasks/<id>/events, /ui/mobile/chat/<agent> and /ui/history take
+# optional Release B parameters (filters, cursors, slices) for the owner's MCP adapters and for a shell. Three forms
+# (3.A1.3, the fifth category): a call with none of them, without clean_hidden=1 and without mcp_pack=2, gets the
+# answer of before, byte for byte; clean_hidden=1 alone keeps that answer's order and pages and adds only step 2 (the
+# hidden characters, hidden_counted), `_mcp_meta` and applied ["clean_hidden"]; any Release B parameter applies it and
+# echoes `applied`, with every item whole. Only mcp_pack=2 packs the answer into OWNER_PACK_MOST double-encoded bytes
+# (3.A1.1), with at least one item while one is left (the floor of B3), and gives a long item of a list that has a read
+# of one item as its start and digest, which that read gives in full, bound to the digest. scrub() first, always.
+OWNER_PACK_ITEM_MOST = 16000        # double-encoded bytes of one item of a packed page above which it is a preview
+OWNER_PREVIEW_MOST = 1500           # double-encoded bytes of the start of a long item's text (text_preview)
+OWNER_SLICE_CHARS = 8000            # characters of one slice at most (char_limit)
+OWNER_PAGE_LIMIT = 50               # items of one list of a collection when the call gives no limit
+OWNER_PACK_SLACK = 512              # bytes that packing keeps free for the page's cursors and counts (checked after)
+OWNER_TOKEN_MOST = 8192             # characters of an opaque cursor that the hub reads at most
+OWNER_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def owner_b_form(query, names, where):
+    """The Release B form of one read that the call asks for (SPEC-V34 B3): None for the call of before (no parameter
+    of `names`, no clean_hidden=1, no mcp_pack), else {given, clean, packed, paged, where, applied}. `paged`: a
+    Release B parameter or mcp_pack=2, which give the Release B pages; without it the form is clean_hidden=1 alone.
+    Each name is read once, in its order, before any check, so a route reads the same words whatever their values.
+    Refusal 400 for a clean_hidden other than 0 or 1 and an mcp_pack other than 2."""
+    given = [key for key in names if key in query]
+    clean = owner_read_flag(query, "clean_hidden")
+    packed = "mcp_pack" in query
+    if packed and query["mcp_pack"] != "2":
+        raise Refusal(400, "mcp_pack must be 2")
+    if not (given or clean or packed):
+        return None
+    return {"given": given, "clean": clean, "packed": packed, "paged": bool(given) or packed, "where": where,
+            "applied": owner_read_applied(query, (*names, "clean_hidden", "mcp_pack"))}
+
+
+def owner_b_limit(query, most, default):
+    """The `limit` of a Release B page: 1 to `most`, `default` when the call gives none."""
+    return owner_read_number(query, "limit", 1, most) if "limit" in query else default
+
+
+def owner_b_text(query, key, most=256):
+    """A text parameter of a Release B read (a name, a cursor of a name): None when absent, else 1 to `most`
+    characters."""
+    value = query.get(key)
+    if value is not None and not 0 < len(value) <= most:
+        raise Refusal(400, f"{key} must be a text of 1 to {most} characters")
+    return value
+
+
+def owner_b_chars(query):
+    """(char_offset, char_limit) of a slice, checked: char_offset 0 to OWNER_READ_MAX (0 when absent), char_limit 1 to
+    OWNER_SLICE_CHARS (OWNER_SLICE_CHARS when absent)."""
+    return (owner_read_number(query, "char_offset", 0, OWNER_READ_MAX) if "char_offset" in query else 0,
+            owner_read_number(query, "char_limit", 1, OWNER_SLICE_CHARS) if "char_limit" in query
+            else OWNER_SLICE_CHARS)
+
+
+def owner_b_digest(query, key):
+    """The digest parameter `key` of a slice: required, 64 lowercase hex digits."""
+    value = query.get(key)
+    if value is None or not OWNER_DIGEST.fullmatch(value):
+        raise Refusal(400, f"{key} is required: the 64 hex digits that the page gave")
+    return value
+
+
+def owner_b_scrub(value, form):
+    """Mask whole values before display or packing. Record any change for the page's _mcp_meta."""
+    safe = scrub(value)
+    if form is not None and form["clean"] and safe != value:
+        form["masked"] = True
+    return safe
+
+
+def owner_clean_only(answer, form):
+    """clean_hidden=1 alone on a Release B route (SPEC-V34 B3): the answer of before, after scrub(), in its order and
+    whole, with step 2 on each text, applied ["clean_hidden"] and `_mcp_meta`."""
+    shown = OwnerShown(True, form["where"])
+    out = shown.walk(answer)
+    out.update(applied=form["applied"], _mcp_meta=shown.meta(form.get("masked")))
+    return out
+
+
+def owner_pack(items, answer, fit=None, floor=True, slack=OWNER_PACK_SLACK):
+    """mcp_pack=2 (SPEC-V34 B3): the leading items of `items` (after steps 1 and 2) that the page answer(kept) has room
+    for within OWNER_PACK_MOST double-encoded bytes, as the page gives them. fit(item, room, first): the item within
+    `room` bytes (whole, or as a preview of a long item), or None when it has no room; without fit each item is whole
+    or not given. With `floor` the first item is given even when the page is then larger: a page moves on while an
+    item is left, and a list with no read of one item gives that item whole (the adapter passes such a page on)."""
+    kept = []
+    used = mcp_double_bytes(answer(kept)) + slack
+    for item in items:
+        room = OWNER_PACK_MOST - used - (1 if kept else 0)
+        first = floor and not kept
+        one = fit(item, room, first) if fit else item
+        if one is None:
+            break
+        cost = mcp_double_bytes(one) - 2            # its bytes inside the list: no quotes of its own
+        if cost > room and not first:
+            break
+        kept.append(one)
+        used += cost + (1 if len(kept) > 1 else 0)
+    while len(kept) > (1 if floor else 0) and mcp_double_bytes(answer(kept)) > OWNER_PACK_MOST:
+        kept.pop()
+    return kept
+
+
+def owner_preview(item, key, room, marks):
+    """A long item of a packed page as its preview (SPEC-V34 B3): `item` without its text `key`, with `marks` (the
+    whole text's length, digest and cut mark) and text_preview, the start of that text (after step 2) within
+    OWNER_PREVIEW_MOST bytes and within what `room` leaves."""
+    out = dict({k: v for k, v in item.items() if k != key}, **marks, text_preview="")
+    left = room - (mcp_double_bytes(out) - 2) + owner_read_bytes("")
+    out["text_preview"] = owner_read_cut(item.get(key) or "", max(0, min(OWNER_PREVIEW_MOST, left)))
+    return out
+
+
+def owner_slice(whole, offset, limit, answer, packed):
+    """Return the requested characters after scrub(). Only mcp_pack=2 limits the slice by encoded size."""
+    total, start = len(whole), min(offset, len(whole))
+    low, high = (1 if start < total else 0), min(limit, total - start)
+    if not packed:
+        return answer(start, high)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if mcp_double_bytes(answer(start, mid)) <= OWNER_PACK_MOST:
+            low = mid
+        else:
+            high = mid - 1
+    return answer(start, low)
+
+
+def owner_slice_fields(whole, start, n, offset, shown):
+    """The fields of a slice that answer(start, n) gives (owner_slice): its place, its count and its text, after step 2
+    (`shown`, an OwnerShown)."""
+    more = start + n < len(whole)
+    return {"char_offset": offset, "chars_returned": n, "total_chars": len(whole),
+            "next_char_offset": start + n if more else None, "more": more, "text": shown.text(whole[start:start + n])}
+
+
+def owner_token(value):
+    """An opaque cursor of a Release B page (3.A4.5): its JSON list, base64url without padding."""
+    return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).decode().rstrip("=")
+
+
+def owner_token_read(query, key, size):
+    """The JSON list of `size` values of the opaque cursor `key` (owner_token), or a Refusal 400 for a text that is no
+    such cursor. The caller checks each value's type and range before SQLite binds it, and its db."""
+    text = query.get(key) or ""
+    try:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", text) or len(text) > OWNER_TOKEN_MOST:
+            raise ValueError(key)
+        value = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
+    except (ValueError, RecursionError):
+        value = None
+    if not isinstance(value, list) or len(value) != size or not isinstance(value[0], str):
+        raise Refusal(400, f"{key} is not a cursor that this hub gave")
+    return value
+
+
+def owner_token_number(value, low=1):
+    """A whole number of a decoded cursor, `low` to OWNER_READ_MAX (no bool), else None."""
+    return value if type(value) is int and low <= value <= OWNER_READ_MAX else None
+
+
+def owner_token_time(value):
+    """A time of a decoded cursor: a finite number (no bool), else None."""
+    if type(value) is int:
+        return value if -2 ** 63 <= value <= OWNER_READ_MAX else None
+    return value if type(value) is float and math.isfinite(value) else None
+
+
+def owner_lists(answer, parts, form):
+    """One page of a collection read in its Release B form (SPEC-V34 B3), after scrub(): `answer`, the whole answer;
+    `parts`, for each of its lists in page order, (key, the eligible items in page order, more key, next key, the
+    item's field that the next cursor is, how many are eligible: None for len(items), else items holds the first
+    ones). Each list gives up to form["limit"] items, whole; with mcp_pack=2 they are
+    packed in that order into OWNER_PACK_MOST double-encoded bytes, a later list into the room that the earlier ones
+    leave, and the first item of the page is given even when it alone is larger (the floor of B3: none of these lists
+    has a read of one item). With clean_hidden=1, step 2 on each text and `_mcp_meta`."""
+    shown = OwnerShown(form["clean"], form["where"])
+    keys = [part[0] for part in parts]
+    head = {key: [] if key in keys else shown.walk(value) for key, value in answer.items()}
+    rows, forks, counts, taken = {}, {}, {}, {}
+    for key, items, _, _, _, count in parts:
+        counts[key], rows[key], forks[key] = len(items) if count is None else count, [], []
+        for item in items[:form["limit"]]:
+            mine = shown.fork()
+            rows[key].append(mine.walk(item))
+            forks[key].append(mine)
+        taken[key] = rows[key]
+
+    def page():
+        out, total = dict(head), shown.fork()
+        total.add(shown)
+        for key in keys:
+            out[key] = taken[key]
+            for mine in forks[key][:len(taken[key])]:
+                total.add(mine)
+        for key, _, more_key, next_key, field, _ in parts:
+            more = len(taken[key]) < counts[key]
+            out[more_key] = more
+            out[next_key] = taken[key][-1][field] if more and taken[key] else None
+        out["applied"] = form["applied"]
+        if form["clean"]:
+            out["_mcp_meta"] = total.meta(form.get("masked"))
+        return out
+
+    if form["packed"]:
+        for key in keys:
+            taken[key] = []
+        for key in keys:
+            def trial(kept, key=key):
+                taken[key] = kept
+                return page()
+            taken[key] = owner_pack(rows[key], trial, floor=not any(taken[k] for k in keys))
+    return page()
+
+
+# GET /ui/machines (SPEC-V34 B3.2): agent (that agent's machine), server (the agents of that machine), limit (1 to 100,
+# 50) and after_name (the agents whose name is after it). The Release B form gives the rows in the order of their
+# agent's name, which is unique.
+MACHINES_READ = ("agent", "server", "limit", "after_name")
+
+
+def machines_read_form(query):
+    """The Release B form of GET /ui/machines that the call asks for (owner_b_form), checked: a Refusal 400."""
+    form = owner_b_form(query, MACHINES_READ, "a machine")
+    if form is None or not form["paged"]:
+        return form
+    agent = query.get("agent")
+    if agent is not None and not AGENT_NAME.match(agent):
+        raise Refusal(400, "agent must be an agent's name")
+    form.update(agent=agent, server=owner_b_text(query, "server"), after=owner_b_text(query, "after_name"),
+                limit=owner_b_limit(query, 100, OWNER_PAGE_LIMIT))
+    return form
+
+
+def machines_read(answer, form):
+    """Filter the machine status rows by agent and server. Page in agent name order only for Release B."""
+    if not form["paged"]:
+        return owner_clean_only(answer, form)
+    rows = [row for row in answer["machines"] if form["agent"] in (None, row["agent"]) and
+            form["server"] in (None, row["machine"]) and (form["after"] is None or row["agent"] > form["after"])]
+    rows.sort(key=lambda row: row["agent"])
+    return owner_lists(answer, [("machines", rows, "more", "next_after_name", "agent", None)], form)
+
+
+# GET /ui/servers (SPEC-V34 B3.3): server (a name: that server or that server for apps), section (servers | apps),
+# limit (1 to 100, 50, for each list), after_name (servers whose name is after it) and after_app (the same for apps).
+# The Release B form gives both lists in name order, each with its own cursor.
+SERVERS_READ = ("server", "section", "limit", "after_name", "after_app")
+
+
+def servers_read_form(query):
+    """The Release B form of GET /ui/servers that the call asks for (owner_b_form), checked: a Refusal 400 for a
+    section that is neither, both cursors, or a cursor of the other section."""
+    form = owner_b_form(query, SERVERS_READ, "a server")
+    if form is None or not form["paged"]:
+        return form
+    section, server = query.get("section"), owner_b_text(query, "server")
+    after_name, after_app = owner_b_text(query, "after_name"), owner_b_text(query, "after_app")
+    if section not in (None, "servers", "apps"):
+        raise Refusal(400, "section must be servers or apps")
+    if after_name is not None and after_app is not None:
+        raise Refusal(400, "after_name pages the servers and after_app the apps: give one of them")
+    if after_name is not None and section == "apps" or after_app is not None and section == "servers":
+        raise Refusal(400, "after_name goes with section=servers and after_app with section=apps")
+    section = section or ("servers" if after_name is not None else "apps" if after_app is not None else None)
+    form.update(section=section, server=server, after_name=after_name, after_app=after_app,
+                limit=owner_b_limit(query, 100, OWNER_PAGE_LIMIT))
+    return form
+
+
+def servers_read(answer, form):
+    """GET /ui/servers in its Release B form (servers_read_form): `answer`, the answer of before after scrub()."""
+    if not form["paged"]:
+        return owner_clean_only(answer, form)
+
+    def eligible(items, after, section):
+        if form["section"] not in (None, section):
+            return []
+        return [s for s in sorted(items, key=lambda s: s["name"]) if (form["server"] is None or
+                s["name"] == form["server"]) and (after is None or s["name"] > after)]
+    return owner_lists(answer, [("servers", eligible(answer["servers"], form["after_name"], "servers"), "more",
+                                 "next_after_name", "name", None),
+                                ("apps", eligible(answer["apps"], form["after_app"], "apps"), "apps_more",
+                                 "next_after_app", "name", None)], form)
+
+
 def hub_tags(status):
     """The tags of the hub's own machine in Tailscale, out of its `tailscale status --json` (tailnet_status), which every
     server of the fleet joins with: the owner's tailnet policy gives the fleet's machines their rights by these tags,

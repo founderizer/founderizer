@@ -210,7 +210,9 @@ def taken(op, field):
     """The values that the hub takes for one field of one operation, read from the hub, or None where this test does
     not know where the hub keeps them."""
     def pages():
-        return set(owner_mcp.PAGES)
+        # These Release B reads precede their owner tool pages. Require the exact dispatch for each page.
+        staged = {"tasks": ("/ui/tasks", "ui_tasks"), "knowledge_list": ("/ui/knowledge/list", "ui_knowledge_list")}
+        return set(owner_mcp.PAGES) | {page for page, route in staged.items() if route in dispatch("get")}
 
     known = {("fleet_read", "page"): pages,
              ("/ui/triggers/{}/state", "action"): lambda: set(hub.TRIGGER_ACTIONS),
@@ -368,7 +370,8 @@ class ManagerOps(unittest.TestCase):
         sign an agent in to an account of its own choosing."""
         own = ("command", "ended_tasks", "need", "needs", "task_detail", "team_agent", "team_lines",
                "state", "owner_chat", "chat_stop", "conversation", "conversations", "events", "notes", "lessons",
-               "chat_link", "agent_messages", "artifacts", "knowledge", "people", "machines", "servers")
+               "chat_link", "agent_messages", "artifacts", "knowledge", "people", "machines", "servers",
+               "tasks", "knowledge_list")
         self.assertEqual({f"fleet_read page={page}": self.classes.get(f"fleet_read page={page}") for page in own},
                          {f"fleet_read page={page}": "owner" for page in own})
         self.assertEqual(self.classes.get("search_history"), "owner")

@@ -7,6 +7,14 @@ import signal, socket, sqlite3
 import sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 
 
+def owner_pack_route(parts):
+    """The nine GET routes that accept mcp_pack=2 (Owner MCP Release B)."""
+    return (parts in (["ui", "briefing"], ["ui", "tasks"], ["ui", "knowledge", "list"], ["ui", "resources"],
+                      ["ui", "machines"], ["ui", "servers"], ["ui", "history"]) or
+            len(parts) == 4 and (parts[:3] == ["ui", "mobile", "chat"] or
+                                 parts[:2] == ["ui", "tasks"] and parts[3] == "events"))
+
+
 class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "FleetPilotHub/0.1"
@@ -991,8 +999,14 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             if self.body_sent():
                 self.close_connection = True
                 return self.json(400, {"error": "a GET, HEAD or DELETE takes no body"})
-            if self.funnel_refused() or not self.host_allowed() or \
-                    (get_writes(self.route()[0]) and not self.site_allowed()):
+            if self.funnel_refused() or not self.host_allowed():
+                return
+            parts, query = self.route()
+            if get_writes(parts) and not self.site_allowed():
+                return
+            if "mcp_pack" in query and parts[:1] == ["ui"] and not owner_pack_route(parts):
+                if self.ui_allowed():
+                    return self.json(400, {"error": "This read does not accept mcp_pack."})
                 return
             self.get()
         except (BrokenPipeError, ConnectionResetError):
@@ -1182,6 +1196,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_stream(query)
         if parts == ["ui", "state"]:
             return self.ui_state()
+        if parts == ["ui", "tasks"]:
+            return self.ui_tasks(query)
         if parts == ["ui", "tasks", "older"]:           # owner API 1.254
             return self.ui_tasks_older(query)
         if parts == ["ui", "older"]:                    # owner API 1.258
@@ -1282,6 +1298,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_profiles(query)
         if parts == ["ui", "knowledge"]:
             return self.ui_knowledge(query)
+        if parts == ["ui", "knowledge", "list"]:
+            return self.ui_knowledge_list(query)
         if parts == ["ui", "health"]:
             return self.ui_health(query)
         if parts == ["ui", "diagnostics"]:

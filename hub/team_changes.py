@@ -807,20 +807,112 @@ def resource_ids(team, accounts):
     return sorted(ids, key=lambda rid: (list(RESOURCE_LEVELS).index(resource_parts(rid)[0]), rid))
 
 
-def resources_view(team):
-    """GET /ui/resources: the kinds, the owner's marks and every resource with its standing and its holders."""
+def resources_view(team, resources=None, repo_accounts=None):
+    """GET /ui/resources: the kinds, the owner's marks and every resource with its standing and its holders.
+    resources and repo_accounts: the lists of a page of the Release B form (resources_read) in place of every one."""
     accounts = {a["email"]: google_services(a) for a in google_view(team)["accounts"]}
     return {"kinds": [{"kind": kind, "title": RESOURCE_TITLES[kind], "word": RESOURCE_WORDS[kind],
                        "levels": list(levels), "needs": RESOURCE_NEEDS[kind]}
                       for kind, levels in RESOURCE_LEVELS.items() if kind != "server"],     # the app gives these
             "audience": RESOURCE_AUDIENCE, "limit": RESOURCE_LIMIT,
-            "resources": [resource_view(rid, team, accounts) for rid in resource_ids(team, accounts)],
+            "resources": [resource_view(rid, team, accounts) for rid in resource_ids(team, accounts)]
+            if resources is None else resources,
             # the owner's level for each repository of a GitHub account (REPO_ACCOUNT): no row of the page's list
-            "repo_accounts": [{"account": resource_parts(rid)[1][:-2], "max": entry["max"],
-                               "to": entry.get("to", RESOURCE_AUDIENCE)}
-                              for rid, entry in sorted((team.get("resources") or {}).items())
-                              if rid.startswith("repo:") and REPO_ACCOUNT.fullmatch(resource_parts(rid)[1])
-                              and isinstance(entry, dict) and entry.get("max")]}
+            "repo_accounts": repo_accounts_view(team) if repo_accounts is None else repo_accounts}
+
+
+def repo_accounts_view(team):
+    """The owner's level for each repository of a GitHub account (REPO_ACCOUNT), in the order of its row
+    repo:<account>/* (so "a-b" before "a")."""
+    return [{"account": resource_parts(rid)[1][:-2], "max": entry["max"], "to": entry.get("to", RESOURCE_AUDIENCE)}
+            for rid, entry in sorted((team.get("resources") or {}).items())
+            if rid.startswith("repo:") and REPO_ACCOUNT.fullmatch(resource_parts(rid)[1])
+            and isinstance(entry, dict) and entry.get("max")]
+
+
+# GET /ui/resources (SPEC-V34 B3.1): agent (the resources that this agent holds), kind (one kind, or several with
+# commas), needs (the resources that use this catalog secret), query (words in a resource's id or title, or in an
+# account), section (resources | repo_accounts), limit (1 to 100, 50, for each list), after_id (resources after this id
+# in the page's order: by kind, then id) and after_account (accounts after this one). The filters run before any
+# resource is built, so a page reads the grant history of its own resources alone. agent, kind other than repo and needs
+# leave no account: an account is the owner's level for every repository of it, which no agent holds and no secret
+# serves. The Release B form gives repo_accounts by account, so "a" comes before "a-b".
+RESOURCES_READ = ("agent", "kind", "needs", "query", "section", "limit", "after_id", "after_account")
+
+
+def resources_read_form(query):
+    """The Release B form of GET /ui/resources that the call asks for (owner_b_form), checked: a Refusal 400."""
+    form = owner_b_form(query, RESOURCES_READ, "a resource")
+    if form is None or not form["paged"]:
+        return form
+    agent, section = query.get("agent"), query.get("section")
+    kinds = [k.strip() for k in query["kind"].split(",")] if "kind" in query else None
+    after_id, after_account = owner_b_text(query, "after_id"), owner_b_text(query, "after_account")
+    if agent is not None and not AGENT_NAME.match(agent):
+        raise Refusal(400, "agent must be an agent's name")
+    if kinds is not None and (not kinds or any(k not in RESOURCE_LEVELS for k in kinds)):
+        raise Refusal(400, f"kind is one of {', '.join(RESOURCE_LEVELS)}, or several of them with commas")
+    if section not in (None, "resources", "repo_accounts"):
+        raise Refusal(400, "section must be resources or repo_accounts")
+    if after_id is not None and after_account is not None:
+        raise Refusal(400, "after_id pages the resources and after_account the accounts: give one of them")
+    if after_id is not None and section == "repo_accounts" or after_account is not None and section == "resources":
+        raise Refusal(400, "after_id goes with section=resources and after_account with section=repo_accounts")
+    if after_id is not None and not resource_parts(after_id)[0]:
+        raise Refusal(400, "after_id must be the id of a resource, as the page gave it")
+    section = section or ("resources" if after_id is not None else "repo_accounts" if after_account is not None
+                          else None)
+    form.update(agent=agent, kinds=kinds, needs=owner_b_text(query, "needs"), words=owner_b_text(query, "query"),
+                section=section, after_id=after_id, after_account=after_account,
+                limit=owner_b_limit(query, 100, OWNER_PAGE_LIMIT))
+    return form
+
+
+def resources_read(team, form, generation, revision, sha):
+    """Read the Release B page from the caller's state_moment(). Return the rows before scrub() in the original
+    order and the full count of eligible resources.
+    Only the resources of the page are built (resource_view reads each one's grants). `github.unreached` is of the
+    page's repositories, and always an object."""
+    accounts = {a["email"]: google_services(a) for a in google_view(team)["accounts"]}
+    order, words = list(RESOURCE_LEVELS), (form["words"] or "").lower()
+
+    def key(rid):
+        return order.index(resource_parts(rid)[0]), rid
+
+    def keeps(rid):
+        kind, what = resource_parts(rid)
+        if form["kinds"] is not None and kind not in form["kinds"]:
+            return False
+        if form["agent"] is not None and form["agent"] not in {h["agent"] for h in resource_holders(kind, what, team)}:
+            return False
+        if form["needs"] is not None and form["needs"] not in resource_uses(kind, what, team)[0]:
+            return False
+        return not words or any(words in scrub(text).lower() for text in (rid, resource_title(kind, what, team)))
+    eligible = [] if form["section"] == "repo_accounts" else [
+        rid for rid in resource_ids(team, accounts)
+        if (form["after_id"] is None or key(rid) > key(form["after_id"])) and keeps(rid)]
+    held = form["agent"] is None and form["needs"] is None and (form["kinds"] is None or "repo" in form["kinds"])
+    owned = [] if form["section"] == "resources" or not held else sorted(
+        (a for a in repo_accounts_view(team) if (form["after_account"] is None or a["account"] > form["after_account"])
+         and (not words or words in scrub(a["account"]).lower())), key=lambda a: a["account"])
+    page = [resource_view(rid, team, accounts) for rid in eligible[:form["limit"]]]
+    answer = dict(resources_view(team, page, owned), db=generation, revision=revision, sha256=sha)
+    answer["github"] = {"unreached": github_unreached(r["what"] for r in page if r["kind"] == "repo")}
+    return answer, len(eligible)
+
+
+def resources_page(answer, count, form):
+    """The page of resources_read after scrub(): `count` resources are eligible, of which `answer` holds the first
+    ones, and every eligible account. With mcp_pack=2 the packing may leave out repositories of the page, and
+    `github.unreached` keeps only those of the resources that the page gives."""
+    out = owner_lists(answer, [("resources", answer["resources"], "more", "next_after_id", "id", count),
+                               ("repo_accounts", answer["repo_accounts"], "repo_accounts_more", "next_after_account",
+                                "account", None)], form)
+    given = {r["what"] for r in out["resources"] if r.get("kind") == "repo"}
+    unreached = out["github"].get("unreached") if isinstance(out["github"], dict) else None
+    out["github"] = dict(out["github"] if isinstance(out["github"], dict) else {},
+                         unreached={k: v for k, v in (unreached or {}).items() if k in given})
+    return out
 
 
 def save_resource(body):
