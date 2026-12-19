@@ -2792,9 +2792,8 @@ def hub_measure_past(name, agent, window_days, t0, days=56):
 # An agent had one upward verb, and it cost the task: ask_my_requester sets state='input-required' and tells the
 # session to stop. So an agent that was not blocked but had something worth saying had to block itself to say it, and
 # said nothing. report_up is the verb that costs nothing: it changes no state, it counts as a step (activity), and it
-# goes one level up, to tasks.requester - the lead for a subtask, the manager otherwise. A worker still cannot reach
-# the owner and cannot pass its lead; severity changes how it is delivered and never who gets it. One kind is the
-# exception: a proposal needs the owner, so it goes to the fleet manager's weekly list for him (AUTONOMY.md P3).
+# normally goes one level up to tasks.requester. Proposals and harness reports go directly to the fleet manager.
+# Severity changes how a report is delivered and never who gets it. A worker still cannot reach the owner.
 
 REPORT_KINDS = {
     "outside_task": "something this agent found that its own task does not cover",
@@ -2803,10 +2802,13 @@ REPORT_KINDS = {
                          "repository",
     "capacity": "what the work needs and the fleet does not have",
     "risk": "something that can go wrong, and what it would cost",
+    "harness": "tool, rule, token or runtime snag that held up work (manager, no wake)",
     # AUTONOMY.md P3: it goes to the fleet manager's weekly list for the owner, whoever gave the task
     "proposal": "an improvement that needs the owner -- new money, or a change of how the fleet works -- with its "
                 "evidence, its cost and how to undo it",
 }
+# The report history stream otherwise copies the free text into both agents' search indexes.
+HISTORY_BY_NAME["report"].where = "r.kind <> 'harness'"
 REPORT_SEVERITY = ("note", "soon", "now")
 REPORT_DECISIONS = {
     "task": "it becomes work: name the task you made for it",
@@ -2912,16 +2914,15 @@ def report_line(r):
 
 
 def open_reports(to_agent=None, kinds=True):
-    """The reports that wait for a decision, oldest first. A lesson_for_others wants no decision, and a proposal waits
-    for the fleet manager's weekly list, so both are out of the set that the sweep counts; they are still in a list
-    the receiver reads, and decide_report still takes them."""
+    """Open reports, oldest first. With kinds=False the sweep skips lessons and harness reports, which need no
+    decision, and proposals, which wait for the manager's weekly list. All remain visible and can be decided."""
     where = "decided IS NULL AND collapsed_into IS NULL"
     args = []
     if to_agent:
         where += " AND to_agent=?"
         args.append(to_agent)
     if not kinds:
-        where += " AND kind NOT IN ('lesson_for_others','proposal')"
+        where += " AND kind NOT IN ('lesson_for_others','proposal','harness')"
     return q(f"SELECT * FROM reports WHERE {where} ORDER BY id", tuple(args))
 
 
@@ -3005,7 +3006,9 @@ def report_feedback(agent, task_id=None):
     if not rows:
         return ""
     apart = apart_task_person(task_id) is not None
-    said = "; ".join(f"{upref(r['id'])} ({clip(r['text'], 80)}) -> {r['decided_by']} says "
+    # The next start is an event. Refer to a harness report by id and kind without copying its text there.
+    said = "; ".join(f"{upref(r['id'])} ({'harness' if r['kind'] == 'harness' else clip(r['text'], 80)})"
+                     + f" -> {r['decided_by']} says "
                      + ("it was wrong" if r["decision"] == "wrong" else r["decision"])
                      + (f": {clip(r['note'], 120)}" if r["note"] and not apart else "")
                      + (f" ({tref(r['became_task'])})" if r["became_task"] else "")
@@ -3052,17 +3055,28 @@ def t_report_up(agent, a):
     t = get_task(tid, owner=agent)
     if t["state"] in TERMINAL:
         raise ToolError(f"{tref(tid)} is already {t['state']}. A finished task reports nothing.")
-    # A proposal is for the owner, so it goes to the fleet manager's weekly list of them, and waits there to be read.
     proposal = kind == "proposal"
-    to = manager_name() if proposal else t["requester"]
+    harness = kind == "harness"
+    to = manager_name() if proposal or harness else t["requester"]
     command, stored = agent_write(agent, "report_up", a, {"task_id": tref(tid), "kind": kind, "text": text,
                                                           "about": about, "severity": severity})
+    if harness:
+        # call_tool records its private copy of the arguments after this returns, including on a replay.
+        # Keep the free text only in reports. The request digest above still covers both fields.
+        a.pop("text")
+        a.pop("about", None)
     if stored:
         return stored["text"]
     t0 = now()
-    delivered, lowered = report_price(agent, severity, about, t0) if not proposal else \
-        ("note", None if severity == "note" else f"a proposal waits for {to}'s weekly list for the owner, so it went "
-                                                 f"in as note.")
+    if proposal:
+        delivered = "note"
+        lowered = None if severity == "note" else (f"a proposal waits for {to}'s weekly list for the owner, "
+                                                   "so it went in as note.")
+    elif harness and severity == "now":
+        # An immediate event would copy the report text and ask the manager for a decision.
+        delivered, lowered = "note", f"a harness report does not wake {to}, so it went in as note."
+    else:
+        delivered, lowered = report_price(agent, severity, about, t0)
     head = report_head(to, kind, about, text, t0, tid)
     # filed_under reads with q1, which commits, so it is read here and not inside the transaction below: a read that
     # commits there would commit the half-written report. event_rows says the same of every other emit on this path.
@@ -3111,8 +3125,7 @@ def t_report_up(agent, a):
 
 
 def t_decide_report(agent, a):
-    """The requester decides one report. Every report must be decided, including the one that was wrong: that answer
-    is the only feedback that stops an agent filing noise."""
+    """The receiver decides one report, including an optional one, and the sender gets the answer."""
     rid = parse_report(a.get("report_id"))
     decision = str(a.get("decision") or "").strip().lower()
     note = str(a.get("note") or "").strip()
@@ -4626,9 +4639,11 @@ def resume_lines(t0):
                    + (f"; and {len(asks) - RESUME_ROWS} more" if len(asks) > RESUME_ROWS else "") + ". answer.")
     reports = managers_reports()
     if reports:
-        out.append(f"Reports waiting for your decision ({len(reports)}):")
+        harness = any(r["kind"] == "harness" for r in reports[:RESUME_ROWS])
+        title = "Open reports" if harness else "Reports waiting for your decision"
+        out.append(f"{title} ({len(reports)}):")
         out += [report_line(r) for r in reports[:RESUME_ROWS]]
-        out.append("  decide_report.")
+        out.append("  decide_report is optional for harness reports." if harness else "  decide_report.")
     # a join item (Teams design 4, S9) is the hub's own, and the owner's alone: the manager has nothing to do with it
     needs = [r for r in q("SELECT * FROM needs WHERE answer IS NULL AND kind IS NOT ? ORDER BY id", (JOIN_KIND,))
              if not need_marked(r)]     # B5's way up: its card is its answer session's, and its title the asker's

@@ -3,7 +3,8 @@
 Covers: all 7 typed CanvasOperations with atomic rollback, Manager deletion/reparent/V5-M4 human-invite guards,
 cycle detection, bounded coordinates, secret-leak refusal (GuideBoxRefusal parity), V4-M10 safe website URL
 filtering & untrusted outside-data wrapping, LLM proposal validation, deterministic chat turns, and Hub
-GET /ui/company/templates + POST /ui/company/assistant/propose (proposal-only, zero team.json mutation).
+GET /ui/company/templates + POST /ui/company/assistant/propose (proposal-only, zero team.json mutation), and
+Unhobbling Slice 5a: fail-closed Shell-off defaults, clean refusal of an empty canvas, and malformed-payload safety.
 
 python3 -m unittest -v test_canvas_assistant
 """
@@ -144,6 +145,201 @@ class SecretGuardAndWebsiteSafetyTests(unittest.TestCase):
         self.assertEqual(hints["summary"], "Independent studio building calm digital products.")
 
 
+class ShellOffDefaultTests(unittest.TestCase):
+    """Unhobbling Slice 5a: a node without an explicit capabilities list fails closed to Shell-off unless it is the
+    Manager or a technical (engineering, development, ops, QA) title; an explicit list is always kept as given."""
+
+    PUBLIC = ("Support Specialist", "Customer Success Lead", "Sales Lead", "Marketing Coordinator",
+              "Social Media Manager", "Community Manager", "Front Desk", "Public Chat Agent", "Order Support",
+              "Support Engineer", "Sales Engineer", "Marketing Ops", "Client Intake")
+    OTHER = ("Finance & Admin", "Designer", "Research Analyst", "Bookkeeper", "Project Manager")
+    TECHNICAL = ("Backend Engineer", "Software Developer", "DevOps Engineer", "Operations Lead", "Engineering Lead",
+                 "Release Manager", "SRE")
+
+    def setUp(self):
+        self.nodes = canvas_assistant.template_by_id("agency")["nodes"]
+
+    def _deterministic_caps(self, title):
+        res = canvas_assistant.propose_turn(f"Add a {title}", self.nodes, company_name="Costa Studio")
+        self.assertEqual(len(res["cards"]), 1, title)
+        return res["cards"][0]["operations"][0]["capabilities"]
+
+    def test_deterministic_add_is_shell_off_for_customer_facing_and_unknown_titles(self):
+        for title in self.PUBLIC + self.OTHER:
+            caps = self._deterministic_caps(title)
+            self.assertNotIn("shell", caps, title)
+            self.assertNotIn("browser", caps, f"{title}: the Browser box goes only with the Shell box (D2)")
+            self.assertEqual(caps, ["web"], title)
+
+    def test_deterministic_add_keeps_shell_on_for_technical_titles(self):
+        for title in self.TECHNICAL:
+            self.assertEqual(self._deterministic_caps(title), ["shell", "web"], title)
+        self.assertEqual(self._deterministic_caps("QA Specialist"), ["shell", "web", "browser"])
+
+    def test_add_agent_operation_without_capabilities_fails_closed(self):
+        after = canvas_assistant.apply_operations(self.nodes, [
+            {"op": "add_agent", "id": "helpdesk", "display_name": "Ana", "role": "worker",
+             "title": "Customer Support", "reports_to": "leo"},
+            {"op": "add_agent", "id": "builder", "display_name": "Bo", "role": "worker",
+             "title": "Backend Engineer", "reports_to": "leo"},
+            {"op": "add_agent", "id": "nocaps", "display_name": "Cy", "role": "lead",
+             "title": "Partnerships", "capabilities": None},
+        ])
+        by_id = {n["id"]: n for n in after}
+        self.assertEqual(by_id["helpdesk"]["capabilities"], ["web"])
+        self.assertEqual(by_id["builder"]["capabilities"], ["shell", "web"])
+        self.assertEqual(by_id["nocaps"]["capabilities"], ["web"])
+
+    def test_model_proposal_without_capabilities_fails_closed(self):
+        model = (
+            '<canvas_proposal>{"cards":[{"prompt":"Add a public chat agent","operations":[{"op":"add_agent",'
+            '"id":"chat","display_name":"Mia","role":"worker","title":"Public Chat Support"}]}]}</canvas_proposal>'
+        )
+        res = canvas_assistant.propose_turn("Add chat", self.nodes, model_output=model)
+        self.assertEqual(len(res["cards"]), 1)
+        preview = canvas_assistant.apply_operations(self.nodes, res["cards"][0]["operations"])
+        self.assertEqual({n["id"]: n for n in preview}["chat"]["capabilities"], ["web"])
+
+    def test_normalized_node_without_capabilities_fails_closed_but_manager_keeps_shell(self):
+        nodes = [
+            {"id": "manager", "display_name": "Juno", "role": "manager", "title": "Fleet Manager"},
+            {"id": "iris", "display_name": "Iris", "role": "worker", "title": "Front Desk", "reports_to": "manager"},
+            {"id": "leo", "display_name": "Leo", "role": "worker", "title": "Developer", "reports_to": "manager"},
+        ]
+        by_id = {n["id"]: n for n in canvas_assistant.apply_operations(nodes, [])}
+        self.assertEqual(by_id["manager"]["capabilities"], ["shell", "web"])
+        self.assertEqual(by_id["iris"]["capabilities"], ["web"])
+        self.assertEqual(by_id["leo"]["capabilities"], ["shell", "web"])
+
+    def test_explicit_capabilities_are_kept_and_browser_without_shell_is_refused_on_new_agents(self):
+        after = canvas_assistant.apply_operations(self.nodes, [
+            {"op": "add_agent", "id": "ana", "display_name": "Ana", "role": "worker", "title": "Customer Support",
+             "capabilities": ["shell", "web"]},
+            {"op": "add_agent", "id": "bo", "display_name": "Bo", "role": "worker", "title": "Backend Engineer",
+             "capabilities": []},
+        ])
+        by_id = {n["id"]: n for n in after}
+        self.assertEqual(by_id["ana"]["capabilities"], ["shell", "web"], "an explicit Shell-on choice is kept")
+        self.assertEqual(by_id["bo"]["capabilities"], [], "an explicit Shell-off choice is kept")
+        with self.assertRaises(canvas_assistant.CanvasError) as cm:
+            canvas_assistant.apply_operations(self.nodes, [
+                {"op": "add_agent", "id": "cy", "display_name": "Cy", "role": "worker", "title": "Designer",
+                 "capabilities": ["web", "browser"]},
+            ])
+        self.assertEqual(cm.exception.code, "browser_shell_off")
+
+    def test_templates_keep_their_explicit_capabilities(self):
+        # Template content is Slice 5b (owner yes); this slice must not change it.
+        caps = {(t["id"], n["id"]): n["capabilities"] for t in canvas_assistant.starter_templates() for n in t["nodes"]}
+        self.assertEqual(caps[("agency", "iris")], ["web"])
+        self.assertEqual(caps[("saas", "leo")], ["shell", "web", "browser"])
+        self.assertEqual(caps[("agency", "marco")], ["shell", "web"])
+        self.assertEqual(caps[("blank", "manager")], ["shell", "web"])
+
+    def test_team_projection_mirrors_the_hub_shell_rule(self):
+        nodes = canvas_assistant.team_to_canvas_nodes({"agents": {
+            "manager": {"role": "manager"},
+            "iris": {"role": "worker", "can": ["web"]},
+            "leo": {"role": "worker"},
+        }})
+        by_id = {n["id"]: n for n in nodes}
+        self.assertEqual(by_id["iris"]["capabilities"], ["web"])
+        self.assertEqual(by_id["leo"]["capabilities"], ["shell", "web"], "the hub reads no `can` list as Shell-on")
+
+
+class EmptyAndMalformedPayloadTests(unittest.TestCase):
+    """Unhobbling Slice 5a: no input to canvas_assistant raises anything other than a typed CanvasError."""
+
+    def setUp(self):
+        self.nodes = canvas_assistant.template_by_id("agency")["nodes"]
+
+    def assertCanvasError(self, code, fn, *args, **kwargs):
+        with self.assertRaises(canvas_assistant.CanvasError) as cm:
+            fn(*args, **kwargs)
+        self.assertEqual(cm.exception.code, code)
+
+    def test_empty_or_manager_less_nodes_are_refused_cleanly(self):
+        for message in ("Add a Sales Lead", "Remove Iris", "Invite ana@costastudio.com to Marco", "hello"):
+            self.assertCanvasError("missing_manager", canvas_assistant.propose_turn, message, [])
+        no_manager = [n for n in self.nodes if n["role"] != "manager"]
+        self.assertCanvasError("missing_manager", canvas_assistant.propose_turn, "Add a Sales Lead", no_manager)
+        self.assertCanvasError("missing_manager", canvas_assistant.apply_operations, [], [])
+        model = '<canvas_proposal>{"reply":"Hi","cards":[]}</canvas_proposal>'
+        self.assertCanvasError("missing_manager", canvas_assistant.propose_turn, "Hi", [], model_output=model)
+
+    def test_non_list_nodes_and_duplicate_ids_are_refused_cleanly(self):
+        for bad in (None, {}, "nodes", 5, [None], [1], [[]]):
+            with self.assertRaises(canvas_assistant.CanvasError, msg=repr(bad)):
+                canvas_assistant.propose_turn("Add a Sales Lead", bad)
+        self.assertCanvasError("duplicate_agent_id", canvas_assistant.propose_turn, "Add a Sales Lead",
+                               self.nodes + [copy.deepcopy(self.nodes[1])])
+
+    def test_unhashable_and_non_text_values_never_raise_type_error(self):
+        bad_node = dict(self.nodes[0], role=["manager"])
+        self.assertCanvasError("invalid_role", canvas_assistant.apply_operations, [bad_node], [])
+        for bad_id in (["marco"], {"id": "marco"}, 7, None):
+            for op in ("update_details", "remove_agent", "move_agent"):
+                self.assertCanvasError("agent_not_found", canvas_assistant.apply_operations, self.nodes,
+                                       [{"op": op, "id": bad_id, "position": {"x": 1, "y": 1}}])
+            for op in ("invite_human", "clear_human_invite"):
+                self.assertCanvasError("agent_not_found", canvas_assistant.apply_operations, self.nodes,
+                                       [{"op": op, "agent_id": bad_id, "email": "ana@costastudio.com"}])
+            self.assertCanvasError("invalid_parent", canvas_assistant.apply_operations, self.nodes,
+                                   [{"op": "reparent_agent", "id": "sofia", "reports_to": bad_id}])
+        for bad_parent in (["marco"], {"a": 1}, 7):
+            self.assertCanvasError("invalid_parent", canvas_assistant.apply_operations, self.nodes, [
+                {"op": "add_agent", "id": "zed", "display_name": "Zed", "role": "worker", "title": "Writer",
+                 "reports_to": bad_parent}])
+        for bad_op in (None, [], "add_agent", {"op": ["add_agent"]}, {"id": "marco"}):
+            self.assertCanvasError("invalid_operation", canvas_assistant.apply_operations, self.nodes, [bad_op])
+        self.assertCanvasError("unknown_operation", canvas_assistant.apply_operations, self.nodes,
+                               [{"op": "grant_secret", "id": "marco"}])
+        for bad_ops in (None, {}, "ops"):
+            self.assertCanvasError("too_many_operations", canvas_assistant.apply_operations, self.nodes, bad_ops)
+
+    def test_huge_integer_coordinates_are_refused_cleanly(self):
+        for pos in ({"x": 10 ** 400, "y": 0}, {"x": 0, "y": -(10 ** 400)}, {"x": float("inf"), "y": 0}):
+            self.assertCanvasError("invalid_coordinate", canvas_assistant.apply_operations, self.nodes,
+                                   [{"op": "move_agent", "id": "marco", "position": pos}])
+
+    def test_malformed_model_proposals_are_refused_cleanly(self):
+        for raw in ("[" * 100000, "{" * 50000, "not json", "[1, 2]", "<canvas_proposal>[]</canvas_proposal>"):
+            self.assertCanvasError("malformed_proposal", canvas_assistant.parse_model_proposal, raw, self.nodes)
+        self.assertCanvasError("invalid_model_output", canvas_assistant.parse_model_proposal, {"cards": []}, self.nodes)
+        for cards in ('"cards"', '{"a": 1}', '7'):
+            self.assertCanvasError("invalid_cards", canvas_assistant.parse_model_proposal,
+                                   '{"cards": %s}' % cards, self.nodes)
+        for card in ('null', '"card"', '[]'):
+            self.assertCanvasError("invalid_card", canvas_assistant.parse_model_proposal,
+                                   '{"cards": [%s]}' % card, self.nodes)
+        self.assertCanvasError("empty_card_operations", canvas_assistant.parse_model_proposal,
+                               '{"cards": [{"prompt": "x", "operations": {}}]}', self.nodes)
+
+    def test_bad_message_and_website_values_are_refused_cleanly(self):
+        for message in (None, "", "   ", 5, ["Add a Sales Lead"]):
+            self.assertCanvasError("empty_message", canvas_assistant.propose_turn, message, self.nodes)
+        for website in ("https://costastudio.com:99999/", "https://[abc/", "http://costastudio.com:port/", 5, ["x"]):
+            with self.assertRaises(canvas_assistant.CanvasError, msg=repr(website)):
+                canvas_assistant.propose_turn("Add a Sales Lead", self.nodes, website=website)
+
+    def test_team_projection_and_website_hints_tolerate_malformed_values(self):
+        for team in (None, [], "team", {"agents": []}, {"agents": None}, {"agents": "x"}):
+            self.assertEqual(canvas_assistant.team_to_canvas_nodes(team), [], repr(team))
+        nodes = canvas_assistant.team_to_canvas_nodes({"agents": {
+            "manager": {"role": "manager"},
+            "iris": {"role": ["worker"], "can": [{"x": 1}, ["shell"], "web", "web", 3]},
+            "bad": "not a dict",
+        }})
+        by_id = {n["id"]: n for n in nodes}
+        self.assertEqual(set(by_id), {"manager", "iris"})
+        self.assertEqual(by_id["iris"]["role"], "worker")
+        self.assertEqual(by_id["iris"]["capabilities"], ["web"])
+        for html in (None, 5, b"<title>x</title>", ["<title>x</title>"]):
+            hints = canvas_assistant.extract_website_hints(html, "costastudio.com")
+            self.assertEqual(hints["source"], "untrusted_website_data")
+            self.assertEqual(hints["company_name"], "Costastudio")
+
+
 class ProposalAndHubRouteTests(test_ui_api.OwnerAPI):
     def test_model_proposal_validator_and_deterministic_commands(self):
         nodes = canvas_assistant.template_by_id("agency")["nodes"]
@@ -230,12 +426,40 @@ class ProposalAndHubRouteTests(test_ui_api.OwnerAPI):
         self.assertEqual(refused["error"], "private_website")
 
 
+    def test_hub_propose_route_refuses_empty_and_malformed_canvas_with_400_never_500(self):
+        db_id = hub.kv_get("db_id")
+        for nodes, code in (([], "missing_manager"), ([None], "invalid_node"),
+                            ([{"id": "manager", "role": ["manager"], "display_name": "J", "title": "T"}], "invalid_role"),
+                            ([{"id": "manager", "role": "manager", "display_name": "J", "title": "T",
+                               "position": {"x": 10 ** 400, "y": 0}}], "invalid_coordinate")):
+            status, refused = self.request("/ui/company/assistant/propose", {
+                "db": db_id, "message": "Add a Sales Lead", "nodes": nodes})
+            self.assertEqual(status, 400, (nodes, refused))
+            self.assertEqual(refused["error"], code)
+        for website in ("https://costastudio.com:99999/", "https://[abc/"):
+            status, refused = self.request("/ui/company/assistant/propose", {
+                "db": db_id, "message": "Add a Sales Lead", "website": website})
+            self.assertEqual(status, 400, (website, refused))
+            self.assertEqual(refused["error"], "invalid_website")
+        status, refused = self.request("/ui/company/assistant/propose", {
+            "db": db_id, "message": "Add a Sales Lead", "model_output": "[" * 100000})
+        self.assertEqual(status, 400, refused)
+        self.assertEqual(refused["error"], "malformed_proposal")
+
+        # A customer-facing role proposed through the live route is Shell-off by default.
+        status, proposed = self.request("/ui/company/assistant/propose", {"db": db_id, "message": "Add a Support Specialist"})
+        self.assertEqual(status, 200, proposed)
+        self.assertEqual(proposed["cards"][0]["operations"][0]["capabilities"], ["web"])
+
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
     suite.addTests(loader.loadTestsFromTestCase(CanvasOperationsTests))
     suite.addTests(loader.loadTestsFromTestCase(SecretGuardAndWebsiteSafetyTests))
+    suite.addTests(loader.loadTestsFromTestCase(ShellOffDefaultTests))
+    suite.addTests(loader.loadTestsFromTestCase(EmptyAndMalformedPayloadTests))
     suite.addTest(ProposalAndHubRouteTests("test_model_proposal_validator_and_deterministic_commands"))
     suite.addTest(ProposalAndHubRouteTests("test_hub_templates_and_assistant_propose_routes_are_owner_gated_and_proposal_only"))
+    suite.addTest(ProposalAndHubRouteTests("test_hub_propose_route_refuses_empty_and_malformed_canvas_with_400_never_500"))
     return suite
 
 

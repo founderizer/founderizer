@@ -83,6 +83,62 @@ class Base(OwnerAPI):
 
 
 class Reporting(Base):
+    def test_worker_report_schema_offers_harness(self):
+        schema, = [s for role, name, _, _, s in hub.TOOLS if role == "worker" and name == "report_up"]
+        self.assertIn("harness", schema["properties"]["kind"]["enum"])
+
+    def test_harness_goes_to_the_manager_without_waking_it_even_for_a_live_subtask(self):
+        parent = self.new_task(owner="lead")
+        sub = self.new_task(owner="hand", requester="lead", parent=parent)
+        for who, task, severity, delivered in (("vps", self.task, "note", "note"), ("hand", sub, "soon", "soon"),
+                                               ("hand", sub, "now", "note")):
+            answer, err = self.report(who, task, kind="harness", severity=severity, about=hub.tref(task),
+                                      text=f"The {severity} test hit a tool limit.")
+            self.assertFalse(err, answer)
+            row = hub.q1("SELECT * FROM reports ORDER BY id DESC LIMIT 1")
+            self.assertEqual((row["to_agent"], row["severity"], row["delivered"], row["event_id"]),
+                             (hub.manager_name(), severity, delivered, None))
+        self.assertIn("as note", answer)
+        self.assertEqual(self.said() + self.said("lead"), [])
+        self.assertNotIn("[harness]", hub.lead_overview("lead", parent))
+
+    def test_harness_repeats_collapse_only_within_one_person_label(self):
+        hub.TEAM["settings"] = {"people.apart": True}
+        for label in (1, 2, 1):
+            task = self.new_task()
+            hub.q("INSERT INTO task_labels(task,label) VALUES(?,?)", (task, label))
+            answer, err = self.report(task=task, kind="harness", text="The tool timed out.")
+            self.assertFalse(err, answer)
+        self.assertEqual([(r["id"], r["repeats"]) for r in hub.managers_reports()], [(1, 1), (2, 0)])
+        self.assertEqual(hub.q1("SELECT collapsed_into FROM reports WHERE id=3")["collapsed_into"], 1)
+
+    def test_harness_text_stays_in_reports_even_on_replay_and_out_of_diagnostics_and_error_reports(self):
+        marker = "private-harness-731"
+        args = dict(request_id=str(uuid.uuid4()), kind="harness", about=marker, text=f"{marker} tool timed out.")
+        answer, err = self.tool("vps", "report_up", **args)
+        self.assertFalse(err, answer)
+        self.assertEqual(self.tool("vps", "report_up", **args), (answer, False))
+        self.assertEqual(hub.q1("SELECT text FROM reports")["text"], args["text"])
+        # A changed retry produces a real refusal. The diagnostics name the tool and the error report uses its mark.
+        self.assertTrue(self.tool("vps", "report_up", **dict(args, text=marker))[1])
+        with hub.LOCK, patch.dict(hub._error_report):
+            hub.fault_flush(self.clock)
+            body = hub.error_report_body(0, version="unknown")
+        code, view = self.request("/ui/diagnostics?db=test-generation")
+        self.assertEqual(code, 200)
+        for output, tool in ((view, "report_up"), (body, hub.errorreports.mark("report_up"))):
+            self.assertIn(tool, [r["tool"] for r in output["refusals"]])
+            self.assertNotIn(marker, json.dumps(output))
+        # Run the background index too. An ordinary report still enters history for both agents.
+        self.assertFalse(self.report()[1])
+        hub.history_catch_up()
+        self.assertEqual([(r["ref"], r["agent"]) for r in hub.q(
+            "SELECT ref,agent FROM history WHERE src='report' ORDER BY agent")], [("UP-2", "manager"), ("UP-2", "vps")])
+        # Catch a second copy in calls.args, the command receipt, events or any other local table.
+        copies = [line for line in hub.DB.iterdump() if marker in line]
+        self.assertEqual(len(copies), 1, copies)
+        self.assertTrue(copies[0].startswith('INSERT INTO "reports"'))
+
     def test_a_report_leaves_the_task_running_and_counts_as_a_step(self):
         before = dict(hub.q1("SELECT * FROM tasks WHERE id=?", (self.task,)))
         self.clock += 60
@@ -307,6 +363,25 @@ class Sweep(Base):
 
     def chases(self):
         return [t for t in self.said() if t.startswith("[hub] You read these and left them open")]
+
+    def test_harness_is_visible_and_decidable_but_never_chased(self):
+        answer, err = self.report(kind="harness", text="The runtime lost the tool list.")
+        self.assertFalse(err, answer)
+        self.assertEqual([r["id"] for r in hub.open_reports(kinds=True)], [1])
+        self.assertEqual(hub.open_reports(kinds=False), [])
+        brief = hub.manager_resume_text()
+        self.assertIn("UP-1 [harness] from vps", brief)
+        self.assertIn("optional for harness reports", brief)
+        self.read()
+        self.read()
+        self.assertEqual(self.chases(), [])
+        answer, err = self.tool("manager", "decide_report", report_id="UP-1", decision="noted")
+        self.assertFalse(err, answer)
+        self.assertEqual(hub.managers_reports(), [])
+        self.assertEqual(hub.q1("SELECT decision FROM reports")["decision"], "noted")
+        feedback = hub.report_feedback("vps")
+        self.assertIn("manager says noted", feedback)
+        self.assertNotIn("The runtime lost the tool list.", feedback)  # stored in the next task's start event
 
     def test_the_hub_says_it_once_for_each_report_left_open(self):
         self.assertFalse(self.report()[1])

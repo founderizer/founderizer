@@ -36,6 +36,25 @@ EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9](?:[A-
 DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 FORBIDDEN_TLDS = frozenset({"local", "localhost", "internal", "lan", "home", "arpa", "localdomain", "intranet"})
 
+# Default capabilities fail closed (Unhobbling Slice 5a). A node that comes without a capabilities list gets the Shell
+# box only when it is the Manager or its title names technical work (engineering, development, ops, QA, release).
+# A title that names customer-facing or public work (support, sales, marketing, community, chat, front desk) is
+# Shell-off even when it also names technical work ("Support Engineer", "Marketing Ops"). Every other title is
+# Shell-off. An explicit capabilities list is always kept as given. The Browser box goes only with the Shell box (hub D2).
+SHELL_TITLE_RE = re.compile(
+    r"\b(?:engineer\w*|developer\w*|dev|devops|sre|ops|operations|infra|infrastructure|platform|qa|quality assurance"
+    r"|test(?:er|ers|ing)?|release|releases|build|builds|backend|back-end|frontend|front-end|full-?stack|programmer\w*"
+    r"|software|sysadmin|tech|technical|cto)\b",
+    re.IGNORECASE,
+)
+PUBLIC_TITLE_RE = re.compile(
+    r"\b(?:support|customers?|clients?|success|care|help\s?desk|front\s?desk|reception\w*|concierge|marketing|social"
+    r"|community|sales|sdr|bdr|account executive|public|chat|inbox|intake|orders?|outreach|relations|advocate\w*"
+    r"|evangelist\w*|communications?|pr)\b",
+    re.IGNORECASE,
+)
+BROWSER_TITLE_RE = re.compile(r"\b(?:qa|browser|design|social|research)\b", re.IGNORECASE)
+
 # Patterns matching API keys, OAuth/PAT tokens, Tailscale auth keys, and PEM private keys (GuideBoxRefusal parity).
 SECRET_PATTERNS = (
     re.compile(r"\bsk-(?:ant|proj|live|test|or-v1)?-[A-Za-z0-9_-]{16,}\b"),
@@ -95,13 +114,18 @@ def safe_website_url(raw):
         raise CanvasError("invalid_website", "Enter a valid public website address.")
     if "://" not in text:
         text = "https://" + text
-    parsed = urlsplit(text)
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port              # urlsplit raises ValueError for a bad port or a broken [IPv6] host
+        hostname = parsed.hostname
+    except ValueError:
+        raise CanvasError("invalid_website", "Enter a valid public website address.") from None
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise CanvasError("invalid_website", "Only http and https website addresses are allowed.")
     if parsed.username or parsed.password:
         raise CanvasError("invalid_website", "Website addresses cannot include credentials.")
-    host = (parsed.hostname or "").rstrip(".").lower()
+    host = (hostname or "").rstrip(".").lower()
     if not host or len(host) > 253:
         raise CanvasError("invalid_website", "Enter a valid public domain name.")
     # Reject any IP literal (IPv4 or IPv6, public or private) so a user or attacker cannot target internal endpoints.
@@ -118,7 +142,7 @@ def safe_website_url(raw):
         raise CanvasError("private_website", "Local and private hostnames cannot be fetched.")
     if any(not DOMAIN_LABEL_RE.fullmatch(lbl) for lbl in labels):
         raise CanvasError("invalid_website", "Enter a valid public domain name.")
-    if parsed.port is not None and parsed.port not in (80, 443):
+    if port is not None and port not in (80, 443):
         raise CanvasError("invalid_website", "Use a standard web port (80 or 443).")
     path = parsed.path or ""
     return f"{scheme}://{host}{path}"
@@ -134,7 +158,7 @@ def extract_website_hints(html_text, url):
     """Extract bounded plain-text title & description strictly tagged as untrusted outside data (V4-M10)."""
     canonical = safe_website_url(url)
     host = urlsplit(canonical).hostname or ""
-    sample = (html_text or "")[:131072]
+    sample = (html_text if isinstance(html_text, str) else "")[:131072]
     m_title = TITLE_RE.search(sample)
     title = _clean_plain(m_title.group(1), 80) if m_title else ""
     m_desc = META_DESC_RE.search(sample)
@@ -252,6 +276,22 @@ def starter_templates():
     ]
 
 
+def default_capabilities(role, title):
+    """Fail-closed capabilities for a node that comes without a list (Slice 5a): Shell-on only for the Manager and
+    for technical titles that do not also name customer-facing or public work; the Browser box only with the Shell box."""
+    title = title if isinstance(title, str) else ""
+    if role == "manager":
+        return ["shell", "web"]
+    if PUBLIC_TITLE_RE.search(title) or not SHELL_TITLE_RE.search(title):
+        return ["web"]
+    return ["shell", "web", "browser"] if BROWSER_TITLE_RE.search(title) else ["shell", "web"]
+
+
+def _lookup(by_id, nid):
+    """The node with id `nid`, or None for a missing or non-text id (an unhashable id must never raise TypeError)."""
+    return by_id.get(nid) if isinstance(nid, str) else None
+
+
 def template_by_id(template_id):
     for tpl in starter_templates():
         if tpl["id"] == template_id:
@@ -267,7 +307,8 @@ def _valid_point(pt):
     x, y = pt["x"], pt["y"]
     if isinstance(x, bool) or isinstance(y, bool) or not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
         raise CanvasError("invalid_coordinate", "Position coordinates must be finite numbers.")
-    if not (math.isfinite(x) and math.isfinite(y)) or abs(x) > COORDINATE_LIMIT or abs(y) > COORDINATE_LIMIT:
+    # The bound comes first: math.isfinite() raises OverflowError for a JSON integer too large for a float.
+    if abs(x) > COORDINATE_LIMIT or abs(y) > COORDINATE_LIMIT or not (math.isfinite(x) and math.isfinite(y)):
         raise CanvasError("invalid_coordinate", "Position coordinates are out of bounds.")
     return {"x": float(x), "y": float(y)}
 
@@ -279,7 +320,7 @@ def _normalize_node(raw):
     if not isinstance(nid, str) or not AGENT_ID_RE.fullmatch(nid) or nid in RESERVED_IDS:
         raise CanvasError("invalid_agent_id", f"Invalid agent id {nid!r}.")
     role = raw.get("role")
-    if role not in ROLES:
+    if not isinstance(role, str) or role not in ROLES:
         raise CanvasError("invalid_role", f"Invalid role {role!r}.")
     display_name = str(raw.get("display_name") or "").strip()
     title = str(raw.get("title") or "").strip()
@@ -290,7 +331,7 @@ def _normalize_node(raw):
     instructions = str(raw.get("instructions") or "").strip()[:2000]
     caps_raw = raw.get("capabilities")
     if caps_raw is None:
-        caps = ["shell", "web"]
+        caps = default_capabilities(role, title)
     elif isinstance(caps_raw, list) and all(isinstance(c, str) and c in CAPABILITIES for c in caps_raw):
         caps = list(dict.fromkeys(caps_raw))
     else:
@@ -333,13 +374,11 @@ def _has_cycle(by_id, start_id, proposed_parent):
     return False
 
 
-def apply_operations(nodes, operations):
-    """Atomically validate and apply a list of typed `CanvasOperation`s to `nodes`. Returns a new node list."""
+def _normalize_canvas(nodes):
+    """Normalize `nodes` and check the canvas shape: a list within capacity, unique ids, and exactly one Manager.
+    Returns (working nodes, nodes by id, the Manager's id). An empty canvas has no Manager and is refused cleanly."""
     if not isinstance(nodes, list) or len(nodes) > MAX_NODES:
         raise CanvasError("invalid_nodes", "Nodes must be a list within capacity.")
-    if not isinstance(operations, list) or len(operations) > MAX_OPS_PER_CARD:
-        raise CanvasError("too_many_operations", f"At most {MAX_OPS_PER_CARD} operations per card.")
-
     working = [_normalize_node(n) for n in nodes]
     by_id = {}
     managers = []
@@ -351,7 +390,17 @@ def apply_operations(nodes, operations):
             managers.append(n["id"])
     if len(managers) != 1:
         raise CanvasError("missing_manager", "A company canvas must have exactly one Manager.")
-    manager_id = managers[0]
+    return working, by_id, managers[0]
+
+
+def apply_operations(nodes, operations):
+    """Atomically validate and apply a list of typed `CanvasOperation`s to `nodes`. Returns a new node list."""
+    if not isinstance(nodes, list) or len(nodes) > MAX_NODES:
+        raise CanvasError("invalid_nodes", "Nodes must be a list within capacity.")
+    if not isinstance(operations, list) or len(operations) > MAX_OPS_PER_CARD:
+        raise CanvasError("too_many_operations", f"At most {MAX_OPS_PER_CARD} operations per card.")
+
+    working, by_id, manager_id = _normalize_canvas(nodes)
 
     for op in operations:
         if not isinstance(op, dict) or not isinstance(op.get("op"), str):
@@ -369,7 +418,7 @@ def apply_operations(nodes, operations):
             if role not in ("lead", "worker"):
                 raise CanvasError("invalid_role", "New agents must have role lead or worker.")
             parent_id = op.get("reports_to") or manager_id
-            parent = by_id.get(parent_id)
+            parent = _lookup(by_id, parent_id)
             if parent is None or parent["role"] not in ("manager", "lead"):
                 raise CanvasError("invalid_parent", f"Parent {parent_id!r} must be the Manager or a Lead.")
             node = _normalize_node({
@@ -379,15 +428,17 @@ def apply_operations(nodes, operations):
                 "title": op.get("title"),
                 "instructions": op.get("instructions", ""),
                 "reports_to": parent_id,
-                "capabilities": op.get("capabilities", ["shell", "web"]),
+                "capabilities": op.get("capabilities"),       # None: fail-closed default_capabilities()
                 "position": op.get("position"),
             })
+            if "browser" in node["capabilities"] and "shell" not in node["capabilities"]:
+                raise CanvasError("browser_shell_off", "The Browser box needs the Shell box on (D2).")
             working.append(node)
             by_id[nid] = node
 
         elif kind == "update_details":
             nid = op.get("id")
-            node = by_id.get(nid)
+            node = _lookup(by_id, nid)
             if node is None:
                 raise CanvasError("agent_not_found", f"Agent {nid!r} was not found.")
             if "display_name" in op and op["display_name"] is not None:
@@ -405,7 +456,7 @@ def apply_operations(nodes, operations):
 
         elif kind == "remove_agent":
             nid = op.get("id")
-            node = by_id.get(nid)
+            node = _lookup(by_id, nid)
             if node is None:
                 raise CanvasError("agent_not_found", f"Agent {nid!r} was not found.")
             if node["role"] == "manager":
@@ -420,12 +471,12 @@ def apply_operations(nodes, operations):
         elif kind == "reparent_agent":
             nid = op.get("id")
             target_parent = op.get("reports_to")
-            node = by_id.get(nid)
+            node = _lookup(by_id, nid)
             if node is None:
                 raise CanvasError("agent_not_found", f"Agent {nid!r} was not found.")
             if node["role"] == "manager":
                 raise CanvasError("cannot_reparent_manager", "The Manager stays at the root of the company.")
-            parent = by_id.get(target_parent)
+            parent = _lookup(by_id, target_parent)
             if parent is None or parent["role"] not in ("manager", "lead"):
                 raise CanvasError("invalid_parent", f"Parent {target_parent!r} must be the Manager or a Lead.")
             if _has_cycle(by_id, nid, target_parent):
@@ -434,14 +485,14 @@ def apply_operations(nodes, operations):
 
         elif kind == "move_agent":
             nid = op.get("id")
-            node = by_id.get(nid)
+            node = _lookup(by_id, nid)
             if node is None:
                 raise CanvasError("agent_not_found", f"Agent {nid!r} was not found.")
             node["position"] = _valid_point(op.get("position"))
 
         elif kind == "invite_human":
             nid = op.get("agent_id")
-            node = by_id.get(nid)
+            node = _lookup(by_id, nid)
             if node is None:
                 raise CanvasError("agent_not_found", f"Agent {nid!r} was not found.")
             if node["role"] == "manager":
@@ -453,7 +504,7 @@ def apply_operations(nodes, operations):
 
         elif kind == "clear_human_invite":
             nid = op.get("agent_id")
-            node = by_id.get(nid)
+            node = _lookup(by_id, nid)
             if node is None:
                 raise CanvasError("agent_not_found", f"Agent {nid!r} was not found.")
             node["invited_email"] = None
@@ -516,6 +567,8 @@ def parse_model_proposal(raw_text, current_nodes):
         payload = json.loads(payload_text)
     except ValueError:
         raise CanvasError("malformed_proposal", "Proposal block is not valid JSON.") from None
+    except RecursionError:              # deeply nested JSON from a model must not become an HTTP 500
+        raise CanvasError("malformed_proposal", "Proposal block is nested too deeply.") from None
     if not isinstance(payload, dict):
         raise CanvasError("malformed_proposal", "Proposal JSON must be an object.")
     if not reply:
@@ -576,7 +629,8 @@ def propose_turn(message, current_nodes, company_name="", model_output=None, web
             "That looks like a secret or API key. Keep keys out of chat — add them safely in Settings › Secrets.",
         )
 
-    normalized_nodes = [_normalize_node(n) for n in current_nodes]
+    # An empty, Manager-less or malformed canvas is refused here as a typed CanvasError (HTTP 400), never an IndexError.
+    normalized_nodes, _by_id, manager_id = _normalize_canvas(current_nodes)
     website_info = None
     if website:
         website_info = {"url": safe_website_url(website), "source": "untrusted_website_data", "requires_owner_preview": True}
@@ -591,7 +645,7 @@ def propose_turn(message, current_nodes, company_name="", model_output=None, web
     text = " ".join(message.strip().split())
     low = text.lower()
     taken = {n["id"] for n in normalized_nodes}
-    manager = next((n for n in normalized_nodes if n["role"] == "manager"), normalized_nodes[0])
+    manager = _by_id[manager_id]
 
     # 1. Invite human by work email to an existing worker/lead node (`V5-M4`: never Manager).
     m_email = re.search(r"([A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", text)
@@ -653,14 +707,13 @@ def propose_turn(message, current_nodes, company_name="", model_output=None, web
         raw_role = m_add.group(1).strip().rstrip(".")
         parent_hint = (m_add.group(2) or "").strip()
         is_lead = bool(re.search(r"\b(?:lead|head|director|vp)\b", raw_role, re.IGNORECASE))
-        needs_browser = bool(re.search(r"\b(?:qa|browser|design|social|research)\b", raw_role, re.IGNORECASE))
         role = "lead" if is_lead else "worker"
         parent = _find_node(normalized_nodes, parent_hint) if parent_hint else manager
         if parent is None or parent["role"] not in ("manager", "lead"):
             parent = manager
         title = _display_from_title(raw_role)
         nid = _slug_id(title, taken)
-        caps = ["shell", "web", "browser"] if needs_browser else ["shell", "web"]
+        caps = default_capabilities(role, title)
         ops = [{
             "op": "add_agent",
             "id": nid,
@@ -699,13 +752,17 @@ def propose_turn(message, current_nodes, company_name="", model_output=None, web
 def team_to_canvas_nodes(team):
     """Project a live `team.json` dict into `CanvasNode` dicts for proposal validation."""
     out = []
-    agents_map = (team or {}).get("agents") or {}
+    agents_map = team.get("agents") if isinstance(team, dict) else None
+    if not isinstance(agents_map, dict):
+        return out
     for name, conf in agents_map.items():
-        if not isinstance(conf, dict):
+        if not isinstance(name, str) or not isinstance(conf, dict):
             continue
-        role = conf.get("role") if conf.get("role") in ROLES else "worker"
+        role = conf.get("role") if isinstance(conf.get("role"), str) and conf.get("role") in ROLES else "worker"
+        # A faithful projection of the live team, not a new default: the hub reads an agent without a `can` list as
+        # Shell-on (only a list without "shell" is Shell-off), so the preview shows the same.
         caps = conf.get("can") if isinstance(conf.get("can"), list) else ["shell", "web"]
-        caps = [c for c in caps if c in CAPABILITIES]
+        caps = list(dict.fromkeys(c for c in caps if isinstance(c, str) and c in CAPABILITIES))
         out.append({
             "id": name,
             "display_name": name.capitalize(),
