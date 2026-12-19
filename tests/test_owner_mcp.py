@@ -64,7 +64,8 @@ needs_the_apps = unittest.skipUnless((HERE / "app").is_dir(),
 
 def load_tests(loader, _tests, _pattern):
     return unittest.TestSuite(cls(name) for cls in (Admin, Boundary, FromNothing, McpServers, Refusals,
-                                                    Install, Progress, RootThroughSudo, NoSecret, Shape, Table,
+                                                    Install, Progress, Lanes, SharedHead, RootThroughSudo,
+                                                    NoSecret, Shape, Table,
                                                     Parity, Connect, SecretGive, ShareStanding, ShareStandingNoWorker,
                                                     VaultReading, GoogleConnect,
                                                     FolderGrant, Cloud, CompanyLogoFile, CopyWithAccessKey, ReleaseA)
@@ -2411,6 +2412,392 @@ class Progress(unittest.TestCase):
                                        "error": {"code": -32700, "message": "Parse error"}})
         self.assertEqual(sorted(self.answered(out)[1:]), [1, 2])
         self.assertEqual(self.ran, [("start", 1), ("end", 1)])
+
+
+class SlowPipe:
+    """An output that takes bytes as the client's pipe does (`buffer`), each write in two parts with a pause between
+    them: two writers with no lock around the write put one line into another one. `lines` holds the bytes."""
+
+    def __init__(self):
+        self.buffer, self.lines = self, bytearray()
+
+    def write(self, data):
+        half = len(data) // 2
+        self.lines += data[:half]
+        time.sleep(0.002)
+        self.lines += data[half:]
+
+    def flush(self):
+        pass
+
+    def answers(self):
+        """Each line as JSON (a line that two writers mixed is no JSON), by the id of its request."""
+        said = [json.loads(line) for line in bytes(self.lines).split(b"\n") if line]
+        return {m["id"]: json.loads(m["result"]["content"][0]["text"]) for m in said}, said
+
+
+class Lanes(unittest.TestCase):
+    """**The lanes of the calls** (SPEC-V34 3.C2), with `serve` over a stand-in input and output, and `Calls` in this
+    process: the four reads of READ_LANE run beside each other, at most four at one time; each other call runs alone
+    and in the order of reading, with the reads before it ended and the reads after it not started; each answer is
+    one whole line with its request's id. Each tool here writes its start and its end into `log`, and `most` is the
+    largest count of calls that ran at one time."""
+
+    WRITE = "send_message"          # a write of the table
+    UNLISTED = "which_hub"          # a read by its mark that READ_LANE does not name
+
+    def setUp(self):
+        self.log, self.mark, self.inside, self.most = [], threading.Lock(), 0, 0
+        self.gate = threading.Event()
+        self.waits = lambda args: time.sleep(0.05)      # what a call does between its start and its end
+        self.addCleanup(self.gate.set)
+
+        def run(args):
+            with self.mark:
+                self.log.append(("start", args["n"]))
+                self.inside += 1
+                self.most = max(self.most, self.inside)
+            try:
+                self.waits(args)
+            finally:
+                with self.mark:
+                    self.inside -= 1
+                    self.log.append(("end", args["n"]))
+            return {"n": args["n"]}
+
+        tools = {name: {"name": name, "run": run, "annotations": {"readOnlyHint": name != self.WRITE}}
+                 for name in owner_mcp.READ_LANE + (self.WRITE, self.UNLISTED)}
+        session = {"format": "envelope_v1", "pack": owner_mcp.OWN_PACK, "caller": "mcp", "relayed": False}
+        for keep in (patch.dict(owner_mcp.TOOLS, tools, clear=True), patch.dict(owner_mcp.SESSION, session)):
+            keep.start()
+            self.addCleanup(keep.stop)
+
+    @staticmethod
+    def call(n, name="fleet_read"):
+        return {"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": name, "arguments": {"n": n}}}
+
+    def serve(self, *messages):
+        """The server over a stand-in input and a pipe of bytes: (the answers by id, each line, the seconds)."""
+        out, started = SlowPipe(), time.monotonic()
+        owner_mcp.serve(iter([json.dumps(m) + "\n" for m in messages]), out)
+        took = time.monotonic() - started
+        return out.answers() + (took,)
+
+    def at(self, kind, n):
+        return self.log.index((kind, n))
+
+    def until(self, test, what, wait=10):
+        end = time.monotonic() + wait
+        while not test():
+            if time.monotonic() > end:
+                self.fail(f"not in {wait} seconds: {what}")
+            time.sleep(0.005)
+
+    def test_the_read_lane_names_four_reads_of_the_table_and_never_a_tool_by_its_mark_alone(self):
+        """SPEC-V34 3.C2, Lane 1: fleet_overview, fleet_read, search_history and see_costs, each a read of the table,
+        and no other tool of the table. Bugs: a lane by readOnlyHint takes which_hub (a read of this Mac's files,
+        which the specification puts with the writes) and each read that a later release adds; a write in the lane
+        runs beside another call; a name of the lane whose mark is no longer a read still runs beside others."""
+        self.assertEqual(owner_mcp.READ_LANE, ("fleet_overview", "fleet_read", "search_history", "see_costs"))
+        self.assertEqual((owner_mcp.READ_LANE_MOST, owner_mcp.READ_LANE_QUEUE), (4, 32))
+        marks = {name: entry["annotations"]["readOnlyHint"] for name, entry in owner_mcp.TOOL_ENTRIES.items()}
+        self.assertEqual([marks[name] for name in owner_mcp.READ_LANE], [True] * 4)
+        self.assertTrue(marks[self.UNLISTED], "which_hub is the read that proves the lane is not the mark")
+        real = {name: {"run": None, "annotations": entry["annotations"]}
+                for name, entry in owner_mcp.TOOL_ENTRIES.items()}
+        with patch.dict(owner_mcp.TOOLS, real, clear=True):
+            lane = [name for name in real if owner_mcp.read_lane(self.call(1, name))]
+            self.assertEqual(sorted(lane), sorted(owner_mcp.READ_LANE))
+            with patch.dict(owner_mcp.TOOLS, {"fleet_read": {"run": None, "annotations": {"readOnlyHint": False}}}):
+                self.assertFalse(owner_mcp.read_lane(self.call(1, "fleet_read")))
+        for other in (self.call(1, "no_such_tool"), self.call(1, ["fleet_read"]), self.call(1, None),
+                      {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"name": "fleet_read"}},
+                      {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["fleet_read"]}):
+            self.assertFalse(owner_mcp.read_lane(other), other)
+
+    def test_four_slow_reads_run_at_the_same_time_and_each_answer_is_one_whole_line_with_its_id(self):
+        """Four reads of 0.25 seconds each, sent one after the other on the input, all have their answers in less than
+        0.6 seconds (one at a time is 1.0), and `serve` returns only after the last one (the end of the input waits
+        for each lane). Each answer is one line of JSON with the id of its own request. Bugs: the reads run one at a
+        time; two answers written at one time mix their bytes on one line; an answer gets another request's id."""
+        self.waits = lambda args: time.sleep(0.25)
+        names = ("fleet_overview", "fleet_read", "search_history", "see_costs")
+        answers, said, took = self.serve(*(self.call(n, name) for n, name in enumerate(names, 1)))
+        self.assertLess(took, 0.6)
+        self.assertEqual(self.most, 4)
+        self.assertEqual(len(said), 4)
+        self.assertEqual({mid: answer["data"] for mid, answer in answers.items()}, {n: {"n": n} for n in (1, 2, 3, 4)})
+        for line in said:
+            self.assertEqual((line["jsonrpc"], line["result"]["isError"]), ("2.0", False))
+
+    def test_six_slow_reads_never_run_more_than_four_at_the_same_time(self):
+        """Six reads: four run at once, and the fifth starts only when one of them ended. Bug: no bound, so a client
+        that sends a hundred reads opens a hundred connections to the hub."""
+        self.waits = lambda args: time.sleep(0.1)
+        answers, said, _took = self.serve(*(self.call(n) for n in range(1, 7)))
+        self.assertEqual((self.most, sorted(answers), len(said)), (4, [1, 2, 3, 4, 5, 6], 6))
+        first_end = min(self.at("end", n) for n in range(1, 7))
+        started = [n for n in range(1, 7) if self.at("start", n) < first_end]
+        self.assertEqual(sorted(started), [1, 2, 3, 4], self.log)
+
+    def test_a_write_runs_alone_after_the_reads_before_it_and_before_the_calls_after_it(self):
+        """Reads 1 and 2, a write 3, a read 4, a write 5, a read that the lane does not name 6, and reads 7 and 8, in
+        that order on the input. Reads 1 and 2 meet (each waits for the other, so they ran at the same time), and so
+        do 7 and 8. Each write, and the unlisted read, runs with no other call, after each call before it ended, and
+        each call after it starts after its end: a read after a write sees what the write did. Bugs: a write starts
+        while a read still runs; a read that came after a write overtakes it and shows the fleet of before; two
+        writes run at the same time or change their order; an answer is mixed into another line."""
+        pairs = {1: threading.Barrier(2), 2: None, 7: threading.Barrier(2), 8: None}
+        pairs[2], pairs[8] = pairs[1], pairs[7]
+        self.waits = lambda args: pairs[args["n"]].wait(5) if args["n"] in pairs else time.sleep(0.05)
+        answers, said, _took = self.serve(
+            self.call(1), self.call(2, "see_costs"), self.call(3, self.WRITE), self.call(4), self.call(5, self.WRITE),
+            self.call(6, self.UNLISTED), self.call(7, "fleet_overview"), self.call(8, "search_history"))
+        self.assertEqual({mid: answer["data"] for mid, answer in answers.items()}, {n: {"n": n} for n in range(1, 9)})
+        self.assertEqual(len(said), 8)
+        running = set()
+        for kind, n in self.log:
+            if kind == "end":
+                running.discard(n)
+                continue
+            self.assertFalse(running & {3, 5, 6}, f"{n} started beside a call that runs alone: {self.log}")
+            if n in (3, 5, 6):
+                self.assertFalse(running, f"{n} runs alone, and it started beside {running}: {self.log}")
+            running.add(n)
+        for before, after in ((1, 3), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (6, 8)):
+            self.assertLess(self.at("end", before), self.at("start", after), self.log)
+
+    def test_a_batch_of_reads_takes_one_lane_and_a_batch_with_a_write_runs_alone(self):
+        """A batch is one piece of work with one list of answers. A batch whose calls are all reads of the lane runs
+        beside another read, its own calls in their order; a batch that holds a write runs alone, after them, and the
+        read after it starts after its end. Bugs: a batch with a write runs beside a read; a batch of reads holds
+        back each other read."""
+        meet = threading.Barrier(2)
+        self.waits = lambda args: meet.wait(5) if args["n"] in (1, 3) else time.sleep(0.02)
+        out = Lines()
+        calls = owner_mcp.Calls(out)
+        self.addCleanup(calls.finish)
+        calls.take([self.call(1), self.call(2, "see_costs")])
+        calls.take(self.call(3))
+        calls.take([self.call(4), self.call(5, self.WRITE)])
+        calls.take(self.call(6))
+        calls.finish()
+        said = sorted((m if isinstance(m, list) else [m] for m in out.said), key=lambda m: m[0]["id"])
+        self.assertEqual([[one["id"] for one in m] for m in said], [[1, 2], [3], [4, 5], [6]])
+        self.assertLess(self.at("end", 1), self.at("start", 2))
+        for before in (2, 3):
+            self.assertLess(self.at("end", before), self.at("start", 4), self.log)
+        self.assertEqual(self.log[-6:], [("start", 4), ("end", 4), ("start", 5), ("end", 5), ("start", 6), ("end", 6)])
+
+    def test_a_read_that_comes_while_32_reads_wait_is_refused_at_once_and_a_write_still_waits_its_turn(self):
+        """Four reads run and 32 wait: the next read is refused at once in words, and it never runs; a write is not a
+        call of that lane, so it waits its turn. Then each call that waited runs. Bugs: no bound of the calls that
+        wait; the refusal of a full lane also drops a write."""
+        self.waits = lambda args: self.gate.wait(10)
+        out = Lines()
+        calls = owner_mcp.Calls(out)
+        self.addCleanup(calls.finish)
+        for n in range(1, 37):
+            calls.take(self.call(n))
+        self.until(lambda: self.inside == 4, "four reads run")
+        calls.take(self.call(37))
+        calls.take(self.call(38, self.WRITE))
+        self.assertEqual([m["id"] for m in out.said], [37])
+        self.assertEqual((out.said[0]["result"]["isError"], out.said[0]["result"]["content"][0]["text"]),
+                         (True, owner_mcp.READ_LANE_FULL))
+        self.assertLessEqual(len(owner_mcp.mcp_line(out.said[0])), owner_mcp.MCP_ERROR_ITEM_MAX_BYTES)
+        self.gate.set()
+        calls.finish()
+        self.assertEqual(sorted(m["id"] for m in out.said), list(range(1, 39)))
+        self.assertEqual(sorted(n for kind, n in self.log if kind == "start"), list(range(1, 37)) + [38])
+        self.assertEqual((self.most, self.log[-2:]), (4, [("start", 38), ("end", 38)]))
+
+    def test_a_cancel_silences_a_read_that_runs_and_drops_a_read_that_waits_for_a_lane(self):
+        """Five reads: four run and one waits. A cancel of one that runs takes its answer away, and a cancel of the
+        one that waits takes its run away too; the three others get their answers. Bug: a cancel reaches only the
+        call of the one worker of before, so a cancelled read of another lane still answers."""
+        self.waits = lambda args: self.gate.wait(10)
+        out = Lines()
+        calls = owner_mcp.Calls(out)
+        self.addCleanup(calls.finish)
+        for n in range(1, 6):
+            calls.take(self.call(n))
+        self.until(lambda: self.inside == 4, "four reads run")
+        for n in (2, 5):
+            calls.take({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": n}})
+        self.gate.set()
+        calls.finish()
+        self.assertEqual(sorted(m["id"] for m in out.said), [1, 3, 4])
+        self.assertEqual(sorted(n for kind, n in self.log if kind == "start"), [1, 2, 3, 4])
+
+
+class SharedHead(unittest.TestCase):
+    """**The kept generation with reads that run at the same time** (SPEC-V34 3.C2, "Thread-Safe Refresh
+    Coalescing"), with a stand-in for the hub whose read of the head waits at a gate: the calls that need the head at
+    one time share one read, a call that asks for a new read never gets one from before, and a read of the head that
+    another change overtook is not kept."""
+
+    BASE = "http://100.64.0.9:8080"
+
+    def setUp(self):
+        self.gate, self.heads, self.db, self.fails = threading.Event(), [], {self.BASE: "g1"}, []
+        self.addCleanup(self.gate.set)
+
+        def hub(method, path, body=None, base=None, **_kw):
+            self.heads.append(base)
+            db = self.db[base]                          # the hub's db when the request came, not when it answers
+            self.gate.wait(10)
+            if self.fails:
+                raise self.fails.pop(0)
+            return owner_mcp.Answer(200, {"db": db, "ui_features": ["f-" + db], "token": "boot1.k"}, b"", {})
+
+        self.hub = patch.object(owner_mcp, "call", hub)
+        for keep in (patch.dict(owner_mcp.GENERATION, {"db": None, "features": None, "boot": None, "base": None}),
+                     patch.dict(owner_mcp.HEADS, {}, clear=True), self.hub,
+                     patch.dict(os.environ, {"FOUNDERIZER_HUB": self.BASE})):
+            keep.start()
+            self.addCleanup(keep.stop)
+
+    def start(self, count, run):
+        """`count` threads that each run `run`: (the threads, what each one gave or raised)."""
+        found = []
+
+        def one():
+            try:
+                found.append(run())
+            except Exception as e:
+                found.append(e)
+        threads = [threading.Thread(target=one, daemon=True) for _ in range(count)]
+        for thread in threads:
+            thread.start()
+        return threads, found
+
+    def until(self, test, what, wait=10):
+        end = time.monotonic() + wait
+        while not test():
+            if time.monotonic() > end:
+                self.fail(f"not in {wait} seconds: {what}")
+            time.sleep(0.005)
+
+    @staticmethod
+    def join(threads):
+        for thread in threads:
+            thread.join(10)
+
+    def test_four_calls_with_no_kept_generation_share_one_read_of_the_head(self):
+        """Bug: four reads at the start of a session each read the head, four times the same request."""
+        threads, found = self.start(4, owner_mcp.head)
+        self.until(lambda: self.heads, "the read of the head starts")
+        time.sleep(0.05)                                # the three others reach the read that runs
+        self.gate.set()
+        self.join(threads)
+        self.assertEqual((found, len(self.heads)), ([("g1", ["f-g1"])] * 4, 1))
+        self.assertEqual((owner_mcp.GENERATION["db"], owner_mcp.GENERATION["boot"]), ("g1", "boot1"))
+
+    def test_a_call_that_asks_for_a_new_read_never_gets_one_that_started_before_it_asked(self):
+        """A read of the head runs. The hub then gets another database, and three calls ask for a new read (the hub
+        refused the old db): they share one read that starts after the first one, and get the new db. Bugs: they take
+        the read that runs, which can be from before the change, send the old db again and give the hub's 409 to the
+        client; or each of them makes a read of its own."""
+        first, found_first = self.start(1, owner_mcp.generation)
+        self.until(lambda: self.heads, "the first read of the head starts")
+        self.db[self.BASE] = "g2"
+        asked, found = self.start(3, lambda: owner_mcp.generation(fresh=True))
+        time.sleep(0.05)
+        self.assertEqual(len(self.heads), 1, "a new read started beside the one that runs")
+        self.gate.set()
+        self.join(first + asked)
+        self.assertEqual((found_first, found, len(self.heads)), (["g1"], ["g2"] * 3, 2))
+        self.assertEqual((owner_mcp.GENERATION["db"], owner_mcp.GENERATION["features"]), ("g2", ["f-g2"]))
+
+    def test_a_read_of_the_head_that_another_change_overtook_is_not_kept(self):
+        """While a read of the head runs, an answer shows another db, and then the server reads another hub: the
+        late answer of the first read goes to its own call and is not written over the newer values. Bugs: the
+        features of one hub are kept for another hub; an older db replaces a newer one, and the next read is refused."""
+        owner_mcp.GENERATION.update(db="g1", features=["f-g1"], boot="boot1", base=self.BASE)
+        late, found = self.start(1, lambda: owner_mcp.head(fresh=True))
+        self.until(lambda: self.heads, "the read of the head starts")
+        owner_mcp.observe(db="g5")
+        self.gate.set()
+        self.join(late)
+        self.assertEqual(found, [("g1", ["f-g1"])])
+        self.assertEqual((owner_mcp.GENERATION["db"], owner_mcp.GENERATION["features"]), ("g5", None))
+        self.assertEqual(owner_mcp.hub_features(), ["f-g1"], "features that are not kept are read again")
+        other = "http://100.64.0.10:8080"
+        self.db[other] = "h1"
+        self.gate.clear()
+        late, found = self.start(1, lambda: owner_mcp.head(fresh=True))
+        self.until(lambda: len(self.heads) == 3, "the read of the first hub's head starts")
+        with patch.dict(os.environ, {"FOUNDERIZER_HUB": other}):
+            moved, found_other = self.start(1, owner_mcp.generation)
+            self.until(lambda: len(self.heads) == 4, "the read of the other hub's head starts")
+            self.gate.set()
+            self.join(late + moved)
+        self.assertEqual((found, found_other), ([("g1", ["f-g1"])], ["h1"]))
+        self.assertEqual(owner_mcp.GENERATION, {"db": "h1", "features": ["f-h1"], "boot": "boot1", "base": other})
+
+    def test_a_refusal_goes_to_each_call_that_shared_the_read_and_a_cancelled_read_is_made_again(self):
+        """A read of the head that the hub refused refuses each call that shared it, each with a refusal of its own.
+        A read that ended because its own call was cancelled says nothing about the hub: the call that waited makes
+        the read again. Bugs: a cancel of one read ends each read beside it; a call waits for ever for a read that
+        ended with no answer."""
+        self.fails.append(owner_mcp.Refused("the hub did not answer"))
+        threads, found = self.start(2, owner_mcp.generation)
+        self.until(lambda: self.heads, "the read of the head starts")
+        time.sleep(0.05)
+        self.gate.set()
+        self.join(threads)
+        self.assertEqual(([type(one) for one in found], [str(one) for one in found], len(self.heads)),
+                         ([owner_mcp.Refused] * 2, ["the hub did not answer"] * 2, 1))
+        self.assertIsNot(found[0], found[1])
+        self.gate.clear()
+        self.fails.append(owner_mcp.Cancelled("the client cancelled the call"))
+        threads, found = self.start(2, owner_mcp.generation)
+        self.until(lambda: len(self.heads) == 2, "the read of the head starts")
+        time.sleep(0.05)
+        self.gate.set()
+        self.join(threads)
+        self.assertEqual((sorted(type(one).__name__ for one in found), len(self.heads)), (["Cancelled", "str"], 3))
+        self.assertIn("g1", found)
+
+    def test_two_reads_at_one_time_make_one_client_label_and_drop_a_refused_key_mark_once(self):
+        """Two reads that need this installation's label at one time get the same one, and two calls that both learn
+        that the hub holds a key now both go on with the key. Bugs: each thread writes a label of its own, and the hub
+        sees two clients for one receipt; the second thread's delete of the mark that the first one took away fails,
+        and its read is refused with the hub's address as its words."""
+        class File:
+            text = None
+
+            def read_text(self, encoding=None):
+                time.sleep(0.05)
+                if self.text is None:
+                    raise FileNotFoundError(2, "no label")
+                return self.text
+
+            def write_text(self, text, encoding=None):
+                self.text = text
+
+        home = pathlib.Path(tempfile.mkdtemp(prefix="fleet-label-"))
+        self.addCleanup(shutil.rmtree, str(home), True)
+        with patch.object(owner_mcp, "CLIENT_FILE", File()), patch.object(owner_mcp, "HOME", home):
+            threads, found = self.start(2, owner_mcp.client_label)
+            self.join(threads)
+        self.assertEqual((len(found), len(set(found))), (2, 1), found)
+        self.assertRegex(found[0], r"\Afounderizer-mcp/")
+        key, meet = "k" * 43, threading.Barrier(2)
+
+        def sent(method, path, body, base, timeout, limit, mime, extra, total, into, bearer):
+            if bearer is None:
+                meet.wait(5)                            # both calls go with no key before either one drops the mark
+                return owner_mcp.Answer(403, {"auth": "owner_key_required"}, b"", {})
+            return owner_mcp.Answer(200, {"ok": True}, b"", {})
+
+        self.hub.stop()                                 # the calls below are the server's own `call`
+        with patch.object(owner_mcp, "owner_key_sent", lambda base: (key, None, home / "key", base)), \
+                patch.object(owner_mcp, "_call", sent), patch.dict(owner_mcp.NO_KEY, {self.BASE: key}, clear=True):
+            threads, found = self.start(2, lambda: owner_mcp.call("GET", "/ui/costs", base=self.BASE).status)
+            self.join(threads)
+            self.assertEqual((found, owner_mcp.NO_KEY), ([200, 200], {}))
 
 @unittest.skipIf(os.geteuid() == 0, "the stand-in server closes root's folders with file modes, which root ignores")
 def stdin_path(stdin, keyfile, test):

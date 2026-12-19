@@ -54,8 +54,9 @@ The vault protects the value of each secret. The design gives these results:
   is in a Keychain group that only Fleet Vault's signed code can read (`vault.py`,
   `Sources/FleetVaultCore/VaultLocalStore.swift`).
 - **A copy of the central vault's backup is of no use without the owner's recovery code** (`vault.py`,
-  `Sources/FleetCore/RecoveryCode.swift`). A central vault with the list of the owner's devices makes no backup (see
-  "The list of the owner's devices").
+  `Sources/FleetCore/RecoveryCode.swift`). No part of Founderizer opens that backup, even with the code, and a restore
+  of a copy of the fleet does not put it back (`hub.py` `read_bundle`). A central vault with the list of the owner's
+  devices makes no backup (see "The list of the owner's devices").
 
 "What the vault does not protect", below, tells where these results stop.
 
@@ -555,7 +556,8 @@ The vault protects the value of each secret. The design gives these results:
   - **What an ended device signed stays**: its pins, grants, pool entries and replaces, and the devices that it added.
   - **The recovery key ends with the list.** The vault takes no `recovery` statement and makes no backup, the copy of
     the fleet carries no store of the vault (`hub.py` `central_backup`), and the hub keeps no new copy of the recovery
-    code for a phone. Copies from before, on the Mac, in iCloud and in Time Machine, still open with the old code.
+    code for a phone. The vault part of a copy from before, on the Mac, in iCloud or in Time Machine, stays sealed to
+    the key of the old code.
 - **No statement from ahead.** The central vault keeps no pin, unpin, recovery, grant, model_grant, ungrant, pool or
   unpool statement of the owner's, and none about the list of their devices, that is dated more than one day after its
   own clock, and the record before it stays (`vault.py` `not_ahead`). A replace statement is not checked so (limit
@@ -2268,8 +2270,10 @@ host.
    backup.
 6. **Keep the recovery code.** It is only in the Mac's Data Protection Keychain (`login.keychain-db` before
    provisioning, migrated one-way: limit 13) and on a phone that enrolled after the Mac had
-   the code (`Sources/FleetCore/RecoveryCode.swift`, `Sources/Founderizer/RecoveryCopy.swift`). Without it, a backup
-   of the central vault cannot be opened (`vault.py`). A vault with the list of the owner's devices makes no new backup.
+   the code (`Sources/FleetCore/RecoveryCode.swift`, `Sources/Founderizer/RecoveryCopy.swift`). Without it, a
+   backup of the central vault opens only with the store key that stays on the hub server which made it (`vault.py`).
+   No part of Founderizer opens a backup with the code either, so keep your own record of your logins and keys. A vault
+   with the list of the owner's devices makes no new backup.
 7. **Know what a new Mac changes.** The root step from a new Mac, whose key is not one of the central vault's owner
    keys, makes its key the only owner key of the central vault (`hubsetup.py`, `Sources/FleetCore/OwnerKey.swift`),
    while the vault has no list of the owner's devices. A Mac that Migration Assistant or a Time Machine restore made
@@ -2284,12 +2288,13 @@ host.
    stops them with -26275, and only then take "Founderizer · owner key" away in Keychain Access, then Set up. A virtual
    machine has no enclave of its own, so an owner key that a copy of a Mac brings into one stops them with -25291 for
    good: there, take the item away too, and Set up makes a software key. A run of the root step from a Mac whose key is
-   one of them keeps all of them. The recovery key does not change: a backup still opens only with the lost Mac's code,
-   which only a phone that took a copy has (`Sources/FleetCore/CentralVaultPlan.swift`,
-   `Sources/Founderizer/RecoveryCopy.swift`). A Linux broker, and Fleet Vault on a Mac that has the owner's keys, keep
-   the old owner key until a root step on that machine changes their keys: on Linux, `vault.py configure` adds the new
-   key (`--add-owner-key`) and takes the old one out (`--remove-owner-key`); on a Mac,
-   `Vault/install.py --owner-keys-only` with the new key alone (`vault.py`, `Vault/install.py`). Do that root step on
+   one of them keeps all of them. The recovery key does not change: each backup stays sealed to the key of the lost
+   Mac's code, which only a phone that took a copy, or your own written record, still has. No part of Founderizer
+   opens a backup with it (`Sources/FleetCore/CentralVaultPlan.swift`, `Sources/Founderizer/RecoveryCopy.swift`). A Linux
+   broker, and Fleet Vault on a Mac that has the owner's keys, keep the old owner key until a root step on that machine
+   changes their keys: on Linux, `vault.py configure` adds the new key (`--add-owner-key`) and takes the old one out
+   (`--remove-owner-key`); on a Mac, `Vault/install.py --owner-keys-only` with the new key alone (`vault.py`,
+   `Vault/install.py`). Do that root step on
    each such machine soon. Within 7 days the new Mac signs the pin of each machine again with its own key, and such a
    broker refuses each pin that the new key signed. So that machine's broker hands no login over until its root step
    (`Sources/FleetCore/CentralVaultPlan.swift`, `vault.py`). Keep Founderizer running on a Mac: it signs each pin again

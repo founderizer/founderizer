@@ -545,8 +545,11 @@ class Send(unittest.TestCase):
                 errorreports.send(self.url, report({}))
             self.assertEqual((caught.exception.status, caught.exception.retry_after), (status, retry))
             self.assertEqual(str(caught.exception), f"127.0.0.1 answered {status}")     # the host that it sent to
-        with self.assertRaises(errorreports.ReportError) as caught:
-            errorreports.send("http://127.0.0.1:1/api/errors", report({}), timeout=5)
+        # refused by the patch, not by a closed port: on an agent's host the gate accepts a connection to most of them
+        with patch("socket.create_connection", side_effect=ConnectionRefusedError("refused")), \
+                self.assertRaises(errorreports.ReportError) as caught:
+            errorreports.send(self.url, report({}), timeout=5)
+        self.assertEqual(str(caught.exception), "127.0.0.1 cannot be reached: refused")
         self.assertIsNone(caught.exception.retry_after)         # not reached: tried again after RETRY
 
 

@@ -156,15 +156,15 @@ FILE_UP_FOR = 1800          # seconds that an upload's 200 counts: half the hour
 # priority, and it is the first process that the kernel ends when memory runs out, so the hub keeps running. The
 # toolchain, the modules and the build cache go after the build: only the program stays, and beside it the SHA-256 of
 # what it was built from.
-GO_VERSION = "1.27.3"       # Go's release of 19 October 2026
+GO_VERSION = "1.27.5"       # Go's release of 8 December 2026
 GO_DOWNLOADS = "https://go.dev/dl"
 GO_SYSTEMS = {"Linux": "linux", "Darwin": "darwin"}
 GO_ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 GO_ARCHIVES = {             # Go's name for a system: the SHA-256 of go<GO_VERSION>.<name>.tar.gz
-    "linux-amd64": "65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40",
-    "linux-arm64": "a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49",
-    "darwin-amd64": "b6f8e931e4ab497fcde6da8ae4499a58f9d258e55c8a80824a516eae5950a750",
-    "darwin-arm64": "dd3908cf20959d798c1e06ebe5b72213f0505ce01373b40ce3110975a6cd99c2",
+    "linux-amd64": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91",
+    "linux-arm64": "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb",
+    "darwin-amd64": "830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597",
+    "darwin-arm64": "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0",
 }
 GO_MOST = 128 << 20         # bytes of Go's archive: they are about 70 MB
 WA_ROOM = 2 << 30           # bytes free before a build: the toolchain, the modules and the build cache

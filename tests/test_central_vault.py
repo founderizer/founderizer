@@ -1616,7 +1616,18 @@ class CentralCopy(WithCentral, Fixture):
                                                      "recovery": RECOVERY, "store_recipient": STORE_KEY})
         self.assertIn(hub.CENTRAL_MEMBER, notes)
         self.assertIn("recovery code", notes)
-        self.assertIn("The hub never opens it", notes)
+        self.assertIn("The hub never opens it", " ".join(notes.split()))
+        # No program of Founderizer opens that part, and a restore drops it. Bug: the copy says that the recovery code
+        # opens it in the app, so an owner keeps no record of their own and loses each login with the hub.
+        words = " ".join(notes.split())
+        self.assertNotIn("opens it, in the Founderizer app", words)
+        self.assertIn("The Founderizer app cannot open it either, even with that code, and a restore does not put it "
+                      "back. After a restore on a new hub server you add the logins and keys that you saved again, the "
+                      "API keys of your agents' model accounts too. So keep your own record of them.", words)
+        self.assertIn("The Founderizer app cannot open the vault part of this copy. **The passwords, tokens and keys of "
+                      "your central vault are in this copy only sealed**", words)
+        # The records hold logins sealed to a machine's key, which opens with no recovery code.
+        self.assertNotIn("opens without your recovery code", words)
         self.assertNotIn("no key anywhere in this copy", notes)
         # A restore reads it and writes it nowhere: it is not one of the owner's files.
         bundle = self.bundle(data)

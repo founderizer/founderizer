@@ -3087,10 +3087,13 @@ def central_notes(entry):
     entry, claim = entry or {}, "**There is no password, no token and no key anywhere in this copy**"
     if entry.get("in"):
         return (textwrap.fill(f"- `{CENTRAL_MEMBER}`: your central vault's store and its key, both sealed. The key is "
-                              f"sealed to your recovery key, so only your recovery code opens it, in the Founderizer "
-                              f"app. The hub never opens it, and neither does anybody who has this file and not that "
-                              f"code.", 110, subsequent_indent="  ") + "\n", "",
-                "**There is no password, no token and no key in this copy that opens without your recovery code**")
+                              f"sealed to your recovery key, so only your recovery code opens that key. The hub never "
+                              f"opens it. The Founderizer app cannot open it either, even with that code, and a "
+                              f"restore does not put it back. After a restore on a new hub server you add the logins "
+                              f"and keys that you saved again, the API keys of your agents' model accounts too. So "
+                              f"keep your own record of them.", 110, subsequent_indent="  ") + "\n", "",
+                "The Founderizer app cannot open the vault part of this copy.\n"
+                "**The passwords, tokens and keys of your central vault are in this copy only sealed**")
     if entry.get("vault"):
         return ("", textwrap.fill(f"**Your central vault.** Its store is not in this copy: {entry.get('why')}. The "
                                   f"secrets in it are on the hub machine and nowhere else.", 110) + "\n\n", claim)

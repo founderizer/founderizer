@@ -23,7 +23,7 @@ from unittest.mock import patch
 
 import fleet
 import runner_io
-from leftovers import TEST_DIR, scratch_home, tmux_socket
+from leftovers import ROOT, TEST_DIR, scratch_home, tmux_socket
 
 SOCKET = tmux_socket("fleet-session-test")
 WORKER = {"role": "worker", "runtime": "claude", "machine": "mac-studio", "can": ["shell"],
@@ -546,7 +546,9 @@ class ChatDelivery(unittest.TestCase):
         self.started = unittest.mock.Mock(side_effect=lambda generation: self.windows.append("owner-chat"))
         home = tempfile.mkdtemp(prefix="fleet-chat-delivery-")
         self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        self.kit = self.own_checkout(os.path.join(home, "checkout"))
         for p in (patch.object(fleet, "tmux", side_effect=tmux),
+                  patch.object(fleet, "KIT", self.kit),     # a real start sets its checkout's changes back: never ours
                   patch.object(fleet, "HOME", os.path.join(home, ".fleet")),        # never the real ~/.fleet: the
                   patch.object(fleet, "SESSIONS", os.path.join(home, ".fleet", "sessions")),   # chat reads its record
                   patch.object(fleet, "http", return_value=(200, {})),
@@ -556,6 +558,20 @@ class ChatDelivery(unittest.TestCase):
                   patch.object(self.helper, "report_start")):
             p.start()
             self.addCleanup(p.stop)
+
+    @staticmethod
+    def own_checkout(folder):
+        """A git repository of this test alone, with one commit and no origin, for the checkout of a real start."""
+        def git(*args):
+            subprocess.run(["git", "-C", folder, "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                            "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+        os.mkdir(folder)
+        with open(os.path.join(folder, "RULES.md"), "w", encoding="utf-8") as f:
+            f.write("The committed rules.\n")
+        git("init", "-q")
+        git("add", "RULES.md")
+        git("commit", "-q", "-m", "The test's checkout")
+        return folder
 
     def chat(self):
         self.helper.keep_chat({"warm": True, "ready": True}, "g1")
@@ -815,6 +831,19 @@ class ChatDelivery(unittest.TestCase):
             self.assertEqual(self.helper.window_attempt("T-5"), "g1:2")
             self.assertEqual(self.helper.window_attempt("C-9"), "")        # a window that it did not start
         self.assertIn(("set-option", "-w", "-t", "=fleet-studio:=T-5", "@fleet_attempt", "g1:2"), self.calls)
+
+    def test_a_real_start_sets_back_the_test_s_own_checkout_and_never_the_one_it_runs_from(self):
+        """Helper.start brings its checkout up to date first, which sets each changed tracked file back to its commit.
+        On 19 December 2026 the test above did that to the checkout it ran from: a developer's uncommitted work was
+        gone after one run of this file, with no failed test."""
+        self.assertFalse(os.path.samefile(fleet.KIT, ROOT), "a start of this class would reset the real checkout")
+        rules = os.path.join(self.kit, "RULES.md")
+        with open(rules, "w", encoding="utf-8") as f:
+            f.write("A change that is not committed.\n")
+        with patch.object(fleet, "start_window"):
+            self.helper.start("T-5", "sleep 120", 2, "g1", "", needs="none")
+        with open(rules, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "The committed rules.\n")        # the real sync ran, and it ran here
 
     def test_each_look_of_a_decision_stops_at_a_tmux_that_goes_silent_in_the_middle(self):
         """A tmux that answers one list and not the next: no later look of the same decision reads "no window"."""

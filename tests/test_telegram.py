@@ -506,15 +506,22 @@ class Bridge(unittest.TestCase):
         self.assertIn({"account": ACCOUNT, "chat": "-4000000002", "moved_to": "-1001000000004"}, self.hub.places)
 
     def test_no_telegram_server_is_a_failure_and_sends_nothing(self):
-        dead = socket.socket()
-        dead.bind(("127.0.0.1", 0))
-        port = dead.getsockname()[1]
-        dead.close()
-        self.start(api=f"http://127.0.0.1:{port}")
+        # refused by the patch, not by a closed port: on an agent's host the gate accepts a connection to most of them
+        telegram, connect = self.api.server.server_address, socket.create_connection
+
+        def refuse(address, *args, **kwargs):
+            if address == telegram:
+                raise ConnectionRefusedError("refused")
+            return connect(address, *args, **kwargs)
+        refused = patch("socket.create_connection", refuse)
+        refused.start()
+        self.addCleanup(refused.stop)           # after tearDown has stopped the bridge
+        self.start()
         self.hub.queue({"id": 58, "kind": "message", "account": ACCOUNT, "chat": OWNER_TG, "text": "Weekly offers",
                         "reply_to": None, "prefix": None})
         result = self.result(58)
         self.assertEqual((result["state"], result["error"]), ("failed", "The bridge could not reach Telegram."))
+        self.assertEqual(self.api.calls, [])
 
     def test_typing_repeats_until_the_reply(self):
         self.connected()

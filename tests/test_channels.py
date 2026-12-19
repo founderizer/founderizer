@@ -2897,6 +2897,27 @@ class WaLinkBuild(unittest.TestCase):
         self.assertEqual(os.listdir(os.path.dirname(self.program)), ["wa-link.source"],
                          "no build folder is left, and no program of a failed build")
 
+    def test_the_go_pin_alone_rebuilds_a_wa_link_of_go_1_27_3(self):
+        """Go 1.27.3 has standard-library advisories that 1.27.5 fixes (GO-2026-6859, fixed in 1.27.4; GO-2026-7037,
+        7038, 7039, 7049, 7051 and 7052, fixed in 1.27.5). A release that moves only GO_VERSION changes wa-link's
+        source digest and the bridge's code, so the bridge stops and its service starts it again, and the new bridge
+        builds again over a wa-link whose .source is the digest of the same source with Go 1.27.3."""
+        with patch.object(channels, "WA_SOURCE", self.source):
+            new_source, new_code = channels.wa_link_source(), channels.own_code()
+            with patch.object(channels, "GO_VERSION", "1.27.3"):
+                old_source, old_code = channels.wa_link_source(), channels.own_code()
+        self.assertNotEqual(new_source, old_source, "the Go pin is part of wa-link's source digest")
+        self.assertNotEqual(new_code, old_code, "the bridge's code changes with the Go pin, so the bridge restarts")
+        os.makedirs(os.path.dirname(self.program))
+        write_files(os.path.dirname(self.program), {"wa-link": "#!/bin/sh\nexit 1\n", "wa-link.source": old_source})
+        os.chmod(self.program, 0o755)
+        self.assertEqual(self.program_for(), self.program)
+        self.assertEqual(self.urls, [f"https://go.dev/dl/go{channels.GO_VERSION}.{channels.go_platform()}.tar.gz"],
+                         "the wa-link of Go 1.27.3 is built again")
+        with open(self.program + ".source") as f:
+            self.assertEqual(f.read().strip(), new_source)
+        self.assertGreaterEqual(tuple(int(n) for n in channels.GO_VERSION.split(".")), (1, 27, 5))
+
 
 class WaLinkBuildWithoutFilter(WaLinkBuild):
     """The same build where tarfile has no data filter, as on Debian 12 (Python 3.11.2): go_members holds Go's archive

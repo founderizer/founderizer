@@ -37,6 +37,7 @@ Standard library only, as `mcp.py` and `hubsetup.py` are. Tests: `test_owner_mcp
 import argparse
 import base64
 import collections
+import concurrent.futures
 import contextlib
 import errno
 import fcntl
@@ -756,8 +757,8 @@ class Cancelled(Exception):
     makes it an error that the client never gets: a cancelled call gets no answer."""
 
 
-# The request that the worker of `Calls` runs now. Only that thread has one: a tool that a test or another module
-# calls directly has none.
+# The request that a thread of `Calls` runs now (its worker, or a thread of its read lanes). Only such a thread has
+# one: a tool that a test or another module calls directly has none.
 RUNNING = threading.local()
 
 
@@ -822,6 +823,7 @@ def client_session(info):
 
 
 CLIENT_LABEL = re.compile(r"founderizer-mcp/[A-Za-z0-9._:/-]{1,100}")     # this tool's own label, and nothing else
+CLIENT_LABEL_LOCK = threading.Lock()    # one thread reads or makes the label: two reads at one time make one (3.C2)
 
 
 def client_label():
@@ -829,16 +831,17 @@ def client_label():
     its installation UUID. It is a record of the source, not authentication (UI-API.md, "Submit a goal or answer").
     A saved label of another form (the app's own label, which the hub reads as the owner's hand, or a line end that
     would start another header) is no label of this tool's: a new one takes its place (UI-API.md 1.395)."""
-    try:
-        saved = CLIENT_FILE.read_text(encoding="utf-8").strip()
-        if CLIENT_LABEL.fullmatch(saved):
-            return saved
-    except OSError:
-        pass
-    label = f"founderizer-mcp/{VERSION}/{uuid.uuid4()}"
-    HOME.mkdir(parents=True, exist_ok=True)
-    CLIENT_FILE.write_text(label + "\n", encoding="utf-8")
-    return label
+    with CLIENT_LABEL_LOCK:
+        try:
+            saved = CLIENT_FILE.read_text(encoding="utf-8").strip()
+            if CLIENT_LABEL.fullmatch(saved):
+                return saved
+        except OSError:
+            pass
+        label = f"founderizer-mcp/{VERSION}/{uuid.uuid4()}"
+        HOME.mkdir(parents=True, exist_ok=True)
+        CLIENT_FILE.write_text(label + "\n", encoding="utf-8")
+        return label
 
 
 def hub_base(needed=True):
@@ -1268,7 +1271,8 @@ def call(method, path, body=None, base=None, timeout=TIMEOUT, limit=READ_MAX, mi
         if not (isinstance(answer.data, dict) and answer.status == 403
                 and answer.data.get("auth") == "owner_key_required"):
             return answer
-        del NO_KEY[base]                    # the hub holds a key now: the call goes with this computer's key
+        # the hub holds a key now: the call goes with this computer's key (another read can have said so already)
+        NO_KEY.pop(base, None)
     answer = _call(method, path, body, numbered if sent else base, timeout, limit, mime, extra, total, into, sent)
     refused = isinstance(answer.data, dict) and answer.status == 403 and answer.data.get("auth")
     if sent and refused == "key_not_expected":
@@ -1558,6 +1562,27 @@ def refusal(answer, what):
 # features are kept for one hub (`base`), one generation (`db`) and one start of the hub (`boot`), and a read that shows
 # another db or boot drops them (`observe`, SPEC-V34 3.A4.5)
 GENERATION = {"db": None, "features": None, "boot": None, "base": None}
+# **The kept values with reads that run at the same time** (SPEC-V34 3.C2, "Thread-Safe Refresh Coalescing"): each
+# change of GENERATION and of ROSTER is under GENERATION_LOCK, which no request to the hub is made under. The reads of
+# the head are counted for each hub (HEADS, by its base): the calls that need one at the same time share one (`head`).
+# REFRESH["epoch"] counts each change of the kept values that is not the answer of a read of the head (another hub,
+# another db or boot in an answer, features that a hub of before dropped): a read of the head that started before such
+# a change is not written into the kept values.
+GENERATION_LOCK = threading.Condition()     # re-entrant; the calls that wait for a read of the head wait on it
+REFRESH = {"epoch": 0}
+HEADS = {}                                  # a hub's base -> Heads
+
+
+class Heads:
+    """The reads of the head of one hub, in their order (`head`)."""
+
+    def __init__(self):
+        self.started = 0                    # the number of the last read that started
+        self.finished = 0                   # the number of the last read that ended with an answer or a refusal
+        self.busy = False                   # True while one runs
+        self.last = None                    # the last one's (db, features), or its Refused
+
+
 # The words after a 409 whose base moved (`command`), the same in the program inside the app (`OwnerHub.moved`).
 MOVED = ("Another change came after the read that this command was made from: read it again, make the change again "
          "from what is there now, and send that.")
@@ -1596,48 +1621,105 @@ def generation(fresh=False):
     """The hub's generation (`db`), which every read and every command is bound to. A hub that restarted with a new
     database answers 409 to the old one, and this server reads it again once, as the app does on that refusal. Another
     hub than the one of the kept values (`use_hub`) has none of them."""
+    return head(fresh)[0]
+
+
+def head(fresh=False):
+    """**(the hub's db, its `ui_features`): the kept ones, or the ones of one read of the head** (SPEC-V34 3.C2). The
+    calls that need a read of the head at the same time share one: a call that needs the first read (no kept db)
+    takes the one that runs, and a call that needs a new read (`fresh`: the hub refused the kept db, or a feature is
+    in doubt) takes one that starts after it asked, never one that can be from before. So four reads at one time make
+    one read of the head, and at most two when each of them asks for a new one. Each call gets the answer of its read,
+    also when that answer is not kept: a read of the head that another change of the kept values overtook (REFRESH's
+    epoch) is not written over that change. A refusal goes to each call that shared the read; a read that ended in
+    another way (its own call was cancelled) is made again by a call that waits."""
     base = hub_base(needed=False)
-    if base and GENERATION.get("base") not in (None, base):
-        GENERATION.update(db=None, features=None, boot=None)
-    GENERATION["base"] = base or GENERATION.get("base")
-    if fresh or not GENERATION["db"]:
-        answer = call(OPERATIONS["head"]["method"], fixed_read("head"), base=base)
-        if answer.status != 200 or not isinstance(answer.data, dict) or not answer.data.get("db"):
-            raise refusal(answer, "a read of the fleet")
-        GENERATION["db"] = answer.data["db"]
-        features = answer.data.get("ui_features")
-        GENERATION["features"] = features if isinstance(features, list) else []
-        token = answer.data.get("token")
-        GENERATION["boot"] = token.split(".", 1)[0] if isinstance(token, str) and "." in token else None
-        forget_roster()             # the roster is kept with the features that this read gives (SPEC-V34 3.B4.1)
-    return GENERATION["db"]
+    with GENERATION_LOCK:
+        if base and GENERATION.get("base") not in (None, base):
+            GENERATION.update(db=None, features=None, boot=None)
+            REFRESH["epoch"] += 1
+        GENERATION["base"] = base or GENERATION.get("base")
+        if not fresh and GENERATION["db"]:
+            return GENERATION["db"], GENERATION["features"]
+        heads = HEADS.setdefault(base, Heads())
+        need = heads.started + (0 if heads.busy and not fresh else 1)
+    while True:
+        with GENERATION_LOCK:
+            if heads.finished >= need:
+                found = heads.last
+                break
+            if heads.busy:
+                GENERATION_LOCK.wait()
+                continue
+            heads.busy, heads.started = True, heads.started + 1
+            number, epoch = heads.started, REFRESH["epoch"]
+        found = None
+        try:
+            answer = call(OPERATIONS["head"]["method"], fixed_read("head"), base=base)
+            if answer.status != 200 or not isinstance(answer.data, dict) or not answer.data.get("db"):
+                raise refusal(answer, "a read of the fleet")
+            features, token = answer.data.get("ui_features"), answer.data.get("token")
+            found = (answer.data["db"], features if isinstance(features, list) else [],
+                     token.split(".", 1)[0] if isinstance(token, str) and "." in token else None)
+            return found[0], found[1]
+        except Refused as e:
+            found = e
+            raise
+        finally:
+            with GENERATION_LOCK:
+                heads.busy = False
+                if found is not None:
+                    heads.finished, heads.last = number, found
+                    if not isinstance(found, Refused) and epoch == REFRESH["epoch"] and \
+                            (base is None or GENERATION.get("base") == base):
+                        GENERATION.update(db=found[0], features=found[1], boot=found[2])
+                        forget_roster()     # the roster is kept with the features that this read gives (3.B4.1)
+                GENERATION_LOCK.notify_all()
+    if isinstance(found, Refused):
+        again = Refused(str(found))         # each call that shared the read gets a refusal of its own
+        again.__dict__.update(found.__dict__)
+        raise again
+    return found[0], found[1]
 
 
 def hub_features(fresh=False):
     """The hub's `ui_features`, kept by (hub, db, boot): read again when a read dropped them (`observe`) or `fresh`."""
-    if fresh or GENERATION.get("features") is None or not GENERATION["db"]:
-        generation(fresh=True)
-    return GENERATION["features"] or []
+    features = None if fresh else head()[1]     # the kept ones, or the ones of the first read of the head
+    if features is None:                        # asked for again, or a read dropped them: a read from after that
+        features = head(fresh=True)[1]
+    return features or []
 
 
 def observe(db=None, boot=None):
     """**A read that shows the hub's generation or its start** (`db` of an answer, `boot` of `_mcp_meta` or of the
     briefing): another value than the kept one drops the kept features, so the next call reads them again (SPEC-V34
     3.A4.5). Returns True when `boot` is the kept one: the hub of this read still runs as it did."""
-    if isinstance(db, str) and db and GENERATION["db"] and db != GENERATION["db"]:
-        GENERATION.update(db=db, features=None)
-    if not isinstance(boot, str) or not boot:
-        return False
-    same = GENERATION.get("boot") == boot
-    if GENERATION.get("boot") and not same:
-        GENERATION["features"] = None
-    GENERATION["boot"] = boot
-    return same and GENERATION.get("features") is not None
+    with GENERATION_LOCK:
+        if isinstance(db, str) and db and GENERATION["db"] and db != GENERATION["db"]:
+            GENERATION.update(db=db, features=None)
+            REFRESH["epoch"] += 1
+        if not isinstance(boot, str) or not boot:
+            return False
+        same = GENERATION.get("boot") == boot
+        if GENERATION.get("boot") and not same:
+            GENERATION["features"] = None
+            REFRESH["epoch"] += 1
+        GENERATION["boot"] = boot
+        return same and GENERATION.get("features") is not None
 
 
 def forget_features():
     """The hub answered as an older hub would (404 of a new route, no `applied`): its features are read again."""
-    GENERATION["features"] = None
+    with GENERATION_LOCK:
+        GENERATION["features"] = None
+        REFRESH["epoch"] += 1
+
+
+def forget_generation():
+    """The hub said that its generation moved, to a call that is not sent again: the next call reads the head."""
+    with GENERATION_LOCK:
+        GENERATION.update(db=None, features=None)
+        REFRESH["epoch"] += 1
 
 
 def query_value(value):
@@ -2469,9 +2551,10 @@ def roster(fresh=False):
         generation()
     except Refused:
         return (), False, True
-    key = (GENERATION.get("base"), GENERATION.get("db"), GENERATION.get("boot"))
-    if not fresh and ROSTER["key"] == key:
-        return ROSTER["names"], ROSTER["complete"], False
+    with GENERATION_LOCK:
+        key = (GENERATION.get("base"), GENERATION.get("db"), GENERATION.get("boot"))
+        if not fresh and ROSTER["key"] == key:
+            return ROSTER["names"], ROSTER["complete"], False
     names, complete = (), False
     try:
         answer = wire_read(operation("page_team_lines" if briefing_hub() else "page_team"))
@@ -2483,13 +2566,15 @@ def roster(fresh=False):
             complete = answer.data.get("masked") is not True and len(names) == len(agents)
     except Refused:
         names, complete = (), False
-    ROSTER.update(key=(GENERATION.get("base"), GENERATION.get("db"), GENERATION.get("boot")), names=names,
-                  complete=complete)
+    with GENERATION_LOCK:
+        ROSTER.update(key=(GENERATION.get("base"), GENERATION.get("db"), GENERATION.get("boot")), names=names,
+                      complete=complete)
     return names, complete, True
 
 
 def forget_roster():
-    ROSTER.update(key=None, names=(), complete=False)
+    with GENERATION_LOCK:
+        ROSTER.update(key=None, names=(), complete=False)
 
 
 def roster_match(name, names):
@@ -4805,7 +4890,7 @@ def with_revision(key, read, fields, what):
                                              (answer.status == 404 and error in REVISION_GONE)):
                 journal_forget(journal_key, plan["entry_id"], sole=True)
         if stale(answer):
-            GENERATION.update(db=None, features=None)
+            forget_generation()
             raise Refused(hub_changed_words(what, rid if rid else None))
         raise refusal(answer, what)
     return table_tool(run, "with_revision", OPERATIONS[key]["path"], fields, what, revision_page=read)
@@ -5015,7 +5100,7 @@ def stop_chat(args):
     if answer.status == 404 and isinstance(data, dict) and data.get("error") == "not found":
         forget_features()                   # a hub that went back before the route: its features are read again
     if stale(answer):
-        GENERATION.update(db=None, features=None)
+        forget_generation()
         raise Refused(hub_changed_words("stopping this chat turn", rid))
     raise refusal(answer, "stopping this chat turn")
 
@@ -7174,7 +7259,9 @@ def use_hub(args):
                       f"another computer owns does not. Tell the owner, and do not send use_hub again for that "
                       f"address.")
     set_hub(base)
-    GENERATION["db"], GENERATION["features"] = (answer.data or {}).get("db"), (answer.data or {}).get("ui_features")
+    with GENERATION_LOCK:
+        GENERATION.update(db=(answer.data or {}).get("db"), features=(answer.data or {}).get("ui_features"))
+        REFRESH["epoch"] += 1
     state = answer.data or {}
     return {"hub": base, "generation": state.get("db"), "features": state.get("ui_features"),
             "agents": [a.get("name") for a in state.get("agents") or []],
@@ -9473,6 +9560,30 @@ def progress_token(message):
     return token
 
 
+# **The lanes of the calls** (SPEC-V34 3.C2, "Explicit 4-Lane Scheduler"). Lane 1 is the ordinary reads of the hub: the
+# tools that READ_LANE names and no other, at most READ_LANE_MOST of them at the same time, and at most
+# READ_LANE_QUEUE more that wait for a lane (pieces of work: a batch of such reads is one). Each of them is GETs to
+# the hub and changes nothing on the hub. The mark readOnlyHint alone never puts a tool there: which_hub has it and
+# is not named, so it runs as a write does. Lane 4 is each other call, one at a time: a write, a tool that reads or
+# writes a file of this Mac (attach_file, read_attachment), a cloud tool, a tool that signs in or installs, and each
+# tool that a later release adds, until this tuple names it. This server has no tool of Lane 2 yet (fleet_wait, 3.C1)
+# and none of Lane 3 (setup_state, setup_show and setup_diagnosis are tools of the program inside the Founderizer app
+# alone).
+READ_LANE = ("fleet_overview", "fleet_read", "search_history", "see_costs")
+READ_LANE_MOST = 4
+READ_LANE_QUEUE = 32
+READ_LANE_FULL = (f"read_lane_full: this server holds {READ_LANE_MOST + READ_LANE_QUEUE} reads already, "
+                  f"{READ_LANE_MOST} for its read lanes and {READ_LANE_QUEUE} that wait for one, so this read did "
+                  f"not run and nothing was read. Send it again when an earlier read has its answer.")
+
+
+def read_lane(message):
+    """True for a tools/call of Lane 1: a tool that READ_LANE names and that the table marks as a read, both."""
+    name = call_name(message)
+    return message.get("method") == "tools/call" and isinstance(name, str) and name in READ_LANE and \
+        tool_is_read(name)
+
+
 class Held:
     """One request that this server holds, from its reading to its answer (`Calls`)."""
 
@@ -9492,8 +9603,17 @@ class Calls:
     time, also while a call runs, and gives each message to `take`.
 
     - A request that is not a tools/call changes nothing and does not wait, so it gets its answer at once.
-    - Each tools/call, and each batch with one, waits in a queue. One worker runs them one at a time, in the order of
-      reading (`work`), so that two calls never change the fleet at the same time.
+    - Each tools/call, and each batch with one, waits in one queue, and starts in the order of reading (`work`). A call
+      of Lane 1 (READ_LANE: fleet_overview, fleet_read, search_history, see_costs) runs beside at most three others of
+      that lane, each on a thread of its own. Each other call (a write, and each tool that READ_LANE does not name) runs
+      alone: it starts when each read before it has its answer, and no call after it starts before its own answer.
+      So two calls never change the fleet at the same time, the writes keep their order, and a read that comes after
+      a write sees what that write did (SPEC-V34 3.C2). The answers of reads that ran at the same time come in the
+      order in which they ended, each with its request's id.
+    - A batch is one piece of work: its calls run in their order, in Lane 1 when each of them is a call of that lane,
+      else alone.
+    - A call of Lane 1 that comes while this server holds READ_LANE_MOST + READ_LANE_QUEUE pieces of work of that
+      lane (the ones that run and the ones that wait) is refused at once, before it runs (READ_LANE_FULL).
     - A tools/call whose request gave a progressToken gets a progress notification every PROGRESS_EVERY seconds from its
       reading until its answer, while it waits and while it runs (`tell`). So Claude Code does not end it. Each
       notification has the token, a progress that increases by one each time, and no `message`: the client shows its
@@ -9504,8 +9624,8 @@ class Calls:
       a command over SSH must not stop part way: a join line works once. Then it starts no other step (`next_step`).
     - When the client closed its end of the output, the call that runs goes on to its end, and the calls that wait
       never start (`say`).
-    - At the end of the input, the work that the server read runs to its end, as before, and then `serve` returns
-      (`finish`).
+    - At the end of the input, the work that the server read runs to its end, as before, in each lane, and then
+      `serve` returns (`finish`).
 
     Until 11 November 2026 `serve` read one message, answered it and then read the next. So while install_hub or
     add_machine ran (a join line can take 6000 seconds), a call that the agent sent waited in the pipe with no progress.
@@ -9516,7 +9636,10 @@ class Calls:
     def __init__(self, sink):
         self.sink = sink
         self.lock = threading.Condition()       # re-entrant: the state, and one message at a time on the output
-        self.queue = collections.deque()        # the work that waits: its held requests, and whether it is a batch
+        self.queue = collections.deque()        # the work that waits: its held requests, whether it is a batch, and
+        #                                         whether it is of Lane 1 (each of its calls is a read of READ_LANE)
+        self.reads = 0                          # the work of Lane 1 that runs now: at most READ_LANE_MOST
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=READ_LANE_MOST, thread_name_prefix="reads")
         self.held = []                          # each request that waits or runs, in the order of reading
         self.reading = True                     # False at the end of the input
         self.gone = False                       # True when the client closed its end of the output
@@ -9577,13 +9700,24 @@ class Calls:
             if answers:
                 self.say(answers if batch else answers[0])
             return
+        read = all(read_lane(one) for one, no in zip(requests, refused)
+                   if one["method"] == "tools/call" and no is None)
         with self.lock:
-            held = [Held(one, no) for one, no in zip(requests, refused)]
-            self.held.extend(held)
-            self.queue.append((held, batch))
-            for params in cancels:              # after the requests: a cancel can name one of the same batch
+            full = read and self.reads + sum(1 for _held, _batch, lane in self.queue if lane) >= \
+                READ_LANE_MOST + READ_LANE_QUEUE
+            if not full:
+                held = [Held(one, no) for one, no in zip(requests, refused)]
+                self.held.extend(held)
+                self.queue.append((held, batch, read))
+                for params in cancels:          # after the requests: a cancel can name one of the same batch
+                    self.cancel(params)
+                self.lock.notify_all()
+        if full:
+            for params in cancels:
                 self.cancel(params)
-            self.lock.notify_all()
+            answers = [no or (error_item(one["id"], READ_LANE_FULL) if one["method"] == "tools/call" else rpc(one))
+                       for one, no in zip(requests, refused)]
+            self.say(answers if batch else answers[0])
 
     def cancel(self, params):
         """notifications/cancelled: the request that it names gets no more progress and no answer, and it never runs if
@@ -9598,34 +9732,56 @@ class Calls:
                     one.cancelled = True
 
     def work(self):
-        """The worker: the work that waits, one at a time, in the order of reading. It ends at the end of the input,
-        when no work waits."""
+        """The worker: the work that waits starts in the order of reading, and never out of it (SPEC-V34 3.C2). Work of
+        Lane 1 starts on a thread of the pool when fewer than READ_LANE_MOST of that lane run. Each other work starts
+        when no work of Lane 1 runs, and it runs here, so nothing after it starts before it ended. The worker ends at
+        the end of the input, when no work waits and none runs."""
         while True:
             with self.lock:
-                while not self.queue and self.reading:
+                while True:
+                    if self.queue:
+                        if (self.reads < READ_LANE_MOST) if self.queue[0][2] else not self.reads:
+                            break
+                    elif not self.reading and not self.reads:
+                        return
                     self.lock.wait()
-                if not self.queue:
-                    return
-                held, batch = self.queue.popleft()
-            answers = []
-            try:
-                for one in held:
-                    with self.lock:
-                        dropped = one.cancelled or self.gone
-                    if not dropped and one.refused is not None:
-                        answers.append((one, one.refused))
-                    elif not dropped:
-                        RUNNING.held = one
-                        try:
-                            answers.append((one, rpc(one.message)))
-                        finally:
-                            RUNNING.held = None
-            finally:
-                with self.lock:                 # the progress of these requests ends before their answer goes
-                    self.held = [one for one in self.held if all(one is not done for done in held)]
-                    said = [(answer, one.read) for one, answer in answers if not one.cancelled]
-                    if said:
-                        self.say(fit_batch(said) if batch else said[0][0])
+                held, batch, read = self.queue.popleft()
+                self.reads += 1 if read else 0
+            if read:
+                self.pool.submit(self.run_read, held, batch)
+            else:
+                self.run(held, batch)
+
+    def run_read(self, held, batch):
+        """One piece of work of Lane 1, on a thread of the pool: when it ended, its lane is free for the next."""
+        try:
+            self.run(held, batch)
+        finally:
+            with self.lock:
+                self.reads -= 1
+                self.lock.notify_all()
+
+    def run(self, held, batch):
+        """One piece of work: its requests in their order, and then its answer, or its batch's one list of answers."""
+        answers = []
+        try:
+            for one in held:
+                with self.lock:
+                    dropped = one.cancelled or self.gone
+                if not dropped and one.refused is not None:
+                    answers.append((one, one.refused))
+                elif not dropped:
+                    RUNNING.held = one
+                    try:
+                        answers.append((one, rpc(one.message)))
+                    finally:
+                        RUNNING.held = None
+        finally:
+            with self.lock:                     # the progress of these requests ends before their answer goes
+                self.held = [one for one in self.held if all(one is not done for done in held)]
+                said = [(answer, one.read) for one, answer in answers if not one.cancelled]
+                if said:
+                    self.say(fit_batch(said) if batch else said[0][0])
 
     def tell(self):
         """The progress: a notification for each held tools/call with a token, PROGRESS_EVERY seconds after its
@@ -9643,11 +9799,13 @@ class Calls:
                 self.lock.wait(max(0.0, min(one.due for one in asking) - time.monotonic()) if asking else None)
 
     def finish(self):
-        """The end of the input: the work that the server read runs to its end, and then the threads end."""
+        """The end of the input: the work that the server read runs to its end in each lane, and then the threads
+        end."""
         with self.lock:
             self.reading = False
             self.lock.notify_all()
         self.worker.join()
+        self.pool.shutdown(wait=True)
         with self.lock:
             self.over = True
             self.lock.notify_all()
@@ -9656,9 +9814,10 @@ class Calls:
 
 def serve(source=sys.stdin, sink=sys.stdout):
     """One MCP server over standard input and output: one JSON message a line, as a local MCP server speaks. It reads
-    the input all the time, also while a call runs, and `Calls` holds what it reads: one call runs at a time, a call
-    with a progressToken gets progress while it waits and while it runs, and a cancel works at once. A notification (no
-    id) gets no answer."""
+    the input all the time, also while a call runs, and `Calls` holds what it reads: at most READ_LANE_MOST reads of
+    READ_LANE run at the same time and each other call runs alone, in the order of reading; a call with a
+    progressToken gets progress while it waits and while it runs, and a cancel works at once. A notification (no id)
+    gets no answer."""
     calls = Calls(sink)
     for line in source:
         if not line.strip():

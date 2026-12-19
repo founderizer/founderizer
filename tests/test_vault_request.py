@@ -427,10 +427,12 @@ class BrokerRequests(VaultBroker):
         self.assertEqual([s["path"] for s in self.service.seen], ["/v1/orders?x=1"])            # one request only
 
     def test_only_an_end_without_a_connection_says_that_nothing_was_sent(self):
-        with socket.socket() as s:              # a port where nothing listens
-            s.bind(("127.0.0.1", 0))
-            closed = s.getsockname()[1]
-        self.item(SECRET_ID, dict(self.login, url=f"http://127.0.0.1:{closed}/login"))
+        # The real curl, refused by a socket file that nobody listens on. A closed port is no refusal on an agent's
+        # host: the gate accepts the connection first, and curl then ends with a lost answer.
+        refusing = self.dir / "refusing.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.bind(str(refusing))
+        self.stand_in("curl-refused", f"exec '{self.rconf['curl']}' \"$@\" --unix-socket '{refusing}'\n")
         job = self.request_job()
         self.assertEqual(self.ask(job), {"ok": False, "v": 2, "error": NOT_REACHED})            # the real curl: status 7
         self.assertIn(f"request job={job} for vps refused: {NOT_REACHED}", self.logged)
