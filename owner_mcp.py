@@ -2546,7 +2546,13 @@ def roster(fresh=False):
     """(the configured agents' names that are names, whether the roster is whole, whether it was read now): from the
     kept roster of this hub, generation and start, or read again. A roster that the hub masked (`masked`), a line whose
     agent is no name of an agent (a mask of a registered login) or a reserved one, and a read that failed are not
-    whole: nothing is said to be absent from such a roster."""
+    whole: nothing is said to be absent from such a roster.
+
+    **A read is kept only for the hub, generation and start that it started with** (SPEC-V34 3.C2): the request is
+    made outside GENERATION_LOCK, so another read at the same time (or this read's own 409) can move the kept
+    generation while it runs. Its names can then be the ones of before: they are not written under the new key, the
+    kept roster stays as the other change left it, and the call gets them as a roster that is not whole. The next
+    call finds no kept roster for the new key and reads again."""
     try:
         generation()
     except Refused:
@@ -2567,9 +2573,11 @@ def roster(fresh=False):
     except Refused:
         names, complete = (), False
     with GENERATION_LOCK:
-        ROSTER.update(key=(GENERATION.get("base"), GENERATION.get("db"), GENERATION.get("boot")), names=names,
-                      complete=complete)
-    return names, complete, True
+        end_key = (GENERATION.get("base"), GENERATION.get("db"), GENERATION.get("boot"))
+        if end_key == key:
+            ROSTER.update(key=key, names=names, complete=complete)
+            return names, complete, True
+    return names, False, True               # the generation moved while the read ran: not kept, and not whole
 
 
 def forget_roster():

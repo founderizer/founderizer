@@ -68,7 +68,8 @@ def load_tests(loader, _tests, _pattern):
                                                     NoSecret, Shape, Table,
                                                     Parity, Connect, SecretGive, ShareStanding, ShareStandingNoWorker,
                                                     VaultReading, GoogleConnect,
-                                                    FolderGrant, Cloud, CompanyLogoFile, CopyWithAccessKey, ReleaseA)
+                                                    FolderGrant, Cloud, CompanyLogoFile, CopyWithAccessKey, ReleaseA,
+                                                    RosterGeneration)
                               for name in cls.__dict__ if name.startswith("test_"))
 
 
@@ -2798,6 +2799,125 @@ class SharedHead(unittest.TestCase):
             threads, found = self.start(2, lambda: owner_mcp.call("GET", "/ui/costs", base=self.BASE).status)
             self.join(threads)
             self.assertEqual((found, owner_mcp.NO_KEY), ([200, 200], {}))
+
+
+class RosterGeneration(unittest.TestCase):
+    """**The kept roster with a generation that moves while its read runs** (SPEC-V34 3.B4.1 with 3.C2; the review of
+    the four lanes of reads), with a stand-in for the hub that has one roster for each database, refuses a read with
+    another db than its own (409) and can hold the answer of one read of the roster after it took the request. The
+    roster is read outside GENERATION_LOCK, so another lane can move the kept generation before the answer comes."""
+
+    BASE = "http://100.64.0.9:8080"
+    G1, G2 = (BASE, "g1", "boot1"), (BASE, "g2", "boot1")
+    NONE = {"key": None, "names": (), "complete": False}
+
+    def setUp(self):
+        self.db, self.names, self.reads, self.heads = "g1", {"g1": ["alice"], "g2": ["bob"]}, [], []
+        self.hold, self.inside = None, threading.Event()
+
+        def hub(method, path, body=None, base=None, **_kw):
+            route, _, words = path.partition("?")
+            query = dict(urllib.parse.parse_qsl(words))
+            if route == owner_mcp.OPERATIONS["head"]["path"]:
+                self.heads.append(self.db)
+                return owner_mcp.Answer(200, {"db": self.db, "ui_features": ["owner_mcp_briefing"],
+                                              "token": "boot1.k"}, b"", {})
+            if (method, route) != ("GET", owner_mcp.OPERATIONS["page_team_lines"]["path"]):
+                return owner_mcp.Answer(404, {"error": "no such route"}, b"", {})
+            if query.get("db") != self.db:
+                return owner_mcp.Answer(409, {"error": "generation changed"}, b"", {})
+            lines = [{"agent": name} for name in self.names[self.db]]   # the roster when the request came
+            self.reads.append(self.db)
+            hold, self.hold = self.hold, None
+            if hold is not None:                        # the answer of this read waits; the hub goes on
+                self.inside.set()
+                hold.wait(10)
+            return owner_mcp.Answer(200, {"db": query["db"], "lines": lines, "masked": False}, b"", {})
+
+        for keep in (patch.dict(owner_mcp.GENERATION, {"db": None, "features": None, "boot": None, "base": None}),
+                     patch.dict(owner_mcp.HEADS, {}, clear=True), patch.dict(owner_mcp.REFRESH),
+                     patch.dict(owner_mcp.ROSTER, self.NONE), patch.object(owner_mcp, "call", hub),
+                     patch.dict(os.environ, {"FOUNDERIZER_HUB": self.BASE})):
+            keep.start()
+            self.addCleanup(keep.stop)
+
+    def late(self, fresh=False):
+        """A thread whose read of the roster the hub took and holds: (the thread, what it gives, the gate)."""
+        found, self.hold = [], threading.Event()
+        gate = self.hold
+        self.addCleanup(gate.set)
+
+        def one():
+            try:
+                found.append(owner_mcp.roster(fresh=fresh))
+            except Exception as e:
+                found.append(e)
+        thread = threading.Thread(target=one, daemon=True)
+        thread.start()
+        self.assertTrue(self.inside.wait(10), "the read of the roster did not reach the hub")
+        self.inside.clear()
+        return thread, found, gate
+
+    def moved(self):
+        """The hub has another database, and another lane reads the head again, as a read that got the hub's 409."""
+        self.db = "g2"
+        other = threading.Thread(target=owner_mcp.generation, kwargs={"fresh": True}, daemon=True)
+        other.start()
+        other.join(10)
+        self.assertFalse(other.is_alive())
+        self.assertEqual(owner_mcp.GENERATION["db"], "g2")
+
+    def test_a_roster_read_before_the_generation_moved_is_not_kept_for_the_new_generation(self):
+        """Lane A reads the roster of g1, and the hub holds the answer (alice). Lane B then learns that the hub has
+        the database g2. A's late answer is not written under g2's key: the next call reads g2's roster (bob). Bug:
+        the names of g1 are kept under the key of g2, so until the next read of the head a message to bob is refused
+        with "No agent" from a roster that is said to be whole, and Alice is matched to an agent that g2 has not."""
+        thread, found, gate = self.late()
+        self.assertEqual((owner_mcp.ROSTER["key"], self.reads), (None, ["g1"]))
+        self.moved()
+        gate.set()
+        thread.join(10)
+        self.assertEqual(found, [(("alice",), False, True)], "the names of before go to their call as not whole")
+        self.assertNotEqual(owner_mcp.ROSTER["key"], self.G2)
+        self.assertEqual(owner_mcp.ROSTER, self.NONE, "the late read wrote over what the read of the head forgot")
+        self.assertEqual(owner_mcp.roster(), (("bob",), True, True))
+        self.assertEqual((owner_mcp.ROSTER["key"], self.reads), (self.G2, ["g1", "g2"]))
+        self.assertEqual(owner_mcp.roster(), (("bob",), True, False))
+        self.assertEqual(self.reads, ["g1", "g2"])
+
+    def test_a_late_read_does_not_replace_the_roster_that_a_newer_read_kept(self):
+        """As above, but lane B also reads and keeps g2's roster before A's answer comes: the kept roster of g2 stays.
+        Bug: A's late write replaces bob with alice under the key of g2."""
+        thread, found, gate = self.late()
+        self.moved()
+        self.assertEqual(owner_mcp.roster(), (("bob",), True, True))
+        gate.set()
+        thread.join(10)
+        self.assertEqual(found, [(("alice",), False, True)])
+        self.assertEqual(owner_mcp.ROSTER, {"key": self.G2, "names": ("bob",), "complete": True})
+        self.assertEqual((owner_mcp.roster(), self.reads), ((("bob",), True, False), ["g1", "g2"]))
+
+    def test_a_roster_read_in_one_generation_is_kept_and_the_next_call_reads_nothing(self):
+        """With no change of the generation, a read is kept under the key that it started with, and the next call
+        gets it with no request. So is a read whose answer came late, also when another lane read the head again
+        meanwhile and got the same generation. Bugs: the check against the key at the end keeps nothing, so each
+        lookup of an agent's name costs a read of the team; a read of the head that changed nothing drops the
+        roster of the read that runs."""
+        self.assertEqual(owner_mcp.roster(), (("alice",), True, True))
+        self.assertEqual(owner_mcp.ROSTER, {"key": self.G1, "names": ("alice",), "complete": True})
+        self.assertEqual(owner_mcp.roster(), (("alice",), True, False))
+        self.assertEqual((self.reads, self.heads), (["g1"], ["g1"]))
+        self.names["g1"] = ["alice", "carol"]
+        thread, found, gate = self.late(fresh=True)
+        self.assertEqual(owner_mcp.generation(fresh=True), "g1")    # the same hub, db and start: the key did not move
+        self.assertEqual(owner_mcp.ROSTER, self.NONE)
+        gate.set()
+        thread.join(10)
+        self.assertEqual(found, [(("alice", "carol"), True, True)])
+        self.assertEqual(owner_mcp.ROSTER["key"], self.G1)
+        self.assertEqual(owner_mcp.roster(), (("alice", "carol"), True, False))
+        self.assertEqual(self.reads, ["g1", "g1"])
+
 
 @unittest.skipIf(os.geteuid() == 0, "the stand-in server closes root's folders with file modes, which root ignores")
 def stdin_path(stdin, keyfile, test):
