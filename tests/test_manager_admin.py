@@ -210,9 +210,7 @@ def taken(op, field):
     """The values that the hub takes for one field of one operation, read from the hub, or None where this test does
     not know where the hub keeps them."""
     def pages():
-        # These Release B reads precede their owner tool pages. Require the exact dispatch for each page.
-        staged = {"tasks": ("/ui/tasks", "ui_tasks"), "knowledge_list": ("/ui/knowledge/list", "ui_knowledge_list")}
-        return set(owner_mcp.PAGES) | {page for page, route in staged.items() if route in dispatch("get")}
+        return set(owner_mcp.PAGES)
 
     known = {("fleet_read", "page"): pages,
              ("/ui/triggers/{}/state", "action"): lambda: set(hub.TRIGGER_ACTIONS),

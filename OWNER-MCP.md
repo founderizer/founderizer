@@ -2139,8 +2139,9 @@ would read as an empty fleet instead of as a mistake.
 Release A of the owner MCP (SPEC-V34.md 3.A1 to 3.A6 and DECISIONS.md 2.1 of the plan
 owner-mcp-100x-2026-12-13) changes what an MCP client reads, and not what the hub does.
 
-- **The form of a session.** `initialize` sets it: an MCP client gets the envelope of pack 1, and
-  the server says so in `capabilities.experimental.founderizer` (`{"envelope": 1, "pack": 1}`). The
+- **The form of a session.** `initialize` sets it: an MCP client gets the envelope of this server's
+  pack (2 since Release B, below), and the server says so in `capabilities.experimental.founderizer`
+  (`{"envelope": 1, "pack": 2}`). The
   program inside an app of before Release A (client `founderizer-cli`), and a parent that relays
   with `capabilities.experimental.founderizerRelay.format` `legacy`, get the bare answers of before:
   no envelope, no `meta`, no bounds of a line and no `clean_hidden`. A relaying parent's pack is
@@ -2190,6 +2191,38 @@ owner-mcp-100x-2026-12-13) changes what an MCP client reads, and not what the hu
   another way.
 - **save_company's logo** is read only in the places of the file tools, as `attach_file` reads.
 
+## Release B: packed reads, the new pages and an agent's name
+
+Release B of the owner MCP (SPEC-V34.md 3.A1.2, 3.A1.3, 3.A2.3 and 3.B1 to 3.B4 of the plan
+owner-mcp-100x-2026-12-13) uses the hub's Release B reads (`owner_mcp_queries`,
+`api/changes/owner_mcp_queries.md`). Its catalog change is `api/changes/owner_mcp_release_b_tools.md`.
+
+- **Pack 2.** This server says pack 2. A relaying parent's pack is the lower of the two, so a session
+  that a Release A parent relays (A(1) to B(2)) is pack 1 and reads as Release A reads: no `mcp_pack`,
+  no default `exclude_kind`, no lookup of a name, and each Release B page whole. The legacy form is
+  pack 0. `owner-tools.json` exports `PACK_LEVELS`, the pack that each page and word needs
+  (`required_pack` in `owner_mcp.py`), so a relay refuses a call above its child's pack.
+- **mcp_pack=2.** Through MCP with pack 2, on a hub with `owner_mcp_queries`, the nine reads of
+  `MCP_PACK_OPERATIONS` go with `mcp_pack=2` and `clean_hidden=1`: the briefing, the pages `tasks`,
+  `knowledge_list`, `resources`, `machines`, `servers`, `events` (forward and `tail`) and
+  `owner_chat`, and `search_history`. No other read takes it. A 400 to these words, or an `applied`
+  without `mcp_pack`, drops the kept features and gives the page of before whole.
+- **The words, before any request.** Whole numbers from 0 (or 1) to 2^63-1; the words that go one at
+  a time; a cursor of its own section; a slice with its digest and the caller's `db` alone; a word of
+  a slice only with its slice; `held` and `resumable` as true or false; the states of a task. A
+  `search_history` search leaves out tool records (`exclude_kind=tool`) unless the call gives `kind`
+  or `include_tools`, a word of this server that never goes to the hub.
+- **A packed page above the line** (`machines`, `resources`, `servers`, `events`, `owner_chat`,
+  `search_history`) is refused to its narrower reads while a fresh read of the head proves
+  `owner_mcp_queries`; a page of one whole item goes whole with `meta.oversized_passthrough`.
+- **An agent's name in another case.** With pack 2, a read's `agent` and `send_message`'s
+  `recipient` with capitals is the configured agent of that name in lower case, from the roster of
+  `GET /ui/team/lines` (`GET /ui/team` on a hub without `owner_mcp_briefing`), kept with the hub's
+  features. A name in lower case reads no roster. `send_message` refuses a name that a fresh whole
+  roster lacks, with the configured names; a masked roster, or one with a line that is no agent's
+  name, refuses nothing. A 400 or 404 of a read that named an agent adds the names, in at most 2,048
+  bytes.
+
 ## The tools
 
 Each tool's words start with its category, and `tools/list` gives the tools in the order of the ten
@@ -2233,9 +2266,9 @@ See the fleet.
 
 | Tool | Route | What it does |
 | --- | --- | --- |
-| `fleet_overview` | `/ui/briefing`; with `compact` false, or on a hub without `owner_mcp_briefing`: `/ui/state`, `/ui/health`, `/ui/releases`, `/ui/servers` | What is my fleet doing. Start here. Through MCP on a hub with Release A, the bounded briefing (`compact`, the default there; `include_features` adds the hub's features); the program inside an older app (the legacy form) reads the answer of before. |
-| `fleet_read` | every owner `GET` route, by page name | Every check the app reads. A word that the page does not take is refused before any request, also one that the schema does not have, with what the page needs and takes (`PAGE_TAKES`; `machines` reads no `agent`, and gave every machine). Release A adds the bounded pages `needs`, `need`, `task_detail`, `ended_tasks`, `team_agent`, `team_lines`, `command` (one command's receipt by its `request_id`) and `chat_stop` (one press of Stop by its `stop_uid`, with its `db`), and the bounded words of the pages before (below, "Release A"). |
-| `search_history` | `/ui/history` | Search what one agent, or every agent, took part in, by words, dates, person, task and kind; with `ref`, one record in full. |
+| `fleet_overview` | `/ui/briefing`; with `compact` false, or on a hub without `owner_mcp_briefing`: `/ui/state`, `/ui/health`, `/ui/releases`, `/ui/servers` | What is my fleet doing. Start here. Through MCP on a hub with Release A, the bounded briefing (`compact`, the default there; `include_features` adds the hub's features), with `mcp_pack=2` on a hub with Release B; the program inside an older app (the legacy form) reads the answer of before. |
+| `fleet_read` | every owner `GET` route, by page name | Every check the app reads. A word that the page does not take is refused before any request, also one that the schema does not have, with what the page needs and takes (`PAGE_TAKES`; before Release B, `machines` read no `agent` and gave every machine). Release A adds the bounded pages `needs`, `need`, `task_detail`, `ended_tasks`, `team_agent`, `team_lines`, `command` (one command's receipt by its `request_id`) and `chat_stop` (one press of Stop by its `stop_uid`, with its `db`), and the bounded words of the pages before (below, "Release A"). Release B adds the pages `tasks` and `knowledge_list`, and the filters, cursors and slices of `machines`, `servers`, `resources`, `events` and `owner_chat` (above, "Release B"). |
+| `search_history` | `/ui/history` | Search what one agent, or every agent, took part in, by words, dates, person, task and kind; with `ref`, one record in full. Release B adds `exclude_kind`, `include_tools`, the cursors `cursor` and `ref_cursor`, `refs` (up to 10 records), and the slices of one record. |
 | `see_costs` | `/ui/costs` | What every agent's work cost, against the period before: list dollars, the four kinds of tokens, results without rework by kind of work, checks, each account's window and the model changes. |
 
 ### Work

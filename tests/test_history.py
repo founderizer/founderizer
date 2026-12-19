@@ -495,15 +495,13 @@ class Owner(Base):
 
     def test_the_owners_mcp_server_has_a_tool_for_it(self):
         tool = next(t for t in owner_mcp.tools() if t["name"] == "search_history")
-        self.assertEqual(set(tool["inputSchema"]["properties"]),
-                         {"agent", "query", "from", "to", "person", "task", "kind", "ref", "limit"})
+        self.assertEqual(set(tool["inputSchema"]["properties"]), set(owner_mcp.HISTORY_WORDS))
         asked = []
-        with patch.object(owner_mcp, "get", lambda route, what, **q: asked.append((route, q)) or
-                          type("Answer", (), {"data": {"results": []}})()):
+        with patch.object(owner_mcp, "queries_hub", lambda: False), \
+                patch.object(owner_mcp, "answered", lambda route, headers=None, **q: asked.append((route, q)) or
+                             type("Answer", (), {"status": 200, "data": {"results": []}})()):
             self.assertEqual(tool["run"]({"agent": "vps", "query": "refund", "from": "2026-10-25"}), {"results": []})
-        self.assertEqual(asked, [("/ui/history", {"agent": "vps", "query": "refund", "from": "2026-10-25", "to": None,
-                                                  "person": None, "task": None, "kind": None, "ref": None,
-                                                  "limit": None})])
+        self.assertEqual(asked, [("/ui/history", {"agent": "vps", "query": "refund", "from": "2026-10-25"})])
 
 
 class Messages(Base):

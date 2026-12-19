@@ -45,6 +45,7 @@ import http.client
 import http.server
 import ipaddress
 import json
+import math
 import os
 import pathlib
 import pwd
@@ -743,6 +744,7 @@ FROM_THE_HUB = {**OWNER_TABLE["enums"], "hub.TAILSCALE_INSTALL": TAILSCALE_INSTA
 
 class Refused(Exception):
     """Something the agent must be told instead of a result. Its text is the whole answer and holds no secret."""
+    status = None               # the hub's status when the hub's own answer is the refusal (`refusal`)
 
 
 class KeptAside(Refused):
@@ -1546,8 +1548,10 @@ def refusal(answer, what):
                        f"hub's own words above; the install's claim is what sets that address.")
     rest = {k: v for k, v in (answer.data or {}).items() if k != "error"} if isinstance(answer.data, dict) else {}
     said = answer.error or answer.raw[:200].decode(errors="replace")
-    return Refused(f"The hub refused {what} ({answer.status}): {said}"
-                   + (f"\n{json.dumps(rest, indent=1, sort_keys=True, default=str)}" if rest else ""))
+    found = Refused(f"The hub refused {what} ({answer.status}): {said}"
+                    + (f"\n{json.dumps(rest, indent=1, sort_keys=True, default=str)}" if rest else ""))
+    found.status = answer.status            # the agent lookup of Release B reads it (`roster_refusal`)
+    return found
 
 
 # the hub generation, as the app holds it between reads, and the hub's ui_features of the same read (field_ready): the
@@ -1605,6 +1609,7 @@ def generation(fresh=False):
         GENERATION["features"] = features if isinstance(features, list) else []
         token = answer.data.get("token")
         GENERATION["boot"] = token.split(".", 1)[0] if isinstance(token, str) and "." in token else None
+        forget_roster()             # the roster is kept with the features that this read gives (SPEC-V34 3.B4.1)
     return GENERATION["db"]
 
 
@@ -1715,7 +1720,7 @@ def command(route, body, what, request_id=None, timeout=TIMEOUT, client=None):
 # ---- Release A of the owner MCP (SPEC-V34.md 3.A1 to 3.A5, DECISIONS.md 2.1): the session's form, the bounded line,
 # the envelope, the call's own facts, the reads bound to one generation and the journal of the revision commands
 
-OWN_PACK = 1                                # the pack of this server's own release (Release A)
+OWN_PACK = 2                                # the pack of this server's own release (Release B)
 MCP_ERROR_TEXT_MAX_BYTES = 2_048            # the UTF-8 bytes of the text of one isError answer
 MCP_ERROR_ITEM_MAX_BYTES = 4_096            # one whole isError item on the line, with its id
 MCP_BATCH_PROTOCOL_ITEM_MAX_BYTES = 1_024   # a protocol error or a small reply, whole, with its id
@@ -1767,6 +1772,13 @@ def negotiate(params):
 def enveloped():
     """True for a session of the MCP envelope (pack 1 or more): the hub's Release A reads and receipts apply."""
     return SESSION["format"] == "envelope_v1" and SESSION["pack"] >= 1
+
+
+def pack_b():
+    """True for a session of the MCP envelope of pack 2 or more (SPEC-V34 3.A1.2): Release B's mcp_pack=2, the default
+    exclude_kind of a search and the lookup of an agent's name in another case apply. A session that a parent of
+    Release A relays (A(1) -> B(2)) is pack 1, and reads as Release A does."""
+    return enveloped() and SESSION["pack"] >= 2
 
 
 def line_limit():
@@ -1851,6 +1863,7 @@ class Outcome:
     def __init__(self, name):
         self.name, self.meta, self.complete, self.continuation, self.boot_fresh = name, {}, True, None, False
         self.warnings = []
+        self.continuation_feature = "owner_mcp_briefing"    # the feature that proves the narrower read (Release B's)
 
 
 CURRENT = threading.local()                 # the Outcome of the call that this thread runs, or None
@@ -1917,10 +1930,11 @@ def left_out(data, depth=0):
         return False
     if isinstance(data, dict):
         for key, value in data.items():
-            if value is True and (key in ("more", "truncated", "partial") or key.endswith(("_more", "_truncated",
-                                                                                            "_omitted"))):
+            if value is True and (key in ("more", "truncated", "partial", "more_before", "more_after")
+                                  or key.endswith(("_more", "_truncated", "_omitted"))):
                 return True
-            if key in ("omitted_fields", "omitted_version_fields", "features_omitted") and value:
+            if key in ("omitted_fields", "omitted_version_fields", "features_omitted", "fields_truncated",
+                       "truncated_refs") and value:
                 return True
             if isinstance(value, (dict, list)) and left_out(value, depth + 1):
                 return True
@@ -2251,6 +2265,32 @@ PAGE_NARROWER = {page: tuple(pair) for page, pair in PAGE_RULES["narrower"].item
 PAGE_INTEGERS = tuple(word for word, schema in TOOL_ENTRIES["fleet_read"]["inputSchema"]["properties"].items()
                       if "integer" in (schema.get("type") if isinstance(schema.get("type"), list)
                                        else [schema.get("type")]))
+# **Release B's words and checks** (api/owner_schema.py, PAGE_RULES and HISTORY_RULES; SPEC-V34 3.A1.3, 3.A2.3 and 3.B1
+# to 3.B4): the pages that get clean_hidden=1 and mcp_pack=2 through MCP with pack 2 on a hub with owner_mcp_queries,
+# each page's Release B words, the words that go only one at a time, alone or together, a cursor of one section, the
+# values that a word takes, the yes or no that goes as true or false, the narrower reads of a page above the line, and
+# the pack that each read needs (PACK_LEVELS), which a relaying parent compares with its child's.
+PAGE_QUERIES = tuple(PAGE_RULES["queries"])
+PAGE_TAKES_B = {page: tuple(words) for page, words in PAGE_RULES["takes_b"].items()}
+PAGE_ONE_OF = {page: tuple(tuple(group) for group in groups) for page, groups in PAGE_RULES["one_of"].items()}
+PAGE_ALONE = {page: {word: tuple(others) for word, others in words.items()}
+              for page, words in PAGE_RULES["alone"].items()}
+PAGE_TOGETHER = {page: {word: tuple(others) for word, others in words.items()}
+                 for page, words in PAGE_RULES["together"].items()}
+PAGE_SECTIONS = {page: dict(words) for page, words in PAGE_RULES["sections"].items()}
+PAGE_CHOICES = {page: {word: tuple(values) for word, values in words.items()}
+                for page, words in PAGE_RULES["choices"].items()}
+PAGE_LISTS = {page: tuple(words) for page, words in PAGE_RULES["lists"].items()}
+PAGE_TRUE_FALSE = tuple(PAGE_RULES["true_false"])
+PAGE_SINCE = tuple(PAGE_RULES["since"])
+PAGE_ITEM_KINDS = dict(PAGE_RULES["item_kinds"])
+PAGE_PACKED_NARROWER = dict(PAGE_RULES["packed_narrower"])
+PAGE_FLOOR = {page: tuple(lists) for page, lists in PAGE_RULES["floor"].items()}
+HISTORY_RULES = OWNER_TABLE["HISTORY_RULES"]
+MCP_PACK_OPERATIONS = tuple(OWNER_TABLE["MCP_PACK_OPERATIONS"])
+PACK_LEVELS = OWNER_TABLE["PACK_LEVELS"]
+MCP_PACK = 2                                # the value of mcp_pack, the hub's Release B packing (SPEC-V34 3.A1.3)
+QUERIES = "owner_mcp_queries"               # the hub's feature of Release B
 
 
 def page_needs(page):
@@ -2294,6 +2334,7 @@ def read_page(args):
         sorted(word for word in args if word != "page" and word not in known and args[word] is not None)
     if extra:
         raise Refused(f"the page {page} takes no {and_list(extra, 'or')}, so nothing was read: {page_takes(page)}")
+    given_agent = args.get("agent") if isinstance(args.get("agent"), str) else None
     if "{id}" in route:
         number = args.get("id")
         if isinstance(number, bool) or not isinstance(number, int) or number < 1:
@@ -2315,8 +2356,18 @@ def read_page(args):
     caller_db = caller_db_of(query)
     query.pop("db", None)
     page_rules(page, query, parts, caller_db)
-    clean = enveloped() and page in PAGE_CLEAN and briefing_hub()
-    sent = dict(query, **({"clean_hidden": True} if clean else {}))
+    page_rules_b(page, query)
+    # SPEC-V34 3.B4.1: through MCP with pack 2, an agent's name with capitals is the configured agent of that name in
+    # lower case, when the roster has exactly one; else it goes as the caller gave it
+    if pack_b() and "agent" in parts:
+        parts["agent"] = read_agent(parts["agent"])
+    elif pack_b() and isinstance(query.get("agent"), str):
+        query["agent"] = read_agent(query["agent"])
+    packed = pack_b() and page in PAGE_QUERIES and queries_hub()
+    clean = enveloped() and (page in PAGE_CLEAN and briefing_hub() or packed)
+    wire = {k: (("true" if v else "false") if k in PAGE_TRUE_FALSE and isinstance(v, bool) else v)
+            for k, v in query.items()}
+    sent = dict(wire, **({"clean_hidden": True} if clean else {}), **({"mcp_pack": MCP_PACK} if packed else {}))
     found = outcome()
     if found is not None and enveloped() and page in PAGE_CONTINUATIONS:
         word, narrower = PAGE_CONTINUATIONS[page]
@@ -2326,22 +2377,27 @@ def read_page(args):
     headers = {"X-Fleet-Client": client_label()} if "headers" in OPERATIONS[key] else None
     answer = page_answer(op, caller_db, headers, sent, page)
     new = [word for word in sent if word not in PAGE_LEGACY.get(page, ())] if page in PAGE_CLEAN else []
-    if answer.status == 400 and new and set(new) <= {"clean_hidden"}:
-        # A hub that went back to a release before Release A refuses clean_hidden: the page of before, as it is
+    asked_b = page_words_b(page, query)
+    if page in PAGE_QUERIES:
+        new = asked_b + [word for word in ("clean_hidden", "mcp_pack") if word in sent]
+    if answer.status == 400 and new and set(new) <= {"clean_hidden", "mcp_pack"}:
+        # A hub that went back to a release before Release A or B refuses clean_hidden or mcp_pack: the page of
+        # before, as it is
         forget_features()
-        answer = page_answer(op, caller_db, headers, query, page)
+        answer = page_answer(op, caller_db, headers, wire, page)
         new = []
-    if answer.status == 404 and page in PAGE_CLEAN and isinstance(answer.data, dict) and \
+    if answer.status == 404 and (page in PAGE_CLEAN or page in PAGES_B) and isinstance(answer.data, dict) and \
             answer.data.get("error") == "not found":
         forget_features()                   # the route of a hub of before: its features are read again
-        if generation(fresh=True) and "owner_mcp_briefing" not in hub_features():
-            raise Refused(f"The hub has no page {page}: it is older than these tools (it has no owner_mcp_briefing). "
+        feature = QUERIES if page in PAGES_B else "owner_mcp_briefing"
+        if generation(fresh=True) and feature not in hub_features():
+            raise Refused(f"The hub has no page {page}: it is older than these tools (it has no {feature}). "
                           f"The hub takes releases by itself; read fleet_read(page=\"releases\") for its state.")
     if answer.status == 409 and caller_db is not None and stale(answer):
         forget_features()
         raise Refused(HUB_CHANGED_READ)
     if answer.status != 200:
-        raise refusal(answer, what)
+        raise roster_refusal(refusal(answer, what), given_agent)
     data = answer.data
     if new and isinstance(data, dict):
         applied = data.get("applied")
@@ -2350,14 +2406,246 @@ def read_page(args):
             # The hub read the call as a hub of before would (no `applied` for a word that it took): never an
             # answer that seems narrowed and is not.
             forget_features()
-            asked = [word for word in missing if word != "clean_hidden"]
+            asked = [word for word in missing if word not in ("clean_hidden", "mcp_pack")]
             if asked:
                 raise Refused(f"The hub did not apply {and_list(asked)} of the page {page}: it is older than these "
                               f"tools, so its answer would not be the narrowed one, and nothing is given. Read the "
                               f"page without {and_list(asked, 'or')}, or let the hub take its release (fleet_read("
                               f"page=\"releases\")).")
             note(hub_upgrade_recommended=True)
+            packed = packed and "mcp_pack" not in missing
+    elif page in PAGE_QUERIES and packed:
+        forget_features()                   # no `applied` at all: a hub of before, which packs nothing
+        packed = False
+    if packed and found is not None and page in PAGE_PACKED_NARROWER and not page_floor(page, data):
+        # SPEC-V34 3.A2.3: the hub packed the page (mcp_pack in `applied`), so a page above the line has its narrower
+        # reads on this hub; a page of one complete item is given whole (`page_floor`)
+        found.continuation, found.continuation_feature = (page, PAGE_PACKED_NARROWER[page]), QUERIES
     return page_shown(page, data, query)
+
+
+# The pages that only a hub with Release B has (PACK_LEVELS 2): an older hub answers 404 "not found" to their routes.
+PAGES_B = tuple(page for page, level in PACK_LEVELS["pages"].items() if level >= 2)
+
+
+def required_pack(name, args):
+    """The lowest pack that can make this call (SPEC-V34 3.A1.2 requiredPack), from PACK_LEVELS of the table: the
+    highest level of the tool's words that the call gives, and for fleet_read also of its page and of that page's
+    words. A relaying parent refuses a call above its child's pack, so a word of a later release never reaches a
+    server that reads it as an unknown word (or drops it). 0 is a call that every pack can make."""
+    args = args if isinstance(args, dict) else {}
+    tool = PACK_LEVELS["tools"].get(name, {})
+    levels = [tool.get(word, 0) for word in args]
+    if name == "fleet_read" and isinstance(args.get("page"), str):
+        page = args["page"]
+        words = PACK_LEVELS["page_words"].get(page, {})
+        levels += [PACK_LEVELS["pages"].get(page, 0)] + [words.get(word, 0) for word in args]
+    return max(levels, default=0)
+
+
+def queries_hub():
+    """True when the hub has its Release B reads (owner_mcp_queries), from the kept features, as `briefing_hub`."""
+    try:
+        return QUERIES in hub_features()
+    except Refused:
+        return False
+
+
+# ---- the roster of the configured agents (SPEC-V34 3.B4.1): through MCP with pack 2, an agent's name in another case
+# (Felix for felix) is the configured agent's own, and send_message refuses a name that no configured agent has, but
+# only from a roster that is whole. Read from GET /ui/team/lines (GET /ui/team on a hub without owner_mcp_briefing),
+# never from the briefing, whose list of agents stops at 25; kept by (hub, db, boot), as the features are.
+ROSTER = {"key": None, "names": (), "complete": False}
+ROSTER_RESERVED = ("owner", "hub")              # names that no agent has (hub.py's reserved names)
+ROSTER_WORDS = " Configured agents: "
+
+
+def roster(fresh=False):
+    """(the configured agents' names that are names, whether the roster is whole, whether it was read now): from the
+    kept roster of this hub, generation and start, or read again. A roster that the hub masked (`masked`), a line whose
+    agent is no name of an agent (a mask of a registered login) or a reserved one, and a read that failed are not
+    whole: nothing is said to be absent from such a roster."""
+    try:
+        generation()
+    except Refused:
+        return (), False, True
+    key = (GENERATION.get("base"), GENERATION.get("db"), GENERATION.get("boot"))
+    if not fresh and ROSTER["key"] == key:
+        return ROSTER["names"], ROSTER["complete"], False
+    names, complete = (), False
+    try:
+        answer = wire_read(operation("page_team_lines" if briefing_hub() else "page_team"))
+        lines = answer.data.get("lines") if answer.status == 200 and isinstance(answer.data, dict) else None
+        if isinstance(lines, list):
+            agents = [line.get("agent") if isinstance(line, dict) else None for line in lines]
+            names = tuple(sorted(name for name in agents if isinstance(name, str) and AGENT_NAME.fullmatch(name)
+                                 and name not in ROSTER_RESERVED))
+            complete = answer.data.get("masked") is not True and len(names) == len(agents)
+    except Refused:
+        names, complete = (), False
+    ROSTER.update(key=(GENERATION.get("base"), GENERATION.get("db"), GENERATION.get("boot")), names=names,
+                  complete=complete)
+    return names, complete, True
+
+
+def forget_roster():
+    ROSTER.update(key=None, names=(), complete=False)
+
+
+def roster_match(name, names):
+    """The one configured agent whose name is `name` in another ASCII case, or None."""
+    found = [one for one in names if ascii_lower(one) == ascii_lower(name)]
+    return found[0] if len(found) == 1 else None
+
+
+def read_agent(name):
+    """**An agent's name of a read** (SPEC-V34 3.B4.1): a name with no ASCII capital goes as it is, with no read of the
+    roster (also a deleted agent's, whose history stays); one with capitals is the configured agent of that name in
+    lower case when the roster has one, read again once when the kept roster has none, else it goes as the caller gave
+    it, and the hub answers for it."""
+    if not isinstance(name, str) or name == ascii_lower(name):
+        return name
+    names, _complete, read_now = roster()
+    found = roster_match(name, names)
+    if found is None and not read_now:
+        found = roster_match(name, roster(fresh=True)[0])
+    return found or name
+
+
+def roster_list(head, names, most=MCP_ERROR_TEXT_MAX_BYTES):
+    """`head` and the sorted names after "Configured agents:", in at most `most` UTF-8 bytes: as many names as fit,
+    then ", ... (+K more)". A head above three quarters of the bound is cut there, so a name or the count fits."""
+    if len(head.encode("utf-8")) > most * 3 // 4:
+        head = utf8_cut(head, most * 3 // 4)
+    names = sorted(names)
+    lead = head + ROSTER_WORDS
+
+    def text(count):
+        rest = len(names) - count
+        return lead + ", ".join(names[:count]) + (("" if not count else ", ") + f"... (+{rest} more)" if rest else "") \
+            + "."
+    for count in range(len(names), -1, -1):
+        if len(text(count).encode("utf-8")) <= most:
+            return text(count)
+    return utf8_cut(text(0), most)
+
+
+def roster_refusal(refused, agent):
+    """**A read's refusal with the configured agents** (SPEC-V34 3.B4.1): through MCP with pack 2, a 400 or a 404 of a
+    call that named an agent gets the names of a fresh roster, only when that roster is whole and has a name; the
+    refusal is otherwise as the hub gave it."""
+    if not pack_b() or not agent or refused.status not in (400, 404):
+        return refused
+    names, complete, _read_now = roster(fresh=True)
+    if not complete or not names:
+        return refused
+    found = Refused(roster_list(str(refused), names))
+    found.status = refused.status
+    return found
+
+
+def message_recipient(recipient):
+    """**send_message's recipient** (SPEC-V34 3.B4.1): none (the manager) goes as it is, with no read of the roster;
+    a configured agent's name goes as it is, and in another ASCII case as that agent's own; a name that no configured
+    agent has is refused before the message goes, but only with a fresh roster that is whole. A roster that is not
+    whole (masked, a line that is no name, a failed read) or that has no name refuses nothing: the name goes, and the
+    hub answers for it."""
+    if recipient is None or not pack_b() or not isinstance(recipient, str):
+        return recipient
+    for fresh in (False, True):
+        names, complete, read_now = roster(fresh=fresh)
+        if recipient in names:
+            return recipient
+        found = roster_match(recipient, names)
+        if found is not None:
+            return found
+        if read_now:
+            break
+    if complete and names:
+        raise Refused(roster_list(f"No agent '{name_cut(recipient)}'.", names))
+    return recipient
+
+
+def page_words_b(page, query):
+    """The words of the call that are Release B's on this page and that the hub names in `applied` when it reads them
+    (PACK_LEVELS 2): never db, which every read has, nor the digest or a word of a slice, whose slice the hub names."""
+    levels = PACK_LEVELS["page_words"].get(page, {})
+    parts = {one for digest, subs in PAGE_SLICES.get(page, {}).values() for one in (digest,) + tuple(subs)}
+    return [word for word in query if levels.get(word, 0) >= 2 and word != "db" and word not in parts]
+
+
+def page_floor(page, data):
+    """True for a page whose lists hold one item or none (PAGE_FLOOR): the hub gives one item whole, also above its
+    bounds, as it has no narrower read of it (SPEC-V34 3.B3, "universal single-item floor rule")."""
+    lists = PAGE_FLOOR.get(page)
+    if not lists or not isinstance(data, dict):
+        return False
+    return sum(len(data[name]) for name in lists if isinstance(data.get(name), list)) <= 1
+
+
+def word_bounds(page, word):
+    """The bounds of one whole number of a page (SPEC-V34 3.A4.5): (low, high)."""
+    low = 1 if word in PAGE_POSITIVE or (word == "before" and page in PAGE_BEFORE_POSITIVE) else 0
+    high = LEGACY_BEFORE_MAX if word == "before" and page in PAGE_BEFORE_LEGACY else INT64_MAX
+    return low, high
+
+
+def page_rules_b(page, query):
+    """**The checks of Release B's words before any request** (SPEC-V34 3.B1 to 3.B3, PAGE_RULES): on a page of
+    PAGE_QUERIES each whole number is a JSON integer in its bounds; at most one word of each group of PAGE_ONE_OF; a
+    slice of one item alone (PAGE_ALONE) and with what it needs (PAGE_TOGETHER); a cursor of one list with no other
+    section (PAGE_SECTIONS); a value of PAGE_CHOICES; since a time of 0 or more in Release B's form; and owner_chat's
+    item_id a text for a message and a number for a report. A yes or a no that is false is a word that the call does
+    not give."""
+    if page not in PAGE_QUERIES:
+        return
+
+    def given(word):
+        return word in query and query[word] is not False
+    kind = query.get("item_kind") if page == "owner_chat" else None
+    for word, value in query.items():
+        if word not in PAGE_INTEGERS or (word == "item_id" and page == "owner_chat"):
+            continue
+        low, high = word_bounds(page, word)
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise Refused(f"{word} of the page {page} is a whole number from {low} to {high}, so nothing was read.")
+    for group in PAGE_ONE_OF.get(page, ()):
+        named = [word for word in group if given(word)]
+        if len(named) > 1:
+            raise Refused(f"{and_list(named)} of the page {page} do not go together: give one of "
+                          f"{and_list(group, 'or')}. Nothing was read.")
+    for word, others in PAGE_ALONE.get(page, {}).items():
+        named = [other for other in others if given(other)]
+        if word in query and named:
+            raise Refused(f"{word} of the page {page} reads one item, so it goes without {and_list(named, 'or')}. "
+                          f"Nothing was read.")
+    for word, needs in PAGE_TOGETHER.get(page, {}).items():
+        missing = [need for need in needs if need not in query]
+        if word in query and missing:
+            raise Refused(f"{word} of the page {page} goes with {and_list(missing)}. Nothing was read.")
+    for word, section in PAGE_SECTIONS.get(page, {}).items():
+        if word in query and query.get("section") not in (None, section):
+            raise Refused(f"{word} of the page {page} pages the list {section}: give it with section={section} or "
+                          f"with no section. Nothing was read.")
+    for word, choices in PAGE_CHOICES.get(page, {}).items():
+        if word not in query:
+            continue
+        value, several = query[word], word in PAGE_LISTS.get(page, ())
+        values = value.split(",") if several and isinstance(value, str) else [value]
+        if not all(isinstance(one, str) and one in choices for one in values):
+            raise Refused(f"{word} of the page {page} is {and_list(choices, 'or')}"
+                          + (", or several of them with commas" if several else "") + ", so nothing was read.")
+    if page in PAGE_SINCE and "since" in query and (page != "owner_chat" or pack_b() or page_words_b(page, query)):
+        since = query["since"]
+        if isinstance(since, bool) or not isinstance(since, (int, float)) or not math.isfinite(since) or since < 0:
+            raise Refused(f"since of the page {page} is a time in epoch seconds of 0 or more, so nothing was read.")
+    if page == "owner_chat" and "item_id" in query:
+        item, form = query["item_id"], PAGE_ITEM_KINDS.get(kind)
+        if form == "integer" and (isinstance(item, bool) or not isinstance(item, int) or not 1 <= item <= INT64_MAX):
+            raise Refused(f"item_id of a report is a whole number from 1 to {INT64_MAX}, so nothing was read.")
+        if form == "string" and (not isinstance(item, str) or not 0 < len(item) <= 128):
+            raise Refused("item_id of a message is its id as the page gave it (a text of 1 to 128 characters), so "
+                          "nothing was read.")
 
 
 def page_answer(op, caller_db, headers, query, page):
@@ -2405,8 +2693,7 @@ def page_rules(page, query, parts, caller_db):
                 raise Refused(f"{word} of the page {page} is true or false, so nothing was read.")
             continue
         if word in PAGE_INTEGERS and not isinstance(value, bool) and isinstance(value, int):
-            low = 1 if word in PAGE_POSITIVE or (word == "before" and page in PAGE_BEFORE_POSITIVE) else 0
-            high = LEGACY_BEFORE_MAX if word == "before" and page in PAGE_BEFORE_LEGACY else INT64_MAX
+            low, high = word_bounds(page, word)
             if not low <= value <= high:
                 raise Refused(f"{word} of the page {page} is a whole number from {low} to {high}, so nothing was "
                               f"read.")
@@ -2464,16 +2751,129 @@ def page_shown(page, data, query):
 
 def history(args):
     """GET /ui/history: one agent's history, or every agent's, searched (AUTONOMY.md P6). The words are the route's
-    own, so every one of them is passed through and the hub answers for each."""
-    return wire_read(operation("history"), "the history search", **{k: args.get(k) for k in HISTORY_WORDS}).data
+    own, so every one of them is passed through and the hub answers for each, but include_tools, which is this
+    server's own. Release B (SPEC-V34 3.B4.2): its words are checked before any request (`history_rules`); a slice goes
+    only with the caller's db; and through MCP with pack 2 on a hub with owner_mcp_queries the read goes with
+    clean_hidden=1 and mcp_pack=2, and a search with neither kind nor include_tools leaves out the agents' tool
+    records (exclude_kind=tool)."""
+    query = {k: args[k] for k in HISTORY_WORDS if args.get(k) is not None}
+    caller_db = caller_db_of(query)
+    query.pop("db", None)
+    history_rules(query, caller_db)
+    include_tools = query.pop("include_tools", False)
+    given_agent = query.get("agent") if isinstance(query.get("agent"), str) else None
+    if pack_b() and given_agent is not None:
+        query["agent"] = read_agent(given_agent)
+    packed = pack_b() and queries_hub()
+    sent = dict(query)
+    if packed:
+        sent.update(clean_hidden=True, mcp_pack=MCP_PACK)
+        search = not any(word in query for word in HISTORY_RULES["lookups"])
+        if search and "kind" not in query and not include_tools:
+            # SPEC-V34 3.B4.2: a search leaves out the tool records unless the caller asks for a kind or for them
+            kinds = [k.strip() for k in str(query.get("exclude_kind") or "").split(",") if k.strip()]
+            sent["exclude_kind"] = ",".join(dict.fromkeys(kinds + [HISTORY_RULES["exclude_default"]]))
+    op = operation("history")
+    answer = page_answer(op, caller_db, None, sent, None)
+    asked = [word for word in query if word not in HISTORY_WORDS_BEFORE and word not in HISTORY_SLICE_PARTS]
+    new = asked + [word for word in ("clean_hidden", "mcp_pack") if word in sent]
+    if answer.status == 400 and packed and not asked:
+        forget_features()                   # a hub that went back to a release before Release B
+        answer = page_answer(op, caller_db, None, query, None)
+        new, packed = [], False
+    if answer.status == 409 and caller_db is not None and stale(answer):
+        forget_features()
+        raise Refused(HUB_CHANGED_READ)
+    if answer.status != 200:
+        raise roster_refusal(refusal(answer, "the history search"), given_agent)
+    data = answer.data
+    if new and isinstance(data, dict):
+        applied = data.get("applied")
+        missing = [word for word in new if not (isinstance(applied, list) and word in applied)]
+        if missing:
+            forget_features()
+            unread = [word for word in missing if word not in ("clean_hidden", "mcp_pack")]
+            if unread:
+                raise Refused(f"The hub did not apply {and_list(unread)} of search_history: it is older than these "
+                              f"tools, so its answer would not be the one asked for, and nothing is given. Search "
+                              f"without {and_list(unread, 'or')}, or let the hub take its release (fleet_read("
+                              f"page=\"releases\")).")
+            note(hub_upgrade_recommended=True)
+            packed = packed and "mcp_pack" not in missing
+    found = outcome()
+    if packed and found is not None:
+        found.continuation, found.continuation_feature = ("search_history", HISTORY_RULES["narrower"]), QUERIES
+    if not pack_b():
+        return data                         # Release A's answer and the legacy one, as they were
+    data = hub_meta(data)
+    if left_out(data):
+        incomplete()
+    return data
 
 
 HISTORY_WORDS = tuple(OWNER_TABLE["HISTORY_WORDS"])
+# The words of search_history of before Release B (PACK_LEVELS 0), and the digest and words of its slices, which the
+# hub's `applied` names with the slice
+HISTORY_WORDS_BEFORE = tuple(word for word in HISTORY_WORDS
+                             if word not in PACK_LEVELS["tools"]["search_history"])
+HISTORY_SLICE_PARTS = tuple(dict.fromkeys(one for digest, subs in HISTORY_RULES["slices"].values()
+                                          for one in (digest,) + tuple(subs)))
+
+
+def history_rules(query, caller_db):
+    """**The checks of search_history's words before any request** (SPEC-V34 3.B4.2, HISTORY_RULES): include_tools is
+    a yes or a no; each whole number is one in its bounds; refs, 1 to 10 refs with commas, goes with no other search;
+    a slice (record_id, or ref with record_index) needs its digest and the caller's db, and a word of a slice needs
+    the slice."""
+    for word in HISTORY_RULES["flags"]:
+        if word in query and not isinstance(query[word], bool):
+            raise Refused(f"{word} of search_history is true or false, so nothing was read.")
+    for word in HISTORY_RULES["integers"]:
+        if word in query:
+            value, low = query[word], 1 if word in HISTORY_RULES["positive"] else 0
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= INT64_MAX:
+                raise Refused(f"{word} of search_history is a whole number from {low} to {INT64_MAX}, so nothing was "
+                              f"read.")
+    for word, others in HISTORY_RULES["alone"].items():
+        named = [other for other in others if other in query]
+        if word in query and named:
+            raise Refused(f"{word} of search_history reads several records at once, so it goes without "
+                          f"{and_list(named, 'or')}. Nothing was read.")
+    if "refs" in query:
+        refs = [ref.strip() for ref in query["refs"].split(",")] if isinstance(query["refs"], str) else []
+        if not 0 < len([ref for ref in refs if ref]) <= HISTORY_RULES["refs_most"]:
+            raise Refused(f"refs of search_history is 1 to {HISTORY_RULES['refs_most']} refs with commas, so nothing "
+                          f"was read.")
+    for word, needs in HISTORY_RULES["together"].items():
+        missing = [need for need in needs if need not in query]
+        if word in query and missing:
+            raise Refused(f"{word} of search_history goes with {and_list(missing)}: the TR- or CR- record that it "
+                          f"names a part of. Nothing was read.")
+    pinned = [word for word in HISTORY_RULES["pinned"] if word in query]
+    if pinned and caller_db is None:
+        raise Refused(f"{and_list(pinned)} of search_history is bound to one hub database generation, so it goes "
+                      f"only with db: give the db of the search that gave it. Nothing was read.")
+    for word, (digest, _subs) in HISTORY_RULES["slices"].items():
+        if word in query and digest not in query:
+            raise Refused(f"{word} of search_history reads one slice of one record, so it goes with {digest}: the "
+                          f"digest that the search gave with that record. Nothing was read.")
+    orphans = [word for word in HISTORY_SLICE_PARTS if word in query]
+    if orphans and not any(word in query for word in HISTORY_RULES["slices"]):
+        raise Refused(f"{and_list(orphans)} of search_history belongs to a slice of one record (record_id, or ref "
+                      f"with record_index), which the call does not give, so nothing was read.")
 
 
 def costs(args):
-    """GET /ui/costs: what the work of every agent cost (AUTONOMY.md P8). The words are the route's own."""
-    return wire_read(operation("costs"), "the costs", **{k: args.get(k) for k in COSTS_WORDS}).data
+    """GET /ui/costs: what the work of every agent cost (AUTONOMY.md P8). The words are the route's own. Through MCP
+    with pack 2, an agent's name with capitals is looked up (SPEC-V34 3.B4.1)."""
+    query = {k: args.get(k) for k in COSTS_WORDS}
+    given_agent = query.get("agent") if isinstance(query.get("agent"), str) else None
+    if pack_b() and given_agent is not None:
+        query["agent"] = read_agent(given_agent)
+    answer = wire_read(operation("costs"), **query)
+    if answer.status != 200:
+        raise roster_refusal(refusal(answer, "the costs"), given_agent)
+    return answer.data
 
 
 COSTS_WORDS = tuple(OWNER_TABLE["COSTS_WORDS"])
@@ -2499,11 +2899,24 @@ def overview(args):
 
 def briefing(features):
     """GET /ui/briefing: compact fleet_overview, at most 16 KiB on the hub's wire, each list with its count and the page
-    that reads the rest. clean_hidden=1 only through MCP; include_features=1 when the caller asks for the features."""
+    that reads the rest. clean_hidden=1 only through MCP; include_features=1 when the caller asks for the features;
+    mcp_pack=2 through MCP with pack 2 on a hub with owner_mcp_queries, which names the page tasks as the rest of the
+    open tasks (SPEC-V34 3.A1.3)."""
     query = {"clean_hidden": True} if enveloped() else {}
     if features:
         query["include_features"] = True
-    data = wire_read(operation("briefing"), "the briefing", **query).data
+    packed = pack_b() and queries_hub()
+    op = operation("briefing")
+    answer = wire_read(op, **dict(query, **({"mcp_pack": MCP_PACK} if packed else {})))
+    if answer.status == 400 and packed:
+        forget_features()                   # a hub that went back to a release before Release B
+        answer, packed = wire_read(op, **query), False
+    if answer.status != 200:
+        raise refusal(answer, "the briefing")
+    data = answer.data
+    if packed and not (isinstance(data, dict) and isinstance(data.get("applied"), list)
+                       and "mcp_pack" in data["applied"]):
+        forget_features()                   # the hub read mcp_pack as a hub of before: its features are read again
     if isinstance(data, dict):
         observe(data.get("db"), data.get("boot"))
     if not enveloped():
@@ -2560,7 +2973,16 @@ def write_message(args):
     for key in ("recipient", "attachments", "replaces_request_id"):
         if args.get(key) is not None:
             body[key] = args[key]
-    return wire_command(operation("message"), body, "the message", args.get("request_id"))
+    if "recipient" in body:
+        body["recipient"] = message_recipient(body["recipient"])
+    try:
+        return wire_command(operation("message"), body, "the message", args.get("request_id"))
+    except Refused as e:
+        if e.status == 400 and "recipient" in body and pack_b():
+            # a cached agent that was just deleted: the hub refused its name; the names of a fresh roster go with it
+            forget_roster()
+            raise roster_refusal(e, body["recipient"]) from None
+        raise
 
 
 # The characters that Python's int() takes off a text (Python 3.12, measured over every code point): str.strip()'s
@@ -8731,7 +9153,8 @@ def tool_item(mid, name, args):
         return item
     if found.continuation and continuation_verified(found):
         page, narrower = found.continuation
-        return error_item(mid, f"The answer of the page {page} is {size} bytes, more than the {line_limit()} of one "
+        what = page if page == "search_history" else f"the page {page}"
+        return error_item(mid, f"The answer of {what} is {size} bytes, more than the {line_limit()} of one "
                                f"answer of this server, so it is not given. A narrower read gives all of it: "
                                f"{narrower}.")
     found.meta["oversized_passthrough"] = True
@@ -8741,12 +9164,14 @@ def tool_item(mid, name, args):
 
 
 def continuation_verified(found):
-    """True when the hub still gives the narrower reads (owner_mcp_briefing): proven by a fresh `_mcp_meta.boot` of
-    this call, else by one fresh read of its head (SPEC-V34 3.A4.5, "Positive verification")."""
-    if found.boot_fresh and "owner_mcp_briefing" in (GENERATION.get("features") or []):
+    """True when the hub still gives the narrower reads (owner_mcp_briefing, or owner_mcp_queries for Release B's):
+    proven by a fresh `_mcp_meta.boot` of this call, else by one fresh read of its head (SPEC-V34 3.A4.5, "Positive
+    verification")."""
+    feature = found.continuation_feature
+    if found.boot_fresh and feature in (GENERATION.get("features") or []):
         return True
     try:
-        return "owner_mcp_briefing" in hub_features(fresh=True)
+        return feature in hub_features(fresh=True)
     except Refused:
         return False
 

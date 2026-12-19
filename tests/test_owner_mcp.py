@@ -443,12 +443,11 @@ class Shape(WithServer):
         # The words that a page's route reads and that fleet_read refuses on purpose: /ui/state's `since` is the cursor
         # of an app's cache (feature ui_state_stream), which needs `db` above 0 and gives a delta that only a cache of
         # the snapshot before it can apply. An agent reads the whole state.
-        # Remove the Release B filters here when fleet_read lists them in PAGE_TAKES.
-        kept_out = {"state": {"since"}, "resources": {"agent", "needs", "limit", "section"},
-                    "machines": {"agent", "limit"}, "servers": {"limit", "section"},
-                    "events": {"char_offset", "char_limit"},
-                    "owner_chat": {"limit", "item_id", "item_sha256", "char_offset", "char_limit"}}
+        kept_out = {"state": {"since"}}
         listed = [{"path": "knowledge/owner/none.md", "scope": "owner"}]
+        # Release B's two lists (SPEC-V34 3.B1 and 3.B2) refuse a word that they do not take before they read any, so
+        # one call with every word reads none of them: their declared words, below
+        lists = {"tasks": "ui_tasks", "knowledge_list": "ui_knowledge_list"}
         with patch.object(hub.Handler, "route", recorded), patch.object(hub, "knowledge_entries", lambda: listed):
             for page, (path, about) in owner_mcp.PAGES.items():
                 parts = [p for p in path.split("/") if p]
@@ -474,8 +473,8 @@ class Shape(WithServer):
                     with contextlib.suppress(urllib.error.HTTPError):
                         urllib.request.urlopen(self.base + address + "?db=test-generation&after=1&limit=1",
                                                timeout=30).close()
-                if page in owner_mcp.PAGE_CLEAN:
-                    continue                # Release A's pages: their declared words, below
+                if page in owner_mcp.PAGE_CLEAN or page in lists:
+                    continue                # Release A's pages and Release B's lists: their declared words, below
                 words, kept = read.get(page, set()), kept_out.get(page, set())
                 self.assertLessEqual(kept, words, f"{page}: {path} no longer reads a word that kept_out names")
                 # db is the generation of every read, which the adapter sends itself; a page takes it from the caller
@@ -513,6 +512,12 @@ class Shape(WithServer):
                     "responsibility": set(hub.DUTY_DETAIL_KEYS), "triggers": set(hub.TRIGGERS_READ),
                     "trigger": set(hub.TRIGGER_READ)}
         self.assertEqual(set(declared), set(owner_mcp.PAGE_CLEAN))
+        for page, handler in lists.items():
+            body = re.search(r"\n    def " + handler + r"\(self, query\):\n(.*?)\n    def ", src, re.S).group(1)
+            filters = re.search(r"owner_list_limit\(query, \{([^}]*)\}", body).group(1)
+            self.assertEqual(sorted(owner_mcp.PAGE_TAKES[page]),
+                             sorted(set(re.findall(r'"(\w+)"', filters)) | {"db", "limit"}), page)
+            self.assertIn('query.keys() - filters - {"db", "limit", "clean_hidden", "mcp_pack"}', src)
         for page, words in declared.items():
             self.assertEqual(sorted(set(owner_mcp.PAGE_TAKES[page]) | {"clean_hidden"}),
                              sorted(words | {"db"}), f"{page}: the words that its route declares")
@@ -597,7 +602,7 @@ class FromNothing(WithServer):
         # default (SPEC-V34 3.A3.1), and with compact false the overview of before
         brief = client.envelope("fleet_overview")
         self.assertEqual((brief["source"], brief["data"]["db"], brief["data"]["applied"]),
-                         ("hub", "test-generation", ["clean_hidden"]))
+                         ("hub", "test-generation", ["clean_hidden", "mcp_pack"]))
         self.assertEqual({a["name"] for a in brief["data"]["agents"]["items"]}, {"manager", "vps", "studio", "lead"})
         self.assertNotIn("_mcp_meta", brief["data"])
         seen = client.call("fleet_overview", compact=False)
@@ -5657,6 +5662,41 @@ def parity_answer(state, req):
     return parity_json(200, {"page": path})
 
 
+# Release B of the owner MCP (SPEC-V34 3.A1.3, 3.B): the nine reads that take mcp_pack=2 on a hub with
+# owner_mcp_queries, by their route.
+PARITY_B_ROUTES = re.compile(r"/ui/(briefing|tasks|knowledge/list|resources|machines|servers|history|"
+                             r"tasks/[0-9]+/events|mobile/chat/[^/]+)")
+PARITY_B_FEATURES = ("owner_mcp_briefing", "owner_mcp_queries")
+
+
+def parity_release_b(data=None, features=PARITY_B_FEATURES, applied=True, refuse=None):
+    """A stand-in hub of Release B: its head lists `features`, its team's lines are PARITY_TEAM's, and each of the nine
+    reads answers `data` with `applied` (each word of the request but db, as hub.py names them) unless `applied` is
+    False. `refuse`: a word whose presence the hub answers with 400 "unknown parameter <word>" (a hub that went back).
+    Every other request gets the stand-in hub's own answer."""
+    def run(state, req):
+        query = urllib.parse.parse_qs(req["query"], keep_blank_values=True)
+        db = state["db"]
+        if req["path"] == "/ui/state" and query.get("head") == ["1"]:
+            head = parity_state(db)
+            return parity_json(200, {"db": db, "time": head["time"], "head": True,
+                                     "ui_features": sorted(set(head["ui_features"]) | set(features))})
+        if req["method"] != "GET" or query.get("db") != [db]:
+            return None
+        if req["path"] == "/ui/team/lines" and "owner_mcp_briefing" in features:
+            return parity_json(200, {"db": db, "sha256": PARITY_TEAM["sha256"], "masked": False,
+                                     "lines": [{"agent": line["agent"]} for line in PARITY_TEAM["lines"]]})
+        if not PARITY_B_ROUTES.fullmatch(req["path"]):
+            return None
+        if refuse and refuse in query:
+            return parity_json(400, {"error": f"unknown parameter {refuse}"})
+        answer = dict({"db": db}, **(data(query) if callable(data) else data or {}))
+        if applied:
+            answer["applied"] = sorted(set(query) - {"db"})
+        return parity_json(200, answer)
+    return run
+
+
 def parity_vault(pool=(), grants=(), held=None, machines=("web-1", "web-2"), missing=None, **central):
     """`GET /ui/vault` of a hub with a central vault (hub.py vault_view), with the parts that grant_access reads: what
     the owner signed (`pool`, `grants`), each machine with a worker or a lead and what keeps deliveries from it
@@ -5827,6 +5867,92 @@ def parity_cases():
                  {"page": "profiles", "agent": "worker-1", "include_text": False},
                  {"page": "responsibilities", "summary": True, "limit": 2, "before": 7, "db": "g1"}):
         case(f"fleet_read: {json.dumps(args, sort_keys=True)}", "fleet_read", args)
+    # Release B (SPEC-V34 3.A1.3, 3.A2.3, 3.B): each word is checked before any request (whole numbers up to 2^63-1, words
+    # that go one at a time, a slice with its digest and the caller's db alone, a word of a slice only with it, a
+    # cursor of its own section, the values that a word takes).
+    for args in ({"page": "events", "id": 9223372036854775808}, {"page": "events", "id": 5, "after": -1},
+                 {"page": "events", "id": 5, "tail": True, "after": 3}, {"page": "events", "id": 5, "char_offset": 3},
+                 {"page": "events", "id": 5, "event_id": 9, "db": "g1"},
+                 {"page": "events", "id": 5, "event_id": 9, "payload_sha256": "a" * 64, "db": "g1", "limit": 3},
+                 {"page": "owner_chat", "agent": "worker-1", "since": 5, "before_cursor": "b"},
+                 {"page": "owner_chat", "agent": "worker-1", "item_kind": "message"},
+                 {"page": "owner_chat", "agent": "worker-1", "item_id": 3, "item_kind": "message",
+                  "item_sha256": "a" * 64, "db": "g1"},
+                 {"page": "owner_chat", "agent": "worker-1", "item_id": "x", "item_kind": "report",
+                  "item_sha256": "a" * 64, "db": "g1"},
+                 {"page": "resources", "after_id": "repo:a", "section": "repo_accounts", "db": "g1"},
+                 {"page": "resources", "section": "all"}, {"page": "servers", "after_name": "a"},
+                 {"page": "servers", "after_name": "a", "after_app": "b", "db": "g1"},
+                 {"page": "tasks", "day": "today", "since": 5}, {"page": "tasks", "held": "yes"},
+                 {"page": "tasks", "state": "open"}, {"page": "tasks", "before": 0, "db": "g1"},
+                 {"page": "knowledge_list", "after_path": "a.md"}):
+        case(f"fleet_read: {json.dumps(args, sort_keys=True)}", "fleet_read", args)
+    for args in ({"refs": "TR-1", "query": "x"}, {"refs": ",".join(f"TR-{i}" for i in range(11))},
+                 {"record_id": 4, "db": "g1"}, {"record_index": 0, "record_sha256": "a" * 64, "db": "g1"},
+                 {"query": "x", "char_offset": 4}, {"ref_limit": 9223372036854775808}, {"include_tools": "yes"}):
+        case(f"search_history: {json.dumps(args, sort_keys=True)}", "search_history", args)
+    # On a hub of before Release B (no owner_mcp_queries), the two new pages go with no mcp_pack; a 404 "not found" of
+    # such a page names the feature.
+    case("fleet_read: tasks, a hub of before Release B", "fleet_read", {"page": "tasks", "agent": "worker-1"})
+    case("fleet_read: tasks, a hub with no such route", "fleet_read", {"page": "knowledge_list"},
+         lambda s, r: parity_json(404, {"error": "not found"}) if r["path"] == "/ui/knowledge/list" else None)
+    # On a hub of Release B: mcp_pack=2 and clean_hidden=1 on the nine reads, held and resumable as true or false, a
+    # cursor or a slice with the caller's db alone, a page with more is not complete, and a search leaves out tool
+    # records unless the caller asks for them.
+    release_b = parity_release_b
+    case("Release B: fleet_overview", "fleet_overview", None,
+         release_b({"agents": {"items": [{"name": "manager"}], "count": 1}}))
+    for args, data in (
+            ({"page": "tasks", "agent": "worker-1", "state": "working,input-required", "held": True,
+              "resumable": False, "limit": 2}, {"tasks": [{"id": 9, "title": "Write"}], "more": True,
+                                                "next_before": 9}),
+            ({"page": "tasks", "before": 9, "db": "g1"}, {"tasks": [], "more": False}),
+            ({"page": "knowledge_list", "prefix": "plans/", "query": "launch"},
+             {"owner": [{"path": "plans/launch.md"}], "internal": [], "total_owner": 1, "total_internal": 0,
+              "more": False}),
+            ({"page": "resources", "section": "repo_accounts", "after_account": "acme", "limit": 5, "db": "g1"},
+             {"resources": [], "repo_accounts": [{"account": "acme-2"}], "repo_accounts_more": True}),
+            ({"page": "machines", "agent": "worker-1", "limit": 1}, {"machines": [{"name": "web-1"}], "more": True,
+                                                                    "next_after_name": "web-1"}),
+            ({"page": "servers", "section": "apps", "after_app": "crm", "db": "g1"}, {"servers": [], "apps": []}),
+            ({"page": "events", "id": 5, "after": 3}, {"events": [{"id": 4}]}),
+            ({"page": "events", "id": 5, "tail": True, "limit": 2}, {"events": [{"id": 8}, {"id": 9}],
+                                                                    "more_before": True}),
+            ({"page": "events", "id": 5, "event_id": 7, "payload_sha256": "a" * 64, "char_offset": 0,
+              "char_limit": 100, "db": "g1"}, {"event_id": 7, "text": "part", "more": True}),
+            ({"page": "owner_chat", "agent": "worker-1", "before_cursor": "c1", "limit": 3},
+             {"items": [{"id": "m-1", "text_truncated": True}], "more_before": False}),
+            ({"page": "owner_chat", "agent": "worker-1", "item_id": "m-1", "item_kind": "message",
+              "item_sha256": "b" * 64, "char_offset": 10, "db": "g1"}, {"text": "rest", "more": False}),
+            ({"page": "owner_chat", "agent": "worker-1", "item_id": 12, "item_kind": "report",
+              "item_sha256": "b" * 64, "db": "g1"}, {"text": "report", "more": False})):
+        case(f"Release B: fleet_read: {json.dumps(args, sort_keys=True)}", "fleet_read", args, release_b(data))
+    for args in ({"query": "launch"}, {"query": "launch", "include_tools": True}, {"query": "x", "kind": "tool"},
+                 {"query": "x", "exclude_kind": "memory"}, {"refs": "TR-1,CR-2"}, {"cursor": "abc", "db": "g1"},
+                 {"record_id": 4, "record_sha256": "c" * 64, "char_offset": 2, "char_limit": 8, "db": "g1"},
+                 {"ref": "TR-3", "record_index": 0, "record_sha256": "c" * 64, "db": "g1"}):
+        case(f"Release B: search_history: {json.dumps(args, sort_keys=True)}", "search_history", args,
+             release_b({"results": [], "more": False}))
+    # A hub that went back: an answer without mcp_pack in applied, or a 400 to the adapter's own words, gives the page
+    # of before whole; a caller's Release B word that the hub did not apply is refused.
+    case("Release B: a hub that did not apply mcp_pack", "fleet_read", {"page": "machines"},
+         release_b({"machines": [{"name": "web-1"}]}, applied=False))
+    case("Release B: a hub that refuses mcp_pack", "fleet_read", {"page": "servers"},
+         release_b({"servers": [], "apps": []}, refuse="mcp_pack"))
+    case("Release B: a word that the hub did not apply", "fleet_read", {"page": "machines", "agent": "worker-1"},
+         release_b({"machines": []}, applied=False))
+    case("Release B: the briefing of a hub that went back", "fleet_overview", None,
+         release_b({"agents": {"items": [], "count": 0}}, refuse="mcp_pack"))
+    # An agent's name in another case (SPEC-V34 3.B4.1): the configured agent from the team's lines; send_message
+    # refuses a name that no configured agent has, with their names; a read refused for its agent adds the names.
+    case("Release B: tasks of an agent in capitals", "fleet_read", {"page": "tasks", "agent": "Worker-1"},
+         release_b({"tasks": []}))
+    case("Release B: see_costs of an agent in capitals", "see_costs", {"agent": "WORKER-2"})
+    case("Release B: send_message to an agent in capitals", "send_message", {"text": "x", "recipient": "Worker-1"})
+    case("Release B: send_message to no such agent", "send_message", {"text": "x", "recipient": "worker-9"})
+    case("Release B: send_message with no recipient", "send_message", {"text": "x", "recipient": None})
+    case("Release B: the owner's chat of no such agent", "fleet_read", {"page": "owner_chat", "agent": "ghost"},
+         lambda s, r: parity_json(404, {"error": "no such agent"}) if r["path"] == "/ui/mobile/chat/ghost" else None)
     # stop_chat (DECISIONS.md 2.1): its message is a UUID; its own request_id goes only with db or from the journal;
     # the press goes with the generation that it was made on, never read again after a 409.
     receipt = parity_stop_receipt
@@ -11393,15 +11519,17 @@ class ReleaseA(unittest.TestCase):
                          {"text": "日本 �"})
 
     def test_initialize_sets_the_form_of_the_session_and_says_this_servers_pack(self):
-        """SPEC-V34 3.A1.2: an MCP client gets the envelope of pack 1 and the server says so in its capabilities; the
-        program inside an app of before (founderizer-cli) and a parent that relays the legacy form get the bare
-        answers of before; a relaying parent's pack is never above this server's own, and a pack that is no whole
-        number of 1 or more is 1. Bugs: an older app reads an envelope that it cannot parse; a parent's pack 7 turns
-        on reads that this release does not have; a relayed line has no room for the parent's id."""
+        """SPEC-V34 3.A1.2: an MCP client gets the envelope of this server's pack (2 since Release B) and the server
+        says so in its capabilities; the program inside an app of before (founderizer-cli) and a parent that relays
+        the legacy form get the bare answers of before; a relaying parent's pack is never above this server's own, a
+        Release A parent's pack 1 stays 1, and a pack that is no whole number of 1 or more is 1. Bugs: an older app
+        reads an envelope that it cannot parse; a parent's pack 7 turns on reads that this release does not have; a
+        Release A parent gets Release B's packed previews; a relayed line has no room for the parent's id."""
         said, _ = self.serve({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": owner_mcp.PROTOCOL, "capabilities": {}, "clientInfo": {"name": "a-client"}}})
-        self.assertEqual(said[0]["result"]["capabilities"]["experimental"], {"founderizer": {"envelope": 1, "pack": 1}})
-        self.assertEqual([owner_mcp.SESSION[k] for k in ("format", "pack", "relayed")], ["envelope_v1", 1, False])
+        self.assertEqual(owner_mcp.OWN_PACK, 2)
+        self.assertEqual(said[0]["result"]["capabilities"]["experimental"], {"founderizer": {"envelope": 1, "pack": 2}})
+        self.assertEqual([owner_mcp.SESSION[k] for k in ("format", "pack", "relayed")], ["envelope_v1", 2, False])
         self.assertEqual(owner_mcp.line_limit(), owner_mcp.MCP_HARD_LINE_BYTES)
 
         def form(caps=None, name="a-client"):
@@ -11412,11 +11540,13 @@ class ReleaseA(unittest.TestCase):
             return {"experimental": {"founderizerRelay": words}}
         self.assertEqual(form(name="founderizer-cli"), ("legacy", 0, True))
         self.assertEqual(form(relay(format="legacy", caller="app")), ("legacy", 0, True))
-        self.assertEqual(form(relay(format="envelope_v1", pack=7)), ("envelope_v1", 1, True))
+        self.assertEqual(form(relay(format="envelope_v1", pack=7)), ("envelope_v1", 2, True))
+        self.assertEqual(form(relay(format="envelope_v1", pack=2)), ("envelope_v1", 2, True))
+        self.assertEqual(form(relay(format="envelope_v1", pack=1)), ("envelope_v1", 1, True))
         for bad in (0, -1, True, "2", None, 1.5):
             self.assertEqual(form(relay(format="envelope_v1", pack=bad)), ("envelope_v1", 1, True), bad)
-        self.assertEqual(form(relay(format="other")), ("envelope_v1", 1, False))
-        self.assertEqual(form({"experimental": "founderizerRelay"}), ("envelope_v1", 1, False))
+        self.assertEqual(form(relay(format="other")), ("envelope_v1", 2, False))
+        self.assertEqual(form({"experimental": "founderizerRelay"}), ("envelope_v1", 2, False))
         owner_mcp.SESSION.update(relayed=True)
         self.assertEqual(owner_mcp.line_limit(), owner_mcp.MCP_HARD_LINE_BYTES - 512)
 

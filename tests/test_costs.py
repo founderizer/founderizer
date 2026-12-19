@@ -522,8 +522,8 @@ class Weights(Base):
             owner_mcp.TOOLS["save_settings"]["run"]({"runtime_facts": {"codex": {"cache_seconds": 300}}})
         self.assertEqual(sent, [("/ui/settings", {"runtime_facts": {"codex": {"cache_seconds": 300}}})])
         asked = []
-        with patch.object(owner_mcp, "get", lambda route, what, **query: asked.append((route, query)) or
-                          type("A", (), {"data": {}})()):
+        with patch.object(owner_mcp, "answered", lambda route, **query: asked.append((route, query)) or
+                          type("A", (), {"status": 200, "data": {}})()):
             owner_mcp.costs({"from": "2026-10-01", "agent": "hand", "by": "day,model"})
         self.assertEqual(asked, [("/ui/costs", {"from": "2026-10-01", "to": None, "agent": "hand", "minimum": None,
                                                 "by": "day,model"})])
