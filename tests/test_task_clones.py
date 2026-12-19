@@ -1119,7 +1119,13 @@ class TaskClones(unittest.TestCase):
                 for rel in ("run0/seed", "run5/seed", "acme/t7745-base", "run0/wt", "run3/kit"):
                     self.assertEqual(len([s for s in self.said if f"own copy {rel}" in s]), 1, (rel, self.said))
                 self.assertFalse([s for s in self.said if "stays" in s])
-                self.assertEqual(named != [], not mac, named)
+                self.assertTrue(named)
+                # on a Mac a standalone copy is named only as what a git of the helper's own repository fetches
+                # from, by the file transport alone: no git runs in it, and none reads its settings (T-12206)
+                inside = [a for a in named if not ("protocol.allow=never" in a and {"fetch", "ls-remote"} & set(a)
+                                                   and not any(str(a[i + 1]).startswith(str(place))
+                                                               for i, x in enumerate(a[:-1]) if x == "-C"))]
+                self.assertEqual(inside != [], not mac, inside)
         self.assertEqual(self.worktrees(), [os.path.realpath(self.shared()), os.path.realpath(self.own(
             self.place("T-7")))])
 
@@ -1160,6 +1166,118 @@ class TaskClones(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=own), mine)
         self.assertEqual(len([s for s in self.said if "acme/web stays" in s]), 1, self.said)
         self.assertFalse([s for s in self.said if "goes with the task" in s])
+
+    # ---- the commits of a session's own copies are kept, at any depth, standalone and bare too (T-12206)
+
+    def kept_refs(self, window, rel):
+        prefix = f"refs/fleet-kept/{GEN}/{window}/copy/{rel}/"
+        return dict(line.split(" ", 1)[::-1] for line in self.git(
+            "for-each-ref", "--format=%(objectname) %(refname)", prefix, cwd=self.shared()).splitlines())
+
+    def bundles(self, agent="ivy"):
+        folder = Path(fleet.helper_work(".kept", agent))
+        return sorted(folder.glob("*.bundle")) if folder.is_dir() else []
+
+    def bundle_heads(self, bundle):
+        return dict(line.split(" ", 1)[::-1] for line in self.git("bundle", "list-heads", str(bundle)).splitlines())
+
+    def test_a_standalone_copy_keeps_each_branch_that_origin_has_not_in_the_shared_clone(self):
+        """A clone of the task clone (verify/a), as sessions make to test a patch: a commit on its branch, a branch of
+        its own with another, and a branch at a commit that origin has. Each branch with a commit that origin has not
+        is kept as refs/fleet-kept/<generation>/<window>/copy/<path>/<branch> in the shared clone of its origin, and the
+        journal names the refs; on a Mac too, where no git of the helper's may read the copy's settings. Bug: the copy
+        went with only a count of its commits (T-12206): they could be the only copy of a reviewed patch."""
+        for window, mac in (("T-1", False), ("T-2", True)):
+            place = self.prepare(window)
+            own = self.own(place)
+            copy = Path(place, "verify", "a")
+            self.git("clone", "--quiet", own, str(copy))
+            here = self.git("symbolic-ref", "--short", "HEAD", cwd=copy)
+            self.git("branch", "same", cwd=copy)
+            mine = self.commit(copy, "patch")
+            self.git("checkout", "--quiet", "-b", "x", cwd=copy)
+            other = self.commit(copy, "other")
+            with self.subTest(mac=mac), patch.object(fleet, "MAC_BOX", mac):
+                self.said.clear()
+                self.assertTrue(fleet.drop_place(place, self.said.append), self.said)
+                self.assertFalse(os.path.exists(place))
+                prefix = f"refs/fleet-kept/{GEN}/{window}/copy/verify/a/"
+                self.assertEqual(self.kept_refs(window, "verify/a"), {prefix + here: mine, prefix + "x": other})
+                self.assertTrue(any("verify/a" in s and prefix + "x" in s and other[:12] in s for s in self.said),
+                                self.said)
+                self.assertFalse([s for s in self.said if "stays" in s])
+
+    def test_a_copy_one_level_down_and_a_bare_repository_keep_their_commits(self):
+        """Two shapes that the helper did not look for, as it looked only at <place>/*/*/.git (Sage's read of release
+        1042 on worker-9, T-12202): a clone one level down (<place>/src) and a bare repository (run0/origin.git, here
+        with no shared clone of its origin), and one three levels down (a/b/c, a repository with no remote). The first
+        keeps its commits in the shared clone; the others, with no shared clone to keep them, in a git bundle beside
+        the helper's .trash, which the journal names; on a Mac too. Bug: each went with the folder, with no word."""
+        lone = self.tmp / "lone"
+        self.git("init", "--quiet", str(lone))
+        alone = self.commit(lone, "alone")
+        for window, mac in (("T-3", False), ("T-4", True)):
+            place = self.prepare(window)
+            src = Path(place, "src")
+            self.git("clone", "--quiet", self.own(place), str(src))
+            here = self.git("symbolic-ref", "--short", "HEAD", cwd=src)
+            mine = self.commit(src, f"src {window}")
+            bare = Path(place, "run0", "origin.git")
+            self.git("clone", "--quiet", "--bare", str(lone), str(bare))
+            deep = self.scratch_clone(place, "a/b/c")
+            deep_sha = self.git("rev-parse", "HEAD", cwd=deep)
+            with self.subTest(mac=mac), patch.object(fleet, "MAC_BOX", mac):
+                self.said.clear()
+                before = set(self.bundles())
+                self.assertTrue(fleet.drop_place(place, self.said.append), self.said)
+                self.assertFalse(os.path.exists(place))
+                self.assertEqual(self.kept_refs(window, "src"),
+                                 {f"refs/fleet-kept/{GEN}/{window}/copy/src/{here}": mine})
+                made = sorted(set(self.bundles()) - before)
+                self.assertEqual(len(made), 2, (made, self.said))
+                heads = [self.bundle_heads(b) for b in made]
+                self.assertIn(alone, [sha for h in heads for sha in h.values()])
+                self.assertIn(deep_sha, [sha for h in heads for sha in h.values()])
+                for b in made:
+                    self.assertTrue(any(str(b) in s for s in self.said), (b, self.said))
+                for rel in ("src", "run0/origin.git", "a/b/c"):
+                    self.assertEqual(len([s for s in self.said if f"own copy {rel} " in s]), 1, (rel, self.said))
+                self.assertFalse([s for s in self.said if "stays" in s])
+
+    def test_a_copied_worktree_keeps_its_commits_and_goes(self):
+        """A copy of the task's worktree folder (T-11510's fix/src, cp -r): its .git file names the task worktree's
+        git folder in the shared clone, which names another folder. Its HEAD's commits that origin has not are kept as
+        refs/fleet-kept/<generation>/<window>/copy/fix/src, the place goes, and the shared clone keeps no folder of
+        either (Juno's read on mac-mini-1, T-12205). Bug: "its worktree names no folder of its shared clone", and the
+        place stayed for good."""
+        place = self.prepare("T-5")
+        copy = Path(place, "fix", "src")
+        shutil.copytree(self.own(place), copy, symlinks=True)
+        mine = self.commit(copy, "in the copy")
+        self.assertTrue(fleet.drop_place(place, self.said.append), self.said)
+        self.assertFalse(os.path.exists(place))
+        self.assertEqual(self.git("rev-parse", f"refs/fleet-kept/{GEN}/T-5/copy/fix/src", cwd=self.shared()), mine)
+        self.assertTrue(any("fix/src" in s and mine[:12] in s for s in self.said), self.said)
+        self.assertEqual(self.worktrees(), [os.path.realpath(self.shared())])
+
+    def test_over_its_caps_a_place_stays_and_is_said_once(self):
+        """The keeping has caps, so that a sweep stays quick: the folders that it looks through in one place
+        (KEEP_WALK_DIRS) and the branches of one copy (KEEP_COPY_REFS). Over either, the place stays, said once, and
+        nothing goes unkept. Bug: a cap that let a copy go with no word."""
+        for window, cap, value in (("T-6", "KEEP_WALK_DIRS", 3), ("T-7", "KEEP_COPY_REFS", 1)):
+            place = self.prepare(window)
+            copy = Path(place, "verify", "a")
+            self.git("clone", "--quiet", self.own(place), str(copy))
+            self.commit(copy, "one")
+            self.git("checkout", "--quiet", "-b", "x", cwd=copy)
+            self.commit(copy, "two")
+            with self.subTest(cap=cap), patch.object(fleet, cap, value):
+                self.said.clear()
+                self.assertFalse(fleet.drop_place(place, self.said.append))
+                self.assertFalse(fleet.drop_place(place, self.said.append))
+                self.assertTrue(copy.is_dir())
+                self.assertEqual(len([s for s in self.said if f"{window}:" in s and "stay" in s]), 1, self.said)
+                self.assertTrue(any(str(value) in s for s in self.said), self.said)
 
 
 if __name__ == "__main__":
