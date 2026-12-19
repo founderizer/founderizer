@@ -17,7 +17,8 @@ gives.
     gitops:<owner/repo> the GitOps repository: a read at HEAD through a filter, a listing and a search of what that
                         read gives, commits of the listed forms, a sync, a cordon and an uncordon of a node, and a
                         restart of a deployment of the namespace monitoring, each through its own fixed workflow of
-                        the repository
+                        the repository; for one repository only, workflow files on a new branch of the door, with a
+                        pull request that a person merges
     door:self           the door's own server: fixed reads that the door runs as its own user (DOOR_SELF_READS)
 
 The host forms come from host/ops-root and host/ops-read themselves, so the door and the host check each form with
@@ -29,6 +30,7 @@ import collections
 import copy
 import difflib
 import fnmatch
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -2062,7 +2064,9 @@ def read_text(path, data):
 # What each form of the GitOps repository takes: the answer to any other word, help too
 GITOPS_FORMS = ('the GitOps repository takes read <path>, list [<folder>], find "<words>" [<folder>] (words of more '
                 'than one part in quotes), push and rollback with a commit as content, sync <app> [prune], '
-                'cordon <node> and uncordon <node>, and restart <deployment> of the namespace monitoring')
+                'cordon <node> and uncordon <node>, and restart <deployment> of the namespace monitoring; and in '
+                'one repository only, workflow-pr with whole workflow files as content, for a pull request from a '
+                'new branch of the door')
 # What list and find of the GitOps repository take (the owner's yes of 25 November 2026: a search over the files that
 # a read gives already, and no new access)
 LIST_FORM = "list takes one folder of the repository at most: with none, it lists the whole repository"
@@ -2150,6 +2154,404 @@ def gitattributes_refused(files):
     return None
 
 
+# ---------------------------------------------------------------- workflow files of one GitOps repository, by PR
+#
+# The spec of T-12148 (19 December 2026, AM-10214 to AM-10217): for the owner's one GitOps repository of Argo CD only
+# (WORKFLOW_FORM_REPOS), the agent that holds its GitOps target puts whole files under .github/workflows/ on a NEW branch that the door makes, and the door opens a
+# pull request from it to the default branch. The door never merges, approves or dispatches it: a person's merge on
+# GitHub (CODEOWNERS) is the yes. NEVER_PATHS stays as it is, so every other route still refuses .github/**. Four
+# checks, each refusing and never rewriting:
+#   1. each whole file has workflow_dispatch as its only trigger, so the copy on the unmerged branch runs on no push,
+#      pull request, schedule or other event (GitHub dispatches only a file that the default branch has, and
+#      door.GitHub.dispatch dispatches only the default branch);
+#   2. the door reads each file with a strict reader of its own (StrictYaml, no library), which refuses what two
+#      readers read two ways: duplicate keys, anchors, aliases and merge keys, tags, more documents than one, the words
+#      that YAML 1.1 reads as booleans and YAML 1.2 does not, values over more lines than one, and characters that
+#      readers split lines or indentation by. The key `on` at the top is the trigger, as GitHub reads it; any other
+#      key that a reader can take for it (true, yes, y, On, a quoted "on") is refused, and so is a missing trigger;
+#   3. each uses: is owner/repo[/path]@<40-hex SHA> # vX.Y.Z, the commit of that release's tag, published at least
+#      ACTION_AGE ago, no draft and no pre-release (I-14). A release's date says nothing of a tag moved after it, so
+#      the pinned commit's own committer date (the one date that GitHub gives of a commit: it does not say when a tag
+#      first pointed at it) must be ACTION_AGE old too, and no later than ACTION_TAG_SLACK after the release. A local
+#      action (./) is refused: it runs what the branch holds, which no pin covers. A container (docker://) is
+#      refused: it pins no release, and so is a job's container: or services:, whose image I-14 does not pin. A job's
+#      own uses: (a reusable workflow, remote or ./) is refused whatever it names: the door never reads the file that
+#      it calls, which can hold what this check refuses, and it runs on the self-hosted runner with the caller's
+#      secrets. The commit date is a heuristic: it catches an honest moved tag, but a committer date is the
+#      committer's to write, so a tag moved to a commit with a forged older date passes; GitHub gives no date of a
+#      tag's move that cannot be forged;
+#   4. the door's token for the form asks for WORKFLOW_FORM_PERMISSIONS and fails, naming Workflows (write) and the
+#      App's page, when the installation does not hold each of them (door.GitHub.workflow_pull_request).
+# The one repository of the form, by the SHA-256 of its owner/repo in lower case: its name is the owner's business,
+# which no published byte holds (publish.NEVER), and a digest keeps the form to that repository and names it nowhere.
+WORKFLOW_FORM_REPOS = frozenset({"48479bb9e49516f760d0de2a660c277a154cb5ec21ecc5b365b77d21ea391e4a"})
+WORKFLOW_FORM_OP = "workflow-pr"
+WORKFLOW_FORM_FILES = 10
+WORKFLOW_FORM_BRANCH = "door/workflow-form-"     # each branch of the form: this, a UTC time and 8 random hex digits
+WORKFLOW_FORM_PERMISSIONS = {"metadata": "read", "contents": "write", "pull_requests": "write", "workflows": "write"}
+# GitHub's names of those permissions, as its App settings page shows them
+PERMISSION_NAMES = {"metadata": "Metadata (read)", "contents": "Contents (write)",
+                    "pull_requests": "Pull requests (write)", "workflows": "Workflows (write)"}
+WORKFLOW_FORM_BODY = (
+    "Opened by the Founderizer door's workflow-file form, for the agent that holds this repository's GitOps target. "
+    "The door made this branch for this pull request alone, and it never merges, approves or dispatches it: a "
+    "person's merge is the yes. The door checked each file: workflow_dispatch is its only trigger, its YAML reads one "
+    "way only, each action is pinned to the full commit of a release at least 7 days old, no job calls a reusable "
+    "workflow, and no job runs a container: or services: image.")
+# The last line of the body: the commit of the files that the door checked. A push after it shows as another head.
+WORKFLOW_FORM_CHECKED = ("The door checked the files at commit {sha}. A commit after it on this branch was not checked "
+                         "by the door: merge only while the head of this pull request is {sha}.")
+ACTION_AGE = 7 * 86400       # I-14: an action's release is at least 7 days old, and so is its pinned commit
+ACTION_TAG_SLACK = 86400     # a pinned commit dated later than this after its release: the tag was moved since
+ACTION_USES = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})(/[A-Za-z0-9._/-]{1,200})?"
+                         r"@([0-9a-f]{40})")
+ACTION_TAG = re.compile(r"#[ ]+(v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})")
+YAML_KEY = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_.-]{0,99}):(?: +|$)")
+YAML_11_WORDS = {"y", "yes", "n", "no", "on", "off"}       # booleans in YAML 1.1, text in YAML 1.2 (GitHub)
+YAML_KEY_WORDS = YAML_11_WORDS | {"true", "false", "null"}   # keys that a reader reads as no text
+YAML_NOT_PLAIN = "-?:,[]{}#&*!|>'\"%@`"                       # what a plain value never starts with here
+YAML_FLOW_NOT = set("[]{}\"'#&*!|>%@`:")                     # what an item of a one-line list never holds
+YAML_DEPTH = 40
+
+
+class YamlRefused(Exception):
+    "What the form's strict reader does not read for certain."
+
+
+class StrictYaml:
+    """A reader of the block YAML that GitHub's workflow files are written in, and of nothing else: a mapping of plain
+    keys, lists (also at their key's indentation, and `- key: value`), block scalars (| and >, with no indentation
+    indicator), quoted values on one line, one-line lists of plain words, {} and plain values on one line. Everything
+    else is YamlRefused. It gives the document as dicts, lists, text and None, and each uses: value with its comment
+    and its line. Standard library only, so the form adds no third-party dependency."""
+
+    def __init__(self, text):
+        if text.startswith("﻿"):
+            raise YamlRefused("it begins with a byte order mark")
+        for n, line in enumerate(text.split("\n"), 1):
+            bad = next((c for c in line if not c.isprintable()), None)
+            if bad is not None:
+                raise YamlRefused(f"line {n} holds the character U+{ord(bad):04X} (a tab, a carriage return, a "
+                                  f"separator or a control character), which readers split lines or indentation by "
+                                  f"in different ways")
+            if line and not line.strip(" "):
+                raise YamlRefused(f"line {n} holds only spaces")
+            if line.startswith(("%", "---", "...")):
+                raise YamlRefused(f"line {n} is a directive or a document marker: one document only")
+        self.lines, self.i, self.uses = text.split("\n"), 0, []
+
+    def fail(self, words, at=None):
+        raise YamlRefused(f"line {(self.i if at is None else at) + 1} {words}")
+
+    def peek(self):
+        "(indentation, text) of the next line that is no comment and not empty, or None at the end."
+        while self.i < len(self.lines):
+            text = self.lines[self.i].lstrip(" ")
+            if text and not text.startswith("#"):
+                return len(self.lines[self.i]) - len(text), text
+            self.i += 1
+        return None
+
+    def read(self):
+        first = self.peek()
+        if first is None:
+            raise YamlRefused("it holds no workflow")
+        if first[0]:
+            self.fail("is indented, at the top of the file")
+        doc = self.node(0, 0)
+        if self.peek() is not None:
+            self.fail("does not belong to the document above it")
+        return doc
+
+    @staticmethod
+    def dash(text):
+        return text == "-" or text.startswith("- ")
+
+    def node(self, indent, depth):
+        if depth > YAML_DEPTH:
+            self.fail(f"is more than {YAML_DEPTH} levels deep")
+        at, text = self.peek()
+        if at != indent:
+            self.fail("is not indented as the lines above it")
+        return self.sequence(indent, depth) if self.dash(text) else self.mapping(indent, depth)
+
+    def mapping(self, indent, depth):
+        out, folded = {}, set()
+        while True:
+            nxt = self.peek()
+            if nxt is None or nxt[0] < indent:
+                return out
+            at, text = nxt
+            if at > indent:
+                self.fail("is indented more than the key above it, with no key that takes it")
+            if self.dash(text):
+                self.fail("is a list item among keys")
+            m = YAML_KEY.match(text)
+            if not m:
+                self.fail("is no plain `key: value` (quoted, complex, merge and tagged keys are refused)")
+            key = m.group(1)
+            if key.casefold() in YAML_KEY_WORDS and not (key == "on" and depth == 0):
+                self.fail(f"has the key {key}, which a YAML 1.1 reader reads as a boolean or null and GitHub as text "
+                          f"(or as the trigger `on`)")
+            if key.casefold() in folded:
+                self.fail(f"has the key {key} a second time (or in another case)")
+            folded.add(key.casefold())
+            line = self.i
+            self.i += 1
+            out[key] = self.value(text[m.end():], indent, depth, key, line)
+
+    def sequence(self, indent, depth):
+        out = []
+        while True:
+            nxt = self.peek()
+            if nxt is None or nxt[0] < indent or (nxt[0] == indent and not self.dash(nxt[1])):
+                return out
+            at, text = nxt
+            if at > indent:
+                self.fail("is indented more than the list item above it")
+            if text == "-":
+                line = self.i
+                self.i += 1
+                out.append(self.value("", indent, depth, None, line))
+                continue
+            rest = text[2:].lstrip(" ")
+            if self.dash(rest):
+                self.fail("holds a list in a list on one line")
+            if YAML_KEY.match(rest):            # `- key: value`: a mapping at the column of its first key
+                column = indent + len(text) - len(rest)
+                self.lines[self.i] = " " * column + rest
+                if depth + 1 > YAML_DEPTH:
+                    self.fail(f"is more than {YAML_DEPTH} levels deep")
+                out.append(self.mapping(column, depth + 1))
+                continue
+            line = self.i
+            self.i += 1
+            out.append(self.value(rest, indent, depth, None, line))
+
+    def value(self, rest, indent, depth, key, line):
+        """The value after `key: ` or `- ` (rest), on line `line`: a node on the lines below it, or one value on this
+        line and nothing below it."""
+        if not rest or rest.startswith("#"):
+            nxt = self.peek()
+            if nxt is not None and (nxt[0] > indent or (nxt[0] == indent and key is not None and self.dash(nxt[1]))):
+                got = self.node(nxt[0], depth + 1)
+            else:
+                got = None
+            if key == "uses":
+                self.fail("has a uses: with no value on its line", at=line)
+            return got
+        if rest[0] in "|>":
+            if not re.fullmatch(r"[|>][+-]?(?: +#.*)?", rest):
+                self.fail("has a block scalar with an indentation indicator or text after it", at=line)
+            got, comment = self.block(indent), None
+        else:
+            got, comment = self.one_line(rest, line)
+            nxt = self.peek()
+            if nxt is not None and nxt[0] > indent:
+                self.fail("continues the value of the line above it: a value is on one line here")
+        if key == "uses":
+            if not isinstance(got, str):
+                self.fail("has a uses: that is no single value", at=line)
+            self.uses.append((got, comment, line + 1))
+        return got
+
+    def block(self, indent):
+        "The text of a block scalar whose key is at `indent`."
+        lines, inner = [], None
+        while self.i < len(self.lines):
+            line = self.lines[self.i]
+            if line:
+                at = len(line) - len(line.lstrip(" "))
+                if inner is None:
+                    if at <= indent:
+                        break
+                    inner = at
+                elif at < inner:
+                    if at > indent:
+                        self.fail("is indented less than the block above it and more than its key")
+                    break
+            lines.append(line[inner:] if inner is not None else "")
+            self.i += 1
+        while lines and not lines[-1]:
+            lines.pop()
+        return "\n".join(lines) + "\n" if lines else ""
+
+    def one_line(self, rest, line):
+        "(value, comment or None) of a value on one line."
+        def tail(after):
+            after = after.lstrip(" ")
+            if after and not after.startswith("#"):
+                self.fail("has text after its value", at=line)
+            return after or None
+        if rest[0] == '"':
+            m = re.match(r'"((?:[^"\\]|\\[\\"nt])*)"', rest)
+            if not m:
+                self.fail("has a double-quoted value that does not end on its line, or an escape other than \\\\, "
+                          "\\\", \\n and \\t", at=line)
+            if m.end() < len(rest) and rest[m.end()] != " ":
+                self.fail("has text after its value", at=line)
+            text = re.sub(r"\\(.)", lambda e: {"n": "\n", "t": "\t"}.get(e.group(1), e.group(1)), m.group(1))
+            return text, tail(rest[m.end():])
+        if rest[0] == "'":
+            m = re.match(r"'((?:[^']|'')*)'", rest)
+            if not m:
+                self.fail("has a single-quoted value that does not end on its line", at=line)
+            if m.end() < len(rest) and rest[m.end()] != " ":
+                self.fail("has text after its value", at=line)
+            return m.group(1).replace("''", "'"), tail(rest[m.end():])
+        if rest[0] == "[":
+            end = rest.find("]")
+            inner = rest[1:end] if end > 0 else None
+            if inner is None or YAML_FLOW_NOT & set(inner) or (end + 1 < len(rest) and rest[end + 1] != " "):
+                self.fail("has a list in brackets that holds more than plain words, or does not end on its line",
+                          at=line)
+            items = [item.strip(" ") for item in inner.split(",")] if inner.strip(" ") else []
+            for item in items:
+                if not item or item[0] in YAML_NOT_PLAIN or item.casefold() in YAML_11_WORDS:
+                    self.fail(f"has the list item {item!r}, which is no plain word that reads one way", at=line)
+            return items, tail(rest[end + 1:])
+        if rest[0] == "{":
+            if not re.fullmatch(r"\{\}(?: +#.*)?", rest):
+                self.fail("has a mapping in braces: the form reads only {} on one line", at=line)
+            return {}, tail(rest[2:])
+        if rest[0] in YAML_NOT_PLAIN and not (rest[0] == "-" and len(rest) > 1 and rest[1] != " "):
+            self.fail(f"has a value that begins with {rest[0]} (an anchor, an alias, a tag, a flow or a reserved "
+                      f"character)", at=line)
+        cut = rest.find(" #")
+        text, comment = (rest[:cut], rest[cut:].lstrip(" ")) if cut >= 0 else (rest, None)
+        text = text.rstrip(" ")
+        if ": " in text or text.endswith(":"):
+            self.fail("has a value with `: ` in it, which reads as a key", at=line)
+        if text.casefold() in YAML_11_WORDS:
+            self.fail(f"has the value {text}, which a YAML 1.1 reader reads as a boolean and GitHub as text", at=line)
+        return (None if text in ("~", "null", "Null", "NULL") else text), comment
+
+
+def dispatch_only(on):
+    "True when a workflow's `on` is workflow_dispatch alone: a word, a list of it, or a map of it with its inputs."
+    if on == "workflow_dispatch" or on == ["workflow_dispatch"]:
+        return True
+    if not isinstance(on, dict) or list(on) != ["workflow_dispatch"]:
+        return False
+    inner = on["workflow_dispatch"]
+    return inner is None or isinstance(inner, dict) and set(inner) <= {"inputs"}
+
+
+def action_refused(uses, comment, line, lookups):
+    """Why one uses: of a file of the form is refused (I-14), or None."""
+    if uses.startswith("./") or uses.startswith("docker://"):
+        return (f"the uses: of line {line}, {uses}, is a local action or a container: the form takes only an action "
+                f"pinned to the full commit of a release")
+    m = ACTION_USES.fullmatch(uses)
+    if not m or "/../" in (m.group(3) or "") + "/" or (m.group(3) or "").endswith("/.."):
+        return (f"the uses: of line {line} is not owner/repo@<the full 40-character commit SHA>: a tag or a branch "
+                f"can move")
+    tag = ACTION_TAG.fullmatch(comment or "")
+    if not tag:
+        return f"the uses: of line {line} has no comment # vX.Y.Z after its SHA that names the release it pins"
+    release = lookups.get("action_release")
+    if not release:
+        return "the door cannot read the releases of actions here, so it takes no uses:"
+    full, version, sha = f"{m.group(1)}/{m.group(2)}", tag.group(1), m.group(4)
+    got = release(full, version)
+    if not isinstance(got, dict):
+        return f"{full} has no release {version} that GitHub gives (line {line})"
+    if got.get("draft") is not False or got.get("prerelease") is not False:
+        return f"{version} of {full} is a draft or a pre-release (line {line})"
+    if got.get("sha") != sha:
+        return f"{sha} is not the commit of the tag {version} of {full} (line {line})"
+    published = got.get("published")
+    if isinstance(published, bool) or not isinstance(published, (int, float)) or \
+            time.time() - published < ACTION_AGE:
+        return f"{version} of {full} is less than {ACTION_AGE // 86400} days old (line {line}): rule I-14"
+    committed = got.get("committed")
+    if isinstance(committed, bool) or not isinstance(committed, (int, float)):
+        return f"GitHub gives no date of the commit {sha} of {version} of {full} (line {line})"
+    if time.time() - committed < ACTION_AGE:
+        return (f"the commit {sha} of {version} of {full} is less than {ACTION_AGE // 86400} days old (line {line}): "
+                f"rule I-14 takes a pinned commit at least that old, whatever the date of its release")
+    # A heuristic, and no proof: it catches a tag moved, honestly, to a newer commit. The committer date is the
+    # committer's to write (GIT_COMMITTER_DATE before the release, then git tag -f and push -f), so a forged date
+    # passes; GitHub gives no date of a tag's move that cannot be forged. Accepted as a residual (T-12211).
+    if committed > published + ACTION_TAG_SLACK:
+        return (f"the commit {sha} of {version} of {full} is dated after its release was published (line {line}): "
+                f"its tag was moved since, so the release's date does not hold for it")
+    return None
+
+
+def workflow_file_refused(path, data, lookups):
+    "Why one whole file of the form is refused (checks 1 to 3), or None."
+    try:
+        reader = StrictYaml(data.decode("utf-8"))
+        doc = reader.read()
+    except UnicodeDecodeError:
+        return f"{path} is not UTF-8"
+    except YamlRefused as e:
+        return f"{path} does not read one way for certain: {e}. The form reads plain block YAML only"
+    if not isinstance(doc, dict):
+        return f"{path} is no mapping of a workflow's keys"
+    other = sorted(set(doc) - WORKFLOW_KEYS)
+    if other:
+        return f"{path} has keys that no workflow has at its top: {', '.join(other)}"
+    if doc.get("on") is None:
+        return f"{path} has no trigger: the form takes a file whose only trigger is workflow_dispatch"
+    if not dispatch_only(doc["on"]):
+        return (f"{path} has a trigger other than workflow_dispatch, or workflow_dispatch with more than its inputs: "
+                f"the form takes workflow_dispatch as the only trigger, so that no copy on an unmerged branch runs")
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict) or not jobs or any(not isinstance(job, dict) for job in jobs.values()):
+        return f"{path} has no jobs, or a job that is no mapping"
+    for name, job in jobs.items():
+        if any(key.casefold() == "uses" for key in job):
+            return (f"{path}: the job {name} calls a reusable workflow (a job's uses:), whose file the door never "
+                    f"reads and which would run on the self-hosted runner with the caller's secrets: the form takes steps "
+                    f"with pinned actions only")
+        for key in ("container", "services"):
+            if key in job:
+                return (f"{path}: the job {name} has {key}:, whose image no pin of rule I-14 covers and would run on "
+                        f"the self-hosted runner: the form takes actions only")
+    for uses, comment, line in reader.uses:
+        why = action_refused(uses, comment, line, lookups)
+        if why:
+            return f"{path}: {why}"
+    return None
+
+
+def decide_workflow_form(repo, target, args, content, lookups):
+    """workflow-pr: whole workflow files of the form's one repository, for a pull request from a new branch of the door's
+    (door.GitHub.workflow_pull_request). The agent's own call: the merge of a person on GitHub is the yes."""
+    # repo is the key of the GitOps target that the access file holds for this agent (decide_gitops matched it
+    # exactly), never words of the caller's beyond that: a transfer or a rename is another name and another digest.
+    if hashlib.sha256(repo.casefold().encode()).hexdigest() not in WORKFLOW_FORM_REPOS:
+        return refused(f"{WORKFLOW_FORM_OP} is a form of the owner's one GitOps repository of Argo CD only, which "
+                       f"{repo} is not", target=target)
+    if args:
+        return refused(f"{WORKFLOW_FORM_OP} takes no argument: only the workflow files, as a commit's content",
+                       target=target)
+    files, message = commit_files(content)
+    if files is None:
+        return refused(message, target=target)
+    if len(files) > WORKFLOW_FORM_FILES:
+        return refused(f"{WORKFLOW_FORM_OP} takes {WORKFLOW_FORM_FILES} files at most", target=target)
+    for path, data, mode in files:
+        if data is None or not WORKFLOW.fullmatch(path) or mode != "100644":
+            return refused(f"{WORKFLOW_FORM_OP} takes only whole files .github/workflows/<name>.yml (or .yaml) of "
+                           f"mode 100644, and no delete: {path} is not one", target=target)
+    head, tree = lookups.get("default_head"), lookups.get("default_tree")
+    if not head or not tree:
+        return refused("the door cannot read the head of the default branch, so it opens no pull request",
+                       target=target)
+    why = paths_clash(files) or head_refused(files, {"head_tree": tree})
+    for path, data, _mode in files:
+        why = why or workflow_file_refused(path, data, lookups)
+    if why:
+        return refused(why, target=target)
+    paths = ", ".join(path for path, _data, _mode in files)
+    return Decision("own", f"workflow files of {repo} ({paths}) on a new branch of the door, with a pull request to "
+                           f"the default branch that a person merges", target=target,
+                    plan={"repo": repo, "files": files, "message": message, "parent": head(), "workflow_form": True})
+
+
 def decide_gitops(access, me, repo, op, args, content, lookups):
     """read <path> at HEAD through the filter; list [<folder>] the files that such a read gives; find <words>
     [<folder>] in their text; commit an image tag or digest, a replica count or a restart annotation as rule calls;
@@ -2160,6 +2562,8 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
     if entry is None:
         return refused(f"the door gives this agent nothing on {repo}", route="holder")
     target = f"gitops:{repo}"
+    if op == WORKFLOW_FORM_OP:
+        return decide_workflow_form(repo, target, args, content, lookups)
     if op == "read":
         why = read_path_refused(args[0], access) if len(args) == 1 else "read takes one path of the repository"
         if why:

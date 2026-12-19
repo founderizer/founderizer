@@ -2262,6 +2262,38 @@ class HealthOnTheHub(OnTheHub):
             found = {c["code"]: (c["hub"], c["servers"], c["since"]) for c in self.health()["checks"]}
         self.assertEqual((found["server_update"], found["helper"]), ((True, 2, round(t0 + 60, 3)), (False, 0, None)))
 
+    def test_a_restart_onto_new_code_counts_no_server_behind(self):
+        """Seen on the health counts on 19 December 2026 (two releases in a row): a fleet's report from its old code,
+        a minute after its hub took a new release, held server_update on every server. While the restart's thread
+        runs (error_report_restarting), the checkout's HEAD is at the new release, which no server was asked to take
+        yet, so each server looked behind the hub, and the report before the restart sent it, standing until that
+        fleet's next day report. Now machine_behind is not counted while a restart onto new code is under way; an
+        update that failed still is, and after a restart that did not start (error_report_runs_old) a server behind
+        counts again. Believable bugs: every release that sends a report before its restart counts a stuck server;
+        a failed update hidden by the restart; the rule kept after a restart that did not start."""
+        self.switch(True)
+        t0 = hub.now()
+        self.sweep(t0)
+        for name, server in (("web-agent", "web-1"), ("db-agent", "db-1")):
+            hub.TEAM["agents"][name] = {"role": "worker", "runtime": "claude", "machine": server, "can": []}
+        with hub.LOCK:
+            for name in hub.TEAM["agents"]:
+                hub.q("INSERT OR REPLACE INTO agents(name, last_seen) VALUES(?, ?)", (name, t0))
+                hub.q("INSERT OR REPLACE INTO machine_status(agent, data, reported) VALUES(?, ?, ?)",
+                      (name, json.dumps({"revision": "b" * 40}), t0))    # each runs the code before the move
+            hub.q("INSERT OR REPLACE INTO machine_updates(agent, state, requested) VALUES('web-agent', 'failed', ?)",
+                  (t0,))
+
+        def server_update(code, runs):
+            with unittest.mock.patch.object(hub, "kit_revision", lambda fresh=False: "a" * 40), \
+                    unittest.mock.patch.object(hub, "same_code", lambda a, b: a == b), \
+                    unittest.mock.patch.dict(hub._error_report, code=code, runs=runs), hub.LOCK:
+                return hub.error_warnings_now().get("server_update")
+        self.assertEqual(server_update(None, None), {"", "web-1", "db-1"})     # no restart: each one is behind
+        self.assertEqual(server_update("2026.11.900", None), {"web-1"})        # restarting: only the failed update
+        self.assertEqual(server_update("2026.11.900", {"revision": "b" * 40, "version": "2026.11.900", "at": t0}),
+                         {"", "web-1", "db-1"})                                 # the restart did not start
+
     def test_a_hub_with_no_proc_sends_its_report_without_the_block(self):
         """A hub on a Mac has no /proc: its report goes as before, with no block, because every key of the block is
         required and a memory or a count of kills made up there would be a false word. A check that turns bad on its

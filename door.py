@@ -2127,6 +2127,9 @@ class Door:
             return door_providers.execute(plan, self.provider_ctx(access, d.target))
         if "text" in plan:              # a text that the door gives, such as the product's deploy workflow (N5)
             return plan["text"]
+        if plan.get("workflow_form"):      # a pull request from a new branch of the door's, never a merge
+            form = GitHub(self, access, plan["repo"], door_targets.WORKFLOW_FORM_PERMISSIONS)
+            return form.workflow_pull_request(plan)
         hub = GitHub(self, access, plan["repo"])
         if "files" in plan:
             out = hub.commit(plan)
@@ -2274,6 +2277,18 @@ class Door:
                      head_sha=head_sha, head_tree=head_tree, branch=branch_name,
                      deploy_facts=hub.deploy_facts, npm=self.npm, schema_ok=lambda path, data: True)
         if kind == "gitops":    # a sync with prune (DevOps plan X3): the listing, and the door's own record
+            # The workflow-file form (door_targets.decide_workflow_form): its branch begins at the head of the default
+            # branch, whatever branch the entry's commits go to, and each action's release is read from GitHub
+            def default_head():
+                if "default" not in once:
+                    once["default"] = hub.head(hub.branch())
+                return once["default"]
+
+            def default_tree():
+                if "default_tree" not in once:
+                    once["default_tree"] = hub.head_tree(default_head())
+                return once["default_tree"]
+            facts.update(default_head=default_head, default_tree=default_tree, action_release=hub.action_release)
             facts.update(prune_listing=listing, removed_object=lambda key: self.removed_object(repo, key),
                          made_object=lambda key: self.made(target, "object:" + key),
                          # a repository that generates files, for a commit that no render writes them for (X3)
@@ -3167,14 +3182,20 @@ class GitHub:
     TOKENS = {}                 # owner -> (token, until)
     BRANCHES = {}               # repository -> (its default branch, until)
 
-    def __init__(self, door, access, repo):
+    def __init__(self, door, access, repo, permissions=None):
+        """permissions: a token of this object's own that asks for exactly these, and fails, naming each that the
+        installation does not hold, before any request (the workflow-file form, door_targets.WORKFLOW_FORM_PERMISSIONS);
+        it is never kept in TOKENS."""
         self.door, self.access, self.repo = door, access, repo
+        self.permissions, self.own_token = permissions, None
         self.owner = repo.split("/")[0]
         self.run_id = None          # the run that this object's last waited dispatch started
         self.commit_sha = self.commit_branch = None     # the commit that this object made last
 
     def token(self):
         door_providers.own_app_refusal(self.repo)     # M2: before the cache, which holds a token of the owner's App
+        if self.permissions:
+            return self.narrow_token()
         got = self.TOKENS.get(self.owner.lower())
         if got and got[1] > now() + 300:
             return got[0]
@@ -3185,6 +3206,26 @@ class GitHub:
         except KeyError:
             raise Refused(f"the door has no App of {self.owner}") from None
         self.TOKENS[self.owner.lower()] = (token, now() + 3300)
+        return token
+
+    def narrow_token(self):
+        """The token of this object's permissions, as asked and no less: an installation that does not hold one of them
+        (or names none) is a refusal that names each missing permission as GitHub's App page shows it, and the two
+        pages where the owner gives it (door_providers.permission_pages)."""
+        if self.own_token and self.own_token[1] > now() + 300:
+            return self.own_token[0]
+        conf = github_app(self.access, self.owner) or {}
+        ctx = {"credentials": dict(conf, owner=self.owner), "http": self.door.http, "secret": self.door.secret}
+        try:
+            token = door_providers.github_token(dict(conf, owner=self.owner), ctx, self.repo, self.permissions,
+                                                strict=True)
+        except KeyError:
+            raise Refused(f"the door has no App of {self.owner}") from None
+        except door_providers.Short as e:
+            names = ", ".join(door_targets.PERMISSION_NAMES.get(n, n) for n in e.short)
+            raise door_providers.Stop(f"the door's GitHub App on {self.owner} lacks {names}, which this call needs: "
+                                      f"{e}") from None
+        self.own_token = (token, now() + 3300)
         return token
 
     def branch(self):
@@ -3480,6 +3521,84 @@ class GitHub:
             out.append(f"{count(left, 'file')} {where} {'was' if left == 1 else 'were'} not searched: read does not "
                        f"give {'it' if left == 1 else 'them'}.")
         return "\n".join(out) + "\n"
+
+    def action_release(self, full, tag):
+        """{sha, published, draft, prerelease} of the release `tag` of the action's repository `full` (owner/repo),
+        or None when GitHub gives no such release or tag: its date and kind from the release, and the commit of its
+        tag, through annotated tags too. The workflow-file form checks each pinned uses: against it (rule I-14)."""
+        if not door_targets.REPO.fullmatch(full) or not re.fullmatch(r"v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}", tag):
+            return None
+        status, release = self.call("GET", f"/repos/{full}/releases/tags/{tag}")
+        if status == 404:
+            return None
+        if status != 200 or not isinstance(release, dict):
+            raise door_providers.Stop(f"GitHub answered {status} for the release {tag} of {full}")
+        try:
+            published = calendar.timegm(time.strptime(str(release.get("published_at")), "%Y-%m-%dT%H:%M:%SZ"))
+        except ValueError:
+            return None             # a draft has no date
+        status, ref = self.call("GET", f"/repos/{full}/git/ref/tags/{tag}")
+        if status == 404:
+            return None
+        found = ref.get("object") if status == 200 and isinstance(ref, dict) else None
+        for _ in range(5):          # an annotated tag points to a tag object, which points to the commit
+            if not isinstance(found, dict) or not re.fullmatch(r"[0-9a-f]{40}", str(found.get("sha"))):
+                raise door_providers.Stop(f"GitHub gave no commit of the tag {tag} of {full} ({status})")
+            if found.get("type") == "commit":
+                # The commit's own committer date: a tag moved after its release keeps the release's date, and
+                # GitHub gives no date of when a tag first pointed at a commit (door_targets.action_refused).
+                status, commit = self.call("GET", f"/repos/{full}/git/commits/{found['sha']}")
+                if status == 404:
+                    return None
+                if status != 200 or not isinstance(commit, dict):
+                    raise door_providers.Stop(f"GitHub answered {status} for the commit of the tag {tag} of {full}")
+                committer = commit.get("committer")
+                try:
+                    committed = calendar.timegm(time.strptime(str(committer.get("date")), "%Y-%m-%dT%H:%M:%SZ")) \
+                        if isinstance(committer, dict) else None
+                except ValueError:
+                    committed = None        # the form refuses a commit with no date that it reads
+                return {"sha": found["sha"], "published": published, "committed": committed,
+                        "draft": release.get("draft"), "prerelease": release.get("prerelease")}
+            if found.get("type") != "tag":
+                raise door_providers.Stop(f"the tag {tag} of {full} points to no commit")
+            status, tag_object = self.call("GET", f"/repos/{full}/git/tags/{found['sha']}")
+            found = tag_object.get("object") if status == 200 and isinstance(tag_object, dict) else None
+        raise door_providers.Stop(f"the tag {tag} of {full} goes through more tags than the door reads")
+
+    def workflow_pull_request(self, plan):
+        """The workflow-file form (door_targets.decide_workflow_form): the token of its permissions first (check 4,
+        before any write), a NEW branch of the door's own at the head that the decision read, the commit on it, and a
+        pull request from it to the default branch. GitHub refuses a branch that exists already (422), so the door
+        never writes on a branch that it did not make here, and never on the default one. It never merges,
+        approves or dispatches: a person's merge on GitHub is the yes. A pull request that GitHub refuses takes the
+        branch away."""
+        self.token()
+        default = self.branch()
+        name = (door_targets.WORKFLOW_FORM_BRANCH + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now())) + "-" +
+                secrets.token_hex(4))
+        if name == default or not plan.get("parent"):
+            raise Refused("the form's branch would be the default branch, or it has no head to begin at")
+        status, _ = self.call("POST", f"/repos/{self.repo}/git/refs", {"ref": "refs/heads/" + name,
+                                                                        "sha": plan["parent"]})
+        if status != 201:
+            raise door_providers.Stop(f"GitHub answered {status} for the new branch {name}: nothing changed")
+        try:
+            self.commit(dict(plan, branch=name))
+            title = plan["message"].split("\n", 1)[0][:200]
+            # the commit of the files that the door checked: a later push to the branch shows as another head
+            body = (door_targets.WORKFLOW_FORM_BODY + "\n\n" +
+                    door_targets.WORKFLOW_FORM_CHECKED.format(sha=self.commit_sha))
+            status, pull = self.call("POST", f"/repos/{self.repo}/pulls", {
+                "title": title, "head": name, "base": default, "body": body})
+            url = pull.get("html_url") if status == 201 and isinstance(pull, dict) else None
+            if not isinstance(url, str):
+                raise door_providers.Stop(f"GitHub answered {status} for the pull request of {name}")
+        except Exception:
+            self.call("DELETE", f"/repos/{self.repo}/git/refs/heads/{name}")
+            raise
+        return (f"{url}: the pull request of {self.repo} from the door's new branch {name} (at {self.commit_sha}) to "
+                f"{default}; a person merges it, and the door never does")
 
     def commit(self, plan):
         """One commit on the branch's head, made through the API: the blobs, one tree on the head's tree, the commit,

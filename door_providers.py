@@ -1855,11 +1855,21 @@ def own_app_refusal(*repos):
             raise Stop(f"{repo} has a GitHub App of its own: the door's own App does not act on it")
 
 
-def github_token(conf, ctx, repo, permissions=None):
+class Short(Stop):
+    """A token that the App's installation cannot give as asked: short names each permission that it lacks."""
+
+    def __init__(self, words, short):
+        super().__init__(words)
+        self.short = list(short)
+
+
+def github_token(conf, ctx, repo, permissions=None, strict=False):
     """An installation token of the door's App for this owner, from the App's key, signed by openssl, with its
     permissions by name (plan N2). The App's installation is the one of the call's repository, which GitHub gives for a
     personal account and an organization alike (plan N1), as for the hub's tokens (door.py, github_tokens). Never for a
-    repository with an App of its own (own_app_refusal)."""
+    repository with an App of its own (own_app_refusal). strict (the workflow-file form, T-12163): an installation
+    that names no permissions gives no token either, since named_permissions would ask for them blind; every
+    permission is then short."""
     own_app_refusal(repo)
     jwt = app_jwt(conf["app_id"], ctx["secret"](conf["secret"]), ctx.get("sign"))
     status, answer = ctx["http"]("GET", f"{BASES['github']}/repos/{repo}/installation",
@@ -1868,8 +1878,10 @@ def github_token(conf, ctx, repo, permissions=None):
         raise Stop(f"GitHub gave no installation of the door's App ({status})")
     asked = named_permissions(permissions or DOOR_PERMISSIONS, answer.get("permissions"))
     short = sorted(name for name, level in (permissions or {}).items() if asked.get(name) != level)
+    if strict and permissions and not isinstance(answer.get("permissions"), dict):
+        short = sorted(permissions)
     if short:                       # a one-call token needs each of its permissions as it asks them
-        raise Stop(permission_pages(answer, short))
+        raise Short(permission_pages(answer, short), short)
     status, answer = ctx["http"]("POST", f"{BASES['github']}/app/installations/{answer['id']}/access_tokens",
                                  {"Authorization": "Bearer " + jwt, "Accept": "application/vnd.github+json",
                                   "Content-Type": "application/json"}, json.dumps({"permissions": asked}).encode())

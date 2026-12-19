@@ -2095,9 +2095,12 @@ WARNING_HUB = ("records", "schema", "timers")       # the hub's own: `servers` i
 # its helper, a vault catches itself up within ten minutes, and a server's update has the owner's own button (Update
 # <Agent>). `server_update` counts an update that failed (machine_failed), and a server whose revision differs from the
 # hub's with no update under way (machine_behind): an update that waits for its turn, is asked or runs is no warning, so
-# it is not counted. Two known limits: a server whose update was asked and never taken is not counted, however long it
-# waits; and a look in the seconds between a release's move of the checkout and the hub's ask to each machine marks each
-# server once (it asks no early report, and the next look clears it). `timers` can ask: a pass whose step that restarts
+# it is not counted. While a restart onto new code runs (error_report_restarting, until a restart that did not start:
+# error_report_runs_old), machine_behind is not counted: the checkout's HEAD is at a release that no server was asked
+# to take yet, and the report before the restart sent each server as behind until the fleet's next day report (seen
+# on the health counts, 19 December 2026). Two known limits: a server whose update was asked and never taken is not
+# counted, however long it waits; and a look in the seconds between a release's move of the checkout and the restart's
+# first step marks each server once (it asks no early report, and the next look clears it). `timers` can ask: a pass whose step that restarts
 # work raises keeps the warning up while the passes run, and the first pass after a pass that hung reads it before it
 # ends.
 WARNING_EARLY = ("records", "schema", "timers", "release_start", "manager_session")
@@ -2108,8 +2111,11 @@ def error_warnings_now():
     stand now: "" for the hub's own server, and for each code of WARNING_HUB; else the server's name, or "?" for a
     warning that names none. A server's name is only counted (error_health_checks)."""
     kinds, hub_machine, found = [], (TEAM.get("hub") or {}).get("machine"), {}
+    restarting = _error_report["code"] is not None and _error_report["runs"] is None
     health_view(kinds)
     for kind, server in kinds:
+        if restarting and kind == "machine_behind":     # behind a HEAD that no server was asked to take yet
+            continue
         code = WARNING_CODES.get(kind)
         if code is not None:
             hub_own = code in WARNING_HUB or (server is not None and server == hub_machine)

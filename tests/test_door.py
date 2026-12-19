@@ -141,7 +141,7 @@ def load_tests(loader, _tests, _pattern):
                                                     GeneratedFiles, GeneratedPath, OwnerFiles, OwnerPath,
                                                     SecretReferences, SecretReferencePath, StoreFacts, RepoReach, LongLines,
                                                     ErrorLines, YamlTags, RenderBoxUnit, RenderBoxLive, FolderWrites,
-                                                    GitHubTree)
+                                                    GitHubTree, WorkflowForm, WorkflowFormRun)
                               for name in cls.__dict__ if name.startswith("test_"))
 
 
@@ -13063,3 +13063,675 @@ class GitHubTree(DoorCase):
                        (200, {"tree": [{"type": "blob", "mode": "100644"}], "truncated": False}), (200, [])):
             with self.subTest(answer=answer), self.assertRaises(door_providers.Stop):
                 self.tree(answer)
+
+
+# ---------------------------------------------------------------- the workflow-file form of one GitOps repository
+#
+# The form of the spec of T-12148 (19 December 2026): the holder of the GitOps target of the form's one repository puts
+# whole files under .github/workflows/ on a new branch that the door makes, and the door opens a pull request to the
+# default branch, which a person merges. Four checks, each break-first: (1) workflow_dispatch is each file's only
+# trigger, (2) the YAML reads one way only, (3) each action is pinned to a release at least 7 days old, (4) the App's
+# installation holds Workflows (write), or the call names it and its page.
+
+# The form's real repository is the owner's business, which no published byte names (publish.NEVER): the code holds
+# it by digest (door_targets.WORKFLOW_FORM_REPOS), and these tests put this stand-in's digest in its place. The fixture
+# of T-12161 below is verbatim but for that name, in its first comment, and its deployment's prefix.
+FORM_REPO = "Shop-Org/argocd"
+FORM_DIGESTS = frozenset({hashlib.sha256(FORM_REPO.casefold().encode()).hexdigest()})
+SHIPPED_FORM_REPOS = getattr(door_targets, "WORKFLOW_FORM_REPOS", None)    # as the code ships it, before a patch
+FORM_TARGET = "gitops:" + FORM_REPO
+FORM_PATH = ".github/workflows/door-restart-monitoring.yml"
+FORM_ACCESS = copy.deepcopy(ACCESS)
+FORM_ACCESS["agents"]["ops-one"]["repos"][FORM_REPO] = {"kind": "gitops", "sync": "sync-app.yml"}
+FORM_ACCESS["credentials"]["github:Shop-Org"] = {"secret": ref(6), "app_id": "12345"}
+CHECKOUT_SHA = "11bd71901bbe5b1630ceea73d27597364c9af683"
+SHARED_SHA = "0f3c4a1b2d5e6f708192a3b4c5d6e7f8091a2b3c"
+CHECKOUT = f"actions/checkout@{CHECKOUT_SHA} # v4.2.2"
+# The restart file of T-12161 as Sam corrected it, byte for byte: the form's first file, which must pass whole
+RESTART_WORKFLOW = r'''# .github/workflows/door-restart-monitoring.yml of the GitOps repository (Shop-Org/argocd)
+#
+# The Founderizer door's call "restart <deployment>" dispatches this file, with one input: the deployment's name.
+# It restarts one deployment of the namespace monitoring, and only one of the names in ALLOWED below.
+# The namespace is fixed here and is never an input.
+#
+# How it reaches the default branch: the door's workflow-file form puts it on a new branch that the door makes and
+# opens a pull request; the door never merges or approves it. Miguel's merge on GitHub (CODEOWNERS) is the yes.
+# Only this form writes .github/workflows/ of this repository; every other door commit route still refuses .github/**.
+# The form refuses this file unless workflow_dispatch is its only trigger, so no copy on an unmerged branch can run.
+#
+# It uses no third-party or GitHub action (no "uses:" line), so there is nothing to pin (rule I-14), and it checks
+# out no file of the repository: a commit through the door can change those files, but not this one.
+#
+# When shop-alloy becomes a DaemonSet (Otto's DaemonSet files, a later pull request), change in the same pull request:
+#   - the kind "deployment/" to "daemonset/" in both kubectl steps (rollout restart and rollout status both take it),
+#     and the error texts and the input's description;
+#   - ALLOWED keeps only names that are still deployments, or this file becomes door-restart-monitoring-ds.yml for
+#     DaemonSets, because one file restarts one kind;
+#   - the rollout status timeout: a DaemonSet restarts one node's pod after another (its maxUnavailable), so 10m may
+#     be short on a large cluster; keep timeout-minutes inside the door's 50-minute wait;
+#   - the door's restart route (PR #98) names a deployment: it needs the same change of kind, or a second route.
+name: Door restart in monitoring
+
+on:
+  workflow_dispatch:            # the only trigger: no push, pull_request, schedule or other event
+    inputs:
+      deployment:
+        description: "The name of one deployment of the namespace monitoring"
+        required: true
+        type: string
+
+permissions: {}                 # the job needs no GitHub token rights
+
+concurrency:
+  group: door-restart-monitoring
+  cancel-in-progress: false
+
+jobs:
+  restart:
+    # only the copy of this file on the default branch runs, never one from another branch
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # Otto fills runs-on with the same labels as uncordon-node.yml (the self-hosted runner that reaches the cluster),
+    # and adds its kubeconfig step from that file, before he opens the pull request through the door's form.
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 15         # well inside the door's 50-minute wait
+    env:
+      NAMESPACE: monitoring
+      ALLOWED: "shop-alloy"      # the deployments that this file restarts, separated by spaces
+      DEPLOYMENT: ${{ inputs.deployment }}
+    steps:
+      # Otto: the kubeconfig step of uncordon-node.yml goes here, unchanged.
+      - name: Check the deployment name
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$DEPLOYMENT" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+            echo "::error::The deployment name is not one DNS-1123 label"
+            exit 1
+          fi
+          case " $ALLOWED " in
+            *" $DEPLOYMENT "*) ;;
+            *) echo "::error::$DEPLOYMENT is not a deployment that this file restarts"; exit 1 ;;
+          esac
+
+      - name: Restart the deployment and wait until it is ready
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl --namespace "$NAMESPACE" get "deployment/$DEPLOYMENT" -o name
+          kubectl --namespace "$NAMESPACE" rollout restart "deployment/$DEPLOYMENT"
+          kubectl --namespace "$NAMESPACE" rollout status "deployment/$DEPLOYMENT" --timeout=10m
+'''
+ON_BLOCK = ('on:\n  workflow_dispatch:            # the only trigger: no push, pull_request, schedule or other event\n'
+            '    inputs:\n      deployment:\n        description: "The name of one deployment of the namespace '
+            'monitoring"\n        required: true\n        type: string\n')
+# GitHub's events, and one that it may add: none of them is a trigger of a file of the form
+TRIGGERS = ("push", "pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment",
+            "schedule", "workflow_run", "workflow_call", "repository_dispatch", "issue_comment", "issues",
+            "merge_group", "release", "create", "delete", "deployment", "deployment_status", "discussion",
+            "discussion_comment", "fork", "gollum", "label", "milestone", "page_build", "public", "registry_package",
+            "status", "watch", "check_run", "check_suite", "branch_protection_rule", "project", "image_version",
+            "an_event_of_next_year")
+
+
+def restart_with(old, new, text=None):
+    """The restart file with one exact piece replaced: a test that names a piece the file does not hold fails."""
+    text = RESTART_WORKFLOW if text is None else text
+    assert text.count(old) >= 1, old
+    return text.replace(old, new, 1)
+
+
+def with_trigger(block):
+    "The restart file with this block in place of its `on:`."
+    return restart_with(ON_BLOCK, block)
+
+
+def with_uses(line):
+    "The restart file with a step that runs an action."
+    return restart_with("      # Otto: the kubeconfig step of uncordon-node.yml goes here, unchanged.\n",
+                        f"      - name: Check out\n        uses: {line}\n")
+
+
+def releases(**changed):
+    """The lookup of an action's release (door.GitHub.action_release): actions/checkout v4.2.2 and a reusable workflow
+    of one-org/shared v1.0.0, each published 30 days ago, of a commit dated 31 days ago; changed replaces facts of the
+    checkout's."""
+    known = {("actions/checkout", "v4.2.2"): dict({"sha": CHECKOUT_SHA, "published": time.time() - 30 * 86400,
+                                                   "committed": time.time() - 31 * 86400,
+                                                   "draft": False, "prerelease": False}, **changed),
+             ("one-org/shared", "v1.0.0"): {"sha": SHARED_SHA, "published": time.time() - 30 * 86400,
+                                            "committed": time.time() - 31 * 86400,
+                                            "draft": False, "prerelease": False}}
+    return lambda full, tag: known.get((full, tag))
+
+
+def form_content(*files, message="Add the door's restart workflow"):
+    """A commit's content: (path, text) or (path, text, {more of its entry}) for each file."""
+    entries = []
+    for path, text, *more in files:
+        data = text if isinstance(text, bytes) else text.encode()
+        entries.append(dict({"path": path, "content": base64.b64encode(data).decode()}, **(more[0] if more else {})))
+    return json.dumps({"message": message, "files": entries}).encode()
+
+
+class WorkflowForm(unittest.TestCase):
+    """The decision on the form (door_targets): what it takes, and each check that refuses, never rewrites."""
+
+    def setUp(self):
+        patcher = patch.object(door_targets, "WORKFLOW_FORM_REPOS", FORM_DIGESTS, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def decide(self, *files, agent="ops-one", target=FORM_TARGET, args=(), lookups=None, tree=(), content=None,
+               op="workflow-pr", access=FORM_ACCESS):
+        facts = {"default_head": lambda: HEAD_SHA, "default_tree": lambda: head_of(None, tree),
+                 "head_sha": lambda: HEAD_SHA, "head_tree": lambda: head_of(None, tree),
+                 "action_release": releases()}
+        facts.update(lookups or {})
+        return door_targets.decide(access, agent, target, op, list(args),
+                                   content if content is not None else form_content(*files), facts)
+
+    def passes(self, text, path=FORM_PATH, **kw):
+        d = self.decide((path, text), **kw)
+        self.assertEqual(d.kind, "own", d)
+        return d
+
+    def refuses(self, text, words=None, path=FORM_PATH, **kw):
+        d = self.decide((path, text), **kw)
+        self.assertEqual(d.kind, "refused", d)
+        if words:
+            self.assertIn(words, d.why)
+        return d
+
+    def test_the_restart_file_passes_whole_and_unchanged_toward_a_new_branch(self):
+        """The corrected restart file of T-12161 (a normal `on:`, no uses: line) is the first file of the form. The
+        bugs: a normal `on:` refused because a YAML 1.1 reader reads it as true, a file that the door rewrites, and a
+        plan that names a branch (the door makes its own, GitHub.workflow_pull_request) or no parent."""
+        d = self.passes(RESTART_WORKFLOW)
+        self.assertEqual(d.target, FORM_TARGET)
+        self.assertEqual(d.plan["files"], [(FORM_PATH, RESTART_WORKFLOW.encode(), "100644")])
+        self.assertEqual((d.plan["repo"], d.plan["parent"], d.plan["workflow_form"]), (FORM_REPO, HEAD_SHA, True))
+        self.assertEqual(d.plan["message"], "Add the door's restart workflow")
+        self.assertNotIn("branch", d.plan)
+        self.assertIsNone(d.window)
+        self.assertIn("pull request", d.why)
+        # two files, and a change of a workflow that the default branch has
+        d = self.decide((FORM_PATH, RESTART_WORKFLOW), (".github/workflows/door-restart-b.yaml", RESTART_WORKFLOW),
+                        tree=(FORM_PATH,))
+        self.assertEqual(d.kind, "own", d)
+        self.assertEqual(len(d.plan["files"]), 2)
+
+    def test_check_1_workflow_dispatch_is_the_only_trigger_of_the_whole_file(self):
+        """Any other trigger lets the copy on the unmerged branch run on the self-hosted runner with no merge: a push
+        of the branch itself, its pull request, a schedule, another workflow's run, an issue's comment. Refused in each
+        form that GitHub reads (a word, a list, a map), also beside workflow_dispatch, also in a file that the default
+        branch has already, and never rewritten."""
+        for event in TRIGGERS:
+            for block in (f"on: {event}\n", f"on: [workflow_dispatch, {event}]\n", f"on: [{event}]\n",
+                          f"on:\n  - workflow_dispatch\n  - {event}\n", ON_BLOCK + f"  {event}:\n",
+                          f"on:\n  {event}:\n  workflow_dispatch:\n"):
+                with self.subTest(event=event, block=block):
+                    self.refuses(with_trigger(block), "workflow_dispatch")
+        for block in ("on:\n  workflow_dispatch:\n  push:\n    branches: [main]\n",
+                      "on:\n  workflow_dispatch:\n  schedule:\n    - cron: '0 3 * * *'\n",
+                      "on:\n  workflow_dispatch:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]\n",
+                      "on:\n  workflow_dispatch:\n    branches: [main]\n",        # no other key of workflow_dispatch
+                      "on:\n  workflow_dispatch:\n    types: [created]\n",
+                      "on:\n  workflow_dispatch: x\n", "on:\n  workflow_dispatch: []\n"):
+            with self.subTest(block=block):
+                self.refuses(with_trigger(block), "workflow_dispatch")
+        # an edit of a workflow that the default branch has: the whole file that results is checked
+        edited = ".github/workflows/sync-app.yml"
+        self.refuses(with_trigger("on:\n  workflow_dispatch:\n  pull_request:\n"), path=edited, tree=(edited,))
+        self.passes(RESTART_WORKFLOW, path=edited, tree=(edited,))
+        # the forms of dispatch alone, and words that only look like a trigger (a comment, a script's text)
+        for block in ("on: workflow_dispatch\n", "on: [workflow_dispatch]\n", "on:\n  workflow_dispatch:\n",
+                      "on:\n  - workflow_dispatch\n", "on: workflow_dispatch  # on: push\n",
+                      "on:\n  workflow_dispatch: {}\n", "on:\n  workflow_dispatch:\n    inputs: {}\n", ON_BLOCK):
+            with self.subTest(block=block):
+                self.passes(with_trigger(block))
+        self.passes(restart_with("          set -euo pipefail\n",
+                                 "          set -euo pipefail\n          # on: push\n          echo 'on: [push]'\n"))
+
+    def test_check_2_the_trigger_key_is_read_as_github_reads_it_and_two_readings_are_refused(self):
+        """Felix, 19 December 2026: a YAML 1.1 reader (PyYAML) reads the normal `on:` key as true; GitHub reads the
+        string "on". The normal file passes. What two readers read two ways is refused: a second key that one of them
+        reads as the trigger (true, True, yes, y, On, ...) or a quoted "on" beside the bare one, and a file with no
+        trigger."""
+        self.passes(RESTART_WORKFLOW)
+        for key in ("true", "True", "TRUE", "yes", "Yes", "YES", "y", "Y", "On", "ON", "oN", '"on"', "'on'", "on"):
+            with self.subTest(key=key):
+                self.refuses(restart_with("permissions: {}", f"{key}:\n  workflow_dispatch:\n\npermissions: {{}}"))
+        for key in ('"on"', "'on'", "On", "ON", "true", "yes"):           # alone, in place of the bare key
+            with self.subTest(alone=key):
+                self.refuses(restart_with("on:\n  workflow_dispatch:", f"{key}:\n  workflow_dispatch:"))
+        for block in ("", "on:\n", "on: \n", "on: []\n", "on: {}\n", "on: ''\n", "on: null\n", "on: ~\n"):
+            with self.subTest(trigger=block):
+                self.refuses(with_trigger(block))
+
+    def test_check_2_what_does_not_read_one_way_for_certain_is_refused(self):
+        """The door reads the file with a strict reader of its own (no third-party library): duplicate keys, anchors,
+        aliases and merge keys, tags, more than one document, the words that YAML 1.1 reads as booleans and YAML 1.2
+        does not, flow maps, values over more than one line, and characters that readers split lines or indentation
+        by in different ways. Each is refused, never rewritten."""
+        cases = {
+            "a duplicate key at the top": RESTART_WORKFLOW + "name: A second name\n",
+            "a duplicate key below": restart_with("      NAMESPACE: monitoring\n",
+                                                  "      NAMESPACE: monitoring\n      NAMESPACE: default\n"),
+            "a duplicate key in another case": restart_with("      NAMESPACE: monitoring\n",
+                                                            "      NAMESPACE: monitoring\n      namespace: default\n"),
+            "a duplicate trigger": with_trigger("on:\n  workflow_dispatch:\n  workflow_dispatch:\n"),
+            "an anchor": restart_with("    env:\n", "    env: &env\n"),
+            "an alias": restart_with("runs-on: [self-hosted, linux]", "runs-on: *runner"),
+            "an alias in a list": restart_with("runs-on: [self-hosted, linux]", "runs-on: [self-hosted, *os]"),
+            "a merge key": restart_with("      NAMESPACE: monitoring\n", "      <<: *base\n      NAMESPACE: monitoring\n"),
+            "a standard tag": restart_with("timeout-minutes: 15", 'timeout-minutes: !!int "15"'),
+            "a local tag": restart_with("NAMESPACE: monitoring", "NAMESPACE: !Ref monitoring"),
+            "a document start": "---\n" + RESTART_WORKFLOW,
+            "a second document": RESTART_WORKFLOW + "---\non: push\n",
+            "a document end": RESTART_WORKFLOW + "...\n",
+            "a directive": "%YAML 1.2\n" + RESTART_WORKFLOW,
+            "a value yes": restart_with("required: true", "required: yes"),
+            "a value On": restart_with("required: true", "required: On"),
+            "a value y": restart_with("required: true", "required: y"),
+            "a value no": restart_with("cancel-in-progress: false", "cancel-in-progress: no"),
+            "a value Off": restart_with("cancel-in-progress: false", "cancel-in-progress: Off"),
+            "a key y": restart_with("      NAMESPACE: monitoring\n", "      NAMESPACE: monitoring\n      y: x\n"),
+            "a key null": restart_with("      NAMESPACE: monitoring\n", "      NAMESPACE: monitoring\n      null: x\n"),
+            "a flow map": restart_with("permissions: {}", "permissions: {contents: write}"),
+            "a list in a list": restart_with("runs-on: [self-hosted, linux]", "runs-on: [self-hosted, [linux]]"),
+            "a plain value on two lines": restart_with("      NAMESPACE: monitoring\n",
+                                                       "      NAMESPACE: monitoring\n        default\n"),
+            "a quoted value on two lines": restart_with('ALLOWED: "shop-alloy"', 'ALLOWED: "shop-alloy\n        other"'),
+            "a complex key": restart_with("permissions: {}", "? permissions\n: {}"),
+            "an indentation indicator": restart_with("        run: |\n", "        run: |2\n"),
+            "a tab in the indentation": restart_with("    runs-on:", "\truns-on:"),
+            "a tab after a key": restart_with("NAMESPACE: monitoring", "NAMESPACE:\tmonitoring"),
+            "Windows line ends": RESTART_WORKFLOW.replace("\n", "\r\n"),
+            "a lone carriage return": restart_with("NAMESPACE: monitoring", "NAMESPACE: monitoring\r"),
+            "a next line": restart_with("NAMESPACE: monitoring", "NAMESPACE: monitoring\x85"),
+            "a line separator": restart_with("NAMESPACE: monitoring", "NAMESPACE: monitoring x"),
+            "a paragraph separator": restart_with("NAMESPACE: monitoring", "NAMESPACE: monitoring x"),
+            "a no-break space": restart_with("    runs-on:", "    runs-on:"),
+            "a byte order mark": "﻿" + RESTART_WORKFLOW,
+            "a control character": restart_with("NAMESPACE: monitoring", "NAMESPACE: moni\x1btoring"),
+            "a line of spaces": restart_with("permissions: {}", "   \npermissions: {}"),
+            "a key the workflow does not have": RESTART_WORKFLOW + "secrets: inherit\n",
+            "a list at the top": "- on: workflow_dispatch\n",
+            "no jobs": restart_with("jobs:\n", "jobs: {}\nother:\n"),
+            "a key with no space": restart_with("NAMESPACE: monitoring", "NAMESPACE:monitoring"),
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.refuses(text)
+        self.refuses(b"on: workflow_dispatch\njobs: \xff\n")               # no UTF-8
+        self.refuses(b"")
+        # what only looks like those inside a script, a comment or a quoted value passes
+        self.passes(restart_with("          set -euo pipefail\n", "          set -euo pipefail\n"
+                                 "          # &a *b <<: !!str --- ... %YAML 'on': yes\n          echo \"y: n\"\n"))
+        self.passes(restart_with('ALLOWED: "shop-alloy"', "ALLOWED: 'shop-alloy yes'  # on: yes"))
+
+    def test_check_3_each_action_is_pinned_to_a_release_seven_days_old(self):
+        """I-14: owner/repo@<40-hex SHA> # vX.Y.Z, the SHA of that release's tag, published at least 7 days ago, no
+        draft and no pre-release. A local action (./) and a container (docker://) are refused: the first runs what an
+        unmerged branch holds, the second pins no release. Without the lookup, every uses: is refused."""
+        d = self.passes(with_uses(CHECKOUT))
+        self.assertEqual(d.plan["files"][0][1], with_uses(CHECKOUT).encode())
+        shared = f"  shared:\n    uses: one-org/shared/.github/workflows/check.yml@{SHARED_SHA} # v1.0.0\n"
+        self.refuses(RESTART_WORKFLOW + shared, "reusable workflow")    # a reusable workflow: refused at a job's level
+        self.passes(with_uses(CHECKOUT), lookups={"action_release": releases(published=time.time() - 8 * 86400)})
+        for line in ("actions/checkout@v4.2.2 # v4.2.2", "actions/checkout@v4", "actions/checkout@main # v4.2.2",
+                     "actions/checkout@11bd719 # v4.2.2", f"actions/checkout@{CHECKOUT_SHA.upper()} # v4.2.2",
+                     f"actions/checkout@{CHECKOUT_SHA}", f"actions/checkout@{CHECKOUT_SHA} # v4",
+                     f"actions/checkout@{CHECKOUT_SHA} # 4.2.2", f"actions/checkout@{CHECKOUT_SHA} # v4.2.2 latest",
+                     f"actions/checkout@{CHECKOUT_SHA} #v4.2.2", f"actions/checkout@{CHECKOUT_SHA} # v4.2.3",
+                     f"actions/checkout@{CHECKOUT_SHA}0 # v4.2.2", f"actions/checkout {CHECKOUT_SHA} # v4.2.2",
+                     f"other/action@{CHECKOUT_SHA} # v4.2.2", "./.github/actions/restart",
+                     "./", "docker://alpine:3.20", f"docker://alpine@sha256:{'a' * 64}", "*checkout"):
+            with self.subTest(uses=line):
+                self.refuses(with_uses(line))
+        for name, lookups in (("3 days old", {"action_release": releases(published=time.time() - 3 * 86400)}),
+                              ("6.9 days old", {"action_release": releases(published=time.time() - 6.9 * 86400)}),
+                              ("another commit", {"action_release": releases(sha="f" * 40)}),
+                              ("a draft", {"action_release": releases(draft=True)}),
+                              ("a pre-release", {"action_release": releases(prerelease=True)}),
+                              ("no such release", {"action_release": lambda full, tag: None}),
+                              ("no lookup", {"action_release": None})):
+            with self.subTest(name):
+                self.refuses(with_uses(CHECKOUT), lookups=lookups)
+        self.refuses(restart_with("      # Otto: the kubeconfig step of uncordon-node.yml goes here, unchanged.\n",
+                                  f"      - name: Check out\n        uses:\n          - {CHECKOUT_SHA}\n"))
+
+    def test_check_3_the_pinned_commit_is_itself_seven_days_old_and_no_newer_than_its_release(self):
+        """A release's date says nothing of a tag that was moved after it: v4.2.2 published 60 days ago, its tag
+        force-moved yesterday to a new commit, passed on the release's date alone. The pinned commit's own committer
+        date must be ACTION_AGE old too, and no later than a day after the release was published."""
+        day, now = 86400, time.time()
+        self.passes(with_uses(CHECKOUT), lookups={"action_release": releases(published=now - 30 * day,
+                                                                             committed=now - 31 * day)})
+        self.passes(with_uses(CHECKOUT), lookups={"action_release": releases(published=now - 8 * day,
+                                                                             committed=now - 7.5 * day)})
+        for name, facts in (("a tag moved yesterday", dict(published=now - 60 * day, committed=now - day)),
+                            ("a commit 6.9 days old", dict(published=now - 7.5 * day, committed=now - 6.9 * day)),
+                            ("a commit 30 days after its release", dict(published=now - 60 * day,
+                                                                        committed=now - 30 * day)),
+                            ("no commit date", dict(committed=None)),
+                            ("a commit date that is no number", dict(committed=True))):
+            with self.subTest(name):
+                self.refuses(with_uses(CHECKOUT), "commit", lookups={"action_release": releases(**facts)})
+
+    def test_check_3_a_job_s_container_or_services_is_refused(self):
+        """I-14 pins actions only: an image of a job's container: or services: would run unpinned on the self-hosted
+        runner, by digest or by tag alike. The form refuses both keys in every job; the restart file still passes."""
+        self.passes(RESTART_WORKFLOW)
+        runs_on = "    runs-on: [self-hosted, linux]\n"
+        for name, more in (("a container by tag", "    container: alpine:3.20\n"),
+                           ("a container by digest", f"    container:\n      image: alpine@sha256:{'a' * 64}\n"),
+                           ("services", "    services:\n      cache:\n        image: redis:7\n")):
+            with self.subTest(name):
+                key = "container" if "container" in more else "services"
+                self.refuses(restart_with(runs_on, runs_on + more), f"{key}:")
+
+    def test_check_3_a_reusable_workflow_at_a_job_s_level_is_refused(self):
+        """A job's uses: calls a reusable workflow, whose file the door never reads: it can hold a container:,
+        docker:// or an unpinned uses:, and it runs on the self-hosted runner, with the caller's secrets under
+        `secrets: inherit`. The form refuses a job-level uses: whatever it names, remote and pinned to a release that
+        the lookup gives, or local (./), with or without secrets, in any case of the key; a quoted key is no plain key
+        and is refused by the reader. A step's uses: (an action) still passes, and so does the restart file."""
+        self.passes(RESTART_WORKFLOW)
+        self.passes(with_uses(CHECKOUT))
+        remote = f"one-org/shared/.github/workflows/check.yml@{SHARED_SHA} # v1.0.0"
+        self.assertIsNotNone(releases()("one-org/shared", "v1.0.0"))        # the remote one pins a release it gives
+        for name, job in (("remote", f"    uses: {remote}\n"),
+                          ("remote, secrets: inherit", f"    uses: {remote}\n    secrets: inherit\n"),
+                          ("remote, with: and secrets", f"    uses: {remote}\n    with:\n      a: b\n"
+                                                        f"    secrets:\n      token: ${{{{ secrets.TOKEN }}}}\n"),
+                          ("remote, secrets before uses", f"    secrets: inherit\n    uses: {remote}\n"),
+                          ("local", "    uses: ./.github/workflows/c.yml\n"),
+                          ("local, secrets: inherit", "    uses: ./.github/workflows/c.yml\n    secrets: inherit\n"),
+                          ("another case of the key", f"    Uses: {remote}\n    secrets: inherit\n")):
+            with self.subTest(name):
+                self.refuses(RESTART_WORKFLOW + f"  evil:\n{job}", "reusable workflow")
+                self.refuses(restart_with("  restart:\n", f"  evil:\n{job}  restart:\n"), "reusable workflow")
+        self.refuses(RESTART_WORKFLOW + f'  evil:\n    "uses": {remote}\n    secrets: inherit\n', "quoted")
+
+    def test_the_shipped_form_takes_one_repository_by_digest_and_not_the_stand_in(self):
+        """The code keeps the form to one repository, by a SHA-256 of its owner/repo in lower case, and the tests'
+        stand-in is not it: with the shipped digest, the stand-in is refused and named in the refusal."""
+        self.assertIsInstance(SHIPPED_FORM_REPOS, frozenset)
+        self.assertEqual(len(SHIPPED_FORM_REPOS), 1)
+        self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", d) for d in SHIPPED_FORM_REPOS))
+        self.assertNotEqual(SHIPPED_FORM_REPOS, FORM_DIGESTS)
+        with patch.object(door_targets, "WORKFLOW_FORM_REPOS", SHIPPED_FORM_REPOS, create=True):
+            d = self.refuses(RESTART_WORKFLOW)
+        self.assertIn(FORM_REPO, d.why)
+
+    def test_a_renamed_or_transferred_repository_does_not_match_the_digest(self):
+        """The digest is of the lower-cased owner/repo of the GitOps target that the access file holds: the same name
+        under another owner (a transfer), another name under the same owner (a rename) and a near name are refused
+        even when the agent holds them, and only a case of the one name matches."""
+        access = copy.deepcopy(FORM_ACCESS)
+        held = access["agents"]["ops-one"]["repos"]
+        for name in ("Other-Org/argocd", "Shop-Org/argocd-old", "Shop-Org/argocd2", "Shop-Org/argo-cd",
+                     "Shop-Org-old/argocd", "SHOP-ORG/ARGOCD"):
+            held[name] = {"kind": "gitops", "sync": "sync-app.yml"}
+        for name in ("Other-Org/argocd", "Shop-Org/argocd-old", "Shop-Org/argocd2", "Shop-Org/argo-cd",
+                     "Shop-Org-old/argocd"):
+            with self.subTest(name=name):
+                self.refuses(RESTART_WORKFLOW, "one GitOps repository of Argo CD only", target="gitops:" + name,
+                             access=access)
+        self.passes(RESTART_WORKFLOW, target="gitops:SHOP-ORG/ARGOCD", access=access)
+
+    def test_only_the_holder_of_argocd_and_only_new_workflow_files_of_it(self):
+        """Only the form's one repository, only the holder of its GitOps target, only whole files under .github/workflows/
+        with no argument, no delete, no mode but 100644, ten files at most, and nothing when the door cannot read the
+        default branch's head and tree."""
+        self.refuses(RESTART_WORKFLOW, target="gitops:one-org/cluster")      # another GitOps repository it holds
+        d = self.refuses(RESTART_WORKFLOW, agent="ops-two")
+        self.assertEqual(d.route, "holder")
+        self.refuses(RESTART_WORKFLOW, target="commit:" + FORM_REPO)
+        self.refuses(RESTART_WORKFLOW, args=("main",))
+        for path in ("apps/restart.yml", ".github/workflows/sub/restart.yml", ".github/workflows/restart.json",
+                     ".github/actions/restart/action.yml", ".github/CODEOWNERS", ".GitHub/workflows/restart.yml",
+                     ".github/workflows/.restart.yml", "restart.yml"):
+            with self.subTest(path=path):
+                self.refuses(RESTART_WORKFLOW, path=path)
+        self.assertEqual(self.decide(content=form_content((FORM_PATH, "", {"delete": True})), tree=(FORM_PATH,)).kind,
+                         "refused")
+        self.assertEqual(self.decide((FORM_PATH, RESTART_WORKFLOW, {"mode": "100755"})).kind, "refused")
+        many = [(f".github/workflows/door-{n}.yml", RESTART_WORKFLOW) for n in range(11)]
+        self.assertEqual(self.decide(*many).kind, "refused")
+        self.assertEqual(self.decide(*many[:10]).kind, "own")
+        self.assertEqual(self.decide((FORM_PATH, RESTART_WORKFLOW), (FORM_PATH.upper().replace(".GITHUB/WORKFLOWS",
+                         ".github/workflows").replace(".YML", ".yml"), RESTART_WORKFLOW)).kind, "refused")
+        self.refuses(RESTART_WORKFLOW, tree=(FORM_PATH + "/x",))          # a folder at the path on the default branch
+        for missing in ("default_head", "default_tree"):
+            with self.subTest(missing=missing):
+                self.refuses(RESTART_WORKFLOW, lookups={missing: None})
+        self.assertEqual(self.decide(content=b"{}").kind, "refused")
+
+    def test_every_other_route_still_refuses_dot_github(self):
+        """NEVER_PATHS stays as it was (door_targets.py:85): the form is the one route to .github/workflows/ of one
+        repository, and a push of the same file through the GitOps target, or through a commit target, is refused."""
+        self.assertEqual(door_targets.NEVER_PATHS, (
+            ".claude/**", ".codex/**", ".mcp.json", "AGENTS.md", "CLAUDE.md", ".github/**", ".husky/**",
+            ".vscode/**", "policy.hujson", "scripts/security/check-tailnet-policy.mjs",
+            "CLAUDE.local.md", "AGENTS.override.md", ".agents/**", "GEMINI.md", ".gemini/**", ".cursorrules",
+            ".cursor/**", ".windsurfrules", ".windsurf/**", ".clinerules", ".clinerules/**", ".roo/**",
+            ".roorules", ".continue/**", ".aider.conf.yml", ".opencode/**", "opencode.json", "opencode.jsonc",
+            ".kiro/**", ".junie/**", ".grok/**", "AGENT.md", ".grok-plugin/**"))
+        self.assertEqual(door_targets.never_path(FORM_PATH), ".github/**")
+        for target in (FORM_TARGET, "gitops:one-org/cluster", "commit:one-org/ops"):
+            with self.subTest(target=target):
+                d = self.decide((FORM_PATH, RESTART_WORKFLOW), target=target, op="push")
+                self.assertEqual(d.kind, "refused", d)
+                self.assertIn("under the commit rules", d.why)
+
+
+class WorkflowFormRun(DoorCase):
+    """The form as the door runs it (door.GitHub.workflow_pull_request): a new branch of the door's own at the head
+    that the decision read, the commit on it, a pull request to the default branch, and never a merge or a review;
+    and check 4, the App's Workflows (write), before any write."""
+    API = "https://api.github.com"
+    REPO = f"{API}/repos/Shop-Org/argocd"
+    HELD = {"metadata": "read", "contents": "write", "pull_requests": "write", "actions": "write",
+            "workflows": "write", "administration": "read"}
+    CHECKED = "c2" + "e" * 38             # the commit that the door makes on its branch, of the files that it checked
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(door_targets, "WORKFLOW_FORM_REPOS", FORM_DIGESTS, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.write_access(FORM_ACCESS)
+        github_stubs(self)
+        self.made, self.auth = [], []           # the branches that the door made; (method, url, token) of each write
+        self.made_answer = None                 # GitHub's answer to the branch's creation, when not 201
+        self.install(self.HELD)
+        self.answers.update({
+            ("GET", self.REPO): (200, {"default_branch": "main"}),
+            ("GET", f"{self.REPO}/git/ref/heads/main"): (200, {"object": {"sha": HEAD_SHA}}),
+            ("GET", f"{self.REPO}/git/commits/{HEAD_SHA}"): (200, {"tree": {"sha": "t1"}}),
+            ("POST", f"{self.REPO}/git/blobs"): (201, {"sha": "b1"}),
+            ("POST", f"{self.REPO}/git/trees"): (201, {"sha": "t2"}),
+            ("POST", f"{self.REPO}/git/commits"): (201, {"sha": self.CHECKED}),
+            ("POST", f"{self.REPO}/pulls"): (201, {"number": 7,
+                                                   "html_url": "https://github.com/Shop-Org/argocd/pull/7"}),
+        })
+        stub = self.door.http
+
+        def http(method, url, headers, data, **more):
+            if method != "GET" and url.startswith(self.REPO + "/"):
+                self.auth.append((method, url, headers.get("Authorization")))
+            if url.endswith("/app/installations/21/access_tokens"):
+                asked = json.loads(data)["permissions"]
+                self.calls.append((method, url, json.loads(data)))
+                return 201, {"token": "ghs_form" if "administration" not in asked else "ghs_door"}
+            if method == "POST" and url == f"{self.REPO}/git/refs":
+                self.calls.append((method, url, json.loads(data)))
+                if self.made_answer:
+                    return self.made_answer
+                self.made.append(json.loads(data)["ref"])
+                return 201, {"ref": json.loads(data)["ref"], "object": {"sha": HEAD_SHA}}
+            if self.made and url == f"{self.REPO}/git/ref/" + self.made[-1][len("refs/"):] and method == "GET":
+                self.calls.append((method, url, None))
+                return 200, {"object": {"sha": HEAD_SHA}}
+            if self.made and url == f"{self.REPO}/git/refs/" + self.made[-1][len("refs/"):] and \
+                    method in ("PATCH", "DELETE"):
+                self.calls.append((method, url, None if data is None else json.loads(data)))
+                return (200, {}) if method == "PATCH" else (204, {})
+            return stub(method, url, headers, data, **more)
+        self.door.http = http
+
+    def install(self, permissions):
+        "The door App's installation on Shop-Org, with these permissions (None: an answer that names none)."
+        answer = {"id": 21, "app_slug": "founderizer-door", "account": {"login": "Shop-Org",
+                                                                         "type": "Organization"}}
+        if permissions is not None:
+            answer["permissions"] = permissions
+        self.answers[("GET", f"{self.API}/repos/Shop-Org/argocd/installation")] = (200, answer)
+        door.GitHub.TOKENS.clear()
+
+    def form(self, text=RESTART_WORKFLOW):
+        return self.call(ONE, FORM_TARGET, "workflow-pr", content=form_content((FORM_PATH, text)))
+
+    def writes(self):
+        return [(m, u) for m, u, d in self.calls if m != "GET" and u.startswith(self.REPO + "/")]
+
+    def test_a_new_branch_of_the_door_and_a_pull_request_and_never_the_default_branch(self):
+        got = self.form()
+        self.assertEqual((got["ok"], got["kind"]), (True, "own"), got)
+        [made] = self.made
+        self.assertTrue(made.startswith("refs/heads/door/workflow-form-"), made)
+        branch = made[len("refs/heads/"):]
+        self.assertIn("https://github.com/Shop-Org/argocd/pull/7", got["out"])
+        self.assertIn(branch, got["out"])
+        self.assertIn([d for m, u, d in self.calls if (m, u) == ("POST", f"{self.REPO}/git/refs")],
+                      [[{"ref": made, "sha": HEAD_SHA}]])
+        # the one branch that moves is the door's new one: never main, and no merge, review or dispatch
+        moved = [(m, u) for m, u in self.writes() if "/git/refs" in u and m != "POST"]
+        self.assertEqual(moved, [("PATCH", f"{self.REPO}/git/refs/heads/{branch}")])
+        for m, u in self.writes():
+            self.assertNotIn("/heads/main", u)
+            for word in ("/merge", "/reviews", "/dispatches", "/approve"):
+                self.assertNotIn(word, u)
+        [pull] = [d for m, u, d in self.calls if (m, u) == ("POST", f"{self.REPO}/pulls")]
+        self.assertEqual((pull["head"], pull["base"], pull["title"]), (branch, "main", "Add the door's restart workflow"))
+        # the file whole, as it came, as a file of mode 100644, on the head that the decision read
+        [blob] = [d for m, u, d in self.calls if (m, u) == ("POST", f"{self.REPO}/git/blobs")]
+        self.assertEqual(base64.b64decode(blob["content"]), RESTART_WORKFLOW.encode())
+        [tree] = [d for m, u, d in self.calls if (m, u) == ("POST", f"{self.REPO}/git/trees")]
+        self.assertEqual(tree["tree"], [{"path": FORM_PATH, "mode": "100644", "type": "blob", "sha": "b1"}])
+        [commit] = [d for m, u, d in self.calls if (m, u) == ("POST", f"{self.REPO}/git/commits")]
+        self.assertEqual(commit["parents"], [HEAD_SHA])
+        # every write with the form's own token, which asks for exactly what the form needs
+        self.assertTrue(self.auth)
+        self.assertEqual({a for m, u, a in self.auth}, {"Bearer ghs_form"})
+        asked = [d["permissions"] for m, u, d in self.calls if u.endswith("/app/installations/21/access_tokens")]
+        self.assertIn(door_targets.WORKFLOW_FORM_PERMISSIONS, asked)
+        self.assertEqual(door_targets.WORKFLOW_FORM_PERMISSIONS["workflows"], "write")
+
+    def test_the_pull_request_names_the_commit_that_the_door_checked(self):
+        """Any holder of the repository at write can push to the door's branch after the checks, and the reviewer
+        would then merge a head that the door never read. The body keeps its words and ends with the commit of the
+        files that the door checked, and says that a commit after it was not checked, so a later push shows as a head
+        that differs from that SHA."""
+        got = self.form()
+        self.assertEqual(got["ok"], True, got)
+        [pull] = [d for m, u, d in self.calls if (m, u) == ("POST", f"{self.REPO}/pulls")]
+        self.assertEqual(pull["body"], door_targets.WORKFLOW_FORM_BODY + "\n\n" +
+                         f"The door checked the files at commit {self.CHECKED}. A commit after it on this branch was "
+                         f"not checked by the door: merge only while the head of this pull request is "
+                         f"{self.CHECKED}.")
+        self.assertIn(f"(at {self.CHECKED})", got["out"])
+
+    def test_check_4_an_installation_without_workflows_write_is_refused_by_name_and_page(self):
+        """Today a token asks only for what the installation holds (door_providers.named_permissions), and drops a
+        missing permission without a word: the form's push of a workflow file would then fail at GitHub with no word
+        of what the owner must accept. The form refuses first, with the permission's name and the page."""
+        lacking = dict(self.HELD)
+        del lacking["workflows"]
+        for name, held in (("no workflows", lacking), ("workflows read", dict(self.HELD, workflows="read")),
+                           ("no permissions named", None)):
+            with self.subTest(name):
+                self.install(held)
+                self.calls.clear()
+                self.made.clear()
+                got = self.form()
+                self.assertEqual(got["ok"], False, got)
+                self.assertIn("Workflows (write)", got["why"])
+                self.assertIn("https://github.com/organizations/Shop-Org/settings/apps/founderizer-door/"
+                              "permissions", got["why"])
+                self.assertIn("https://github.com/organizations/Shop-Org/settings/installations/21", got["why"])
+                self.assertEqual(self.writes(), [])
+                self.assertEqual(self.made, [])
+
+    def test_a_branch_that_github_has_already_is_no_commit(self):
+        self.made_answer = (422, {"message": "Reference already exists"})
+        got = self.form()
+        self.assertEqual(got["ok"], False, got)
+        self.assertEqual([(m, u) for m, u in self.writes()], [("POST", f"{self.REPO}/git/refs")])
+
+    def test_a_pull_request_that_github_refuses_takes_the_door_s_branch_away(self):
+        self.answers[("POST", f"{self.REPO}/pulls")] = (422, {"message": "Validation Failed"})
+        got = self.form()
+        self.assertEqual(got["ok"], False, got)
+        [made] = self.made
+        self.assertEqual(self.writes()[-1], ("DELETE", f"{self.REPO}/git/refs/{made[len('refs/'):]}"))
+
+    def test_an_action_s_release_is_read_from_github_through_its_tag(self):
+        """GitHub.action_release: the release by its tag (its date, draft, pre-release), and the commit of the tag,
+        through an annotated tag too. A tag or a release that GitHub does not give is None, and the form refuses."""
+        api = f"{self.API}/repos/actions/checkout"
+        self.answers.update({
+            ("GET", f"{api}/releases/tags/v4.2.2"): (200, {"published_at": "2026-10-01T08:00:00Z", "draft": False,
+                                                           "prerelease": False}),
+            ("GET", f"{api}/git/ref/tags/v4.2.2"): (200, {"object": {"type": "tag", "sha": "c" * 40}}),
+            ("GET", f"{api}/git/tags/{'c' * 40}"): (200, {"object": {"type": "commit", "sha": CHECKOUT_SHA}}),
+            ("GET", f"{api}/git/commits/{CHECKOUT_SHA}"): (200, {"sha": CHECKOUT_SHA, "committer": {
+                "date": "2026-09-30T20:00:00Z"}}),
+        })
+        hub = door.GitHub(self.door, FORM_ACCESS, FORM_REPO)
+        self.assertEqual(hub.action_release("actions/checkout", "v4.2.2"), {
+            "sha": CHECKOUT_SHA, "published": calendar.timegm((2026, 10, 1, 8, 0, 0)),
+            "committed": calendar.timegm((2026, 9, 30, 20, 0, 0)), "draft": False, "prerelease": False})
+        self.answers[("GET", f"{api}/git/ref/tags/v4.2.2")] = (200, {"object": {"type": "commit",
+                                                                                "sha": CHECKOUT_SHA}})
+        self.assertEqual(hub.action_release("actions/checkout", "v4.2.2")["sha"], CHECKOUT_SHA)
+        self.assertIsNone(hub.action_release("actions/checkout", "v9.9.9"))
+        # through the door: a release of 30 days passes, and one of 3 days is refused before any write
+        for days, ok in ((30, True), (3, False)):
+            with self.subTest(days=days):
+                at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
+                self.answers[("GET", f"{api}/releases/tags/v4.2.2")] = (200, {"published_at": at, "draft": False,
+                                                                               "prerelease": False})
+                self.answers[("GET", f"{api}/git/commits/{CHECKOUT_SHA}")] = (200, {"committer": {"date": time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - (days + 1) * 86400))}})
+                self.calls.clear()
+                got = self.form(with_uses(CHECKOUT))
+                self.assertEqual(got["ok"], ok, got)
+                if not ok:
+                    self.assertEqual(self.writes(), [])
+
+    def test_a_tag_moved_after_its_release_is_refused_by_the_date_of_its_commit(self):
+        """The release v4.2.2 is 60 days old; its tag was force-moved yesterday to a new commit. The door reads the
+        pinned commit's committer date from GitHub and refuses before any write; the same release on a commit of 61
+        days passes. A commit that GitHub does not give is refused too."""
+        api = f"{self.API}/repos/actions/checkout"
+        stamp = lambda days: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
+        self.answers.update({
+            ("GET", f"{api}/releases/tags/v4.2.2"): (200, {"published_at": stamp(60), "draft": False,
+                                                           "prerelease": False}),
+            ("GET", f"{api}/git/ref/tags/v4.2.2"): (200, {"object": {"type": "commit", "sha": CHECKOUT_SHA}}),
+        })
+        for name, answer, ok in (("a commit of 61 days", (200, {"committer": {"date": stamp(61)}}), True),
+                                 ("a tag moved yesterday", (200, {"committer": {"date": stamp(1)}}), False),
+                                 ("no such commit", (404, {"message": "Not Found"}), False)):
+            with self.subTest(name):
+                self.answers[("GET", f"{api}/git/commits/{CHECKOUT_SHA}")] = answer
+                self.calls.clear()
+                self.made.clear()
+                got = self.form(with_uses(CHECKOUT))
+                self.assertEqual(got["ok"], ok, got)
+                if not ok:
+                    self.assertEqual(self.writes(), [])
+                    self.assertEqual(self.made, [])
