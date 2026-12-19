@@ -443,6 +443,9 @@ def github(access, agent, owner, op, args, content, lookups):
         if args[1].casefold() in {name.casefold() for name in door_targets.NODE_WORKFLOWS.values()}:
             return refused(f"{args[1]} is the file of a node call: only the call cordon or uncordon of a GitOps target "
                            f"dispatches it")
+        if args[1].casefold() == door_targets.RESTART_WORKFLOW.casefold():     # its namespace is the file's own
+            return refused(f"{args[1]} is the file of a restart call: only the call restart of a GitOps target "
+                           f"dispatches it")
         kind = "rule" if args[1] in (lists.get("health") or []) else \
             "own" if args[1] in (lists.get("bootstrap") or []) else None
         if kind is None:

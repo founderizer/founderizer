@@ -2033,8 +2033,10 @@ class Door:
         made = ((d.plan or {}).get("repo_new") or {}).get("name") if ok else None     # N3: what the call made
         if ok and d.form == "look":     # how much of the host went back to the caller: the count, never the bytes
             noted = dict(noted, bytes=len(out.encode("utf-8", "replace")))
-        if ran and op in door_targets.NODE_WORKFLOWS:
-            ran = f"{d.why}. {ran}"     # the call comes first: the cut at 300 takes the run's address, never a node
+        if ran and (op in door_targets.NODE_WORKFLOWS or (op in door_targets.FIXED_WORKFLOWS and
+                                                          str(target).startswith("gitops:"))):
+            # the call comes first: the cut at 300 takes the run's address, never a node or a deployment
+            ran = f"{d.why}. {ran}"
         elif ran:
             ran = f"{ran}. {d.why}"
         n = self.record.add(caller=agent, target=target, action=op, kind=d.kind, outcome=outcome,

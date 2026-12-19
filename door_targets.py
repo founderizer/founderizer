@@ -15,8 +15,9 @@ gives.
     commit:<owner/repo> a commit that the door makes on a repository the access file gives the agent
     deploy:<owner/repo> that repository's documented deploy
     gitops:<owner/repo> the GitOps repository: a read at HEAD through a filter, a listing and a search of what that
-                        read gives, commits of the listed forms, a sync, and a cordon and an uncordon of a node,
-                        each through its own fixed workflow of the repository
+                        read gives, commits of the listed forms, a sync, a cordon and an uncordon of a node, and a
+                        restart of a deployment of the namespace monitoring, each through its own fixed workflow of
+                        the repository
     door:self           the door's own server: fixed reads that the door runs as its own user (DOOR_SELF_READS)
 
 The host forms come from host/ops-root and host/ops-read themselves, so the door and the host check each form with
@@ -2060,8 +2061,8 @@ def read_text(path, data):
 
 # What each form of the GitOps repository takes: the answer to any other word, help too
 GITOPS_FORMS = ('the GitOps repository takes read <path>, list [<folder>], find "<words>" [<folder>] (words of more '
-                'than one part in quotes), push and rollback with a commit as content, sync <app> [prune], and '
-                'cordon <node> and uncordon <node>')
+                'than one part in quotes), push and rollback with a commit as content, sync <app> [prune], '
+                'cordon <node> and uncordon <node>, and restart <deployment> of the namespace monitoring')
 # What list and find of the GitOps repository take (the owner's yes of 25 November 2026: a search over the files that
 # a read gives already, and no new access)
 LIST_FORM = "list takes one folder of the repository at most: with none, it lists the whole repository"
@@ -2115,6 +2116,25 @@ NODE_WORKFLOWS = {"cordon": "door-cordon-node.yml", "uncordon": "uncordon-node.y
 NODE_INPUT = "node"         # the one input of each
 NODE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")      # a Kubernetes node's name of one label
 
+# ---------------------------------------------------------------- restart a deployment of the monitoring namespace
+#
+# 19 December 2026, a stopgap that the manager put first in the door-forms lane: a business's log agent hangs and no
+# agent may restart it. restart <deployment> takes the route of a node call: the door dispatches one fixed workflow file
+# of the GitOps repository, which a person commits (NEVER_PATHS: no commit through the door writes .github/**), with
+# one input, the deployment's name, on the default branch, and waits for its run. The namespace is in that file and in
+# no word of the call: a name is one DNS-1123 label, so no /, ., flag, space or second argument carries another
+# namespace, another kind or another ref into the run. The file says in itself which deployments of the namespace it
+# restarts; its name begins with door, as the cordon's, and door_providers refuses it as a github target's workflow,
+# where an agent chooses the inputs. It is the agent's own call, as a cordon: no owner's yes covers it as a rule.
+RESTART_WORKFLOW = "door-restart-monitoring.yml"
+RESTART_NAMESPACE = "monitoring"        # the file's own: only the words name it
+RESTART_INPUT = "deployment"            # its one input
+DEPLOYMENT_NAME = NODE_NAME             # a DNS-1123 label, as a node's name
+RESTART_FORM = (f"restart takes one argument, the name of a deployment of the namespace {RESTART_NAMESPACE}: "
+                "lower-case letters, digits and -, at most 63, with a letter or a digit at each end")
+# the fixed workflow file of each call that dispatches one: what a github target never runs as its own workflow
+FIXED_WORKFLOWS = dict(NODE_WORKFLOWS, restart=RESTART_WORKFLOW)
+
 
 def gitattributes_refused(files):
     """Why a GitOps commit of these files is refused for a .gitattributes, at any depth and in any case, or None: the
@@ -2134,7 +2154,8 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
     """read <path> at HEAD through the filter; list [<folder>] the files that such a read gives; find <words>
     [<folder>] in their text; commit an image tag or digest, a replica count or a restart annotation as rule calls;
     rollback to the last good digest after a schema check; sync through the listed caller workflow; cordon or
-    uncordon <node> through its own file of NODE_WORKFLOWS. Other manifests are the agent's own call."""
+    uncordon <node> through its own file of NODE_WORKFLOWS; restart <deployment> of the namespace monitoring through
+    RESTART_WORKFLOW. Other manifests are the agent's own call."""
     entry = repo_entry(me, repo, ("gitops",))
     if entry is None:
         return refused(f"the door gives this agent nothing on {repo}", route="holder")
@@ -2192,6 +2213,15 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
                         f"{'an' if op == 'uncordon' else 'a'} {op} of the node {args[0]} through {NODE_WORKFLOWS[op]}",
                         target=target, window="deploy", plan={"repo": repo, "workflow": NODE_WORKFLOWS[op],
                                                               "inputs": {NODE_INPUT: args[0]}, "wait": True})
+    if op == "restart":
+        if content is not None:
+            return refused("restart takes no content: only the name of the deployment", target=target)
+        if len(args) != 1 or not DEPLOYMENT_NAME.fullmatch(args[0]):
+            return refused(RESTART_FORM, target=target)
+        return Decision("own", f"a restart of the deployment {args[0]} in the namespace {RESTART_NAMESPACE} through "
+                               f"{RESTART_WORKFLOW}", target=target, window="deploy",
+                        plan={"repo": repo, "workflow": RESTART_WORKFLOW, "inputs": {RESTART_INPUT: args[0]},
+                              "wait": True})
     if op not in ("push", "rollback"):
         return refused(GITOPS_FORMS, target=target)
     files, message = commit_files(content)

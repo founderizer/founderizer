@@ -1366,6 +1366,67 @@ class Refusals(DoorCase):
                 d = self.decide(target, op, "app-node-2", agent=agent)
                 self.assertEqual((d.kind, d.plan), ("refused", None))
 
+    def test_a_restart_dispatches_only_its_fixed_workflow_with_the_deployment_s_name_alone(self):
+        """restart <deployment> (19 December 2026, a stopgap for a log agent that hangs): the door dispatches one
+        workflow file of the agent's GitOps target, door-restart-monitoring.yml, with the one input deployment, waits
+        for its run and keeps the owner's deploy window. The namespace is the file's own, never an input. It is the
+        agent's own call. The bugs: a workflow, a namespace or another input that the call names, a plan that does
+        not wait (a failed restart reads as done), no window, or a rule call that no owner's yes covers."""
+        for name in ("log-agent", "a", "0", "d" * 63, "9agent-a0"):
+            with self.subTest(name=name):
+                d = self.decide("gitops:one-org/cluster", "restart", name)
+                self.assertEqual((d.kind, d.target, d.window, d.write), ("own", "gitops:one-org/cluster", "deploy",
+                                                                        True))
+                self.assertEqual(d.plan, {"repo": "one-org/cluster", "workflow": "door-restart-monitoring.yml",
+                                          "inputs": {"deployment": name}, "wait": True})
+                self.assertIn(f"a restart of the deployment {name} in the namespace monitoring through "
+                              "door-restart-monitoring.yml", d.why)
+
+    def test_a_restart_refuses_other_namespaces_bad_names_content_extra_args_and_an_agent_without_the_target(self):
+        """A deployment's name is one DNS-1123 label, which the workflow puts into a kubectl command line in its own
+        namespace: the bugs are a name that carries another namespace, a resource kind, a flag, a second word or a
+        shell character into the run, a ref that the agent chooses, a content that the call carries, a call for an
+        agent that holds no GitOps target of that repository, and the file run as a github target's workflow, where
+        an agent chooses the inputs (a namespace too)."""
+        form = ("restart takes one argument, the name of a deployment of the namespace monitoring: lower-case "
+                "letters, digits and -, at most 63, with a letter or a digit at each end")
+        for args in ([], [""], ["Log-Agent"], ["log_agent"], ["-agent"], ["agent-"], ["d" * 64], ["log agent"],
+                     ["agent;id"], ["$(id)"], ["*"], ["--all"], ["log-agent\n"],
+                     # another namespace, by any form that kubectl or a script could read
+                     ["kube-system/log-agent"], ["log-agent.kube-system"], ["log-agent", "-n", "kube-system"],
+                     ["log-agent", "--namespace", "kube-system"], ["log-agent", "--namespace=kube-system"],
+                     ["log-agent", "namespace=kube-system"], ["-n", "kube-system", "log-agent"],
+                     ["-A"], ["--all-namespaces"], ["log-agent", "--all-namespaces"],
+                     # another kind, or more than one deployment
+                     ["deployment/log-agent"], ["daemonset/log-agent"], ["log-agent", "other-agent"],
+                     ["log-agent", "log-agent"], ["log-agent", "--force"],
+                     # a ref that the agent chooses: the dispatch is always on the repository's default branch
+                     ["log-agent", "--ref", "dev"], ["log-agent", "ref=dev"], ["refs/heads/dev"]):
+            with self.subTest(args=args):
+                d = self.decide("gitops:one-org/cluster", "restart", *args)
+                self.assertEqual((d.kind, d.why, d.plan), ("refused", form, None))
+        for content in (b"", b"{}", b'{"deployment": "log-agent"}', b'{"namespace": "kube-system"}'):
+            with self.subTest(content=content):
+                d = self.decide("gitops:one-org/cluster", "restart", "log-agent", content=content)
+                self.assertEqual((d.kind, d.why, d.plan),
+                                 ("refused", "restart takes no content: only the name of the deployment", None))
+        for agent, target in (("ops-two", "gitops:one-org/cluster"), ("ops-one", "gitops:one-org/shop"),
+                              ("ops-one", "gitops:one-org/ops"), ("ops-one", "gitops:one-org/website")):
+            with self.subTest(agent=agent, target=target):
+                d = self.decide(target, "restart", "log-agent", agent=agent)
+                self.assertEqual((d.kind, d.plan), ("refused", None))
+        listed = copy.deepcopy(ACCESS)
+        for name in ("door-restart-monitoring.yml", "Door-Restart-Monitoring.yml"):      # in any letter case
+            with self.subTest(workflow=name):
+                listed["workflows"]["one-org/cluster"]["health"].append(name)
+                d = door_targets.decide(listed, "ops-one", "github:one-org", "workflow",
+                                        ["cluster", name, "deployment=log-agent", "namespace=kube-system"], None, {})
+                self.assertEqual(d.kind, "refused", d)
+                self.assertIn("only the call restart of a GitOps target dispatches it", d.why)
+        help_words = self.decide("gitops:one-org/cluster", "help").why
+        for word in (" restart <deployment>", "namespace monitoring", " cordon <node>", " uncordon <node>"):
+            self.assertIn(word, help_words)
+
     def test_a_listing_and_a_search_take_a_folder_by_the_rules_of_a_read_s_path_and_no_secret_folder(self):
         """list [<folder>] and find <words> [<folder>] (the owner's yes of 25 November 2026) are reads, with the
         rules of a read's path for the folder, and no folder whose every path is secret: Secrets, _config or a folder
@@ -3545,6 +3606,39 @@ class SyncRuns(DoorCase):
         self.assertEqual(len([u for m, u, d in self.calls if u == self.RUN]), 2)
         last = self.door.record.after(0)[-1]
         self.assertEqual((last["action"], last["kind"], last["outcome"]), ("uncordon", "rule", "done"))
+
+    def test_a_restart_dispatches_its_one_workflow_with_the_deployment_alone_and_waits_for_the_run(self):
+        """The whole path of restart <deployment>: the door dispatches exactly door-restart-monitoring.yml with
+        exactly {deployment}, on the default branch, and answers with how its run ended; a failed run is a failed own
+        call whose record names the deployment before the run's address. The bugs: a dispatch of another workflow or
+        with other inputs (a namespace), an answer before the run ends, a repository without the file that reads as
+        done, and a record line whose cut at 300 drops the deployment's name."""
+        url = f"{self.API}/repos/one-org/cluster/actions/workflows/door-restart-monitoring.yml/dispatches"
+        got = self.call(ONE, "gitops:one-org/cluster", "restart", "log-agent")         # no such file: GitHub's 404
+        self.assertEqual((got["ok"], got["kind"]), (False, "own"))
+        self.assertIn("GitHub answered 404 for door-restart-monitoring.yml", got["why"])
+        self.answers[("POST", url)] = (200, {"workflow_run_id": 4242})
+        self.runs = [(200, {"status": "in_progress"}),
+                     (200, {"status": "completed", "conclusion": "success", "html_url": "https://github.com/x/4242"})]
+        self.calls.clear()
+        got = self.sync("restart", "log-agent")
+        self.assertEqual((got["ok"], got["out"]), (True, "door-restart-monitoring.yml of one-org/cluster: run 4242 "
+                                                         "passed (https://github.com/x/4242)"))
+        sent = [(u, d) for m, u, d in self.calls if m == "POST" and "/dispatches" in u]
+        self.assertEqual(sent, [(url, {"ref": "master", "inputs": {"deployment": "log-agent"},
+                                       "return_run_details": True})])
+        self.assertEqual(len([u for m, u, d in self.calls if u == self.RUN]), 2)
+        last = self.door.record.after(0)[-1]
+        self.assertEqual((last["action"], last["kind"], last["outcome"]), ("restart", "own", "done"))
+        self.runs = [(200, {"status": "completed", "conclusion": "failure",
+                            "html_url": "https://github.com/x/" + "4242" * 60})]
+        got = self.sync("restart", "log-agent")
+        self.assertEqual((got["ok"], got["kind"]), (False, "own"))
+        last = self.door.record.after(0)[-1]
+        self.assertEqual((last["action"], last["kind"], last["outcome"]), ("restart", "own", "failed"))
+        self.assertTrue(last["why"].startswith("ops-one's own call, which it answers for: a restart of the deployment "
+                                               "log-agent in the namespace monitoring through "
+                                               "door-restart-monitoring.yml. "), last["why"])
 
     def test_a_log_that_cannot_be_read_leaves_the_failed_call_as_it_was(self):
         """The log lines only help: a log that GitHub does not give, a read that breaks and a log host that does not
