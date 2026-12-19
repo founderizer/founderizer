@@ -9625,10 +9625,7 @@
      "type": "boolean"
     },
     "open_tasks": {
-     "items": {
-      "type": "object"
-     },
-     "type": "array"
+     "type": "integer"
     },
     "partial": {
      "type": "boolean"
@@ -21030,5 +21027,5 @@
    "whole": []
   }
  ],
- "version": "7e7c593b57e84c2d61b23c50937df00f7229f0eb724b3e5154b05962f7d29ff0"
+ "version": "cd040df22f2911b53d998b289dc83118d73920df7c8fa60d9106a11d3e6f4d54"
 }

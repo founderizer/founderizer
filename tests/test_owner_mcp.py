@@ -9405,6 +9405,59 @@ class Parity(unittest.TestCase):
                               "TriggerReasonSlice"}, seen)
         self.assertTrue(stoppable, "no example of an agent carries chat_stop")
 
+    @unittest.skipUnless((HERE / "api" / "owner_schema.py").is_file(), "schema belongs to the source checkout")
+    @needs_the_apps
+    def test_each_example_gives_each_top_level_field_the_type_of_its_model(self):
+        """A strict client (the generated Windows and Swift models) refuses a whole answer for one field of another
+        type, so each top-level field of a 200 that its model declares has the declared type here. A field with a
+        question mark can be null, as both clients read it. `wrong_on_purpose` holds the answers that are no answer
+        of a real hub: the examples of a broken hub, and the stand-in's null for an id that each run makes anew."""
+        from api import owner_schema
+        wrong_on_purpose = {
+            ("stop_chat: a press with no request_id", "Receipt.request_id"),
+            ("grant_access: a secret, a page of the vault with machines that are an object", "Vault.machines"),
+            ("grant_access: a secret, a page of the vault with no list of what the vaults hold", "Vault.held"),
+            ("grant_access: a team read with an element that is no object", "Team.lines")}
+        is_type = {"string": lambda v: isinstance(v, str), "boolean": lambda v: isinstance(v, bool),
+                   "integer": lambda v: type(v) is int, "number": lambda v: type(v) in (int, float),
+                   "object": lambda v: isinstance(v, dict), "array": lambda v: isinstance(v, list),
+                   "null": lambda v: v is None}
+
+        def fits(prop, value):
+            if "$ref" in prop:
+                return isinstance(value, dict)
+            kinds = prop["type"] if isinstance(prop["type"], list) else [prop["type"]]
+            return any(is_type[k](value) for k in kinds) and (
+                not isinstance(value, list) or all(fits(prop["items"], v) for v in value))
+        routes = [(op["method"], re.compile(re.sub(r"\{\w+\}", "[^/]+", op["path"])), op["response"])
+                  for op in owner_schema.catalog()["operations"].values() if not op["binary"]]
+        wrong, checked = {}, set()
+        for c in json.loads(PARITY_FIXTURE.read_text())["cases"]:
+            for req, answer in zip(c["requests"], c["answers"]):
+                if answer["status"] != 200 or "text" not in answer:         # no text: the bytes of a file
+                    continue
+                models = {response for method, path, response in routes
+                          if method == req["method"] and path.fullmatch(req["path"])}
+                if "run_id" in req["query"]:
+                    models = {"TriggerReasonSlice"}
+                try:
+                    body = json.loads(answer["text"])
+                except ValueError:                      # an answer that is not JSON, on purpose
+                    continue
+                if not isinstance(body, dict):          # a list where an object belongs, on purpose
+                    continue
+                for name in models:
+                    model = owner_schema.MODELS[name]
+                    for field in model["properties"].keys() & body.keys():
+                        checked.add(f"{name}.{field}")
+                        if body[field] is None and field not in model["required"]:
+                            continue
+                        if not fits(model["properties"][field], body[field]):
+                            wrong[c["name"], f"{name}.{field}"] = body[field]
+        self.assertEqual({k: v for k, v in wrong.items() if k not in wrong_on_purpose}, {})
+        self.assertEqual(wrong_on_purpose - wrong.keys(), set(), "an exception that no example needs now")
+        self.assertLessEqual({"TeamAgent.open_tasks", "Need.id", "TriggerReasonSlice.text", "Team.lines"}, checked)
+
     def test_the_script_covers_each_tool_that_both_programs_have(self):
         named = {c["tool"] for c in parity_cases()}
         both = {t["name"] for t in owner_mcp.dump_tools()["tools"] if t["kind"] != "absent"}
