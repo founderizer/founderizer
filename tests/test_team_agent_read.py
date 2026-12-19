@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import urllib.request
 import uuid
+from unittest.mock import patch
 
 import hub
 from test_ui_api import OwnerAPI
@@ -279,14 +280,71 @@ class TeamAgent(OwnerAPI):
         self.assertEqual((code, data), (409, {"error": hub.MASK}))
         self.assertEqual(json.loads((self.kit / "team.json").read_text())["agents"]["vps"].get("effort"), None)
 
-    def test_a_tool_reads_no_saved_host_in_its_receipt(self):
-        """The Web box off takes the host list away in the same commit (also_changed), with its saved hosts."""
+    def test_a_tool_reads_no_saved_text_in_its_receipt(self):
+        """A receipt can hold stored text (a stand-in save_vault's result here): a tool reads it after scrub()."""
         self.register(HOST)
-        code, data, _ = self.save("nova", TOOL, can=[])
+        with patch.object(hub, "save_vault", lambda *_: {"changed": [{"before": HOST}]}):
+            for client, word in ((APP, HOST), (TOOL, hub.MASK)):
+                code, data, _ = self.save("nova", client, vault="none")
+                self.assertEqual((code, data["changed"]), (200, [{"before": word}]), client)
+
+    def test_a_tool_clears_no_masked_host_list_beside_its_change(self):
+        """Review round 1 of T-11216: a save whose boxes leave nothing for the host list to limit removes the list in
+        the same commit (also_changed). A tool read the list masked, so it is refused and nothing is written; a save
+        that keeps the list, and the owner's own app, go on as before."""
+        self.register(HOST)
+        for stored, refused in ((["web"], [{"can": ["shell", "web"]}, {"can": ["shell"]}, {"can": []},
+                                           {"can": ["web", "browser"]}, {"can": ["shell", "web"], "title": "Ops"}]),
+                                (["shell", "web"], [{"title": "Ops"}, {"model": None}, {"can": ["shell"]}])):
+            self.changed(nova={"can": stored})        # with the Shell box on, the stored boxes end the list already
+            before = (self.kit / "team.json").read_bytes()
+            for fields in refused:
+                code, data, rid = self.save("nova", TOOL, **fields)
+                self.assertEqual((code, data.get("code"), data.get("names")),
+                                 (409, "masked_settings_protected", {"fields": "web_hosts"}), (stored, fields, data))
+                self.assertNotIn("sha256", data)
+                self.assertNotIn(HOST, json.dumps(data))
+                self.assertIsNone(hub.q1("SELECT 1 FROM ui_controls WHERE request_id=?", (rid,)))
+            self.assertEqual((self.kit / "team.json").read_bytes(), before)
+        self.changed(nova={"can": ["web"]})
+        code, data, _ = self.save("nova", TOOL, title="Ops")       # the list stays: no refusal
+        self.assertEqual((code, data["changed"]), (200, [{"field": "title", "before": "Support", "after": "Ops"}]), data)
+        self.assertNotIn("also_changed", data)
+        code, data, _ = self.save("nova", APP, can=[])
         self.assertEqual(code, 200, data)
-        self.assertEqual(data["changed"], [{"field": "can", "before": ["web"], "after": []}])
-        self.assertEqual(data["also_changed"], [{"field": "web_hosts", "before": [hub.MASK], "after": []}])
-        self.assertNotIn(HOST, json.dumps(data))
+        self.assertEqual(data["also_changed"], [{"field": "web_hosts", "before": [HOST], "after": []}])
+
+    def test_a_tool_s_switch_clears_no_masked_model_effort_or_account(self):
+        """A switch of runtime sets the model, the effort and the account (null where the command names none); a
+        change of account on the same runtime clears the model and the effort. The switch's readiness is stood in."""
+        self.register(SECRET)
+        self.register("zqsecreteffort", salt="ta2")      # an effort is letters only
+        ready = {"missing": [], "busy": None, "rules": []}
+
+        def entry_of(values):
+            team = json.loads(json.dumps(TEAM))
+            team["accounts"] = {"acme-main": {"provider": "openai"}, "acme-other": {"provider": "openai"}}
+            team["agents"]["nova"].update(dict(account="acme-main", can=["shell", "web"]), **values)
+            team["agents"]["nova"].pop("web_hosts")
+            self.commit(team)
+        with patch.object(hub, "runtime_switch", lambda *_a, **_k: ready), \
+                patch.object(hub, "settings_pending", lambda *_: False), patch.object(hub, "switch_busy", lambda *_: None), \
+                patch.object(hub, "request_update", lambda *_: "none"), patch.object(hub, "move_account_check", lambda *_: None):
+            for entry, fields, names in (
+                    ({"model": SECRET}, {"runtime": "claude", "account": None}, "model"),
+                    ({"effort": "zqsecreteffort"}, {"runtime": "claude", "account": "acme-other"}, "effort"),
+                    ({"model": SECRET}, {"runtime": "codex"}, "model"),
+                    ({"effort": "zqsecreteffort"}, {"runtime": "codex", "model": "gpt-5"}, "effort"),
+                    ({"account": SECRET}, {"runtime": "codex"}, "account")):
+                entry_of(entry)
+                before = (self.kit / "team.json").read_bytes()
+                code, data, _ = self.save("nova", TOOL, **fields)
+                self.assertEqual((code, data.get("code"), data.get("names")),
+                                 (409, "masked_settings_protected", {"fields": names}), (entry, fields, data))
+                self.assertEqual((self.kit / "team.json").read_bytes(), before)
+            entry_of({"model": SECRET})
+            code, data, _ = self.save("nova", TOOL, runtime="claude")          # the same runtime: nothing cleared
+            self.assertEqual((code, data["changed"]), (200, []), data)
 
 
 if __name__ == "__main__":

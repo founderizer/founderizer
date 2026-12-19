@@ -2932,12 +2932,23 @@ def masked_settings_guard(agent, body):
     /ui/team, GET /ui/team/lines, the sha256 of a team_changed refusal) the command would go over a value that it
     never saw. So the route runs it before every other check of the command, and the answer names the fields alone: no
     value, and no sha256, which the owner tools would offer as the base of the same command again (owner_mcp
-    wire_command, OwnerHub). An agent that team.json does not hold passes: the command's own 404 answers it."""
+    wire_command, OwnerHub). An agent that team.json does not hold passes: the command's own 404 answers it.
+    A field that the save clears beside those that the command sets counts as set: the host list where the boxes
+    leave it nothing to limit (save_agent_settings, also_changed), the model, effort and account at a switch of runtime,
+    and the model and effort at a change of account on the same runtime (save_runtime)."""
     team, _, _ = team_view(kit_revision(fresh=True))
     a = team["agents"].get(agent)
     if a is None:
         return
     saved = {key: a.get(key) for key in body if key not in ("agent", "base_sha256")}
+    if not {"vault", "runtime", "vault_create", "reviewer"} & set(body) and \
+            web_hosts_refusal(dict(a, can=body["can"]) if "can" in body else a):
+        saved.setdefault(WEB_HOSTS, a.get(WEB_HOSTS))
+    if "runtime" in body:
+        cleared = (("model", "effort", "account") if body["runtime"] != a.get("runtime") else
+                   ("model", "effort") if "account" in body and body["account"] != a.get("account") else ())
+        for key in cleared:
+            saved.setdefault(key, a.get(key))
     shown = scrub(saved)
     masked = [key for key in saved if shown[key] != saved[key]]
     if masked:

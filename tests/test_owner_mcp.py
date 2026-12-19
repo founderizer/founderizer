@@ -5597,6 +5597,32 @@ def parity_state(db):
             "reports": list(range(1, 8))}
 
 
+def parity_page(path, db):
+    """The fields that api/owner_schema.py marks required in the stand-in hub's answer to a read with no facts of its
+    own above, as hub.py gives them: each app decodes these answers as the generated models (the test
+    `test_each_read_example_has_the_required_fields_of_its_model`). {} for a page that no case decodes."""
+    parts = path.strip("/").split("/")[1:]
+    fields = {
+        ("chat-apps", "link"): {"state": None},
+        ("chat-stops",): {"stop": {"state": "requested", "stop_uid": parts[-1]}, "closed_older": [],
+                          "closed_older_count": 0, "closed_older_more": False, "next_after": None},
+        ("commands",): {"request_id": parts[-1], "found": False, "state": "not_found"},
+        ("costs",): {"from": 1762992000, "to": 1763078400, "unit": "list dollars", "agents": []},
+        ("health",): {"ok": True, "time": 1763078400, "hub": {}, "helpers": [], "warnings": []},
+        ("history",): {"more": False, "results": []},
+        ("knowledge",): {"path": "a/b.md", "title": "B", "text": "Words."},
+        ("machines",): {"machines": []},
+        ("mobile", "chat"): {"agent": parts[-1], "items": [], "cursor": None},
+        ("needs",): {"needs": [], "more": False, "next_before": None},
+        ("responsibilities",): {"limits": {}, "responsibilities": []},
+        ("standing",): {"standing": []},
+        ("tasks",): {"tasks": [], "more": False, "next_before": None},
+    }
+    key = ("chat-apps", "link") if parts[0] == "chat-apps" and parts[-1] == "link" else \
+        tuple(parts[:2]) if parts[0] == "mobile" else tuple(parts[:1])
+    return dict({"db": db}, **fields[key]) if key in fields else {}
+
+
 def parity_json(status, value):
     return status, {"Content-Type": "application/json"}, json.dumps(value).encode()
 
@@ -5640,12 +5666,15 @@ def parity_answer(state, req):
         return stale
     parts = path.strip("/").split("/")
     if path == "/ui/team":
-        return parity_json(200, PARITY_TEAM)
+        return parity_json(200, dict(PARITY_TEAM, db=db))
     if path == "/ui/profiles":
-        return parity_json(200, PARITY_PROFILES)
+        return parity_json(200, dict(PARITY_PROFILES, db=db))
     if len(parts) == 3 and parts[1] in ("goals", "responsibilities", "triggers"):
         thing = {"goals": "goal", "responsibilities": "responsibility", "triggers": "trigger"}[parts[1]]
-        return parity_json(200, {thing: {"id": int(parts[2]), "revision": 12}})
+        lists = {"goal": ("spends", "history"), "responsibility": ("cases", "history"),
+                 "trigger": ("upcoming", "runs", "history")}[thing]
+        return parity_json(200, dict({"db": db, thing: {"id": int(parts[2]), "revision": 12}},
+                                     **{name: [] for name in lists}))
     if path == "/ui/attachments/3":
         return 200, {"Content-Type": "text/plain; charset=utf-8", "X-Fleet-SHA256": hashlib.sha256(PARITY_FILE).hexdigest(),
                      "Content-Disposition": 'attachment; filename="notes.txt"'}, PARITY_FILE
@@ -5659,7 +5688,7 @@ def parity_answer(state, req):
         return 200, {"Content-Type": "application/zip", "X-Fleet-DB": db,
                      "X-Fleet-Backup-SHA256": hashlib.sha256(PARITY_COPY).hexdigest(),
                      "Content-Disposition": 'attachment; filename="founderizer-fleet-20261114T000000Z.zip"'}, PARITY_COPY
-    return parity_json(200, {"page": path})
+    return parity_json(200, dict({"page": path}, **parity_page(path, db)))
 
 
 # Release B of the owner MCP (SPEC-V34 3.A1.3, 3.B): the nine reads that take mcp_pack=2 on a hub with
@@ -5788,7 +5817,8 @@ def parity_cases():
                  {k: given.get(k) if k == "db" or (k == "message" and t["name"] == "stop_chat") else parity_sample(k, v)
                   for k, v in sorted(props.items()) if k != "request_id"})
     case("with_revision: no revision", "goal_state", {"id": 3, "action": "pause"},
-         lambda s, r: parity_json(200, {"goal": {"id": 3}}) if r["path"] == "/ui/goals/3" else None)
+         lambda s, r: parity_json(200, {"db": s["db"], "goal": {"id": 3}, "spends": [], "history": []})
+         if r["path"] == "/ui/goals/3" else None)
     case("plain: the agent's own request id", "control_task", {"task": 7, "action": "pause", "request_id": PARITY_RID})
     case("plain: a part that the arguments do not give", "check_machine", {})
     case("plain: a part that is null", "check_machine", {"agent": None})
@@ -5911,17 +5941,19 @@ def parity_cases():
              {"owner": [{"path": "plans/launch.md"}], "internal": [], "total_owner": 1, "total_internal": 0,
               "more": False}),
             ({"page": "resources", "section": "repo_accounts", "after_account": "acme", "limit": 5, "db": "g1"},
-             {"resources": [], "repo_accounts": [{"account": "acme-2"}], "repo_accounts_more": True}),
+             {"sha256": "team-sha-1", "resources": [], "repo_accounts": [{"account": "acme-2"}],
+              "repo_accounts_more": True}),
             ({"page": "machines", "agent": "worker-1", "limit": 1}, {"machines": [{"name": "web-1"}], "more": True,
                                                                     "next_after_name": "web-1"}),
-            ({"page": "servers", "section": "apps", "after_app": "crm", "db": "g1"}, {"servers": [], "apps": []}),
-            ({"page": "events", "id": 5, "after": 3}, {"events": [{"id": 4}]}),
-            ({"page": "events", "id": 5, "tail": True, "limit": 2}, {"events": [{"id": 8}, {"id": 9}],
-                                                                    "more_before": True}),
+            ({"page": "servers", "section": "apps", "after_app": "crm", "db": "g1"},
+             {"time": 1763078400, "servers": [], "apps": []}),
+            ({"page": "events", "id": 5, "after": 3}, {"task": 5, "events": [{"id": 4}]}),
+            ({"page": "events", "id": 5, "tail": True, "limit": 2},
+             {"task": 5, "events": [{"id": 8}, {"id": 9}], "more_before": True}),
             ({"page": "events", "id": 5, "event_id": 7, "payload_sha256": "a" * 64, "char_offset": 0,
               "char_limit": 100, "db": "g1"}, {"event_id": 7, "text": "part", "more": True}),
             ({"page": "owner_chat", "agent": "worker-1", "before_cursor": "c1", "limit": 3},
-             {"items": [{"id": "m-1", "text_truncated": True}], "more_before": False}),
+             {"agent": "worker-1", "items": [{"id": "m-1", "text_truncated": True}], "more_before": False}),
             ({"page": "owner_chat", "agent": "worker-1", "item_id": "m-1", "item_kind": "message",
               "item_sha256": "b" * 64, "char_offset": 10, "db": "g1"}, {"text": "rest", "more": False}),
             ({"page": "owner_chat", "agent": "worker-1", "item_id": 12, "item_kind": "report",
@@ -5938,7 +5970,7 @@ def parity_cases():
     case("Release B: a hub that did not apply mcp_pack", "fleet_read", {"page": "machines"},
          release_b({"machines": [{"name": "web-1"}]}, applied=False))
     case("Release B: a hub that refuses mcp_pack", "fleet_read", {"page": "servers"},
-         release_b({"servers": [], "apps": []}, refuse="mcp_pack"))
+         release_b({"time": 1763078400, "servers": [], "apps": []}, refuse="mcp_pack"))
     case("Release B: a word that the hub did not apply", "fleet_read", {"page": "machines", "agent": "worker-1"},
          release_b({"machines": []}, applied=False))
     case("Release B: the briefing of a hub that went back", "fleet_overview", None,
@@ -5946,7 +5978,7 @@ def parity_cases():
     # An agent's name in another case (SPEC-V34 3.B4.1): the configured agent from the team's lines; send_message
     # refuses a name that no configured agent has, with their names; a read refused for its agent adds the names.
     case("Release B: tasks of an agent in capitals", "fleet_read", {"page": "tasks", "agent": "Worker-1"},
-         release_b({"tasks": []}))
+         release_b({"tasks": [], "more": False}))
     case("Release B: see_costs of an agent in capitals", "see_costs", {"agent": "WORKER-2"})
     case("Release B: send_message to an agent in capitals", "send_message", {"text": "x", "recipient": "Worker-1"})
     case("Release B: send_message to no such agent", "send_message", {"text": "x", "recipient": "worker-9"})
@@ -9262,6 +9294,38 @@ class Parity(unittest.TestCase):
         self.assertEqual(PARITY_FIXTURE.read_text() if PARITY_FIXTURE.exists() else "", made,
                          f"the parity fixture is not what owner_mcp.py does now: remake it with `{PARITY_REMAKE}`, "
                          f"read its diff, and run the Swift tests (OwnerParityTests)")
+
+    @unittest.skipUnless((HERE / "api" / "owner_schema.py").is_file(), "schema belongs to the source checkout")
+    @needs_the_apps
+    def test_each_read_example_has_the_required_fields_of_its_model(self):
+        """The apps decode the hub's answers as the models that api/owner_schema.py generates, and the Windows tests
+        take their examples from this fixture: a 200 of a read without a field that its model marks required fails
+        there. This covers the reads of Releases A and B (the pages, the history, the costs, the row that a revision
+        command reads, and each case named Release B). Three answers have no model of their own: a slice of one event,
+        one chat item or one history record, which is no page of its list."""
+        from api import owner_schema
+        reads = {"fleet_read", "search_history", "see_costs", "stop_chat", "trigger_state", "goal_state", "duty_state"}
+        slices = {"event_id", "item_id", "record_id", "record_index"}
+        gets = [(re.compile(re.sub(r"\{\w+\}", "[^/]+", op["path"])), op["response"])
+                for op in owner_schema.catalog()["operations"].values() if op["method"] == "GET" and not op["binary"]]
+        seen, lacking = set(), []
+        for c in json.loads(PARITY_FIXTURE.read_text())["cases"]:
+            if c["tool"] not in reads and not c["name"].startswith("Release B"):
+                continue
+            for req, answer in zip(c["requests"], c["answers"]):
+                if req["method"] != "GET" or answer["status"] != 200 or slices & set(req["query"]):
+                    continue
+                models = {"Generation"} if "head" in req["query"] else \
+                    {response for path, response in gets if path.fullmatch(req["path"])}
+                self.assertTrue(models, (c["name"], req["path"]))
+                body = json.loads(answer["text"])
+                for name in models:
+                    seen.add(name)
+                    lacking += [f"{c['name']}: {name}.{field}" for field in owner_schema.MODELS[name]["required"]
+                                if field not in body]
+        self.assertEqual(lacking, [])
+        self.assertLessEqual({"Tasks", "Needs", "ChatStop", "Command", "KnowledgeList", "TeamLines", "Trigger", "Goal",
+                              "Events", "OwnerChat", "Resources", "Servers", "Machines", "History"}, seen)
 
     def test_the_script_covers_each_tool_that_both_programs_have(self):
         named = {c["tool"] for c in parity_cases()}
