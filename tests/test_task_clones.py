@@ -1018,6 +1018,149 @@ class TaskClones(unittest.TestCase):
         self.assertEqual(named, [])
         self.assertFalse((self.tmp / "ran").exists(), (self.tmp / "ran").exists() and (self.tmp / "ran").read_text())
 
+    # ---- a session's own copies in its task's folder: <place>/<a>/<b> with no shared clone <a>/<b> (T-12179)
+
+    def scratch_worktree(self, place, rel, base, branch=None):
+        """A worktree that the session adds itself, at <place>/<rel>, from `base` (detached unless `branch`)."""
+        path = Path(place, *rel.split("/"))
+        self.git("worktree", "add", "--quiet", *(["-b", branch] if branch else ["--detach"]), str(path), cwd=base)
+        return path
+
+    def scratch_clone(self, place, rel):
+        """A standalone repository that the session makes itself at <place>/<rel>, with no remote, and one commit."""
+        path = Path(place, *rel.split("/"))
+        self.git("init", "--quiet", str(path))
+        self.commit(path, "reader")
+        return path
+
+    def commit(self, where, text):
+        Path(where, "c.txt").write_text(text + "\n")
+        self.git("add", "c.txt", cwd=where)
+        self.git("commit", "--quiet", "-m", text, cwd=where)
+        return self.git("rev-parse", "HEAD", cwd=where)
+
+    def worktrees(self):
+        return [os.path.realpath(line[len("worktree "):]) for line in
+                self.git("worktree", "list", "--porcelain", cwd=self.shared()).splitlines()
+                if line.startswith("worktree ")]
+
+    def test_a_nested_worktree_of_the_shared_clone_keeps_its_unpushed_commits_and_goes(self):
+        """A session adds worktrees of its own beside its task clone: <place>/wt/1099 (a detached commit), one under
+        the owner's folder beside the real clone (<place>/acme/rebased, a branch of its own) and one with nothing of
+        its own (<place>/trees/base). No shared clone wt/1099 or acme/rebased is there, and the helper took each for a
+        task clone whose shared clone is missing: the whole place stayed for good (8 ended tasks, 8.18 GB on worker-9,
+        T-12178). Each nested worktree's unpushed commits are kept as refs/fleet-kept/<generation>/<window>/copy/<its
+        path> in the shared clone that its git folder is in, and the place goes. Bug: a place that stays for good."""
+        place = self.prepare("T-1")
+        own = self.own(place)
+        detached = self.commit(self.scratch_worktree(place, "wt/1099", own), "detached")
+        branch = self.commit(self.scratch_worktree(place, "acme/rebased", own, branch="rebased"), "rebased")
+        self.scratch_worktree(place, "trees/base", own)
+        self.assertTrue(fleet.drop_place(place, self.said.append), self.said)
+        self.assertFalse(os.path.exists(place))
+        kept = f"refs/fleet-kept/{GEN}/T-1/copy"
+        self.assertEqual(self.git("rev-parse", f"{kept}/wt/1099", cwd=self.shared()), detached)
+        self.assertEqual(self.git("rev-parse", f"{kept}/acme/rebased", cwd=self.shared()), branch)
+        self.assertNotIn(f"{kept}/trees/base", self.git("for-each-ref", "--format=%(refname)", cwd=self.shared()))
+        self.assertEqual(self.worktrees(), [os.path.realpath(self.shared())])      # each folder of theirs is pruned
+        self.assertTrue(any("wt/1099" in s and detached[:12] in s for s in self.said), self.said)
+        self.assertTrue(any("acme/rebased" in s and branch[:12] in s for s in self.said), self.said)
+        self.assertFalse([s for s in self.said if "stays" in s])
+
+    def test_files_that_a_nested_copy_did_not_commit_go_with_the_task_and_are_said(self):
+        """A nested worktree and a nested standalone clone (of the task clone, with a commit of its own) each hold a
+        file that they did not commit. They go with the task, as a task clone's own such files do, and the journal
+        says how many, and the clone's count of commits that no branch of its origin has. Bug: the place stayed."""
+        place = self.prepare("T-1")
+        own = self.own(place)
+        Path(self.scratch_worktree(place, "verify/a", own), "loose.txt").write_text("x\n")
+        clone = Path(place, "verify", "b")
+        self.git("clone", "--quiet", own, str(clone))
+        self.commit(clone, "reader")
+        Path(clone, "loose.txt").write_text("y\n")
+        self.assertTrue(fleet.drop_place(place, self.said.append), self.said)
+        self.assertFalse(os.path.exists(place))
+        self.assertTrue(any("verify/a" in s and "1 file(s) that it did not commit" in s for s in self.said), self.said)
+        self.assertTrue(any("verify/b" in s and "1 commit(s)" in s and "1 file(s) that it did not commit" in s
+                            for s in self.said), self.said)
+
+    def test_a_place_of_only_a_sessions_own_copies_goes_and_on_a_mac_no_git_runs_in_its_clones(self):
+        """Many nested copies in one place, none of them a task clone (T-12168: run0..run5/{seed,kit} and src), and
+        one beside where a task clone would be (acme/t7745-base): standalone repositories, worktrees of the shared
+        clone, and a worktree of one of the standalone ones, whose git folder is in the place. The place goes; each
+        copy is said once; on a Mac no git of the helper's names a standalone copy, whose settings its session wrote
+        (keep_standalone). Bug: the place stayed, and the journal named only its first copy."""
+        self.prepare("T-7")         # the shared clone, and a task clone of another task
+        run = subprocess.run
+        for window, mac in (("T-2", False), ("T-3", True)):
+            place = self.place(window)
+            standalone, kits = [], {}
+            for n in range(6):
+                standalone.append(self.scratch_clone(place, f"run{n}/seed"))
+                kit = self.scratch_worktree(place, f"run{n}/kit", self.shared())
+                kits[f"run{n}/kit"] = self.commit(kit, f"kit {n}")
+            standalone.append(self.scratch_clone(place, "src"))
+            standalone.append(self.scratch_clone(place, "acme/t7745-base"))
+            standalone.append(self.scratch_worktree(place, "run0/wt", standalone[0]))
+            named = []
+
+            def record(args, *rest, **options):
+                if any(str(p) in str(a) for p in standalone for a in args):
+                    named.append(args)
+                return run(args, *rest, **options)
+            with self.subTest(mac=mac), patch.object(fleet, "MAC_BOX", mac), \
+                    patch.object(fleet.subprocess, "run", record):
+                self.said.clear()
+                self.assertTrue(fleet.drop_place(place, self.said.append), self.said)
+                self.assertFalse(os.path.exists(place))
+                for rel, sha in kits.items():
+                    self.assertEqual(self.git("rev-parse", f"refs/fleet-kept/{GEN}/{window}/copy/{rel}",
+                                              cwd=self.shared()), sha)
+                for rel in ("run0/seed", "run5/seed", "acme/t7745-base", "run0/wt", "run3/kit"):
+                    self.assertEqual(len([s for s in self.said if f"own copy {rel}" in s]), 1, (rel, self.said))
+                self.assertFalse([s for s in self.said if "stays" in s])
+                self.assertEqual(named != [], not mac, named)
+        self.assertEqual(self.worktrees(), [os.path.realpath(self.shared()), os.path.realpath(self.own(
+            self.place("T-7")))])
+
+    def test_a_nested_worktree_whose_git_folder_is_missing_or_elsewhere_stays_and_is_said(self):
+        """A nested worktree whose git folder is not there, or is in a repository outside the agent's work (not a
+        shared clone, not in the place): the helper cannot tell what it holds, so the place stays, said once, as
+        before. Bug: a copy whose commits live elsewhere deleted with no word."""
+        other = self.tmp / "other"
+        self.git("init", "--quiet", str(other))
+        self.commit(other, "other")
+        for window, shape in (("T-4", "missing"), ("T-5", "outside")):
+            place = self.place(window)
+            if shape == "missing":
+                copy = Path(place, "wt", "x")
+                copy.mkdir(parents=True)
+                (copy / ".git").write_text(f"gitdir: {self.tmp / 'nowhere' / '.git' / 'worktrees' / 'x'}\n")
+            else:
+                copy = self.scratch_worktree(place, "wt/x", other)
+            with self.subTest(shape=shape):
+                self.said.clear()
+                self.assertFalse(fleet.drop_place(place, self.said.append))
+                self.assertFalse(fleet.drop_place(place, self.said.append))
+                self.assertTrue(copy.is_dir())
+                self.assertEqual(len([s for s in self.said if f"{window}:" in s and "stays" in s]), 1, self.said)
+
+    def test_a_task_clone_that_cannot_keep_its_commits_still_holds_the_place_with_its_copies(self):
+        """The task clone acme/web, whose shared clone is there, but whose folder there names another worktree: its
+        commits cannot be kept, so the place stays with the session's own copies in it, as before. Bug: a fix for the
+        copies that let a task clone with commits go."""
+        place = self.prepare("T-6")
+        own = self.own(place)
+        mine = self.commit(own, "never pushed")
+        copy = self.scratch_clone(place, "verify/a")
+        Path(self.git("rev-parse", "--absolute-git-dir", cwd=own), "gitdir").write_text("/elsewhere/.git\n")
+        self.assertFalse(fleet.drop_place(place, self.said.append))
+        self.assertFalse(fleet.drop_place(place, self.said.append))
+        self.assertTrue(os.path.isdir(own) and copy.is_dir())
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=own), mine)
+        self.assertEqual(len([s for s in self.said if "acme/web stays" in s]), 1, self.said)
+        self.assertFalse([s for s in self.said if "goes with the task" in s])
+
 
 if __name__ == "__main__":
     unittest.main()

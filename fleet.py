@@ -3225,6 +3225,72 @@ def keep_standalone(own, shared, generation, window):
         if mine else [], None
 
 
+def _kept_copy_name(rel):
+    """`copy/<rel>` as a ref name: each part with no character but letters, digits, `_` and `-`, and, when one had
+    another, a hash of the part, so that two copies never share a name."""
+    parts = []
+    for part in rel.split("/"):
+        safe = re.sub(r"[^A-Za-z0-9_-]", "_", part)
+        parts.append(safe if safe == part else f"{safe}-{hashlib.sha256(part.encode('utf-8')).hexdigest()[:8]}")
+    return "copy/" + "/".join(parts)
+
+
+def scratch_copy(own, rel, place, generation, window, is_wt):
+    """(problem, words, entry) of `own` = <place>/<rel>, a copy that the session made itself in its task's folder (a
+    folder <a>/<b> with no shared clone <a>/<b>, from which each task clone comes), when the task ends (drop_place).
+
+    A worktree of a shared clone of this machine, read only by its own folder there (trusted_worktree), as a task's
+    worktree is: the commits of its HEAD that no branch of origin has are kept in that shared clone as
+    refs/fleet-kept/<generation>/<window>/copy/<rel>, and entry has its folder there pruned once the place went. A
+    standalone repository, or a worktree whose git folder is in the place: all that it holds is in the place, and it
+    goes with it, said with its count of commits that no remote of its has and of files that it did not commit; on a
+    Mac no git of the helper's runs in it (keep_standalone), and it is said uncounted. words: what drop_place says as
+    the place goes. problem (it stays, as a task clone whose commits cannot be kept does): a worktree whose git folder
+    is not there, or is in no shared clone of this machine and not in the place."""
+    if is_wt:
+        try:
+            gitdir = os.path.realpath(worktree_gitdir(own))
+        except OSError:
+            return "its git folder cannot be read", None, None
+        if not os.path.isdir(gitdir):
+            return "its git folder is missing", None, None
+    if not is_wt or gitdir.startswith(os.path.realpath(place) + os.sep):
+        counts = "unread"
+        safe = None if MAC_BOX else attempt_safe(["-C", own])
+        if safe:
+            ahead = git_out(["git", *ATTEMPT_QUIET, "-C", own, "rev-list", "--count", "--all", "--not", "--remotes"])
+            dirty = git_out(["git", "--no-optional-locks", *safe[0], "-C", own, "status", *STATUS_ALONE,
+                             "--porcelain"], safe[1])
+            counts = (f"{ahead if ahead is not None else 'unread'} commit(s) that no remote of it has, "
+                      f"{len(dirty.splitlines()) if dirty is not None else 'unread'} file(s) that it did not commit")
+        return None, f"{window}: its own copy {rel} goes with the task ({counts})", None
+    common = os.path.dirname(os.path.dirname(gitdir))
+    repo = "/".join(os.path.dirname(common).split(os.sep)[-2:])
+    shared = next((s for s in (shared_repo_folder(repo, place), os.path.join(WORK, *repo.split("/")))
+                   if os.path.basename(common) == ".git" and os.path.realpath(os.path.join(s, ".git")) == common), None)
+    wt_gitdir = trusted_worktree(own, shared) if shared else None
+    if not wt_gitdir:
+        return ("its worktree names no folder of its shared clone" if shared else "shared clone is missing"), None, None
+    at = ["-C", own, "--git-dir", wt_gitdir, "--work-tree", own]
+    safe = attempt_safe(at)
+    dirty = git_out(["git", "--no-optional-locks", *safe[0], *at, "status", *STATUS_ALONE, "--porcelain"],
+                    safe[1]) if safe else None
+    words = (f"{window}: its own copy {rel}, a worktree of {repo}, goes with the task (" +
+             (f"{len(dirty.splitlines())}" if dirty is not None else "unread") + " file(s) that it did not commit)")
+    ahead = (git_out(["git", *ATTEMPT_QUIET, *at, "rev-list", "HEAD", "--not", "--remotes"]) or "").split()
+    if ahead:
+        name = f"refs/fleet-kept/{generation}/{window}/{_kept_copy_name(rel)}"
+        sha = git_out(["git", *ATTEMPT_QUIET, *at, "rev-parse", "--verify", "--quiet", "HEAD"])
+        with repo_lock(repo, place):
+            problem = git_problem(["git", *ATTEMPT_QUIET, "-C", shared, "update-ref", name, sha], None) if sha else \
+                "commit could not be read"
+        if problem:
+            return f"{len(ahead)} commit(s) that no branch of origin has could not be kept ({problem})", None, None
+        words += (f"; {len(ahead)} commit(s) that no branch of origin has are kept as {name} in its shared clone: "
+                  f"{' '.join(c[:12] for c in ahead[:5])}")
+    return None, words, (repo, shared, True, [], {})
+
+
 def drop_place(place, say):
     """A task's own worktrees/clones once the task has ended: its files that were not committed go with it, each commit
     that no branch of origin holds is kept in the shared clone as refs/fleet-kept/<generation>/<window>/<branch>, the
@@ -3235,17 +3301,32 @@ def drop_place(place, say):
     folder in its shared clone (worktree_shared), on a Mac a standalone clone by no git in it (keep_standalone), passes
     by each clone that a link leads to (no clone of this task's), and deletes the files only by the move of the whole
     place, whose deletion follows no link (until 2 December 2026 a link in the place led a deletion of the helper's to
-    another folder)."""
+    another folder). A folder <a>/<b> of the place with no shared clone <a>/<b> is a copy of the session's own
+    (scratch_copy): it held the place for good until 19 December 2026 (T-12179)."""
     try:
         agent, generation, window = place.split(os.sep)[-3:]
         kept = True
-        entries = []
+        entries, going = [], []
         for dotgit in sorted(glob.glob(os.path.join(place, "*", "*", ".git"))):
             own = os.path.dirname(dotgit)
             repo = "/".join(own.split(os.sep)[-2:])
             if os.path.realpath(own) != place_path(own):
                 continue
             is_wt = os.path.isfile(dotgit)
+            if not any(os.path.isdir(os.path.join(s, ".git")) for s in (shared_repo_folder(repo, place),
+                                                                        os.path.join(WORK, *repo.split("/")))):
+                # no shared clone of this name, from which each task clone comes: a copy of the session's own
+                problem, words, entry = scratch_copy(own, repo, place, generation, window, is_wt)
+                if problem:
+                    kept = False
+                    if place not in PLACES_TOLD:
+                        PLACES_TOLD.add(place)
+                        say(f"{window}: its copy {repo} stays: its commits could not be kept ({problem})")
+                else:
+                    going.append(words)
+                    if entry:
+                        entries.append(entry)
+                continue
             if not is_wt and MAC_BOX:
                 # a standalone clone of before the worktrees, whose settings its session writes in its box: its files
                 # that were not committed go unread, and its shared clone keeps its commits (keep_standalone)
@@ -3328,6 +3409,8 @@ def drop_place(place, say):
                     f"{' '.join(c[:12] for c in ahead[:5])}")
         if not kept:
             return False
+        for words in going:         # said once, as the place goes
+            say(words)
         if os.path.lexists(place):
             trash = helper_work(".trash", agent)
             os.makedirs(trash, exist_ok=True)
