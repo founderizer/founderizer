@@ -52,7 +52,7 @@ CAPABILITY_PACKS = {
                    ("create_task", "cancel_task", "restart_task", "answer", "check_result", "decide_permission",
                     "decide_report", "see_team", "see_capacity", "set_agent_model", "see_goals", "update_goal",
                     "record_spend", "grant_access", "move_agent", "change_team", "add_mcp_server", "door_rollout",
-                    "door_hold", "door_fleet", "door_gitops", "switch_key_site", "read_output")),
+                    "door_hold", "door_fleet", "door_gitops", "switch_key_site", "read_output", "see_vault")),
     "kpis_costs": ("costs and KPIs: what your work cost, KPIs and targets, goals and spends",
                    ("see_history", "set_kpi", "set_target", "see_goals", "update_goal", "record_spend")),
     "repo_narrow": ("the repositories of a session that a person's list narrows: files, reads, searches, changes, "
@@ -1108,6 +1108,11 @@ TOOLS = [
         "agent": {"type": "string", "description": "The agent, by its role or its name; none names nobody"},
         "why": {"type": "string", "description": "What made you decide, in a line: the owner's words, or the duty"}},
        ["request_id", "agent", "why"])),
+    ("manager", "see_vault", t_see_vault,
+     "The central vault's last status that the hub read: time, item count, the owner's decision keys (count, "
+     "fingerprints), door and recovery key fingerprints, pins (machine, time), the owner's devices (os, name). No "
+     "secret's value, title or reference.",
+     S({})),
     ("manager", "switch_key_site", t_switch_key_site,
      "Switch off, or on again, a key's site from the table of well-known services. Off: from their next start, its "
      "readers' sessions hold the key itself, for a program that cannot use the placeholder (another host or header, "

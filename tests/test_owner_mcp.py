@@ -5623,6 +5623,71 @@ def parity_page(path, db):
     return dict({"db": db}, **fields[key]) if key in fields else {}
 
 
+PARITY_REASON = "kpi-1 missing\nkpi-2 missing\n"       # the whole reason of run 4 of wake-up rule 2
+
+
+def parity_one(state, req):
+    """The hub's answers to three reads of one thing (SPEC-V34 3.A3, 3.A4.1 and 3.A4.4), with every key that the real
+    routes give without clean_hidden: an agent that works on a message which the owner can stop (ui_team_agent_read), a
+    Needs-you card (ui_needs_read) and a part of a run's reason (trigger_reason_slice). None for every other request."""
+    query = {k: v[0] for k, v in urllib.parse.parse_qs(req["query"], keep_blank_values=True).items()}
+    db, applied = state["db"], sorted(set(query) - {"db"})
+    if req["method"] != "GET" or query.get("db") != db:
+        return None
+    if req["path"] == "/ui/team/agents/worker-1":
+        busy = {"chats_waiting": 1, "checks": [], "desktop": None, "jobs": [], "open_tasks": []}
+        waits = ["helper_without_runtime_switch", "access_not_equivalent", "settings_pending", "agent_busy"]
+        other = waits[:2] + ["capability_not_supported", "account_required"] + waits[2:]
+        switch = {"busy": busy, "missing": waits, "ready": False, "rules": [], "to": "claude"}
+        targets = {to: dict(switch, to=to, missing=other, blockers=["linux_only"], requires_account=True)
+                   for to in ("grok", "opencode")}
+        return parity_json(200, {
+            "db": db, "revision": "0123456789abcdef0123456789abcdef01234567", "sha256": PARITY_TEAM["sha256"],
+            "agent": "worker-1", "line": {"agent": "worker-1", "role": "worker", "reports_to": "manager"},
+            "settings": {
+                "active": True, "model": "gpt-6.1-sol", "effort": None, "can": ["shell"], "settings_pending": True,
+                "web_hosts": [], "boxes": {"offered": ["shell", "web"], "on": ["shell"], "idle": [],
+                                           "stays_on": ["shell"]},
+                "reported_model": None, "screen": None, "reported_screen_model": None, "title": "Support",
+                "expertise": ["ops"], "account": None,
+                "placement": {"machine": "web-1", "runtime": "codex", "address": "127.0.0.3",
+                              "shared_with": ["worker-2"]},
+                "vault": "none", "auth": {"key": False, "since": None},
+                "vault_grant": {"ready": False, "missing": ["agent_without_key", "helper_without_broker_callers",
+                                                            "no_vault_store"]},
+                "vault_create": False, "vault_create_grant": {"ready": False, "missing": ["no_broker_access"]},
+                "reviewer": False, "runtime_switch": switch,
+                "switch_targets": dict(targets, claude=dict(switch, blockers=[], requires_account=False))},
+            "open_tasks": 0, "partial": True, "masked": False, "chat_stop": PARITY_STOP_MESSAGE})
+    if req["path"] == "/ui/needs/5":
+        empty = ("add_device", "answer", "answered", "answered_by", "ask", "asked_questions", "awaits", "chose", "chosen",
+                 "conversation", "details", "door_auto", "door_call", "door_fleet", "door_host", "door_script",
+                 "door_script_sha256", "door_task", "door_task_id", "github_app", "github_key", "give",
+                 "key_swap_server", "later_until", "next_talk_before", "pictures", "proposal", "question",
+                 "recommended", "replaced_by", "run_command", "run_on", "run_output", "run_status", "secret", "steps",
+                 "steps_chosen", "takeover_task", "task", "team_reason", "team_state", "todo")
+        return parity_json(200, dict(
+            dict.fromkeys(empty), db=db, applied=applied, id=5, card_sha256="d" * 64, title="Choose a plan",
+            why="Two plans fit.", by="manager", kind="work", raised=1763078000.0, since=1763078000.0,
+            options=["Yes", "No"], multi=False, clarify=True, voice=False, team=False, question_ids=[],
+            details_is_door_script=False, door_script_masked=False, omitted_fields=[], versions_count=0,
+            talk=[{"id": 1, "who": "manager", "text": "I am on it.", "ts": 1763078100.0, "hand": None,
+                   "runtime": None}], talk_count=1, talk_more=False))
+    if req["path"] == "/ui/triggers/2" and "run_id" in query:
+        whole = PARITY_REASON
+        if query["reason_sha256"] != hashlib.sha256(whole.encode()).hexdigest():
+            return parity_json(409, {"error": "the run changed", "code": "run_changed"})
+        start = int(query.get("char_offset", 0))
+        text = whole[start:start + int(query.get("char_limit", 8000))]
+        end = start + len(text)
+        return parity_json(200, {
+            "db": db, "trigger_id": 2, "run_id": int(query["run_id"]), "reason_sha256": query["reason_sha256"],
+            "char_offset": start, "chars_returned": len(text), "total_chars": len(whole),
+            "next_char_offset": end if end < len(whole) else None, "more": end < len(whole), "text": text,
+            "applied": applied})
+    return None
+
+
 def parity_json(status, value):
     return status, {"Content-Type": "application/json"}, json.dumps(value).encode()
 
@@ -5897,6 +5962,14 @@ def parity_cases():
                  {"page": "profiles", "agent": "worker-1", "include_text": False},
                  {"page": "responsibilities", "summary": True, "limit": 2, "before": 7, "db": "g1"}):
         case(f"fleet_read: {json.dumps(args, sort_keys=True)}", "fleet_read", args)
+    # Three reads of one thing that the hub answers (parity_one): each app decodes them as TeamAgent, Need and
+    # TriggerReasonSlice.
+    case("Release A: an agent with a message that the owner can stop", "fleet_read",
+         {"page": "team_agent", "agent": "worker-1"}, parity_one)
+    case("Release A: one Needs-you card", "fleet_read", {"page": "need", "id": 5}, parity_one)
+    case("Release A: a part of the reason of a run", "fleet_read",
+         {"page": "trigger", "id": 2, "run_id": 4, "char_offset": 6, "char_limit": 7, "db": "g1",
+          "reason_sha256": hashlib.sha256(PARITY_REASON.encode()).hexdigest()}, parity_one)
     # Release B (SPEC-V34 3.A1.3, 3.A2.3, 3.B): each word is checked before any request (whole numbers up to 2^63-1, words
     # that go one at a time, a slice with its digest and the caller's db alone, a word of a slice only with it, a
     # cursor of its own section, the values that a word takes).
@@ -9302,13 +9375,14 @@ class Parity(unittest.TestCase):
         take their examples from this fixture: a 200 of a read without a field that its model marks required fails
         there. This covers the reads of Releases A and B (the pages, the history, the costs, the row that a revision
         command reads, and each case named Release B). Three answers have no model of their own: a slice of one event,
-        one chat item or one history record, which is no page of its list."""
+        one chat item or one history record, which is no page of its list. A part of a run's reason is the model
+        TriggerReasonSlice, and one example of an agent carries the optional chat_stop."""
         from api import owner_schema
         reads = {"fleet_read", "search_history", "see_costs", "stop_chat", "trigger_state", "goal_state", "duty_state"}
         slices = {"event_id", "item_id", "record_id", "record_index"}
         gets = [(re.compile(re.sub(r"\{\w+\}", "[^/]+", op["path"])), op["response"])
                 for op in owner_schema.catalog()["operations"].values() if op["method"] == "GET" and not op["binary"]]
-        seen, lacking = set(), []
+        seen, lacking, stoppable = set(), [], False
         for c in json.loads(PARITY_FIXTURE.read_text())["cases"]:
             if c["tool"] not in reads and not c["name"].startswith("Release B"):
                 continue
@@ -9316,16 +9390,20 @@ class Parity(unittest.TestCase):
                 if req["method"] != "GET" or answer["status"] != 200 or slices & set(req["query"]):
                     continue
                 models = {"Generation"} if "head" in req["query"] else \
+                    {"TriggerReasonSlice"} if "run_id" in req["query"] else \
                     {response for path, response in gets if path.fullmatch(req["path"])}
                 self.assertTrue(models, (c["name"], req["path"]))
                 body = json.loads(answer["text"])
                 for name in models:
                     seen.add(name)
+                    stoppable |= name == "TeamAgent" and isinstance(body.get("chat_stop"), str)
                     lacking += [f"{c['name']}: {name}.{field}" for field in owner_schema.MODELS[name]["required"]
                                 if field not in body]
         self.assertEqual(lacking, [])
         self.assertLessEqual({"Tasks", "Needs", "ChatStop", "Command", "KnowledgeList", "TeamLines", "Trigger", "Goal",
-                              "Events", "OwnerChat", "Resources", "Servers", "Machines", "History"}, seen)
+                              "Events", "OwnerChat", "Resources", "Servers", "Machines", "History", "TeamAgent", "Need",
+                              "TriggerReasonSlice"}, seen)
+        self.assertTrue(stoppable, "no example of an agent carries chat_stop")
 
     def test_the_script_covers_each_tool_that_both_programs_have(self):
         named = {c["tool"] for c in parity_cases()}

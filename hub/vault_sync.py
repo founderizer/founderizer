@@ -2595,6 +2595,61 @@ def central_listed():
         return isinstance((CENTRAL["status"] or {}).get("clients"), dict)
 
 
+def vault_print(text, key=True):
+    """The fingerprint of one public key of a status answer: the SHA-256 of its bytes in lowercase hex, as the vault
+    names a key (vault.key_hash), or of its text for an age recipient (key False). None for a key that is not there."""
+    if not isinstance(text, str) or not text:
+        return None
+    if key:
+        try:
+            return hashlib.sha256(base64.b64decode(text, validate=True)).hexdigest()
+        except ValueError:
+            return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def vault_time(at):
+    """An epoch time of a status or of CENTRAL as UTC text, or None."""
+    if isinstance(at, bool) or not isinstance(at, (int, float)):
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+
+def t_see_vault(agent, a):
+    """see_vault (the manager; T-12106, for the owner's steps of a recovery of his key with no copy, which the fleet
+    must read before and after): the central vault's last status as the hub read it (CENTRAL), read-only. It gives
+    counts, times, device names and fingerprints of public keys, and never a value, a title or a label, the store's
+    references ("stored", "money", "made", "values", grants, pool) or any bws:// reference: each field is built here
+    from a fixed list, and nothing of the status passes whole. owner_keys is the status's count of the keys that sign
+    the owner's decisions (vault.decision_keys); with a list of the owner's devices, their fingerprints are those of
+    each entry's sign key, and of an iPhone's save key in its place, as decision_keys reads them; with no list, the
+    status names no such key and the answer gives the count alone."""
+    with CENTRAL_LOCK:
+        status, read_at, tried_at, error = CENTRAL["status"], CENTRAL["read_at"], CENTRAL["tried_at"], CENTRAL["error"]
+    if not isinstance(status, dict):
+        return json.dumps({"read": False, "said": "The hub has no reading of the central vault's status yet.",
+                           "tried_at": vault_time(tried_at) if tried_at else None, "error": error})
+    clients = status.get("clients") if isinstance(status.get("clients"), dict) else None
+    entries = [e for e in (clients or {}).get("entries") or [] if isinstance(e, dict)]
+    count, recovery = status.get("owner_keys"), status.get("recovery")
+    pins = status.get("pins") if isinstance(status.get("pins"), dict) else {}
+    return json.dumps({"read": True, "at": vault_time(read_at), "fresh": central_ok(), "error": error,
+            "items": status.get("items") if type(status.get("items")) is int else None,
+            "owner_keys": {"count": count if type(count) is int else None,
+                           "fingerprints": [vault_print(e.get("save") if e.get("os") == "iphone" else e.get("sign"))
+                                            for e in entries] if clients else None},
+            "door_sign_public": vault_print(status.get("door_sign_public")),
+            "pins": {m: vault_time(p.get("at")) for m, p in sorted(pins.items())
+                     if isinstance(m, str) and isinstance(p, dict)},
+            "recovery": {"present": isinstance(recovery, str) and bool(recovery),
+                         "fingerprint": vault_print(recovery, key=False)},
+            "clients": None if clients is None else {
+                "count": len(entries),
+                "entries": [{"device": e.get("device") if isinstance(e.get("device"), str) else None,
+                             "os": e.get("os") if isinstance(e.get("os"), str) else None} for e in entries],
+                "ended": clients.get("ended") if type(clients.get("ended")) is int else None}})
+
+
 def ui_features():
     """The owner features this hub serves now: UI_FEATURES, central_vault only while central_ok(), secret_replace
     only while the central vault also says that it replaces a value (central_replaces), contact_roles only while
@@ -2806,7 +2861,8 @@ def central_down_news(t0, error):
                 kv_set(CENTRAL_DOWN, None)
                 if json.loads(down).get("told"):
                     emit(manager_name(), "say", "[hub] The central vault answers again: the owner can save a new "
-                                                "secret, and the grants reach their servers.", extra={"quiet": True})
+                                                "secret, and the grants reach their servers. see_vault reads its "
+                                                "status.", extra={"quiet": True})
             return
         if kv_get(CENTRAL_SEEN) is None:
             CENTRAL_NEVER["misses"] += 1        # only the error report counts it (error_warnings_now)
