@@ -14,11 +14,20 @@ import unittest
 from unittest.mock import patch
 
 import fleet
+import hub
 from leftovers import scratch_home
+from test_agent_auth import BOX, KEYS, Routes, SOLO, sha
 
 
 def setUpModule():
     scratch_home()
+
+
+def load_tests(loader, _tests, _pattern):
+    suite = unittest.TestSuite()
+    for cls in (HelperLogins, SigninTabOwner, SignupFill, SigninConfirmBrowserTask):
+        suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
+    return suite
 
 
 SECRET_ID = "11111111-1111-4111-8111-111111111111"
@@ -308,6 +317,131 @@ class SignupFill(unittest.TestCase):
         self.assertIn('if r is "filled-password-only" then return r', script)
         self.assertIn("not submitted", result)
         self.assertNotIn(login["password"], result)
+
+
+class SigninConfirmBrowserTask(Routes):
+    """Hub-side confirm checks for signin jobs: Linux checks browser_active(agent); every non-Linux agent (Mac,
+    Windows, or unknown server) checks open/owned task, needs in (browser, screen), window in agents.alive, and fresh
+    alive_ts; all check task attempt match and return db."""
+
+    NOT_HOLDER = "this task does not hold the agent's browser now, so sign_in typed nothing"
+
+    def setUp(self):
+        super().setUp()
+        hub.TEAM["servers"] = {"box": {"kind": "linux"}, "solo": {"kind": "mac"}}
+        for agent, can in (("beta", ["shell", "browser"]), ("solo", ["shell", "browser", "screen"])):
+            hub.TEAM["agents"][agent]["vault"] = "broker"
+            hub.TEAM["agents"][agent]["can"] = list(can)
+            hub.TEAM["agents"][agent]["secrets"] = {REF: "use"}
+            hub.ins("INSERT INTO agent_keys(agent,sha256,created,source) VALUES(?,?,?,'owner')",
+                    (agent, sha(KEYS[agent]), hub.now()))
+
+    def signin_job(self, agent, tid, attempt=1):
+        return hub.ins("INSERT INTO jobs(agent,task,kind,login,target,created,attempt) VALUES(?,?,'signin',?,'',?,?)",
+                       (agent, tid, REF, hub.now(), attempt))
+
+    def set_alive(self, agent, *tids, age=0.0):
+        alive = ",".join(f"T-{tid}" for tid in tids)
+        ts = None if age is None else hub.now() - age
+        hub.q("INSERT OR REPLACE INTO agents(name,last_seen,alive,alive_ts) VALUES(?,?,?,?)",
+              (agent, hub.now(), alive, ts))
+
+    def confirm(self, agent, job, source=BOX):
+        return self.call(f"/helper/vault/{agent}", {"job": job, "kind": "signin"}, source=source, token=KEYS[agent])
+
+    def test_refuses_job_of_task_without_browser(self):
+        active = self.task("beta", needs="browser")
+        plain = self.task("beta", needs="none")
+        second_browser = self.task("beta", needs="browser")
+        self.set_alive("beta", active, plain, second_browser)
+        for tid in (plain, second_browser):
+            with self.subTest(tid=tid):
+                job = self.signin_job("beta", tid)
+                code, data = self.confirm("beta", job)
+                self.assertEqual((code, data.get("error")), (409, self.NOT_HOLDER))
+                self.assertIsNone(hub.q1("SELECT released FROM jobs WHERE id=?", (job,))["released"])
+
+    def test_refuses_with_no_open_browser_task(self):
+        plain = self.task("beta", needs="none")
+        closed = self.task("beta", needs="browser", state="completed")
+        self.set_alive("beta", plain, closed)
+        job = self.signin_job("beta", plain)
+        code, data = self.confirm("beta", job)
+        self.assertEqual((code, data.get("error")), (409, self.NOT_HOLDER))
+        self.assertIsNone(hub.q1("SELECT released FROM jobs WHERE id=?", (job,))["released"])
+
+    def test_confirms_browser_active_task_and_sends_db(self):
+        tid = self.task("beta", needs="browser", attempt=2)
+        self.set_alive("beta", tid)
+        hub.CFG["job_wait"] = 0.05
+        text, error = hub.call_tool("beta", "sign_in", {"login": REF}, ("test-generation", f"T-{tid}", 2))
+        self.assertTrue(error, text)
+        row = hub.q1("SELECT * FROM jobs WHERE agent='beta' AND kind='signin' ORDER BY id DESC LIMIT 1")
+        self.assertEqual(row["attempt"], 2)
+        # Re-open a fresh job row to confirm (the previous timed out after job_wait).
+        job = self.signin_job("beta", tid, attempt=2)
+        code, data = self.confirm("beta", job)
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data["db"], hub.kv_get("db_id"))
+        self.assertEqual(data["task"], f"T-{tid}")
+        # Attempt mismatch refuses on Linux too.
+        stale_attempt = self.signin_job("beta", tid, attempt=1)
+        code, data = self.confirm("beta", stale_attempt)
+        self.assertEqual(code, 409)
+        self.assertIn("attempt", data.get("error", ""))
+
+    def test_mac_second_browser_task_and_screen_task_pass(self):
+        first = self.task("solo", needs="browser")
+        second = self.task("solo", needs="browser")
+        screen = self.task("solo", needs="screen")
+        self.set_alive("solo", first, second, screen)
+        for tid in (first, second, screen):
+            with self.subTest(tid=tid):
+                code, data = self.confirm("solo", self.signin_job("solo", tid), source=SOLO)
+                self.assertEqual(code, 200, data)
+                self.assertEqual(data["db"], hub.kv_get("db_id"))
+                self.assertEqual(data["task"], f"T-{tid}")
+
+    def test_non_linux_refuses_wrong_needs_stale_alive_missing_window_and_wrong_attempt(self):
+        plain = self.task("solo", needs="none")
+        browser = self.task("solo", needs="browser", attempt=2)
+        # needs=none refused even when window is alive and fresh
+        self.set_alive("solo", plain, browser)
+        code, data = self.confirm("solo", self.signin_job("solo", plain), source=SOLO)
+        self.assertEqual((code, data.get("error")), (409, self.NOT_HOLDER))
+        # stale alive_ts refused
+        self.set_alive("solo", browser, age=hub.CFG.get("offline_after", 90) + 1)
+        code, data = self.confirm("solo", self.signin_job("solo", browser, attempt=2), source=SOLO)
+        self.assertEqual((code, data.get("error")), (409, self.NOT_HOLDER))
+        # missing alive_ts refused
+        self.set_alive("solo", browser, age=None)
+        code, data = self.confirm("solo", self.signin_job("solo", browser, attempt=2), source=SOLO)
+        self.assertEqual((code, data.get("error")), (409, self.NOT_HOLDER))
+        # window absent from agents.alive refused
+        self.set_alive("solo", plain)
+        code, data = self.confirm("solo", self.signin_job("solo", browser, attempt=2), source=SOLO)
+        self.assertEqual((code, data.get("error")), (409, self.NOT_HOLDER))
+        # wrong attempt refused even when alive & fresh
+        self.set_alive("solo", browser)
+        code, data = self.confirm("solo", self.signin_job("solo", browser, attempt=1), source=SOLO)
+        self.assertEqual(code, 409)
+        self.assertIn("attempt", data.get("error", ""))
+        # unknown server and Windows server follow the exact same non-Linux rule
+        for kind in (None, "windows"):
+            with self.subTest(server_kind=kind):
+                if kind is None:
+                    hub.TEAM["servers"].pop("solo", None)
+                else:
+                    hub.TEAM["servers"]["solo"] = {"kind": kind}
+                self.set_alive("solo", browser)
+                code, data = self.confirm("solo", self.signin_job("solo", browser, attempt=2), source=SOLO)
+                self.assertEqual(code, 200, data)
+                self.assertEqual(data["db"], hub.kv_get("db_id"))
+                code, data = self.confirm("solo", self.signin_job("solo", plain), source=SOLO)
+                self.assertEqual((code, data.get("error")), (409, self.NOT_HOLDER))
+                self.set_alive("solo", browser, age=hub.CFG.get("offline_after", 90) + 1)
+                code, data = self.confirm("solo", self.signin_job("solo", browser, attempt=2), source=SOLO)
+                self.assertEqual((code, data.get("error")), (409, self.NOT_HOLDER))
 
 
 if __name__ == "__main__":

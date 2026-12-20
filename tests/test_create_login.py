@@ -50,6 +50,9 @@ class CreateLogin(Capacity):
         super().setUp()
         self.report("seo")
         self.shop, self.task, self.blog, self.other = self.parents()      # two task sessions of seo under pma
+        hub.q("UPDATE tasks SET needs='browser' WHERE id IN (?,?)", (self.task, self.other))
+        hub.q("INSERT OR REPLACE INTO agents(name,last_seen,alive,alive_ts) VALUES('seo',?,?,?)",
+              (hub.now(), f"T-{self.task},T-{self.other}", hub.now()))
         # Package 1 of the vault's gates (C3, C8): the hub locks a handover only for a machine whose kept pin of the
         # owner names its vault's key (hub.handover_unpinned). deva's machine has one here, so that these handovers
         # reach the refusals that the tests check. The hub reads the statement, and a broker checks the signature.
@@ -105,8 +108,10 @@ class CreateLogin(Capacity):
         return self.job(changes.get("request_id", RID))
 
     def sign_in_job(self, login=MADE, task=None, kind="signin", target=""):
-        return hub.ins("INSERT INTO jobs(agent,task,kind,login,target,created) VALUES('seo',?,?,?,?,?)",
-                       (task or self.task, kind, login, target, hub.now()))
+        tid = task or self.task
+        attempt = hub.q1("SELECT attempt FROM tasks WHERE id=?", (tid,))["attempt"]
+        return hub.ins("INSERT INTO jobs(agent,task,kind,login,target,created,attempt) VALUES('seo',?,?,?,?,?,?)",
+                       (tid, kind, login, target, hub.now(), attempt))
 
     def opens(self, job, **fields):
         """What the vault asks before it opens a login for a sign-in job. provenance: 1 is today's broker."""
@@ -586,7 +591,9 @@ class CreateLogin(Capacity):
         hub.TEAM["agents"]["seo"]["vault"] = "broker"
         back()
         hub.q("UPDATE tasks SET attempt=2 WHERE id=?", (self.task,))        # a new attempt of the same task
-        ends("this login is no longer in the agent's profile")
+        ends("the attempt that asked for this sign-in has ended")
+        code, data = self.opens(self.sign_in_job(), creation=1)
+        self.assertEqual((code, data["error"]), (409, "this login is no longer in the agent's profile"))
         hub.q("UPDATE tasks SET attempt=1 WHERE id=?", (self.task,))
         back()
         hub.q("UPDATE tasks SET state='completed' WHERE id=?", (self.task,))

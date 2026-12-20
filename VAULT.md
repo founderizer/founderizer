@@ -1356,7 +1356,11 @@ host.
     the sign-in (`Sources/FleetVaultCore/VaultBrowser.swift`). Fleet Vault runs as the macOS user of the Mac's
     agents, and checks the default profile's `SingletonLock` and `DevToolsActivePort` as that user. So a program
     of that user that no macOS sandbox confines can rewrite those files, or quit the owner's Chrome and start a
-    Chrome of its own: a fill then reaches a browser that the program controls.
+    Chrome of its own: a fill then reaches a browser that the program controls. On macOS, Chrome is also shared across
+    tasks of that user and Fleet Vault cannot prove today which session owns a Chrome tab: any session of the same
+    macOS user can reach that agent's Chrome. The one-tab rule guards against mix-ups and is no proof of ownership;
+    isolating two tasks of one agent needs separate OS users. On Linux, the broker's pages record guards against stale
+    task numbers, not forgery, and the hub check is the boundary.
 13. **The owner's Mac while it is unlocked.** The app signs with the owner key with no Touch ID or password prompt
     (`Sources/FleetCore/OwnerKey.swift`). So a person or a program that controls the Mac as the owner can sign
     statements: with the app's own controls, or through the app's link, where the tool `grant_secret` of the

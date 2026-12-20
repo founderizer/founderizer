@@ -373,14 +373,19 @@ class MadeKeys(StoreBroker):
             def __exit__(self, *_):
                 pass
         conf = {k: v for k, v in self.broker.conf.items() if k != "_lock"}
+        run_dir = self.dir / "browser-run"
+        (run_dir / "vps").mkdir(parents=True)
+        with patch.object(vault, "BROWSER_RUN", str(run_dir)):
+            vault.BrowserProxies().pages("fleet-vps", {"task": ["db-1", "T-5"]})
         for ref, typed in ((made, False), (plain, True)):
             done.clear()
             # the caller is vps's own OS user, with its browser's own user (browser_pair) and ports (R05)
-            with patch.object(vault, "browser_pair", lambda uid: ("fleet-vps", 9001)), \
+            with patch.object(vault, "BROWSER_RUN", str(run_dir)), \
+                    patch.object(vault, "browser_pair", lambda uid: ("fleet-vps", 9001)), \
                     patch.object(vault, "browser_ports", lambda user: (9312, 5911)), \
                     patch.object(vault, "signin_port", lambda user, path=None: 9312), \
                     patch.object(vault, "SigninCdp", Browser), patch.object(vault, "protect", lambda *a, **k: None), \
-                    patch.object(vault, "confirm_job", lambda c, job, kind, ref=ref: {"login": ref, "job": job}), \
+                    patch.object(vault, "confirm_job", lambda c, job, kind, ref=ref: {"login": ref, "job": job, "task": "T-5", "db": "db-1"}), \
                     patch.object(vault, "hub", lambda *a, **k: done.append("kept") or (200, {"ok": True, "job": 5})), \
                     patch.object(vault, "signin_page", lambda *a, **k: done.append("typed") or (True, False)):
                 if typed:

@@ -1263,7 +1263,6 @@ SIGNIN_TICK = 1.0           # seconds between two looks at a page that changes w
 SIGNIN_QUIET = 2.0          # seconds with no new top-level page, document request or load before a page's state counts
 SIGNIN_FIRST_LOOK = 3.0     # seconds after a submit before the first look, which wipes the fields: as the Mac's one look
 SIGNIN_TOTAL = 60.0         # seconds for the whole fill in the browser: below the helper's wait for the broker (90)
-SIGNIN_TABS = 3             # the most tabs of the login's origin that a fill tries
 SIGNIN_CLEANUP = 5.0        # seconds that the clean-up of a fill has, also after the whole fill's time ran out
 SIGNIN_OTP = ("input[autocomplete=one-time-code],input[name*=otp i],input[id*=otp i],input[name=code],"
               "input[id=code]")             # VaultBrowser.otpSelector
@@ -1843,21 +1842,36 @@ SIGNIN_DOM = ("const D=Document.prototype,E=Element.prototype,F=HTMLFormElement.
               "['-webkit-text-security','disc'],['transition-property','none'],['animation-name','none']].some("
               "([n,x])=>{const y=C.getPropertyValue.call(k,n);return y!==''&&y!==x});u.call(e,'');if(beaten)"
               "{E.removeAttribute.call(e,'readonly');return false}set(e,v);return true},wipe=e=>{if(fits("
-              "e)){set(e,'');E.removeAttribute.call(e,'readonly')}};")
+              "e)){set(e,'');E.removeAttribute.call(e,'readonly')}},seen=e=>e instanceof HTMLElement&&"
+              "E.checkVisibility.call(e,{checkOpacity:true,checkVisibilityCSS:true})&&"
+              "(r=>{const R=DOMRectReadOnly.prototype;return read(R,'width',r)>=2&&read(R,'height',r)>=2})(E.getBoundingClientRect.call(e))&&"
+              "!E.matches.call(e,':disabled')&&!E.closest.call(e,'[aria-hidden=true i],[inert]'),"
+              "newpw=f=>{const c=$$('input[type=password]');const r=[];for(let i=0;i<c.length;i++){const x=c[i];"
+              "if(form(x)===f&&seen(x)&&/(^|\\s)new-password(\\s|$)/i.test(E.getAttribute.call(x,'autocomplete')||''))"
+              "r.push(x)}return r},fillnew=(np,f,o,w)=>{for("
+              "let i=0;i<np.length;i++){if(!secret(np[i],w)){for(let j=0;j<i;j++)wipe(np[j]);return 'bad-field'}}if((f"
+              "&&away(f))||location.origin!==o){for(let i=0;i<np.length;i++)wipe(np[i]);return 'moved'}T.addEventListene"
+              "r.call(window,'pagehide',()=>{for(let i=0;i<np.length;i++)wipe(np[i])},{once:true});return 'filled-passw"
+              "ord-only'};")
 
 
 def signin_fill(origin, login):
     """VaultBrowser.fillScript: the user name and the password into the form of the page's password field, and its
-    submit, only on the login's origin and only for a form whose answer goes to that origin. The user name goes into
-    the first user field of that form itself (`own`). The origin and the action are read again just before the submit,
-    because the page's own listeners of the input events run between."""
+    submit, only on the login's origin and only for a form whose answer goes to that origin. Where any password field
+    of that form has autocomplete=new-password (sign-up / password creation), fills only those marked fields with
+    secret(), leaves every other field (such as a name field before the password) untouched, registers a pagehide
+    wipe, and never submits ('filled-password-only'). The user name otherwise goes into the first user field of that
+    form itself (`own`). The origin and the action are read again just before the submit, because the page's own
+    listeners of the input events run between."""
     return ("(()=>{" + SIGNIN_DOM + "if(location.origin!==%s)return 'wrong-origin';"
             "const p=$(document,'input[type=password]');const f=p&&form(p);if(!f)return 'no-form';"
-            "if(away(f))return 'wrong-action';const g=post(f),u=own(f,'input[type=email],input[type=text],"
-            "input:not([type])');if(u)set(u,%s);if(!secret(p,%s))return 'bad-field';"
+            "if(away(f))return 'wrong-action';const g=post(f),np=newpw(f);"
+            "if(np.length)return fillnew(np,f,%s,%s);"
+            "const u=own(f,'input[type=email],input[type=text],input:not([type])');"
+            "if(u)set(u,%s);if(!secret(p,%s))return 'bad-field';"
             "if(away(f)||location.origin!==%s){wipe(p);return 'moved';}return send(f,p,g)?'filled':'not-sent';})()"
-            % (json.dumps(origin), json.dumps(login.get("username", "")), json.dumps(login["password"]),
-               json.dumps(origin)))
+            % (json.dumps(origin), json.dumps(origin), json.dumps(login["password"]),
+               json.dumps(login.get("username", "")), json.dumps(login["password"]), json.dumps(origin)))
 
 
 def signin_check(origin):
@@ -2053,17 +2067,18 @@ def signin_scopes(before, after):
 
 def signin_page(cdp, login, code=None, keep=None, step=SIGNIN_STEP, tick=SIGNIN_TICK, quiet=SIGNIN_QUIET,
                 first=SIGNIN_FIRST_LOOK):
-    """**The fill in the agent's own Chrome**, as VaultBrowser.signIn fills in the owner's: in the first of at most
-    SIGNIN_TABS tabs of the login's origin whose page takes the fill (a `not-sent` or a fill with no answer ends the
-    search: no later tab gets the secret), the user name and the password and their submit;
-    then, where the site asks for one and the login has a seed, the authenticator code (`code()` makes it now). Once it
-    typed: a sign-in that is not confirmed, also one that an error ends, empties each password and code field of its
-    page, and `keep` gets the record (signin_record) in each case. A tab whose fill stopped after it may have typed is
-    emptied too. After a fill or a code that answered `not-sent` (a listener of the page can hide a submit that went)
-    or nothing (the fill can still run in the page), the broker watches that tab as after a submit, so that a sign-in
-    that went is taken and its record kept, and types into no other tab; a watch that ends on a code page or on
-    another site, or after a new page came, shows that the form went, and ends as a fill that went. Returns (signed
-    in, with a code)."""
+    """**The fill in the agent's own Chrome**, as VaultBrowser.signIn fills in the owner's: requires exactly one tab of
+    the login's origin (refuses when zero or more than one tab shows that origin before attaching or running any
+    script). On a sign-up / password-creation form (`autocomplete=new-password`), fills only the marked new-password
+    fields without submitting, keeps the origin/cookie record, does not wipe the fields, and returns
+    `('password_only', False)`. Otherwise types the user name and password and submits; then, where the site asks for
+    one and the login has a seed, the authenticator code (`code()` makes it now). Once it typed: a sign-in that is not
+    confirmed, also one that an error ends, empties each password and code field of its page, and `keep` gets the
+    record (signin_record) in each case. A tab whose fill stopped after it may have typed is emptied too. After a fill
+    or a code that answered `not-sent` (a listener of the page can hide a submit that went) or nothing (the fill can
+    still run in the page), the broker watches that tab as after a submit, so that a sign-in that went is taken and its
+    record kept; a watch that ends on a code page or on another site, or after a new page came, shows that the form
+    went, and ends as a fill that went. Returns (signed in or `'password_only'`, with a code)."""
     origin = signin_origin(login["url"])
     before = signin_cookies(cdp)
     tabs = [t for t in cdp.call("Target.getTargets").get("targetInfos") or []
@@ -2071,41 +2086,30 @@ def signin_page(cdp, login, code=None, keep=None, step=SIGNIN_STEP, tick=SIGNIN_
     if not tabs:
         raise Refused(f"no tab of the agent's browser shows {origin}: open the site's sign-in page there first, then "
                       f"ask again")
-    tabs = tabs[:SIGNIN_TABS]
     if len(tabs) > 1:
-        # Chrome's target list is unordered. Try the agent's foreground tab first.
-        for index, tab in enumerate(tabs):
-            check = cdp.call("Target.attachToTarget", {"targetId": tab["targetId"], "flatten": True})["sessionId"]
-            try:
-                cdp.call("Runtime.enable", session=check)
-                visible = signin_run(cdp, check, "Object.getOwnPropertyDescriptor(Document.prototype,'visibilityState').get.call(document)")
-            finally:
-                cdp.call("Target.detachFromTarget", {"sessionId": check})
-            if visible == "visible":
-                tabs.insert(0, tabs.pop(index))
-                break
+        raise Refused(f"more than one tab of the agent's browser shows {origin}: close every extra tab on {origin}, "
+                      f"leaving only the sign-in page, then ask again")
     session = frame = state = said = None
-    seen, with_code, said_all, coded = {origin}, False, set(), ""
+    seen, with_code, coded = {origin}, False, ""
     try:
-        for tab in tabs:
-            session = cdp.call("Target.attachToTarget", {"targetId": tab.get("targetId"), "flatten": True}).get(
-                "sessionId")
-            cdp.call("Runtime.enable", session=session)
-            cdp.call("Page.enable", session=session)
-            cdp.call("Network.enable", session=session)
-            frame = (((cdp.call("Page.getFrameTree", session=session).get("frameTree") or {}).get("frame")) or {}).get(
-                "id")
-            said = signin_run(cdp, session, signin_fill(origin, login))
-            said_all.add(said)
-            if said in ("filled", "not-sent", None):
-                break       # a submit that a page's listener hid, or a fill with no answer, can still send the
-                #             password: the broker watches this tab, and no second tab gets it
+        tab = tabs[0]
+        session = cdp.call("Target.attachToTarget", {"targetId": tab.get("targetId"), "flatten": True}).get(
+            "sessionId")
+        cdp.call("Runtime.enable", session=session)
+        cdp.call("Page.enable", session=session)
+        cdp.call("Network.enable", session=session)
+        frame = (((cdp.call("Page.getFrameTree", session=session).get("frameTree") or {}).get("frame")) or {}).get(
+            "id")
+        said = signin_run(cdp, session, signin_fill(origin, login))
+        if said == "filled-password-only":
+            state = "password_only"
+            return "password_only", False
+        if said not in ("filled", "not-sent", None):
             if said not in ("wrong-origin", "no-form", "wrong-action"):
                 signin_run(cdp, session, SIGNIN_EMPTY)          # it may have typed before it stopped
             cdp.call("Target.detachFromTarget", {"sessionId": session})
             session = None
-        if session is None:
-            if "bad-field" in said_all:
+            if said == "bad-field":
                 raise Refused(f"the sign-in form on {origin} has a password field that the vault types no secret "
                               f"into: the page's style takes back its size or its glyphs, or puts a transition or an "
                               f"animation on it")
@@ -2145,7 +2149,7 @@ def signin_page(cdp, login, code=None, keep=None, step=SIGNIN_STEP, tick=SIGNIN_
         if session is not None:
             if getattr(cdp, "limit", None) is not None:     # the clean-up has its own seconds, also after the limit
                 cdp.limit = max(cdp.limit, time.monotonic() + SIGNIN_CLEANUP)
-            if state != "none":
+            if state not in ("none", "password_only"):
                 signin_run(cdp, session, SIGNIN_EMPTY)
             if keep is not None:
                 try:
@@ -4333,8 +4337,11 @@ class BrowserProxies:
             self.returned_in_op(conf, user, uid, cdp)
         with self.lock:
             saved, resume = self.tab_files(user)
+            active = browser_pages_file(user, create=True)
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(resume)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(active)
             if cdp is not None:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(saved)
@@ -4344,11 +4351,14 @@ class BrowserProxies:
                             and len(t["url"]) <= 8192]
                     keep_file(saved, {"task": task, "urls": urls[:100]}, "browser tabs")
                 cdp.send({"id": cdp.last + 1, "method": "Browser.close"})
-            elif os.path.exists(saved):
-                if valid and request.get("keep") is True and json.loads(read_private(saved, "browser tabs")).get("task") == task:
-                    os.replace(saved, resume)
-                else:
-                    os.unlink(saved)
+            else:
+                if valid:
+                    keep_file(active, {"db": task[0], "task": task[1]}, "browser pages task")
+                if os.path.exists(saved):
+                    if valid and request.get("keep") is True and json.loads(read_private(saved, "browser tabs")).get("task") == task:
+                        os.replace(saved, resume)
+                    else:
+                        os.unlink(saved)
 
     def context(self, cdp, user, conf=None):
         # Chrome gives the default context an opaque ID on some versions. Commands
@@ -4551,6 +4561,61 @@ def signin_keep(conf, job, record):
                       (f": {reason}" if isinstance(reason, str) else ""))
 
 
+SIGNIN_NOT_MINE = ("the agent's browser does not hold this task's pages, so sign_in typed nothing: it fills only a tab "
+                   "of this task's own browser. Open the site's sign-in page in this task's browser, then ask again.")
+
+
+def browser_pages_file(user, create=False):
+    folder = os.path.join(BROWSER_RUN, user.removeprefix("fleet-"), ".session")
+    if create:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+    try:
+        info = os.lstat(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Refused("the browser session directory is unsafe")
+    return os.path.join(folder, "active")
+
+
+def browser_pages_task(user):
+    """The (db, task) pair recorded by browser_pages for `user`, or None when missing or invalid."""
+    path = browser_pages_file(user)
+    if path is None or not os.path.exists(path):
+        return None
+    try:
+        data = json.loads(read_private(path, "browser pages task"))
+    except (Refused, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    db, task = data.get("db"), data.get("task")
+    if not (isinstance(db, str) and 0 < len(db) <= 128 and isinstance(task, str) and 0 < len(task) <= 128):
+        return None
+    return db, task
+
+
+def signin_check_pages(conf, user, confirmed):
+    """Second-layer broker check on Linux: the browser's recorded (db, task) from browser_pages must match the hub's
+    confirmed sign-in job. No db-seen ratchet and no extra state: when the hub's confirm carries db, both db and task
+    must match; when an older hub sends no db, task alone must match with one value-free log line; a missing record, a
+    record without db, or any mismatch refuses with SIGNIN_NOT_MINE."""
+    proxies = conf.get("_browser_proxies")
+    with proxies.lock if proxies is not None else contextlib.nullcontext():
+        recorded = browser_pages_task(user)
+    conf_task = confirmed.get("task")
+    if recorded is None or not isinstance(conf_task, str) or not conf_task:
+        raise Refused(SIGNIN_NOT_MINE)
+    rec_db, rec_task = recorded
+    if "db" in confirmed and confirmed["db"] is not None:
+        if not isinstance(confirmed["db"], str) or confirmed["db"] != rec_db or conf_task != rec_task:
+            raise Refused(SIGNIN_NOT_MINE)
+    else:
+        if conf_task != rec_task:
+            raise Refused(SIGNIN_NOT_MINE)
+        log("hub confirm had no db")
+
+
 def signin(conf, job, uid, ports=None, tables=None):
     """sign_in on a Linux server (plan 04, S5): the job's login, opened inside the broker, filled in the calling
     agent's own Chrome. The caller's OS user names the port (root's ports file), and the connection to that agent's
@@ -4578,6 +4643,7 @@ def signin(conf, job, uid, ports=None, tables=None):
             cdp = SigninCdp(port, browser_uid, tables=tables, limit=time.monotonic() + SIGNIN_TOTAL)
         with cdp:
             confirmed = confirm_job(conf, job, "signin")
+            signin_check_pages(conf, user, confirmed)
             login, label, source = open_login(conf, confirmed["login"], confirmed.get("task"), store)
             if login.get(MADE):         # before the hub keeps an origin and before the browser gets a byte of it
                 raise Refused(MADE_NO_SIGNIN)
@@ -4608,6 +4674,10 @@ def signin(conf, job, uid, ports=None, tables=None):
         raise Refused(f"the sign-in on {origin} could not be confirmed: the page still asks for the login, or it went "
                       f"to another site" + (", after the authenticator code" if with_code else "") +
                       ". The password was never shown to you.")
+    if signed == "password_only":
+        log(f"filled new-password fields for {conf['agent']} on {origin} with {label!r} for job {job} (not submitted)")
+        return {"ok": True, "v": PROTOCOL, "job": job, "origin": origin, "label": label, "authenticator": False,
+                "password_only": True}
     log(f"signed {conf['agent']} in on {origin} with {label!r} for job {job}" + (" and a code" if with_code else ""))
     return {"ok": True, "v": PROTOCOL, "job": job, "origin": origin, "label": label, "authenticator": with_code}
 
@@ -7678,8 +7748,15 @@ def handle(conf, line, uid):
         elif op == "browser_close":
             if uid in SIGNING or takeover_active(conf, user, browser_ports(user)[1]):
                 raise Refused("the browser is in use")
-            with SigninCdp(port, browser_uid) as cdp:
-                conf["_browser_proxies"].pages(user, req, cdp, conf, uid)
+            try:
+                with SigninCdp(port, browser_uid) as cdp:
+                    conf["_browser_proxies"].pages(user, req, cdp, conf, uid)
+            finally:
+                with conf["_browser_proxies"].lock:
+                    active = browser_pages_file(user)
+                    if active is not None:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(active)
         elif op == "browser_clear":
             if uid in SIGNING or takeover_active(conf, user, browser_ports(user)[1]):
                 raise Refused("the browser is in use")

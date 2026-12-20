@@ -55,7 +55,7 @@ def unreadable_at_mode_0(module, path):
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (BrokerFill, CdpDrain, HelperSide, SigninRecords, MacVaultNumber, LocatorBoundary):
+    for cls in (BrokerFill, CdpDrain, HelperSide, SigninRecords, MacVaultNumber, LocatorBoundary, SigninPagesRecord):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -69,6 +69,12 @@ class FakeCdp:
         self.limit, self.browser = None, "B1"
         self.tabs = tabs if tabs is not None else [{"type": "page", "targetId": "T1", "url": ORIGIN + "/login"},
                                                    {"type": "page", "targetId": "T2", "url": "https://other.example/"}]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
 
     def call(self, method, params=None, session=None):
         self.calls.append((method, params or {}, session))
@@ -419,16 +425,15 @@ class BrokerFill(unittest.TestCase):
                 vault.signin_page(cdp, LOGIN_VALUE, None, kept.append, **QUICK)
             self.assertIn("'emptied'", cdp.scripts()[-1][0], answer)
             self.assertEqual(len(kept), 0 if answer == "bad-field" else 1, answer)     # where a submit can have gone
-        # a listener of the page can hide a submit that went: after `not-sent` or no answer the broker watches that
-        # tab, takes a sign-in that went and keeps its record, and no second tab of the origin gets the password;
-        # after `bad-field` (nothing typed but the user name) the next tab is tried
+        # more than one tab on the login's origin: refuse before attaching to any tab or running any script
         two = [{"type": "page", "targetId": "T1", "url": ORIGIN + "/login"},
                {"type": "page", "targetId": "T2", "url": ORIGIN + "/account"}]
-        for answer, fills in (("not-sent", 1), (None, 1), ("bad-field", 2)):
-            cdp = FakeCdp(page(fill=answer, checks=("form",)), [], ([], []), tabs=two)
-            with self.assertRaises(vault.Refused):
-                fill(cdp)
-            self.assertEqual(sum("secret(p," in s for s, _ in cdp.scripts()), fills, answer)
+        cdp = FakeCdp(page(fill="filled", checks=("none",)), [], ([], []), tabs=two)
+        with self.assertRaisesRegex(vault.Refused, "more than one tab"):
+            fill(cdp)
+        self.assertEqual(cdp.scripts(), [])
+        self.assertFalse(any(m == "Target.attachToTarget" for m, _, _ in cdp.calls))
+        # a single tab whose fill answered not-sent or None: watched and never retried on another tab
         signed, _, kept = fill(FakeCdp(page(fill="not-sent"), [], ([], [])))
         self.assertEqual((signed, len(kept)), (True, 1))         # the hidden submit signed in
         for shown in ("otp", "wrong-origin"):       # it went: a code page (a login with no seed) or another site
@@ -452,6 +457,215 @@ class BrokerFill(unittest.TestCase):
                               code=lambda: "135790")[:2], (True, True))
         self.assertEqual(fill(FakeCdp(page(checks=("otp", "none"), code=None), [], ([], [])),
                               code=lambda: "135790")[:2], (True, False))     # a code with no answer that went
+
+    def test_signup_new_password_fills_without_submit_and_leaves_name_empty(self):
+        """A sign-up / password-creation form (autocomplete=new-password) fills only marked new-password fields with
+        secret(), leaves a name field before the password untouched, never submits, wipes on pagehide, and keeps the
+        origin/cookie record without calling SIGNIN_EMPTY."""
+        import shutil
+        if not shutil.which("node"):
+            if os.environ.get("CI"):
+                self.fail("needs Node to run vault.signin_fill in CI")
+            self.skipTest("needs Node to run vault.signin_fill")
+        js = vault.signin_fill(ORIGIN, LOGIN_VALUE)
+
+        def run_js(fields, action=ORIGIN + "/signup", override=None):
+            harness = r"""
+                const specs = %s;
+                const origin = %s;
+                const actionUrl = %s;
+                const override = %s || {};
+                const submissions = [];
+                const listeners = [];
+                const location = { origin, href: origin + '/signup' };
+                class EventTarget {
+                    addEventListener(type, fn, opts) { listeners.push({ target: this, type, fn, opts }); }
+                    removeEventListener(type, fn) {
+                        for (let i = listeners.length - 1; i >= 0; i--)
+                            if (listeners[i].target === this && listeners[i].type === type && listeners[i].fn === fn)
+                                listeners.splice(i, 1);
+                    }
+                    dispatchEvent(ev) { this.events.push(ev.type); return true; }
+                }
+                class Node extends EventTarget { get parentElement() { return null; } }
+                class DOMRectReadOnly {
+                    constructor(w, h) { this._w = w; this._h = h; }
+                    get width() { return this._w; }
+                    get height() { return this._h; }
+                }
+                class Element extends Node {
+                    getAttribute(n) { return Object.prototype.hasOwnProperty.call(this.attrs, n) ? this.attrs[n] : null; }
+                    setAttribute(n, v) { this.attrs[n] = String(v); }
+                    removeAttribute(n) { delete this.attrs[n]; }
+                    hasAttribute(n) { return Object.prototype.hasOwnProperty.call(this.attrs, n); }
+                    checkVisibility(opts) {
+                        const h = this._hidden || '';
+                        if (h === 'display') return false;
+                        if (h === 'opacity' && opts && opts.checkOpacity) return false;
+                        if (h === 'visibility' && opts && opts.checkVisibilityCSS) return false;
+                        return true;
+                    }
+                    getBoundingClientRect() {
+                        const h = this._hidden || '';
+                        return new DOMRectReadOnly(h === 'thin' ? 1 : 100, h === 'flat' ? 1 : 20);
+                    }
+                    closest(sel) {
+                        const h = this._hidden || '';
+                        return (h === 'aria' || h === 'inert') ? this : null;
+                    }
+                    matches(sel) {
+                        if (sel === ':disabled') return (this._hidden || '') === 'disabled';
+                        if (sel === 'input[type=email],input[type=text],input:not([type])')
+                            return this instanceof HTMLInputElement && ['email', 'text', ''].includes(this.type);
+                        return false;
+                    }
+                }
+                class HTMLElement extends Element { get style() { return this._style; } }
+                class CSSStyleDeclaration {
+                    constructor(el) { this.el = el; this.map = {}; }
+                    setProperty(n, v) { this.map[n] = v; }
+                    getPropertyValue(n) {
+                        if (override[this.el.idx] && Object.prototype.hasOwnProperty.call(override[this.el.idx], n))
+                            return override[this.el.idx][n];
+                        const s = { 'transition-property': 'transition', 'animation-name': 'animation' }[n] || n;
+                        return this.map[s] || '';
+                    }
+                }
+                class HTMLFormElement extends HTMLElement {
+                    constructor(id, act) { super(); this.id = id; this._action = act; this._method = 'post'; this.attrs = {}; }
+                    get action() { return this._action; }
+                    get method() { return this._method; }
+                    get noValidate() { return false; }
+                    get elements() { return inputs.filter(x => x._form === this); }
+                    requestSubmit() {
+                        submissions.push(this.id);
+                        const ev = new Event('submit', { bubbles: true });
+                        ev._target = this;
+                        listeners.filter(l => l.target === window && l.type === 'submit').slice().forEach(l => l.fn(ev));
+                    }
+                    submit() { submissions.push(this.id); }
+                }
+                class HTMLInputElement extends HTMLElement {
+                    constructor(spec, idx) {
+                        super(); this.idx = idx; this._type = spec[0]; this._form = forms[spec[3] || 0];
+                        this.attrs = {}; if (spec[1]) this.attrs.autocomplete = spec[1];
+                        this._value = spec[2] || ''; this._hidden = spec[4] || '';
+                        this.events = []; this._style = new CSSStyleDeclaration(this);
+                    }
+                    get form() { return this._form; }
+                    get type() { return this._type; }
+                    get willValidate() { return false; }
+                    get value() { return this._value; }
+                    set value(v) { this._value = String(v); }
+                }
+                class HTMLButtonElement extends HTMLElement {}
+                class HTMLSelectElement extends HTMLElement {}
+                class HTMLTextAreaElement extends HTMLElement {}
+                class HTMLDialogElement extends HTMLElement {}
+                class ValidityState {}
+                class Event {
+                    constructor(t, o) { this.type = t; this.bubbles = !!(o && o.bubbles); this._target = null; this._prevented = false; }
+                    get target() { return this._target; }
+                    get defaultPrevented() { return this._prevented; }
+                    preventDefault() { this._prevented = true; }
+                    stopImmediatePropagation() {}
+                }
+                class Document extends Node {
+                    querySelector(s) { return this.querySelectorAll(s)[0] || null; }
+                    querySelectorAll(s) {
+                        if (s === 'input[type=password]') return inputs.filter(i => i._type === 'password');
+                        if (s === 'button,input') return inputs.slice();
+                        return [];
+                    }
+                }
+                const window = new EventTarget();
+                const document = new Document();
+                const forms = [new HTMLFormElement(0, actionUrl), new HTMLFormElement(1, origin + '/other')];
+                const inputs = specs.map((s, i) => new HTMLInputElement(s, i));
+                function getComputedStyle(el) { return el._style; }
+                const answer = %s;
+                const beforeHide = inputs.map(i => i._value);
+                const events = inputs.map(i => i.events.slice());
+                listeners.filter(l => l.target === window && l.type === 'pagehide').forEach(l => l.fn({ type: 'pagehide' }));
+                const afterHide = inputs.map(i => i._value);
+                console.log(JSON.stringify({ answer, beforeHide, afterHide, submissions, events }));
+            """ % (json.dumps(fields), json.dumps(ORIGIN), json.dumps(action), json.dumps(override or {}), js)
+            proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return json.loads(proc.stdout)
+
+        pw = LOGIN_VALUE["password"]
+        # Name field before password + email + new-password + confirmation: name and email stay empty, both passwords
+        # fill, form never submits, and pagehide wipes both passwords.
+        for name_field in (["text", "name"], ["", "name"], ["text", "given-name"]):
+            with self.subTest(name_field=name_field):
+                res = run_js([name_field, ["email", "email"], ["password", "new-password"],
+                              ["password", "new-password"]])
+                self.assertEqual(res["answer"], "filled-password-only")
+                self.assertEqual(res["beforeHide"], ["", "", pw, pw])
+                self.assertEqual(res["afterHide"], ["", "", "", ""])
+                self.assertEqual(res["submissions"], [])
+                self.assertEqual(res["events"], [[], [], ["input", "change"], ["input", "change"]])
+
+        # Change-password form: current-password stays empty; only new-password fields in that form fill; no submit.
+        chg = run_js([["text", "name", "Pat"], ["password", "current-password"],
+                      ["password", "section-account new-password"], ["password", "new-password"],
+                      ["password", "new-password", "", 1]])
+        self.assertEqual(chg["answer"], "filled-password-only")
+        self.assertEqual(chg["beforeHide"], ["Pat", "", pw, pw, ""])
+        self.assertEqual(chg["submissions"], [])
+
+        # Visible current-password with a hidden new-password submits as a normal sign-in.
+        for how in ("display", "opacity", "visibility", "thin", "flat", "disabled", "aria", "inert"):
+            with self.subTest(hidden=how):
+                norm = run_js([["email", "username"], ["password", "current-password"],
+                               ["password", "new-password", "", 0, how]])
+                self.assertEqual(norm["answer"], "filled")
+                self.assertEqual(norm["submissions"], [0])
+                self.assertEqual(norm["beforeHide"], [LOGIN_VALUE["username"], "", ""])  # wiped after submit
+                self.assertEqual(norm["events"][2], [])
+
+        # Cross-origin sign-up form refuses before typing anything.
+        away = run_js([["text", "name"], ["password", "new-password"]], action="https://evil.example/steal")
+        self.assertEqual(away["answer"], "wrong-action")
+        self.assertEqual(away["beforeHide"], ["", ""])
+        self.assertEqual(away["submissions"], [])
+
+        # CSS-beaten second new-password field wipes the first field and refuses as bad-field.
+        beaten = run_js([["text", "name"], ["password", "new-password"], ["password", "new-password"]],
+                        override={"2": {"field-sizing": "content"}})
+        self.assertEqual(beaten["answer"], "bad-field")
+        self.assertEqual(beaten["beforeHide"], ["", "", ""])
+        self.assertEqual(beaten["submissions"], [])
+
+        # End-to-end vault.signin_page + vault.signin on filled-password-only: keeps record, never wipes, never settles.
+        cdp = FakeCdp(page(fill="filled-password-only"), [], ([], []))
+        kept = []
+        self.assertEqual(vault.signin_page(cdp, LOGIN_VALUE, lambda: "123456", kept.append, **QUICK),
+                         ("password_only", False))
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["origins"], [ORIGIN])
+        self.assertFalse(any("'emptied'" in s for s, _ in cdp.scripts()))
+        self.assertFalse(any("'otp':" in s for s, _ in cdp.scripts()))
+
+        lock = threading.Lock()
+        with tempfile.TemporaryDirectory() as runtime, lock, \
+                patch.object(vault, "BROWSER_RUN", runtime), \
+                patch.object(vault, "LocalStore", lambda conf: None), \
+                patch.object(vault, "browser_pair", lambda uid: ("fleet-beta", 8002)), \
+                patch.object(vault, "signin_port", lambda user, path=None: 9312), \
+                patch.object(vault, "confirm_job", lambda conf, job, kind: {"login": LOGIN, "job": job, "task": "T-9", "db": "db-1"}), \
+                patch.object(vault, "open_login", lambda conf, ref, task, store: (dict(LOGIN_VALUE), "Shop", None)), \
+                patch.object(vault, "protect", lambda *a: None), \
+                patch.object(vault, "hub", lambda conf, m, p, b=None: (200, {"ok": True, "job": b["job"]})), \
+                patch.object(vault, "SigninCdp", lambda *a, **k: FakeCdp(page(fill="filled-password-only"), [], ([], []))):
+            os.mkdir(os.path.join(runtime, "beta"))
+            vault.BrowserProxies().pages("fleet-beta", {"task": ["db-1", "T-9"]})
+            conf = {"agent": "beta", "_lock": lock, "socket": os.path.join(runtime, "vault.sock")}
+            os.mkdir(os.path.join(runtime, "signed"), 0o700)
+            answer = vault.signin(conf, 9, os.getuid())
+        self.assertEqual(answer, {"ok": True, "v": vault.PROTOCOL, "job": 9, "origin": ORIGIN, "label": "Shop",
+                                  "authenticator": False, "password_only": True})
 
     def test_the_whole_fills_limit_ends_the_wait_and_leaves_the_clean_up_its_own_seconds(self):
         """After the limit nothing more is sent and no wait spins; the fields are emptied all the same, because the
@@ -1385,16 +1599,20 @@ class BrokerFill(unittest.TestCase):
             return run
         runtime = tempfile.TemporaryDirectory()
         self.addCleanup(runtime.cleanup)
+        os.mkdir(os.path.join(runtime.name, "beta"))
         conf = {"agent": "beta", "_lock": lock, "socket": os.path.join(runtime.name, "vault.sock")}
         login = dict(LOGIN_VALUE)
+        with patch.object(vault, "BROWSER_RUN", runtime.name):
+            vault.BrowserProxies().pages("fleet-beta", {"task": ["db-1", "T-5"]})
         for signed in (True, False, None):
             said.clear()
             login["totp"] = LOGIN_VALUE["totp"] if signed is not None else "not base32!"
-            with lock, patch.object(vault, "LocalStore", lambda conf: None), \
+            with lock, patch.object(vault, "BROWSER_RUN", runtime.name), \
+                    patch.object(vault, "LocalStore", lambda conf: None), \
                     patch.object(vault, "browser_pair", lambda uid: ("fleet-beta", 8002)), \
-                    patch.object(vault, "signin_port", lambda user, path: 9312), \
+                    patch.object(vault, "signin_port", lambda user, path=None: 9312), \
                     patch.object(vault, "confirm_job", lambda conf, job, kind: said.append(("job", None)) or {
-                        "login": LOGIN, "job": job}), \
+                        "login": LOGIN, "job": job, "task": "T-5", "db": "db-1"}), \
                     patch.object(vault, "open_login", lambda conf, ref, task, store: (dict(login), "Shop", None)), \
                     patch.object(vault, "protect", lambda *a: None), patch.object(vault, "hub", hub_call), \
                     patch.object(vault, "SigninCdp", Stand), patch.object(vault, "signin_page", page_stand(signed)):
@@ -1940,10 +2158,14 @@ class CdpDrain(unittest.TestCase):
                 return res
 
             orig_sp = vault.signin_page
-            with patch.object(vault, "LocalStore", lambda c: None), \
+            os.mkdir(os.path.join(runtime.name, "beta"))
+            with patch.object(vault, "BROWSER_RUN", runtime.name):
+                vault.BrowserProxies().pages("fleet-beta", {"task": ["db-1", "T-5"]})
+            with patch.object(vault, "BROWSER_RUN", runtime.name), \
+                    patch.object(vault, "LocalStore", lambda c: None), \
                     patch.object(vault, "browser_pair", lambda u: ("fleet-beta", 8002)), \
                     patch.object(vault, "signin_port", lambda u, p=None: 9312), \
-                    patch.object(vault, "confirm_job", lambda c, j, k: {"login": LOGIN, "job": j}), \
+                    patch.object(vault, "confirm_job", lambda c, j, k: {"login": LOGIN, "job": j, "task": "T-5", "db": "db-1"}), \
                     patch.object(vault, "open_login", lambda c, r, t, s: (dict(LOGIN_VALUE), "Shop", None)), \
                     patch.object(vault, "protect", lambda *a: None), \
                     patch.object(vault, "browser_records", spy_records), \
@@ -2226,6 +2448,17 @@ class MacVaultNumber(unittest.TestCase):
                              f"The login was sent on {ORIGIN}, and the tab then left that site. Look at the page to see "
                              f"if you are signed in.")
 
+    def test_a_password_only_broker_reply_reports_not_submitted(self):
+        """When the broker fills autocomplete=new-password fields without submitting (password_only: true), fleet.py
+        must report that only the new password fields were filled and the form was not submitted, never 'Signed in'."""
+        answer = {"ok": True, "v": 2, "job": 5, "origin": ORIGIN, "label": "Shop",
+                  "authenticator": False, "password_only": True}
+        with patch.object(fleet, "vault_mode", lambda a: "broker"), patch.object(fleet, "broker_job", lambda agent, job: job), \
+                patch.object(fleet, "broker_job_request", lambda agent, req: answer if req == {"op": "signin", "job": 5}
+                             else {}):
+            self.assertEqual(fleet.do_signin("bws://x", "beta", "T-1", 5),
+                             f"Filled only the new password fields on {ORIGIN}. The form was not submitted.")
+
 
 class LocatorBoundary(unittest.TestCase):
     def test_signed_playwright_accepts_only_the_known_operation_and_its_session_handles(self):
@@ -2304,6 +2537,168 @@ class LocatorBoundary(unittest.TestCase):
             self.assertIsNone(calls.node("page", "main", "field", "replace", [{"value": "unexpected"}]))
             self.assertIsNone(calls.node("page", "main", "field", "option_value", ["password"]))
             self.assertEqual(fixed.call_count, 1)
+
+
+class SigninPagesRecord(unittest.TestCase):
+    """Broker-side second-layer task check on Linux: browser_pages records (db, task), browser_close clears it, and
+    signin() compares after confirm_job and before open_login. No db-seen ratchet and no extra stored state."""
+
+    def setUp(self):
+        self.runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(self.runtime.cleanup)
+        self.browser_run = Path(self.runtime.name) / "run"
+        (self.browser_run / "beta").mkdir(parents=True)
+        (Path(self.runtime.name) / "signed").mkdir(mode=0o700)
+        self.proxies = vault.BrowserProxies()
+        self.lock = threading.Lock()
+        self.conf = {"agent": "beta", "_lock": self.lock, "_browser_proxies": self.proxies,
+                     "socket": os.path.join(self.runtime.name, "vault.sock")}
+
+    def run_signin(self, confirmed):
+        opened, posted, filled, logged = [], [], [], []
+        def hub_call(conf, method, path, body=None):
+            posted.append((method, path, body))
+            return 200, {"ok": True, "job": body["job"]}
+        def do_open(conf, ref, task, store):
+            opened.append((ref, task))
+            return dict(LOGIN_VALUE), "Shop", None
+        def do_fill(cdp, login, code, keep):
+            filled.append(login["url"])
+            keep({"origins": [ORIGIN], "cookies": [], "scopes": []})
+            return True, False
+        with self.lock, patch.object(vault, "BROWSER_RUN", str(self.browser_run)), \
+                patch.object(vault, "LocalStore", lambda conf: None), \
+                patch.object(vault, "browser_pair", lambda uid: ("fleet-beta", 8002)), \
+                patch.object(vault, "signin_port", lambda user, path=None: 9312), \
+                patch.object(vault, "browser_ports", lambda user: (9312, 5912)), \
+                patch.object(vault, "takeover_active", lambda *a, **k: False), \
+                patch.object(vault, "confirm_job", lambda conf, job, kind: dict(confirmed, login=LOGIN, job=job)), \
+                patch.object(vault, "open_login", do_open), \
+                patch.object(vault, "protect", lambda *a: None), \
+                patch.object(vault, "hub", hub_call), \
+                patch.object(vault, "log", logged.append), \
+                patch.object(vault, "SigninCdp", lambda *a, **k: FakeCdp(lambda _: "none")), \
+                patch.object(vault, "signin_page", do_fill):
+            try:
+                ans = vault.signin(self.conf, 7, os.getuid())
+                return ans, None, opened, posted, filled, logged
+            except vault.Refused as e:
+                return None, str(e), opened, posted, filled, logged
+
+    def record(self, task_pair, keep=False):
+        with patch.object(vault, "BROWSER_RUN", str(self.browser_run)):
+            self.proxies.pages("fleet-beta", {"keep": keep, "task": task_pair})
+
+    def close_browser(self):
+        class CloseCdp:
+            last = 1
+            def call(self, method, params=None):
+                return {"targetInfos": []}
+            def send(self, msg):
+                pass
+        with patch.object(vault, "BROWSER_RUN", str(self.browser_run)):
+            self.proxies.pages("fleet-beta", {"task": ["db-1", "T-1"]}, cdp=CloseCdp())
+
+    def test_refuses_without_record(self):
+        ans, err, opened, posted, filled, _ = self.run_signin({"db": "db-1", "task": "T-1"})
+        self.assertIsNone(ans)
+        self.assertEqual(err, fleet.SIGNIN_NOT_MINE)
+        self.assertEqual((opened, posted, filled), ([], [], []))
+
+    def test_refuses_record_without_db(self):
+        for bad in ([None, "T-1"], ["", "T-1"], ["T-1"], None):
+            with self.subTest(bad=bad):
+                self.record(["db-1", "T-1"])
+                self.record(bad)
+                ans, err, opened, posted, filled, _ = self.run_signin({"db": "db-1", "task": "T-1"})
+                self.assertIsNone(ans)
+                self.assertEqual(err, fleet.SIGNIN_NOT_MINE)
+                self.assertEqual((opened, posted, filled), ([], [], []))
+        # On-disk active record missing db also refuses.
+        self.record(["db-1", "T-1"])
+        active = self.browser_run / "beta" / ".session" / "active"
+        active.write_text(json.dumps({"task": "T-1"}))
+        active.chmod(0o600)
+        ans, err, opened, posted, filled, _ = self.run_signin({"db": "db-1", "task": "T-1"})
+        self.assertIsNone(ans)
+        self.assertEqual(err, fleet.SIGNIN_NOT_MINE)
+        self.assertEqual((opened, posted, filled), ([], [], []))
+
+    def test_refuses_other_task(self):
+        self.record(["db-1", "T-1"])
+        ans, err, opened, posted, filled, _ = self.run_signin({"db": "db-1", "task": "T-2"})
+        self.assertIsNone(ans)
+        self.assertEqual(err, fleet.SIGNIN_NOT_MINE)
+        self.assertEqual((opened, posted, filled), ([], [], []))
+
+    def test_refuses_other_db(self):
+        self.record(["db-1", "T-1"])
+        for bad_db in ("db-2", ""):
+            with self.subTest(bad_db=bad_db):
+                ans, err, opened, posted, filled, _ = self.run_signin({"db": bad_db, "task": "T-1"})
+                self.assertIsNone(ans)
+                self.assertEqual(err, fleet.SIGNIN_NOT_MINE)
+                self.assertEqual((opened, posted, filled), ([], [], []))
+
+    def test_refuses_after_browser_close(self):
+        self.record(["db-1", "T-1"])
+        self.close_browser()
+        ans, err, opened, posted, filled, _ = self.run_signin({"db": "db-1", "task": "T-1"})
+        self.assertIsNone(ans)
+        self.assertEqual(err, fleet.SIGNIN_NOT_MINE)
+        self.assertEqual((opened, posted, filled), ([], [], []))
+
+    def test_browser_close_clears_record_even_when_chrome_does_not_answer(self):
+        self.record(["db-1", "T-1"])
+        active = self.browser_run / "beta" / ".session" / "active"
+        self.assertTrue(active.exists())
+        with patch.object(vault, "BROWSER_RUN", str(self.browser_run)), \
+                patch.object(vault, "browser_pair", lambda uid: ("fleet-beta", 8002)), \
+                patch.object(vault, "signin_port", lambda user, path=None: 9312), \
+                patch.object(vault, "browser_ports", lambda user: (9312, 5912)), \
+                patch.object(vault, "takeover_active", lambda *a, **k: False), \
+                patch.object(vault, "SigninCdp", side_effect=vault.Refused("Chrome did not answer")):
+            with self.assertRaisesRegex(vault.Refused, "Chrome did not answer"):
+                vault.handle(dict(self.conf, worker_uid=os.getuid()),
+                             json.dumps({"v": vault.PROTOCOL, "op": "browser_close"}), os.getuid())
+        self.assertFalse(active.exists())
+        ans, err, opened, posted, filled, _ = self.run_signin({"db": "db-1", "task": "T-1"})
+        self.assertIsNone(ans)
+        self.assertEqual(err, fleet.SIGNIN_NOT_MINE)
+        self.assertEqual((opened, posted, filled), ([], [], []))
+
+    def test_an_answer_without_db_compares_the_task_alone(self):
+        self.record(["db-1", "T-1"])
+        # Seeing a confirm with db first must NOT ratchet against an older hub confirm later.
+        ans0, err0, _, _, _, logged0 = self.run_signin({"db": "db-1", "task": "T-1"})
+        self.assertIsNone(err0)
+        self.assertTrue(ans0["ok"])
+        self.assertNotIn("hub confirm had no db", logged0)
+        # Same task without db -> allowed with exact value-free log line.
+        ans, err, opened, posted, filled, logged = self.run_signin({"task": "T-1"})
+        self.assertIsNone(err)
+        self.assertTrue(ans["ok"])
+        self.assertEqual(len(filled), 1)
+        self.assertIn("hub confirm had no db", logged)
+        for line in logged:
+            if "hub confirm had no db" in line:
+                self.assertEqual(line, "hub confirm had no db")
+        # Different task without db -> refused, no signed POST, no fill, no log line.
+        ans2, err2, opened2, posted2, filled2, logged2 = self.run_signin({"task": "T-2"})
+        self.assertIsNone(ans2)
+        self.assertEqual(err2, fleet.SIGNIN_NOT_MINE)
+        self.assertEqual((opened2, posted2, filled2), ([], [], []))
+        self.assertNotIn("hub confirm had no db", logged2)
+
+    def test_fills_matching_task(self):
+        self.record(["db-1", "T-1"])
+        ans, err, opened, posted, filled, logged = self.run_signin({"db": "db-1", "task": "T-1"})
+        self.assertIsNone(err)
+        self.assertEqual(ans["ok"], True)
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(len(filled), 1)
+        self.assertTrue(any(p.endswith("/signed") for _, p, _ in posted))
+        self.assertNotIn("hub confirm had no db", logged)
 
 
 if __name__ == "__main__":

@@ -2577,6 +2577,19 @@ class HelperRoutes:
                 return self.json(409, {"error": "the task of this job is paused or stopped"})
             if kind == "request" and t["attempt"] != row["attempt"]:
                 return self.json(409, {"error": "the attempt that asked for this request has ended"})
+            if kind == "signin":
+                if t["attempt"] != row["attempt"]:
+                    return self.json(409, {"error": "the attempt that asked for this sign-in has ended"})
+                not_holder = "this task does not hold the agent's browser now, so sign_in typed nothing"
+                if linux_agent(agent):
+                    if browser_active(agent) != t["id"]:
+                        return self.json(409, {"error": not_holder})
+                else:
+                    ag = q1("SELECT alive, alive_ts FROM agents WHERE name=?", (agent,))
+                    if (t["needs"] not in ("browser", "screen") or not listed(ag) or
+                            now() - ag["alive_ts"] > CFG.get("offline_after", 90) or
+                            tref(t["id"]) not in (ag["alive"] or "").split(",")):
+                        return self.json(409, {"error": not_holder})
             refused = login_refusal(agent, t, row["login"] or "", "signin" if kind == "request" else row["kind"],
                                     row["target"] or "", confirm=True)       # a request uses a login as a sign-in does
             if refused:
@@ -2603,6 +2616,8 @@ class HelperRoutes:
             answer = {"ok": True, "job": job, "task": tref(row["task"]), "kind": kind, "login": row["login"],
                       "source": source,
                       "fingerprint_salts": {k: fingerprint_salt(fingerprint_label(row["login"], k)) for k in ("password", "totp")}}
+            if kind == "signin":
+                answer["db"] = kv_get("db_id")
             if kind == "handover":
                 target = row["target"] or ""
                 if agents().get(target, {}).get("vault") != "broker" or not handover_key(target):

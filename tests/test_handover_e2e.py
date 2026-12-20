@@ -115,6 +115,9 @@ class Handover(VaultBroker):
             # holds that task's pages
             helper.poll_db = "db-e2e"
             pages = ("db-e2e", jobs[0]["task"], "chrome-e2e", "1:2")
+            if jobs[0]["kind"] == "signin":
+                hub.q("INSERT OR REPLACE INTO agents(name,last_seen,alive,alive_ts) VALUES(?,?,?,?)",
+                      (agent, hub.now(), jobs[0]["task"], hub.now()))
             with patch.object(fleet, "vault_socket", return_value=self.sockets[agent]), \
                     patch.object(fleet, "browser_pages_read", return_value=pages), \
                     patch.object(fleet, "screen_key_mark", return_value="1:2"):
@@ -158,7 +161,8 @@ class Handover(VaultBroker):
         self.assertEqual(self.made(copy["ciphertext"], "studio"), {"v": 1, "job": made["id"], "source": REF})
         self.deliver("vps", sender, f"{name} is for studio.")
         # The receiver uses the copy in its own subtask of that session, after the sender's task ended.
-        use = self.session("studio", self.create("worker4", "studio", pm, title="Sign in", details=f"Use {name}."))
+        use = self.session("studio", self.create("worker4", "studio", pm, title="Sign in", details=f"Use {name}.",
+                                                 needs="browser"))
         self.assertEqual([tuple(r) for r in hub.q("SELECT parent, requester FROM tasks WHERE id IN (?,?)", (sender, use))],
                          [(pm, "worker4")] * 2)
         self.assertEqual(self.count("jobs"), 1)
@@ -172,7 +176,8 @@ class Handover(VaultBroker):
         self.tick()
         gone = hub.q1("SELECT ciphertext IS NULL AS empty, expired FROM sealed WHERE id=?", (copy["id"],))
         self.assertEqual((gone["empty"], bool(gone["expired"])), (1, True))
-        again = self.session("studio", self.create("worker4", "studio", pm, title="Sign in again", details=f"Use {name}."))
+        again = self.session("studio", self.create("worker4", "studio", pm, title="Sign in again", details=f"Use {name}.",
+                                                   needs="browser"))
         text, error = self.with_machine("studio", "sign_in", {"login": name}, again)
         self.assertTrue(error, text)
         self.assertIn("has expired: a handover lasts for one task only", text)

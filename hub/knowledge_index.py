@@ -1712,8 +1712,8 @@ def helper_job(agent, tid, kind, login, target=""):
         refused = login_refusal(agent, t, login, kind, target)       # the grant now, in every vault mode
         if refused:
             raise ToolError(refused[0].upper() + refused[1:])
-        jid = ins("INSERT INTO jobs(agent,task,kind,login,target,created) VALUES(?,?,?,?,?,?)",
-                  (agent, tid, kind, login, target, now()))
+        jid = ins("INSERT INTO jobs(agent,task,kind,login,target,created,attempt) VALUES(?,?,?,?,?,?,?)",
+                  (agent, tid, kind, login, target, now(), t["attempt"]))
     activity(tid, "sign_in" if kind == "signin" else "hand_over")
     emit(agent, kind, f"{kind} with {login}", task=tid, extra={"job": jid, "login": login, "to": target})
     runs = JOB_RUNS in helper_features(agent)
