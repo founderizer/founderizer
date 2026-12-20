@@ -1735,6 +1735,36 @@ class UiTeamRoutes:
             return self.signed_statement(data, ("grant", "ungrant", "pool", "unpool", "default_pool", "model_grant"))
         return self.ui_command("vault/grant", read, self.signed_receipt, outside=central_statement)
 
+    def ui_vault_launch(self):
+        """POST /ui/vault/launch {"db", "statement", "signature"} (Founderizer Cloud, C-M6): the owner's signed launch
+        statement (vault.py STATEMENTS "launch": up to 32 new servers that may pin their vault key once within its
+        hour) and its signature, as they came, to the central vault's op launch (central_statement), outside LOCK. The
+        same statement again is the vault's "same", so a retry needs no request id. The hub keeps which servers the
+        statement names and until when (launch_kept), and asks launch_pin for each of them when it first reports its
+        vault key (cloud_launch_pin_later), also while the owner's Mac is closed."""
+        if not self.ui_allowed():
+            return
+        data = self.cloud_form(("db", "statement", "signature"))
+        if data is None:
+            return
+        if data.get("db") != kv_get("db_id"):
+            return self.json(409, refusal_words.answer("hub_changed"))
+        try:
+            body = self.signed_statement(data, ("launch",))
+            answer = central_statement(body)
+        except ValueError as e:
+            return self.json(400, refusal_body(e))
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
+        central_due()
+        with LOCK:
+            launch_kept(answer)
+            cloud_launch_pins_due(answer.get("machines") or [])     # C2b-S1: a server that reported its key before
+        log("owner", f"the central vault took a launch statement for {len(answer.get('machines') or [])} servers "
+                     f"({answer.get('saved')})")
+        return self.json(200, {k: answer[k] for k in ("kind", "launch", "machines", "expires", "saved") if k in answer},
+                         {"Cache-Control": "no-store"})
+
     def ui_vault_recovery(self):
         """POST /ui/vault/recovery (owner feature central_vault): the owner's signed statement of the recovery key that
         the central vault seals its backup to, with its signature, as they came (central_statement)."""

@@ -213,6 +213,104 @@ class Helper(unittest.TestCase):
         self.assertIn(str(self.kept / f"claude-{version}"), windows[0][1])
         self.assertEqual((credential.call_count, mint.call_count, browser.call_count), (1, 1, 1))
 
+    def test_a_minted_token_s_file_reaches_the_tool_proxy_of_each_start(self):
+        """A task start mints for its window (mint_tokens window=, which writes fleet.mint_path), and both Claude's
+        open and closed starts name that file to the server's tool proxy (--bearer-file, before its mode), so a session
+        reads each token that the helper renews (Helper.renew_mints). A minted token with no such file (a helper that
+        wrote none) keeps the start's form."""
+        helper, windows = fleet.Helper("desk", DESK), []
+        event = {"id": 8, "kind": "task", "task": "T-9", "text": "Your task is T-9.",
+                 "extra": {"generation": "g1", "attempt": 1, "opening": "read", "rules": [], "needs": "none",
+                           "shell_off": {"runtime": "claude", "built_ins": ["WebSearch"], "servers": ["crm"],
+                                         "version": lifecycle.runtime_fact("claude", "closed_versions")[0]}}}
+        mint = unittest.mock.Mock(return_value={})
+        with patch.object(fleet, "http", lambda *a, **k: (200, {})), \
+                patch.object(fleet, "session_credential", return_value=TOKEN), \
+                patch.object(fleet, "session_env", return_value={}), patch.object(fleet, "mint_tokens", mint), \
+                patch.object(fleet, "start_window", lambda session, name, command, options=None:
+                             windows.append(name)), \
+                patch.object(fleet, "tmux", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                patch.object(helper, "look_sure", return_value=[]), patch.object(helper, "sync_checkout"), \
+                patch.object(helper, "runs", return_value={}):
+            helper.handle_events([event])
+        self.assertEqual((windows, mint.call_args.args[1], mint.call_args.kwargs.get("window")), (["T-9"], "T-9", "T-9"))
+        token = "tok_case_3.secret-token"
+        fleet.write_mint(fleet.mint_path("desk", "T-5", "crm"), {"token": token, "task": "T-5", "attempt": 1,
+                                                                 "asks": fleet.time.time() + 600})
+        for conf, closed in ((DESK, {"servers": ["crm"]}), (dict(DESK, can=["shell", "web"]), None)):
+            with self.subTest(closed=closed is not None):
+                command = self.build(conf, env={"FLEET_TOOLS": "crm"}, minted={"crm": token}, closed=closed)
+                words = shlex.split(command)
+                args = json.loads(Path(words[words.index("--mcp-config") + 1]).read_text())["mcpServers"]["crm"]["args"]
+                self.assertEqual(args[args.index("--bearer-file"):args.index("--bearer-file") + 3],
+                                 ["--bearer-file", fleet.mint_path("desk", "T-5", "crm"), "mcp-http"])
+                self.assertNotIn(token, command)
+                other = self.build(conf, env={"FLEET_TOOLS": "crm"}, minted={"crm": "tok_case_4.other-token"},
+                                   closed=closed)
+                words = shlex.split(other)
+                self.assertNotIn("--bearer-file", json.loads(Path(words[words.index("--mcp-config") + 1]).read_text())[
+                    "mcpServers"]["crm"]["args"])
+
+    def test_a_start_with_the_helper_s_socket_names_it_to_the_tool_proxy_for_its_asks(self):
+        """A start that has the helper's socket (FLEET_HELPER_SOCK and its token) names it to the tool proxy of each
+        mint server whose token file it wrote (fleet.mint_ask), with its task, generation and attempt, and the socket
+        token by its variable only: the proxy asks the helper for a new token after an HTTP 401, which a Mac box lets
+        it do (the socket) where it lets it write no file in SESSIONS. A start with no socket names none, and its
+        proxy gets the 401 at once and the next token at the helper's own time."""
+        token, ipc = "tok_case_3.secret-token", "ipc-token-of-the-window"
+        fleet.write_mint(fleet.mint_path("desk", "T-5", "crm"), {"token": token, "task": "T-5", "attempt": 1,
+                                                                 "asks": fleet.time.time() + 600})
+        sock = str(self.sessions.parent / "h-desk.sock")
+        conf = dict(DESK, can=["shell", "web"])
+        command = self.build(conf, env={"FLEET_TOOLS": "crm", "FLEET_HELPER_SOCK": sock, "FLEET_HELPER_TOKEN": ipc},
+                             minted={"crm": token})
+        words = shlex.split(command)
+        server = json.loads(Path(words[words.index("--mcp-config") + 1]).read_text())["mcpServers"]["crm"]
+        args = server["args"]
+        self.assertEqual(args[args.index("--bearer-file"):args.index("mcp-http")],
+                         ["--bearer-file", fleet.mint_path("desk", "T-5", "crm"), "--renew-socket", sock,
+                          "--renew-for", "T-5", "g1", "1"])
+        self.assertEqual(server["env"].get("FLEET_HELPER_TOKEN"), ipc)      # in the private MCP file only
+        self.assertNotIn(ipc, " ".join(args))
+        self.assertNotIn(token, command)
+        for env in ({"FLEET_TOOLS": "crm"}, {"FLEET_TOOLS": "crm", "FLEET_HELPER_SOCK": sock}):
+            with self.subTest(env=env):
+                words = shlex.split(self.build(conf, env=env, minted={"crm": token}))
+                server = json.loads(Path(words[words.index("--mcp-config") + 1]).read_text())["mcpServers"]["crm"]
+                self.assertIn("--bearer-file", server["args"])
+                self.assertNotIn("--renew-socket", server["args"])
+                self.assertNotIn("FLEET_HELPER_TOKEN", server["env"])
+
+    def test_a_helper_that_is_no_worker_renews_the_tokens_that_its_starts_mint(self):
+        """Every start that mints writes a token file and names it to its tool proxy, on any helper: so each helper
+        that mints runs the renewal's thread (Helper.keep_mints_running), not only a worker's or a lead's, and one
+        thread only. Bug: the thread started only where h.worker was true, so a 401 on another helper waited 90
+        seconds for nobody and the token was never renewed."""
+        helper = fleet.Helper("desk", dict(DESK, role="manager"))
+        self.assertFalse(helper.worker)
+        for minted, runs in (({}, 0), ({"crm": "tok_case_3.secret-token"}, 1)):
+            with self.subTest(minted=minted):
+                event = {"id": 8, "kind": "task", "task": "T-9", "text": "Your task is T-9.",
+                         "extra": {"generation": "g1", "attempt": 1, "opening": "read", "rules": [], "needs": "none"}}
+                with patch.object(fleet, "http", lambda *a, **k: (200, {})), \
+                        patch.object(fleet, "session_credential", return_value=TOKEN), \
+                        patch.object(fleet, "session_env", return_value={}), \
+                        patch.object(fleet, "mint_tokens", return_value=minted), \
+                        patch.object(fleet, "start_window", lambda *a, **k: None), \
+                        patch.object(fleet, "tmux", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                        patch.object(helper, "look_sure", return_value=[]), patch.object(helper, "sync_checkout"), \
+                        patch.object(helper, "runs", return_value={}), \
+                        patch.object(helper, "keep_mints_running") as keep:
+                    helper.handle_events([event])
+                self.assertEqual(keep.call_count, runs)
+        go = threading.Event()
+        with patch.object(fleet.Helper, "keep_mints", lambda self: go.wait(10)):
+            helper.keep_mints_running()
+            helper.keep_mints_running()
+            self.assertEqual([t.name for t in threading.enumerate()].count("mcp-tokens"), 1)
+            go.set()
+            helper.mints_thread.join(10)
+
     def test_a_shell_off_task_starts_the_pinned_claude_with_the_web_box_tools_and_no_other(self):
         env, args, option = self.parts(self.build())
         runner = shlex.split(self.build())
@@ -2405,6 +2503,23 @@ class Cases(Fleet):
         self.assertNotIn(hub.q1("SELECT state FROM tasks WHERE id=?", (tasks[1]["id"],))["state"], hub.TERMINAL)
         self.once([f"T-{n} message" for n in range(1, 5)])          # its place went to the next line
         self.assertEqual(sorted(t["title"].split(": ")[1] for t in self.tasks()), ["T-1", "T-2", "T-3", "T-4"])
+
+    def test_a_renewal_s_refused_mint_leaves_its_running_task_open(self):
+        """The helper mints again for a session that runs (fleet.Helper.renew_mints). Its report of a 4xx with no
+        token says no "minted": false (fleet.mint_one, renewal), so the hub keeps it as any answer and does not end the
+        task (mint_refused), whose session keeps its token and goes on."""
+        hub.q("UPDATE responsibilities SET servers=? WHERE id=?", (json.dumps(["crm"]), self.r["id"]))
+        self.once(["T-1 message"])
+        task = self.tasks()[0]
+        with patch.object(hub, "create_missing", lambda *a, **k: []):
+            code, answer = self.request("/helper/mint/desk", {"task": hub.tref(task["id"]), "attempt": 1, "tool": "crm"},
+                                        source=self.source("desk"))
+        self.assertEqual(code, 200, answer)
+        hub.q("UPDATE jobs SET released=? WHERE id=?", (hub.now(), answer["job"]))
+        refused = {"ok": True, "status": 403, "text": "HTTP 403, with no token in its answer"}
+        self.assertEqual(self.request(f"/helper/job/desk/{answer['job']}", refused, source=self.source("desk"))[0], 200)
+        self.assertNotIn(hub.q1("SELECT state FROM tasks WHERE id=?", (task["id"],))["state"], hub.TERMINAL)
+        self.assertEqual(hub.q1("SELECT status FROM jobs WHERE id=?", (answer["job"],))["status"], 403)
 
     def test_the_hub_takes_a_case_session_s_result_and_its_requester_reads_nothing(self):
         self.once(["T-81 message 10:00"])

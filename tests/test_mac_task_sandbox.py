@@ -325,6 +325,32 @@ class Profile(unittest.TestCase):
         self.assertEqual((decides(rules, "file-read-metadata", self.sessions), reads(rules, self.sessions)),
                          ("allow", "deny"))
 
+    def test_a_task_reads_its_minted_tokens_file_and_asks_the_helper_by_its_socket(self):
+        """A mint server's token, which the helper renews in a running session (fleet.Helper.renew_mints), is in a
+        file of SESSIONS that the session's tool proxy reads at each request (fleet.mint_path): its name is one of the
+        window's own that the box lets it read (MAC_BOX_OWN_FILES), with no change to the box, and the box lets it
+        write none. After an HTTP 401 the proxy asks the helper for a new token by the helper's socket, which the box
+        lets it reach (fleet.helper_sock_path). Bug: <agent>.<window>.<server>.mint, which no rule of the box reads, and
+        a .renew file next to it, which the box lets no session make, so that a Mac session kept its start's token and
+        got HTTP 401 for good once it ended."""
+        rules = self.rules()
+        with patch.object(fleet, "SESSIONS", self.sessions):
+            mine = fleet.mint_path("agent", "T-12", "crm")
+            others = [fleet.mint_path(agent, window, "crm") for agent, window in
+                      (("agent", "T-3"), ("agent", "T-123"), ("agent", "owner-chat"), ("agentx", "T-12"))]
+        self.assertEqual(fleet.mint_parts("agent", os.path.basename(mine)), ("T-12", "crm"))
+        self.assertEqual((reads(rules, mine), writes(rules, mine), decides(rules, "file-link", mine)),
+                         ("allow", "deny", "deny"))
+        for path in others + [mine + ".0011aabb.new", os.path.join(self.sessions, "agent.T-12.crm.mint"),
+                              os.path.join(self.sessions, "agent.T-12.crm.mint.renew")]:
+            self.assertEqual([decides(rules, operation, path) for operation in
+                              ("file-read-data", "file-write-data", "file-write-create", "file-link")],
+                             ["deny"] * 4, path)
+        with patch.object(fleet, "HOME", self.at(".fleet")):
+            sock = fleet.helper_sock_path("agent")
+        self.assertEqual(os.path.dirname(sock), self.at(".fleet"))
+        self.assertEqual(decides(rules, "network-outbound", sock), "allow")
+
     def test_a_runner_keeps_its_own_folder_and_log_and_no_session_reaches_another_windows(self):
         """Since architecture item R18 the helper gives a window its lines through the inbox of its runner's control
         folder (~/.fleet/runners/<agent>/<window>, runner_io), where its tmux typed them before, and each runner keeps a

@@ -1055,8 +1055,20 @@ def entitlement_keys():
 
 def fleet_id():
     """Sixteen random hex characters, made once and kept in the hub's key store. It identifies this fleet to us and
-    tells us nothing about its owner (4.2)."""
+    tells us nothing about its owner (4.2). A Founderizer Cloud hub never makes one (C2b-S2): its id is hub.json's,
+    for which the owner signs (cloud_fleet_checked), and records that name another fleet raise ValueError, as they
+    keep the cloud socket shut; so does a cloud hub whose hub.json gave no id."""
     found = kv_get("fleet_id")
+    if cloud_mode():
+        fleet = CFG.get("cloud_fleet_id")
+        if found and fleet and found != fleet:
+            raise ValueError(cloud_fleet_mismatch(found, fleet))
+        if not found:
+            if not fleet:
+                raise ValueError("this Founderizer Cloud hub takes its fleet id from hub.json, which it could not take")
+            kv_set("fleet_id", fleet)
+            found = fleet
+        return found
     if not found:
         found = releases.new_fleet_id()
         kv_set("fleet_id", found)

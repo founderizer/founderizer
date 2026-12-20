@@ -1201,5 +1201,377 @@ class HelperSide(unittest.TestCase):
         asked = len(self.asked)                         # its start asked the hub too
         self.assertEqual((self.round_at(helper, start + 3900), len(self.asked)), (0, asked))
 
+    # ------------------------------------------------ minted MCP tokens that the helper renews (Helper.renew_mints)
+
+    def minting(self, url):
+        """A team catalog with one mint server at `url`, a stand-in hub that makes a mint job for each ask and takes
+        each report, and a stand-in vault whose mints give tokens in turn. Returns (catalog, hub, vault, reports)."""
+        catalog = {"sample": {"title": "Sample", "url": url, "auth": "mint", "bearer": "FLEET_MCP_SAMPLE",
+                              "mint": {"key": "SAMPLE_KEY", "path": "/api/tokens", "field": "ticketId"},
+                              "runtimes": ["claude", "codex", "grok", "opencode"]}}
+        jobs, made, reports = iter(range(50, 1000)), iter(range(1, 1000)), []
+
+        def hub(method, path, data=None, timeout=None):
+            if path == "/helper/mint/dev":
+                return 200, {"job": next(jobs)}
+            reports.append((path, data))
+            return 200, {"ok": True}
+
+        def vault(agent, job):
+            return {"ok": True, "status": 201, "text": "HTTP 201",
+                    "body": json.dumps({"token": f"tok_sample_{next(made)}.abcdefgh", "expires_in": 7200})}
+        return catalog, hub, vault, reports
+
+    def test_a_session_older_than_its_minted_token_reads_through_the_server_in_each_form(self):
+        """Leo, 8 December 2026: a lead's session that ran over two hours got HTTP 401 from its CRM server, whose
+        minted token lives two hours: it was minted once, at the start, into the environment of the tool proxy. Now
+        the start writes each token into a mode-600 file of SESSIONS (fleet.mint_path) that the proxy reads at each
+        request; the helper mints again before the token ends, and at once when the proxy got HTTP 401 and asked by
+        the helper's socket (Helper.ipc_renew_mint), and the proxy then sends that one call again. The same for
+        Claude's MCP file, Codex's options and an ACP runner's servers, with the real proxy, the helper's real socket,
+        a stand-in server and the helper's own rounds."""
+        class Server(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                given = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+                self.server.seen.append((message.get("id"), given))
+                ok = given in self.server.valid
+                init = message.get("method") == "initialize"
+                body = json.dumps({"jsonrpc": "2.0", "id": message.get("id"), "result": {
+                    "protocolVersion": "2025-06-18"} if init else {"content": [{"type": "text", "text": "read"}]}}
+                    if ok else {"error": "the token ended"}).encode()
+                self.send_response(200 if ok else 401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                if ok and init:
+                    self.send_header("Mcp-Session-Id", "sample-session")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self.send_response(405)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_DELETE = do_GET
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        server.seen, server.valid = [], set()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/mcp"
+        catalog, hub, vault, reports = self.minting(url)
+        helper, said = self.renewing({"T-3": "claude"})
+        generation = "0123456789ab"
+        helper.window_attempt = lambda ref: f"{generation}:1" if ref == "T-3" else None
+        helper.keep_mints_running = unittest.mock.Mock()    # the test runs the helper's rounds itself
+        helper._start_ipc()
+        self.addCleanup(helper._stop_ipc)
+        ipc = fleet.ipc_token("dev", generation, "T-3", 1)
+        how = fleet.mint_ask({"FLEET_HELPER_SOCK": helper.ipc_sock_path, "FLEET_HELPER_TOKEN": ipc}, "T-3", generation, 1)
+
+        def forms(catalog, token):
+            values = {"FLEET_MCP_SAMPLE": token, "FLEET_HELPER_TOKEN": ipc}
+            yield "claude", fleet.claude_server("sample", catalog, values)
+            key, options = "mcp_servers.sample.", fleet.codex_options("sample", catalog)
+            yield "codex", {"command": options[key + "command"], "args": options[key + "args"], "env": {}}
+            for runtime in ("grok", "opencode"):
+                server = fleet.acp_server("sample", catalog, values)
+                yield runtime, {"command": server["command"], "args": server["args"],
+                                "env": {e["name"]: e["value"] for e in server["env"]}}
+
+        with patch.object(fleet, "team_catalog", lambda: catalog), patch.object(fleet, "http", hub), \
+                patch.object(fleet, "do_request", vault), patch.object(fleet, "MINT_ASK_GAP", 0):
+            for form in ("claude", "codex", "grok", "opencode"):
+                with self.subTest(form=form):
+                    minted = fleet.mint_tokens("dev", "T-3", 1, {"FLEET_TOOLS": "sample"}, window="T-3")
+                    first = minted["sample"]
+                    path = Path(fleet.mint_path("dev", "T-3", "sample"))
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                    cfg = dict(forms(fleet.mint_catalog("dev", "T-3", fleet.team_catalog(), minted, how), first))[form]
+                    self.assertNotIn(first, json.dumps(cfg["args"]))
+                    self.assertNotIn(ipc, json.dumps(cfg["args"]))
+                    env = {**os.environ, "FLEET_TOOL_PROXY_URL": url, "FLEET_MCP_SAMPLE": first,
+                           fleet.codex_url_env("sample"): url, "FLEET_HELPER_TOKEN": ipc, **cfg["env"]}
+                    server.seen.clear()
+                    server.valid = {first}
+                    proxy = subprocess.Popen([cfg["command"], *cfg["args"]], env=env, stdin=subprocess.PIPE,
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    deadline = threading.Timer(60, proxy.kill)
+                    deadline.start()
+
+                    def ask(ident, method):
+                        proxy.stdin.write((json.dumps({"jsonrpc": "2.0", "id": ident, "method": method,
+                                                       "params": {}}) + "\n").encode())
+                        proxy.stdin.flush()
+                        return json.loads(proxy.stdout.readline())
+                    try:
+                        self.assertEqual(ask(1, "initialize")["result"]["protocolVersion"], "2025-06-18")
+                        self.assertIn("result", ask(2, "tools/call"))
+                        # the token's life ended early (a session past its hours): HTTP 401, the session asks, the
+                        # helper mints at once, and the proxy sends that call again with the new token
+                        stop = threading.Event()
+
+                        def rounds():
+                            while not stop.wait(.1):
+                                helper.renew_mints()
+                        second = f"tok_sample_{int(first.split('_')[2].split('.')[0]) + 1}.abcdefgh"
+                        server.valid = {second}
+                        loop = threading.Thread(target=rounds)
+                        loop.start()
+                        try:
+                            answer = ask(3, "tools/call")
+                        finally:
+                            stop.set()
+                            loop.join()
+                        self.assertIn("result", answer, answer)
+                        self.assertEqual([g for i, g in server.seen if i == 3], [first, second])
+                        self.assertEqual(helper.mint_asked, {})                 # the ask was answered
+                        # and before a token ends, the helper's own time brings the next one, with no 401 at all
+                        due = json.loads(path.read_text())["asks"]
+                        self.assertAlmostEqual(due, time.time() + 7200 - fleet.MINT_RENEW_BEFORE, delta=30)
+                        with patch.object(fleet.time, "time", lambda: due + 1):
+                            self.assertEqual(helper.renew_mints(), 1)
+                            self.assertEqual(helper.renew_mints(), 0)       # the next one is two hours later
+                        third = json.loads(path.read_text())["token"]
+                        server.valid = {third}
+                        self.assertIn("result", ask(4, "tools/call"))
+                        self.assertEqual([g for i, g in server.seen if i == 4], [third])
+                    finally:
+                        deadline.cancel()
+                        proxy.stdin.close()
+                        proxy.wait(timeout=30)
+                        proxy.stdout.close()
+                        proxy.stderr.close()
+        self.assertTrue(reports and all(r[1].get("minted") is True for r in reports))
+        self.assertNotIn("tok_sample", json.dumps(reports) + "\n".join(said))
+
+    def test_a_renewal_that_gives_no_token_leaves_the_old_one_and_ends_no_task(self):
+        """A renewal whose hub makes no job (no case now), whose server is off its key's site, whose service refuses
+        it (403) or that reaches no hub leaves the session's token as it is, and the helper asks again five minutes
+        later. Its report to the hub never says "minted": false, which ends the task of a refused mint at its start
+        (hub mint_refused): a session that still works goes on. A window that ended gets no mint; the sweep keeps the
+        file while its window lives, past a minute, and removes it at once when the window ended; a new start in the
+        window removes the files of the one before."""
+        catalog, hub, vault, reports = self.minting("https://crm.example/mcp")
+        windows = {"T-3": "claude"}
+        helper, said = self.renewing(windows)
+        with patch.object(fleet, "team_catalog", lambda: catalog), patch.object(fleet, "http", hub), \
+                patch.object(fleet, "do_request", vault):
+            old = fleet.mint_tokens("dev", "T-3", 1, {"FLEET_TOOLS": "sample"}, window="T-3")["sample"]
+        path = Path(fleet.mint_path("dev", "T-3", "sample"))
+        due = json.loads(path.read_text())["asks"]
+        refused = {"ok": True, "status": 403, "text": "HTTP 403", "body": "{}"}
+        off_site = f"the MCP server sample {fleet.lifecycle.MINT_OFF_SITE} now"
+        cases = (("no case", lambda m, p, d=None, timeout=None: (200, {"job": None}) if p.startswith("/helper/mint")
+                  else hub(m, p, d)), ("off site", lambda m, p, d=None, timeout=None: (409, {"error": off_site})),
+                 ("refused", hub), ("no hub", lambda *a, **k: (_ for _ in ()).throw(OSError("no route"))))
+        for what, stand_in in cases:
+            with self.subTest(what=what):
+                clock = due + 1
+                reports.clear()
+                with patch.object(fleet.time, "time", lambda: clock), patch.object(fleet, "http", stand_in), \
+                        patch.object(fleet, "do_request", lambda agent, job: refused):
+                    self.assertEqual(helper.renew_mints(), 0)
+                held = json.loads(path.read_text())
+                self.assertEqual((held["token"], held["asks"]), (old, clock + fleet.MINT_RETRY))
+                self.assertEqual(reports, [("/helper/job/dev/51", {"ok": True, "status": 403, "text":
+                                                    "HTTP 403, with no token in its answer"})] if what == "refused"
+                                 else [])                       # its status only, and no "minted": false
+                due = held["asks"]
+        windows.clear()                                         # the window ended: no mint, and the sweep removes it
+        with patch.object(fleet.time, "time", lambda: due + 1), \
+                patch.object(fleet, "http", lambda *a, **k: self.fail("a mint for a window that ended")):
+            self.assertEqual(helper.renew_mints(), 0)
+        windows["T-3"] = "claude"
+        os.utime(path, (time.time() - 3600, time.time() - 3600))
+        with patch.object(fleet, "sweep_runners", lambda *a: None):
+            helper.sweep_sessions()
+            self.assertTrue(path.exists())                      # its window lives
+            windows.clear()
+            helper.sweep_sessions()
+        self.assertEqual(os.listdir(fleet.SESSIONS), [])
+        with patch.object(fleet, "team_catalog", lambda: catalog), patch.object(fleet, "http", hub), \
+                patch.object(fleet, "do_request", vault):
+            fleet.mint_tokens("dev", "T-3", 1, {"FLEET_TOOLS": "sample"}, window="T-3")
+            Path(fleet.mint_path("dev", "T-3", "other")).write_text("{}")
+            self.assertEqual(fleet.mint_tokens("dev", "T-3", 2, {"FLEET_TOOLS": ""}, window="T-3"), {})
+        self.assertEqual(os.listdir(fleet.SESSIONS), [])
+        self.assertNotIn(old, "\n".join(said))
+
+    def test_a_renewal_never_writes_over_the_token_of_a_new_start_of_its_window(self):
+        """The helper's mint holds no lock (it can take 30 seconds or more). If the window starts again in that time
+        (restart_task: attempt 2, mint_tokens writes its own file), the renewal of attempt 1 writes nothing: under
+        TOKENS_LOCK it reads the file again, and writes only when it still holds the token, task and attempt that it
+        minted for: a new attempt, or a new token of the same attempt (a start again in that attempt). Nor does it bring
+        back a file that a new start removed. And a start writes its file under that lock too. Bug: the old attempt's
+        file and token over the new one, so that each later renewal asked for attempt 1, got 409, and the session saw
+        HTTP 401 again."""
+        catalog, hub, vault, reports = self.minting("https://crm.example/mcp")
+        helper, said = self.renewing({"T-3": "claude"})
+        real = fleet.mint_one
+        with patch.object(fleet, "team_catalog", lambda: catalog), patch.object(fleet, "http", hub), \
+                patch.object(fleet, "do_request", vault):
+            fleet.mint_tokens("dev", "T-3", 1, {"FLEET_TOOLS": "sample"}, window="T-3")
+            path = Path(fleet.mint_path("dev", "T-3", "sample"))
+            due = json.loads(path.read_text())["asks"]
+            for restart, again in (({"FLEET_TOOLS": "sample"}, 2), ({"FLEET_TOOLS": "sample"}, 2),
+                                   ({"FLEET_TOOLS": ""}, 3)):
+                with self.subTest(restart=restart, attempt=again):
+                    def minting(agent, task, attempt, name, held=None, renewal=False):
+                        if not renewal:
+                            return real(agent, task, attempt, name, held, renewal)
+                        fleet.mint_tokens("dev", "T-3", again, restart, window="T-3")  # restart_task meanwhile
+                        return "tok_sample_attempt_1.abcdefgh", time.time() + 7200, "token"
+                    new = json.loads(path.read_text()) if path.exists() else None
+                    with patch.object(fleet, "mint_one", minting), patch.object(fleet.time, "time", lambda: due + 1):
+                        self.assertEqual(helper.renew_mints(), 0)
+                    if restart["FLEET_TOOLS"]:
+                        held = json.loads(path.read_text())
+                        self.assertEqual(held["attempt"], again)
+                        self.assertNotEqual(held["token"], "tok_sample_attempt_1.abcdefgh")
+                        self.assertNotEqual(held["token"], (new or {}).get("token"))
+                        due = held["asks"]
+                    else:
+                        self.assertFalse(path.exists())                     # the new start has no such server
+            # a start writes its file under TOKENS_LOCK: it waits while the lock is held
+            minting, go = threading.Event(), threading.Event()
+
+            def slow(agent, task, attempt, name, held=None, renewal=False):
+                minting.set()
+                go.wait(10)
+                return "tok_sample_9.abcdefgh", None, "token"
+            with patch.object(fleet, "mint_one", slow):
+                start = threading.Thread(target=fleet.mint_tokens, args=("dev", "T-3", 3, {"FLEET_TOOLS": "sample"}),
+                                         kwargs={"window": "T-3"})
+                start.start()
+                self.assertTrue(minting.wait(10))
+                with fleet.TOKENS_LOCK:
+                    go.set()
+                    time.sleep(.3)
+                    self.assertFalse(path.exists())
+                start.join(10)
+            self.assertEqual(json.loads(path.read_text())["token"], "tok_sample_9.abcdefgh")
+        self.assertNotIn("attempt_1", "\n".join(said))
+
+    def test_the_helper_takes_an_ask_for_a_new_token_only_from_that_window_s_session(self):
+        """The ask of a tool proxy after an HTTP 401 (Helper.ipc_renew_mint) names a token file of SESSIONS. The
+        helper takes it only with the socket token of that window's start as it runs now (ipc_attempt), and only for a
+        token file of that window: never another window's, another agent's, or any other file. The round that follows
+        mints at once for the file that was asked for, and for no other."""
+        catalog, hub, vault, reports = self.minting("https://crm.example/mcp")
+        helper, said = self.renewing({"T-3": "claude", "T-4": "claude"})
+        generation = "0123456789ab"
+        helper.window_attempt = lambda ref: f"{generation}:1"
+        helper.keep_mints_running = unittest.mock.Mock()
+        with patch.object(fleet, "team_catalog", lambda: catalog), patch.object(fleet, "http", hub), \
+                patch.object(fleet, "do_request", vault):
+            for window in ("T-3", "T-4"):
+                fleet.mint_tokens("dev", window, 1, {"FLEET_TOOLS": "sample"}, window=window)
+        mine, other = (os.path.basename(fleet.mint_path("dev", w, "sample")) for w in ("T-3", "T-4"))
+        Path(fleet.SESSIONS, "dev.T-3.0011223344556677.json").write_text("{}")
+        ask = {"op": "renew_mint", "task": "T-3", "generation": generation, "attempt": "1",
+               "token": fleet.ipc_token("dev", generation, "T-3", 1)}
+        for wrong in (dict(ask, file=other), dict(ask, file="dev.T-3.0011223344556677.json"),
+                      dict(ask, file="../" + mine), dict(ask, file=mine.replace("dev.", "eve.", 1)),
+                      dict(ask, file=mine, token=fleet.ipc_token("dev", generation, "T-4", 1)),
+                      dict(ask, file=mine, attempt="2"), dict(ask, file=mine, token="")):
+            with self.subTest(wrong=wrong):
+                self.assertFalse(helper.ipc_renew_mint(wrong)["ok"])
+        self.assertEqual(getattr(helper, "mint_asked", {}), {})
+        helper.keep_mints_running.assert_not_called()
+        self.assertEqual(helper.ipc_renew_mint(dict(ask, file=mine)), {"ok": True})
+        helper.keep_mints_running.assert_called_once_with()
+        before = {w: json.loads(Path(fleet.mint_path("dev", w, "sample")).read_text())["token"] for w in ("T-3", "T-4")}
+        clock = json.loads(Path(fleet.mint_path("dev", "T-3", "sample")).read_text())["tried"] + fleet.MINT_ASK_GAP
+        with patch.object(fleet, "http", hub), patch.object(fleet, "do_request", vault), \
+                patch.object(fleet.time, "time", lambda: clock):
+            self.assertEqual(helper.renew_mints(), 1)
+        after = {w: json.loads(Path(fleet.mint_path("dev", w, "sample")).read_text())["token"] for w in ("T-3", "T-4")}
+        self.assertNotEqual(after["T-3"], before["T-3"])
+        self.assertEqual(after["T-4"], before["T-4"])
+        self.assertEqual(helper.mint_asked, {})
+
+    def test_a_token_file_that_names_another_task_than_its_window_gets_no_mint(self):
+        """T-12358, Milo's read of #138: the helper mints for the task that a token file names. On Linux a session of
+        the same user can rewrite its own window's file to name another open task of the agent; the helper would then
+        mint that task's token into this window's file. A file whose task is not its window gets no mint, and stays
+        as it is; the file of the other window is renewed as before."""
+        catalog, hub, vault, reports = self.minting("https://crm.example/mcp")
+        helper, said = self.renewing({"T-3": "claude", "T-4": "claude"})
+        with patch.object(fleet, "team_catalog", lambda: catalog), patch.object(fleet, "http", hub), \
+                patch.object(fleet, "do_request", vault):
+            for window in ("T-3", "T-4"):
+                fleet.mint_tokens("dev", window, 1, {"FLEET_TOOLS": "sample"}, window=window)
+        mine, theirs = (Path(fleet.mint_path("dev", w, "sample")) for w in ("T-3", "T-4"))
+        forged = dict(json.loads(mine.read_text()), task="T-4")        # the session of T-3 names T-4
+        fleet.write_mint(str(mine), forged)
+        clock = max(json.loads(p.read_text())["asks"] for p in (mine, theirs)) + 1
+        asked = []
+
+        def minting(agent, task, attempt, name, held=None, renewal=False):
+            asked.append(task)
+            return f"tok_sample_for_{task}.abcdefgh", None, "token"
+        with patch.object(fleet, "mint_one", minting), patch.object(fleet.time, "time", lambda: clock):
+            self.assertEqual(helper.renew_mints(), 1)
+        self.assertEqual(asked, ["T-4"])                                # for T-4's own file only
+        self.assertEqual(json.loads(mine.read_text()), forged)          # T-3's file as it was
+        self.assertEqual(json.loads(theirs.read_text())["token"], "tok_sample_for_T-4.abcdefgh")
+
+    def test_an_end_in_milliseconds_is_read_as_one(self):
+        """Some services give "expires_at" in milliseconds since the epoch. Read as seconds it is tens of thousands of
+        years away and passes as an end in the future, so the renewal would wait for ever and the session would get
+        HTTP 401 after its token's real two hours."""
+        now = 1765290000
+        end = lambda body: fleet.minted_end({"body": json.dumps(body)}, now)
+        self.assertEqual(end({"expires_at": 1765300000000}), 1765300000)
+        self.assertEqual(end({"expires_at": 1765300000}), 1765300000)
+        self.assertEqual(end({"expires_at": 1765300000000.0}), 1765300000)
+        self.assertIsNone(end({"expires_at": 1765280000000}))                  # in the past, also in milliseconds
+        self.assertEqual(end({"expires_at": "2025-12-09T16:53:20Z"}), 1765299200)
+        self.assertEqual(end({"expires_in": 7200}), now + 7200)
+        self.assertEqual(fleet.mint_asks(end({"expires_at": 1765300000000}), now), 1765300000 - fleet.MINT_RENEW_BEFORE)
+
+    def test_a_renewed_token_is_masked_in_its_session_s_records(self):
+        """T-11478 masks a session's own tokens in its records (Helper.remember_mask, window_mask), the token minted at
+        its start among them. A renewal puts a new token in the session's token file, which its tool proxy reads, so
+        the session can show it too: the mask of that session takes it before the file holds it (Helper.mask_mint),
+        and a mask made after a restart of the helper reads the window's token files (window_mints). The mask of
+        another session, which never held the old token, takes nothing."""
+        catalog, hub, vault, reports = self.minting("https://crm.example/mcp")
+        helper, said = self.renewing({"T-3": "claude", "T-4": "claude"})
+        label = "[FLEET_MCP_SAMPLE removed]"
+        with patch.object(fleet, "team_catalog", lambda: catalog), patch.object(fleet, "http", hub), \
+                patch.object(fleet, "do_request", vault):
+            minted = fleet.mint_tokens("dev", "T-3", 1, {"FLEET_TOOLS": "sample"}, window="T-3")
+            first, session, other = minted["sample"], str(uuid.uuid4()), str(uuid.uuid4())
+            helper.remember_mask(session, {}, None, minted)
+            helper.remember_mask(other, {}, None, {})                   # T-4's session, with no minted token
+            mask = helper.window_mask("T-3", "gen1", 1, session)
+            self.assertEqual(mask(f"read {first}"), f"read {label}")
+            path = Path(fleet.mint_path("dev", "T-3", "sample"))
+            due = json.loads(path.read_text())["asks"]
+            with patch.object(fleet.time, "time", lambda: due + 1):
+                self.assertEqual(helper.renew_mints(), 1)
+            second = json.loads(path.read_text())["token"]
+            self.assertNotEqual(second, first)
+            self.assertEqual(mask(f"read {second}"), f"read {label}")
+            self.assertEqual(helper.window_mask("T-4", "gen1", 1, other)(second), second)    # not its token
+            # a session that ran before this helper started: its mask reads the window's token file as it is now,
+            # and takes each renewal after that
+            before = str(uuid.uuid4())
+            restarted = helper.window_mask("T-3", "gen1", 1, before)
+            self.assertEqual(restarted(second), label)
+            due = json.loads(path.read_text())["asks"]
+            with patch.object(fleet.time, "time", lambda: due + 1):
+                self.assertEqual(helper.renew_mints(), 1)
+            third = json.loads(path.read_text())["token"]
+            self.assertEqual((restarted(third), mask(third)), (label, label))
+        self.assertNotIn("tok_sample", "\n".join(said))
+
 if __name__ == "__main__":
     unittest.main()

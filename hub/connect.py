@@ -3143,6 +3143,8 @@ MANAGER_OPS = {
         "/ui/door/host", "/ui/door/mode",
         # Founderizer Cloud mTLS device certificates (Track B · B1/B2b)
         "/ui/cloud/certs/enroll", "/ui/cloud/certs/revoke",
+        # Founderizer Cloud (C2b): a certificate's own renewal, a device paired with its certificate, a launch window
+        "/ui/cloud/certs/renew", "/ui/cloud/devices/pair", "/ui/vault/launch",
     ),
 }
 
@@ -3353,6 +3355,9 @@ def task_steer_act(task_id, body, client, via=None, connection=None, session=Non
                            "send the guidance without the file")
     files = owner_upload_rows(body.get("attachments", []), client, device)
     text, t0 = body["text"], now()
+    # Local Work Bridge (section 3.1, R3-S9): a steer's handed-off branch is its Handoff (data) line alone, which the
+    # read of its event gives (message_handoffs): no steers column and no task_repo_refs row. No route sends one yet
+    handed = held_repo_ref(body.get("repo_ref"), t["owner"])
     # The two messages, the steer and the link of its files in one write: a session is never told of a file that no
     # steer links (read_attachment), and no steer stands without its messages. emit's rows, as event_rows writes them.
     with transaction():
@@ -3362,7 +3367,8 @@ def task_steer_act(task_id, body, client, via=None, connection=None, session=Non
                                  f"{tref(task_id)}: {text}\n"
                                  f"Follow it within this task. Your requester ({t['requester']}) has a copy."
                                  + attachment_words(files), t0,
-                                 json.dumps({"steer": True, "attempt": t["attempt"]}))).lastrowid
+                                 json.dumps(dict({"steer": True, "attempt": t["attempt"]},
+                                                 **({"repo_ref": handed} if handed else {}))))).lastrowid
         event_rows([(t["requester"], "say", filed_about(t["requester"], "say", task_id),
                      f"[hub] The owner steered {tref(task_id)} ({t['title']}, owner {t['owner']})"
                      f"{f' through the app {via}' if via else STEER_THROUGH.get(tool, '')}: {text}"

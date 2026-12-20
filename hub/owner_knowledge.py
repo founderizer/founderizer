@@ -258,7 +258,10 @@ TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"    # a hu
 
 def tailnet_status():
     """`tailscale status --json` of the hub machine, parsed: None when the command is absent, fails or takes more than 5
-    seconds. Never under LOCK, because of those 5 seconds."""
+    seconds. Never under LOCK, because of those 5 seconds. None at once on a Founderizer Cloud hub, which has no
+    Tailscale: its names come from hub.json, and its servers' from their cloud codes."""
+    if cloud_mode():
+        return None
     import shutil
     app = TAILSCALE_APP if os.path.exists(TAILSCALE_APP) else "tailscale"
     try:

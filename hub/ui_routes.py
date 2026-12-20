@@ -177,7 +177,10 @@ class UiRoutes:
         computer has a key, so owner_allowed cannot apply; the address alone registers nothing. Without `proof` the
         hub writes a one-time value into a file of its own server and answers with that file's path
         (owner_key_proof). With `proof`, that value, read over the computer's own SSH connection to the hub's
-        server, and `sha256`, the hub keeps the SHA-256: from then on every owner route asks for the key."""
+        server, and `sha256`, the hub keeps the SHA-256: from then on every owner route asks for the key. A cloud hub
+        has no SSH: its first boot keeps the key (bootstrap-owner.json), so this answers cloud_root_step_refusal."""
+        if cloud_mode():
+            return self.json(*cloud_root_step_refusal())
         if not address_of("owner"):
             return self.json(503, {"error": "owner address is not configured"})
         if self.headers.get_all("Origin"):
@@ -819,7 +822,7 @@ class UiRoutes:
             if self.ui_device is not None:
                 return device_key_matches(self.ui_device, token)
             return not unplaced("owner") and owner_key_matches(token)
-        if not address_of("owner"):
+        if cloud_mode() or not address_of("owner"):     # C-M4: no stream of a cloud hub's port is the owner's
             return False
         src = self.client_address[0]
         if self.ui_device is not None:
@@ -1399,6 +1402,12 @@ class UiRoutes:
         which that app finds the code by."""
         def read(data):
             kind, label, agent, runtime, chatgpt = (data.get(k) for k in ("kind", "name", "agent", "runtime", "chatgpt"))
+            if cloud_mode():            # C-M3: a code for one named server at one private address, or C-M11's refusal
+                if data.get("machine") is None and data.get("private_ip") is None:
+                    raise cloud_root_step_refused()     # a join line that installs Tailscale on a server over SSH
+                if kind != "linux" or agent is not None:
+                    raise ValueError("a server of a cloud fleet is linux, and gets its agents after its join")
+                return cloud_join_input(data.get("machine"), data.get("private_ip"))
             if kind not in SERVER_KINDS:
                 raise ValueError("kind must be linux or mac")
             if agent is not None and (kind != "mac" or not isinstance(agent, str) or not AGENT_NAME.match(agent)
@@ -1412,10 +1421,12 @@ class UiRoutes:
                 raise ValueError("chatgpt says whether a Mac's sitting has ChatGPT: a runtime with no browser of its own has")
             return {"kind": kind, "name": label if isinstance(label, str) and SERVER_NAME.fullmatch(label) else "",
                     "agent": agent, "runtime": runtime if agent else None, "chatgpt": chatgpt}
-        tags = join_tags()          # before LOCK: the status may take 5 seconds
+        tags = None if cloud_mode() else join_tags()        # before LOCK: the status may take 5 seconds
         return self.ui_command("servers/join", read,
-                               lambda body: new_join_code(body["kind"], body["name"], body["agent"], body["runtime"],
-                                                          tags, body["chatgpt"]),
+                               lambda body: new_cloud_join_code(body["machine"], body["private_ip"])
+                               if body.get("cloud") else
+                               new_join_code(body["kind"], body["name"], body["agent"], body["runtime"], tags,
+                                             body["chatgpt"]),
                                keep=lambda result: dict(result, code=None, line=None))
 
     def ui_server_agent(self, server):
@@ -2206,6 +2217,8 @@ class UiRoutes:
         self.close_connection = True        # its body is read here, after the checks, or never
         if not self.ui_allowed():
             return
+        if cloud_mode():        # C2b-S7: a copy older than the owner's last renewal knows no certificate that he holds
+            return self.refused_unread(*cloud_root_step_refusal())
         generation = kv_get("db_id")
         if query.get("db") != generation:
             return self.refused_unread(409, refusal_words.answer("hub_changed_sending"))
@@ -3686,9 +3699,15 @@ class UiRoutes:
         return self.json(200, {"certs": certs}, {"Cache-Control": "no-store"})
 
     def ui_cloud_cert_enroll(self):
-        """POST /ui/cloud/certs/enroll (owner computer only): sign a P-256 device CSR and register it."""
+        """POST /ui/cloud/certs/enroll (owner computer only): sign a P-256 device CSR and register it. A certificate
+        links a device to the owner, so only the owner's own hand makes one (owners_own_hand, C2b-M4): never an AI
+        session with the owner tools, nor a program."""
         if not self.ui_allowed():
             return
+        try:
+            owners_own_hand(self, OWNER_DEVICE_HAND, "POST /ui/cloud/certs/enroll")
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
         if not CFG.get("cloud_ca_dir"):
             return self.json(503, {"error": "cloud CA is not configured on this hub"})
         try:
@@ -3739,7 +3758,11 @@ class UiRoutes:
         return self.json(200, issued, {"Cache-Control": "no-store"})
 
     def ui_cloud_cert_revoke(self):
-        """POST /ui/cloud/certs/revoke (owner computer only): revoke one cert or all certs of a device & sync revoked.txt."""
+        """POST /ui/cloud/certs/revoke (owner computer only): revoke one cert or all certs of a device & sync revoked.txt.
+        Each certificate that a revoked one renewed into goes with it (cloud_cert_descendants_revoked, C2b-S6). On a
+        cloud hub a revoke that would leave no live owner certificate is refused (409 `last_owner_cert`) and changes
+        nothing: the owner would have no way in but the operator's reclaim, whose bootstrap-owner.json registers the
+        new owner certificate before it revokes the others."""
         if not self.ui_allowed():
             return
         try:
@@ -3754,17 +3777,190 @@ class UiRoutes:
         if bool(tbs) == bool(device):
             return self.json(400, {"error": "provide exactly one of tbs_sha256 or device"})
         try:
-            if tbs:
-                count = cloud_cert_revoke_tbs(tbs)
-            else:
-                with transaction():
-                    count = cloud_cert_revoke_device_rows(str(device))
+            with transaction():
+                ts = now()
+                if tbs:
+                    count = cloud_cert_revoke_tbs_rows(tbs, ts)
+                else:
+                    count = cloud_cert_revoke_device_rows(str(device), ts) + cloud_cert_descendants_revoked(ts)
+                if count and cloud_mode() and not cloud_owner_live(ts):
+                    raise Refusal(409, "this would revoke the last live owner certificate of this Founderizer Cloud "
+                                       "hub: renew or enroll another one first", extra={"code": "last_owner_cert"})
         except ValueError as e:
             return self.json(400, refusal_words.refusal_body(e))
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
         try:
             active_revoked = cloud_sync_revocations(best_effort=False)
-        except OSError:
+        except (OSError, ValueError):
             return self.json(500, {"error": "revocation_sync_failed"})
         log("owner", f"revoked {count} cloud mTLS cert(s) ({tbs[:12] if tbs else device})")
         return self.json(200, {"revoked_count": count, "active_revocations": active_revoked},
                          {"Cache-Control": "no-store"})
+
+    def cloud_form(self, fields):
+        """The JSON object of a cloud route's body with these fields at most, or None after its 400."""
+        try:
+            data = json.loads((self.body() or b"{}").decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self.json(400, {"error": "invalid JSON body"})
+            return None
+        if not isinstance(data, dict):
+            self.json(400, {"error": "body must be a JSON object"})
+            return None
+        extra = sorted(set(data) - set(fields))
+        if extra:
+            self.json(400, {"error": f"unknown field {extra[0]}"})
+            return None
+        return data
+
+    def ui_cloud_cert_renew(self):
+        """POST /ui/cloud/certs/renew {"csr_pem", "db"?} (C-M10; the apps' CloudCertRenewer): a certificate that is
+        valid now renews itself, with a new key, through the gate alone, so a phone renews with no Mac. The certificate
+        alone is the caller (C2b-M5, PLAN-v2.md and C4: the renewer sends no Authorization), the owner's and a
+        device's alike (cloud_renew_caller): on the cloud socket, from the gate's own user, with a gate version that
+        this hub takes, its row live, and a device's of a device that the owner still has. The role, the device and the
+        name come from that row, never from the body. Its checks and the cap of live certificates of its name
+        (cloud_renew_refusal) go before the CSR is signed, outside LOCK, so a refused call costs no OpenSSL run; under
+        LOCK they are asked again, and the new certificate is registered beside the old one with renewed_from (C2b-S6):
+        the old one stays valid until its own end, so an answer that is lost costs nothing. 200: issue_device_cert's
+        answer with `device` and `role`."""
+        if not getattr(self, "cloud_socket", False):
+            if not self.ui_allowed():
+                return
+            return self.json(403, {"error": "a certificate renews itself only through the cloud gate",
+                                   "auth": "cloud_socket_only"})
+        cert = self.cloud_renew_caller()
+        if cert is None:
+            return
+        if not CFG.get("cloud_ca_dir"):
+            return self.json(503, {"error": "cloud CA is not configured on this hub"})
+        data = self.cloud_form(("csr_pem", "db"))
+        if data is None:
+            return
+        if "db" in data and data["db"] != kv_get("db_id"):
+            return self.json(409, refusal_words.answer("hub_changed"))
+        role, device = cert["role"], cert["device"]
+        refused = cloud_renew_refusal(cert)
+        if refused:
+            return self.json(*refused)
+        try:
+            issued = cloud_hub.issue_device_cert(CFG["cloud_ca_dir"], data.get("csr_pem"), cert["cn"],
+                                                 days=CLOUD_CERT_DAYS, log=lambda msg: log("hub", msg))
+        except ValueError as e:
+            return self.json(400, refusal_body(e))
+        with kit_lock():
+            refused = cloud_renew_refusal(cert)
+            if refused is None:
+                cloud_cert_register(issued["tbs_sha256"], device, role, issued["cn"], issued["not_after"],
+                                    renewed_from=cert["tbs_sha256"])
+        if refused:
+            return self.json(*refused)
+        log("owner" if role == "owner" else "hub",
+            f"{role}:{device} renewed its cloud certificate {cert['tbs_sha256'][:12]} as {issued['tbs_sha256'][:12]}")
+        return self.json(200, dict(issued, device=device, role=role), {"Cache-Control": "no-store"})
+
+    def cloud_renew_caller(self):
+        """The caller of POST /ui/cloud/certs/renew on the cloud socket, by its certificate alone (C2b-M5), or None after
+        its refusal. The request came from the gate's own user (its peer uid: on a cloud hub that uid must be set), with
+        a version of the gate that this hub takes, and with a certificate whose row is live, not revoked, and of a
+        device that team.json still holds (_cloud_cert_lookup). No bearer key is asked for; one that is sent must be
+        the owner's key for an owner certificate, or that device's key: a key that does not match is refused, never
+        taken as absent."""
+        if self.headers.get_all("Origin") or self.headers.get_all("Sec-Fetch-Site"):
+            self.json(403, {"error": "browser origins are not accepted"})
+            return None
+        expected = getattr(self.server, "cloud_gate_uid", None)
+        if (expected is None and cloud_mode()) or \
+                (expected is not None and cloud_hub.peer_uid(self.connection) != expected):
+            self.json(403, {"error": "unauthorized local peer on cloud socket", "auth": "cloud_peer_uid"})
+            return None
+        try:
+            cloud_hub.parse_cloud_headers(self.headers)
+        except ValueError as e:
+            self.json(403, dict(refusal_body(e), auth="cloud_cert_invalid"))
+            return None
+        cert = self._cloud_cert_lookup()
+        if cert is None:
+            return None
+        token = self.bearer()
+        if cert["role"] == "device":
+            self.ui_device = cert["device"]
+            if token is not None and not device_key_matches(cert["device"], token):
+                self.contact(cert["device"], "device_key_mismatch", f"this is not {cert['device']}'s device key")
+                return None
+        else:
+            self.ui_device = None
+            if token is not None and not owner_key_matches(token):
+                self.refuse_counted("owner", "owner_key_mismatch", "this is not the key of the owner's computer")
+                return None
+        return cert
+
+    def ui_cloud_device_pair(self):
+        """POST /ui/cloud/devices/pair {"db", "kind", "csr_pem", "label"?, "days"?, "request_id"?} (C-M5), the
+        owner's computer only, by the owner's own hand (owners_own_hand, C2b-M4: never an AI session with the owner
+        tools, nor a program), on a cloud hub: a new owner device, its device key and its certificate in one call, so
+        neither waits for the other (the third deadlock of the plan review). The device gets the next free name of its
+        kind (device_name_free), the certificate that name as its CN (signed outside LOCK), and cloud_pair_device does
+        the rest in the turn of the hub's writes. 201: {device, label, device_key, cert_pem, ca_pem, tbs_sha256, cn,
+        not_after}. The device key is in this answer alone: the hub keeps its SHA-256. The same request_id (a UUID)
+        with the same fields, within CLOUD_PAIR_KEEP, gives the same device and certificate again with a new device key
+        while that device has not called the hub (cloud_pair_again, C2b-S5): a lost answer takes none of the owner's
+        places. A pairing is never an owner tool, so it is no ui_command."""
+        if not self.ui_allowed():
+            return
+        try:
+            owners_own_hand(self, OWNER_DEVICE_HAND, "POST /ui/cloud/devices/pair")
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
+        if not cloud_mode():
+            return self.json(409, {"error": "a device pairs with its certificate on a Founderizer Cloud hub only",
+                                   "code": "not_cloud"})
+        if not CFG.get("cloud_ca_dir"):
+            return self.json(503, {"error": "cloud CA is not configured on this hub"})
+        data = self.cloud_form(("db", "kind", "csr_pem", "label", "days", "request_id"))
+        if data is None:
+            return
+        if data.get("db") != kv_get("db_id"):
+            return self.json(409, refusal_words.answer("hub_changed"))
+        request = None
+        if data.get("request_id") is not None:
+            request_id = data["request_id"]
+            try:
+                if not isinstance(request_id, str) or str(uuid.UUID(request_id)) != request_id.lower():
+                    raise ValueError()
+            except (ValueError, AttributeError):
+                return self.json(400, {"error": "request_id must be a UUID"})
+            request = (request_id.lower(), hashlib.sha256(json.dumps(
+                {k: data.get(k) for k in ("kind", "csr_pem", "label", "days")}, sort_keys=True).encode()).hexdigest())
+            try:
+                with kit_lock():
+                    again = cloud_pair_again(*request)
+            except Refusal as e:
+                return self.json(e.status, refusal_body(e))
+            if again is not None:
+                return self.json(201, again, {"Cache-Control": "no-store"})
+        kind, label, days = data.get("kind"), data.get("label"), data.get("days", CLOUD_CERT_DAYS)
+        if kind not in OWNER_DEVICE_KINDS:
+            return self.json(400, {"error": f"kind is one of {', '.join(sorted(OWNER_DEVICE_KINDS))}"})
+        if label is not None and not (isinstance(label, str) and 1 <= len(label) <= 40 and label.strip() == label
+                                      and "\n" not in label):
+            return self.json(400, {"error": "label must be 1 to 40 characters on one line"})
+        if type(days) is not int or not 1 <= days <= 365:
+            return self.json(400, {"error": "days must be between 1 and 365"})
+        taken = owner_devices()
+        if len(taken) >= OWNER_DEVICE_LIMIT:
+            return self.json(409, {"error": f"the owner has {OWNER_DEVICE_LIMIT} devices already: remove one first"})
+        device, named = device_name_free(kind, taken)
+        try:
+            issued = cloud_hub.issue_device_cert(CFG["cloud_ca_dir"], data.get("csr_pem"), device, days=days,
+                                                 log=lambda msg: log("hub", msg))
+        except ValueError as e:
+            return self.json(400, refusal_body(e))
+        try:
+            with kit_lock():
+                result = (request and cloud_pair_again(*request)) or \
+                    cloud_pair_device(device, label or named, kind, issued, request)
+        except Refusal as e:
+            return self.json(e.status, refusal_body(e))
+        return self.json(201, result, {"Cache-Control": "no-store"})

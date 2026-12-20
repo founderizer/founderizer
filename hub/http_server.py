@@ -336,6 +336,31 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         self.json(403, {"error": why, "auth": code})
         return False
 
+    def port_refused(self):
+        """The refusals of the hub's own port before any other check of a request: one that came through Tailscale
+        Funnel (funnel_refused), and on a cloud hub an owner or device route (cloud_tcp_refused). True when refused."""
+        return self.funnel_refused() or self.cloud_tcp_refused()
+
+    def cloud_tcp_refused(self):
+        """C-M4: on a cloud hub the hub's port is the private network's, for servers, helpers and agents. Each owner
+        and device route (all of /ui/, and the owner's board and records) answers 403 here, whatever the source
+        address says: 127.0.0.1, the hub's private address and each address of the fleet's range are nobody. The
+        owner and the owner's devices reach the hub only through its gate, with their certificate, on the cloud
+        socket (CloudUnixHandler, which this never refuses). The owner's and the devices' own checks refuse on this
+        port as well (cloud_owner_refused), for any route outside these paths. True when it refused."""
+        if getattr(self, "cloud_socket", False) or not cloud_mode():
+            return False
+        parts = self.route()[0]
+        if parts[:1] != ["ui"] and parts not in ([], ["board"], ["board.txt"], ["records"]):
+            return False
+        return self.cloud_owner_refused()
+
+    def cloud_owner_refused(self):
+        """The refusal of an owner or device check on the hub's port of a cloud hub (cloud_tcp_refused): True."""
+        self.close_connection = True
+        self.json(403, {"error": CLOUD_TCP_REFUSED, "auth": "cloud_tcp"}, {"Connection": "close"})
+        return True
+
     def funnel_refused(self):
         """Guard 6(a) of the connected apps (the build specification of the MCP address, section 1): a request that
         Tailscale Funnel brought from the Internet is never a request of this port, whatever its source address says,
@@ -413,6 +438,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         it names the owner in its code or takes the name from its path (GET /events/owner did, until the review of
         14 November 2026). address_only: for the one route that registers the key, which a computer calls before
         it has one (ui_owner_key), and for no other."""
+        if who == "owner" and cloud_mode() and not getattr(self, "cloud_socket", False):
+            return not self.cloud_owner_refused()       # C-M4: no address is the owner of a cloud hub
         if unplaced(who):
             return self.no_server(who)
         want, src = address_of(who), self.client_address[0]
@@ -681,6 +708,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 if mac_ua:
                     record_mac_build_taken(int(mac_ua.group(1)))
             return True
+        if cloud_mode():                # C-M4: neither the owner nor a device on a cloud hub's port
+            return not self.cloud_owner_refused()
         # The native app uses the existing owner machine identity. Fail closed if unset.
         if not address_of("owner"):
             self.json(503, {"error": "owner address is not configured"})
@@ -745,13 +774,14 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 "owner", "owner_key_required",
                 "this call came from the owner's computer without that computer's key. A program that started before "
                 "the key was made must start again. A program in a VM or a container on that computer is not the "
-                "owner. A computer that lost its key gets a new one with a second claim on the hub's server: "
-                "sh hub.sh --reclaim")
+                "owner. A computer that lost its key gets a new one with " + owner_key_again())
         if not owner_key_matches(token):
             return self.refuse_counted(
                 "owner", "owner_key_mismatch",
-                "this is not the key of the owner's computer. Open Founderizer on that computer: it registers its key "
-                "again by itself. Or make a second claim on the hub's server: sh hub.sh --reclaim")
+                "this is not the key of the owner's computer. " + (
+                    "A computer that lost its key gets a new one with " + owner_key_again() if cloud_mode() else
+                    "Open Founderizer on that computer: it registers its key again by itself. Or make a second claim "
+                    "on the hub's server: sh hub.sh --reclaim"))
         return True
 
     def refuse_counted(self, who, code, why):
@@ -775,6 +805,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         does not match is refused, never taken as absent, and a device whose key the owner removed is refused.
         Every request records the contact, also a refused one: otherwise a phone that reaches the hub and a phone
         that never arrives look the same on the devices page."""
+        if cloud_mode() and not getattr(self, "cloud_socket", False):
+            return not self.cloud_owner_refused()       # C-M4: a device of a cloud hub is its certificate
         token = self.bearer()
         if not owner_device_key(device):
             return self.contact(device, "device_not_enrolled", f"{device} has no key: enroll it from the owner's Mac")
@@ -983,7 +1015,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             if self.body_sent():
                 self.close_connection = True
                 return self.json(400, {"error": "a GET, HEAD or DELETE takes no body"})
-            if self.funnel_refused() or not self.host_allowed() or not self.origin_allowed():
+            if self.port_refused() or not self.host_allowed() or not self.origin_allowed():
                 return
             parts, _ = self.route()
             if parts[:1] == ["mcp"]:
@@ -999,7 +1031,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             if self.body_sent():
                 self.close_connection = True
                 return self.json(400, {"error": "a GET, HEAD or DELETE takes no body"})
-            if self.funnel_refused() or not self.host_allowed():
+            if self.port_refused() or not self.host_allowed():
                 return
             parts, query = self.route()
             if get_writes(parts) and not self.site_allowed():
@@ -1040,13 +1072,13 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             # never read here (ui_restore). By the route's own parts, as post() reads them.
             if self.route()[0] == ["ui", "restore"]:
                 self._raw, self.close_connection = None, True      # until ui_restore has read the whole body
-                if not self.funnel_refused() and self.host_allowed() and self.origin_allowed():
+                if not self.port_refused() and self.host_allowed() and self.origin_allowed():
                     self.post()
                 return
             # R15: a blob's bytes, read in pieces after the caller's checks (blobs_in), as a PUT is
             if self.route()[0][:2] in (["helper", "blobs"], ["ui", "blobs"]):
                 self._raw, self.close_connection = None, True
-                if not self.funnel_refused() and self.host_allowed() and self.origin_allowed():
+                if not self.port_refused() and self.host_allowed() and self.origin_allowed():
                     self.blobs_in(self.route()[0])
                 return
             if n > max(GOOGLE_UPLOAD_MAX, OUTPUTS_BODY_MAX, ATTACH_MAX):     # more than any route takes
@@ -1089,7 +1121,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             # that its client reads the refusal and no reset (refused_body_drop). The route never runs.
             file = self.file_route()
             try:
-                if self.funnel_refused() or not self.host_allowed() or not self.origin_allowed() or \
+                if self.port_refused() or not self.host_allowed() or not self.origin_allowed() or \
                         file and not self.file_sender_allowed():
                     return self.refused_body_drop(n)
                 # A file's bytes come UPLOAD_MOST at a time (HubServer.upload_slots): one more gets 503 at once.
@@ -1153,7 +1185,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             parts = self.route()[0]
             if parts[:2] not in (["helper", "blobs"], ["ui", "blobs"]):
                 return self.json(405, {"error": "this path takes no PUT"})
-            if not self.funnel_refused() and self.host_allowed() and self.origin_allowed():
+            if not self.port_refused() and self.host_allowed() and self.origin_allowed():
                 self.blobs_in(parts)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -2169,6 +2201,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_vault_intake()
         if parts == ["ui", "vault", "pin"]:
             return self.ui_vault_pin()
+        if parts == ["ui", "vault", "launch"]:     # Founderizer Cloud (C-M6)
+            return self.ui_vault_launch()
         if parts == ["ui", "vault", "recovery"]:
             return self.ui_vault_recovery()
         if parts == ["ui", "vault", "grant"]:
@@ -2197,6 +2231,10 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_cloud_cert_enroll()
         if parts == ["ui", "cloud", "certs", "revoke"]:
             return self.ui_cloud_cert_revoke()
+        if parts == ["ui", "cloud", "certs", "renew"]:       # C-M10: any live certificate, through the gate alone
+            return self.ui_cloud_cert_renew()
+        if parts == ["ui", "cloud", "devices", "pair"]:      # C-M5
+            return self.ui_cloud_device_pair()
         if len(parts) == 3 and parts[:2] == ["ui", "mcp"] and parts[2] in ("connect", "finish", "disconnect", "check",
                                                                          "package", "find"):
             return getattr(self, "ui_mcp_" + parts[2])()
@@ -2778,14 +2816,32 @@ class CloudUnixHandler(Handler):
     def do_POST(self):
         if self._cloud_gate_route():
             super().do_POST()
+        else:
+            self.cloud_refused_body()
 
     def do_PUT(self):
         if self._cloud_gate_route():
             super().do_PUT()
+        else:
+            self.cloud_refused_body()
 
     def do_DELETE(self):
         if self._cloud_gate_route():
             super().do_DELETE()
+
+    def cloud_refused_body(self):
+        """After a refusal before the route (_cloud_gate_route: an unknown, revoked or removed certificate, a route or
+        a Host of no cloud request): the body's bytes, read and dropped (refused_body_drop), as the hub's port does
+        for its refusals before a body. A close with bytes unread resets the connection, and the gate then gives the
+        device a 502 or nothing in place of its 403, so a revoked phone could not tell that it was revoked."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except (ValueError, AttributeError):
+            return
+        most = max(GOOGLE_UPLOAD_MAX, OUTPUTS_BODY_MAX, ATTACH_MAX)        # do_POST's own bound of a body
+        if 0 < n <= most and not self.headers.get_all("Transfer-Encoding"):
+            with contextlib.suppress(OSError):
+                self.refused_body_drop(n)
 
 
 def key_by_server(agent):
@@ -3246,6 +3302,10 @@ def main():
     ap.add_argument("--cloud-gate-uid", type=int, help="expected OS peer UID of cloud_gate.py on --cloud-socket")
     ap.add_argument("--cloud-socket-mode", type=lambda v: int(v, 8), default=None,
                     help="octal permission mode for --cloud-socket (default 0600, never world-accessible)")
+    ap.add_argument("--cloud-hub-config", metavar="HUB_JSON", help=f"root's hub.json of a Founderizer Cloud hub; "
+                                                                   f"default: {CLOUD_HUB_CONFIG}")
+    ap.add_argument("--no-cloud-config", action="store_true", help="never take root's hub.json: for a hub that a "
+                    "self-test or a test starts beside the fleet's own hub on its machine (as --parent-pipe does)")
     args = ap.parse_args()
     if args.parent_pipe is not None:        # first, before this hub takes its records
         threading.Thread(target=stop_with_parent, args=(args.parent_pipe,), name="parent-pipe", daemon=True).start()
@@ -3265,6 +3325,13 @@ def main():
         gate_uid=args.cloud_gate_uid,
         socket_mode=args.cloud_socket_mode,
     )
+    # C-M8: root's hub.json of a cloud hub, so its unit needs no --cloud-* flag. Only the fleet's own hub takes it
+    # (C2b-M1): a hub that a test or selftest.py starts on the same machine (--parent-pipe, --no-cloud-config) would take
+    # the owner's bootstrap, write the real revoked.txt and bind the owner's socket path, and refuse its own /ui routes.
+    if args.cloud_hub_config:
+        CFG["cloud_hub_config"] = args.cloud_hub_config
+    if args.parent_pipe is None and not args.no_cloud_config:
+        cloud_load_config()
     with open(args.team, encoding="utf-8") as f:
         TEAM.update(json.load(f))
     # The file the hub starts with has passed no check of its own: it is read, never validated. So read the rules
@@ -3302,6 +3369,10 @@ def main():
     walled, unwalled = wal_on()             # a read of the state reads its own moment, without LOCK (state_moment)
     if walled:
         readers_for(os.path.abspath(db_path))
+    try:            # C2b-S2: a cloud hub's fleet id is hub.json's before any thread can ask fleet_id()
+        cloud_fleet_checked()
+    except Exception as e:      # records of another fleet: the cloud socket stays shut (cloud_start says so again)
+        print(f"Founderizer Cloud: {e}. The cloud socket stays shut.", flush=True)
     try:
         os_user_refresh()                   # the hold of one OS user for each agent holds from the first request
     except Exception as e:                  # a damaged row must not stop the start: the sweep makes it again
@@ -3418,7 +3489,7 @@ def main():
     print(f"Founderizer hub on http://{host}:{port}  board: http://{host}:{port}/board")
     print(f"It answers the Host values: {', '.join(sorted(allowed_hosts(server.server_address)))}.", flush=True)
     print(f"Agents: {', '.join(agents())}. Records: {db_path}.")
-    if address_of("owner") and owner_key() is None:
+    if address_of("owner") and owner_key() is None and not cloud_mode():      # a cloud owner is never an address
         # In the service's own output, as the lines above: an operator reads it at the start. A key file that is gone
         # takes the key with it, and nothing on a screen says so.
         print("This hub holds no key of the owner's computer, so it knows that computer by its address alone, and so "

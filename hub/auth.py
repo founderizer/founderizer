@@ -356,7 +356,8 @@ MOBILE_ANSWERED = 50            # answered Needs-you items that the phone reads,
 MOBILE_SEEN = 60                # seconds: a helper seen this recently is online in both apps (helperIsRecent)
 DEVICE_PATHS = (("/ui/mobile", ("GET",)), ("/ui/state", ("GET",)), ("/ui/knowledge", ("GET",)),
                 ("/ui/owner/devices", ("GET",)), ("/ui/messages", ("POST",)),
-                ("/ui/tasks", ("GET", "POST")), ("/ui/wait", ("GET",)))
+                ("/ui/tasks", ("GET", "POST")), ("/ui/wait", ("GET",)),
+                ("/ui/cloud/certs/renew", ("POST",)))      # C-M10: a phone renews its own cloud certificate
 DEVICE_PUSH = re.compile(r"/ui/owner/devices/[a-z][a-z0-9-]{1,30}/(push|recovery/held)")   # a device's own token
 #                                                       (push), and that it holds its copy of the recovery code (V12)
 # The owner's files (owner feature attachments), by their own rule: POST /ui/attachments sends one before its message,
@@ -883,6 +884,16 @@ def enroll_device(device, code, signing=None, kind="iphone", address=None, code_
     return {"device": device, "label": label, "key": key, "since": t0}
 
 
+def device_name_free(kind, taken):
+    """(name, label) of a new owner device of this kind: "iphone" and "iPhone", then "iphone-2" and "iPhone 2", and so
+    on, the first name that `taken` does not hold (enroll_new_device, cloud_pair_device)."""
+    number, named = 1, OWNER_DEVICE_KINDS[kind]
+    while (named["name"] if number == 1 else f"{named['name']}-{number}") in taken:
+        number += 1
+    return (named["name"], named["label"]) if number == 1 else \
+        (f"{named['name']}-{number}", f"{named['label']} {number}")
+
+
 def enroll_new_device(address, code, signing=None, kind="iphone", bucket=None):
     """POST /ui/owner/enroll from an address that no owner device has (device_by_code): the open code for a new phone
     adds it to team.json as "iPhone" (then "iPhone 2", ...) with the address it calls from, and then gives its key as
@@ -898,11 +909,7 @@ def enroll_new_device(address, code, signing=None, kind="iphone", bucket=None):
     if not row:
         ins("INSERT INTO owner_device_tries(device,ts) VALUES(?,?)", (tries, t0))
         raise Refusal(403, code="not_owner_device_no_code", names={"address": address})
-    taken, number, named = owner_devices(), 1, OWNER_DEVICE_KINDS[kind]
-    while (named["name"] if number == 1 else f"{named['name']}-{number}") in taken:
-        number += 1
-    device, label = (named["name"], named["label"]) if number == 1 else \
-        (f"{named['name']}-{number}", f"{named['label']} {number}")
+    device, label = device_name_free(kind, owner_devices())
 
     def change(team):
         team["owner_devices"] = dict(sorted(dict(team.get("owner_devices") or {},
@@ -963,23 +970,210 @@ def save_owner_device(body):
 
 
 CLOUD_REVOKE_LOCK = threading.Lock()
+# **A Founderizer Cloud hub** (C-M4, C-M8): root's first boot writes its settings to CLOUD_HUB_CONFIG (hubsetup.py
+# cloud_hub_text), which the hub reads at its start (cloud_load_config), so its unit stays `python3 -m hub` and neither
+# `fleet.py service hub` nor unit_follows_code can take them away. On such a hub no address is the owner's: team.json
+# names the owner CLOUD_OWNER, an owner device has the address CLOUD_DEVICE_ADDRESS, and the hub's port refuses
+# every owner and device route (Handler.cloud_tcp_refused). The owner and the owner's devices reach the hub only through
+# the gate, with a certificate of the Hub CA, on the cloud socket (CloudUnixHandler). Neither word is an address, so
+# validate_team takes both on every hub (C2b-M2): verify.py, releases.py and join.sh check a cloud team.json with an
+# empty CFG, and no caller of a self-hosted hub has either word as its address.
+CLOUD_HUB_CONFIG = "/etc/founderizer/cloud/hub.json"
+CLOUD_OWNER = "cloud-owner"
+CLOUD_DEVICE_ADDRESS = "cloud-device"               # what pairing writes (cloud_pair_device), and no other word
+CLOUD_BOOTSTRAP_TAKEN = "cloud_bootstrap_taken"     # kv: cloud_hub.bootstrap_mark of the bootstrap-owner.json taken
+CLOUD_CERT_DAYS = 90                # a device or owner certificate's life (cloud_hub.issue_device_cert's default)
+CLOUD_CERT_WARN = 14 * 86400        # the hub says so when an identity's newest certificate ends within this (C-M10)
+CLOUD_CERTS_PER_DEVICE = 8          # live certificates of one name (role, device, cn): renewals that a lost answer
+                                    # left stay until their end, and a client that renews in a loop meets this; each
+                                    # owner computer has a name of its own, so one does not fill the others' place
+CLOUD_OWNER_EVERY = 5.0             # seconds between looks at bootstrap-owner.json while a cloud hub has no owner
+                                    # certificate and keeps its socket shut (cloud_owner_waiting, C2b-S3)
+CLOUD_PAIR_KEEP = 86400             # seconds that a pairing's request_id gives its device again (cloud_pairs, C2b-S5)
+CLOUD_JOIN_LIFE = 3600              # a cloud join code: vault.py LAUNCH_MAX_TTL, the owner's launch window (C-M3)
+CLOUD_JOIN_CODE = re.compile(r"[A-Za-z0-9_-]{12,128}")     # the platform's (CONTRACTS.md) and join.sh --cloud's form
+CLOUD_JOIN_BYTES = 24               # random bytes of a cloud join code: secrets.token_urlsafe gives 32 characters
+CLOUD_MANAGED = "This fleet runs on Founderizer Cloud; server updates and setup run automatically without SSH."
+CLOUD_TCP_REFUSED = ("this is a Founderizer Cloud hub: the owner and the owner's devices reach it only through its "
+                     "gate, with their certificate")
 
 
-def cloud_cert_register(tbs_sha256, device, role, cn, not_after, created=None):
+def cloud_mode():
+    """True on a Founderizer Cloud hub: hub.json says cloud_mode, also when the rest of it could not be taken (then the
+    socket stays shut and the owner is still nobody on the hub's port)."""
+    return CFG.get("cloud_mode") is True
+
+
+def cloud_root_step_refusal():
+    """C-M11: the one answer of an owner route that asks for a root step over SSH on the hub (a key's proof file, a
+    join line that installs Tailscale): a cloud hub has no SSH, and its first boot and root's maintenance do those
+    steps. (status, body), and as a Refusal: cloud_root_step_refused()."""
+    return 409, {"error": CLOUD_MANAGED, "code": "cloud_managed"}
+
+
+def cloud_root_step_refused():
+    return Refusal(409, CLOUD_MANAGED, extra={"code": "cloud_managed"})
+
+
+def cloud_load_config(path=None):
+    """hub.json at the hub's start, before cloud_start (C-M8, C2a-S7): its settings into CFG (cloud_configure, and
+    cloud_mode, the fleet's id, its private range and the hub's private address). None when there is no file: no cloud
+    hub. A file that is there and cannot be read or checked still makes this a cloud hub, with its socket shut
+    (cloud_config_error, which cloud_start says): such a hub never falls back to an owner known by an address."""
+    path = path or CFG.get("cloud_hub_config") or CLOUD_HUB_CONFIG
+    try:
+        conf = cloud_hub.hub_config(cloud_hub.read_json_file(path))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        CFG.update(cloud_mode=True, cloud_config_error=f"{path}: {type(e).__name__}: {e}"[:400])
+        print(f"Founderizer Cloud: {CFG['cloud_config_error']}. The cloud socket stays shut.", flush=True)
+        return None
+    if not conf["cloud_mode"]:
+        return conf
+    CFG.update(cloud_mode=True, cloud_fleet_id=conf["fleet_id"], cloud_private_cidr=conf["private_cidr"],
+               cloud_hub_ip=conf["hub_private_ip"], cloud_config_error=None)
+    cloud_configure(socket_path=conf["socket"], ca_dir=conf["ca_dir"], revoked_path=conf["revoked"],
+                    hosts=conf["hosts"], gate_uid=conf["gate_uid"], socket_mode=conf["socket_mode"],
+                    revoked_lock=conf["revoked_lock"], bootstrap_owner=conf["bootstrap_owner"])
+    return conf
+
+
+def cloud_fleet_checked():
+    """A cloud hub's records are of hub.json's fleet: the hub keeps that id as its own (fleet_id) when it has none yet,
+    and a hub whose records name another fleet opens no socket (ValueError), since the owner signs statements for the
+    fleet that hub.json names (C-M2 e). main() asks it as soon as the records are open, before any thread of the hub
+    can ask fleet_id() (C2b-S2); cloud_start asks it again before its socket."""
+    fleet = CFG.get("cloud_fleet_id")
+    if not fleet:
+        return
+    with LOCK:
+        held = kv_get("fleet_id")
+        if held is None:
+            kv_set("fleet_id", fleet)
+        elif held != fleet:
+            raise ValueError(cloud_fleet_mismatch(held, fleet))
+
+
+def cloud_fleet_mismatch(held, fleet):
+    """The words of a cloud hub whose records are of another fleet than hub.json's (cloud_fleet_checked, fleet_id)."""
+    return f"fleet id mismatch: this hub's records are of the fleet {held}, and hub.json names {fleet}"
+
+
+def cloud_take_bootstrap(path=None):
+    """bootstrap-owner.json (cloud_hub.bootstrap_owner) at the hub's start, before its socket opens (C-M1, C2a-M1,
+    C2a-M2). Root writes it in root's own folder, so the hub reads it at each start and takes each content once
+    (CLOUD_BOOTSTRAP_TAKEN): a key that the owner's computer registered later is never put back by a restart.
+
+    Taking it: after a reclaim (`reclaimed`), every certificate but the new owner's is revoked, and with only
+    `revoke_before` each one that the hub registered at or before that time; the owner's certificate is registered as
+    the owner's (never taken out of revoked); the owner key's SHA-256 is kept (keep_owner_key) when it is not the
+    one there. The mark goes last, so a hub that stops in the middle takes it all again at its next start, which
+    changes nothing that is done. cloud_start then writes revoked.txt, under its shared lock, before it binds.
+
+    "none" (no file), "same" (taken before) or "taken". A file that is there and cannot be taken raises (OSError,
+    ValueError), and the socket stays shut: a reclaim that the hub cannot read must not let a lost device in."""
+    path = path or CFG.get("cloud_bootstrap_owner")
+    if not path:
+        return "none"
+    try:
+        raw = cloud_hub.read_json_file(path)
+    except FileNotFoundError:
+        return "none"
+    said = cloud_hub.bootstrap_owner(raw, CFG.get("cloud_fleet_id"))
+    mark = cloud_hub.bootstrap_mark(said)       # C2b-S8: a key that a later release reads makes no new mark
+    if owner_key_path() is None:
+        raise OSError("this hub keeps no file of the owner's key, so it cannot take bootstrap-owner.json")
+    tbs = said["owner_cert_tbs_sha256"]
+    with LOCK:
+        if kv_get(CLOUD_BOOTSTRAP_TAKEN) == mark:
+            return "same"
+        ts = now()
+        with transaction():
+            if said["reclaimed"]:
+                revoked = DB.execute("UPDATE cloud_device_certs SET revoked_at=? WHERE revoked_at IS NULL AND "
+                                     "tbs_sha256<>?", (ts, tbs)).rowcount
+            elif said["revoke_before"]:
+                revoked = DB.execute("UPDATE cloud_device_certs SET revoked_at=? WHERE revoked_at IS NULL AND "
+                                     "tbs_sha256<>? AND created<=?", (ts, tbs, said["revoke_before"])).rowcount
+            else:
+                revoked = 0
+            revoked += cloud_cert_descendants_revoked(ts, keep=tbs)
+            DB.execute("INSERT OR IGNORE INTO cloud_device_certs(tbs_sha256, device, role, cn, not_after, created, "
+                       "revoked_at) VALUES(?, 'owner', 'owner', ?, ?, ?, NULL)",
+                       (tbs, said["owner_cert_cn"], float(said["owner_cert_not_after"]), ts))
+            row = DB.execute("SELECT role, revoked_at FROM cloud_device_certs WHERE tbs_sha256=?", (tbs,)).fetchone()
+        if row["role"] != "owner" or row["revoked_at"] is not None:
+            log("hub", f"the owner certificate {tbs[:12]} of bootstrap-owner.json is revoked or no owner's in this "
+                       f"hub's records: it stays so")
+        held = owner_key()
+        if not held or held.get("sha256") != said["owner_key_sha256"]:
+            keep_owner_key(said["owner_key_sha256"])
+        kv_set(CLOUD_BOOTSTRAP_TAKEN, mark)
+    log("hub", f"took bootstrap-owner.json: the owner certificate {tbs[:12]}"
+               + (f", and revoked {revoked} certificates of before the reclaim" if revoked else ""))
+    return "taken"
+
+
+def cloud_cert_register(tbs_sha256, device, role, cn, not_after, created=None, renewed_from=None):
     """Persist an issued cloud mTLS device certificate in SQLite (`role` is 'owner' or 'device')."""
+    with transaction():
+        cloud_cert_row(tbs_sha256, device, role, cn, not_after, created, renewed_from)
+
+
+def cloud_cert_row(tbs_sha256, device, role, cn, not_after, created=None, renewed_from=None):
+    """cloud_cert_register's row, inside the caller's transaction (cloud_pair_device writes it with the device's key,
+    ui_cloud_cert_renew with the certificate that renewed into it: renewed_from, C2b-S6)."""
+    in_transaction("cloud_cert_row")
     if role not in ("owner", "device"):
         raise ValueError("cloud cert role must be owner or device")
     if not isinstance(tbs_sha256, str) or not cloud_hub.HEX64.fullmatch(tbs_sha256.lower()):
         raise ValueError("invalid tbs_sha256")
     if not isinstance(cn, str) or not cloud_hub.DEVICE_CN.fullmatch(cn):
         raise ValueError("invalid cn")
+    if renewed_from is not None and not cloud_hub.HEX64.fullmatch(renewed_from):
+        raise ValueError("invalid renewed_from")
     ts = now() if created is None else float(created)
-    with transaction():
-        DB.execute(
-            "INSERT INTO cloud_device_certs(tbs_sha256, device, role, cn, not_after, created, revoked_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, NULL)",
-            (tbs_sha256.lower(), device, role, cn, float(not_after), ts),
-        )
+    DB.execute(
+        "INSERT INTO cloud_device_certs(tbs_sha256, device, role, cn, not_after, created, revoked_at, renewed_from) "
+        "VALUES(?, ?, ?, ?, ?, ?, NULL, ?)",
+        (tbs_sha256.lower(), device, role, cn, float(not_after), ts, renewed_from),
+    )
+
+
+def cloud_cert_descendants_revoked(ts, keep=None):
+    """Inside a transaction (C2b-S6): each live certificate that a revoked one renewed into (renewed_from), and each
+    one that those renewed into, is revoked too, so a revocation of a lost device's certificate also ends what a thief
+    renewed it into. A renewal keeps the certificate that renewed (a lost answer costs nothing), so the two cannot be
+    told apart: the chain goes as a whole. `keep`: the one certificate that stays (the owner's of a bootstrap). The
+    number that this revoked. Records with no renewed_from (a copy of before the column that no migration reached
+    yet) hold no renewal, so they have no chain to end, and a write of revoked.txt still goes."""
+    in_transaction("cloud_cert_descendants_revoked")
+    if not any(r[1] == "renewed_from" for r in DB.execute("PRAGMA table_info(cloud_device_certs)").fetchall()):
+        return 0
+    total = 0
+    while True:
+        done = DB.execute("UPDATE cloud_device_certs SET revoked_at=? WHERE revoked_at IS NULL AND tbs_sha256<>? AND "
+                          "renewed_from IN (SELECT tbs_sha256 FROM cloud_device_certs WHERE revoked_at IS NOT NULL)",
+                          (ts, keep or "")).rowcount
+        if done <= 0:
+            return total
+        total += done
+
+
+def cloud_owner_live(t0=None):
+    """True while the records hold a live owner certificate: registered as the owner's, not revoked, not ended. No
+    revoke may leave a cloud hub with none (C2b-S6)."""
+    return q1("SELECT 1 FROM cloud_device_certs WHERE role='owner' AND revoked_at IS NULL AND not_after>?",
+              (now() if t0 is None else t0,)) is not None
+
+
+def cloud_owner_seen():
+    """True once the records hold an owner certificate in any state: a bootstrap-owner.json was taken. A cloud hub
+    opens its socket only then (cloud_start, C2b-S3). An owner certificate that ended later keeps it open (N1): while
+    the owner's computer stays closed past its certificate's end, each phone with a live certificate still reaches the
+    hub after a restart, and renews itself."""
+    return q1("SELECT 1 FROM cloud_device_certs WHERE role='owner' LIMIT 1") is not None
 
 
 def cloud_cert_revoke_device_rows(device, ts=None):
@@ -1010,30 +1204,43 @@ def cloud_cert_prune_removed_devices(ts=None):
 
 
 def cloud_cert_revoke_tbs(tbs_sha256, ts=None):
-    """Revoke one specific cloud certificate by its 64-hex `tbs_sha256` digest."""
+    """Revoke one specific cloud certificate by its 64-hex `tbs_sha256` digest, and each one that it renewed into
+    (cloud_cert_descendants_revoked, C2b-S6)."""
+    with transaction():
+        return cloud_cert_revoke_tbs_rows(tbs_sha256, ts)
+
+
+def cloud_cert_revoke_tbs_rows(tbs_sha256, ts=None):
+    """cloud_cert_revoke_tbs inside the caller's transaction: the number of certificates that it revoked."""
+    in_transaction("cloud_cert_revoke_tbs_rows")
     if not isinstance(tbs_sha256, str) or not cloud_hub.HEX64.fullmatch(tbs_sha256.lower()):
         raise ValueError("tbs_sha256 must be 64 lowercase hex characters")
     at = now() if ts is None else float(ts)
-    with transaction():
-        cur = DB.execute(
-            "UPDATE cloud_device_certs SET revoked_at=? WHERE tbs_sha256=? AND revoked_at IS NULL",
-            (at, tbs_sha256.lower()),
-        )
-    return cur.rowcount
+    cur = DB.execute(
+        "UPDATE cloud_device_certs SET revoked_at=? WHERE tbs_sha256=? AND revoked_at IS NULL",
+        (at, tbs_sha256.lower()),
+    )
+    return cur.rowcount + cloud_cert_descendants_revoked(at)
 
 
 CLOUD_SOCKET_ACTIVE = False  # Set True while the cloud Unix socket server is actively serving (Track B · B2b).
-CLOUD = {"server": None, "thread": None, "socket_path": None, "socket_id": None, "revoked_dirty": None}
+CLOUD = {"server": None, "thread": None, "socket_path": None, "socket_id": None, "revoked_dirty": None,
+         "owner_wait": None}      # owner_wait: the Event of cloud_owner_waiting while it runs (C2b-S3)
 # Invariant: NEVER acquire LOCK or call log()/q()/ins() while holding CLOUD_LOCK.
 # Canonical lock order is strictly: LOCK -> CLOUD_REVOKE_LOCK -> CLOUD_LOCK.
 CLOUD_LOCK = threading.Lock()
 
 
-def cloud_configure(*, socket_path=None, ca_dir=None, revoked_path=None, hosts=None, gate_uid=None, socket_mode=None):
-    """Store opt-in Founderizer Cloud runtime settings in CFG (Track B · B2b).
+def cloud_configure(*, socket_path=None, ca_dir=None, revoked_path=None, hosts=None, gate_uid=None, socket_mode=None,
+                    revoked_lock=None, bootstrap_owner=None):
+    """Store opt-in Founderizer Cloud runtime settings in CFG (Track B · B2b; hub.json's through cloud_load_config).
 
     Passing None leaves an existing key unchanged (so callers cannot reset `gate_uid` or `socket_mode` to None here).
     """
+    if revoked_lock is not None:
+        CFG["cloud_revoked_lock"] = os.path.expanduser(revoked_lock) if revoked_lock else None
+    if bootstrap_owner is not None:
+        CFG["cloud_bootstrap_owner"] = os.path.expanduser(bootstrap_owner) if bootstrap_owner else None
     if socket_path is not None:
         CFG["cloud_socket"] = os.path.expanduser(socket_path) if socket_path else None
     if ca_dir is not None:
@@ -1076,7 +1283,7 @@ def _cloud_teardown(srv, th, sock_path, sock_id, unlink=True):
                 os.unlink(sock_path)
 
 
-def cloud_start():
+def cloud_start(waiter=None):
     """Start the Founderizer Cloud Unix-socket listener after merging/syncing `revoked.txt` fail-closed (Track B · B2b).
 
     - Canonical lock order is strictly `LOCK -> CLOUD_REVOKE_LOCK -> CLOUD_LOCK`: `cloud_merge_revocation_file()`
@@ -1085,13 +1292,22 @@ def cloud_start():
     - Fail-closed for the cloud socket ONLY (B1 R4 nit #4): any error in `cloud_merge_revocation_file()` marks
       `revoked_dirty` (preventing later syncs from overwriting the unmerged file) and leaves the cloud socket OFF
       while letting the hub's normal TCP listener run so the owner is never locked out of their hub.
+    - A cloud hub (C2b-S2, C2b-S3): records of another fleet keep the socket shut for good; records with no owner
+      certificate at all (a start between root's hub.json and its bootstrap-owner.json) keep it shut until that file
+      comes, which cloud_owner_waiting reads again (`waiter`: its Event, when it is the caller: once set, nothing
+      binds). An owner certificate that ended keeps it open (cloud_owner_seen, N1).
     """
     global CLOUD_SOCKET_ACTIVE
     with CLOUD_LOCK:
+        if waiter is not None and waiter.is_set():      # cloud_stop, or a start that bound, ended this waiter
+            return None
         prev = _cloud_detach_locked()
     if prev[0] is not None:
         _cloud_teardown(*prev, unlink=True)
 
+    if CFG.get("cloud_config_error"):
+        log("hub", f"cloud socket disabled: hub.json was not taken ({CFG['cloud_config_error']})")
+        return None
     revoked_path = CFG.get("cloud_revoked_path")
     socket_path = CFG.get("cloud_socket")
     if not revoked_path and not socket_path:
@@ -1099,6 +1315,19 @@ def cloud_start():
     if socket_path and not revoked_path:
         log("hub", "cloud socket disabled: cloud_revoked_path is required when cloud_socket is set")
         return None
+    if cloud_mode():
+        try:            # main() asked it first (C2b-S2): records of another fleet keep the socket shut for good
+            cloud_fleet_checked()
+        except Exception as e:
+            log("hub", f"cloud socket disabled: {e}" if isinstance(e, ValueError) else
+                f"cloud socket disabled: the fleet id of the records could not be checked ({type(e).__name__}: {e})")
+            return None
+        try:            # the owner of root's first boot or reclaim, before revoked.txt is written and the socket opens
+            cloud_take_bootstrap()
+        except Exception as e:
+            log("hub", f"cloud socket disabled: bootstrap-owner.json was not taken ({type(e).__name__}: {e})")
+            cloud_owner_wait_later(waiter)      # a file that root writes again (a reclaim) is read again
+            return None
     try:
         cloud_merge_revocation_file(revoked_path)
     except Exception as e:
@@ -1107,6 +1336,12 @@ def cloud_start():
         log("hub", f"cloud socket disabled: startup revocation merge failed ({type(e).__name__}: {e})")
         return None
     if not socket_path:
+        return None
+    if cloud_mode() and not cloud_owner_seen():
+        if waiter is None:
+            log("hub", f"cloud socket waits: the records hold no owner certificate, and the hub reads "
+                       f"bootstrap-owner.json again each {CLOUD_OWNER_EVERY:g} seconds")
+        cloud_owner_wait_later(waiter)
         return None
     raw_hosts = CFG.get("cloud_hosts") or ()
     hosts = frozenset(
@@ -1131,6 +1366,8 @@ def cloud_start():
     bind_err = None
     srv = None
     with CLOUD_LOCK:
+        if waiter is not None and waiter.is_set():      # cloud_stop came while this waiter looked: it binds nothing
+            return None
         try:
             srv = cloud_hub.create_cloud_socket(socket_path, CloudUnixHandler, mode=mode, allow_uid=gate_uid)
         except Exception as e:
@@ -1148,6 +1385,9 @@ def cloud_start():
                 CLOUD["socket_path"] = socket_path
                 CLOUD["socket_id"] = sock_id
                 CLOUD_SOCKET_ACTIVE = True
+                ended, CLOUD["owner_wait"] = CLOUD["owner_wait"], None
+                if ended is not None:           # the socket is open: no waiter binds it again
+                    ended.set()
             except BaseException:
                 CLOUD_SOCKET_ACTIVE = False
                 CLOUD["server"] = None
@@ -1170,10 +1410,61 @@ def cloud_start():
 
 
 def cloud_stop(unlink=True):
-    """Stop the Founderizer Cloud Unix-socket listener cleanly and unlink only our own bound socket inode."""
+    """Stop the Founderizer Cloud Unix-socket listener cleanly and unlink only our own bound socket inode, and end a
+    cloud_owner_waiting that waits to open it."""
     with CLOUD_LOCK:
+        ended, CLOUD["owner_wait"] = CLOUD["owner_wait"], None
+        if ended is not None:
+            ended.set()
         state = _cloud_detach_locked()
     _cloud_teardown(*state, unlink=unlink)
+
+
+def cloud_owner_wait_later(waiter=None):
+    """C2b-S3: a cloud hub that keeps its socket shut for want of an owner (no owner certificate, or a
+    bootstrap-owner.json that it could not take) reads that file again: root's first boot writes hub.json before it,
+    and a hub that starts in between must open its socket once the owner is there, with no restart. One waiting thread
+    at a time (CLOUD["owner_wait"]); a call from that thread itself (`waiter`) starts none."""
+    if waiter is not None:
+        return
+    with CLOUD_LOCK:
+        if CLOUD["owner_wait"] is not None:
+            return
+        stop = CLOUD["owner_wait"] = threading.Event()
+    threading.Thread(target=cloud_owner_waiting, args=(stop,), name="cloud-owner-wait", daemon=True).start()
+
+
+def cloud_bootstrap_seen():
+    """What changes when root writes bootstrap-owner.json (its inode, size and time), or None with no such file."""
+    path = CFG.get("cloud_bootstrap_owner")
+    try:
+        info = os.stat(path) if path else None
+    except OSError:
+        return None
+    return (info.st_ino, info.st_size, info.st_mtime_ns) if info else None
+
+
+def cloud_owner_waiting(stop):
+    """cloud_owner_wait_later's thread: each CLOUD_OWNER_EVERY seconds, while `stop` is not set, a look at
+    bootstrap-owner.json; when it changed (and once at first, for a file that came while this thread began), one
+    cloud_start, which takes it and opens the socket once the records hold an owner certificate. It ends when the
+    socket is open or cloud_stop ends it."""
+    seen = object()
+    try:
+        while not stop.wait(CLOUD_OWNER_EVERY):
+            now_seen = cloud_bootstrap_seen()
+            if now_seen == seen:
+                continue
+            seen = now_seen
+            try:
+                if cloud_start(waiter=stop) is not None:
+                    return
+            except Exception:
+                print_fault()
+    finally:
+        with CLOUD_LOCK:
+            if CLOUD["owner_wait"] is stop:
+                CLOUD["owner_wait"] = None
 
 
 def cloud_device_still_valid(device, tbs_sha256):
@@ -1190,9 +1481,43 @@ def cloud_device_still_valid(device, tbs_sha256):
     return row["role"] == "device" and row["device"] == device and device in owner_devices()
 
 
+def cloud_revoked_lock_path(target):
+    """revoked.txt's shared lock (C2a-M2): hub.json's revoked_lock, else revoked.lock beside revoked.txt, the name that
+    root's first boot gives it (hubsetup.CLOUD_REVOKED_LOCK)."""
+    return CFG.get("cloud_revoked_lock") or os.path.join(os.path.dirname(os.path.abspath(target)), "revoked.lock")
+
+
+def cloud_revocations_merged(target, ts):
+    """Under revoked.txt's shared lock and LOCK, before each write of it (C2a-M2): every digest that revoked.txt holds
+    is revoked in the records too. That is a digest that root added while the hub ran (`cloud-reclaim`), and one of a
+    certificate that a restored copy of the records does not know (kept as a tombstone with `not_after = now + 365
+    days`, so it stays in revoked.txt for 366 days with REVOKE_SKEW_GRACE). So the write keeps each of them, and a
+    digest leaves revoked.txt only when its certificate ended, by the records, more than REVOKE_SKEW_GRACE ago. A file
+    that is there and is not in its form (no `# end`, a line that is no digest) raises ValueError: nothing is written
+    over it. Last, each certificate that a revoked one renewed into is revoked too (cloud_cert_descendants_revoked,
+    C2b-S6), so no write of revoked.txt leaves a renewal of a revoked certificate out."""
+    existing = cloud_hub.read_revocation_list(target)
+    with transaction():
+        for digest in sorted(existing):
+            row = DB.execute("SELECT revoked_at FROM cloud_device_certs WHERE tbs_sha256=?", (digest,)).fetchone()
+            if row is not None:
+                if row["revoked_at"] is None:
+                    DB.execute("UPDATE cloud_device_certs SET revoked_at=? WHERE tbs_sha256=?", (ts, digest))
+            else:
+                DB.execute(
+                    "INSERT INTO cloud_device_certs(tbs_sha256, device, role, cn, not_after, created, revoked_at) "
+                    "VALUES(?, 'restored', 'revoked', 'revoked', ?, ?, ?)",
+                    (digest, ts + 365 * 86400, ts, ts),
+                )
+        cloud_cert_descendants_revoked(ts)
+
+
 def cloud_sync_revocations(revoked_path=None, best_effort=False, now_ts=None):
     """Atomically rewrite `revoked.txt` (ending in `# end`) with canonical lock order `LOCK -> CLOUD_REVOKE_LOCK -> CLOUD_LOCK`
-    (deadlock-free with callers that hold `LOCK`, such as `save_owner_device` and `apply_team`) and a 24h skew grace."""
+    (deadlock-free with callers that hold `LOCK`, such as `save_owner_device` and `apply_team`) and a 24h skew grace.
+    From its read to its write it holds revoked.txt's shared lock (cloud_hub.revocation_lock), as root's `cloud-reclaim`
+    does, and it merges the file into the records first (cloud_revocations_merged), so a digest that root added is
+    never written away (C2a-M2)."""
     target = revoked_path or CFG.get("cloud_revoked_path")
     if not target:
         return None
@@ -1204,11 +1529,14 @@ def cloud_sync_revocations(revoked_path=None, best_effort=False, now_ts=None):
             if best_effort:
                 return None
             raise OSError("refusing to overwrite unmerged revoked.txt after failed startup merge")
-        rows = q("SELECT tbs_sha256, not_after FROM cloud_device_certs WHERE revoked_at IS NOT NULL")
-        entries = [(r["tbs_sha256"], r["not_after"]) for r in rows]
+        ts = now() if now_ts is None else now_ts
         try:
-            return cloud_hub.write_revocation_list(target, entries, now_ts=now() if now_ts is None else now_ts)
-        except OSError as e:
+            with cloud_hub.revocation_lock(cloud_revoked_lock_path(target)):
+                cloud_revocations_merged(target, ts)
+                rows = q("SELECT tbs_sha256, not_after FROM cloud_device_certs WHERE revoked_at IS NOT NULL")
+                entries = [(r["tbs_sha256"], r["not_after"]) for r in rows]
+                return cloud_hub.write_revocation_list(target, entries, now_ts=ts)
+        except (OSError, ValueError) as e:
             log("hub", f"cloud revocation list write failed: {type(e).__name__}")
             if best_effort:
                 return None
@@ -1217,35 +1545,134 @@ def cloud_sync_revocations(revoked_path=None, best_effort=False, now_ts=None):
 
 def cloud_merge_revocation_file(revoked_path=None):
     """Startup / post-restore safeguard: merge any digests from existing `revoked.txt` into SQLite so an older
-    backup restore can never un-revoke a revoked certificate, prune removed devices, and rewrite `revoked.txt`.
-
-    Unknown digests from `revoked.txt` (certs revoked after a restored backup was taken) are inserted as tombstones
-    with `not_after = now + 365 days`, so they remain in `revoked.txt` for 366 days including `REVOKE_SKEW_GRACE`.
+    backup restore can never un-revoke a revoked certificate, prune removed devices, and rewrite `revoked.txt`
+    (cloud_sync_revocations, whose merge under the shared lock is cloud_revocations_merged).
     Acquires `LOCK` before `CLOUD_REVOKE_LOCK` and `CLOUD_LOCK` to preserve canonical lock ordering."""
     target = revoked_path or CFG.get("cloud_revoked_path")
     if not target:
         return 0
     with LOCK:
         ts = now()
-        existing = cloud_hub.read_revocation_list(target)
-        if existing:
-            with transaction():
-                for digest in sorted(existing):
-                    row = DB.execute("SELECT revoked_at FROM cloud_device_certs WHERE tbs_sha256=?", (digest,)).fetchone()
-                    if row is not None:
-                        if row["revoked_at"] is None:
-                            DB.execute("UPDATE cloud_device_certs SET revoked_at=? WHERE tbs_sha256=?", (ts, digest))
-                    else:
-                        DB.execute(
-                            "INSERT INTO cloud_device_certs(tbs_sha256, device, role, cn, not_after, created, revoked_at) "
-                            "VALUES(?, 'restored', 'revoked', 'revoked', ?, ?, ?)",
-                            (digest, ts + 365 * 86400, ts, ts),
-                        )
+        cloud_hub.read_revocation_list(target)      # a file that is not in its form stops here, before any write
         cloud_cert_prune_removed_devices(ts=ts)
         with CLOUD_LOCK:
             if CLOUD["revoked_dirty"] == os.path.realpath(target):
                 CLOUD["revoked_dirty"] = None
         return cloud_sync_revocations(target, best_effort=False, now_ts=ts)
+
+
+def cloud_pair_device(device, label, kind, issued, request=None):
+    """POST /ui/cloud/devices/pair (C-M5), under kit_lock, with the device's certificate signed already: the device in
+    team.json with no address (CLOUD_DEVICE_ADDRESS: its certificate is the device), its rows of an earlier device of
+    that name gone first (place_cleared, which revokes that name's certificates, and the device tables, as a removal
+    clears them), then its device key's row and its certificate's row in one transaction (C2b-S5), with the row of
+    the request (`request`: its request_id and the SHA-256 of its fields, or None). A fault in that transaction takes
+    the device out of team.json again, so a pairing that failed holds none of the owner's places. The answer holds
+    the key, which the hub never keeps."""
+    if device in owner_devices():
+        raise Refusal(409, f"another device took the name {device} while this one paired: pair it again")
+
+    def change(team):
+        team["owner_devices"] = dict(sorted(dict(team.get("owner_devices") or {}, **{
+            device: {"label": label, "address": CLOUD_DEVICE_ADDRESS}}).items()))
+        return True
+
+    def gone(team):
+        devices = dict(team.get("owner_devices") or {})
+        if devices.pop(device, None) is None:
+            return False
+        team["owner_devices"] = devices
+        return True
+    with transaction():
+        place_cleared(device)
+        for table in ("owner_device_codes", "owner_device_tries", "owner_device_contacts", "owner_device_push",
+                      "owner_device_signing", "owner_device_recovery"):
+            DB.execute(f"DELETE FROM {table} WHERE device=?", (device,))
+        draws_forget(device)
+    save_integration(None, change, f"Owner paired the device {device} with its certificate")
+    key, t0 = secrets.token_urlsafe(32), now()
+    answer = {"device": device, "label": label, **{k: issued[k] for k in (
+        "cert_pem", "ca_pem", "tbs_sha256", "cn", "not_after")}}
+    try:
+        with transaction():
+            DB.execute("INSERT INTO owner_devices(device,sha256,created,last_seen,kind) VALUES(?,?,?,NULL,?) "
+                       "ON CONFLICT(device) DO UPDATE SET sha256=excluded.sha256, created=excluded.created, "
+                       "last_seen=NULL, kind=excluded.kind", (device, hashlib.sha256(key.encode()).hexdigest(), t0, kind))
+            cloud_cert_row(issued["tbs_sha256"], device, "device", issued["cn"], issued["not_after"], t0)
+            DB.execute("DELETE FROM cloud_pairs WHERE created<?", (t0 - CLOUD_PAIR_KEEP,))
+            if request is not None:
+                DB.execute("INSERT INTO cloud_pairs(request_id, sha256, device, tbs_sha256, answer, created) "
+                           "VALUES(?,?,?,?,?,?)", (request[0], request[1], device, issued["tbs_sha256"],
+                                                   json.dumps(answer, sort_keys=True), t0))
+    except Exception:
+        with contextlib.suppress(Exception):
+            save_integration(None, gone, f"Owner's pairing of the device {device} failed, so it left the team again")
+        raise
+    cloud_sync_revocations(best_effort=True)
+    log("owner", f"paired the device {device} with its key and its cloud certificate {issued['tbs_sha256'][:12]}")
+    return dict(answer, device_key=key)
+
+
+def cloud_pair_again(request_id, asked):
+    """Under kit_lock (C2b-S5): the answer of a pairing whose request_id came before, again, or None for a new one. The
+    same fields within CLOUD_PAIR_KEEP give the same device and certificate with a new device key, which replaces the
+    one of the answer that was lost; other fields with that request_id are refused (409), and so is a device that is
+    gone, whose certificate is not live, or that called the hub since (last_seen: that answer was not lost)."""
+    row = q1("SELECT sha256, device, tbs_sha256, answer FROM cloud_pairs WHERE request_id=? AND created>=?",
+             (request_id, now() - CLOUD_PAIR_KEEP))
+    if row is None:
+        return None
+    if row["sha256"] != asked:
+        raise Refusal(409, "this request_id was used for another pairing: pair with a new request_id",
+                      extra={"code": "command_reused"})
+    device = row["device"]
+    held = q1("SELECT last_seen FROM owner_devices WHERE device=?", (device,))
+    if held is None or held["last_seen"] is not None or not cloud_device_still_valid(device, row["tbs_sha256"]):
+        raise Refusal(409, f"the device {device} of this pairing is gone or in use already: pair with a new "
+                           f"request_id", extra={"code": "pair_used"})
+    key = secrets.token_urlsafe(32)
+    with transaction():
+        DB.execute("UPDATE owner_devices SET sha256=? WHERE device=?", (hashlib.sha256(key.encode()).hexdigest(),
+                                                                       device))
+    log("owner", f"gave the device {device} of a pairing again, with a new device key: the first answer was lost")
+    return dict(json.loads(row["answer"]), device_key=key)
+
+
+def cloud_renew_refusal(cert, t0=None):
+    """(status, body) of POST /ui/cloud/certs/renew when the caller's certificate `cert` (its cloud_device_certs row) may
+    not renew now, or None (C2b-M5). ui_cloud_cert_renew asks it before the CSR is signed, and again under LOCK before
+    the new row: the certificate is live and not revoked, a device's is of a device that team.json still holds and
+    that still holds its device key, and its name (role, device, cn: one owner computer, or one device) holds fewer
+    than CLOUD_CERTS_PER_DEVICE live certificates."""
+    t0 = now() if t0 is None else t0
+    role, device = cert["role"], cert["device"]
+    if not cloud_device_still_valid(device if role == "device" else None, cert["tbs_sha256"]) or \
+            role == "device" and owner_device_key(device) is None:
+        return 403, {"error": "this certificate was revoked, ended or lost its device", "auth": "cloud_cert_revoked"}
+    live = q1("SELECT COUNT(*) n FROM cloud_device_certs WHERE role=? AND device=? AND cn=? AND revoked_at IS NULL "
+              "AND not_after>?", (role, device, cert["cn"], t0))["n"]
+    if live >= CLOUD_CERTS_PER_DEVICE:
+        return 429, {"error": f"{cert['cn']} holds {live} live certificates: it renews again when one of them ends"}
+    return None
+
+
+def cloud_cert_expiry_warnings(now_ts=None, within=CLOUD_CERT_WARN):
+    """C-M10: each identity (the owner, or one device of team.json) whose newest live certificate ends within `within`
+    seconds, so the hub says so before the gate cuts it: the apps renew at two thirds of a certificate's life, and an
+    owner whose last certificate ended can come back only through the operator's reclaim. A renewed identity's older
+    certificate is no warning. [{role, device, cn, tbs_sha256, not_after, days_left}], soonest first (health_view)."""
+    t0 = now() if now_ts is None else float(now_ts)
+    newest, devices = {}, owner_devices()
+    for r in q("SELECT role, device, cn, tbs_sha256, not_after FROM cloud_device_certs WHERE revoked_at IS NULL "
+               "AND role IN ('owner', 'device') AND not_after>?", (t0,)):
+        if r["role"] == "device" and r["device"] not in devices:
+            continue
+        held = newest.get((r["role"], r["device"]))
+        if held is None or r["not_after"] > held["not_after"]:
+            newest[(r["role"], r["device"])] = r
+    return sorted(({"role": r["role"], "device": r["device"], "cn": r["cn"], "tbs_sha256": r["tbs_sha256"],
+                    "not_after": r["not_after"], "days_left": round((r["not_after"] - t0) / 86400, 1)}
+                   for r in newest.values() if r["not_after"] <= t0 + within), key=lambda w: w["not_after"])
 
 
 def devices_off_machines(team):
@@ -1378,6 +1805,13 @@ def owner_key():
                 since, (int, float)) and not isinstance(since, bool) else None,
                 "computer": computer_said(held)} if ok else dict(OWNER_KEY_BROKEN))
         return dict(OWNER_KEY["value"])
+
+
+def owner_key_again():
+    """How a computer that lost the owner's key gets a new one, for the words of a refusal: a second claim over SSH on
+    the hub's server, or on a Founderizer Cloud hub, which has no SSH, the operator's reclaim of the fleet."""
+    return ("a reclaim of this Founderizer Cloud fleet by its operator" if cloud_mode() else
+            "a second claim on the hub's server: sh hub.sh --reclaim")
 
 
 def owner_key_matches(token):

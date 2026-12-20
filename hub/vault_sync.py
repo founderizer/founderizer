@@ -2797,7 +2797,10 @@ def central_read(t0=None):
         answer = central_call("status")
         if answer.get("central") is not True or not isinstance(answer.get("pins"), dict):
             raise Refusal(503, "the vault on this socket is not a central vault")
-        fleet = fleet_id()
+        try:
+            fleet = fleet_id()
+        except ValueError as e:     # N2: a cloud hub of another fleet's records or a broken hub.json, kept as the error
+            raise Refusal(409, str(e)) from None
         if answer.get("fleet") != fleet:
             raise Refusal(409, f"the central vault here serves another fleet, and this hub is fleet {fleet}")
     except Refusal as e:
@@ -3328,9 +3331,10 @@ def central_sweep(t0=None):
 
 def central_timer():
     """The central vault's own thread beside the timers: a slow answer of its socket (CENTRAL_WAIT) holds up no other
-    timer, and no call of the vault runs under LOCK. Only owner_work_vault takes LOCK, once after each try to read the
-    vault's status (at most once a minute), for vault_view, which asks the vault nothing; it holds no CENTRAL_LOCK while
-    it waits for LOCK."""
+    timer, and no call of the vault runs under LOCK. owner_work_vault takes LOCK once after each try to read the
+    vault's status (at most once a minute), for vault_view, which asks the vault nothing; cloud_launch_pin_sweep takes
+    it at most each 30 seconds while a launch is open (C2b-S1), for its look, and its launch_pin calls of the vault run
+    outside LOCK, each in a thread of its own. Neither holds CENTRAL_LOCK while it waits for LOCK."""
     while True:
         time.sleep(CFG["tick"])
         try:
@@ -3339,6 +3343,10 @@ def central_timer():
             print_fault()
         try:
             owner_work_vault()          # the mark of the Mac's owed vault work in GET /ui/state (owner_work)
+        except Exception:
+            print_fault()
+        try:
+            cloud_launch_pin_sweep()    # C2b-S1: a launch_pin that failed, or a launch that came after a server's key
         except Exception:
             print_fault()
         try:
@@ -3580,11 +3588,15 @@ def vault_view(t0=None):
                          "matches": pinned is not None and pinned == key, "missing": missing,
                          "kept_pin_at": pin_at(machine_pin(name))})
     held = dict({m["machine"]: [] for m in machines}, **central_held(None if status is None else pins))
+    try:
+        fleet = fleet_id()
+    except ValueError:              # N2: a cloud hub with no id of its own, whose socket stays shut (cloud_start)
+        fleet = None
     own = (TEAM.get("hub") or {}).get("machine")
     ways = (TEAM.get("access") or {}).get(own) or {}
     reach = {"machine": own, "address": (TEAM.get("addresses") or {}).get(own),
              "ssh": {"user": ways["ssh_user"], "port": ways.get("ssh_port", 22)} if ways.get("ssh_user") else None}
-    return {"fleet": fleet_id(), "central": status, "read_at": read_at, "error": error, "machines": machines,
+    return {"fleet": fleet, "central": status, "read_at": read_at, "error": error, "machines": machines,
             "held": held, "program": vault_source(kit_revision()), "hub": reach if own else None,
             # only with a status that central_ok calls fresh: an older one can name a grant that the vault replaced
             # since; and only with one that the timers read after each grant and pool statement that the hub passed on
@@ -3635,7 +3647,8 @@ CENTRAL_SIGNATURE = re.compile(r"[A-Za-z0-9+/]{8,200}={0,2}")      # base64 of a
 CENTRAL_KINDS = ("pin", "unpin", "recovery", "grant", "ungrant", "pool", "unpool",     # the owner's signed statements
                  "client-add", "client-end",            # and those of the list of their devices (F17, P1)
                  "default_pool",        # owner feature pool_default: the app's pool for the default (vault.py)
-                 "model_grant")         # the typed grant of a model account's key, which the hub records as a grant
+                 "model_grant",         # the typed grant of a model account's key, which the hub records as a grant
+                 "launch")              # Founderizer Cloud (B2a, C-M6): new servers that may pin themselves for an hour
 
 
 def statement_kind(statement):
@@ -3701,6 +3714,109 @@ def central_statement(body):
         with LOCK:
             kv_set(f"owner_pin:{machine}", json.dumps({"statement": body["statement"], "signature": body["signature"]})
                    if kind == "pin" else None)
+    return answer
+
+
+CLOUD_LAUNCHES = "cloud_launches"   # kv: {launch id: {machines, expires}} of the launch statements the vault took
+LAUNCH_PIN_TRIED = set()            # (machine, recipient) whose launch_pin runs now or was taken, in this process: a
+#                                     try that failed leaves it, so the next trigger asks again (C2b-S1)
+LAUNCH_PIN_EVERY = 30               # seconds between the sweeps of cloud_launch_pin_sweep (the central vault's timer)
+LAUNCH_PIN_SWEPT = {"at": 0.0}
+
+
+def launch_kept(answer):
+    """After POST /ui/vault/launch, under LOCK: the machines and the end of a launch statement that the central vault
+    took, so that the hub asks launch_pin for them alone (cloud_launch_pin_later), and only until that end."""
+    t0 = now()
+    try:
+        kept = json.loads(kv_get(CLOUD_LAUNCHES) or "{}")
+    except ValueError:
+        kept = {}
+    kept = {lid: e for lid, e in kept.items() if isinstance(e, dict) and isinstance(e.get("expires"), (int, float))
+            and e["expires"] > t0}
+    machines, expires, lid = answer.get("machines"), answer.get("expires"), answer.get("launch")
+    if isinstance(lid, str) and isinstance(machines, list) and isinstance(expires, int) and expires > t0:
+        kept[lid] = {"machines": [m for m in machines if isinstance(m, str) and SERVER_NAME.fullmatch(m)],
+                     "expires": expires}
+    kv_set(CLOUD_LAUNCHES, json.dumps(kept, sort_keys=True))
+
+
+def launch_covers(machine, t0=None):
+    """True while a launch statement that the central vault took names this machine and has not ended (launch_kept)."""
+    t0 = t0 or now()
+    try:
+        kept = json.loads(kv_get(CLOUD_LAUNCHES) or "{}")
+    except ValueError:
+        return False
+    return any(isinstance(e, dict) and machine in (e.get("machines") or ()) and
+               isinstance(e.get("expires"), (int, float)) and e["expires"] > t0 for e in kept.values())
+
+
+def cloud_launch_pin_later(machine, recipient):
+    """C-M6, under LOCK: when a launch statement of the owner's names this server, the owner pinned no key of it, and
+    `recipient` is its first vault key, a thread asks the central vault's launch_pin for that key, outside LOCK
+    (cloud_launch_pin), so the server gets its secrets while the owner's Mac is closed. Its triggers (C2b-S1): the
+    server's first key (keep_first_store), the launch statement that came after that key (ui_vault_launch), and a sweep
+    while a launch covers a server with a first key and no pin (cloud_launch_pin_sweep). One try at a time for each
+    (machine, key), and none after one that the vault took; a try that failed (a 503 of a vault that restarted, a
+    refusal) is forgotten, so the next trigger asks again, until the launch ends; the owner's Mac pins it at its next
+    start, as before. The thread, or None."""
+    if not AGE_RECIPIENT.fullmatch(recipient or "") or machine_pin(machine) is not None or \
+            not launch_covers(machine) or (machine, recipient) in LAUNCH_PIN_TRIED:
+        return None
+    LAUNCH_PIN_TRIED.add((machine, recipient))
+    thread = threading.Thread(target=cloud_launch_pin, args=(machine, recipient), name="launch-pin", daemon=True)
+    thread.start()
+    return thread
+
+
+def cloud_launch_pins_due(machines=None):
+    """Under LOCK (C2b-S1): cloud_launch_pin_later for each server that a launch the vault took names (or of
+    `machines`), that has a first vault key (first_store) and no binding of its own. The threads that it started."""
+    try:
+        kept = json.loads(kv_get(CLOUD_LAUNCHES) or "{}")
+    except ValueError:
+        return []
+    t0, team = now(), TEAM
+    named = sorted({m for e in kept.values() if isinstance(e, dict) and isinstance(e.get("expires"), (int, float))
+                    and e["expires"] > t0 for m in (e.get("machines") or ()) if isinstance(m, str)})
+    started = []
+    for machine in named:
+        if machines is not None and machine not in machines:
+            continue
+        key = first_store(machine)
+        if key and not store_key(team, machine):
+            thread = cloud_launch_pin_later(machine, key)
+            if thread is not None:
+                started.append(thread)
+    return started
+
+
+def cloud_launch_pin_sweep(t0=None):
+    """C2b-S1, from the central vault's timer, at most each LAUNCH_PIN_EVERY seconds: launch_pin again for each server
+    of an open launch that has its first key and no pin (cloud_launch_pins_due), after a try that failed or a launch
+    statement that came after the key, or the hub's restart. Nothing while no launch is open."""
+    t0 = t0 or now()
+    if 0 <= t0 - LAUNCH_PIN_SWEPT["at"] < LAUNCH_PIN_EVERY or not kv_get(CLOUD_LAUNCHES):
+        return []
+    LAUNCH_PIN_SWEPT["at"] = t0
+    with LOCK:
+        return cloud_launch_pins_due()
+
+
+def cloud_launch_pin(machine, recipient):
+    """One launch_pin of the central vault for a new server's vault key, outside LOCK (cloud_launch_pin_later). A try
+    that failed is forgotten (LAUNCH_PIN_TRIED), so the next trigger asks again."""
+    try:
+        answer = central_call("launch_pin", {"machine": machine, "recipient": recipient})
+    except Exception as e:
+        LAUNCH_PIN_TRIED.discard((machine, recipient))
+        log("hub", f"the central vault did not pin {machine} under the owner's launch statement: {e}. The hub asks "
+                   f"again while the launch is open, and the owner's Mac pins it at its next start")
+        return None
+    central_due()
+    log("hub", f"the central vault pinned {machine}'s vault key under the owner's launch statement "
+               f"({answer.get('saved')})")
     return answer
 
 

@@ -779,6 +779,11 @@ CREATE TABLE IF NOT EXISTS owner_device_contacts(device TEXT PRIMARY KEY, ts REA
 -- Rows are never deleted on device removal: revoked_at is stamped so every unexpired revoked cert stays in revoked.txt.
 CREATE TABLE IF NOT EXISTS cloud_device_certs(tbs_sha256 TEXT PRIMARY KEY, device TEXT NOT NULL, role TEXT NOT NULL,
   cn TEXT NOT NULL, not_after REAL NOT NULL, created REAL NOT NULL, revoked_at REAL);
+-- Wave C2b (C2b-S5): a pairing's request_id (POST /ui/cloud/devices/pair), so its retry gives the same device and
+-- certificate again with a new device key, and a lost answer takes none of the owner's four places. sha256: of the
+-- request's fields; answer: the answer as JSON with no device key, which the hub never keeps.
+CREATE TABLE IF NOT EXISTS cloud_pairs(request_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, device TEXT NOT NULL,
+  tbs_sha256 TEXT NOT NULL, answer TEXT NOT NULL, created REAL NOT NULL);
 -- What each of the owner's apps said that it draws (APP_DRAWS, owner API 1.285). app: `computer`, or `device/<name>`.
 -- key: the SHA-256 of the key that the read came with ('' for a computer on a hub with no key file), and db: the hub's
 -- generation then, so a new key, a new enrollment and a restore each end the word. names: a JSON list.

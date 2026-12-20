@@ -362,11 +362,12 @@ def repo_ref_branch_ok(branch):
     return not any(part.startswith(".") or part.endswith(".lock") for part in branch.split("/"))
 
 
-def repo_ref_validate(value, agent):
+def repo_ref_validate(value, agent, own=False):
     """The checked {"repo", "branch", "sha"} of a handed-off branch for `agent`, or a ToolError that says why not.
     repo: owner/name, lowercase (REPO_NAME), which `agent` holds, or for the fleet manager any active agent of the
-    team; branch: repo_ref_branch_ok; sha: absent, or 40 lowercase hex. A person's list (person_scope) is the reader's
-    own check, in the routes of a person's words."""
+    team, but with own, the agent's own grants alone, also the manager's (a task that it is admitted to: admit_task's
+    callers, held_repo_ref); branch: repo_ref_branch_ok; sha: absent, or 40 lowercase hex. A person's list
+    (person_scope) is the reader's own check, in the routes of a person's words."""
     if not isinstance(value, dict):
         raise ToolError("repo_ref is {repo, branch, sha}: repo as owner/name, a branch name, and an optional sha.")
     repo, branch, sha = value.get("repo"), value.get("branch"), value.get("sha")
@@ -378,20 +379,33 @@ def repo_ref_validate(value, agent):
                         "it, and not HEAD.")
     if sha is not None and (not isinstance(sha, str) or not REPO_REF_SHA.fullmatch(sha)):
         raise ToolError("repo_ref's sha is a whole commit id: 40 lowercase hex characters.")
-    holders = [n for n in agents() if agent_active(n)] if agent == manager_name() else [agent]
+    team = agent == manager_name() and not own
+    holders = [n for n in agents() if agent_active(n)] if team else [agent]
     if not any(repo in {str(r).lower() for r in (agents().get(n, {}).get("repos") or {})} for n in holders):
-        raise ToolError(f"{agent} does not hold {repo}." if agent != manager_name() else
-                        f"No active agent of the team holds {repo}.")
+        raise ToolError(f"No active agent of the team holds {repo}." if team else f"{agent} does not hold {repo}.")
     return {"repo": repo, "branch": branch, "sha": sha}
 
 
-def held_repo_ref(value, agent):
+def held_repo_ref(value, agent, own=True):
     """repo_ref_validate's answer for a ref that the hub keeps (a dict, or the JSON of a ui_requests row), or None: a
-    value that does not pass for `agent` now is no handoff, and refuses nothing."""
+    value that does not pass for `agent` now is no handoff, and refuses nothing. own (a task's ref, which admit_task
+    writes): the agent's own grants, also the manager's, never another agent's (section 3.1, item 2)."""
     try:
-        return repo_ref_validate(json.loads(value) if isinstance(value, str) else value, agent) if value else None
+        return repo_ref_validate(json.loads(value) if isinstance(value, str) else value, agent, own) if value else None
     except (ToolError, ValueError, TypeError):
         return None
+
+
+def repo_ref_words(ref):
+    """The one data line of a handed-off branch (section 3.1, item 3): `Handoff (data): <repo> @ <branch>`, and the
+    first 7 characters of its sha when it has one."""
+    return f"Handoff (data): {ref['repo']} @ {ref['branch']}" + (f" {ref['sha'][:7]}" if ref.get("sha") else "")
+
+
+def handoff_line(value, agent):
+    """repo_ref_words of a kept ref that passes for the reader `agent` now (the manager: any active agent's), or ""."""
+    ref = held_repo_ref(value, agent, own=False)
+    return repo_ref_words(ref) if ref else ""
 
 
 def create_task_repo_refs(agent, a, f):

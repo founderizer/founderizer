@@ -173,9 +173,11 @@ def start_hub(name, addresses, *flags, agents=None, extra=None):
     # about 190 MB for a moment (and seconds of a small server's processor), five times in one run, each beside the
     # hubs that already run; as a module the first hub compiles it and the others read what it kept: 42 MB each,
     # measured on 15 November 2026. Where that folder cannot be written, each hub compiles as before.
+    # --no-cloud-config: on a Founderizer Cloud hub's machine, root's hub.json is the fleet's own hub's alone. A hub
+    # of this check that took it would take the owner's cloud socket and refuse its own /ui routes (C2b-M1).
     proc = subprocess.Popen([sys.executable, "-m", "hub", "--host", "127.0.0.1", "--port", str(port),
                              "--db", os.path.join(TMP, f"{name}.db"), "--team", path, "--parent-pipe", str(LIFE),
-                             *flags], cwd=KIT,
+                             "--no-cloud-config", *flags], cwd=KIT,
                             pass_fds=(LIFE, GONE_W), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             # a home of this run's own: ~/.fleet holds the owner's Google, MCP and GitHub App files,
                             # which are the machine's and not these checks'

@@ -4686,6 +4686,9 @@ def health_view(kinds_seen=None):
     return {"ok": not warnings, "time": t0, "revision": desired, "backups_enabled": backups_enabled(),
             # The owner, 4 November 2026: "it is also not clear what Free Space means, and how much we're using, and
             # where it is": the disk's size beside what is free, and the server it is on.
+            # C-M10: the owner's and the devices' cloud certificates that end soon (no row of `warnings`: a new
+            # line on the owner's screen waits for his yes, and the apps renew by themselves before this)
+            "cloud_certs_ending": cloud_cert_expiry_warnings(t0) if CFG.get("cloud_ca_dir") else [],
             "hub": {"started_at": STARTED, "python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
                     "db_bytes": pages, "disk_free_bytes": free, "disk_total_bytes": total, "machine": hub_machine,
                     "integrity": integrity, "schema": schema},

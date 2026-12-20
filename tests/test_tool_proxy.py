@@ -973,6 +973,108 @@ class Duplex(unittest.TestCase):
                         client.kill()
 
 
+class MintedToken(unittest.TestCase):
+    """--bearer-file (fleet.mint_catalog): each request takes the file's token of now; without a file that can be read,
+    the start's variable. With --renew-socket, an HTTP 401 asks the helper for a new token by its socket
+    (the helper's ipc_renew_mint in fleet.py) and sends that one call again once, only when a new token came within
+    RENEW_WAIT seconds: with none, its reply is the server's 401, with no second send (T-12358). With no socket, or a
+    helper that does not take the ask, the 401 is the reply at once."""
+
+    def test_the_file_s_token_or_the_start_s_and_one_bounded_retry_after_401(self):
+        import io
+        import tool_proxy
+        from types import SimpleNamespace
+
+        class Server(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                given = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+                self.server.seen.append(given)
+                ok = given in self.server.valid
+                body = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {}} if ok else
+                                  {"error": "the token ended"}).encode()
+                self.send_response(200 if ok else 401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        folder = tempfile.mkdtemp(prefix="fleet-minted-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        held = os.path.join(folder, "dev.T-3.f73616d706c65.json")
+        helper_sock, asks = os.path.join(folder, "h.sock"), []
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(helper_sock)
+        listener.listen(4)
+        self.addCleanup(listener.close)
+
+        def helper():                   # a stand-in helper: it takes each ask, and with "renew" writes a new token
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    asks.append(json.loads(conn.makefile().readline()))
+                    if helper.renew:
+                        Path(held).write_text(json.dumps({"token": helper.renew}))
+                    conn.sendall((json.dumps({"ok": helper.take}) + "\n").encode())
+        helper.renew, helper.take = None, True
+        threading.Thread(target=helper, daemon=True).start()
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        with serving(httpd) as port:
+            def run(bearer_file, valid, renew=(helper_sock, ["T-3", "0123456789ab", "1"])):
+                httpd.seen, httpd.valid = [], valid
+                args = SimpleNamespace(mode="mcp-http", url_env="TEST_MCP_URL", bearer_env="TEST_MCP_TOKEN",
+                                       public_only=False, bearer_file=bearer_file, renew_socket=renew[0],
+                                       renew_for=renew[1])
+                request = b'{"jsonrpc":"2.0","id":7,"method":"tools/call"}\n'
+                with patch.dict(os.environ, TEST_MCP_URL=f"http://127.0.0.1:{port}/mcp",
+                                TEST_MCP_TOKEN="start-token-1", FLEET_HELPER_TOKEN="ipc-token-1"), \
+                        patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(request))), \
+                        patch.object(tool_proxy, "RENEW_WAIT", .3), patch.object(tool_proxy, "write_rpc") as reply:
+                    try:
+                        self.assertEqual(tool_proxy.serve(args), 0)
+                    finally:
+                        tool_proxy.RUNTIME_CLOSING.clear()
+                self.assertEqual(reply.call_count, 1)
+                return reply.call_args.args[0], httpd.seen
+
+            answer, seen = run(held, {"start-token-1"})                 # no file yet: the start's token
+            self.assertEqual((answer.get("result"), seen, asks), ({}, ["start-token-1"], []))
+            Path(held).write_text(json.dumps({"token": "tok_sample_1.abcdefgh"}))
+            answer, seen = run(held, {"tok_sample_1.abcdefgh"})         # the file's
+            self.assertEqual((answer.get("result"), seen, asks), ({}, ["tok_sample_1.abcdefgh"], []))
+            helper.renew = "tok_sample_2.abcdefgh"                      # 401: the ask, the new token, the call again
+            answer, seen = run(held, {"tok_sample_2.abcdefgh"})
+            self.assertEqual((answer.get("result"), seen), ({}, ["tok_sample_1.abcdefgh", "tok_sample_2.abcdefgh"]))
+            self.assertEqual(asks, [{"op": "renew_mint", "task": "T-3", "generation": "0123456789ab", "attempt": "1",
+                                     "token": "ipc-token-1", "file": os.path.basename(held)}])
+            helper.renew = None
+            started = time.monotonic()
+            answer, seen = run(held, set())                             # the helper took it, and no token came
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual(seen, ["tok_sample_2.abcdefgh"])           # T-12358: not sent again with the same
+            self.assertEqual(len(asks), 2)                              # token, and the helper was asked
+            self.assertIn("HTTP 401", answer["error"]["message"])
+            asks.clear()
+            helper.take = False                                         # the helper did not take it: no wait
+            answer, seen = run(held, set())
+            self.assertEqual((seen, len(asks)), (["tok_sample_2.abcdefgh"], 1))
+            self.assertIn("HTTP 401", answer["error"]["message"])
+            asks.clear()
+            for renew in ((None, None), (os.path.join(folder, "none.sock"), ["T-3", "0123456789ab", "1"])):
+                answer, seen = run(held, set(), renew)                  # no socket, or none there: the 401 at once
+                self.assertEqual((seen, asks), (["tok_sample_2.abcdefgh"], []))
+                self.assertIn("HTTP 401", answer["error"]["message"])
+            answer, seen = run(None, set())                             # no file named: one request, as before
+            self.assertEqual((seen, asks), (["start-token-1"], []))
+            self.assertEqual(sorted(os.listdir(folder)), ["dev.T-3.f73616d706c65.json", "h.sock"])   # it writes none
+
+
 class Legacy(unittest.TestCase):
     def test_http_sse_initialize_and_tool_call_share_a_checked_endpoint(self):
         import queue

@@ -625,7 +625,10 @@ def migrate(schema_stepped=False):
                         "user": "TEXT"},            # agent_remove: the OS user that a remove job takes away
         "signin_jobs": {"timed_out": "INTEGER"},    # come in time, and so did that sign-in (UI-API.md, `timed_out`)
         # the first agent of a Mac (mac_setups), and whether its sitting has ChatGPT: null is an app from before the choice
-        "join_codes": {"agent": "TEXT", "runtime": "TEXT", "chatgpt": "INTEGER"},
+        "join_codes": {"agent": "TEXT", "runtime": "TEXT", "chatgpt": "INTEGER",
+                       "cloud": "INTEGER"},     # 1: a cloud code for one name and one private address (C-M3)
+        # C2b-S6: the certificate that renewed into this one (POST /ui/cloud/certs/renew), so a revoke ends the chain
+        "cloud_device_certs": {"renewed_from": "TEXT"},
         "mac_setups": {"chatgpt": "INTEGER"},
         "session_credentials": {"ready": "REAL"},   # owner feature chat_warm: when its owner chat listed its tools
         # AUTONOMY.md P8: each session's four kinds of tokens apart, its model calls, the share of its first call that
@@ -1323,7 +1326,7 @@ def t_read_messages(agent, a):
         # The fleet manager's standing session reads the people of the fleet's lists again when they changed,
         # after its messages: the first line of its answer names the messages for the helper (fleet.read_ids).
         people = people_once(agent, "", people_elsewhere_text(agent)) if standing else ""
-        said, head = None, ""
+        said, head, handed = None, "", message_handoffs(agent, rows)
         if not rows:
             if chat_context(agent) or standing:
                 unanswered(agent, now())            # plan C8: a standing session's closing empty read ends its turn
@@ -1371,12 +1374,32 @@ def t_read_messages(agent, a):
                 removed, tags = removed + gone, tags + tag
                 if failed:
                     print(f"{agent}: {failed}", flush=True)
-            shown.append(f"Message M-{n}:\n" + stand_in(start or mask_message(text)))
+            shown.append(f"Message M-{n}:\n" + (f"{mask_message(handed[n])}\n" if n in handed and not start else "")
+                         + stand_in(start or mask_message(text)))
         out = head + team + "\n\n".join(shown) + people
         if removed:
             print(f"{agent}: read_messages: removed {removed} hidden characters (tag characters: {tags})", flush=True)
             out = out.rstrip("\n") + "\n\n" + hidden.count_line(removed, tags)
         return out
+
+
+def message_handoffs(agent, rows):
+    """{event id: its Handoff (data) line} of the messages of a read (Local Work Bridge, section 3.1, item 3): an
+    owner's message M-<n> by its ui_requests.repo_ref, and a steer by the checked ref in its event (task_steer_act),
+    each as it passes for the reader `agent` now (handoff_line). The read gives it at the left edge, under the
+    message's own header line and above its words, where no words of a message stand (stand_in)."""
+    ids = [r["id"] for r in rows if r["kind"] != "task"]
+    kept = {u["event_id"]: u["repo_ref"] for u in read_rows(
+        f"SELECT event_id, repo_ref FROM ui_requests WHERE repo_ref IS NOT NULL AND event_id IN "
+        f"({','.join('?' * len(ids))})", tuple(ids))} if ids else {}
+    out = {}
+    for r in rows:
+        extra = json.loads(r["extra"] or "{}") if r["kind"] != "task" else {}
+        value = extra.get("repo_ref") if isinstance(extra, dict) and extra.get("steer") else kept.get(r["id"])
+        line = handoff_line(value, agent) if value else ""
+        if line:
+            out[r["id"]] = line
+    return out
 
 
 def chat_team_once(agent):
@@ -2506,10 +2529,15 @@ def task_itself(task_id, closed=False):
     tags = tag_words(t["owner"], task_mentions(t)) if t["owner"] in agents() else ""    # owner feature agent_tags
     # owner feature message_skills: a skill to use is work for the task that the chat opens, and a gift says the same
     used = skill_lines(t["owner"], task_skills(t), task=True) if t["owner"] in agents() else ""
+    # Local Work Bridge (section 3.1, item 3): each branch handed to it, which admit_task checked, also for a helper
+    # that reads no ref of its own
+    handed = [repo_ref_words(dict(r)) for r in read_rows(
+        "SELECT repo, branch, sha FROM task_repo_refs WHERE task=? AND direction='in' ORDER BY repo", (task_id,))]
     return (f'Your task is {tref(task_id)}, from {t["requester"]}: "{mask_secrets(str(t["title"]))}". Done when: '
             f'{mask_secrets(str(t["done_when"]))}'
             + (f"\nDetails: {shown}" + (" ... (list_my_tasks gives the rest)" if more else "")
                if line else "")
+            + "".join(f"\n{mask_secrets(h)}" for h in handed)
             + (f"\n{page}" if page else "")
             + (f"\n{tags}" if tags else "")
             + (f"\n{used}" if used else "")

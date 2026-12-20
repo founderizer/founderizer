@@ -16,6 +16,7 @@ import os
 import re
 import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -46,6 +47,11 @@ WORKERS = 16                # runtime calls that can wait for a server or a page
 REDIRECTS = {301, 302, 303, 307, 308}
 RUNTIME_CLOSING = threading.Event()
 CURRENT = threading.local()     # the runtime call that a worker thread serves
+RENEW_WAIT = 90             # seconds that a call which got HTTP 401 waits for the helper's new token (--bearer-file)
+RENEW_LOOK = .5             # seconds between two reads of the token file in that wait
+RENEW_ASK_TIMEOUT = 10      # seconds for the helper's answer to that ask (--renew-socket)
+RENEW_TOKEN = "FLEET_HELPER_TOKEN"      # the variable with the helper's socket token of the window (fleet.MINT_ASK_TOKEN)
+BEARER = re.compile(r"[A-Za-z0-9._~+/=-]{8,4096}")     # a token of the file: one word (fleet.MINTED)
 
 
 class Output:
@@ -603,12 +609,19 @@ class ToolWebProxy:
 
 
 class RemoteMCP:
-    def __init__(self, url, bearer, public_only=False):
+    def __init__(self, url, bearer, public_only=False, bearer_file=None, renew=None):
         self.url = url
         self.public_only = public_only
         self.headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
         if bearer:
             self.headers["Authorization"] = "Bearer " + os.environ[bearer]
+        # A minted token, which the helper writes anew before it ends (fleet.Helper.renew_mints): each request takes
+        # the file's token of now, and the variable's when the file cannot be read.
+        self.bearer_file = bearer_file if bearer else None
+        # How it asks the helper for a new token after an HTTP 401 (fleet.mint_ask): its socket, and the task's
+        # window, generation and attempt, with the socket token of the variable RENEW_TOKEN. Without it, a 401 is the
+        # reply at once, and the helper's own time brings the next token.
+        self.renew = renew if self.bearer_file and renew and os.environ.get(RENEW_TOKEN) else None
         self.endpoint = url
         self.legacy = False
         self.lost = threading.Event()
@@ -635,11 +648,56 @@ class RemoteMCP:
             with self.lock:
                 self.sockets.discard(sock)
 
+    def token(self):
+        """The token of the bearer file now, or None when it has none that can be read."""
+        try:
+            with open(self.bearer_file, encoding="utf-8") as f:
+                found = json.load(f).get("token")
+        except (OSError, TypeError, ValueError, AttributeError):
+            return None
+        return found if isinstance(found, str) and BEARER.fullmatch(found) else None
+
+    def authorized(self, headers):
+        token = self.token() if self.bearer_file else None
+        return dict(headers, Authorization="Bearer " + token) if token else headers
+
+    def asked(self):
+        """Ask the helper by its socket for a new token of the bearer file (fleet.Helper.ipc_renew_mint): True when it
+        took the ask. A Mac box lets a session reach the socket and only read its token file."""
+        sock_path, (task, generation, attempt) = self.renew
+        request = {"op": "renew_mint", "task": task, "generation": generation, "attempt": attempt,
+                   "token": os.environ.get(RENEW_TOKEN) or "", "file": os.path.basename(self.bearer_file)}
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+                cli.settimeout(RENEW_ASK_TIMEOUT)
+                cli.connect(sock_path)
+                cli.sendall((json.dumps(request) + "\n").encode("utf-8"))
+                answer = b""
+                while b"\n" not in answer and len(answer) < 4096:
+                    chunk = cli.recv(4096)
+                    if not chunk:
+                        break
+                    answer += chunk
+            return json.loads(answer.decode("utf-8").strip() or "{}").get("ok") is True
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def renewed(self, used):
+        """After an HTTP 401 and an ask that the helper took (asked): wait at most RENEW_WAIT seconds for a token of
+        the bearer file that is not `used`. True when one came."""
+        call, end = getattr(CURRENT, "call", None), time.monotonic() + RENEW_WAIT
+        while time.monotonic() < end and not self.closed and not (call is not None and call.cancelled):
+            token = self.token()
+            if token is not None and token != used:
+                return True
+            time.sleep(RENEW_LOOK)
+        return False
+
     def request(self, url, method, headers, body=None, reply=None, patient=True, cancel=False):
         """Streams and requests wait without a timeout. A notification or reply waits for TIMEOUT."""
         if self.closed:
             raise ConnectionError("The MCP session ended.")
-        return mcp_request(url, method, headers, body, watch=lambda sock: self.watch(sock, reply, cancel),
+        return mcp_request(url, method, self.authorized(headers), body, watch=lambda sock: self.watch(sock, reply, cancel),
                            patient=patient, public_only=self.public_only)
 
     def start_reader(self, target):
@@ -678,7 +736,8 @@ class RemoteMCP:
             self.reader.join(timeout=1)
         if not self.legacy and self.headers.get("Mcp-Session-Id"):
             with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
-                with mcp_request(self.url, "DELETE", self.headers, timeout=1, public_only=self.public_only):
+                with mcp_request(self.url, "DELETE", self.authorized(self.headers), timeout=1,
+                                 public_only=self.public_only):
                     pass
 
     def start_legacy(self):
@@ -759,15 +818,24 @@ class RemoteMCP:
                 with self.lock:
                     self.pending.pop(message["id"], None)
 
-    def call(self, message):
+    def call(self, message, again=True):
         if self.legacy:
             self.legacy_post(message)
             return
         init = message.get("method") == "initialize"
         asks = "id" in message and "method" in message
         body = json.dumps(message).encode()
+        used = self.token() if self.bearer_file else None
         with self.request(self.endpoint, "POST", self.headers, body, patient=asks, cancel=asks) as res:
-            if init and res.status in (404, 405):
+            asked = res.status == 401 and again and self.renew is not None and self.asked()
+            # the token ended and the helper took the ask: this one call goes again once, and only with a new token
+            # (renewed); with none, this 401 is its reply, never a second send that is certain to fail (T-12358)
+            retry = asked and self.renewed(used)
+            if asked and getattr(getattr(CURRENT, "call", None), "cancelled", False):
+                raise Cancelled("The runtime cancelled the call.")
+            if retry:
+                pass
+            elif init and res.status in (404, 405):
                 pass                # Older HTTP+SSE transport. Only initialize may be retried.
             else:
                 session_id = res.getheader("Mcp-Session-Id")
@@ -807,6 +875,8 @@ class RemoteMCP:
                 if "id" in message and "method" in message:
                     write_rpc(rpc_error(message, "The MCP response ended without a reply."))
                 return
+        if retry:                   # with the new token; with no helper, or none came, the 401 was the reply
+            return self.call(message, again=False)
         self.start_legacy()
         self.call(message)
 
@@ -865,6 +935,10 @@ def main():
     remote.add_argument("--url-env", required=True)
     remote.add_argument("--bearer-env")
     remote.add_argument("--public-only", action="store_true", help="only public addresses of a remote host")
+    parser.add_argument("--bearer-file", help="a file whose JSON token the helper renews; before the mode")
+    parser.add_argument("--renew-socket", help="the helper's socket, which takes an ask for a new token after a 401")
+    parser.add_argument("--renew-for", nargs=3, metavar=("TASK", "GENERATION", "ATTEMPT"),
+                        help="the task session whose token file it asks for, with --renew-socket")
     args = parser.parse_args()
     if args.mode == "mcp-stdio":
         if args.command[:1] == ["--"]:
@@ -886,7 +960,9 @@ def serve(args):
     if args.mode == "mcp-stdio":
         return mcp_stdio(args.command, dict(os.environ))
     if args.mode == "mcp-http":
-        session = RemoteMCP(os.environ[args.url_env], args.bearer_env, args.public_only)
+        renew = getattr(args, "renew_socket", None), getattr(args, "renew_for", None)
+        session = RemoteMCP(os.environ[args.url_env], args.bearer_env, args.public_only,
+                            getattr(args, "bearer_file", None), renew if all(renew) else None)
         consume, close = session.call, session.close
         # Replies to server requests and cancellations must pass even if
         # every call waits for them, including initialize.

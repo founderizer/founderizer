@@ -721,6 +721,14 @@ NOT_TOOLS = {
                               "called only by the owner's own app on their computer and never an agent or MCP tool",
     "/ui/cloud/certs/revoke": "revokes a device mTLS certificate on the hub's cloud CA and updates the door revocation "
                               "list, called only by the owner's own app on their computer and never an agent or MCP tool",
+    "/ui/cloud/certs/renew": "renews a live Founderizer Cloud mTLS client certificate over the gate's Unix socket "
+                             "using the device's own certificate; called only by the owner's Mac or iPhone app, never "
+                             "an agent or MCP tool (Wave C2b)",
+    "/ui/cloud/devices/pair": "links a new owner device with its key and Founderizer Cloud mTLS certificate in one "
+                              "call; requires the owner's own hand and is never an agent or MCP tool (Wave C2b)",
+    "/ui/vault/launch": "forwards an owner-signed 1-hour cloud launch statement to the central vault so newly joined "
+                        "cloud workers can be auto-pinned; requires the owner's P-256 key in the app, never an agent "
+                        "or MCP tool (Wave C2b)",
 }
 
 # The fields of an owner route that only the owner's own app sends, which no tool here sends, each with its reason:

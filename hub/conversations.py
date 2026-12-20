@@ -511,6 +511,8 @@ def removed_words_rows(tids):
                f"WHERE id IN ({marks})", (REMOVED_TITLE, REMOVED_WORDS, REMOVED_WORDS, REMOVED_WORDS, REMOVED_WORDS,
                                           REMOVED_WORDS, *tids))
     DB.execute(f"UPDATE notes SET text=? WHERE task IN ({marks})", (REMOVED_WORDS, *tids))
+    # Local Work Bridge (section 2.2): their handed-off and delivered branches go; open_work's tasks keep theirs
+    DB.execute(f"DELETE FROM task_repo_refs WHERE task IN ({marks})", tuple(tids))
     DB.execute(f"UPDATE questions SET text=?, answer=CASE WHEN answer IS NULL THEN NULL ELSE ? END, assumed=NULL, "
                f"access=NULL, "        # the thing that a question named as the access that it needs, in free words
                f"proposal=NULL "       # and the email or the change that it proposed to the owner
@@ -3747,6 +3749,7 @@ def t_open_work(agent, a):
             return f"{tref(same['id'])} with this title is already open for this conversation. Nothing new was opened."
         links = teams_part("person_links")      # Teams design 4, S13: who reads the result line
         note = links.work_note(person) if links else ""
+        refs, ref_note = open_work_repo_refs(agent, conv, person)
         tid, requester = conversation_line_task(agent, conv, person, title, details + "\n\n" + (
             f"This work comes from conversation C-{conv['id']} with {person['name']} ({person['role']}). The "
             f"conversation's session passes on their later messages that concern it, as messages. Your result goes "
@@ -3754,9 +3757,28 @@ def t_open_work(agent, a):
             f"only when the work needs them, with message_contact.") + (f"\n\n{note}" if note else ""),
             f"{WORK_OPENED}{title}",
             f"{person['name']} asked for it in C-{conv['id']}.",
-            follows=follows)
+            follows=follows, repo_refs=refs)
     return (f"Opened {tref(tid)} ({title}), with {requester} as its requester. It runs in its own task session, and "
-            f"its result comes back into this conversation by itself. Tell {person['name']} that it started.")
+            f"its result comes back into this conversation by itself. Tell {person['name']} that it started.{ref_note}")
+
+
+def open_work_repo_refs(agent, conv, person):
+    """([ref], note) of the work that t_open_work opens (Local Work Bridge, section 3.1, item 4.3): the newest ref of
+    the person's own messages in this conversation strictly after its newest earlier work (a task with its
+    conversation and no message), as the session may read them, if it passes for the agent and the person's list
+    (person_repo_ref); else none, and the note says why. Only open_work: ask_team and open_step carry none."""
+    prior = q1("SELECT MAX(created) AS t FROM tasks WHERE source_conversation=? AND source_message IS NULL",
+               (conv["id"],))["t"]
+    seen, seen_args = narrowed_rows_sql("m", session_scope(agent))
+    row = q1("SELECT m.repo_ref FROM conversation_messages m WHERE m.conversation=? AND m.who='person' AND "
+             "m.repo_ref IS NOT NULL" + (" AND m.created>?" if prior is not None else "") +
+             (f" AND {seen}" if seen else "") + " ORDER BY m.created DESC, m.id DESC LIMIT 1",
+             (conv["id"], *(() if prior is None else (prior,)), *seen_args))
+    ref = person_repo_ref(row["repo_ref"], agent, person["id"]) if row else None
+    if row and not ref:
+        return [], (f" Its task carries no handoff: {person['name']}'s message hands over a branch of a repository "
+                    f"outside this work's access.")
+    return ([ref] if ref else []), ""
 
 
 def open_step(agent, title, details, follows):
@@ -3862,13 +3884,14 @@ def open_team_question(agent, conv, requester, details, source_ids):
 
 
 def conversation_line_task(agent, conv, person, title, details, record, why, follows=None, question=None,
-                           step=False, first=None):
+                           step=False, first=None, repo_refs=()):
     """Inside the lock: one task on this agent from conversation `conv`, on the agent's wake-up route
     (wakeups.wake_route): the fleet manager as its requester, or its lead, in whose one task for its team's results
     (lead_batch_rows, plan P9.11) it is a subtask, as a wake is. Only this task carries the conversation: its result
     goes back there (conversation_result), and its session is one that a contact drives. The conversation's record
     says so. Returns (its id, its requester), or (its id, None) for a repeat of an open ask_team question. step and
-    first: a browser step (open_step, R7b), with its words as its first message."""
+    first: a browser step (open_step, R7b), with its words as its first message. repo_refs: the checked `in` refs
+    that open_work alone gives (open_work_repo_refs)."""
     route, why_not = wakeups.wake_route(wake_org(), agent)
     if route is None or route["kind"] != "task":
         raise ToolError(f"No task can be opened for this conversation: {why_not or 'there is no line to request it'}")
@@ -3886,7 +3909,7 @@ def conversation_line_task(agent, conv, person, title, details, record, why, fol
                                                   done_when="The work is done and its result says what came of it.",
                                                   why=why, question_record=about,
                                                   question_message=question["rows"][-1]["id"] if about else None,
-                                                  source_conversation=conv["id"]))
+                                                  source_conversation=conv["id"], repo_refs=repo_refs))
         DB.execute("INSERT INTO conversation_messages(id,conversation,who,text,created,task,scope_person,ask_sources) "
                    "VALUES(?,?,?,?,?,?,?,?)", (unused_id("conversation_messages"), conv["id"], "action",
                                                f"{record} ({tref(tid)})", t0, tid, narrowed_mark(conv),

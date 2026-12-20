@@ -2152,11 +2152,50 @@ def new_join_code(kind, label="", agent=None, runtime=None, tags=None, chatgpt=N
     return {"name": label, "kind": kind, "expires_at": t0 + life, "code": code, "line": join_line(code, kind, tags)}
 
 
+def cloud_join_input(machine, private_ip):
+    """The new server of POST /ui/servers/join on a cloud hub (C-M3), by its form: a server's name (never hub, owner
+    or the door's), and a host address of the fleet's private range that is not its network's, its broadcast or the
+    hub's (cloud_hub.private_host, the rule of root's first boot, hubsetup.cloud_private_ip: `.1` is taken)."""
+    if not isinstance(machine, str) or not SERVER_NAME.fullmatch(machine) or machine in ("hub", "owner", DOOR_PIN):
+        raise ValueError("machine is the new server's name: 2 to 31 characters a-z 0-9 -, starting with a letter, "
+                         "and not hub")
+    if not CFG.get("cloud_private_cidr"):
+        raise Refusal(503, "this cloud hub has no private range in hub.json")
+    cloud_hub.private_host(private_ip, cloud_hub.private_network(CFG["cloud_private_cidr"]), CFG.get("cloud_hub_ip"))
+    return {"cloud": True, "machine": machine, "private_ip": private_ip}
+
+
+def new_cloud_join_code(machine, private_ip):
+    """POST /ui/servers/join on a cloud hub (C-M3), under LOCK: one code for one new server, made for its name and its
+    private address, for CLOUD_JOIN_LIFE (the owner's launch window). It cancels no other server's open code, so the
+    app makes the servers of one launch side by side; a new code for the same name replaces that name's open one. The
+    code is CLOUD_JOIN_CODE's: the platform writes it into that server's join.json (CONTRACTS.md), and the hub keeps
+    its SHA-256 alone. POST /join then takes the name from the code's row, from that address alone, and reads no
+    Tailscale (join_server); its /code/ fetch is keyed with it (code_join)."""
+    t0, addresses = now(), TEAM.get("addresses") or {}
+    if machine in addresses or q1("SELECT 1 FROM server_keys WHERE server=?", (machine,)):
+        raise Refusal(409, f"Your fleet has a server named {machine}.")
+    if private_ip in addresses.values():
+        raise Refusal(409, f"{private_ip} is the address of a machine of this fleet.")
+    if q1("SELECT 1 FROM join_codes WHERE cloud=1 AND used IS NULL AND canceled IS NULL AND expires>? AND address=? "
+          "AND name<>?", (t0, private_ip, machine)):
+        raise Refusal(409, f"An open join code is for {private_ip} already.")
+    raw = secrets.token_urlsafe(CLOUD_JOIN_BYTES)
+    with transaction():
+        DB.execute("UPDATE join_codes SET canceled=? WHERE cloud=1 AND name=? AND used IS NULL AND canceled IS NULL",
+                   (t0, machine))
+        DB.execute("INSERT INTO join_codes(sha256,name,kind,created,expires,address,cloud) VALUES(?,?,?,?,?,?,1)",
+                   (hashlib.sha256(raw.encode()).hexdigest(), machine, "linux", t0, t0 + CLOUD_JOIN_LIFE, private_ip))
+    log("owner", f"made a cloud join code for the server {machine} at {private_ip}")
+    return {"name": machine, "machine": machine, "private_ip": private_ip, "kind": "linux",
+            "expires_at": t0 + CLOUD_JOIN_LIFE, "code": raw, "line": None}
+
+
 def join_input(data):
     """The body of POST /join: the code, the SHA-256 of the new server key, the kind and OS user of the server, and
     for Linux its SSH port."""
     code, key, kind, user, port = (data.get(k) for k in ("code", "key_sha256", "kind", "user", "ssh_port"))
-    if not isinstance(code, str) or len(code) > 40:
+    if not isinstance(code, str) or len(code) > (128 if cloud_mode() else 40):        # CLOUD_JOIN_CODE: 128 at most
         raise ValueError("code must be the join code")
     if not (isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key)):
         raise ValueError("key_sha256 must be the SHA-256 of the server key")
@@ -2515,18 +2554,34 @@ def code_key_caller(src, token, said, reader):
     return None
 
 
+def join_code_row(token):
+    """The join_codes row of a code as a server sends it, or None. A cloud hub takes its cloud codes alone
+    (new_cloud_join_code: CLOUD_JOIN_CODE, read as it is, its case and its dashes kept); any other hub takes the
+    owner's codes alone (JOIN_CODE, read with no space or dash, in capitals)."""
+    if cloud_mode():
+        if not isinstance(token, str) or not CLOUD_JOIN_CODE.fullmatch(token):
+            return None
+        return q1("SELECT * FROM join_codes WHERE sha256=? AND cloud=1", (hashlib.sha256(token.encode()).hexdigest(),))
+    raw = re.sub(r"[\s-]", "", token).upper() if isinstance(token, str) else ""
+    return q1("SELECT * FROM join_codes WHERE sha256=? AND cloud IS NULL",
+              (hashlib.sha256(raw.encode()).hexdigest(),)) if JOIN_CODE.fullmatch(raw) else None
+
+
 def code_join(src, token, t0):
     """The join code `token`, as POST /join reads it, from `src`: "read" when it waits for its join, has not expired,
     was not replaced, and was read from no other address, and also when it was used from `src` and has not expired yet
     (a join line run again on the same machine, as join_server's replay takes it); "refused" for any other code that
     is one; "none" for a value that is no code at all, the one that counts as a wrong code (join_server counts the
     same). Its first read binds it to `src` (join_codes.address, which join_server asks too), with one line in the
-    log: the address, never the code."""
-    raw = re.sub(r"[\s-]", "", token).upper()
-    row = q1("SELECT id, used, canceled, expires, address FROM join_codes WHERE sha256=?",
-             (hashlib.sha256(raw.encode()).hexdigest(),)) if JOIN_CODE.fullmatch(raw) else None
+    log: the address, never the code. A cloud code that its server used reads from that server's own address after its
+    end too (C2b-S9), while that address is still the machine that it joined as: join.sh fetches with the code at each
+    run, and its join is a replay (join_server)."""
+    row = join_code_row(token)
     if row is None:
         return "none"
+    if row["cloud"] and row["used"] is not None and row["canceled"] is None and row["address"] == src and \
+            machine_at(src) == row["name"]:
+        return "read"       # C2b-S9: join.sh, run again after the code's hour, fetches as the server that joined
     if row["canceled"] is not None or row["expires"] <= t0 or row["address"] not in (None, src):
         return "refused"
     if row["used"] is not None:         # used: from the address that used it alone, which join_server kept
@@ -2634,8 +2689,9 @@ def config_keyed_held():
 
 def config_keyed_only():
     """True once step (c) holds: a fetch with no key is refused (code_stranded apart), and git daemon serves the
-    repository no more."""
-    return kv_get(CODE_KEYED_ONLY) is not None
+    repository no more. A cloud hub holds it from its start (C-S6): it runs no git service (hub.json git_daemon false),
+    and its code goes over its own port with a key alone, a join code's or a server's."""
+    return cloud_mode() or kv_get(CODE_KEYED_ONLY) is not None
 
 
 def config_keyed_waits(t0, gaps=None, keep=True, came=None):
@@ -3059,7 +3115,10 @@ def config_repo_mark_kept(full, since, fleet=None):
     """The whole mark of step (c) in the served repository (config_repo_mark) with this fleet's id (or `fleet`), its
     time first and its fleet key last, written when it is not there as it is; only once git daemon's setting is false
     (CH-S12). True when it is there."""
-    fleet = fleet or fleet_id()
+    try:
+        fleet = fleet or fleet_id()
+    except ValueError:              # N2: a cloud hub with no id of its own (fleet_id) writes no mark
+        return False
     if config_repo_mark(full) == (since, fleet):
         return True
     for key, value in ((CODE_REPO_SINCE, repr(since)), (CODE_REPO_FLEET, fleet)):
@@ -3385,6 +3444,8 @@ def config_keyed_put_back(before):
 def config_keyed_start(t0):
     """At the hub's start, before it serves (main): the mark of step (c) back for records from before it, and git
     daemon off again once step (c) holds, so that no request meets the records of a restore before the first look."""
+    if cloud_mode() and kv_get(CODE_KEYED_ONLY) is None:     # C2b-M3: step (c) holds on a cloud hub from its start,
+        kv_set(CODE_KEYED_ONLY, t0)                         # so its time is the time of this start
     full = os.path.join(os.path.expanduser("~"), served_repository())
     if not config_keyed_mark(t0, full) and config_keyed_only():
         done = config_daemon_off(full)
@@ -3445,8 +3506,9 @@ def config_keyed_look(t0):
             log("hub", "git daemon was set to serve the fleet's repository again, and the hub set it off again")
         if done == "off":
             config_keyed_sessions_after()
-        if done in ("off", "set", "open"):
-            config_repo_mark_kept(full, float(kv_get(CODE_KEYED_ONLY)))
+        since = kv_get(CODE_KEYED_ONLY)     # None on a cloud hub until config_keyed_start kept its time (C2b-M3)
+        if done in ("off", "set", "open") and since is not None:
+            config_repo_mark_kept(full, float(since))
         told = kv_get(CODE_DAEMON_TOLD)
         if done is None and (told is None or not 0 <= t0 - float(told) < CODE_KEYED_TELL):
             with area("quiet"):
@@ -3713,9 +3775,7 @@ def join_server(src, body):
     q("DELETE FROM join_failures WHERE ts<=?", (t0 - JOIN_WINDOW,))
     if q1("SELECT COUNT(*) n FROM join_failures WHERE address=?", (src,))["n"] >= JOIN_TRIES:
         raise Refusal(429, "Too many wrong join codes from this address. Wait 10 minutes, then try again.")
-    raw = re.sub(r"[\s-]", "", body["code"]).upper()
-    row = q1("SELECT * FROM join_codes WHERE sha256=?", (hashlib.sha256(raw.encode()).hexdigest(),)) \
-        if JOIN_CODE.fullmatch(raw) else None
+    row = join_code_row(body["code"])
     if row is None:
         ins("INSERT INTO join_failures(address,ts) VALUES(?,?)", (src, t0))
         log("hub", f"REFUSED a join from {src}: not a join code")
@@ -3731,11 +3791,16 @@ def join_server(src, body):
         raise Refusal(410, "A newer join code replaced this code. Copy the newest line from Founderizer.")
     if row["expires"] <= t0:
         raise Refusal(410, "This join code expired. Make a new code in Founderizer: Settings, Servers, Add server.")
-    if row["address"] not in (None, src):      # its first read over /code/ bound it to that address (code_join)
+    if row["address"] not in (None, src):      # its first read over /code/ bound it to that address (code_join),
+        if row["cloud"]:                        # or the code was made for one private address (new_cloud_join_code)
+            log("hub", f"REFUSED a join from {src}: its cloud code is for the private address of {row['name']}")
+            raise Refusal(403, "This join code is not valid here: it is for another server's private address on this "
+                               "fleet's network.")
         log("hub", f"REFUSED a join from {src}: its code was read from another address")
         raise Refusal(403, "This join code is not valid here: it was read from another machine. Make a new code in "
                            "Founderizer: Settings, Servers, Add server.")
-    name = body.get("name")
+    # C-M3: a cloud code names its server, and the hub reads no Tailscale for it
+    name = row["name"] if row["cloud"] else body.get("name")
     team, _, _ = team_view(kit_revision(fresh=True))
     known = next((m for m, ip in team["addresses"].items() if ip == src), None)
     if known:
@@ -3761,12 +3826,15 @@ def join_server(src, body):
     if name in team["addresses"] or q1("SELECT 1 FROM server_keys WHERE server=?", (name,)):
         raise Refusal(409, f"Your fleet has a server named {name}. Rename one of the two in Tailscale, then run the "
                            f"line again.")
+    # C2b-S4: a cloud code's server is the row's linux, and it gets no SSH access: a cloud fleet has no SSH (C-M11),
+    # and join.sh sends its --ssh-port whatever the fleet
+    kind = row["kind"] if row["cloud"] else body["kind"]
     team["addresses"][name] = src
-    team.setdefault("servers", {})[name] = {"kind": body["kind"], "user": body["user"]}
-    reboot = free_reboot_time(team) if body["kind"] == "linux" else None
+    team.setdefault("servers", {})[name] = {"kind": kind, "user": body["user"]}
+    reboot = free_reboot_time(team) if kind == "linux" else None
     if reboot:                          # its own time for the fleet patch policy, kept with the server
         team["servers"][name]["reboot_time"] = reboot
-    if body["ssh_port"]:                # the join line ran as root: the owner's "Open in Terminal"
+    if body["ssh_port"] and not row["cloud"]:       # the join line ran as root: the owner's "Open in Terminal"
         team.setdefault("access", {})[name] = {"ssh_user": "root", "ssh_port": body["ssh_port"]}
     try:
         validate_team(team)

@@ -16,12 +16,17 @@ Pairs directly with `cloud_gate.py` (Track B · B0):
   device, and provides `read_revocation_list()` for startup/restore merge.
 - Creates the hub's cloud Unix domain socket with restrictive permissions (`0o600` default, never world-accessible,
   checking parent folder safety and optional peer UID verification via `SO_PEERCRED`/`LOCAL_PEERCRED`).
+- Wave C2b: takes the gate versions of this release and the one before (`GATE_VERSIONS`, C-M9), holds revoked.txt's
+  shared flock with root's `cloud-reclaim` (`revocation_lock`, C2a-M2), and checks root's `hub.json` (`hub_config`,
+  C-M8) and `bootstrap-owner.json` (`bootstrap_owner`, C-M1) and the fleet's private addresses (C-M3).
 """
 
 import base64
+import contextlib
 import fcntl
 import hashlib
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -38,7 +43,12 @@ import tempfile
 import threading
 import time
 
-GATE_VERSION = "1"
+# The protocol versions of cloud_gate.py (its VERSION, sent as X-Cloud-Gate-Version) that this hub takes (C-M9): the
+# version of this release and the version of the release before it. A release moves the hub's checkout first and the
+# root-owned gate later (hubsetup.maintain_cloud_gate, root's maintenance), so a hub that took only its own version
+# refused every owner request in between. A release that changes cloud_gate.VERSION adds the new version here and keeps
+# the one before for one more release (test_cloud_hub_mode.GateVersions holds both).
+GATE_VERSIONS = frozenset({"1"})
 HEX64 = re.compile(r"[0-9a-f]{64}")
 DEVICE_CN = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 HEALTH_PATH = "/health"
@@ -47,6 +57,21 @@ CLOUD_METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE")
 REVOKED_END = "# end"
 CSR_MAX_BYTES = 16384
 REVOKE_SKEW_GRACE = 86400  # 24h margin past notAfter before dropping a revoked cert from revoked.txt
+REVOKED_LOCK_WAIT = 10.0   # seconds the hub waits for revoked.txt's shared lock: root holds it for one read and write
+
+# hub.json and bootstrap-owner.json (C-M8, C-M1, C2a-M2, C2a-S7): root's first boot and reclaim write them
+# (hubsetup.cloud_hub_text, cloud_owner_text), and their form is frozen in lanes/cloud-bootstrap.md and here.
+CONFIG_MOST = 65536                     # bytes of either file that the hub reads
+CONFIG_OWNERS = (0,)                    # the owner of either file: root (a test's own folder adds its user)
+FLEET_ID = re.compile(r"[0-9a-f]{16}")  # hub.fleet_id()'s form: sixteen lowercase hex characters
+HOSTNAME = re.compile(r"(?=.{4,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
+FILE_PATH = re.compile(r"/[A-Za-z0-9._/-]{1,240}")
+HOSTS_MOST = 8
+RFC1918 = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+HUB_CONFIG_DEFAULTS = {"bootstrap_owner": "/etc/founderizer/cloud/bootstrap-owner.json",
+                       "revoked_lock": "/var/lib/founderizer-cloud/revoked.lock"}
+BOOTSTRAP_KEYS = frozenset(("v", "fleet_id", "owner_key_sha256", "owner_cert_tbs_sha256", "owner_cert_cn",
+                            "owner_cert_not_after", "reclaimed", "revoke_before"))
 
 OID_EC_PUBLIC_KEY = bytes((0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01))        # 1.2.840.10045.2.1
 OID_PRIME256V1 = bytes((0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07))     # 1.2.840.10045.3.1.7
@@ -392,6 +417,173 @@ def write_revocation_list(path, entries, now_ts=None, grace=REVOKE_SKEW_GRACE):
     return len(active)
 
 
+@contextlib.contextmanager
+def revocation_lock(lock_path, wait=None, clock=time.monotonic, sleep=time.sleep):
+    """revoked.txt's shared lock (C2a-M2): an exclusive flock of `lock_path`, which root's `cloud-reclaim`
+    (hubsetup.cloud_revoke) holds too, each from its read of revoked.txt to its write, so neither writes over the
+    digests that the other added. The file is opened with no link followed and must be a plain file with one name, as
+    root opens it (hubsetup.cloud_revoked_lock). Raises OSError (TimeoutError after `wait` seconds)."""
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o660)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(f"{lock_path} is not a plain file of its own")
+        wait = REVOKED_LOCK_WAIT if wait is None else wait
+        end = clock() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if clock() >= end:
+                    raise TimeoutError(f"another process holds {lock_path} for more than {wait:g} seconds") from None
+                sleep(0.05)
+        yield
+    finally:
+        os.close(fd)        # and the flock with it
+
+
+def _once(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("a key comes twice")
+    return dict(pairs)
+
+
+def read_json_file(path, most=CONFIG_MOST):
+    """One JSON object of root's (hub.json, bootstrap-owner.json): a plain file, no link, that root owns
+    (CONFIG_OWNERS) and that neither its group nor others can write (root's 640 as hubsetup writes it, or 644 or 600),
+    at most `most` bytes, no key twice. Raises FileNotFoundError when the file is not there, OSError when it cannot be
+    read, ValueError for any other file or text: a file that another user could write would choose the hub's CA, its
+    revoked.txt and its owner."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as fh:
+        info = os.fstat(fh.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{path} is not a plain file")
+        if info.st_uid not in CONFIG_OWNERS:
+            raise ValueError(f"{path} is not root's")
+        if info.st_mode & 0o022:
+            raise ValueError(f"{path} can be written by its group or by others")
+        raw = fh.read(most + 1)
+    if len(raw) > most:
+        raise ValueError(f"{path} is larger than {most} bytes")
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_once)
+    except (UnicodeDecodeError, RecursionError) as e:
+        raise ValueError(f"{path} is not JSON: {type(e).__name__}") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    return data
+
+
+def private_network(text):
+    """The fleet's private range (hub.json private_cidr): an RFC 1918 IPv4 network in its one written form, /16 to
+    /28, the range that root's first boot takes (hubsetup.cloud_range): a hub.json that root wrote is never refused
+    here."""
+    try:
+        network = ipaddress.IPv4Network(text, strict=True) if isinstance(text, str) else None
+    except ValueError:
+        network = None
+    if network is None or str(network) != text or not 16 <= network.prefixlen <= 28 \
+            or not any(network.subnet_of(n) for n in RFC1918):
+        raise ValueError("private_cidr must be an RFC 1918 IPv4 network, /16 to /28, in its one written form")
+    return network
+
+
+def private_host(text, network, hub_ip=None):
+    """One host address of the fleet's private range, in its one dotted form: never the network's own address, its
+    broadcast or the hub's address (`hub_ip`). The rule of root's first boot (hubsetup.cloud_private_ip), so the hub
+    refuses no address that root took: a provider's gateway is no VM's address, so a code for it is never used."""
+    try:
+        ip = ipaddress.IPv4Address(text) if isinstance(text, str) else None
+    except ValueError:
+        ip = None
+    if ip is None or str(ip) != text or ip not in network:
+        raise ValueError(f"the address must be an IPv4 address of {network} in its one dotted form")
+    if ip in (network.network_address, network.broadcast_address):
+        raise ValueError(f"{text} is the network's own address or its broadcast")
+    if hub_ip is not None and text == hub_ip:
+        raise ValueError(f"{text} is the hub's own address")
+    return text
+
+
+def _config_path(conf, key):
+    value = conf.get(key, HUB_CONFIG_DEFAULTS.get(key))
+    if not isinstance(value, str) or not FILE_PATH.fullmatch(value) or ".." in value.split("/"):
+        raise ValueError(f"{key} must be an absolute path")
+    return value
+
+
+def hub_config(conf):
+    """hub.json, checked whole: the values that the hub uses, or ValueError for a file that is not a cloud hub's.
+    `cloud_mode` false gives {"cloud_mode": False} alone. `listen` (the gate's address, which root's maintenance reads)
+    and any key of a later release are left alone. socket_mode is an integer (0o660 is 432), never world-accessible,
+    and git_daemon must be false: a cloud hub serves its code with a key only (C-S6)."""
+    if type(conf.get("v")) is not int or conf["v"] != 1:
+        raise ValueError("hub.json is not of version 1")
+    if type(conf.get("cloud_mode")) is not bool:
+        raise ValueError("cloud_mode must be true or false")
+    if not conf["cloud_mode"]:
+        return {"cloud_mode": False}
+    fleet, name = conf.get("fleet_id"), conf.get("hub_hostname")
+    if not isinstance(fleet, str) or not FLEET_ID.fullmatch(fleet):
+        raise ValueError("fleet_id must be 16 lowercase hex characters")
+    if not isinstance(name, str) or not HOSTNAME.fullmatch(name):
+        raise ValueError("hub_hostname must be a lowercase DNS name")
+    network = private_network(conf.get("private_cidr"))
+    hub_ip = private_host(conf.get("hub_private_ip"), network)
+    mode, uid, hosts = conf.get("socket_mode"), conf.get("gate_uid"), conf.get("hosts")
+    if type(mode) is not int or not 0 < mode <= 0o777 or mode & 0o007:
+        raise ValueError("socket_mode must be an integer mode with no bit for others (0o660 is 432)")
+    if uid is not None and (type(uid) is not int or uid < 0):
+        raise ValueError("gate_uid must be the gate user's uid")
+    if not isinstance(hosts, list) or not 1 <= len(hosts) <= HOSTS_MOST or name not in hosts \
+            or not all(isinstance(h, str) and HOSTNAME.fullmatch(h) for h in hosts):
+        raise ValueError("hosts must list the hub's lowercase DNS names, hub_hostname among them")
+    if conf.get("git_daemon") is not False:
+        raise ValueError("git_daemon must be false on a cloud hub")
+    return {"cloud_mode": True, "fleet_id": fleet, "hub_hostname": name, "private_cidr": str(network),
+            "hub_private_ip": hub_ip, "socket": _config_path(conf, "socket"), "socket_mode": mode, "gate_uid": uid,
+            "ca_dir": _config_path(conf, "ca_dir"), "revoked": _config_path(conf, "revoked"),
+            "revoked_lock": _config_path(conf, "revoked_lock"),
+            "bootstrap_owner": _config_path(conf, "bootstrap_owner"), "hosts": sorted(set(hosts))}
+
+
+def bootstrap_owner(conf, fleet_id):
+    """bootstrap-owner.json, checked whole for this fleet: the owner that the hub takes at its start (C-M1), and after
+    a reclaim (C2a-M2) `reclaimed` true and `revoke_before`, the reclaim's time in Unix seconds. A first boot writes
+    false and 0. `owner_p256_pub` is the central vault's (hubsetup's central_install), so the hub does not read it."""
+    missing = sorted(BOOTSTRAP_KEYS - set(conf))
+    if missing:
+        raise ValueError(f"bootstrap-owner.json has no {missing[0]}")
+    if type(conf["v"]) is not int or conf["v"] != 1:
+        raise ValueError("bootstrap-owner.json is not of version 1")
+    if conf["fleet_id"] != fleet_id:
+        raise ValueError("bootstrap-owner.json is for another fleet")
+    for key in ("owner_key_sha256", "owner_cert_tbs_sha256"):
+        if not isinstance(conf[key], str) or not HEX64.fullmatch(conf[key]):
+            raise ValueError(f"{key} must be 64 lowercase hex characters")
+    if not isinstance(conf["owner_cert_cn"], str) or not DEVICE_CN.fullmatch(conf["owner_cert_cn"]):
+        raise ValueError("owner_cert_cn is not a certificate's name")
+    not_after, reclaimed, before = conf["owner_cert_not_after"], conf["reclaimed"], conf["revoke_before"]
+    if type(not_after) is not int or not_after <= 0:
+        raise ValueError("owner_cert_not_after must be a Unix time in whole seconds")
+    if type(reclaimed) is not bool or type(before) is not int or before < 0 or (reclaimed and before == 0):
+        raise ValueError("reclaimed is true or false, and revoke_before a Unix time (more than 0 after a reclaim)")
+    return {k: conf[k] for k in sorted(BOOTSTRAP_KEYS)}
+
+
+def bootstrap_mark(said):
+    """The mark of one bootstrap-owner.json that the hub took (C2b-S8): the SHA-256 of the canonical JSON of the three
+    values that decide what taking it does (`reclaimed`, `revoke_before`, `owner_cert_tbs_sha256`), and of no other
+    key. A later release that reads one more key of the file then finds the same mark, and never takes a reclaim
+    again, which would revoke each certificate that the owner's devices got since."""
+    return hashlib.sha256(json.dumps({"owner_cert_tbs_sha256": said["owner_cert_tbs_sha256"],
+                                      "reclaimed": bool(said["reclaimed"]), "revoke_before": said["revoke_before"]},
+                                     sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def cloud_route_allowed(method, raw_path):
     """Defense-in-depth Hub cloud Unix-socket route boundary matching cloud_gate.route_allowed."""
     if method not in CLOUD_METHODS:
@@ -419,7 +611,7 @@ def sanitize_source_ip(raw_src):
 def parse_cloud_headers(headers):
     """Parse and strictly validate `X-Cloud-*` headers stamped by `cloud_gate.py` on the cloud Unix socket."""
     version = (headers.get("X-Cloud-Gate-Version") or "").strip()
-    if version != GATE_VERSION:
+    if version not in GATE_VERSIONS:
         raise ValueError("unsupported or missing X-Cloud-Gate-Version")
     digest = (headers.get("X-Cloud-Device-TBS-SHA256") or "").strip().lower()
     if not HEX64.fullmatch(digest):
@@ -453,11 +645,30 @@ class CloudUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer
     allow_reuse_address = True
 
 
+def socket_live(path, timeout=1.0):
+    """True when a process answers a connect() on the Unix socket `path` (C2b-M1): a live hub holds it. Only a refused
+    connect (ECONNREFUSED: nobody listens there) or a path that went (ENOENT) is a stale socket; any other answer (a
+    full backlog's timeout, a permission refused) counts as held, so a doubt never unlinks the fleet's own socket."""
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(timeout)
+    try:
+        probe.connect(str(path))
+    except (ConnectionRefusedError, FileNotFoundError):
+        return False
+    except OSError:
+        return True
+    finally:
+        probe.close()
+    return True
+
+
 def create_cloud_socket(socket_path, handler_cls, mode=0o600, allow_uid=None):
     """Bind a CloudUnixServer on `socket_path` with restrictive permissions (`0o600` default, never world-accessible).
 
     Sets umask directly to `0o777 ^ mode` around bind inside a lock (no post-bind chmod symlink race) and stores
-    optional `allow_uid` on the server so handlers can verify the connecting gate's OS peer UID.
+    optional `allow_uid` on the server so handlers can verify the connecting gate's OS peer UID. A socket that is there
+    is unlinked only when it is stale (socket_live): a second hub on the machine (a test's, the self-test's) never
+    takes the path of the hub that serves the owner (C2b-M1), and raises OSError instead.
     """
     if mode & 0o007 or mode == 0:
         raise ValueError("cloud hub Unix socket mode must be non-zero and never world-accessible")
@@ -470,6 +681,8 @@ def create_cloud_socket(socket_path, handler_cls, mode=0o600, allow_uid=None):
         st = os.lstat(path)
         if not stat.S_ISSOCK(st.st_mode):
             raise ValueError(f"refusing to unlink non-socket path {socket_path}")
+        if socket_live(path):
+            raise OSError("cloud socket is already held by a live hub")
         path.unlink()
     with _SOCKET_BIND_LOCK:
         old_umask = os.umask(0o777 & ~mode)

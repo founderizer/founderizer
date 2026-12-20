@@ -78,6 +78,8 @@ PARTS = (
     "server_keys",
     "github",
     "doors",
+    "backup_seal",
+    "backup_open",
     "releases_sync",
     "connect",
     "ui_routes",

@@ -3242,24 +3242,49 @@ def cm_context(row):
     for typed words), a forward, or a reply to CM-<id> (conversation_quoted). A row of a read that names no such
     column has none. The quoted message's number is left out when a narrowed pair's mark keeps it from a session
     that reads this row (narrowed_rows_sql: a row with another mark than this one's, or a mark where this one has
-    none)."""
+    none). Each part that holds is said, joined (Local Work Bridge, R3-S6): the mark of a press or a forward, the
+    Handoff (data) line of a branch that the message hands over (cm_handoff), and the reply."""
     keys = row.keys()
     if row["who"] != "person":
         return None
-    if "hand" in keys and row["hand"] == "act":     # P1 T2, rule 6: a press, whose text is the agent's own label
-        return ACT_PRESS_MARK
-    if "forwarded" in keys and row["forwarded"]:
-        return "forwarded, so not their own words"
     quotes = row["quotes"] if "quotes" in keys else None
-    if quotes is None:
-        return None
+    parts = (ACT_PRESS_MARK if "hand" in keys and row["hand"] == "act" else     # P1 T2, rule 6: a press, whose text
+             "forwarded, so not their own words" if "forwarded" in keys and row["forwarded"] else "",  # is a label
+             cm_handoff(row), cm_reply(row, quotes) if quotes is not None else "")
+    return "; ".join(p for p in parts if p) or None
+
+
+def cm_reply(row, quotes):
+    """cm_context's words of a reply to CM-<quotes>."""
     if not quotes:
         return "in reply to a message that this chat does not have"
     quoted = read_row("SELECT scope_person FROM conversation_messages WHERE id=?", (quotes,))
-    own = row["scope_person"] if "scope_person" in keys else None
+    own = row["scope_person"] if "scope_person" in row.keys() else None
     if quoted is not None and quoted["scope_person"] is not None and quoted["scope_person"] != own:
         return "in reply to an earlier message"
     return f"in reply to {cm_ref(quotes)}"
+
+
+def cm_handoff(row):
+    """The Handoff (data) line of the branch that a person's message hands over (conversation_messages.repo_ref,
+    section 3.1, item 3), or "", as person_repo_ref takes it for the conversation's agent now."""
+    keys = row.keys()
+    if "repo_ref" not in keys or not row["repo_ref"] or "conversation" not in keys:
+        return ""
+    conv = read_row("SELECT person, agent FROM conversations WHERE id=?", (row["conversation"],))
+    ref = person_repo_ref(row["repo_ref"], conv["agent"], conv["person"]) if conv else None
+    return repo_ref_words(ref) if ref else ""
+
+
+def person_repo_ref(value, agent, pid):
+    """held_repo_ref of a ref in a person's message for `agent`, and for a narrowed pair inside the person's list
+    (person_scope, section 3.1, item 2), or None."""
+    ref = held_repo_ref(value, agent)
+    grants = person_scope(pid, agent) if ref else None
+    if ref and grants is not None and \
+            ref["repo"] not in {str(r).lower() for r in scope_effective(agent, grants)["repos"]}:
+        return None
+    return ref
 
 
 def cm_press_line(row):

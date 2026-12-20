@@ -93,6 +93,8 @@ class HelperRoutes:
             return True
         if not config_keyed_only() and not CODE_KEYED["unsure"]:     # no answer of git yet after a start: closed
             return True
+        if cloud_mode():                # C-S6: each machine of a cloud fleet joined with a key, so none is stranded
+            return self.code_refused("key_required")
         machine = code_stranded(self.client_address[0], t0)
         if machine is None:
             return self.code_refused("key_required")
@@ -241,9 +243,16 @@ class HelperRoutes:
             body = join_input(self.form())
         except ValueError as e:
             return self.json(400, refusal_body(e))
+        src = self.client_address[0]
+        if cloud_mode():                # C-M3: the name is the cloud code's (join_server), and no Tailscale is read
+            body["name"] = None
+            try:
+                with kit_lock():
+                    return self.json(200, join_server(src, body))
+            except Refusal as e:
+                return self.json(e.status, refusal_body(e))
         # Its name in Tailscale is its name in Fleet: the last read of the machine names first, and a new read only for
         # a good code that the last read's name did not join, outside LOCK, because the command may take 5 seconds
-        src = self.client_address[0]
         body["name"] = MACHINE_NAMES["names"].get(src)
         for fresh in (False, True):
             try:

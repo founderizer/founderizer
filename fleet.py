@@ -2257,6 +2257,7 @@ TOKENS_RETRY = 300              # seconds at most before a window asks again for
 TOKEN_LIFE = 3600               # seconds: GitHub's life of a token, and the wait of a window with no token
 TOKENS_FAILED_ROUNDS = 10       # rounds from a refusal of the hub (a 4xx answer) to the agent's next ask
 TOKENS_LOCK = threading.Lock()  # the .tokens files have one writer at a time: a renewal, a start or the sweep
+MINT_THREAD_LOCK = threading.Lock()     # one thread keep_mints in a helper, and its sessions' asks (Helper.mint_asked)
 
 
 def token_end(value):
@@ -3845,11 +3846,16 @@ def proxy_server(tool, url_env="FLEET_TOOL_PROXY_URL", public_only=False):
         return args + ["web-mcp", *web_policy(tool["web_fetch"])], {}, []
     if tool.get("url"):
         bearer = tool.get("bearer")
+        ask = tool.get("renew_ask") if bearer and tool.get("bearer_file") else None
+        if bearer and tool.get("bearer_file"):      # a minted token, which the helper renews (mint_catalog)
+            args += ["--bearer-file", tool["bearer_file"]]
+        if ask:     # and how its proxy asks for a new one after an HTTP 401 (mint_ask): the helper's socket token by name
+            args += ["--renew-socket", ask["socket"], "--renew-for", ask["task"], ask["generation"], ask["attempt"]]
         # URLs can include private query parameters. Keep the complete URL in
         # the same private configuration as the server's environment.
         args += ["mcp-http", "--url-env", url_env] + (["--bearer-env", bearer] if bearer else [])
         return (args + (["--public-only"] if public_only else []),
-                {url_env: tool["url"]}, [bearer] if bearer else [])
+                {url_env: tool["url"]}, ([bearer] if bearer else []) + ([MINT_ASK_TOKEN] if ask else []))
     if tool.get("custom"):
         command, words = program_start(tool)
         sources = sorted(set((tool.get("env") or {}).values()))
@@ -4535,7 +4541,7 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
     # The catalog tools that this session loads (owner feature integrations): a runtime whose entry loads servers
     # (lifecycle.RUNTIMES "mcp_servers"), in a terminal only. A mint server loads with its token only (F3): Claude
     # reads it from the MCP file, and Codex, which has no such file, from its variable.
-    catalog = team_catalog()
+    catalog = mint_catalog(agent, task, team_catalog(), minted, mint_ask(values, task, generation, attempt))
     runtime = conf.get("runtime")
     if runtime == "codex":
         values.update({catalog[t]["bearer"]: v for t, v in minted.items() if t in catalog})
@@ -4676,7 +4682,9 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
     # A task's own route, and the standing session's route with its credential or with servers of its own.
     if task or token or tools:
         url = f"{HUB}/mcp/{agent}/{generation}/{task}/{attempt}" if task else f"{HUB}/mcp/{agent}"
-        servers = {t: claude_server(t, catalog, {catalog[t]["bearer"]: minted[t]} if t in minted else None)
+        servers = {t: claude_server(t, catalog, {catalog[t]["bearer"]: minted[t],
+                                                 **{k: values[k] for k in (MINT_ASK_TOKEN,) if values.get(k)}}
+                                    if t in minted else None)
                    for t in tools}
         if browser:
             servers[BROWSER_SERVER] = claude_server(BROWSER_SERVER, {BROWSER_SERVER: browser})
@@ -4826,7 +4834,7 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     if version in lifecycle.PLAN_LIST_VERSIONS and not answer_start(closed):
         built_ins += CLOSED_PLAN_TOOLS
     values, minted = dict(env or {}), dict(minted or {})
-    catalog = team_catalog()
+    catalog = mint_catalog(agent, task, team_catalog(), minted, mint_ask(values, task, generation, attempt))
     values.update({catalog[t]["bearer"]: v for t, v in minted.items() if t in catalog})
     servers = closed.get("servers")         # the duty's own: only those; without it, no server of a session's token
     tools = loadable([t for t in values.get("FLEET_TOOLS", "").split()
@@ -4967,7 +4975,7 @@ def locked_codex_task(agent, conf, prompt, task, needs, attempt, generation, ses
                                 web="WebSearch" in built_ins and "web" in (conf.get("can") or []))
 
 
-def mint_tokens(agent, task, attempt, env, closed=None, held=None):
+def mint_tokens(agent, task, attempt, env, closed=None, held=None, window=None):
     """Support plan F3: {server: token} for the mint servers among this task session's tools (lifecycle.mcp_server,
     auth "mint"). For each one the hub makes one request job of the task's attempt, with the server's mint path and the
     task's case key, and this machine's vault sends it to the site of the server's key, with that key: the key never
@@ -4980,48 +4988,72 @@ def mint_tokens(agent, task, attempt, env, closed=None, held=None):
 
     held: the helper's reports that the hub has not taken (Helper.jobs_held). A report that three tries did not give
     the hub goes there, and the helper's loop sends it again until the hub takes it (send_reports): the vault keeps no
-    answer, and a job with no report stays open for ever, which the hub reads as a job its task waits on."""
+    answer, and a job with no report stays open for ever, which the hub reads as a job its task waits on.
+
+    window: the task's window, whose token files (mint_path) this start writes anew, one for each token, so that the
+    helper renews each token of the running session (Helper.renew_mints) and its tool proxy reads the new one."""
     catalog, out = team_catalog(), {}
     named = (closed or {}).get("servers") if isinstance(closed, dict) else None
+    if window:              # a new attempt in a window of the same name never keeps a token of the one before
+        with TOKENS_LOCK, contextlib.suppress(OSError):
+            for gone in [n for n in os.listdir(SESSIONS) if mint_window(agent, n) == window]:
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(SESSIONS, gone))
     for name in [t for t in (env or {}).get("FLEET_TOOLS", "").split() if (catalog.get(t) or {}).get("mint") and
                  (closed is None or (isinstance(named, list) and t in named))]:
-        code, data = http("POST", f"/helper/mint/{agent}", {"task": task, "attempt": attempt, "tool": name}, timeout=30)
-        if code == 200 and data.get("job") is None:
-            continue                    # no case for a token: the session starts without this server
-        if code == 409 and lifecycle.MINT_OFF_SITE in str(data.get("error") or ""):
+        token, end, what = mint_one(agent, task, attempt, name, held)
+        if what == "off-site":
             mint_off_site(env, name)    # a server of the fleet manager's: only it stays out
-            continue
-        if code != 200 or not isinstance(data.get("job"), int):
-            raise Refused(f"the hub made no token request for {name} ({code}): {str(data.get('error') or '')[:160]}")
-        try:
-            report = do_request(agent, data["job"])
-        except Unknown as e:
-            report = {"ok": False, "unknown": True, "text": str(e)}
-        except Refused as e:
-            report = {"ok": False, "text": str(e)}
-        token = minted_token(report) if report.get("ok") else None
-        kept = {k: v for k, v in report.items() if k not in ("body", "truncated", "withheld")}    # never the token
-        if report.get("ok"):            # the service answered: the hub ends the task on a 4xx other than 429
-            kept["minted"] = token is not None
-        if report.get("ok") and token is None:
-            kept["text"] = f"HTTP {report['status']}, with no token in its answer"
-        for pause in (0, 2, 5):         # the job's report, as post_job sends one: the vault keeps no answer
-            time.sleep(pause)
-            try:
-                if http("POST", f"/helper/job/{agent}/{data['job']}", kept, timeout=15)[0] in (200, 409):
-                    break
-            except (OSError, ValueError):
-                continue
-        else:
-            if held is not None:
-                held[data["job"]] = kept
-        if token is None and not report.get("ok") and lifecycle.MINT_OFF_SITE in str(report.get("text") or ""):
-            mint_off_site(env, name)    # the hub's confirm or the vault refused it (vault.MINT_SITE): nothing was sent
-            continue
-        if token is None:
-            raise Refused(f"no token for {name}: {kept.get('text') or 'the vault did not send the request'}")
-        out[name] = token
+        if token is not None:
+            out[name] = token
+            if window:      # under the lock of the helper's renewal, which writes a file only that it read itself
+                with TOKENS_LOCK:
+                    write_mint(mint_path(agent, window, name), {"token": token, "task": task, "attempt": attempt,
+                                                                 "asks": mint_asks(end, time.time()),
+                                                                 "tried": time.time()})
     return out
+
+
+def mint_one(agent, task, attempt, name, held=None, renewal=False):
+    """One mint of server `name` for a task's attempt (mint_tokens): (token, its end or None, what), what being
+    "token", "none" (the hub made no job: no case) or "off-site" (lifecycle.MINT_OFF_SITE). Raises Refused when no
+    token came. renewal: a mint for a session that runs (Helper.renew_mints). Its report to the hub never says
+    "minted": false, because the hub ends a task whose mint got a 4xx other than 429 with no token (mint_refused), and a
+    renewal that fails must leave a session that still works as it is: the session keeps its token."""
+    code, data = http("POST", f"/helper/mint/{agent}", {"task": task, "attempt": attempt, "tool": name}, timeout=30)
+    if code == 200 and data.get("job") is None:
+        return None, None, "none"       # no case for a token: the session starts without this server
+    if code == 409 and lifecycle.MINT_OFF_SITE in str(data.get("error") or ""):
+        return None, None, "off-site"
+    if code != 200 or not isinstance(data.get("job"), int):
+        raise Refused(f"the hub made no token request for {name} ({code}): {str(data.get('error') or '')[:160]}")
+    try:
+        report = do_request(agent, data["job"])
+    except Unknown as e:
+        report = {"ok": False, "unknown": True, "text": str(e)}
+    except Refused as e:
+        report = {"ok": False, "text": str(e)}
+    token = minted_token(report) if report.get("ok") else None
+    kept = {k: v for k, v in report.items() if k not in ("body", "truncated", "withheld")}    # never the token
+    if report.get("ok") and (token is not None or not renewal):
+        kept["minted"] = token is not None      # the service answered: the hub ends the task on a 4xx other than 429
+    if report.get("ok") and token is None:
+        kept["text"] = f"HTTP {report['status']}, with no token in its answer"
+    for pause in (0, 2, 5):         # the job's report, as post_job sends one: the vault keeps no answer
+        time.sleep(pause)
+        try:
+            if http("POST", f"/helper/job/{agent}/{data['job']}", kept, timeout=15)[0] in (200, 409):
+                break
+        except (OSError, ValueError):
+            continue
+    else:
+        if held is not None:
+            held[data["job"]] = kept
+    if token is None and not report.get("ok") and lifecycle.MINT_OFF_SITE in str(report.get("text") or ""):
+        return None, None, "off-site"   # the hub's confirm or the vault refused it (vault.MINT_SITE): nothing was sent
+    if token is None:
+        raise Refused(f"no token for {name}: {kept.get('text') or 'the vault did not send the request'}")
+    return token, minted_end(report, time.time()), "token"
 
 
 def mint_off_site(env, name):
@@ -5048,6 +5080,143 @@ def minted_token(report):
     except (ValueError, AttributeError):
         return None
     return found if isinstance(found, str) and MINTED.fullmatch(found) else None
+
+
+MINT_RENEW_EVERY = 1800     # seconds from a mint to the next when its answer gives no end: well under a 2 h life
+MINT_RENEW_BEFORE = 600     # seconds before the end that a mint's answer gives when the helper mints again
+MINT_RETRY = 300            # seconds from a renewal that gave no token to the next
+MINT_LOOK_EVERY = 5         # seconds between two looks of the helper at its windows' token files (keep_mints)
+MINT_ASK_GAP = 60           # seconds at least between two mints of one file that its session asked for (an HTTP 401)
+MINT_MILLIS = 1e11          # an "expires_at" above this is in milliseconds (the year 5138 in seconds, 1973 in ms)
+
+
+def minted_end(report, now):
+    """The end of a minted token in seconds since the epoch, from its answer's "expires_in" (seconds) or "expires_at"
+    (seconds since the epoch, or an ISO time); None when the answer gives none that is in the future. An "expires_at"
+    number above MINT_MILLIS is in milliseconds since the epoch, as some services give it: seconds that large would be
+    more than a thousand years from now, so the renewal would wait for ever."""
+    try:
+        body = json.loads(report.get("body") or "{}")
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    end = now + body["expires_in"] if number(body.get("expires_in")) else body.get("expires_at")
+    if isinstance(end, str):
+        try:
+            end = datetime.datetime.fromisoformat(end.replace("Z", "+00:00")).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+    elif number(end) and end > MINT_MILLIS:
+        end = end / 1000
+    return end if number(end) and end > now else None
+
+
+def mint_asks(end, now):
+    """When the helper mints a token again: MINT_RENEW_BEFORE seconds before its end, or halfway to a nearer end, or
+    MINT_RENEW_EVERY seconds from now when its end is not known."""
+    if end is None:
+        return now + MINT_RENEW_EVERY
+    return max(end - MINT_RENEW_BEFORE, now + max(MINT_LOOK_EVERY, (end - now) // 2))
+
+
+def mint_path(agent, window, name):
+    """The mode-600 file of SESSIONS with the token of mint server `name` of a task window, which its tool proxy reads
+    (tool_proxy.py --bearer-file) and the helper writes anew with each new token (Helper.renew_mints). Its name is
+    <agent>.<window>.f<the server's name in hex>.json, one that a Mac box lets its own window's session read
+    (MAC_BOX_OWN_FILES, mac_task_sandbox_profile part 3) and no other: an odd number of hex digits, so it is never a
+    session_file (16 digits), and never a .tokens file of tokens_window or a .git-credentials file."""
+    return os.path.join(SESSIONS, f"{agent}.{window}.f{name.encode('utf-8').hex()}.json")
+
+
+def mint_parts(agent, name):
+    """(window, server) of a token file of SESSIONS (mint_path), or None for any other file."""
+    parts = name[len(agent) + 1:].split(".") if name.startswith(agent + ".") else []
+    if len(parts) != 3 or not parts[0] or parts[2] != "json" or not re.fullmatch(r"f(?:[0-9a-f]{2})+", parts[1]):
+        return None
+    try:
+        server = bytes.fromhex(parts[1][1:]).decode("utf-8")
+    except ValueError:
+        return None
+    return (parts[0], server) if lifecycle.MCP_NAME.fullmatch(server) else None
+
+
+def mint_window(agent, name):
+    """The window of a token file of SESSIONS (mint_path), or None for any other file."""
+    return (mint_parts(agent, name) or (None,))[0]
+
+
+def window_mints(agent, window):
+    """The (variable, token) pairs of the token files of a task window (mint_path) as they are now: what a session's
+    mask (Helper.window_mask) of a session that ran before this helper started can still know of its minted tokens."""
+    try:
+        names = sorted(os.listdir(SESSIONS))
+    except OSError:
+        return []
+    pairs = []
+    for name in names:
+        parts = mint_parts(agent, name)
+        data = read_mint(os.path.join(SESSIONS, name)) if parts and parts[0] == window else None
+        if data:
+            pairs.append((lifecycle.mcp_variable(parts[1]), data["token"]))
+    return pairs
+
+
+def read_mint(path):
+    """What a token file (mint_path) holds, with valid values only, or None."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    if not isinstance(data, dict) or not isinstance(data.get("token"), str) or not MINTED.fullmatch(data["token"]) or \
+            not isinstance(data.get("task"), str) or not number(data.get("asks")):
+        return None
+    return {"token": data["token"], "task": data["task"], "attempt": data.get("attempt"), "asks": data["asks"],
+            "tried": data["tried"] if number(data.get("tried")) else 0}
+
+
+def write_mint(path, data):
+    """A token file (mint_path) written whole, as a new file that takes the old one's place: a reader never sees half
+    of one. Its writers hold TOKENS_LOCK (mint_tokens, Helper.renew_mints)."""
+    os.makedirs(SESSIONS, mode=0o700, exist_ok=True)
+    new = f"{path}.{secrets.token_hex(4)}.new"
+    try:
+        write_private(new, json.dumps(data, sort_keys=True))
+        os.replace(new, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(new)
+
+
+# The variable of a session's start that its tool proxy takes for an ask of a new token (mint_ask): the helper's
+# socket token of its window (ipc_token), which never reaches a command line.
+MINT_ASK_TOKEN = "FLEET_HELPER_TOKEN"
+
+
+def mint_ask(values, task, generation, attempt):
+    """How the tool proxy of a task session asks the helper for a new token after an HTTP 401 (Helper.ipc_renew_mint),
+    or None: only a start that has the helper's socket and its token (FLEET_HELPER_SOCK, MINT_ASK_TOKEN). The socket,
+    which a Mac box lets a session reach, and not a file in SESSIONS, which the box lets it read only."""
+    values = values or {}
+    if not (task and values.get("FLEET_HELPER_SOCK") and values.get(MINT_ASK_TOKEN)):
+        return None
+    return {"socket": values["FLEET_HELPER_SOCK"], "task": task, "generation": str(generation or ""),
+            "attempt": str(attempt)}
+
+
+def mint_catalog(agent, window, catalog, minted, ask=None):
+    """`catalog` where each mint server of `minted` whose token file (mint_path) holds that token names the file
+    (bearer_file), so that its tool proxy reads each new token of the helper's (proxy_server), and with `ask`
+    (mint_ask) how it asks for one after an HTTP 401."""
+    out = dict(catalog)
+    for name, token in (minted or {}).items():
+        path = mint_path(agent, window, name) if window else None
+        if name in out and path and (read_mint(path) or {}).get("token") == token:
+            out[name] = dict(out[name], bearer_file=path, **({"renew_ask": ask} if ask else {}))
+    return out
 
 
 # The runtimes whose standing session continues its own conversation (lifecycle.RUNTIMES "manager").
@@ -7235,6 +7404,8 @@ class SessionMask:
         self.path = path if isinstance(path, str) and path else None
         self.stamp = None                   # (inode, size, mtime) of the tokens file as it was read last
         self.looked = float("-inf")         # when a reader last looked for a tokens file to watch (Helper.window_mask)
+        self.mints = {}                     # token file (mint_path) -> its variable: watch_mints
+        self.mint_stamps = {}               # token file -> (inode, size, mtime) as it was read last
         self.add(session_secrets(environ) + list(pairs))
 
     def add(self, pairs):
@@ -7265,8 +7436,31 @@ class SessionMask:
             self.path, self.stamp = path, None
         return self
 
+    def watch_mints(self, agent, window, servers):
+        """Read the token files (mint_path) of these servers of a task window from now on, at each refresh: the mask
+        of a session whose records go to the hub without the helper (acp_runner), which no renewal of the helper's
+        reaches (Helper.mask_mint), while the session can read each new token in its file (T-12358). By name, not by
+        a listing of SESSIONS (window_mints), which a Mac box denies its session."""
+        paths = {mint_path(agent, window, name): lifecycle.mcp_variable(name) for name in servers
+                 if isinstance(name, str) and lifecycle.MCP_NAME.fullmatch(name)} \
+            if isinstance(agent, str) and agent and isinstance(window, str) and window else {}
+        self.mints = {**self.mints, **paths}
+        return self
+
     def refresh(self):
-        """Read the tokens file again when it changed (the helper renews its tokens before they end)."""
+        """Read the tokens file and the watched token files again when they changed (the helper renews its tokens
+        before they end)."""
+        for path, label in list(self.mints.items()):
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
+            if stamp != self.mint_stamps.get(path):
+                self.mint_stamps[path] = stamp
+                data = read_mint(path)
+                if data:
+                    self.add([(label, data["token"])])
         if not self.path:
             return
         try:
@@ -11292,7 +11486,8 @@ class Helper:
                 names = []
             for name in names:
                 path = os.path.join(SESSIONS, name)
-                tok_win = tokens_window(self.agent, name) or creds_window(self.agent, name)
+                tok_win = tokens_window(self.agent, name) or creds_window(self.agent, name) or \
+                    mint_window(self.agent, name)
                 file_win = tok_win or session_file_window(self.agent, name)
                 if file_win and Helper.window_busy(self, file_win):
                     continue
@@ -11393,6 +11588,99 @@ class Helper:
             except Exception as e:
                 self.say(f"GitHub tokens of {self.agent}: the renewal failed ({type(e).__name__}); the next round "
                          f"tries again")
+
+    def renew_mints(self):
+        """One round of the renewal of the minted tokens of this agent's live task windows (mint_path), which the
+        thread keep_mints runs every MINT_LOOK_EVERY seconds. A file whose time has come ("asks", mint_asks), or whose
+        session asked (an HTTP 401 of its server, by the helper's socket: ipc_renew_mint) and was not minted for in the
+        last MINT_ASK_GAP seconds, gets one mint of its server for its task's attempt (mint_one, renewal), and is
+        written again whole with the new token, which the session's tool proxy reads at its next request. A mint that
+        gives no token (no case now, a server off its key's site, a refusal, no hub) leaves the old token in the file,
+        and the helper asks again MINT_RETRY seconds later; its report to the hub ends no task. A file of a window that
+        ended gets nothing. The mint holds no lock, so the file is read again under TOKENS_LOCK and written only when
+        it still holds the token, task and attempt that this round minted for: a new start of the window in the
+        meantime (mint_tokens) wrote its own, which no token of the attempt before replaces. Its times are in the
+        file, so a helper that started again goes on from there. The log names the server and the window, never a
+        token. Returns how many files got a new token."""
+        try:
+            names = sorted(n for n in os.listdir(SESSIONS) if mint_parts(self.agent, n))
+        except OSError:
+            names = []
+        windows = self.started() if names else None     # no tmux reading on a helper with no token file
+        if not windows:
+            return 0
+        with MINT_THREAD_LOCK:          # the asks of the socket's threads (ipc_renew_mint), less those of files gone
+            asks = self.__dict__.setdefault("mint_asked", {})
+            for gone in set(asks) - set(names):
+                asks.pop(gone, None)
+            asked_now = set(asks)
+        renewed = 0
+        for name in names:
+            (window, server), path = mint_parts(self.agent, name), os.path.join(SESSIONS, name)
+            data = read_mint(path) if window in windows else None
+            if data is None or data["task"] != window:  # a file that names another task than its window gets no
+                continue                                # mint: never that task's token in this window (T-12358)
+            now, asked = time.time(), name in asked_now
+            if data["asks"] > now and not (asked and now - data["tried"] >= MINT_ASK_GAP):
+                continue
+            try:
+                token, end, what = mint_one(self.agent, data["task"], data["attempt"], server, self.jobs_held,
+                                            renewal=True)
+            except Exception as e:      # a refusal, no hub: never its words, which can hold a service's text
+                token, end, what = None, None, type(e).__name__
+            done = time.time()
+            with MINT_THREAD_LOCK:      # this mint answered its session's ask
+                asks.pop(name, None)
+            if token:                   # its records mask the new token before the session can read it (T-11478)
+                self.mask_mint(data["token"], token, server)
+            with TOKENS_LOCK:           # a start and the sweep write and remove these files only under it
+                alive, held = self.started(), read_mint(path)
+                if alive is None or window not in alive or held is None or \
+                        any(held[k] != data[k] for k in ("token", "task", "attempt")):
+                    continue            # the window ended, or a new start wrote its own token: this mint is stale
+                write_mint(path, dict(held, token=token or held["token"], tried=done,
+                                      asks=mint_asks(end, done) if token else done + MINT_RETRY))
+            renewed += token is not None
+            self.say(f"MCP token of {server} for {window}: " + ("renewed" if token else
+                     f"not renewed ({what}); the old one stays, and the helper asks again in "
+                     f"{MINT_RETRY // 60} minutes"))
+        return renewed
+
+    def ipc_renew_mint(self, req):
+        """The answer of the helper's socket to a tool proxy that got HTTP 401 (tool_proxy.py --renew-socket): the
+        token file `file` of the session of that task's window as it runs now (ipc_attempt) is minted for at the next
+        round of keep_mints, with no wait for its time. Only a token file of that window, by its name (mint_parts)."""
+        if self.ipc_attempt(req) is None:
+            return {"ok": False, "error": "not this task's session"}
+        name = req.get("file")
+        if not (isinstance(name, str) and (mint_parts(self.agent, name) or (None,))[0] == req.get("task") and
+                os.path.isfile(os.path.join(SESSIONS, name))):
+            return {"ok": False, "error": "no such token file"}
+        with MINT_THREAD_LOCK:
+            self.__dict__.setdefault("mint_asked", {})[name] = time.time()
+        self.keep_mints_running()
+        return {"ok": True}
+
+    def keep_mints(self):
+        """The thread of renew_mints, for the life of the helper: a look every MINT_LOOK_EVERY seconds, so that a
+        session that got an HTTP 401 waits seconds, not a minute. A round that fails is said, and the next one tries
+        again."""
+        while True:
+            time.sleep(MINT_LOOK_EVERY)
+            try:
+                self.renew_mints()
+            except Exception as e:
+                self.say(f"MCP tokens of {self.agent}: the renewal failed ({type(e).__name__}); the next round tries "
+                         f"again")
+
+    def keep_mints_running(self):
+        """Starts the thread keep_mints once in this helper: at its start (cmd_run), whatever its role, and at each
+        task start that wrote a token file (mint_tokens), so that no session names a file to its tool proxy that no
+        thread renews."""
+        with MINT_THREAD_LOCK:
+            if getattr(self, "mints_thread", None) is None:
+                self.mints_thread = threading.Thread(target=self.keep_mints, name="mcp-tokens", daemon=True)
+                self.mints_thread.start()
 
     def chat_record_rules(self, runtime):
         """The parts of the rules that this agent's recorded owner chat began with (its record's rules), or None: a
@@ -11904,6 +12192,8 @@ class Helper:
                     reply = {"ok": ok, "taken": taken, "error": err}
             elif isinstance(req, dict) and req.get("op") == "prepare_repo":
                 reply = self.ipc_prepare_repo(conn, req)
+            elif isinstance(req, dict) and req.get("op") == "renew_mint":
+                reply = self.ipc_renew_mint(req)
             else:
                 reply = {"ok": False, "taken": False, "error": "unknown op"}
             conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
@@ -13136,8 +13426,11 @@ class Helper:
                                 env.update(FLEET_HELPER_SOCK=self.ipc_sock_path, FLEET_HELPER_TOKEN=token_ipc)
                         minted = mint_tokens(self.agent, task, extra.get("attempt", 1), env,  # F3
                                              closed=extra["shell_off"] if is_closed
-                                             else {} if shell_off(self.conf) else None, held=self.jobs_held)
+                                             else {} if shell_off(self.conf) else None, held=self.jobs_held,
+                                             window=task)
                         self.remember_mask(session, env, token, minted)        # T-11478: for its records
+                        if minted:
+                            self.keep_mints_running()   # its tool proxy reads the token file that this start wrote
                         with klock if klock is not None else contextlib.nullcontext(), refusals_for_good():
                             started = session_command(self.agent, conf, ev["text"],
                                 task=task, needs=needs, attempt=extra.get("attempt",1),
@@ -14333,6 +14626,19 @@ class Helper:
                 masks.pop(next(iter(masks)))
         return mask
 
+    def mask_mint(self, old, new, server):
+        """A renewed token of mint server `server` (renew_mints) joins the mask of each session whose mask holds the
+        token that it replaces: that session's tool proxy reads the new one from its token file, and its records must
+        never show it (T-11478). Returns how many masks took it."""
+        with SESSION_MASKS_LOCK:
+            masks = list(self.__dict__.setdefault("session_masks", {}).values())
+        taken = 0
+        for mask in masks:
+            if old in mask.labels:
+                mask.add([(lifecycle.mcp_variable(server), new)])
+                taken += 1
+        return taken
+
     def window_mask(self, name, generation, attempt, session):
         """T-11478: the function that masks the own tokens of one window's session in its rows and records
         (threads.Tailer). A session that this helper started has what it was given (remember_mask). One that ran
@@ -14350,6 +14656,7 @@ class Helper:
                 if re.fullmatch(r"T-\d+", str(name)):
                     with contextlib.suppress(OSError, ValueError):
                         mask.add([("FLEET_HELPER_TOKEN", ipc_token(self.agent, generation, name, attempt, make=False))])
+                    mask.add(window_mints(self.agent, name))
         if not mask.path and time.monotonic() - mask.looked >= TOKENS_LOOK_EVERY:
             mask.looked = time.monotonic()
             mask.watch(window_tokens_path(self.agent, name))
@@ -19185,6 +19492,7 @@ def cmd_run(args):
     threading.Thread(target=h.presence, name="presence", daemon=True).start()      # plan C2
     if h.worker:            # the GitHub tokens of its task windows, before their hour ends (Helper.renew_tokens)
         threading.Thread(target=h.keep_tokens, name="github-tokens", daemon=True).start()
+    h.keep_mints_running()  # the minted tokens of its task windows, on every helper that mints (Helper.renew_mints)
     h.start_workers()
     while True:
         try:

@@ -1709,6 +1709,8 @@ def main(argv=None):
     log = runner_io.RingLog(runner_io.log_path(agent, window), session=args.session)
     prompt, system = taken(args.prompt_file), taken(args.system_file)
     servers = (json.loads(taken(args.mcp_file)).get("servers") or []) if args.mcp_file else []
+    if not args.journal:    # T-12358: each token that the helper renews into a server's file, masked in its records
+        mask.watch_mints(agent, task, [server.get("name") for server in servers if isinstance(server, dict)])
     usage = Usage(args.usage_file, args.session, os.path.realpath(fleet.KIT), args.runtime) if args.usage_file else None
     if usage and args.resume:
         usage.go_on()                   # the same conversation: its file of the earlier starts goes on

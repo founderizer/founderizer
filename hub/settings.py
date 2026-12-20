@@ -1216,6 +1216,10 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
         raise ValueError('shape is {"step": "one", "two" or "each"}, the step of the fleet\'s servers that the owner '
                          'chose last, or absent')
     for machine, ip in addresses.items():
+        if machine == "owner" and ip == CLOUD_OWNER:
+            continue                # a cloud hub's owner has no address: only a certificate is the owner (C-M4). On
+            #                         every hub (C2b-M2): verify.py, releases.py and join.sh check with an empty CFG,
+            #                         and the word is no caller's address, so a self-hosted hub gives it nothing
         try:
             ipaddress.ip_address(ip)
         except (ValueError, TypeError):
@@ -1255,6 +1259,9 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
         label = entry["label"]
         if not isinstance(label, str) or not 1 <= len(label) <= 40 or label.strip() != label or "\n" in label:
             raise ValueError(f"owner device {device}: label must be 1 to 40 characters on one line")
+        if entry["address"] == CLOUD_DEVICE_ADDRESS:
+            continue                # a cloud hub's device has no address: its certificate is the device (C-M4); on
+            #                         every hub, as the owner's word above (C2b-M2), and that word alone, never ""
         try:
             ipaddress.ip_address(entry["address"])
         except (ValueError, TypeError):
@@ -2113,6 +2120,7 @@ def keep_first_store(agent, t0=None):
               "key=excluded.key, at=excluded.at", (machine, key, t0))
             log("hub", f"kept {key[:16]} as the first vault key of {machine}: {agent} reported it before any session "
                        f"there")
+            cloud_launch_pin_later(machine, key)        # C-M6: a new server of the owner's launch pins itself
     except Exception as e:
         with contextlib.suppress(Exception):
             log("hub", f"could not keep the first vault key of {agent}'s machine: {type(e).__name__}")
