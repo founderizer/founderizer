@@ -44,8 +44,8 @@ def show(*memory_ids, task, when):
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (Duties, Cases, Records, Notes, Memory, Loop, Limits, Sweep, RepeatExplained, Reviews, Edits, CaseLists,
-                OwnWork):
+    for cls in (Duties, Cases, Records, Notes, Memory, Loop, Limits, Sweep, RepeatExplained, RepeatReviewed, Reviews,
+                Edits, CaseLists, OwnWork):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -699,7 +699,7 @@ class Cases(Base):
             owners = rule("vps", "owner", title="My own R-3 words")
             sends = rule("vps", "vps", title="R-2 is late. " * 9, send={"to": "owner"})     # a text, not a title
         reviews, heard = self.reviews(), len(self.manager_said())
-        self.sweep(self.clock + 60)
+        self.sweep(self.clock + hub.DUTY_REVIEW_GAP)                # past the last review's 12 hours (UP-689)
         self.assertEqual(self.reviews(), reviews + 1)
         mine = self.review_task()
         self.assertIn(f'Wake-up rule {coded["id"]} of vps, "R-3 pictures that studio left open": Say R-3 in plain '
@@ -735,11 +735,11 @@ class Cases(Base):
         self.assertFalse(error, text)
         # Listed once: a review that ends with a title as it was starts no second one for it, and new words do.
         hub.q("UPDATE tasks SET state='completed' WHERE id=?", (mine["id"],))
-        self.sweep(self.clock + 120)
+        self.sweep(self.clock + hub.DUTY_REVIEW_GAP)
         self.assertEqual(self.reviews(), reviews + 1)
         hub.q("UPDATE triggers SET task=? WHERE id=?",
               (json.dumps(dict(json.loads(kept["task"]), title="R-4 other old words")), kept["id"]))
-        self.sweep(self.clock + 180)
+        self.sweep(self.clock + hub.DUTY_REVIEW_GAP)
         self.assertEqual(self.reviews(), reviews + 2)
 
     def test_an_agent_attaches_its_own_mechanism_to_its_duty(self):
@@ -2217,7 +2217,7 @@ class Sweep(Base):
         hub.TEAM["agents"]["kai"] = hub.TEAM["agents"].pop("studio")
         hub.q("INSERT INTO server_jobs(server,kind,agent,runtime,state,created,updated,was) "
               "VALUES('mac-studio','rename','kai','claude','done',?,?,'studio')", (self.clock, self.clock))
-        self.sweep(self.clock + 60)
+        self.sweep(self.clock + hub.DUTY_REVIEW_GAP)               # past the last review's 12 hours (UP-689)
         self.assertIsNone(hub.duty_row(r["id"])["marker_kind"])
         self.assertEqual(self.reviews(), reviews + 1)
         self.assertIn("its words name studio, which is kai now. Write them again with set_duty",
@@ -2227,7 +2227,7 @@ class Sweep(Base):
         self.assertIn("Its words name studio, which is kai now", seen)
         # Listed once: a review that ends with the words as they were starts no second one for the same name.
         hub.q("UPDATE tasks SET state='completed' WHERE id=?", (self.review_task()["id"],))
-        self.sweep(self.clock + 120)
+        self.sweep(self.clock + hub.DUTY_REVIEW_GAP)
         self.assertEqual(self.reviews(), reviews + 1)
         # Words with the names the agents have now say nothing more; the OS user's path was never the agent.
         self.change(r["id"], text="Fix the shop's packages. Give each fix to kai, and keep the checks of fleet-studio.")
@@ -4095,6 +4095,102 @@ class RepeatExplained(Base):
         self.assertEqual(self.case(self.repeat("The pool is signed out a third time"))["holder"], "vps")
 
 
+class RepeatReviewed(Base):
+    """Backlog item 11 (AM-4132): a repeat that a review covered is listed no more, until its key comes back
+    after that review. A review is work of the same duty, started at or after the repeat opened and closed handled: a
+    case 'review/repeat/<key>', a step with that label, or a case of another key that names the repeat."""
+    KEY = "pool/signed-out"
+
+    def setUp(self):
+        super().setUp()
+        self.r = self.duty(watch=[{"kind": "check", "check": CHECK}])
+        first = self.new_case(self.KEY, "The pool is signed out")
+        self.close(first)
+        self.clock += 86400
+        self.repeat = self.new_case(self.KEY, "The pool is signed out again")
+        self.close(self.repeat)             # handled, with no 'cause' and 'prevented' records (RepeatExplained)
+
+    def new_case(self, key, title):
+        with hub.transaction():
+            return hub.duty_new_case(self.r, key, title, "test", "hub", self.clock)
+
+    def close(self, case, outcome="handled", note=None):
+        hub.q("UPDATE duty_cases SET state='closed', closed=?, outcome=?, note=? WHERE id=?",
+              (self.clock, outcome, note, case))
+
+    def open_review(self, key=None):
+        text, error = self.tool("manager", "open_case", request_id=str(uuid.uuid4()), responsibility=hub.rref(self.r["id"]),
+                                key=key or "review/repeat/" + self.KEY, title="Why the pool signs out")
+        self.assertFalse(error, text)
+        return self.case()["id"]
+
+    def mark(self):
+        self.sweep(self.clock)
+        return hub.duty_row(self.r["id"])["marker_kind"]
+
+    def test_a_review_case_ends_the_listing_until_the_key_comes_back_after_it_and_a_second_review_is_no_repeat(self):
+        self.assertEqual((self.case(self.repeat)["repeated"], self.mark()), (1, "repeat"))
+        self.clock += 3600
+        review = self.open_review()
+        self.assertEqual(self.mark(), "repeat")             # open: nothing has covered it yet
+        self.clock += 3600
+        self.close(review)
+        self.assertIsNone(self.mark())
+        self.assertIsNone(self.mark())                      # and it stays so for the rest of the window
+        # The key back after the review: a newer repeat that no review covered, listed at once.
+        self.clock += 2 * 86400
+        back = self.new_case(self.KEY, "The pool is signed out a third time")
+        self.close(back)
+        self.assertEqual(self.mark(), "repeat")
+        self.assertIn(hub.cref(self.case(back)), hub.duty_row(self.r["id"])["marker_detail"])
+        # Its review, inside the 30 days of the first: no 'repeat=true' asked, and itself never a repeat.
+        self.clock += 3600
+        second = self.open_review()
+        self.assertEqual(self.case(second)["repeated"], 0)
+        self.close(second)
+        self.assertIsNone(self.mark())
+
+    def test_only_a_finished_review_that_started_after_the_repeat_and_names_its_key_or_case_covers_it(self):
+        c = self.case(self.repeat)
+        cid = c["id"]
+        self.clock -= 3600                                  # before the repeat opened
+        early = self.new_case("review/repeat/" + self.KEY, "Why the pool signs out")
+        self.clock += 2 * 3600
+        self.close(early)
+        self.assertFalse(hub.repeat_reviewed(self.case(self.repeat)))
+        for outcome in ("no_action", "failed"):
+            self.close(self.new_case("review/repeat/" + self.KEY, "Why the pool signs out"), outcome)
+        self.assertFalse(hub.repeat_reviewed(self.case(self.repeat)))
+        for title in (f"About C-{cid}0", f"About C-{cid}1", f"About XC-{cid}", "About the pool"):
+            self.close(self.new_case(f"look/{title}", title))
+        self.close(self.new_case("look/note", "A look"), note=f"Saw C-{cid + 1}0 and C-{cid}9")
+        self.assertFalse(hub.repeat_reviewed(self.case(self.repeat)))
+        self.assertEqual(self.mark(), "repeat")
+        # A case of the same key that names it is the key back, never its review.
+        same = self.new_case(self.KEY, f"Back, as {hub.cref(c)}")
+        self.close(same)
+        self.assertFalse(hub.repeat_reviewed(self.case(self.repeat)))
+        hub.q("DELETE FROM duty_cases WHERE id=?", (same,))    # a repeat itself, which would keep the mark below
+        # A step 'review/repeat/<key>' on a case of the duty that ended handled covers it; on an open one not yet.
+        look = self.new_case("look/steps", "A look at the duty")
+        hub.q("INSERT INTO duty_steps(duty_case,key,text,task,by,ts) VALUES(?,?,?,NULL,'vps',?)",
+              (look, "Review/Repeat/" + self.KEY, "The provider rotates its keys", self.clock))
+        self.assertFalse(hub.repeat_reviewed(self.case(self.repeat)))
+        self.close(look)
+        self.assertTrue(hub.repeat_reviewed(self.case(self.repeat)))
+        hub.q("DELETE FROM duty_steps WHERE duty_case=?", (look,))
+        # A case of another key whose title or closing note names the repeat (R-<duty>/C-<id> or C-<id>).
+        named = self.new_case("look/named", f"Why {hub.cref(c)} came back")
+        self.assertFalse(hub.repeat_reviewed(self.case(self.repeat)))
+        self.close(named)
+        self.assertTrue(hub.repeat_reviewed(self.case(self.repeat)))
+        hub.q("UPDATE duty_cases SET title='A look' WHERE id=?", (named,))
+        self.assertFalse(hub.repeat_reviewed(self.case(self.repeat)))
+        hub.q("UPDATE duty_cases SET note=? WHERE id=?", (f"C-{cid}: the provider rotates its keys", named))
+        self.assertTrue(hub.repeat_reviewed(self.case(self.repeat)))
+        self.assertIsNone(self.mark())
+
+
 class Reviews(Base):
     """Plan C13: a holder's duties are reviewed when they have news, not once a day."""
 
@@ -4117,14 +4213,14 @@ class Reviews(Base):
         self.sweep()
         self.finish()
         self.change(first["id"], watch=[])                  # a change of watches is no news by itself
-        self.sweep(self.clock + 60)                         # but the mark it leaves is
+        self.sweep(self.clock + hub.DUTY_REVIEW_GAP)          # but the mark it leaves is, 12 hours after the last review
         self.assertEqual(self.reviews(), 2)
         self.assertIn("R-1 Keep customer content generation working: no watch.", self.review_task()["details"])
         self.change(second["id"], watch=[])
         self.sweep(self.clock + 60)
         self.assertEqual(self.reviews(), 2)                 # the review is open: the new mark waits for it
         self.finish()
-        self.sweep(self.clock + 60)
+        self.sweep(self.clock + hub.DUTY_REVIEW_GAP)
         self.assertEqual(self.reviews(), 3)
         news = self.review_task()["details"].split("news since your last one:")[1]
         self.assertIn("R-2 Keep the shop's order queue moving: no watch.", news)
@@ -4148,14 +4244,33 @@ class Reviews(Base):
             self.sweep(self.clock + 60)
             self.assertIsNone(hub.duty_row(r["id"])["marker_kind"])
 
+        self.clock += hub.DUTY_REVIEW_GAP                 # past the last review's 12 hours (UP-689)
         breaks()
         self.assertEqual(self.reviews(), 2)
         self.assertIn("watch broken", self.review_task()["details"])
         self.finish()
         for _ in range(3):
+            self.clock += hub.DUTY_REVIEW_GAP
             recovers()
             breaks()
         self.assertEqual(self.reviews(), 2)
+
+    def test_two_review_tasks_of_one_agent_start_at_least_12_hours_apart(self):
+        """UP-689: one agent got four reviews in two hours on 12 December. News inside the gap waits, and nothing of
+        it is lost: the next review, at the end of the gap, lists it."""
+        self.duty()
+        self.sweep()
+        self.assertEqual(self.reviews(), 1)
+        started = self.clock
+        self.finish()
+        self.clock += 60
+        self.duty(text="Keep the shop's order queue moving. When an order sticks, fix it yourself.")
+        for minutes in (2, 60, 11 * 60, 12 * 60 - 1):
+            self.sweep(started + minutes * 60)
+            self.assertEqual(self.reviews(), 1, minutes)
+        self.sweep(started + 12 * 3600)
+        self.assertEqual(self.reviews(), 2)
+        self.assertIn("R-2 Keep the shop's order queue moving: new, from manager.", self.review_task()["details"])
 
     def test_words_that_its_holder_wrote_are_no_news_to_it(self):
         with hub.LOCK:

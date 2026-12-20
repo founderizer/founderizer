@@ -24,6 +24,7 @@ DUTY_OUTCOMES = ("handled", "no_action", "failed")
 DUTY_MAX = 12                   # duties of one agent that are not retired
 DUTY_WATCH_MAX = 8              # watches of one duty
 DUTY_REPEAT_DAYS = 30           # a key that comes back inside this time is a repeat: the preventive action did not work
+DUTY_REVIEW_GAP = 12 * 3600     # the least time from one review task of an agent to one with news of its duties (UP-689)
 DUTY_WATCH_MINUTES = 30         # the cadence of a watch that brings no times of its own
 DUTY_LOOK_BACK = 10             # duties or cases named when an agent looks back, newest first, with a count of more
 DUTY_OPEN_SHOWN = 5             # open cases of a duty that the list of duties names, one line each, newest first
@@ -1987,6 +1988,10 @@ def duty_reviews(t0):
         route, _ = wakeups.wake_route(wake_org(), agent)
         if route is None:
             continue            # nobody could follow its review; the duty sweep still tells the manager of its marks
+        if news and route["kind"] == "task" and last.get("task") and t0 - float(last.get("at") or 0) < DUTY_REVIEW_GAP:
+            # A review with news of its duties waits, and so does every review while that news waits: one of its
+            # lessons alone would move the record's start past it. Its news is read again from that start.
+            continue
         if route["kind"] == "message" and not news and not fresh:
             continue            # a review by message ends when it is read: the count starts none
         since = memory_dream_since(last)
@@ -2539,7 +2544,8 @@ def duty_new_case(r, key, title, source, by, t0, repeats=True):
     """Inside the caller's transaction: one open case for one key, with the repeat mark when the same key came back
     inside DUTY_REPEAT_DAYS. Returns the case id. repeats=False: a key that comes back is never a repeat (case_lines)."""
     in_transaction("duty_new_case")
-    old = DB.execute(DUTY_REPEAT_CASE, duty_repeat_args(r["id"], key, t0)).fetchone() if repeats else None
+    old = DB.execute(DUTY_REPEAT_CASE, duty_repeat_args(r["id"], key, t0)).fetchone() \
+        if repeats and not review_of_repeat(key) else None
     if old:                 # the verdict of the loop, and the hub works it out: no agent asserts this about itself
         memory_contradicted(r["id"], key, t0)
     holder = DB.execute("SELECT agent FROM responsibilities WHERE id=?", (r["id"],)).fetchone()
@@ -2678,10 +2684,10 @@ def duty_marker(r, t0):
         last = q1("SELECT state FROM tasks WHERE id=?", (left["last_task"],))
         return "case_left_open", (f"Its last task {tref(left['last_task'])} ended {last['state']}. "
                                   + case_left_open_text(left))
-    # Every repeat inside the window, newest first: an explained one hides no unexplained one of another key.
+    # Every repeat inside the window, newest first: an explained or reviewed one hides no other of another key.
     for repeat in q("SELECT * FROM duty_cases WHERE responsibility=? AND repeated=1 AND opened>? ORDER BY id DESC",
                     (r["id"], t0 - DUTY_REPEAT_DAYS * 86400)):
-        if not repeat_explained(repeat):
+        if not repeat_explained(repeat) and not repeat_reviewed(repeat):
             return "repeat", (f"{cref(repeat)} came back with the same key inside {DUTY_REPEAT_DAYS} days "
                               f"({repeat['key']}): the preventive action did not work.")
     return None, None
@@ -2935,6 +2941,33 @@ def repeat_explained(c):
                   "(duty_case=? OR (duty_case IN (SELECT id FROM duty_cases WHERE responsibility=?) AND created>=?))",
                   (int(n), mine, c["id"], c["responsibility"], c["opened"]))
                for n in set(REPEAT_FIX.findall(steps["prevented"])))
+
+
+REVIEW_REPEAT = "review/repeat/"       # the key of a case, or the label of a step, that reviews a repeat of a key
+
+
+def review_of_repeat(key):
+    """True for a key that reviews a repeat (REVIEW_REPEAT, in any ASCII letter case): such a case is never a repeat
+    itself, or the second review of a key inside DUTY_REPEAT_DAYS would be a repeat that starts a review of the review."""
+    return (key or "")[:len(REVIEW_REPEAT)].lower() == REVIEW_REPEAT
+
+
+def repeat_reviewed(c):
+    """True when work of the same duty that started at or after repeat c opened covered it, and ended handled: a case
+    with the key 'review/repeat/<c's key>', a step with that label on a case of the duty, or a case of another key
+    whose title or closing note names c (C-<id>). The duty sweep then lists c no more; the same key back after that
+    review is a newer repeat, which no earlier review covers. December 2026: a team's duties listed a reviewed repeat
+    for its whole window, and three of its reviews were of repeats that a review had already covered."""
+    name = re.compile(rf"(?<![A-Za-z0-9-])C-{int(c['id'])}(?![0-9])", re.ASCII)
+    review = (REVIEW_REPEAT + c["key"]).lower()
+    for d in q("SELECT id, key, title, note FROM duty_cases WHERE responsibility=? AND id<>? AND opened>=? AND "
+               "state='closed' AND outcome='handled'", (c["responsibility"], c["id"], c["opened"])):
+        if d["key"].lower() == review or (d["key"] != c["key"] and (name.search(d["title"] or "")
+                                                                     or name.search(d["note"] or ""))):
+            return True
+    return bool(q1("SELECT 1 FROM duty_steps s JOIN duty_cases d ON d.id=s.duty_case WHERE d.responsibility=? AND "
+                   "d.state='closed' AND d.outcome='handled' AND lower(s.key)=? AND s.ts>=? LIMIT 1",
+                   (c["responsibility"], review, c["opened"])))
 
 
 def duty_sweep(t0):
@@ -3441,7 +3474,8 @@ def t_open_case(agent, a):
                     f"event, open it again with another key.")
             keep_command(command, {"case": other["id"], "text": text}, t0)
         return text
-    back = q1(DUTY_REPEAT_CASE, duty_repeat_args(r["id"], key, t0))
+    # a second review of the same key inside the window is a new review, never the event itself back
+    back = None if review_of_repeat(key) else q1(DUTY_REPEAT_CASE, duty_repeat_args(r["id"], key, t0))
     if back and not repeat:
         raise ToolError(f"{cref(back)} already had the key '{key}' ({back['title']}) and closed "
                         f"{span(t0 - back['closed'])} ago. One key is one event, so this opens no second case: read "
