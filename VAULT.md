@@ -528,8 +528,14 @@ The vault protects the value of each secret. The design gives these results:
   the key takes it until it is 90 days old (`hub.py`, `vault.py`). The door checks each signature again at each use,
   with the keys of its own access file, so there the removed key's statements end only when that file no longer names
   the key (`door.py`); the root step of the central vault does not change that file. No step of the app cleans these
-  records yet. The app signs a recovery key only when the vault holds none
-  (`Sources/FleetCore/CentralVaultPlan.swift`), and it has no step that signs the end of a record that the hub's
+  records yet. The app signs a recovery key by itself when the vault holds none, and when it sends again the code
+  that its own renewal made after the owner's Set up made the owner key again on that Mac
+  (`Sources/FleetCore/CentralVaultPlan.swift:91-94`, `:177-182`). It replaces the vault's recovery key otherwise only
+  at that Set up (`Sources/FleetCore/CentralVaultPlan.swift:82-84`,
+  `Sources/Founderizer/CentralVaultSection.swift:987-990`, `:1010-1042`), and at the owner's Try again on the row
+  that says the Mac's code is not the vault's
+  (`Sources/FleetCore/CentralVaultPlan.swift:106-109`, `:183-189`). None of these follows the removal of a key, and
+  it has no step that signs the end of a record that the hub's
   records do not hold. So after a removal, until such a step: the recovery key that the removed key signed stays, and
   each backup (`export`, which the hub's user can ask for) is locked to it; each value that a replace of the removed
   key put in stays in the store; and each pin, grant and pool entry that the removed key signed stays in force, but
@@ -2294,8 +2300,10 @@ host.
    `Sources/Founderizer/RecoveryCopy.swift`, `Sources/FleetCore/RecoveryCode.swift`). A Linux
    broker, and Fleet Vault on a Mac that has the owner's keys, keep the old owner key until a root step on that machine
    changes their keys: on Linux, `vault.py configure` adds the new key (`--add-owner-key`) and takes the old one out
-   (`--remove-owner-key`); on a Mac, `Vault/install.py --owner-keys-only` with the new key alone (`vault.py`,
-   `Vault/install.py`). Do that root step on
+   (`--remove-owner-key`); on a Mac, `Vault/install.py --owner-keys-only` with the new key and the old one together,
+   because the keys given replace the ones there and a kept pin carries the old key's signature: both stay until
+   every pin is signed again with the new key, and only then a second run gives the new key alone (`vault.py`,
+   `Vault/install.py:137-141`). Do that root step on
    each such machine soon. Within 7 days the new Mac signs the pin of each machine again with its own key, and such a
    broker refuses each pin that the new key signed. So that machine's broker hands no login over until its root step
    (`Sources/FleetCore/CentralVaultPlan.swift`, `vault.py`). Keep Founderizer running on a Mac: it signs each pin again
