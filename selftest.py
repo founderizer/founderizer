@@ -74,6 +74,33 @@ if sys.argv[1:2] == ["--pieces"]:
     print("pieces", count)
     sys.exit(0)
 
+# The release pins of a source checkout and their records: a pull request that changes a pin without rewriting its
+# record fails here, in ci.yml's `check` job, which runs this file on every pull request and merge group. A published
+# copy has neither script and no publish.py (publish.py is not published), so it skips both.
+# test_private_selftest_pins.py calls pin_checks() on trees of its own.
+PIN_CHECKS = (("scripts/release_sbom.py", "--verify"), ("release_server/vendor_pins.py", "--check"))
+
+
+def pin_checks(top):
+    """(name, passed, detail) for each pin check of the tree at `top`, or [] when it is no source checkout. A script
+    that is missing in a source checkout fails: it is never skipped."""
+    if not os.path.isfile(os.path.join(top, "publish.py")):
+        return []
+    found = []
+    for script, option in PIN_CHECKS:
+        name = f"{script} {option} passes"
+        if not os.path.isfile(os.path.join(top, script)):
+            found.append((name, False, f"{script} is missing in a source checkout"))
+            continue
+        try:
+            run = subprocess.run([sys.executable, "-I", "-B", script, option], cwd=top, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
+            passed, said = run.returncode == 0, f"exit {run.returncode}: {run.stdout}"
+        except subprocess.TimeoutExpired:
+            passed, said = False, "did not end in 300 seconds"
+        found.append((name, passed, "" if passed else "\n".join(said.strip().splitlines()[:20])[:4000]))
+    return found
+
 VERBOSE = "-v" in sys.argv
 KIT = os.path.dirname(os.path.abspath(__file__))
 TMP = tempfile.mkdtemp(prefix="fleet-selftest-")
@@ -1693,6 +1720,9 @@ except Exception as e:      # the check itself must not end the run
     release_check_problem = e
 if release_check_problem is not None:
     check("the check of a release can be run on this machine", False, repr(release_check_problem))
+
+for name, passed, detail in pin_checks(KIT):
+    check(name, passed, detail)
 
 finish()
 print(f"{count[0] - len(fails)} of {count[0]} checks passed." + ("" if not fails else f" FAILED: {fails}"))
