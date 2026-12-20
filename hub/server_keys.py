@@ -320,6 +320,8 @@ AGENT_COLUMNS = (
     ("prompts", "by"), ("rules", "agent"), ("rules", "by"), ("needs", "by"), ("needs", "answered_by"), ("need_talk", "who"), ("events", "agent"), ("reminders", "agent"),
     ("sealed", "sender"), ("sealed", "recipient"), ("jobs", "agent"), ("log", "agent"), ("agents", "name"),
     ("signin_records", "agent"),        # plan 04, S5: the sign-ins of the vault in the agent's own browser
+    ("review_verdicts", "agent"), ("review_tasks", "lead"),     # review plan R1: a reviewer, and the build task's lead
+    ("review_tasks", "builder"),        # review plan R1: the build task's owner, who wrote the change
     ("agent_usage", "name"), ("calls", "agent"), ("ui_requests", "recipient"), ("owner_reports", "agent"),
     ("holds", "by"), ("holds", "released_by"), ("outcomes", "by"), ("outcomes", "checker"), ("agent_limits", "agent"),
     ("chat_stops", "agent"),            # owner feature chat_stop: the presses of Stop in its chat
@@ -1150,6 +1152,8 @@ AGENT_REMOVAL = {
     ("responsibilities", "agent"): "history", ("duty_history", "by"): "history",
     ("machine_status", "agent"): "team", ("machine_updates", "agent"): "team", ("agents", "name"): "row",
     ("signin_records", "agent"): "team",        # build plan 04, S5: the sites of its sign-ins in its own browser
+    ("review_verdicts", "agent"): "stays", ("review_tasks", "lead"): "stays",     # review plan R1: a verdict as given
+    ("review_tasks", "builder"): "stays",
     ("notes", "agent"): "stays", ("needs", "answered_by"): "stays", ("reports", "decided_by"): "stays", ("prompts", "agent"): "stays",
     ("prompts", "by"): "stays", ("rules", "by"): "stays", ("need_talk", "who"): "stays", ("sealed", "sender"): "stays",
     ("log", "agent"): "stays", ("holds", "by"): "stays", ("holds", "released_by"): "stays", ("outcomes", "by"): "stays",

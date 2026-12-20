@@ -2553,6 +2553,9 @@ def call_record_args(name, args):
                                message=f"[{len(str(args.get('message') or ''))} characters]"))
     if name == "repo_pull_request":
         return json.dumps(dict(args, body=f"[{len(str(args.get('body') or ''))} characters]"))
+    if name == "review_verdict":        # review plan R1: a pair's verdicts stay hidden until both are in
+        return json.dumps(dict(args, verdict="[kept apart]",
+                               findings=f"[{len(args.get('findings') or [])} findings, kept apart]"))
     if name == "page_data" and "value" in args:
         return json.dumps(dict(args, value=f"[{len(json.dumps(args['value'], ensure_ascii=False))} bytes]"))
     return json.dumps(args)

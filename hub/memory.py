@@ -3170,7 +3170,8 @@ def task_files_readable(agent, t):
     """True when a session of `agent` that no person drives reads task row `t`'s delivered files (read_output's open
     rule): a task that exists, of no narrowed pair, whose owner's Shell box is on now. The routes of the agent's helper
     read by it (GET /helper/outputs, GET /helper/blobs), which carry no session."""
-    return t is not None and not narrowed_from(t, None, agent) and not shell_off(t["owner"])
+    return t is not None and not narrowed_from(t, None, agent) and not shell_off(t["owner"]) and \
+        not review_files_hidden(agent, t["id"])     # review plan R1: a pair's files stay apart until both are in
 
 
 def blob_readable(agent, sha):
@@ -3304,7 +3305,8 @@ def t_read_output(agent, a):
     behind = driven and not history_catch_up(HISTORY_SEARCH_STEP)
     # for every session: a task that exists, of no narrowed pair, whose owner's Shell box is on now; one set of words
     readable = t is not None and not narrowed_from(t, None, agent) and not shell_off(t["owner"]) and \
-        not w1_sealed(t, agent)         # W1 2.3: a run's files are its person's, as its words are
+        not w1_sealed(t, agent) and \
+        not review_files_hidden(agent, tid)     # review plan R1: a pair's files stay apart until both are in
     if readable and driven:
         readable = contact_family(context_task(getattr(CALL, "context", None)), tid) and \
             bool(history_session_records(agent, ref, limit=1))

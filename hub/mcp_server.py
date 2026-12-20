@@ -22,7 +22,7 @@ import contextlib, diagnostics, hashlib, html, html.parser, json, lifecycle, os,
 CORE_TOOLS = ("read_messages", "list_my_tasks", "report_progress", "deliver_result", "ask_my_requester",
               "raise_needs_you", "report_up", "resolve_outcome", "message_agent", "read_attachment", "attach_file",
               "search_history", "read_history", "remember", "recall", "read_knowledge", "enable_capabilities",
-              "call_capability")
+              "call_capability", "review_verdict")
 # Each pack: its one line in enable_capabilities's description, and its tools. A tool can be in more than one pack;
 # test_context_size holds every tool of TOOLS to the core or to a pack.
 CAPABILITY_PACKS = {
@@ -321,6 +321,12 @@ TOOLS = [
         "outputs": {"type": "boolean", "description": "true: also send outputs/T-<id>/ now, as deliver_result "
                     "does, for others to read; each send replaces the last."}},
        ["task_id", "note"])),
+    ("worker", "review_verdict", t_review_verdict,
+     "Your verdict on this review task's PR at its head: agree, or changes with findings (where is file:line).",
+     S({"task_id": TASK_ID, "pr": {"type": "integer"}, "head_sha": STR,
+        "verdict": {"type": "string", "enum": ["agree", "changes"]},
+        "findings": {"type": "array", "items": {"type": "object", "properties": {"where": STR, "what": STR}}}},
+       ["task_id", "pr", "head_sha", "verdict"])),
     ("all", "read_attachment", t_read_attachment,
      "See a file that the owner sent you with a message, or with the message that your task comes from, or with a "
      "steer of this task, or with the owner's answer to a question of this task, or, in a conversation, a file that "
@@ -3040,6 +3046,8 @@ def tools_for(agent, context=None, cut=True):
             (not narrowed or name in SCOPE_TOOLS) and (not apart or name in APART_TOOLS) and
             (not step or name in STEP_TOOLS) and
             (name not in REPO_CALLS or name in door) and
+            # review plan R1: only the session of a review task of this agent (review_task_open) gives a verdict
+            (name != "review_verdict" or kind == "task" and review_task_row(ref) is not None) and
             (name != "report_defect" or closed is not None) and     # support plan F4: a Shell-off session's own
             (name != "answer_report" or closed is not None) and     # and so is the answer to its report's reader,
             (name not in FRONT_DESK_GMAIL_TOOLS or closed is not None) and  # Wave 5B: Shell-off front-desk only
@@ -3723,6 +3731,8 @@ def call_tool(agent, name, args, context=None):
                             # sealed keeps its first line only (CALLS_FIRST_LINE: which file, and what the session
                             # got), so that no copy of its text or of a one-time line stays here
                             text.split("\n", 1)[0] if name in CALLS_FIRST_LINE else
+                            # review plan R1: a verdict and its pair's stay apart in the record too
+                            "[verdict kept apart]" if name == "review_verdict" else
                             text if name in CALLS_KEPT_WHOLE else cut_whole(text, GOOGLE_CALL_KEEP), window, own,
                             mark)
                 return text, False

@@ -1015,6 +1015,21 @@ CREATE TABLE IF NOT EXISTS backlog_notices(item_id INTEGER NOT NULL, kind TEXT N
 CREATE TABLE IF NOT EXISTS backlog_events(id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, at REAL NOT NULL,
   by TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_backlog_events_item ON backlog_events(item_id, id DESC);
+-- Review verdicts (step R1 of the review plan of 20 December 2026, hub/tasks.py "review verdicts"): each review task,
+-- the PR and the exact head that it reads (review_task_open; R2's rota opens them); each verdict of one (review_verdict,
+-- one for each task and each agent of a head), with whether it counts and why; and the trial: for each PR and head, what each rule of
+-- reviews.required would give now, which the owner's cards read.
+CREATE TABLE IF NOT EXISTS review_tasks(task INTEGER PRIMARY KEY, repo TEXT NOT NULL, pr INTEGER NOT NULL,
+  head TEXT NOT NULL, branch TEXT NOT NULL, lines INTEGER NOT NULL, files TEXT NOT NULL, protected INTEGER NOT NULL,
+  build_task INTEGER, lead TEXT, builder TEXT, created REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS review_task_head ON review_tasks(repo, pr, head);
+CREATE TABLE IF NOT EXISTS review_verdicts(id INTEGER PRIMARY KEY, task INTEGER NOT NULL UNIQUE, repo TEXT NOT NULL,
+  pr INTEGER NOT NULL, head TEXT NOT NULL, agent TEXT NOT NULL, verdict TEXT NOT NULL, findings TEXT NOT NULL,
+  counts INTEGER NOT NULL, why TEXT NOT NULL, started REAL, at REAL NOT NULL, tokens INTEGER,
+  UNIQUE(repo, pr, head, agent));
+CREATE TABLE IF NOT EXISTS review_trial(repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL,
+  rule TEXT NOT NULL, one_small_two_rest TEXT NOT NULL, two_all TEXT NOT NULL, lines INTEGER NOT NULL,
+  small INTEGER NOT NULL, updated REAL NOT NULL, PRIMARY KEY(repo, pr, head));
 
 """
 TOOL_KINDS = ("read", "edit", "delete", "move", "search", "execute", "think", "fetch", "other")

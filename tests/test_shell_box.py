@@ -1754,6 +1754,8 @@ class Tools(Fleet):
             # checkout; row/read/share/end stay off Shell-off until typed-only artifact access is designed)
             **{name: "agent artifacts stage 1: held from Shell-off sessions" for name in (
                 "write_page", "share_page", "page_data", "read_page", "end_page")},
+            review_verdict=("a review reads the PR's code at its head, which needs a shell and the repository "
+                            "(review plan R1)"),
             forget=("held until the lesson plan's trial ends after 30 November 2026 (a change of what a review does "
                     "waits for it); then it comes with remember to the duty that names remember"))
         lists = (set(hub.SHELL_OFF_TOOLS) | set(hub.SHELL_OFF_DUTY_TOOLS) | set(hub.SHELL_OFF_ASKED_TOOLS) |

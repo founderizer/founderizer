@@ -2,7 +2,7 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds tasks: holds,
 # outcomes and usage limits.
 
-import datetime, json, os, re, time, wakeups
+import datetime, fnmatch, json, os, re, time, wakeups
 
 
 # ---------------------------------------------------------------- holds, outcomes and usage limits
@@ -2999,3 +2999,271 @@ def describe_task(t, details=None):
     return "\n".join(lines)
 
 
+
+
+# ---------------------------------------------------------------- review verdicts (review plan R1, 20 December 2026)
+#
+# A review task reads one PR of one repository at one exact head (review_task_open: R2's rota opens them; a test does
+# until then). Its session alone has review_verdict (tools_for), which stores one verdict for the task, and one for
+# each agent of a head. A verdict counts only from an agent that holds no write or deploy on the PR's repository: the
+# hub cannot see who pushed a commit, since all agents push as one App, so a write holder's verdict is kept as
+# advisory. The builder (the build task's owner, who wrote the change), the agent that the branch names, and the lead
+# who gave the build task are refused, and so is every verdict on a branch outside feat|fix|chore/<agent>-<slug>. A
+# pair stays hidden from each reviewer until both are in: in the tool's answer, in the calls record, and in read_output
+# of the other review task's files (review_files_hidden). The setting reviews.required (team.json settings, read at
+# each decision; not in SETTINGS, so no owner route shows it until the owner chooses) says how many counting verdicts a
+# PR needs; a value that its check refuses reads as two on every PR. The trial (review_trial) keeps, for each PR and
+# head, what each rule would give, with each review's minutes and tokens. review_ok is the poster's one read (True only
+# on a pass); review_passes gives the same outcome with its reason.
+
+REVIEW_RULES = ("one_small_two_rest", "two_all")
+REVIEWS_DEFAULT = {"rule": "one_small_two_rest", "small_lines": 150,
+                   "boundary": ["fleet.py", "owner_mcp.py", "hub/*", "api/owner_*"]}
+REVIEW_REPO = "founderizer-gate/founderizer-source"
+REVIEW_HEAD = re.compile(r"[0-9a-f]{40}")
+REVIEW_BRANCH = re.compile(r"(?:feat|fix|chore)/([a-z0-9-]+)")
+REVIEW_FINDINGS_MAX = 50
+REVIEW_FINDING_CHARS = 4000
+
+
+def reviews_setting():
+    """reviews.required now, as {"rule", "small_lines", "boundary", "refused"}: a rule's name alone, or an object with
+    any of the three keys over the default. No value at all is the default. A value that the check refuses fails
+    closed: two_all, with the default thresholds, and refused True, so that a broken setting never asks fewer
+    verdicts."""
+    stored = team_read().get("settings")
+    value = stored.get("reviews.required") if isinstance(stored, dict) else None
+    out = dict(json.loads(json.dumps(REVIEWS_DEFAULT)), refused=False)
+    if not isinstance(stored, dict) or "reviews.required" not in stored:
+        return out
+    closed = dict(out, rule="two_all", refused=True)
+    if isinstance(value, str):
+        value = {"rule": value}
+    if not isinstance(value, dict) or set(value) - set(REVIEWS_DEFAULT):
+        return closed
+    rule, lines, boundary = value.get("rule", out["rule"]), value.get("small_lines", out["small_lines"]), \
+        value.get("boundary", out["boundary"])
+    if rule not in REVIEW_RULES or isinstance(lines, bool) or not isinstance(lines, int) or lines < 0 or \
+            not isinstance(boundary, list) or not all(isinstance(g, str) and g for g in boundary):
+        return closed
+    return {"rule": rule, "small_lines": lines, "boundary": list(boundary), "refused": False}
+
+
+def review_branch_agent(branch):
+    """The agent that a PR's branch names (feat|fix|chore/<agent>-<slug>), the longest name of the team that fits, or
+    None."""
+    m = REVIEW_BRANCH.fullmatch(str(branch or ""))
+    if not m:
+        return None
+    named = [a for a in agents() if m.group(1) == a or m.group(1).startswith(a + "-")]
+    return max(named, key=len) if named else None
+
+
+def review_task_open(tid, pr, head, branch, lines, files, protected=False, build_task=None, lead=None,
+                     repo=REVIEW_REPO):
+    """Mark task `tid` as the review of PR `pr` of `repo` at `head`: its branch, its changed lines and files, whether it
+    touches a CODEOWNERS path (`protected`, which the opener reads), and the build task, whose owner (the builder) and
+    requester (the lead, or `lead`) may not give its verdict. Then the trial row of that head."""
+    head = str(head or "").lower()
+    if isinstance(pr, bool) or not isinstance(pr, int) or pr < 1 or not REVIEW_HEAD.fullmatch(head) or \
+            isinstance(lines, bool) or not isinstance(lines, int) or lines < 0 or \
+            not isinstance(files, list) or not all(isinstance(f, str) for f in files) or \
+            not isinstance(repo, str) or not repo:
+        raise ValueError("a review task needs a repository, a PR number, a 40-character head, its changed lines and "
+                         "its files")
+    row = q1("SELECT owner, requester FROM tasks WHERE id=?", (build_task,)) if build_task is not None else None
+    builder = row["owner"] if row else None
+    lead = lead if lead is not None else (row["requester"] if row else None)
+    with transaction():
+        q("INSERT INTO review_tasks(task, repo, pr, head, branch, lines, files, protected, build_task, lead, builder, "
+          "created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+          (tid, repo, pr, head, str(branch or ""), lines, json.dumps(files), 1 if protected else 0, build_task, lead,
+           builder, now()))
+        review_trial_update(pr, head, repo)
+
+
+def review_task_row(tid):
+    return read_row("SELECT * FROM review_tasks WHERE task=?", (tid,)) if tid else None
+
+
+def review_needed(conf, rule, lines, files, protected):
+    """How many counting verdicts `rule` asks of a PR of these lines and files: two_all two; one_small_two_rest one
+    under conf's small_lines with no boundary file and no CODEOWNERS path, else two."""
+    if rule == "two_all":
+        return 2
+    small = lines < conf["small_lines"] and not protected and \
+        not any(fnmatch.fnmatchcase(f, g) for f in files for g in conf["boundary"])
+    return 1 if small else 2
+
+
+def review_outcome(pr, head, rule, conf=None, repo=REVIEW_REPO):
+    """(passes, reason) of PR `pr` of `repo` at `head` under `rule`: no counting 'changes', and counting agrees from as
+    many different agents as the rule needs."""
+    conf = conf or reviews_setting()
+    task = read_row("SELECT * FROM review_tasks WHERE repo=? AND pr=? AND head=? ORDER BY task LIMIT 1",
+                    (repo, pr, head))
+    if task is None:
+        return False, f"PR {pr} has no review task at head {head[:12]}."
+    need = review_needed(conf, rule, task["lines"], json.loads(task["files"]), task["protected"])
+    counting = read_rows("SELECT agent, verdict FROM review_verdicts WHERE repo=? AND pr=? AND head=? AND counts=1 "
+                         "ORDER BY id", (repo, pr, head))
+    asked = sorted({v["agent"] for v in counting if v["verdict"] == "changes"})
+    if asked:
+        return False, f"PR {pr} at {head[:12]}: changes asked by {', '.join(asked)}."
+    agree = len({v["agent"] for v in counting if v["verdict"] == "agree"})
+    said = f"PR {pr} at {head[:12]}: {min(agree, need)} of {need} counting verdicts agree ({rule})."
+    return agree >= need, said
+
+
+def review_passes(pr, head, repo=REVIEW_REPO):
+    """(True or False, reason) for PR `pr` of `repo` at `head` under reviews.required now."""
+    conf = reviews_setting()
+    passed, said = review_outcome(pr, str(head or "").lower(), conf["rule"], conf, repo)
+    if conf["refused"]:
+        said += " The setting reviews.required is not valid, so two verdicts are needed on every PR."
+    return passed, said
+
+
+def review_ok(pr, head, repo=REVIEW_REPO):
+    """The poster's verdict source (R4): True only when PR `pr` of `repo` passes at `head` now, and False otherwise,
+    never anything else. review_passes gives the reason."""
+    try:
+        return review_passes(pr, head, repo)[0] is True
+    except Exception:
+        return False
+
+
+def review_trial_update(pr, head, repo=REVIEW_REPO):
+    """The trial row of PR `pr` of `repo` at `head`: what each rule would give now ('pass' or 'wait'), the rule in
+    force, and the PR's lines and whether it is small."""
+    conf = reviews_setting()
+    task = read_row("SELECT * FROM review_tasks WHERE repo=? AND pr=? AND head=? ORDER BY task LIMIT 1",
+                    (repo, pr, head))
+    if task is None:
+        return
+    small = review_needed(conf, "one_small_two_rest", task["lines"], json.loads(task["files"]), task["protected"]) == 1
+    one, two = ("pass" if review_outcome(pr, head, rule, conf, repo)[0] else "wait" for rule in REVIEW_RULES)
+    q("INSERT INTO review_trial(repo, pr, head, rule, one_small_two_rest, two_all, lines, small, updated) "
+      "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(repo, pr, head) DO UPDATE SET rule=excluded.rule, "
+      "one_small_two_rest=excluded.one_small_two_rest, two_all=excluded.two_all, lines=excluded.lines, "
+      "small=excluded.small, updated=excluded.updated",
+      (repo, pr, head, conf["rule"], one, two, task["lines"], 1 if small else 0, now()))
+
+
+def review_tokens(tid, agent):
+    """The tokens of task `tid`'s sessions, from the hub's own usage record (session_tokens, by each session that the
+    task's record names), or None when it holds none."""
+    row = read_row("SELECT SUM(st.total) total FROM session_tokens st JOIN (SELECT DISTINCT "
+                   "json_extract(data, '$.session_id') sid FROM thread_events WHERE task=? AND type='session') s "
+                   "ON st.agent=? AND st.session_id=s.sid", (tid, agent))
+    return int(row["total"]) if row and row["total"] is not None else None
+
+
+def review_trial(pr, head, repo=REVIEW_REPO):
+    """The trial of PR `pr` of `repo` at `head` for the owner's cards: the kept row (each rule's 'pass' or 'wait', the
+    rule in force, lines, small) and each review: agent, verdict, whether it counts, minutes from its task's start to
+    its verdict, and its tokens now (None: no usage record of its sessions). None before any review task."""
+    head = str(head or "").lower()
+    row = read_row("SELECT * FROM review_trial WHERE repo=? AND pr=? AND head=?", (repo, pr, head))
+    if row is None:
+        return None
+    reviews = []
+    for t in read_rows("SELECT rt.task, t.owner, t.started, t.created FROM review_tasks rt JOIN tasks t ON t.id=rt.task "
+                       "WHERE rt.repo=? AND rt.pr=? AND rt.head=? ORDER BY rt.task", (repo, pr, head)):
+        v = read_row("SELECT * FROM review_verdicts WHERE task=?", (t["task"],))
+        tokens = review_tokens(t["task"], t["owner"])
+        reviews.append({"task": tref(t["task"]), "agent": t["owner"], "started": t["started"] or t["created"],
+                        "verdict": v["verdict"] if v else None, "counts": bool(v["counts"]) if v else None,
+                        "at": v["at"] if v else None,
+                        "minutes": round((v["at"] - v["started"]) / 60, 1) if v and v["started"] else None,
+                        "tokens": tokens if tokens is not None else (v["tokens"] if v else None)})
+    return dict(dict(row), small=bool(row["small"]), reviews=reviews)
+
+
+def review_all_in(repo, pr, head):
+    """True when every review task of PR `pr` of `repo` at `head` has its verdict."""
+    return read_row("SELECT COUNT(*) n FROM review_tasks rt WHERE repo=? AND pr=? AND head=? AND NOT EXISTS "
+                    "(SELECT 1 FROM review_verdicts v WHERE v.task=rt.task)", (repo, pr, head))["n"] == 0
+
+
+def review_verdicts_seen(agent, pr, head, repo=REVIEW_REPO):
+    """The verdicts of PR `pr` of `repo` at `head` that `agent` may read: all of them once every review task of that
+    head has its verdict, and until then its own alone, so that a pair stays hidden from each reviewer until both are
+    in."""
+    rows = [dict(r, findings=json.loads(r["findings"])) for r in read_rows(
+        "SELECT * FROM review_verdicts WHERE repo=? AND pr=? AND head=? ORDER BY id", (repo, pr, head))]
+    return rows if review_all_in(repo, pr, head) else [r for r in rows if r["agent"] == agent]
+
+
+def review_files_hidden(agent, tid):
+    """True when task `tid` is a review task whose files and words `agent` may not read yet: the agent holds another
+    review task of the same PR and head, and not every verdict of that head is in (read_output, the helper's blobs)."""
+    task = review_task_row(tid)
+    if task is None:
+        return False
+    other = read_row("SELECT 1 FROM review_tasks rt JOIN tasks t ON t.id=rt.task WHERE rt.repo=? AND rt.pr=? AND "
+                     "rt.head=? AND rt.task<>? AND t.owner=?", (task["repo"], task["pr"], task["head"], tid, agent))
+    return other is not None and not review_all_in(task["repo"], task["pr"], task["head"])
+
+
+def review_findings(value, verdict):
+    """The findings of a verdict as [{"where", "what"}], or ToolError."""
+    if value is None:
+        value = []
+    if not isinstance(value, list) or len(value) > REVIEW_FINDINGS_MAX or not all(
+            isinstance(f, dict) and not set(f) - {"where", "what"} and isinstance(f.get("what"), str) and
+            f["what"].strip() and isinstance(f.get("where", ""), str) and
+            len(f["what"]) + len(f.get("where", "")) <= REVIEW_FINDING_CHARS for f in value):
+        raise ToolError(f"findings is a list of at most {REVIEW_FINDINGS_MAX} objects, each with what (the fault) and "
+                        f"where (file:line), at most {REVIEW_FINDING_CHARS} characters together.")
+    if verdict == "changes" and not value:
+        raise ToolError("A verdict of changes names at least one finding: what must change, and where.")
+    return [{"where": f.get("where", "").strip(), "what": f["what"].strip()} for f in value]
+
+
+def t_review_verdict(agent, a):
+    tid = parse_task(a.get("task_id"))
+    task = review_task_row(tid)
+    t = get_task(tid)
+    if task is None or t is None or t["owner"] != agent:
+        raise ToolError(f"{tref(tid)} is no review task of yours: only the session of a review task gives a verdict.")
+    repo, pr, head, verdict = task["repo"], a.get("pr"), str(a.get("head_sha") or "").strip().lower(), a.get("verdict")
+    if pr != task["pr"] or head != task["head"]:
+        raise ToolError(f"{tref(tid)} reviews PR {task['pr']} at head {task['head']}, and only that: a verdict for "
+                        f"another PR or head is refused. A new head needs a new review task.")
+    if verdict not in ("agree", "changes"):
+        raise ToolError("verdict is agree or changes.")
+    named = review_branch_agent(task["branch"])
+    if named is None:
+        raise ToolError(f"The branch {task['branch'] or '(none)'} names no builder of the team as "
+                        f"feat|fix|chore/<agent>-<slug>, so no verdict on it is taken.")
+    if agent == named:
+        raise ToolError(f"The branch {task['branch']} names you as its builder, so your verdict on it is refused.")
+    if task["builder"] and agent == task["builder"]:
+        raise ToolError("You hold the build task of this PR: you wrote the change, so your verdict on it is refused.")
+    if task["lead"] and agent == task["lead"]:
+        raise ToolError("You gave the build task of this PR, so your verdict on it is refused.")
+    if read_row("SELECT 1 FROM review_verdicts WHERE task=?", (tid,)):
+        raise ToolError(f"{tref(tid)} has its verdict already: one verdict for each review task.")
+    if read_row("SELECT 1 FROM review_verdicts WHERE repo=? AND pr=? AND head=? AND agent=?", (repo, pr, head, agent)):
+        raise ToolError(f"You gave a verdict on PR {pr} at {head[:12]} already: one verdict for each agent of a head.")
+    findings = review_findings(a.get("findings"), verdict)
+    level = ((agents().get(agent) or {}).get("repos") or {}).get(repo)
+    counts = level not in ("write", "deploy")
+    why = "counts" if counts else f"advisory: {agent} holds {level} on {repo}"
+    with transaction():
+        q("INSERT INTO review_verdicts(task, repo, pr, head, agent, verdict, findings, counts, why, started, at, "
+          "tokens) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+          (tid, repo, pr, head, agent, verdict, json.dumps(findings), 1 if counts else 0, why,
+           t["started"] or t["created"], now(), review_tokens(tid, agent)))
+        review_trial_update(pr, head, repo)
+    said = f"Your verdict on PR {pr} at {head[:12]} is kept: {verdict}" + \
+        ("." if counts else f". It is advisory and does not count: you hold {level} on {repo}.")
+    seen = [v for v in review_verdicts_seen(agent, pr, head, repo) if v["task"] != tid]
+    if seen:
+        said += "\n\nThe other verdicts of this head:" + "".join(
+            f"\n- {v['agent']}: {v['verdict']}" + "".join(f"\n  {f['where'] or '-'}: {f['what']}"
+                                                         for f in v["findings"]) for v in seen)
+    elif read_row("SELECT COUNT(*) n FROM review_tasks WHERE repo=? AND pr=? AND head=?", (repo, pr, head))["n"] > 1:
+        said += " Its pair stays hidden from you until both verdicts are in."
+    return said

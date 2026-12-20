@@ -2420,6 +2420,11 @@ def task_start_text(agent, task_id, resume=False, note="", row=None, opening=Non
     # its plan of steps, in its runtime's task list (RULES.md, "While a task runs"), but not in a start for a message
     # alone, whose task waits
     said += "" if resume == PARK_MESSAGE else plan_line(agent, closed)
+    # review plan R1: a review task's session is told what it reviews and how its verdict goes in
+    review = None if closed else review_task_row(task_id)
+    said += (f" This task reviews PR #{review['pr']} of {review['repo']} at head {review['head']}: read its diff at "
+             f"that head, and give your verdict with review_verdict: only there, not in a message, a file or your "
+             f"result, until both verdicts are in." if review else "")
     # manager_as_lead: when this task is one part of a split piece of work, which piece and who holds the other
     # parts -- a part that does not know it is a part does the whole piece.
     part = part_start_text(task_id, closed, apart_task_person(task_id))     # R3: its person's parts, no message_agent

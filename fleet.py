@@ -2164,9 +2164,10 @@ def session_credentials_file(agent, window):
 
 def mask_file(agent, window):
     """T-12833: the mode-600 file `<agent>.<window>.mask` of SESSIONS with the (variable, value) pairs of the masks of
-    the sessions that this helper started in `window` (Helper.remember_mask): their credential and oauth tokens were
-    only in the env file that the start removed, so a helper that starts again later (each release) reads them here
-    for a session that runs on (Helper.window_mask). No session reads it, and a Mac box gives its session no such name
+    the sessions that this helper started in `window` (Helper.remember_mask), and each minted token that it renewed for
+    them (Helper.renew_mints, T-12871): their credential and oauth tokens were only in the env file that the start
+    removed, and the token file of a mint server keeps only its newest token, so a helper that starts again later (each
+    release) reads them here for a session that runs on (Helper.window_mask). No session reads it, and a Mac box gives its session no such name
     (MAC_BOX_OWN_FILES). It stays while its window lives and goes at the first sweep after (sweep_sessions)."""
     if not (isinstance(agent, str) and agent and isinstance(window, str) and window and "." not in window
             and "/" not in window):
@@ -2183,45 +2184,84 @@ def mask_window(agent, name):
     return None
 
 
+MASK_FILE_KEYS = ("pairs", "renewed")     # a start's pairs, and renew_mints' tokens with the oldest first
+
+
+def mask_file_parts(agent, window):
+    """{key: [(variable, value)]} of a window's mask file (mask_file) for each of MASK_FILE_KEYS: both empty when there
+    is none, and None for one that is there but cannot be read whole, such as one longer than SECRET_FILE_MOST."""
+    try:
+        with open(mask_file(agent, window), "rb") as f:
+            text = f.read(SECRET_FILE_MOST + 1)
+    except FileNotFoundError:
+        return {key: [] for key in MASK_FILE_KEYS}
+    except (OSError, TypeError):
+        return None
+    try:
+        data = json.loads(text) if len(text) <= SECRET_FILE_MOST else None
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        return None
+    return {key: [(p[0], p[1]) for p in data[key] if isinstance(p, list) and len(p) == 2 and isinstance(p[0], str)
+                  and isinstance(p[1], str)] if isinstance(data.get(key), list) else [] for key in MASK_FILE_KEYS}
+
+
 def read_mask_file(agent, window):
     """[(variable, value)] of a window's mask file (mask_file); [] for one that cannot be read."""
-    path = mask_file(agent, window)
-    try:
-        with open(path, "rb") as f:
-            data = json.loads(f.read(SECRET_FILE_MOST))
-    except (OSError, TypeError, ValueError, RecursionError):
-        return []
-    pairs = data.get("pairs") if isinstance(data, dict) else None
-    return [(p[0], p[1]) for p in pairs if isinstance(p, list) and len(p) == 2
-            and isinstance(p[0], str) and isinstance(p[1], str)] if isinstance(pairs, list) else []
+    parts = mask_file_parts(agent, window)
+    return [pair for key in MASK_FILE_KEYS for pair in parts[key]] if parts else []
 
 
-def write_mask_file(agent, window, pairs):
+def write_mask_file(agent, window, pairs, renewed=False):
     """Add (variable, value) pairs to a window's mask file, written whole as a new mode-600 file that takes the old
     one's place, under TOKENS_LOCK, so that the sweep never removes it between the read and the write. The pairs of an
-    earlier start of the window stay: a session of that attempt may still run. Returns its path, or None."""
+    earlier start of the window stay: a session of that attempt may still run. Returns its path, or None. A write that
+    fails raises nothing into the start or the renewal that called it: the helper's log says it in one line with the
+    window and the error's kind, never a value or the error's words (T-12871).
+    T-12902: the file never grows past what mask_file_parts reads. Renewed tokens (renewed=True, from renew_mints) are
+    kept apart, and the oldest of them go first when it would; a start's pairs never go. A file that is there but
+    cannot be read is never replaced: it may hold a credential that nothing else keeps."""
     path = mask_file(agent, window)
     if not path:
         return None
+    failed = None
     with TOKENS_LOCK:
-        known = read_mask_file(agent, window)
-        seen = {value for _, value in known}
-        fresh = []
-        for label, value in pairs:
-            if isinstance(label, str) and isinstance(value, str) and value not in seen:
-                seen.add(value)
-                fresh.append((label, value))
-        if not fresh and os.path.exists(path):
-            return path
-        os.makedirs(SESSIONS, mode=0o700, exist_ok=True)
-        new = f"{path}.{secrets.token_hex(4)}.new"
-        try:
-            write_private(new, json.dumps({"pairs": [list(p) for p in known + fresh]}))
-            os.replace(new, path)
-        except OSError:
-            with contextlib.suppress(OSError):
-                os.remove(new)
-            return None
+        parts = mask_file_parts(agent, window)
+        if parts is None:
+            failed = "not readable"
+        else:
+            seen = {value for key in MASK_FILE_KEYS for _, value in parts[key]}
+            fresh = []
+            for label, value in pairs:
+                if isinstance(label, str) and isinstance(value, str) and value not in seen:
+                    seen.add(value)
+                    fresh.append((label, value))
+            if not fresh and os.path.exists(path):
+                return path
+            parts["renewed" if renewed else "pairs"] += fresh
+            text = json.dumps({key: [list(p) for p in parts[key]] for key in MASK_FILE_KEYS})
+            over = len(text.encode()) - SECRET_FILE_MOST
+            if over > 0:
+                while over > 0 and parts["renewed"]:        # a pair takes its own length and ", " in the file
+                    over -= len(json.dumps(list(parts["renewed"].pop(0))).encode()) + 2
+                text = json.dumps({key: [list(p) for p in parts[key]] for key in MASK_FILE_KEYS})
+            if len(text.encode()) > SECRET_FILE_MOST:
+                failed = "too long"
+        if not failed:
+            new = f"{path}.{secrets.token_hex(4)}.new"
+            try:
+                os.makedirs(SESSIONS, mode=0o700, exist_ok=True)
+                write_private(new, text)
+                os.replace(new, path)
+            except OSError as e:
+                failed = type(e).__name__
+                with contextlib.suppress(OSError):
+                    os.remove(new)
+    if failed:
+        print(time.strftime("%H:%M:%S"), f"mask file of {window}: not written ({failed}); a helper that starts again "
+              "while its sessions run cannot mask their tokens", flush=True)
+        return None
     return path
 
 
@@ -12270,8 +12310,11 @@ class Helper:
             done = time.time()
             with MINT_THREAD_LOCK:      # this mint answered its session's ask
                 asks.pop(name, None)
-            if token:                   # its records mask the new token before the session can read it (T-11478)
-                self.mask_mint(data["token"], token, server)
+            if token:                   # its records mask the new token before the session can read it (T-11478), and
+                self.mask_mint(data["token"], token, server)    # so do those of a helper that starts again: the
+                # token file keeps only the newest, the mask file the newest that fit (T-12871, T-12902); it takes
+                # TOKENS_LOCK itself
+                write_mask_file(self.agent, window, [(lifecycle.mcp_variable(server), token)], renewed=True)
             with TOKENS_LOCK:           # a start and the sweep write and remove these files only under it
                 alive, held = self.started(), read_mint(path)
                 if alive is None or window not in alive or held is None or \

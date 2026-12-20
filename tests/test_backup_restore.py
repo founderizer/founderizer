@@ -862,6 +862,19 @@ class HubOnly(Fixture):
 class Restore(Fixture):
     """Fleet A's copy, onto a second machine that is empty."""
 
+    def setUp(self):
+        super().setUp()
+        self.real_hubs = []
+
+    def tearDown(self):
+        # The real hubs end before OwnerAPI.tearDown removes the folder that they write in: a cleanup runs after
+        # tearDown, and a file written during the removal made it fail with "Directory not empty".
+        try:
+            for proc in self.real_hubs:
+                self.stop(proc)
+        finally:
+            super().tearDown()
+
     def copy_of_a_fleet(self):
         """What the owner saved from the hub he no longer has."""
         self.work()
@@ -896,7 +909,7 @@ class Restore(Fixture):
                                  "--chat-apps", os.path.join(self.tmp.name, "chat-apps"), "--parent-pipe", str(pipe)],
                                 pass_fds=fds, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=KIT,
                                 env=dict(os.environ, HOME=self.tmp.name))     # its timer sweeps ~/.fleet/attachments
-        self.addCleanup(self.stop, proc)
+        self.real_hubs.append(proc)         # tearDown stops it
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         deadline = time.monotonic() + 120         # until it answers or ends: a start on a loaded machine is slow
         while True:
