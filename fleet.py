@@ -5082,6 +5082,11 @@ def minted_token(report):
     return found if isinstance(found, str) and MINTED.fullmatch(found) else None
 
 
+# Whether the helper mints a token again on its own time (mint_asks) before it ends. Off for now: a server that binds
+# its MCP session to the first token (the CRM) refuses each call after such a renewal, because the tool proxy keeps
+# that session. So a token is minted again only on its session's HTTP 401 ask (ipc_renew_mint), as before release
+# 2026.11.1059. The proxy's fix, which opens a new MCP session when its token changes, turns this back on.
+MINT_RENEW_ON_TIME = False
 MINT_RENEW_EVERY = 1800     # seconds from a mint to the next when its answer gives no end: well under a 2 h life
 MINT_RENEW_BEFORE = 600     # seconds before the end that a mint's answer gives when the helper mints again
 MINT_RETRY = 300            # seconds from a renewal that gave no token to the next
@@ -11591,7 +11596,8 @@ class Helper:
 
     def renew_mints(self):
         """One round of the renewal of the minted tokens of this agent's live task windows (mint_path), which the
-        thread keep_mints runs every MINT_LOOK_EVERY seconds. A file whose time has come ("asks", mint_asks), or whose
+        thread keep_mints runs every MINT_LOOK_EVERY seconds. A file whose time has come ("asks", mint_asks, while
+        MINT_RENEW_ON_TIME is on), or whose
         session asked (an HTTP 401 of its server, by the helper's socket: ipc_renew_mint) and was not minted for in the
         last MINT_ASK_GAP seconds, gets one mint of its server for its task's attempt (mint_one, renewal), and is
         written again whole with the new token, which the session's tool proxy reads at its next request. A mint that
@@ -11621,7 +11627,7 @@ class Helper:
             if data is None or data["task"] != window:  # a file that names another task than its window gets no
                 continue                                # mint: never that task's token in this window (T-12358)
             now, asked = time.time(), name in asked_now
-            if data["asks"] > now and not (asked and now - data["tried"] >= MINT_ASK_GAP):
+            if (data["asks"] > now or not MINT_RENEW_ON_TIME) and not (asked and now - data["tried"] >= MINT_ASK_GAP):
                 continue
             try:
                 token, end, what = mint_one(self.agent, data["task"], data["attempt"], server, self.jobs_held,

@@ -851,7 +851,7 @@ def t_report_progress(agent, a):
             gate(agent, tid, "report_progress", a)
         said = progress_note(agent, tid, note)
         t = get_task(tid)
-    return said if send is not True else f"{said} " + deliver_outputs(agent, t, early=True)
+    return said if send is not True else f"{said} " + deliver_outputs(agent, t, early=True)[0]   # early keeps no repos
 
 
 def progress_note(agent, tid, note):
@@ -1809,22 +1809,24 @@ def outputs_waiting(token, agent):
         return bool(o) and o["agent"] == agent and o["answer"] is None and not o["gave_up"]
 
 
-def outputs_answer(agent, token, ref, files, skipped, folder=None, copies=()):
+def outputs_answer(agent, token, ref, files, skipped, folder=None, copies=(), repos=()):
     """One helper's files for the send that waits for them (POST /helper/outputs/<agent>), already checked. False
     when no send waits for them any more: one that gave up, an answer that came twice, another agent's token.
     folder: the helper's word that the task's folder is on its machine (helper feature outputs_early), None from a
     helper of before it: only a folder that holds the agent's own work clears the folder on the ref when it gives no
-    file (outputs_sentence). copies: the helper's copies of the agent's files that a move could not put back."""
+    file (outputs_sentence). copies: the helper's copies of the agent's files that a move could not put back. repos:
+    the checked branches of the task's commits (repo_out_entries), which its delivery keeps (task_out_rows)."""
     with OUTPUTS_LOCK:
         o = OUTPUTS.get(token) if isinstance(token, str) else None
         if not o or o["agent"] != agent or tref(o["task"]) != ref or o["answer"] is not None or o["gave_up"]:
             return False
-        o["answer"] = {"files": files, "skipped": skipped, "folder": folder, "copies": list(copies)}
+        o["answer"] = {"files": files, "skipped": skipped, "folder": folder, "copies": list(copies),
+                       "repos": list(repos)}
         TOPICS.bump(f"outputs:{o['task']}")      # its send waits for it (deliver_outputs)
         return True
 
 
-def outputs_stage(agent, ref, files, skipped, folder=None, copies=(), attempt=None, epoch=None):
+def outputs_stage(agent, ref, files, skipped, folder=None, copies=(), attempt=None, epoch=None, repos=()):
     """Stage the files of a task's outputs folder that its session's hook sent just before deliver_result (`POST
     /helper/outputs/<agent>` with `stage: true`): keep them in the hub's store now (commit_outputs), so that the
     delivery keeps nothing and waits for no helper (deliver_outputs). True when they were staged, or handed to a send of
@@ -1836,7 +1838,7 @@ def outputs_stage(agent, ref, files, skipped, folder=None, copies=(), attempt=No
     staged."""
     tid = int(ref[2:])
     key = (agent, tid)
-    answer = {"files": files, "skipped": skipped, "folder": folder, "copies": list(copies)}
+    answer = {"files": files, "skipped": skipped, "folder": folder, "copies": list(copies), "repos": list(repos)}
     t = q1("SELECT id, title, owner, state, attempt FROM tasks WHERE id=?", (tid,))
     if not t or t["owner"] != agent or t["state"] in TERMINAL or active_hold(tid) or \
             attempt is not None and attempt != t["attempt"]:
@@ -2039,24 +2041,28 @@ def deliver_outputs(agent, t, completed=False, early=False):
     delivery (report_progress outputs), which only a helper that can send a folder before delivery is asked for
     (OUTPUTS_EARLY), until OUTPUTS_EARLY_MAX of them changed the folder in one attempt, and not while a delivery of the
     same attempt waits for the folder. Each send ends every early send of the same task that still waits, so that an
-    older folder never lands over a newer one."""
+    older folder never lands over a newer one.
+
+    Returns (that sentence, repos): repos are the checked branches of the task's commits that the helper sent with the
+    files (repo_out_entries), which the delivery keeps (task_out_rows); [] for an early send, which keeps none, and for
+    a send that ends with no answer of the helper's (late_outputs keeps those of a late one)."""
     ref = tref(t["id"])
     folder = f"outputs/{ref}/"
     features = helper_features(agent)
     if OUTPUTS_FEATURE not in features or early and OUTPUTS_EARLY not in features:
-        return OUTPUTS_OLD_HELPER.format(folder=folder) if early else ""     # a helper of before updates when idle
+        return (OUTPUTS_OLD_HELPER.format(folder=folder) if early else ""), []  # a helper of before updates when idle
     if early:                           # the commits of this attempt's sends so far (outputs_sentence counts them)
         said = str(kv_get(OUTPUTS_EARLY_SENDS + str(t["id"])) or "")
         done = int(said.partition(":")[2] or 0) if said.partition(":")[0] == str(t["attempt"]) else 0
         if done >= OUTPUTS_EARLY_MAX:
             return (f"Not sent: this attempt sent {folder} {OUTPUTS_EARLY_MAX} times already. Send it again with "
-                    f"deliver_result.")
+                    f"deliver_result."), []
     token = secrets.token_urlsafe(16)
     db, held = str(kv_get("db_id") or ""), str(kv_get(OUTPUTS_SENT + str(t["id"])) or "?").partition(" ")[0]
     with OUTPUTS_LOCK:
         if early and any(o["task"] == t["id"] and not o.get("early") and not o["late"] and
                          o.get("attempt", t["attempt"]) == t["attempt"] for o in OUTPUTS.values()):
-            return f"Not sent: your delivery of {ref} sends {folder} now."
+            return f"Not sent: your delivery of {ref} sends {folder} now.", []
         for other, o in list(OUTPUTS.items()):
             if o["task"] == t["id"] and o.get("early") and o["answer"] is None and not o["gave_up"]:
                 o["gave_up"] = True                 # this send takes its place: its helper is not asked any more
@@ -2081,8 +2087,9 @@ def deliver_outputs(agent, t, completed=False, early=False):
     if staged is not None:
         try:
             said = outputs_sentence(agent, t, staged["answer"], completed=completed, staged_gone=staged.get("gone"))
-            return f"Not sent: {ref} ended, or a later send of {folder} takes the place of this one." if said is None \
-                else said
+            if said is None:
+                return f"Not sent: {ref} ended, or a later send of {folder} takes the place of this one.", []
+            return said, list(staged["answer"].get("repos") or [])
         finally:
             outputs_done(t["id"], token)
     try:
@@ -2107,12 +2114,13 @@ def deliver_outputs(agent, t, completed=False, early=False):
             return (f"Your helper has not sent {folder} yet: the hub keeps it when it comes, and a message here "
                     f"names it." if early else
                     f"Its files are on their way from {agent}'s helper: the hub keeps them when they come, and "
-                    f"{t['requester']} gets a message that names them.")
+                    f"{t['requester']} gets a message that names them."), []
         if o["gave_up"]:
-            return f"A later send of {folder} takes the place of this one."
+            return f"A later send of {folder} takes the place of this one.", []
         said = outputs_sentence(agent, t, o["answer"], completed=completed, early=token if early else None)
-        return f"Not sent: {ref} ended, or a later send of {folder} takes the place of this one." if said is None \
-            else said
+        if said is None:
+            return f"Not sent: {ref} ended, or a later send of {folder} takes the place of this one.", []
+        return said, [] if early else list(o["answer"].get("repos") or [])
     finally:
         if not o["late"]:
             outputs_done(t["id"], token)
@@ -2146,6 +2154,9 @@ def late_outputs(token):
         if not t or not t["delivered"] or t["state"] == "canceled":
             return
         said = outputs_sentence(o["agent"], t, o["answer"], delivered=True)
+        if o["answer"].get("repos"):    # section 3.5: a delivered task's branches, also when its files came late
+            with LOCK, transaction():
+                task_out_rows(t["id"], o["answer"]["repos"])
         if said:
             emit(t["requester"], "say", f"[hub] The files of {tref(t['id'])} ({t['title']}) came after its delivery. "
                                         f"{said}", task=t["id"])
@@ -2318,9 +2329,10 @@ def t_deliver_result(agent, a):
     try:
         with LOCK:
             t = deliver_result(agent, a)        # the checks only: nothing is written yet
-        files_said = deliver_outputs(agent, t, str(a.get("outcome") or "completed").strip().lower() == "completed")
+        files_said, repos = deliver_outputs(agent, t, str(a.get("outcome") or "completed").strip().lower() ==
+                                            "completed")
         with LOCK:
-            said = deliver_result(agent, a, files_said)
+            said = deliver_result(agent, a, files_said, repos)
     except BaseException:
         with contextlib.suppress(ToolError):
             outputs_unstage(agent, parse_task(a.get("task_id")))
@@ -2331,9 +2343,10 @@ def t_deliver_result(agent, a):
     return said
 
 
-def deliver_result(agent, a, files_said=None):
+def deliver_result(agent, a, files_said=None, repos=()):
     """Without files_said, the checks of a delivery and its task, and nothing written; with deliver_outputs's
-    sentence about the task's files, the delivery itself."""
+    sentence about the task's files, the delivery itself, which keeps deliver_outputs's repos as the task's
+    delivered branches (task_out_rows)."""
     tid = parse_task(a.get("task_id"))
     outcome = str(a.get("outcome") or "completed").strip().lower()
     what = str(a.get("what_was_done") or "").strip()
@@ -2424,6 +2437,9 @@ def deliver_result(agent, a, files_said=None):
       "accepted=COALESCE(?, accepted), checked_at=COALESCE(?, checked_at), check_note=COALESCE(?, check_note) "
       "WHERE id=?", (outcome, outcome, what, where, how, plain, now(), 1 if step else None, now() if step else None,
                      STEP_TAKEN if step else None, tid))
+    if repos:                       # Local Work Bridge (section 3.5): the branches that its commits are on
+        with transaction():
+            task_out_rows(tid, repos)
     unfile_notices(tid)
     end_waits(tid)
     q("UPDATE attempts SET ended=? WHERE task=? AND attempt=?", (now(), tid, t["attempt"]))

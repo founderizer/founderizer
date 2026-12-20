@@ -1353,9 +1353,14 @@ def passed_above(p, lead):
 
 def unfile_notices(task_id):
     """A task that ended gives back the duty notice or the KPI note that its session never read, so the next task
-    session reads it (waiting_say_rows). Committing: its callers end a task with q()."""
+    session reads it (waiting_say_rows), and marks read its note that an upstream branch moved. Committing: its callers
+    end a task with q()."""
     q("UPDATE events SET task=NULL WHERE task=? AND kind='say' AND read_at IS NULL AND "
       "(json_extract(extra, '$.duty') IS NOT NULL OR json_extract(extra, '$.kpi_note') IS NOT NULL)", (task_id,))
+    # Local Work Bridge (section 3.4): the note that the upstream branch moved is of this task's session only, and read
+    # once it ended (helper_repo_upstream)
+    q("UPDATE events SET read_at=COALESCE(read_at, ?) WHERE task=? AND kind='say' AND read_at IS NULL AND "
+      "json_extract(NULLIF(extra,''), '$.repo_upstream') IS NOT NULL", (now(), task_id))
 
 
 def liveness(t0):

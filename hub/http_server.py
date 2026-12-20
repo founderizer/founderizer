@@ -2424,6 +2424,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.helper_knowledge_missing(parts[2])
         if parts[:2] == ["helper", "integrations"] and len(parts) == 3:
             return self.helper_integrations(parts[2])
+        if parts[:2] == ["helper", "repo-upstream"] and len(parts) == 3:     # Local Work Bridge, section 3.4
+            return self.helper_repo_upstream(parts[2])
         if parts[:2] == ["helper", "mint"] and len(parts) == 3:         # support plan F3
             return self.helper_mint(parts[2])
         if parts[:3] == ["helper", "mcp", "program"] and len(parts) == 4:

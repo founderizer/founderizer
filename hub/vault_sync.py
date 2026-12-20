@@ -3,8 +3,8 @@
 # manager saves an MCP server; a task that waits on the owner's secret; a key into each machine's own vault; the central
 # vault.
 
-import base64, hashlib, json, lifecycle, mcp, re, secrets, socket, threading, time, urllib.error, urllib.parse
-import urllib.request, uuid, wakeups
+import base64, hashlib, json, lifecycle, math, mcp, os, re, secrets, socket, stat, threading, time, urllib.error
+import urllib.parse, urllib.request, uuid, wakeups
 
 
 # ---------------------------------------------------------------- secret requests (owner feature secret_requests)
@@ -3228,6 +3228,68 @@ def central_withdraw(plan, t0):
     return made
 
 
+RESTORE_KEPT = ".restore-kept.json"     # beside the records: what a restore of an older copy kept (kept_references)
+RESTORE_KEPT_MAX = 4 << 20              # its bytes at most: some 20,000 entries; a longer one is not trusted
+
+
+def kept_references(db_path):
+    """The secrets that a restore of an older copy kept out of removal (backlog item 25, design B, Miguel's card N-509:
+    "Keep them, and show them in Secrets"), as a frozenset of lower-case bws:// references, or None when the kept file
+    cannot be trusted, and then central_removals removes nothing.
+
+    The kept file is `<db>.restore-kept.json`, beside the records, as owner_knowledge's `.restore-knowledge.json` is: no
+    copy of the fleet carries it, and a restore never reads one from a copy (design 5.2). Its shape, which only this
+    function reads, is one JSON object:
+
+        {"v": 1, "kept": [{"login": "bws://<uuid>", "title": "<the catalog's title>", "kind": "<the catalog's kind>",
+                           "env": "<the catalog's env>" or null, "at": <unix time of the restore that kept it>}, ...]}
+
+    "v" is the integer 1; "kept" is a list, which may be empty; each entry is an object with at least those five
+    fields of those types (an int of any size or a finite float for "at", never a bool); "login" matches BWS_REF
+    whole, with no space or other character around it, its hex digits in either case. Other fields, of the object or
+    of an entry, are not read.
+
+    - No `db_path` (records with no file): frozenset(), as there is no place for the file.
+    - No kept file and no `<kept file>.staged`: frozenset(), the state of a fleet that had no such restore.
+    - A `<kept file>.staged` (a restore's list that no start has merged yet), whatever the kept file holds; a kept file
+      that is not a regular file (a folder, a fifo: never waited on), longer than RESTORE_KEPT_MAX bytes, not UTF-8,
+      not JSON (also too deeply nested) or not of the shape above; a link to nowhere; or one that cannot be read (any
+      other OSError): None.
+
+    B0 writes no kept file: a restore writes it (B1). A read of one small file, under the caller's LOCK if it holds
+    it."""
+    if not db_path:
+        return frozenset()
+    path = db_path + RESTORE_KEPT
+    if os.path.lexists(path + ".staged"):
+        return None
+    try:
+        # never a wait: a fifo or another file that is not a regular one is not trusted, and its open does not block
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            text = f.read(RESTORE_KEPT_MAX + 1)
+        if len(text) > RESTORE_KEPT_MAX:
+            return None
+        data = json.loads(text.decode("utf-8"))
+    except FileNotFoundError:
+        return None if os.path.lexists(path) else frozenset()       # a link to nowhere is not a missing file
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not (isinstance(data, dict) and type(data.get("v")) is int and data["v"] == 1
+            and isinstance(data.get("kept"), list)):
+        return None
+    refs = set()
+    for entry in data["kept"]:
+        if not (isinstance(entry, dict) and isinstance(entry.get("login"), str) and BWS_REF.fullmatch(entry["login"])
+                and isinstance(entry.get("title"), str) and isinstance(entry.get("kind"), str)
+                and "env" in entry and (entry["env"] is None or isinstance(entry["env"], str))
+                and (type(entry.get("at")) is int or type(entry.get("at")) is float and math.isfinite(entry["at"]))):
+            return None
+        refs.add(entry["login"].lower())
+    return frozenset(refs)
+
+
 def central_removals(inventory, signed):
     """The secrets that the central vault may remove now (vault.py remove), sorted: out of the catalog (Remove from
     Founderizer, save_login), named by no grant or pool that the owner signed, and by the hub's own records held by no
@@ -3238,7 +3300,13 @@ def central_removals(inventory, signed):
     granted, pooled = signed
     if CFG.get("team_problem"):
         return []           # a team.json that breaks its own rules can lack secrets that were never removed
-    left = inventory - set(logins()) - {ref for ref, _machine in granted} - set(pooled)
+    # the secrets that a restore of an older copy set aside (kept_references): never removed here; and a kept file that
+    # the hub cannot trust stops every removal, with the same answer as team_problem. The unpool goes on regardless
+    # (central_pool_due), since it deletes nothing. The release gate reads by ast that this function calls it.
+    kept = kept_references(CFG.get("db_path"))
+    if kept is None:
+        return []
+    left = inventory - set(logins()) - {ref for ref, _machine in granted} - set(pooled) - kept
     for (_machine, ref), (d, w) in central_holdings().items():
         if ref in left and any(vault_holds(d, w)):
             left.discard(ref)

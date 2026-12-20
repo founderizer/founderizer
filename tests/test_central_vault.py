@@ -46,6 +46,7 @@ LOGIN_C = "bws://31111111-2222-4333-8444-55555555555b"      # an API key the cen
 LOGIN_D = "bws://41111111-2222-4333-8444-55555555555b"      # a secret the central vault holds, out of the catalog
 LOGIN_M = "bws://51111111-2222-4333-8444-55555555555b"      # a key that the central vault made itself (make)
 LOGIN_N = "bws://61111111-2222-4333-8444-55555555555b"      # one more, made after the hub's read of its status
+LOGIN_E = "bws://71111111-2222-4333-8444-55555555555b"      # another out of the catalog, that no restore kept
 STORE_A, STORE_B, OTHER = "age1" + "q" * 58, "age1" + "r" * 58, "age1" + "s" * 58
 CENTRAL_KEY, STORE_KEY, RECOVERY = "age1" + "c" * 58, "age1" + "d" * 58, "age1" + "e" * 58
 TEAM = {"hub": {"machine": "hub", "port": 8765},
@@ -1568,6 +1569,133 @@ class Central(WithCentral, OwnerAPI):
         del self.vault.refuse["remove"]
         self.assertEqual(hub.central_reconcile()["removed"], [LOGIN_D])
         self.assertNotIn(LOGIN_D, self.vault.items)
+
+    # ---- the kept file: secrets that a restore of an older copy set aside (backlog item 25, design B0)
+    def kept_at(self, entries=None, text=None):
+        """The hub's records at this test's path, and a kept file beside them that holds `entries` (or `text`, as it
+        is); with neither, no kept file."""
+        hub.CFG["db_path"] = self.path
+        self.addCleanup(hub.CFG.pop, "db_path", None)
+        kept = self.path + ".restore-kept.json"            # design 5.2's name, written out: B1 and the gate read it
+        if entries is not None or text is not None:
+            Path(kept).write_text(text if text is not None else json.dumps({"v": 1, "kept": entries}))
+        return kept
+
+    @staticmethod
+    def kept_entry(ref, title="OLD_KEY"):
+        return {"login": ref, "title": title, "kind": "api_key", "env": title, "at": 1766200000}
+
+    def unpools(self):
+        with hub.LOCK:
+            return [d["login"] for d in hub.central_pool_due(hub.CENTRAL["status"]) if d["in"] is False]
+
+    def test_a_kept_secret_is_unpooled_but_never_removed_while_an_unkept_one_still_is(self):
+        """A restore of an older copy took LOGIN_D out of the catalog and kept it; LOGIN_E left the catalog the normal
+        way. The pool is still taken back from the kept one (an unpool deletes nothing), but only LOGIN_E's value
+        leaves the central vault, pass after pass."""
+        self.vault.items.update({LOGIN_D: "OLD_KEY", LOGIN_E: "GONE_KEY"})       # out of the catalog, on no machine
+        self.vault.pool = [LOGIN_D]
+        self.kept_at([self.kept_entry("bws://" + LOGIN_D[len("bws://"):].upper())])     # capitals: the same reference
+        hub.central_read()
+        self.assertEqual(self.unpools(), [LOGIN_D])
+        self.vault.pool = []                                    # the app signed that unpool
+        hub.central_read()
+        self.assertEqual(hub.central_reconcile()["removed"], [LOGIN_E])
+        self.assertEqual(hub.central_reconcile()["removed"], [])
+        self.assertEqual(self.vault.ops("remove"), [{"v": 2, "op": "remove", "login": LOGIN_E}])
+        self.assertIn(LOGIN_D, self.vault.items)
+
+    def test_a_catalog_removal_with_no_kept_file_or_an_empty_one_still_removes(self):
+        kept = self.kept_at()
+        self.vault.items[LOGIN_D] = "OLD_KEY"
+        self.vault.items[LOGIN_E] = "GONE_KEY"
+        hub.central_read()
+        self.assertFalse(os.path.lexists(kept))
+        self.assertEqual(hub.central_reconcile()["removed"], [LOGIN_D, LOGIN_E])
+        self.vault.items[LOGIN_D] = "OLD_KEY"
+        Path(kept).write_text(json.dumps({"v": 1, "kept": []}))
+        self.assertEqual(hub.central_reconcile()["removed"], [LOGIN_D])
+
+    def test_a_kept_file_that_is_corrupt_unreadable_or_staged_stops_every_removal(self):
+        """Design 5.3: a kept file that the hub cannot trust stops every removal, as a team.json that breaks its own
+        rules does, and the unpool still goes, since it deletes nothing. A missing one does not stop them."""
+        kept = self.kept_at()
+        good = json.dumps({"v": 1, "kept": [self.kept_entry(LOGIN_D)]})
+        unsafe = {
+            "not JSON": lambda: Path(kept).write_text("{not json"),
+            "not UTF-8": lambda: Path(kept).write_bytes(b"\xff\xfe{}"),
+            "a list": lambda: Path(kept).write_text(json.dumps([self.kept_entry(LOGIN_D)])),
+            "another version": lambda: Path(kept).write_text(json.dumps({"v": 2, "kept": []})),
+            "no kept list": lambda: Path(kept).write_text(json.dumps({"v": 1})),
+            "a non-bws reference": lambda: Path(kept).write_text(json.dumps(
+                {"v": 1, "kept": [self.kept_entry("https://example.com/key")]})),
+            "an entry with no title": lambda: Path(kept).write_text(json.dumps(
+                {"v": 1, "kept": [{"login": LOGIN_D, "kind": "api_key", "env": None, "at": 1}]})),
+            "deeply nested": lambda: Path(kept).write_text("[" * 100000 + "]" * 100000),
+            "unreadable (a folder)": lambda: os.mkdir(kept),
+            "unreadable (no read right)": lambda: (Path(kept).write_text(good), os.chmod(kept, 0)),
+            "staged beside a good one": lambda: (Path(kept).write_text(good),
+                                                 Path(kept + ".staged").write_text(good)),
+            "staged and no file": lambda: Path(kept + ".staged").write_text(good),
+            "a link to nowhere": lambda: os.symlink(kept + ".nowhere", kept),
+            "a fifo, which no writer opens": lambda: os.mkfifo(kept),
+            "longer than the most": lambda: Path(kept).write_text(    # good JSON, then spaces past hub.RESTORE_KEPT_MAX
+                json.dumps({"v": 1, "kept": [self.kept_entry(LOGIN_D)]}) + " " * (4 << 20)),
+        }
+        for case, make in unsafe.items():
+            if case == "unreadable (no read right)" and os.geteuid() == 0:
+                continue                                        # root reads a file with no read right
+            with self.subTest(case):
+                self.vault.items.update({LOGIN_D: "OLD_KEY", LOGIN_E: "GONE_KEY"})
+                self.vault.pool, self.vault.requests = [LOGIN_E], []
+                make()
+                try:
+                    hub.central_read()
+                    self.assertEqual(self.unpools(), [LOGIN_E])         # the unpool still goes
+                    self.vault.pool = []                                # and is signed
+                    hub.central_read()
+                    self.assertEqual(hub.central_reconcile()["removed"], [])
+                    self.assertEqual(self.vault.ops("remove"), [])      # the vault is asked no removal at all
+                    self.assertEqual(sorted(self.vault.items), [LOGIN_A, LOGIN_B, LOGIN_D, LOGIN_E])
+                    self.assertIsNone(hub.kept_references(self.path))
+                finally:
+                    for path in (kept, kept + ".staged"):
+                        if os.path.isdir(path) and not os.path.islink(path):
+                            os.rmdir(path)
+                        elif os.path.lexists(path):
+                            os.remove(path)
+        hub.central_read()                                      # missing, and no .staged: removals go on
+        self.assertEqual(hub.central_reconcile()["removed"], [LOGIN_D, LOGIN_E])
+
+    def test_kept_references_reads_each_shape_as_its_docstring_says(self):
+        kept = self.kept_at()
+        self.assertEqual(hub.kept_references(None), frozenset())          # records with no file (":memory:")
+        self.assertEqual(hub.kept_references(""), frozenset())
+        self.assertEqual(hub.kept_references(self.path), frozenset())     # no kept file
+        fine = [self.kept_entry(LOGIN_D), dict(self.kept_entry(LOGIN_E), env=None, at=1766200000.5),
+                self.kept_entry("bws://" + LOGIN_D[len("bws://"):].upper())]        # the same one, in capitals
+        Path(kept).write_text(json.dumps({"v": 1, "kept": fine, "note": "a field that B0 does not read"}))
+        self.assertEqual(hub.kept_references(self.path), frozenset({LOGIN_D, LOGIN_E}))
+        Path(kept).write_text('{"v": 1, "kept": [{"login": "%s", "title": "", "kind": "", "env": "", "at": 1%s}]}'
+                              % (LOGIN_D, "0" * 400))                   # an int beyond a float's range is an int
+        self.assertEqual(hub.kept_references(self.path), frozenset({LOGIN_D}))
+        bad_entries = [None, "bws://x", [], {}, dict(self.kept_entry(LOGIN_D), login=" " + LOGIN_D),
+                       dict(self.kept_entry(LOGIN_D), login=LOGIN_D + "\u200b"),
+                       dict(self.kept_entry(LOGIN_D), login=1),
+                       dict(self.kept_entry(LOGIN_D), title=1), dict(self.kept_entry(LOGIN_D), kind=None),
+                       dict(self.kept_entry(LOGIN_D), env=1), dict(self.kept_entry(LOGIN_D), at="0"),
+                       dict(self.kept_entry(LOGIN_D), at=True), dict(self.kept_entry(LOGIN_D), at=None)]
+        for entry in bad_entries:
+            with self.subTest(entry=entry):
+                Path(kept).write_text(json.dumps({"v": 1, "kept": [self.kept_entry(LOGIN_E), entry]}))
+                self.assertIsNone(hub.kept_references(self.path))
+        entry = '{"login": "%s", "title": "t", "kind": "k", "env": null, "at": %%s}' % LOGIN_D
+        for text in ('{"v": 1, "kept": [%s]}' % (entry % "NaN"), '{"v": 1, "kept": [%s]}' % (entry % "1e400"),
+                     '{"v": true, "kept": []}', '{"v": 1.0, "kept": []}', '{"v": "1", "kept": []}',
+                     '{"v": 1, "kept": {}}', "", " ", "null", "0"):
+            with self.subTest(text=text):
+                Path(kept).write_text(text)
+                self.assertIsNone(hub.kept_references(self.path))
 
     # ---- the one rule about the socket
     def test_the_central_vault_is_never_asked_under_the_hub_s_lock(self):

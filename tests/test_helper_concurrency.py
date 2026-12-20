@@ -867,7 +867,7 @@ class HelperConcurrencyTests(OwnerAPI):
         self.assertTrue(stage("draft two\n"))
         (folder / "report.md").write_text("draft three\n", encoding="utf-8")
         t = hub.q1("SELECT * FROM tasks WHERE id=?", (tid,))
-        early = delivered_by_helper(lambda: hub.deliver_outputs("vps", dict(t), early=True))   # report_progress
+        early = delivered_by_helper(lambda: hub.deliver_outputs("vps", dict(t), early=True)[0])   # report_progress
         self.assertIn("draft", on_ref() + early)
         self.assertEqual(on_ref(), "draft three")
         self.assertNotIn(("vps", tid), hub.OUTPUTS_STAGED, "a later send must drop the stage")

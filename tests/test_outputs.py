@@ -517,7 +517,7 @@ class Delivery(Outputs):
         def hold_mid_delivery(agent, t, completed=True, early=False):
             with hub.LOCK:
                 hub.request_hold(self.task, "pause", "owner")
-            return ""
+            return "", []
 
         with patch.object(hub, "deliver_outputs", side_effect=hold_mid_delivery):
             text, error = self.deliver()
@@ -532,7 +532,7 @@ class Delivery(Outputs):
         def unknown_mid_delivery(agent, t, completed=True, early=False):
             hub.ins("INSERT INTO outcomes(task, attempt, title, checker, state, created, tool_call_id) "
                     "VALUES(?, 1, 'sent invoice', 'agent', 'unknown', ?, 'tc-mid')", (self.task, hub.now()))
-            return ""
+            return "", []
 
         with patch.object(hub, "deliver_outputs", side_effect=unknown_mid_delivery):
             text, error = self.deliver(outcome="completed")

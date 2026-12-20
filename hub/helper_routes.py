@@ -1729,8 +1729,80 @@ class HelperRoutes:
                        f"{max(0, int(ends - now()) // 60)} minutes")
         problems = [f"The MCP server {name} is not loaded: {lifecycle.mcp_fleet_key_says(key)}."
                     for name, key in keyed.items() if key] + problems
-        return self.json(200, {"repos": repos, "tools": tools, "tokens": tokens, "errors": errors,
-                               "mcp": servers, "mcp_problems": problems}, {"Cache-Control": "no-store"})
+        answer = {"repos": repos, "tools": tools, "tokens": tokens, "errors": errors, "mcp": servers,
+                  "mcp_problems": problems}
+        # Local Work Bridge (DESIGN.md v3.1, section 3.2): the branches handed to this task, of the repositories that
+        # this start gives, and none when there is none (a helper of before reads no such key)
+        refs = task_in_refs(run["id"], agent, repos) if run is not None else {}
+        if refs:
+            answer["refs"] = refs
+        return self.json(200, answer, {"Cache-Control": "no-store"})
+
+    def helper_repo_upstream(self, agent):
+        """POST /helper/repo-upstream/<agent> (Local Work Bridge, DESIGN.md v3.1, section 3.4): the helper saw that
+        the upstream branch of a repository of a live task session moved past the session's HEAD. Body {task: T-<id>,
+        repo, branch, upstream_sha}. The hub keeps one unread quiet say for each task and repository, which says only
+        the repository, the branch and the commit's first 7 characters (no subject and no author: text of the
+        repository reaches no [hub] line), and the session reads it with its next fleet call. The same upstream_sha
+        again changes nothing ({"ok": true, "deduped": true}). Only for a task that this agent runs now, of a
+        repository that it holds and that the task's person list leaves it; unfile_notices marks the line read when
+        the task ends."""
+        if agent not in agents():
+            return self.json(404, {"error": "unknown agent"})
+        if not self.allowed(agent):         # its agent key, and the database generation (helper_generation_ok)
+            return
+        f = self.form()
+        named, repo, branch, sha = f.get("task"), f.get("repo"), f.get("branch"), f.get("upstream_sha")
+        repo = repo.lower() if isinstance(repo, str) else None
+        if not isinstance(named, str) or not TASK_CONTEXT.fullmatch(named):
+            return self.json(400, {"error": "task must be T-<id>"})
+        if repo is None or not REPO_REF_NAME.fullmatch(repo) or not repo_ref_branch_ok(branch) or \
+                not isinstance(sha, str) or not REPO_REF_SHA.fullmatch(sha):
+            return self.json(400, {"error": "repo is owner/name, branch a branch name as git takes it, and "
+                                            "upstream_sha 40 lowercase hex characters"})
+        tid = int(named[2:])
+        text = (f"[hub] Upstream moved on {repo} ({branch} -> {sha[:7]}). Run git fetch / git pull --rebase before "
+                f"continuing or pushing.")
+        extra = json.dumps({"quiet": True, "repo_upstream": repo, "upstream_sha": sha})
+        with LOCK, transaction():
+            t = read_row("SELECT * FROM tasks WHERE id=?", (tid,))
+            if t is None or t["owner"] != agent:
+                why = "not_your_task"
+            elif t["state"] in TERMINAL or os_user_held(agent) or shell_off(agent) or is_reviewer(agent) or \
+                    answer_question_of(tid) is not None or w1_run_task(t):
+                why = "closed"
+            else:
+                held = {str(r).lower() for r in (agents()[agent].get("repos") or {})}
+                scope = task_scope(t)
+                if scope is not None:
+                    held &= {str(r).lower() for r in scope_effective(agent, scope["grants"])["repos"]}
+                why = None if repo in held else "not_held"
+            if why is None:
+                seen = DB.execute("SELECT 1 FROM events WHERE task=? AND kind='say' AND "
+                                  "json_extract(NULLIF(extra,''), '$.repo_upstream')=? AND "
+                                  "json_extract(NULLIF(extra,''), '$.upstream_sha')=? LIMIT 1",
+                                  (tid, repo, sha)).fetchone()
+                why = "deduped" if seen else None
+            if why is None:
+                unread = DB.execute("SELECT id FROM events WHERE task=? AND agent=? AND kind='say' AND read_at IS NULL "
+                                    "AND json_extract(NULLIF(extra,''), '$.repo_upstream')=? ORDER BY id DESC LIMIT 1",
+                                    (tid, agent, repo)).fetchone()
+                if unread:
+                    DB.execute("UPDATE events SET text=?, created=?, extra=? WHERE id=?",
+                               (text, now(), extra, unread["id"]))
+                else:
+                    filed, about = filed_about(agent, "say", tid)
+                    DB.execute(*event_row(agent, "say", filed, text, now(), extra, about))
+        if why == "not_your_task":
+            return self.json(403, {"error": f"{named} is not a task that {agent} runs"})
+        if why == "closed":
+            return self.json(409, {"error": f"{named} takes no note of its upstream now"})
+        if why == "not_held":
+            return self.json(403, {"error": f"{agent} works on no {repo} in {named}"})
+        if why == "deduped":
+            return self.json(200, {"ok": True, "deduped": True})
+        log(agent, f"upstream of {repo} {branch} moved to {sha[:7]} for {named}")
+        return self.json(200, {"ok": True})
 
     def helper_mint(self, agent):
         """Support plan F3: the request job for the token of one mint server (lifecycle.mcp_server, auth "mint") of a
@@ -2004,6 +2076,12 @@ class HelperRoutes:
             return self.json(400, {"error": "task must be T-<id>"})
         if stage and f.get("begin") is True:    # a stage's first step: its epoch, before its folder is read
             return self.json(200, outputs_stage_begin(agent, ref, attempt))
+        # Local Work Bridge (section 3.5): the branches that the task's commits are on. An entry that fails its checks
+        # is dropped and logged, and never refuses the files (a helper of before sends no "repos")
+        repos, dropped = repo_out_entries(f.get("repos"), agent)
+        if dropped:
+            log(agent, f"{dropped} entr{'y' if dropped == 1 else 'ies'} of the repositories of {ref}'s files left out: "
+                       f"not a branch of a repository of {agent}'s, as section 3.1 takes it")
         if not isinstance(sent, list) or len(sent) > OUTPUTS_FILES or not isinstance(unsent, list):
             return self.json(400, {"error": f"files must be a list of at most {OUTPUTS_FILES}, skipped a list"})
         if stage:
@@ -2043,14 +2121,14 @@ class HelperRoutes:
             return self.json(200, {"taken": first[1]})
         try:
             return self.outputs_checked(agent, token, ref, sent, unsent, mine, folder=folder, copies=copies, stage=stage,
-                                        attempt=attempt, epoch=epoch)
+                                        attempt=attempt, epoch=epoch, repos=repos)
         finally:
             with OUTPUTS_LOCK:
                 OUTPUTS_CHECKS.pop(check_key, None)
             mine[0].set()
 
     def outputs_checked(self, agent, token, ref, sent, unsent, mine, folder=None, copies=(), stage=False, attempt=None,
-                        epoch=None):
+                        epoch=None, repos=()):
         """helper_outputs of the one send of a delivery's files that checks them: every file's checks, the search for
         logins, and the answer to the delivery that waits. mine[1]: its `taken`, for the sends that wait for it.
 
@@ -2164,9 +2242,10 @@ class HelperRoutes:
             if path and not secret_hit(path):
                 kept.append(path)
         if stage:
-            taken = mine[1] = outputs_stage(agent, ref, files, skipped, folder, kept, attempt=attempt, epoch=epoch)
+            taken = mine[1] = outputs_stage(agent, ref, files, skipped, folder, kept, attempt=attempt, epoch=epoch,
+                                              repos=repos)
             return self.json(200, {"taken": taken})
-        taken = mine[1] = outputs_answer(agent, token, ref, files, skipped, folder, kept)
+        taken = mine[1] = outputs_answer(agent, token, ref, files, skipped, folder, kept, repos=repos)
         if taken:
             late_outputs(token)         # plan C7: files that came after the delivery stopped waiting
         return self.json(200, {"taken": taken})

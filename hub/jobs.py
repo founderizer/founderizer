@@ -408,6 +408,64 @@ def handoff_line(value, agent):
     return repo_ref_words(ref) if ref else ""
 
 
+REPO_OUT_MAX = 16       # section 3.5: the entries of "repos" that one send of a task's files carries
+
+
+def task_in_refs(tid, agent, repos):
+    """{repo: {"branch", "sha"}} of task tid's handed-off branches (direction 'in') for its session's start (section
+    3.2, POST /helper/integrations): only a repository in `repos` (what the start gives the agent now) and, for a task
+    that a narrowed person's words drive, in that person's list (task_scope). A row that no longer passes section
+    3.1's rules gives nothing. No reviewer check (N4). Reads only."""
+    held = {str(r).lower() for r in repos or ()}
+    if not held:
+        return {}
+    scope = task_scope(read_row("SELECT id, owner, scope_person, source_conversation FROM tasks WHERE id=?", (tid,)))
+    if scope is not None:
+        held &= {str(r).lower() for r in scope_effective(agent, scope["grants"])["repos"]}
+    return {r["repo"]: {"branch": r["branch"], "sha": r["sha"]}
+            for r in read_rows("SELECT repo, branch, sha FROM task_repo_refs WHERE task=? AND direction='in' "
+                               "ORDER BY repo", (tid,))
+            if r["repo"] in held and repo_ref_branch_ok(r["branch"]) and
+            (r["sha"] is None or REPO_REF_SHA.fullmatch(r["sha"]))}
+
+
+def repo_out_entries(value, agent):
+    """([{repo, branch, sha, pushed}], dropped) of the "repos" of a helper's send of a task's files (section 3.5): repo
+    owner/name (lowercase, REPO_NAME) that `agent` holds, branch by section 3.1, sha 40 lowercase hex, pushed a bool;
+    one entry for each repository, and at most REPO_OUT_MAX. An entry that does not pass is dropped and counted, and
+    never refuses the send: its files count more than a branch name."""
+    if value is None:
+        return [], 0
+    if not isinstance(value, list):
+        return [], 1
+    held = {str(r).lower() for r in (agents().get(agent, {}).get("repos") or {})}
+    out, seen, dropped = [], set(), 0
+    for e in value:
+        repo = e.get("repo").lower() if isinstance(e, dict) and isinstance(e.get("repo"), str) else None
+        if repo is None or not REPO_REF_NAME.fullmatch(repo) or repo not in held or repo in seen or \
+                not repo_ref_branch_ok(e.get("branch")) or not isinstance(e.get("sha"), str) or \
+                not REPO_REF_SHA.fullmatch(e["sha"]) or not isinstance(e.get("pushed"), bool) or \
+                len(out) >= REPO_OUT_MAX:
+            dropped += 1
+            continue
+        seen.add(repo)
+        out.append({"repo": repo, "branch": e["branch"], "sha": e["sha"], "pushed": e["pushed"]})
+    return out, dropped
+
+
+def task_out_rows(tid, repos):
+    """Write task tid's delivered branches (direction 'out', section 3.5) from repo_out_entries' list, inside the
+    caller's transaction(): one row for each repository, replaced by a later delivery of it. An empty list deletes
+    nothing."""
+    in_transaction("task_out_rows")
+    t0 = now()
+    for r in repos or ():
+        DB.execute("INSERT INTO task_repo_refs(task,repo,direction,branch,sha,pushed,updated_at) "
+                   "VALUES(?,?,'out',?,?,?,?) ON CONFLICT(task,repo,direction) DO UPDATE SET branch=excluded.branch, "
+                   "sha=excluded.sha, pushed=excluded.pushed, updated_at=excluded.updated_at",
+                   (tid, r["repo"], r["branch"], r["sha"], 1 if r["pushed"] else 0, t0))
+
+
 def create_task_repo_refs(agent, a, f):
     """([refs], note) of the task that t_create_task admits for f["owner"] (section 3.1, item 4.2): the repo_ref of
     the exact message that a["ask"] names, read before any walk of ask_message or task_ask, wins over the parent's

@@ -674,6 +674,13 @@ class HelperSide(unittest.TestCase):
         helper.started, helper.say = (lambda: windows), said.append
         return helper, said
 
+    def on_time(self):
+        """The helper's timed renewal of minted tokens (fleet.MINT_RENEW_ON_TIME) on for this test, which tests it: it
+        is off until the tool proxy opens a new MCP session when its token changes."""
+        on = patch.object(fleet, "MINT_RENEW_ON_TIME", True)
+        on.start()
+        self.addCleanup(on.stop)
+
     def stand_in(self, *answers):
         """A stand-in hub that gives these answers in turn: (code, body), an exception that it raises, or a function
         that gives (code, body). Each call goes into self.asked."""
@@ -1334,7 +1341,8 @@ class HelperSide(unittest.TestCase):
                         # and before a token ends, the helper's own time brings the next one, with no 401 at all
                         due = json.loads(path.read_text())["asks"]
                         self.assertAlmostEqual(due, time.time() + 7200 - fleet.MINT_RENEW_BEFORE, delta=30)
-                        with patch.object(fleet.time, "time", lambda: due + 1):
+                        with patch.object(fleet.time, "time", lambda: due + 1), \
+                                patch.object(fleet, "MINT_RENEW_ON_TIME", True):
                             self.assertEqual(helper.renew_mints(), 1)
                             self.assertEqual(helper.renew_mints(), 0)       # the next one is two hours later
                         third = json.loads(path.read_text())["token"]
@@ -1358,6 +1366,7 @@ class HelperSide(unittest.TestCase):
         file while its window lives, past a minute, and removes it at once when the window ended; a new start in the
         window removes the files of the one before."""
         catalog, hub, vault, reports = self.minting("https://crm.example/mcp")
+        self.on_time()
         windows = {"T-3": "claude"}
         helper, said = self.renewing(windows)
         with patch.object(fleet, "team_catalog", lambda: catalog), patch.object(fleet, "http", hub), \
@@ -1412,6 +1421,7 @@ class HelperSide(unittest.TestCase):
         file and token over the new one, so that each later renewal asked for attempt 1, got 409, and the session saw
         HTTP 401 again."""
         catalog, hub, vault, reports = self.minting("https://crm.example/mcp")
+        self.on_time()
         helper, said = self.renewing({"T-3": "claude"})
         real = fleet.mint_one
         with patch.object(fleet, "team_catalog", lambda: catalog), patch.object(fleet, "http", hub), \
@@ -1502,6 +1512,7 @@ class HelperSide(unittest.TestCase):
         mint that task's token into this window's file. A file whose task is not its window gets no mint, and stays
         as it is; the file of the other window is renewed as before."""
         catalog, hub, vault, reports = self.minting("https://crm.example/mcp")
+        self.on_time()
         helper, said = self.renewing({"T-3": "claude", "T-4": "claude"})
         with patch.object(fleet, "team_catalog", lambda: catalog), patch.object(fleet, "http", hub), \
                 patch.object(fleet, "do_request", vault):
@@ -1521,6 +1532,35 @@ class HelperSide(unittest.TestCase):
         self.assertEqual(asked, ["T-4"])                                # for T-4's own file only
         self.assertEqual(json.loads(mine.read_text()), forged)          # T-3's file as it was
         self.assertEqual(json.loads(theirs.read_text())["token"], "tok_sample_for_T-4.abcdefgh")
+
+    def test_while_the_timed_renewal_is_off_only_a_session_s_ask_brings_a_new_token(self):
+        """T-12616: the CRM binds an MCP session to the token that opened it and refuses each call of that session
+        with another token (HTTP 403), and the tool proxy keeps its session. So the helper mints again on its own
+        time no more (fleet.MINT_RENEW_ON_TIME off), as before release 2026.11.1059: a token whose time has come stays
+        as it is, and a session that got HTTP 401 and asked (ipc_renew_mint) still gets a new one at once, and
+        only once."""
+        catalog, hub, vault, reports = self.minting("https://crm.example/mcp")
+        helper, said = self.renewing({"T-3": "claude"})
+        generation = "0123456789ab"
+        helper.window_attempt = lambda ref: f"{generation}:1"
+        helper.keep_mints_running = unittest.mock.Mock()
+        with patch.object(fleet, "team_catalog", lambda: catalog), patch.object(fleet, "http", hub), \
+                patch.object(fleet, "do_request", vault):
+            first = fleet.mint_tokens("dev", "T-3", 1, {"FLEET_TOOLS": "sample"}, window="T-3")["sample"]
+            path = Path(fleet.mint_path("dev", "T-3", "sample"))
+            due = json.loads(path.read_text())["asks"]
+            for clock in (due + 1, due + 7200, due + 86400):        # its time came, and long after
+                with patch.object(fleet.time, "time", lambda: clock):
+                    self.assertEqual(helper.renew_mints(), 0)
+            self.assertEqual(json.loads(path.read_text())["token"], first)
+            ask = {"op": "renew_mint", "task": "T-3", "generation": generation, "attempt": "1",
+                   "token": fleet.ipc_token("dev", generation, "T-3", 1), "file": path.name}
+            self.assertEqual(helper.ipc_renew_mint(ask), {"ok": True})
+            with patch.object(fleet.time, "time", lambda: due + 86400):
+                self.assertEqual(helper.renew_mints(), 1)
+                self.assertEqual(helper.renew_mints(), 0)           # one ask, one mint
+            self.assertNotEqual(json.loads(path.read_text())["token"], first)
+        self.assertEqual(helper.mint_asked, {})
 
     def test_an_end_in_milliseconds_is_read_as_one(self):
         """Some services give "expires_at" in milliseconds since the epoch. Read as seconds it is tens of thousands of
@@ -1543,6 +1583,7 @@ class HelperSide(unittest.TestCase):
         and a mask made after a restart of the helper reads the window's token files (window_mints). The mask of
         another session, which never held the old token, takes nothing."""
         catalog, hub, vault, reports = self.minting("https://crm.example/mcp")
+        self.on_time()
         helper, said = self.renewing({"T-3": "claude", "T-4": "claude"})
         label = "[FLEET_MCP_SAMPLE removed]"
         with patch.object(fleet, "team_catalog", lambda: catalog), patch.object(fleet, "http", hub), \
