@@ -476,8 +476,8 @@ class Schema(OlderCase):
         for _ in range(3 * self.BLOCK):
             self.task()
         marks, made = self.marks(), self.triggers()
-        # tasks, the five tables, a steer's files, a steer's event, the logins
-        self.assertEqual(len(made), 3 + 4 * len(hub.OLDER_TABLES) + 4 + 3 + 3)
+        # tasks, the five tables, a task's repo_refs, a steer's files, a steer's event, the logins
+        self.assertEqual(len(made), 3 + 4 * len(hub.OLDER_TABLES) + 4 + 4 + 3 + 3)
         ran = []
         hub.DB.set_trace_callback(ran.append)
         try:
@@ -526,7 +526,7 @@ class Schema(OlderCase):
         self.assertEqual(hub.migrate(), [])
         marked, _ = self.marks()
         self.assertTrue(all(marked[b] != marks[b] for b in marks))
-        self.assertEqual(len(self.triggers()), 3 + 4 * len(hub.OLDER_TABLES) + 4 + 3 + 3)
+        self.assertEqual(len(self.triggers()), 3 + 4 * len(hub.OLDER_TABLES) + 4 + 4 + 3 + 3)
 
     def test_a_release_that_changes_how_a_block_looks_counts_every_block_once(self):
         """Owner API 1.258: a block that a reader kept stays with it until its mark moves, also on its disk. A release

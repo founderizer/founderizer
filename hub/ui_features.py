@@ -112,6 +112,8 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "door_setup",        # the owner, 6 November 2026 (DevOps D24): the app keeps the door, no hand step
                "agent_remove",      # the owner, 7 November 2026: "an option to Delete an agent (after confirmation)"
                "repo_picker",       # the owner, 9 November 2026: "ok yes" to the list that gives an agent repositories
+               "repo_handoff",      # Local Work Bridge (api/changes/local_work_bridge.md): POST /ui/messages and POST
+                                    # /ui/tasks/<id>/steer take repo_ref, tasks carry repo_refs, GET /ui/repo-work
                "need_talk",         # the owner, 9 November 2026: short Needs-you cards, Details, ticked options
                "knowledge_fts",     # Wave 5C: SQLite FTS5 multilingual (unicode61 remove_diacritics 2) knowledge search
                "frontdesk_gmail",   # Wave 5B: Shell-off thread-scoped Gmail tools + inbound email triggers enabled

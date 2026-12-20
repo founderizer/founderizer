@@ -2666,9 +2666,10 @@ def phone_ended(query):
 # guidance box takes a file, and an ended task has no such box. A release of the hub that changes what scrub masks
 # moves no count either.
 #
-# A later change that drops a column of tasks, notes, prompts, holds, outcomes, steers, attachments or secrets drops
-# the triggers first (older_unwatch, every trigger of the marks): SQLite refuses to drop a column that a trigger names
-# ("error in trigger task_block_... after drop column"), and older_schema makes the triggers again at the same start.
+# A later change that drops a column of tasks, notes, prompts, holds, outcomes, steers, attachments, task_repo_refs or
+# secrets drops the triggers first (older_unwatch, every trigger of the marks): SQLite refuses to drop a column that a
+# trigger names ("error in trigger task_block_... after drop column"), and older_schema makes the triggers again at the
+# same start.
 STATE_KEEP = 100                # the newest task ids whose ended tasks a window read of the state holds, at the least
 TASK_BLOCK = 100                # the task ids of one block of the older tasks
 # (the table, its key in the state and in a block, its read): `t` is the table, so that one WHERE serves all five
@@ -2728,6 +2729,19 @@ def older_triggers():
         made[f"task_block_{table}_moved"] = f"AFTER UPDATE OF task ON {table} WHEN OLD.task IS NOT NEW.task AND {old} " \
                                             f"BEGIN {block_counts('OLD.task')} END"
         made[f"task_block_{table}_delete"] = f"AFTER DELETE ON {table} WHEN {old} BEGIN {block_counts('OLD.task')} END"
+    # Local Work Bridge: the repo_refs of a block's task (tasks_repo_refs), whose rows have no id and give no
+    # updated_at, so a write again of the same branch and commit counts nothing
+    new, old = row_of_no_open_task("NEW"), row_of_no_open_task("OLD")
+    refs_differ = "(" + " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in (r["name"] for r in q(
+        "PRAGMA table_info(task_repo_refs)")) if c != "updated_at") + ")"
+    made["task_block_repo_refs_insert"] = f"AFTER INSERT ON task_repo_refs WHEN {new} " \
+                                          f"BEGIN {block_counts('NEW.task')} END"
+    made["task_block_repo_refs_update"] = f"AFTER UPDATE ON task_repo_refs WHEN {new} AND {refs_differ} " \
+                                          f"BEGIN {block_counts('NEW.task')} END"
+    made["task_block_repo_refs_moved"] = f"AFTER UPDATE OF task ON task_repo_refs WHEN OLD.task IS NOT NEW.task AND " \
+                                         f"{old} BEGIN {block_counts('OLD.task')} END"
+    made["task_block_repo_refs_delete"] = f"AFTER DELETE ON task_repo_refs WHEN {old} " \
+                                          f"BEGIN {block_counts('OLD.task')} END"
     # A steer's files are part of its row in a block (steer_view, attachment_view): the keep of a file, and the sweep
     # that removes it, change that row with no write to `steers`. And a steer's read time is its event's
     # (events.read_at), and a steer is in an answer only while its event is there (the read joins the two): an agent
@@ -2948,11 +2962,14 @@ def older_read(query):
         files = q(f"SELECT * FROM attachments WHERE message IN ({','.join('?' * len(steered))}) ORDER BY id",
                   tuple(steered)) if steered else []
         above = tasks_above(rows)
+        repo_refs = tasks_repo_refs([r["id"] for r in rows])        # Local Work Bridge, as GET /ui/state gives them
     tasks = [dict(r, title=owner_task_title(r)) for r in rows]      # W1 4: a run's card name
     by_id = {t["id"]: t for t in tasks}
     for task in tasks:              # as GET /ui/state says it (owner API 1.231), by the same walk
         task["from_conversation"] = conversation_opened(task["id"], lambda i: by_id.get(i) or above.get(i))
         task["limit"] = None        # owner API 1.330: a block holds no open task, so none waits for a usage limit
+        if task["id"] in repo_refs:
+            task["repo_refs"] = repo_refs[task["id"]]
     attached = {}
     for r in files:
         attached.setdefault(r["message"], []).append(attachment_view(r))

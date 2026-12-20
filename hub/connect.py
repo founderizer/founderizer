@@ -328,6 +328,9 @@ def cursor_triggers():
                     ident("goals", "goal_id"), ident("responsibilities", "responsibility"),
                     ("asks", "'owner_asks'", " WHERE @.ask IS NOT NULL")],
           name="task_heads", when={"update": moved("tasks", TASK_PULSE)})
+    # Local Work Bridge: a task's repo_refs (tasks_repo_refs), which give no updated_at, so a write again of the same
+    # branch and commit journals nothing
+    watch("task_repo_refs", [ident("tasks", "task")], when={"update": moved("task_repo_refs", ("updated_at",))})
     # A duty shows the id and the state of each task of its cases, open or joined (duty_case_view).
     duty_of = ("(SELECT responsibility FROM duty_cases WHERE id={case} UNION "
                "SELECT responsibility FROM duty_joins WHERE duty_case={case})")
@@ -678,6 +681,9 @@ def cursor_task(row, mobile, limits=None):
             task["since"] = since[tid]
         task["from_conversation"] = conversation_opened(tid, lambda i: row if i == tid else read_row(
             "SELECT parent,source_conversation FROM tasks WHERE id=?", (i,)))
+        refs = tasks_repo_refs([tid], read_rows).get(tid)    # Local Work Bridge: as the whole state gives them
+        if refs:
+            task["repo_refs"] = refs
     turn = task_turns(tid).get(tid)
     if turn:
         task["works"] = turn["works"]
@@ -3075,6 +3081,8 @@ MANAGER_OPS = {
         "fleet_read page=conversations", "fleet_read page=events", "fleet_read page=notes", "fleet_read page=lessons",
         "fleet_read page=chat_link", "fleet_read page=agent_messages", "fleet_read page=artifacts",
         "fleet_read page=knowledge", "fleet_read page=people", "fleet_read page=profile_orders",
+        # one repository's work (T-12635): the titles and results of tasks, as the page tasks
+        "fleet_read page=repo_work",
         # each machine's whole reading (GET /ui/machines), and each server with its job (GET /ui/servers, whose
         # servers[].job.prompt is the live Codex sign-in link and code while an install or a prepare waits for it): the
         # manager never gets those (the Door area's verifier and its reader, 28 November 2026). Its own see_capacity
@@ -3317,6 +3325,8 @@ def task_steer_read(task_id, data):
             "text": goal_text(data.get("text"), "text", 4000)}
     if files:           # a steer with no file has the body of before, so its receipt replays as before
         body["attachments"] = files
+    if data.get("repo_ref") is not None:        # owner API 1.437 (repo_handoff), as files: checked by the act
+        body["repo_ref"] = data["repo_ref"]
     return body
 
 
@@ -3357,7 +3367,17 @@ def task_steer_act(task_id, body, client, via=None, connection=None, session=Non
     files = owner_upload_rows(body.get("attachments", []), client, device)
     text, t0 = body["text"], now()
     # Local Work Bridge (section 3.1, R3-S9): a steer's handed-off branch is its Handoff (data) line alone, which the
-    # read of its event gives (message_handoffs): no steers column and no task_repo_refs row. No route sends one yet
+    # read of its event gives (message_handoffs): no steers column and no task_repo_refs row. Owner API 1.437: the
+    # route refuses a ref that the task's agent does not hold itself, or that a narrowed person's list does not reach
+    if body.get("repo_ref") is not None:
+        try:
+            checked = repo_ref_validate(body["repo_ref"], t["owner"], own=True)
+        except ToolError as e:
+            raise Refusal(400, f"repo_ref: {e}")
+        scope = task_scope(t)
+        if scope is not None and checked["repo"] not in {
+                r.lower() for r in scope_effective(t["owner"], scope["grants"])["repos"]}:
+            raise Refusal(400, f"repo_ref: the person whose words drive this task does not reach {checked['repo']}.")
     handed = held_repo_ref(body.get("repo_ref"), t["owner"])
     # The two messages, the steer and the link of its files in one write: a session is never told of a file that no
     # steer links (read_attachment), and no steer stands without its messages. emit's rows, as event_rows writes them.
@@ -3492,10 +3512,10 @@ JOB_NOTE = ("[hub] The release job on the owner's Mac sent this message. The own
 # one) becomes a plain ' or /: the coordinator's validator's R1 of 24 November 2026.
 JOB_QUOTE_MARKS = '"\u201c\u201d\u201e\u201f\u2033\u00ab\u00bb\u2039\u203a\uff02\u301d\u301e\u301f'
 JOB_QUOTES = str.maketrans(dict.fromkeys(JOB_QUOTE_MARKS, "'") | {"\\": "/"})
-JOB_ONLY = ("attachments", "about", "mentions", "skills", "replaces_request_id", "choice", "choices", "ran",
+JOB_ONLY = ("attachments", "about", "mentions", "skills", "replaces_request_id", "repo_ref", "choice", "choices", "ran",
             "statement", "signature", "steps")      # each other part of a message, and each part of an answer
 JOB_ONLY_WORDS = ("a message of the release job is its text alone: it carries no attachments, about, mentions, skills, "
-                  "replaces_request_id or part of an answer")
+                  "replaces_request_id, repo_ref or part of an answer")
 JOB_RECIPIENT_WORDS = "a message of the release job goes to the fleet's manager only: send it with no recipient"
 
 
@@ -3765,6 +3785,14 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
             return (400, {"error": "replaces_request_id must be a UUID"})
     if need_id is not None and (replaces is not None or "recipient" in data):
         return (400, {"error": "owner answers use the request's own recipient and cannot correct another message"})
+    repo_ref = data.get("repo_ref")     # owner API 1.437 (repo_handoff): a branch handed to the recipient
+    if repo_ref is not None:
+        if need_id is not None:
+            return (400, {"error": "repo_ref: an answer to a Needs-you item carries no handoff"})
+        try:
+            repo_ref = repo_ref_validate(repo_ref, recipient)
+        except ToolError as e:
+            return (400, {"error": f"repo_ref: {e}"})
     # the lane "Give on a card": a press of Give makes the item's grant and writes its answer in one turn of the hub's
     # writes, under LOCK from its first read to its answer (kit_lock, as the manager's grant_access runs), so that no
     # other write of team.json comes between the grant's read and its commit, and no other answer of the item between
@@ -4093,7 +4121,7 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
                 # edit_in_place: an edit of a message that nothing has read is that message with other words, and
                 # not a correction under it. The question is asked here, inside the write, so a read_messages of
                 # the same moment wins and this edit falls back to a correction.
-                edited = previous is not None and not files and message_unread(previous)
+                edited = previous is not None and not files and repo_ref is None and message_unread(previous)
                 if edited:
                     skills = owner_message_replace(previous, value, request_id, created, via, mentions=mentions,
                                                    unsure=unsure, hand=hand, session=session, use=use, voice=voice)
@@ -4109,7 +4137,8 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
                                                   else (team_answer_note(need, choice, stepped) or given or
                                                         need_words_note(need, choice, ticked, value, hand, step_pressed)
                                                         or "") + need_proposal_answer_note(need),
-                                                  pictured=need_picture_note(need, choice, ticked), voice=voice)
+                                                  pictured=need_picture_note(need, choice, ticked), voice=voice,
+                                                  repo_ref=repo_ref)
                     if isinstance(pressed, dict):       # owner API 1.214: kept for the plan's steps after this transaction
                         team_plan_pressed_rows(need, pressed, created)
                     elif need is not None and choice is not None and team_card(need) and \

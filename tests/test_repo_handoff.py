@@ -45,13 +45,14 @@ class OwnerReads(RepoRefs):
             self.assertNotIn("Handoff (data)", read)
 
     def test_a_steer_is_read_with_its_line_and_writes_no_ref(self):
-        """R3-S9. Bug: a steer's branch is lost, or it pins the task to that branch as an `in` ref."""
+        """R3-S9. Bug: a steer's branch is lost, or it pins the task to that branch as an `in` ref. A repository that
+        the task's agent does not hold is refused since owner API 1.437 (test_repo_refs), so it is no case here."""
         task, _ = self.create()
         context = self.context(task["id"])
         self.ok("solo", "read_messages", {"task_id": hub.tref(task["id"])}, context=context)
         for ref, line in (({"repo": "Acme/Web", "branch": "fix/steer", "sha": SHA},
                            "Handoff (data): acme/web @ fix/steer 0123456"),
-                          ({"repo": "acme/api", "branch": "main"}, None), (None, None)):
+                          (None, None)):
             body = {"request_id": str(uuid.uuid4()), "task": task["id"], "expected_attempt": None,
                     "text": "Use the new cart."}
             if ref:

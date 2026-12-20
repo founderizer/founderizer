@@ -686,6 +686,8 @@ class FromNothing(WithServer):
                 args["path"] = "knowledge/owner/none.md"
             if page in ("agent_messages", "kpis"):
                 args["agent"] = "manager"
+            if page == "repo_work":
+                args["repo"] = "acme/none"      # a repository that nobody holds: empty lists, and no refusal
             try:
                 reached[page] = client.call("fleet_read", **args)
             except Refused as e:
@@ -10356,7 +10358,8 @@ class Table(unittest.TestCase):
         for field, feature in owner_mcp.FIELD_FEATURES.items():
             self.assertIn(feature, hub.UI_FEATURES, field)
         self.assertEqual({name: t["field_features"] for name, t in table.items() if "field_features" in t},
-                         {"add_agent": {"spelling": "agent_spelling"}, "rename_agent": {"spelling": "agent_spelling"}})
+                         {"add_agent": {"spelling": "agent_spelling"}, "rename_agent": {"spelling": "agent_spelling"},
+                          "send_message": {"repo_ref": "repo_handoff"}, "steer_task": {"repo_ref": "repo_handoff"}})
 
     def test_the_reads_of_the_programs_call_are_the_marked_reads_that_it_has(self):
         """`founderizer-cli call` takes each tool of the table that is marked as a read and that the program has (not
@@ -10680,6 +10683,43 @@ class Table(unittest.TestCase):
             self.assertEqual(add(args), {"ok": True})
         owner_mcp.GENERATION.update(db=None, features=None)
         self.assertEqual([m for m, _ in sent], ["GET", "GET", "GET", "POST"])
+
+    def test_a_branch_handoff_goes_only_to_a_hub_that_takes_it(self):
+        """repo_ref of send_message (an adapter's own tool) and of steer_task (a table tool), owner feature
+        repo_handoff: a hub from before it would drop the field and run the work on the default branch, so each tool
+        refuses it first and sends nothing, and sends it once the hub lists the feature. Without repo_ref neither tool
+        reads the features. Bugs: the message goes with no handoff; or the check reads the hub on every call."""
+        sent, features = [], [[], []]
+
+        def call(method, path, body=None, **_kw):
+            sent.append((method, path, body))
+            if path == owner_mcp.STATE_HEAD:
+                return owner_mcp.Answer(200, {"db": "g1", "ui_features": features.pop(0)}, b"", {})
+            return owner_mcp.Answer(200, {"ok": True}, b"", {})
+        runs = {t["name"]: t["run"] for t in owner_mcp.tools()}
+        ref = {"repo": "acme/web", "branch": "feat/x"}
+        calls = (("send_message", {"text": "go", "repo_ref": ref}), ("steer_task", {"task": 7, "text": "go",
+                                                                                    "repo_ref": ref}))
+        for name, args in calls:
+            with self.subTest(name):
+                sent.clear()
+                features[:] = [[], []]
+                owner_mcp.GENERATION.update(db=None, features=None)
+                with patch.object(owner_mcp, "call", call), \
+                        patch.object(owner_mcp, "HOME", pathlib.Path(tempfile.mkdtemp(prefix="fleet-field-"))) as home:
+                    self.addCleanup(shutil.rmtree, str(home), True)
+                    with self.assertRaises(owner_mcp.Refused) as caught:
+                        runs[name](args)
+                    self.assertIn("This hub takes no branch handoff yet", str(caught.exception))
+                    self.assertEqual([m for m, _, _ in sent], ["GET", "GET"])     # read again once, and no command
+                    features[:] = [["repo_handoff"]]                              # the hub took the release
+                    self.assertEqual(runs[name](args), {"ok": True})
+                    self.assertEqual([b for m, _, b in sent if m == "POST"][-1]["repo_ref"], ref)
+                    sent.clear()
+                    owner_mcp.GENERATION.update(db="g1", features=[])
+                    runs[name]({k: v for k, v in args.items() if k != "repo_ref"})
+                    self.assertEqual([m for m, _, _ in sent], ["POST"])           # no field, no read of features
+                owner_mcp.GENERATION.update(db=None, features=None)
 
     def test_a_folder_that_cannot_lock_sends_the_command_with_no_lock(self):
         scratch = pathlib.Path(tempfile.mkdtemp(prefix="fleet-nolock-"))

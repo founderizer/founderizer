@@ -84,7 +84,8 @@ class Juno(Servers):
             if any(p in route for p in ("{id}", "{name}", "{request_id}", "{stop_uid}")) or page == "knowledge":
                 continue                    # a page about one task, goal, rule, command, stop or account, or one file
             path = route.replace("{agent}", NAME) + "?db=test-generation" + \
-                ("&agent=" + NAME if page == "agent_messages" else "")
+                ("&agent=" + NAME if page == "agent_messages" else "") + \
+                ("&repo=acme/none" if page == "repo_work" else "")
             status, answer = self.request(path, source=OWNER)
             self.assertEqual(status, 200, (page, answer))
             read.append(page)

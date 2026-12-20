@@ -735,6 +735,13 @@ class UiRoutes:
             return
         return self.json(*older_read(query))
 
+    def ui_repo_work(self, query):
+        """GET /ui/repo-work: the tasks of one repository's handed-off and delivered branches (repo_work_read; Local
+        Work Bridge, api/changes/local_work_bridge.md). The owner's computer and an enrolled device, that path only."""
+        if not self.ui_allowed():
+            return
+        return self.json(*repo_work_read(query))
+
     def ui_older(self, query):
         """GET /ui/older: the blocks of the Needs-you items, the reports or the messages that a window read of the state
         leaves out, or one of them (rows_read; owner API 1.258)."""
@@ -997,6 +1004,8 @@ class UiRoutes:
             task_holds = (agents_read.held, agents_read.usage) if agents_read is not None else \
                 (limit_reads(q)[0], NOT_READ)
             turns = task_turns()
+            # Local Work Bridge (section 3.5.3, R3-S5): each task's handed-off and delivered branches, of this moment
+            repo_refs = tasks_repo_refs(None if not window else [r["id"] for r in plain_rows["tasks"]])
             # a window holds a task without the tasks that it is a part of: from_conversation walks through these
             above = tasks_above(plain_rows["tasks"]) if window else {}
             if window:
@@ -1022,6 +1031,8 @@ class UiRoutes:
                 task["works"] = turns[task["id"]]["works"]      # what its running turn does
                 if turns[task["id"]]["doing"]:
                     task["doing"] = turns[task["id"]]["doing"]
+            if task["id"] in repo_refs:         # only a task with a row: a task with none reads as before
+                task["repo_refs"] = repo_refs[task["id"]]
         # Owner API 1.231 (feature steer_files): whether a person's conversation opened the task or a task that it is
         # a part of, by contact_session's own walk. That session can open the file of a steer of its task
         # (owner_file_refused), so the person can get what the file says: the owner's app offers no file there. Every

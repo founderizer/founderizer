@@ -5,6 +5,7 @@ writes for start_task and create_task: the exact message's ref wins over the par
 test_ui_api."""
 import json
 import unittest
+import unittest.mock
 
 import hub
 from test_ui_api import OwnerAPI
@@ -171,6 +172,84 @@ class RepoRefs(OwnerAPI):
         self.ok("solo", "start_task", {"title": "Check the api", "done_when": "Done.",
                                        "in_reply_to": other["request_id"]}, context=CHAT)
         self.assertEqual(self.refs(hub.q1("SELECT id FROM tasks ORDER BY id DESC LIMIT 1")["id"]), {})
+
+    def test_the_note_names_the_repository_or_says_that_the_ref_cannot_be_read(self):
+        """Item 7. Bug: a kept value that is no ref at all is told as a repository that the agent does not hold."""
+        unheld = self.says(ref={"repo": "acme/api", "branch": "fix/cart"})
+        _, said = self.create(owner="solo", ask=f"M-{unheld['event_id']}", asked="Fix the checkout page")
+        self.assertIn(" Note: the owner's message hands over a branch of acme/api, which solo does not hold, so this "
+                      "task carries no handoff.", said)
+        bad = self.says(text="And the logos.", ref={"repo": "a/b", "branch": "x..y"})
+        _, said = self.create(owner="solo", ask=f"M-{bad['event_id']}", asked="The logos")
+        self.assertIn(" Note: the owner's message carries a branch handoff that the hub cannot read (repo_ref's "
+                      "branch is a branch name", said)
+        self.assertIn("), so this task carries no handoff.", said)
+        self.assertNotIn("does not hold", said)
+        self.assertEqual(hub.repo_ref_problem(json.dumps({"repo": "acme/web", "branch": "main"}), "solo"), None)
+        self.assertEqual(hub.repo_ref_problem("{not json", "solo"), "repo_ref is not JSON")
+
+    # ---- repo_ref on the owner's message and steer (item 3)
+    def test_a_message_keeps_a_checked_ref_and_refuses_a_bad_one_with_nothing_written(self):
+        body = self.command(recipient="solo", text="Fix the cart.",
+                            repo_ref={"repo": "Acme/Web", "branch": "fix/cart", "sha": SHA})
+        code, receipt = self.request("/ui/messages", body)
+        self.assertEqual(code, 200, receipt)
+        kept = hub.q1("SELECT repo_ref FROM ui_requests WHERE request_id=?", (body["request_id"],))["repo_ref"]
+        self.assertEqual(json.loads(kept), {"repo": "acme/web", "branch": "fix/cart", "sha": SHA})
+        # a replay with another ref gets the stored answer and writes no second ref, as a replay with another
+        # `about` does
+        again = dict(body, repo_ref={"repo": "acme/web", "branch": "other"})
+        code, replay = self.request("/ui/messages", again)
+        self.assertEqual((code, replay.get("replayed")), (200, True), replay)
+        self.assertEqual(hub.q1("SELECT repo_ref FROM ui_requests WHERE request_id=?",
+                                (body["request_id"],))["repo_ref"], kept)
+        for recipient, value, reason in (
+                ("solo", {"repo": "acme", "branch": "main"}, "repo_ref's repo is a GitHub repository as owner/name."),
+                ("solo", {"repo": "acme/web", "branch": "a..b"}, "repo_ref's branch is a branch name"),
+                ("solo", {"repo": "acme/web", "branch": "main", "sha": "abc"}, "repo_ref's sha is a whole commit id"),
+                ("solo", {"repo": "acme/api", "branch": "main"}, "solo does not hold acme/api."),
+                ("manager", {"repo": "acme/none", "branch": "main"}, "No active agent of the team holds acme/none."),
+                ("solo", "acme/web@main", "repo_ref is {repo, branch, sha}")):
+            before = hub.q1("SELECT COUNT(*) AS n FROM ui_requests")["n"]
+            code, answer = self.request("/ui/messages", self.command(recipient=recipient, repo_ref=value))
+            self.assertEqual(code, 400, answer)
+            self.assertTrue(answer["error"].startswith("repo_ref: " + reason), answer)
+            self.assertEqual(hub.q1("SELECT COUNT(*) AS n FROM ui_requests")["n"], before)
+        # the manager takes a repository of any active agent of the team; null is no ref
+        code, receipt = self.request("/ui/messages", self.command(repo_ref={"repo": "acme/ops", "branch": "main"}))
+        self.assertEqual(code, 200, receipt)
+        body = self.command(recipient="solo", repo_ref=None)
+        self.assertEqual(self.request("/ui/messages", body)[0], 200)
+        self.assertIsNone(hub.q1("SELECT repo_ref FROM ui_requests WHERE request_id=?",
+                                 (body["request_id"],))["repo_ref"])
+
+    def test_a_steer_keeps_its_checked_ref_in_its_event_alone(self):
+        task, _ = self.create(owner="solo")
+        hub.q("UPDATE tasks SET state='working', attempt=1 WHERE id=?", (task["id"],))
+        body = self.command(text="Use the branch fix/a.", repo_ref={"repo": "acme/web", "branch": "fix/a"})
+        code, answer = self.request(f"/ui/tasks/{task['id']}/steer", body)
+        self.assertEqual(code, 200, answer)
+        event = hub.q1("SELECT e.extra FROM steers s JOIN events e ON e.id=s.event_id WHERE s.request_id=?",
+                       (body["request_id"],))
+        self.assertEqual(json.loads(event["extra"])["repo_ref"], {"repo": "acme/web", "branch": "fix/a", "sha": None})
+        self.assertEqual(self.refs(task["id"]), {})             # never a task_repo_refs row
+        steers = hub.q1("SELECT COUNT(*) AS n FROM steers")["n"]
+        code, answer = self.request(f"/ui/tasks/{task['id']}/steer",
+                                    self.command(text="And api.", repo_ref={"repo": "acme/api", "branch": "main"}))
+        self.assertEqual((code, answer.get("error")), (400, "repo_ref: solo does not hold acme/api."), answer)
+        self.assertEqual(hub.q1("SELECT COUNT(*) AS n FROM steers")["n"], steers)
+
+    def test_a_steer_of_a_task_that_a_narrowed_person_drives_takes_only_that_person_s_repositories(self):
+        """Proposal 8.5. Bug: the owner's steer hands a task that a person's words drive a branch of a repository
+        that the person's list leaves out."""
+        task, _ = self.create(owner="solo")
+        hub.q("UPDATE tasks SET state='working', attempt=1 WHERE id=?", (task["id"],))
+        with unittest.mock.patch.object(hub, "task_scope", lambda t: {"person": 1, "grants": {}}):
+            code, answer = self.request(f"/ui/tasks/{task['id']}/steer",
+                                        self.command(text="Use fix/a.", repo_ref={"repo": "acme/web",
+                                                                                   "branch": "fix/a"}))
+        self.assertEqual(code, 400, answer)
+        self.assertEqual(answer["error"], "repo_ref: the person whose words drive this task does not reach acme/web.")
 
     def test_create_task_gets_no_new_field(self):
         """Section 3.1, item 4.2: create_task's schema has no repo_ref field; the ref comes from the message."""

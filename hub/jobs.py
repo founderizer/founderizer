@@ -396,6 +396,106 @@ def held_repo_ref(value, agent, own=True):
         return None
 
 
+def repo_ref_problem(value, agent, own=True):
+    """None for a kept ref that passes for `agent` now (as held_repo_ref), or the reason why not: the words of
+    repo_ref_validate's ToolError, or "repo_ref is not JSON". No check of its own."""
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else value
+    except ValueError:
+        return "repo_ref is not JSON"
+    try:
+        repo_ref_validate(parsed, agent, own)
+    except ToolError as e:
+        return str(e)
+    return None
+
+
+def tasks_repo_refs(task_ids, read=None):
+    """{task id: [{"repo", "direction", "branch", "sha", "pushed"}]} of these tasks' rows of task_repo_refs, sorted by
+    (repo, direction); a task with no row has no key. No updated_at: a write of the same values again changes no
+    task of an owner's read (GET /ui/state, its deltas, GET /ui/tasks/older). task_ids None: every task's. read: q, or
+    the cursor's read_rows. The caller holds the read's moment."""
+    out, rows, read = {}, [], read or q
+    columns = "SELECT task, repo, direction, branch, sha, pushed FROM task_repo_refs"
+    if task_ids is None:            # every task's: one read of the table, at any number of tasks
+        rows = read(f"{columns} ORDER BY task, repo, direction")
+    else:
+        ids = sorted({int(t) for t in task_ids})
+        for chunk in (ids[i:i + 500] for i in range(0, len(ids), 500)):
+            rows += read(f"{columns} WHERE task IN ({','.join('?' * len(chunk))}) ORDER BY task, repo, direction",
+                         tuple(chunk))
+    for r in rows:
+        out.setdefault(r["task"], []).append({"repo": r["repo"], "direction": r["direction"], "branch": r["branch"],
+                                              "sha": r["sha"], "pushed": bool(r["pushed"])})
+    return out
+
+
+REPO_WORK_MOST = 50             # the entries of each list of GET /ui/repo-work
+REPO_WORK_DAYS = 30             # its delivered commits: the last 30 days
+REPO_WORK_NOTE = ("Lists tasks with a recorded branch handoff (in) or delivered commits (out) for this repository; "
+                  "running default-branch tasks with no handoff appear after delivery.")
+REPO_WORK_OTHER = "Other open tasks of agents holding this repo (may be unrelated)"
+REPO_WORK_OPEN = f"({{t}}state IS NULL OR {{t}}state NOT IN {ENDED_STATES})"     # not in TERMINAL
+
+
+def repo_work_read(query):
+    """GET /ui/repo-work?repo=<owner/name>&db=<generation> after ui_allowed (Local Work Bridge, section 3.5.3):
+    `agents`, the active agents whose grants hold the repository (repo_ref_validate's reading for the manager),
+    sorted; `open`, the tasks that have not ended with a row of task_repo_refs for it, the newest row first;
+    `delivered`, the `out` rows of ended tasks of the last REPO_WORK_DAYS days, the newest first; `other_open`, the
+    other open tasks of those agents, the newest activity first; each at most REPO_WORK_MOST. A repository that no
+    active agent holds gives empty lists, so the route tells nobody which repositories exist. No commit subject,
+    author or file name: the hub keeps none. One read in the state's moment."""
+    generation = kv_get("db_id")
+    if query.get("db") != generation:
+        return 409, refusal_words.answer("hub_changed"), None
+    repo = query.get("repo")
+    repo = repo.lower() if isinstance(repo, str) else ""
+    if not REPO_REF_NAME.fullmatch(repo):
+        return 400, {"db": generation, "error": "repo must be owner/name"}, None
+    holders = sorted(n for n in agents() if agent_active(n) and
+                     repo in {str(r).lower() for r in (agents().get(n, {}).get("repos") or {})})
+    answer = {"db": generation, "repo": repo, "agents": holders, "open": [], "delivered": [], "other_open": [],
+              "other_open_label": REPO_WORK_OTHER, "note": REPO_WORK_NOTE}
+    if not holders:
+        return 200, answer, {"Cache-Control": "no-store"}
+    since = now() - REPO_WORK_DAYS * 86400
+    with state_moment():
+        rows = q(f"SELECT r.task, r.direction, r.branch, r.sha, r.pushed, r.updated_at, t.owner, t.title, t.state, "
+                 f"t.job_name, t.trigger_id, t.source_conversation FROM task_repo_refs r JOIN tasks t ON t.id = r.task "
+                 f"WHERE r.repo = ? AND {REPO_WORK_OPEN.format(t='t.')} ORDER BY r.updated_at DESC, r.task DESC",
+                 (repo,))
+        delivered = q(f"SELECT r.task, r.branch, r.sha, r.pushed, r.updated_at, t.owner, t.title, t.state, t.job_name, "
+                      f"t.trigger_id, t.source_conversation FROM task_repo_refs r JOIN tasks t ON t.id = r.task WHERE "
+                      f"r.repo = ? AND r.direction = 'out' AND t.state IN {ENDED_STATES} AND r.updated_at >= ? "
+                      f"ORDER BY r.updated_at DESC, r.task DESC LIMIT ?", (repo, since, REPO_WORK_MOST))
+        listed = []
+        marks = ",".join("?" * len(holders))
+        others = q(f"SELECT id, owner, title, state, job_name, trigger_id, source_conversation FROM tasks WHERE "
+                   f"owner IN ({marks}) AND {REPO_WORK_OPEN.format(t='')} AND id NOT IN (SELECT task FROM "
+                   f"task_repo_refs WHERE repo = ?) ORDER BY COALESCE(last_activity, created) DESC, id DESC LIMIT ?",
+                   (*holders, repo, REPO_WORK_MOST))
+    for r in rows:
+        if r["task"] not in listed:
+            listed.append(r["task"])
+    listed = listed[:REPO_WORK_MOST]
+    head = lambda r, tid: {"task": tid, "owner": r["owner"], "title": owner_task_title(r), "state": r["state"]}  # noqa
+    by_task = {}
+    for r in rows:
+        if r["task"] in listed:
+            entry = by_task.setdefault(r["task"], dict(head(r, r["task"]), **{"in": None, "out": None}))
+            side = {"branch": r["branch"], "sha": r["sha"], "updated_at": r["updated_at"]}
+            if r["direction"] == "out":
+                side["pushed"] = bool(r["pushed"])
+            if r["direction"] in ("in", "out"):
+                entry[r["direction"]] = side
+    answer["open"] = [by_task[t] for t in listed]
+    answer["delivered"] = [dict(head(r, r["task"]), branch=r["branch"], sha=r["sha"], pushed=bool(r["pushed"]),
+                                updated_at=r["updated_at"]) for r in delivered]
+    answer["other_open"] = [head(r, r["id"]) for r in others]
+    return 200, scrub(answer), {"Cache-Control": "no-store"}
+
+
 def repo_ref_words(ref):
     """The one data line of a handed-off branch (section 3.1, item 3): `Handoff (data): <repo> @ <branch>`, and the
     first 7 characters of its sha when it has one."""
@@ -470,8 +570,9 @@ def create_task_repo_refs(agent, a, f):
     """([refs], note) of the task that t_create_task admits for f["owner"] (section 3.1, item 4.2): the repo_ref of
     the exact message that a["ask"] names, read before any walk of ask_message or task_ask, wins over the parent's
     `in` refs for its own repository only (N5); the parent's `in` refs stay for each other repository that the new
-    task's agent holds. Nothing comes from the job, the task that it follows or the goal. A message's ref for a
-    repository that the agent does not hold is left out, and the note says so."""
+    task's agent holds. Nothing comes from the job, the task that it follows or the goal. A message's ref that does
+    not pass for the agent is left out, and the note says why: the repository that it does not hold, or the reason
+    of a kept value that is no ref (repo_ref_problem)."""
     owner, refs, note = f["owner"], {}, ""
     if f.get("parent") is not None:
         for r in q("SELECT repo, branch, sha FROM task_repo_refs WHERE task=? AND direction='in' ORDER BY repo",
@@ -489,10 +590,15 @@ def create_task_repo_refs(agent, a, f):
             row = None
     if row and row["recipient"] == agent and row["repo_ref"]:
         ref = held_repo_ref(row["repo_ref"], owner)
+        problem = None if ref else repo_ref_problem(row["repo_ref"], owner) or "repo_ref is not a handoff"
+        unheld = f"{owner} does not hold "
         if ref:
             refs[ref["repo"]] = ref
-        else:
-            note = (f" Note: the owner's message hands over a branch of a repository that {owner} does not hold, so "
+        elif problem.startswith(unheld) and problem.endswith("."):      # repo_ref_validate's words, with own
+            note = (f" Note: the owner's message hands over a branch of {problem[len(unheld):-1]}, which {owner} does "
+                    f"not hold, so this task carries no handoff.")
+        else:       # a kept value that is no ref at all: the route that writes the column checked it, so it is damage
+            note = (f" Note: the owner's message carries a branch handoff that the hub cannot read ({problem}), so "
                     f"this task carries no handoff.")
     return list(refs.values()), note
 

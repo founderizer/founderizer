@@ -3076,9 +3076,10 @@ def legacy_overview():
 
 def write_message(args):
     body = {"text": args.get("text")}
-    for key in ("recipient", "attachments", "replaces_request_id"):
+    for key in ("recipient", "attachments", "replaces_request_id", "repo_ref"):
         if args.get(key) is not None:
             body[key] = args[key]
+    fields_ready(("repo_ref",), args)
     if "recipient" in body:
         body["recipient"] = message_recipient(body["recipient"])
     try:
@@ -3204,6 +3205,7 @@ def plain(key, fields, what, rid_from_args=True, timeout=TIMEOUT):
     limits = {} if timeout == TIMEOUT else {"timeout": timeout}
 
     def run(args):
+        field_ready(run, args)
         body = sent(run, fields, args)
         return wire_command(operation(key, **args), body, what, args.get("request_id") if rid_from_args else None,
                        **limits)
@@ -3265,14 +3267,21 @@ def with_base(key, fields, what, whole=()):
 FIELD_FEATURES = {k: v for t in OWNER_TABLE["tools"] for k, v in t.get("field_features", {}).items()}
 FIELD_WORDS = {"spelling": "This hub keeps no spelling of an agent's name yet: it is older than the feature "
                            "agent_spelling. Update the hub, or leave spelling out; the apps then show the name with a "
-                           "capital."}
+                           "capital.",
+               "repo_ref": "This hub takes no branch handoff yet: it is older than the feature repo_handoff. Update "
+                           "the hub, or leave repo_ref out."}
 
 
 def field_ready(run, args):
     """Refused, with that field's words, when the arguments give a field that the hub does not keep yet
     (FIELD_FEATURES). The hub's features come with the read of its generation, which each call makes once: a list
     without the name is read again once, because a hub can take a release while this server runs."""
-    wanted = [f for f in run.fields if f in FIELD_FEATURES and args.get(f) is not None]
+    fields_ready(run.fields, args)
+
+
+def fields_ready(fields, args):
+    """field_ready for the named fields: of a table tool, or of an adapter's own tool (send_message)."""
+    wanted = [f for f in fields if f in FIELD_FEATURES and args.get(f) is not None]
     if not wanted:
         return
     generation()

@@ -1232,6 +1232,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_tasks(query)
         if parts == ["ui", "tasks", "older"]:           # owner API 1.254
             return self.ui_tasks_older(query)
+        if parts == ["ui", "repo-work"]:                # Local Work Bridge (api/changes/local_work_bridge.md)
+            return self.ui_repo_work(query)
         if parts == ["ui", "older"]:                    # owner API 1.258
             return self.ui_older(query)
         if parts == ["ui", "wait"]:                     # owner feature live_changes

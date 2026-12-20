@@ -358,6 +358,7 @@ DEVICE_PATHS = (("/ui/mobile", ("GET",)), ("/ui/state", ("GET",)), ("/ui/knowled
                 ("/ui/owner/devices", ("GET",)), ("/ui/messages", ("POST",)),
                 ("/ui/tasks", ("GET", "POST")), ("/ui/wait", ("GET",)),
                 ("/ui/cloud/certs/renew", ("POST",)))      # C-M10: a phone renews its own cloud certificate
+DEVICE_ALONE = (("GET", "/ui/repo-work"),)      # Local Work Bridge: that path alone, and nothing below it
 DEVICE_PUSH = re.compile(r"/ui/owner/devices/[a-z][a-z0-9-]{1,30}/(push|recovery/held)")   # a device's own token
 #                                                       (push), and that it holds its copy of the recovery code (V12)
 # The owner's files (owner feature attachments), by their own rule: POST /ui/attachments sends one before its message,
@@ -642,6 +643,8 @@ def device_may(path, method):
     if (method, path) == ("GET", "/ui/stream"):
         return True
     if method == "POST" and DEVICE_PUSH.fullmatch(path):      # the one device write under /ui/owner/devices
+        return True
+    if (method, path) in DEVICE_ALONE:
         return True
     if (method, path) == ("POST", "/ui/attachments") or (method == "GET" and DEVICE_FILE.fullmatch(path)):
         return True                                             # a file of a chat, never its keep (DEVICE_FILE)

@@ -475,7 +475,7 @@ def owner_message_replace(previous, value, request_id, t0, device=False, mention
 def owner_message_rows(request_id, kind, need, value, client, recipient, replaces, t0, origin=None, files=(),
                        chosen=None, task=None, quiet=False, note="", device=False, connection=None, about=None,
                        pictured="", mentions=(), unsure=(), session=None, skills=(), place=NO_OWNER_PLACE,
-                       ask=None, lead="", voice=None, step_chose=None):
+                       ask=None, lead="", voice=None, step_chose=None, repo_ref=None):
     """Inside a transaction: one owner message or answer, from the app (POST /ui/messages, /ui/needs/<id>) or from a
     chat app (origin): the answer of the need, one event and one ui_requests row. The caller checked everything.
     Returns the event ID. task: the task whose session the answer of a secret request goes to (answer_secret), and
@@ -580,8 +580,8 @@ def owner_message_rows(request_id, kind, need, value, client, recipient, replace
     if takeover:        # its next owner wait holds the task, else it works again
         secret_wait_moved(task)
     DB.execute("INSERT INTO ui_requests(request_id,kind,need_id,text,event_id,created,client,recipient,"
-               "replaces_request_id,origin,connection,about,mentions,hand,session,skills,device,ask,voice) "
-               "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               "replaces_request_id,origin,connection,about,mentions,hand,session,skills,device,ask,voice,repo_ref) "
+               "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                (request_id, kind, need["id"] if need is not None else None, value, event_id, t0, client, recipient,
                 replaces, json.dumps(origin) if origin else None, connection["id"] if connection else None,
                 json.dumps(about) if about and need is None else None,
@@ -590,7 +590,8 @@ def owner_message_rows(request_id, kind, need, value, client, recipient, replace
                 # owner feature asks: a correction names the head of its chain of corrections, and is on that message's
                 # card wherever a join or a split moves it, also when he wrote it on a card (the readers of 25 November
                 # 2026: the card showed the words that he corrected, and not the new ones)
-                (correction_head(replaces) if replaces else ask) if need is None else None, voice))
+                (correction_head(replaces) if replaces else ask) if need is None else None, voice,
+                json.dumps(repo_ref) if repo_ref and need is None else None))
     for f in [f["id"] for f in files] + (skill_gives(skills) if need is None else []):
         DB.execute("UPDATE attachments SET message=? WHERE id=?", (request_id, f))
     DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)", (t0, "owner", f"UI {kind} {request_id} accepted as "
