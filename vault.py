@@ -1846,6 +1846,7 @@ SIGNIN_DOM = ("const D=Document.prototype,E=Element.prototype,F=HTMLFormElement.
               "E.checkVisibility.call(e,{checkOpacity:true,checkVisibilityCSS:true})&&"
               "(r=>{const R=DOMRectReadOnly.prototype;return read(R,'width',r)>=2&&read(R,'height',r)>=2})(E.getBoundingClientRect.call(e))&&"
               "!E.matches.call(e,':disabled')&&!E.closest.call(e,'[aria-hidden=true i],[inert]'),"
+              "first=s=>{const c=$$(s);for(let i=0;i<c.length;i++)if(c[i] instanceof HTMLInputElement&&seen(c[i]))return c[i];return null},"
               "newpw=f=>{const c=$$('input[type=password]');const r=[];for(let i=0;i<c.length;i++){const x=c[i];"
               "if(form(x)===f&&seen(x)&&/(^|\\s)new-password(\\s|$)/i.test(E.getAttribute.call(x,'autocomplete')||''))"
               "r.push(x)}return r},fillnew=(np,f,o,w)=>{for("
@@ -1856,15 +1857,15 @@ SIGNIN_DOM = ("const D=Document.prototype,E=Element.prototype,F=HTMLFormElement.
 
 
 def signin_fill(origin, login):
-    """VaultBrowser.fillScript: the user name and the password into the form of the page's password field, and its
-    submit, only on the login's origin and only for a form whose answer goes to that origin. Where any password field
+    """VaultBrowser.fillScript: the user name and the password into the form of the page's first visible password
+    field (`first`, the `seen` test: a hidden password field gets neither the fill nor the submit), and its submit, only on the login's origin and only for a form whose answer goes to that origin. Where any password field
     of that form has autocomplete=new-password (sign-up / password creation), fills only those marked fields with
     secret(), leaves every other field (such as a name field before the password) untouched, registers a pagehide
     wipe, and never submits ('filled-password-only'). The user name otherwise goes into the first user field of that
     form itself (`own`). The origin and the action are read again just before the submit, because the page's own
     listeners of the input events run between."""
     return ("(()=>{" + SIGNIN_DOM + "if(location.origin!==%s)return 'wrong-origin';"
-            "const p=$(document,'input[type=password]');const f=p&&form(p);if(!f)return 'no-form';"
+            "const p=first('input[type=password]');const f=p&&form(p);if(!f)return 'no-form';"
             "if(away(f))return 'wrong-action';const g=post(f),np=newpw(f);"
             "if(np.length)return fillnew(np,f,%s,%s);"
             "const u=own(f,'input[type=email],input[type=text],input:not([type])');"
@@ -7748,15 +7749,26 @@ def handle(conf, line, uid):
         elif op == "browser_close":
             if uid in SIGNING or takeover_active(conf, user, browser_ports(user)[1]):
                 raise Refused("the browser is in use")
+            def forget(chrome_failed):
+                # The record goes whether Chrome answered or not. When Chrome's call failed, its error stays the one
+                # raised, and a refusal of the record's folder is only logged.
+                try:
+                    with conf["_browser_proxies"].lock:
+                        active = browser_pages_file(user)
+                        if active is not None:
+                            with contextlib.suppress(FileNotFoundError):
+                                os.unlink(active)
+                except Refused as e:
+                    if not chrome_failed:
+                        raise
+                    log("browser_close: the task record stays: %s" % e)
             try:
                 with SigninCdp(port, browser_uid) as cdp:
                     conf["_browser_proxies"].pages(user, req, cdp, conf, uid)
-            finally:
-                with conf["_browser_proxies"].lock:
-                    active = browser_pages_file(user)
-                    if active is not None:
-                        with contextlib.suppress(FileNotFoundError):
-                            os.unlink(active)
+            except BaseException:
+                forget(True)
+                raise
+            forget(False)
         elif op == "browser_clear":
             if uid in SIGNING or takeover_active(conf, user, browser_ports(user)[1]):
                 raise Refused("the browser is in use")

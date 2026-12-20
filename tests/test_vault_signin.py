@@ -458,10 +458,10 @@ class BrokerFill(unittest.TestCase):
         self.assertEqual(fill(FakeCdp(page(checks=("otp", "none"), code=None), [], ([], [])),
                               code=lambda: "135790")[:2], (True, False))     # a code with no answer that went
 
-    def test_signup_new_password_fills_without_submit_and_leaves_name_empty(self):
-        """A sign-up / password-creation form (autocomplete=new-password) fills only marked new-password fields with
-        secret(), leaves a name field before the password untouched, never submits, wipes on pagehide, and keeps the
-        origin/cookie record without calling SIGNIN_EMPTY."""
+    def fill_in_node(self):
+        """run_js(fields, action, override): vault.signin_fill run by Node on a small page of `fields`, each
+        [type, autocomplete, value, form (0 or 1), hidden-how]; the answer, the values before and after pagehide, the
+        forms submitted and each field's events."""
         import shutil
         if not shutil.which("node"):
             if os.environ.get("CI"):
@@ -593,7 +593,42 @@ class BrokerFill(unittest.TestCase):
             proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=10)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             return json.loads(proc.stdout)
+        return run_js
 
+    def test_the_fill_takes_the_first_visible_password_field(self):
+        """A hidden password field ahead of the visible one (another form's, or the same form's) gets neither the
+        password nor the submit: the fill takes the first password field that the Mac's `seen` test shows, and a page
+        whose password fields are all hidden gets nothing ('no-form')."""
+        run_js = self.fill_in_node()
+        for how in ("display", "opacity", "visibility", "thin", "flat", "disabled", "aria", "inert"):
+            with self.subTest(hidden=how, form="other"):
+                res = run_js([["password", "current-password", "", 1, how], ["email", "username"],
+                              ["password", "current-password"]], action=ORIGIN + "/login")
+                self.assertEqual(res["answer"], "filled")
+                self.assertEqual(res["submissions"], [0])
+                self.assertEqual(res["events"][0], [])
+                self.assertEqual(res["events"][2], ["input", "change", "input", "change"])   # filled, then wiped
+                self.assertEqual(res["beforeHide"], ["", LOGIN_VALUE["username"], ""])
+            with self.subTest(hidden=how, form="same"):
+                res = run_js([["email", "username"], ["password", "current-password", "", 0, how],
+                              ["password", "current-password"]], action=ORIGIN + "/login")
+                self.assertEqual(res["answer"], "filled")
+                self.assertEqual(res["submissions"], [0])
+                self.assertEqual(res["events"][1], [])
+                self.assertEqual(res["events"][2], ["input", "change", "input", "change"])
+            with self.subTest(hidden=how, form="none visible"):
+                res = run_js([["email", "username"], ["password", "current-password", "", 0, how]],
+                             action=ORIGIN + "/login")
+                self.assertEqual(res["answer"], "no-form")
+                self.assertEqual(res["submissions"], [])
+                self.assertEqual(res["beforeHide"], ["", ""])
+                self.assertEqual(res["events"], [[], []])
+
+    def test_signup_new_password_fills_without_submit_and_leaves_name_empty(self):
+        """A sign-up / password-creation form (autocomplete=new-password) fills only marked new-password fields with
+        secret(), leaves a name field before the password untouched, never submits, wipes on pagehide, and keeps the
+        origin/cookie record without calling SIGNIN_EMPTY."""
+        run_js = self.fill_in_node()
         pw = LOGIN_VALUE["password"]
         # Name field before password + email + new-password + confirmation: name and email stay empty, both passwords
         # fill, form never submits, and pagehide wipes both passwords.
@@ -2666,6 +2701,40 @@ class SigninPagesRecord(unittest.TestCase):
         self.assertIsNone(ans)
         self.assertEqual(err, fleet.SIGNIN_NOT_MINE)
         self.assertEqual((opened, posted, filled), ([], [], []))
+
+    def test_browser_close_keeps_chromes_error_when_the_session_folder_is_unsafe(self):
+        """The record's clean-up after a close refuses an unsafe session folder. When Chrome's own call failed, that
+        refusal is logged and Chrome's error is the one raised; when Chrome's call went through, the refusal is
+        raised. Either way the record in an unsafe folder stays where it is."""
+        self.record(["db-1", "T-1"])
+        folder = self.browser_run / "beta" / ".session"
+        active = folder / "active"
+        folder.chmod(0o755)
+        self.addCleanup(folder.chmod, 0o700)
+        for chrome, raised in ((vault.Refused("Chrome did not answer"), "Chrome did not answer"),
+                               (OSError("connection reset"), "connection reset"),
+                               (None, "the browser session directory is unsafe")):
+            with self.subTest(chrome=str(chrome)):
+                logged = []
+                cdp = (patch.object(vault, "SigninCdp", side_effect=chrome) if chrome is not None else
+                       patch.object(vault, "SigninCdp", lambda *a, **k: contextlib.nullcontext(object())))
+                with patch.object(vault, "BROWSER_RUN", str(self.browser_run)), \
+                        patch.object(vault, "browser_pair", lambda uid: ("fleet-beta", 8002)), \
+                        patch.object(vault, "signin_port", lambda user, path=None: 9312), \
+                        patch.object(vault, "browser_ports", lambda user: (9312, 5912)), \
+                        patch.object(vault, "takeover_active", lambda *a, **k: False), \
+                        patch.object(self.proxies, "pages", lambda *a, **k: None), \
+                        patch.object(vault, "log", logged.append), cdp:
+                    with self.assertRaises(type(chrome) if chrome is not None else vault.Refused) as caught:
+                        vault.handle(dict(self.conf, worker_uid=os.getuid()),
+                                     json.dumps({"v": vault.PROTOCOL, "op": "browser_close"}), os.getuid())
+                self.assertEqual(str(caught.exception), raised)
+                if chrome is not None:
+                    self.assertEqual(len(logged), 1, logged)
+                    self.assertIn("the browser session directory is unsafe", logged[0])
+                else:
+                    self.assertEqual(logged, [])
+                self.assertTrue(active.exists())
 
     def test_an_answer_without_db_compares_the_task_alone(self):
         self.record(["db-1", "T-1"])
