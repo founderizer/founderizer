@@ -41,7 +41,7 @@ Please keep the problem private until we publish the advisory.
 
 We fix only the newest release. A hub takes a new release from this repository, and only a release whose manifest
 has a valid signature (`releases.py`). A fleet gets a fix when it takes the release that has it. A hub with a licence
-of Founderizer for Teams also downloads one package of Teams code from our release channel, and keeps and runs it only
+of Founderizer Business also downloads one package of Business code from our release channel, and keeps and runs it only
 when its SHA-256 is the one that the file `teams.lock` of the signed release's tree names. [VAULT.md](VAULT.md),
 "How the vault's code is updated", tells how a release reaches the vault on each server.
 
@@ -99,7 +99,7 @@ of a fleet must do.
 
 ## What a copy of the fleet holds
 
-A copy of the fleet holds the hub's records, and with them the licence of a fleet that has Founderizer for Teams: a
+A copy of the fleet holds the hub's records, and with them the licence of a fleet that has Founderizer Business: a
 bearer for Founderizer's own paid services for that one fleet, so that a restore needs no new claim.
 
 No copy holds a key to the fleet's servers. A copy that the Founderizer app saves (Save a copy, and the copies that it
