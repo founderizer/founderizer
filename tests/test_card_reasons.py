@@ -165,6 +165,62 @@ class Reasons(OwnerAPI):
                 self.assertIn("request_secret", self.refused("a sign-in to a website is the agent's work",
                                                              reason="person", options=["Done", "Not now"], **fields))
 
+    def test_steps_in_the_macs_own_settings_are_no_website_sign_in(self):
+        """Backlog item 18: a person's card with macOS's own steps (Login Items, logging back in to the Mac) and a
+        download address elsewhere was refused as a website sign-in, because a sign-in word and an address were both
+        somewhere in its words. A sign-in or a login word in a sentence of the Mac's own settings, or one to the Mac
+        itself, is no sign-in to a site; a sign-in to a site stays refused, also in such a sentence."""
+        person = dict(reason="person", options=["Done", "Not now"])
+        for fields in (dict(person, title="Let Founderizer start at login on studio-1",
+                            what_to_do="1. Download the new Founderizer from "
+                                       "https://downloads.founderizer.com/Founderizer.dmg and open it. 2. On studio-1, "
+                                       "open System Settings > General > Login Items and switch on Founderizer. 3. Log "
+                                       "out of the Mac and log back in."),
+                       dict(person, title="Switch on Founderizer in Login Items",
+                            why="The download is at founderizer.com/download.",
+                            what_to_do="Open System Settings, General, Login Items, and switch on Founderizer. Then "
+                                       "log out of your Mac and log back in."),
+                       dict(person, title="Log back in to studio-1 after the update",
+                            what_to_do="After the restart, log back in to the Mac at the login window. The steps are "
+                                       "at https://support.apple.com/guide/mac-help/mh15189.")):
+            with self.subTest(fields=fields):
+                self.assertIsInstance(self.card(**fields), int)
+        for fields in (dict(what_to_do="Open System Settings > General > Login Items and switch on Chrome. Then sign "
+                                       "in to https://dashboard.stripe.com in Chrome."),
+                       dict(what_to_do="In System Settings on your Mac, sign in to shop.example.com."),
+                       dict(what_to_do="Log out of your Mac, then log back in to ahrefs.com."),
+                       dict(what_to_do="Open System Settings, then sign in again at shop.example.com in Chrome."),
+                       dict(what_to_do="Log in to your Mac's Chrome and open https://shop.example.com."),
+                       dict(title="Sign in again on studio-1", what_to_do="Open https://shop.example.com in Chrome.")):
+            with self.subTest(fields=fields):
+                self.refused("a sign-in to a website is the agent's work", **dict(person, **fields))
+
+    def test_a_token_for_the_apps_own_token_form_is_asked_for_in_no_words(self):
+        """Backlog item 19: a card that sends the owner to the app's own token fields (Add server's Hetzner and
+        Hostinger pages, the Tailscale key) asks for no value in words, as one that names Fleet Vault, and passes. A
+        token asked for as the answer or sent in words stays refused, whatever app the card names."""
+        access = dict(reason="access", needs_access="a new Hetzner API token")
+        for fields in (dict(access, what_to_do="In Founderizer on your Mac, open Settings, Servers, Add server, "
+                                               "choose Hetzner, and paste the new API token there."),
+                       dict(access, needs_access="a new Hostinger API token",
+                            what_to_do="In Add server, choose Hostinger and paste a new token with Never expires."),
+                       dict(access, needs_access="a new Tailscale access token",
+                            what_to_do="In Founderizer, paste a new Tailscale access token in Your Tailscale key."),
+                       dict(access, what_to_do="Do the steps under Details.",
+                            details="1. In Hetzner Console, generate a Read & Write API token. 2. Paste the token "
+                                    "in Add server's Hetzner page in Founderizer.")):
+            with self.subTest(fields=fields):
+                self.assertIsInstance(self.card(**fields), int)
+        for fields in (dict(what_to_do="Send the new Hetzner API token in your reply."),
+                       dict(what_to_do="Paste the Tailscale token as your answer, then open Add server."),
+                       dict(what_to_do="Send the Hetzner token to Ada."),
+                       # words that are no label of the app ("add server", "your tailscale key") exempt nothing
+                       dict(what_to_do="Send the new Hetzner API token, so that I can add server worker-9."),
+                       dict(what_to_do="Send the new token for your tailscale key."),
+                       dict(what_to_do="Do the steps under Details.", details="Send the new Hostinger token.")):
+            with self.subTest(fields=fields):
+                self.refused("asks the owner for a key, a password or a token in words", **dict(access, **fields))
+
     def test_a_value_reaches_only_the_secure_form_and_never_a_cards_steps_or_its_answer(self):
         """A card asks the owner for no value of a key or a login: not with steps into the vault, under any reason and
         in its details too (the owner's picture of 21 November 2026, "open the vault entry ... and replace its value",

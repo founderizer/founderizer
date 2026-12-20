@@ -1953,7 +1953,10 @@ ASKS_IN_ANSWER = re.compile(
     rf"|\b(?:escribe|introduce|inserta|pon|pega|copia)\s+(?:aqu[ií]|abajo)\s+{_ES_BEFORE}{_SECRET_WORD_ES}\b"
     rf"|\b(?:dime|dame|m[aá]ndame|env[ií]ame|p[aá]same)\s+{_ES_BEFORE}{_SECRET_WORD_ES}\b(?!\s+(?:de\s+)?nombre)"
     rf"|\b(?:responde|contesta)\s+con\s+{_ES_BEFORE}{_SECRET_WORD_ES}\b(?!\s+(?:de\s+)?nombre)", re.I)
-SECRET_IN_AN_APP = re.compile(r"\b(?:fleet|founderizer) vault\b|\bsecrets page\b", re.I)
+# the owner's apps: the vault, the Secrets page, and the app's own token fields, by the labels that the app shows
+# (backlog item 19: Add server's pages of a VPS provider's token and its Tailscale key, "Your Tailscale key")
+SECRET_IN_AN_APP = re.compile(r"\b(?:fleet|founderizer) vault\b|\bsecrets page\b|(?-i:\bAdd\s+server\b)"
+                              r"|(?-i:\b[Yy]our\s+Tailscale\s+key\b)", re.I)
 
 
 def need_asks_secret(*texts, steps=(), answer_only=()):
@@ -2171,6 +2174,37 @@ def card_route(title, why, todo, details, options):
     return any(CARD_OWNER_DOES.search(o) for o in options)
 
 
+# macOS's own settings whose names hold a sign-in word ("Login Items"), and the Mac itself as what a sign-in is to or
+# out of ("log out of your Mac", "log back in to the Mac"), not a sign-in on it ("sign in again on studio-1"), which
+# can be to a site, nor a Mac of the fleet by its kind ("the Mac Studio")
+CARD_MAC_SETTING = re.compile(r"(?i)\b(?:system\s+(?:settings|preferences)|login\s+(?:items?|window|options|keychain)"
+                              r"|users\s+(?:&|and)\s+groups|automatic\s+login|lock\s+screen"
+                              r"|(?:open|start|launch)(?:s|ed|ing)?\s+at\s+login)\b")
+_CARD_THE_MAC = r"(?:(?:the|your|this|that|my)\s+(?:own\s+)?(?:mac(?!\s+(?:studio|mini|pro|air)\b)|computer)|macos)"
+
+
+def card_mac_step(sentence):
+    """The sentence with each sign-in word of the Mac's own steps put out: the words of a setting of macOS
+    (CARD_MAC_SETTING, "Login Items") and a sign-in to or out of the Mac or a machine of the fleet, and in such a
+    sentence with no site's address, a sign-in with no "to" ("log back in"). A sign-in "to" a site stays ("sign in to
+    shop.example.com"), and so does a bare one beside an address ("open System Settings, then sign in again at
+    shop.example.com")."""
+    machines = sorted(card_machines() - {""}, key=len, reverse=True)
+    mac = "|".join([_CARD_THE_MAC] + [re.escape(m) for m in machines])
+    to_mac = re.compile(rf"(?i)\b(?:sign|log)(?:s|ed|ged|ing|ging)?(?:\s+back)?[\s-]*(?:out\s+of|in(?:\s+again)?"
+                        rf"\s+to|into|on\s+to)\s+(?:{mac})(?![\w/@-]|\.\w|['’]s)")
+    spans = [m.span() for r in (CARD_MAC_SETTING, to_mac) for m in r.finditer(sentence)]
+    if not spans:
+        return sentence
+    bare = CARD_WEBSITE.search(sentence) is None
+    to = {m.start() for m in CARD_SIGN_IN_TO.finditer(sentence)}
+
+    def put(m):
+        mine = any(a <= m.start() < b for a, b in spans) or (bare and m.start() not in to)
+        return " a Mac step " if mine else m.group(0)
+    return CARD_SIGN_IN.sub(put, sentence)
+
+
 def card_sign_in(texts):
     """True when a person's item is a sign-in to a website, which the agent makes: a site's address beside a sign-in
     (an email address is an account's name, no site), or a sign-in "to" something that is no AI provider, no
@@ -2184,6 +2218,13 @@ def card_sign_in(texts):
     # before it ("Sign in to https://shop.example.com. Then approve the code on your phone.")
     words = "\n".join(s for s in CARD_SENTENCE.split(CARD_ADDRESS.sub(" an account ", words))
                       if not CARD_HAND.search(s))
+    # the Mac's own steps (backlog item 18): a sentence of macOS's settings or a sign-in to the Mac itself signs in to
+    # no site, whatever address another sentence names ("Download it from ... . Open System Settings > General > Login
+    # Items ... . Log out of the Mac and log back in."), but its sign-in to a site stays one
+    signed = CARD_SIGN_IN.search(words)
+    words = "\n".join(card_mac_step(s) for s in words.split("\n"))
+    if signed and not CARD_SIGN_IN.search(words):
+        return False
     for site in CARD_WEBSITE.findall(words):
         host = urllib.parse.urlsplit(site if "://" in site else "https://" + site).hostname or ""
         if not provider_site(host):
