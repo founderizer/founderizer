@@ -4482,12 +4482,32 @@ def telegram_start(account, acc, m, code, t0):
                                        (person["id"],)).fetchone()["n"] >= PERSON_HANDLES_MAX:
         chat_reply(account, m["chat"], "This Telegram account cannot take that link.", t0, whose)
         return "stored"
-    DB.execute("UPDATE link_codes SET used=? WHERE id=?", (t0, invite["id"]))
-    DB.execute("INSERT INTO person_handles(app,handle,person,name,added) VALUES('telegram',?,?,?,?)",
-               (sender, person["id"], m["sender_name"], t0))
-    conversation_notice_again(t0, person["id"], "telegram", sender)     # the chat of a new link starts over (B5 0w)
-    DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)",
-               (t0, "owner", f"P-{person['id']} took a Telegram invite through {account}"))
+    DB.execute("SAVEPOINT telegram_invite")
+    try:
+        before = licence_before()
+        DB.execute("UPDATE link_codes SET used=? WHERE id=?", (t0, invite["id"]))
+        DB.execute("INSERT INTO person_handles(app,handle,person,name,added) VALUES('telegram',?,?,?,?)",
+                   (sender, person["id"], m["sender_name"], t0))
+        conversation_notice_again(t0, person["id"], "telegram", sender)     # the chat of a new link starts over (B5 0w)
+        DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)",
+                   (t0, "owner", f"P-{person['id']} took a Telegram invite through {account}"))
+        licence_room(before)                # Gap 1 / D147: a Telegram invite past licences binds nobody
+        DB.execute("RELEASE SAVEPOINT telegram_invite")
+    except Refusal as e:
+        # Never let a licence refusal abort chat_inbound and stall the bridge: roll back the invite only.
+        DB.execute("ROLLBACK TO SAVEPOINT telegram_invite")
+        DB.execute("RELEASE SAVEPOINT telegram_invite")
+        extra = getattr(e, "extra", None) or {}
+        if extra.get("code") == "licence_full":
+            chat_reply(account, m["chat"], "This team has no free licence right now. Ask the owner to add one and try again.",
+                       t0, whose)
+            return "stored"
+        DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)",
+                   (t0, "owner", f"telegram_start licence check failed for P-{person['id']}: "
+                                 f"{extra.get('code') or e.status}"))
+        chat_reply(account, m["chat"], "The team could not check its licences just now. Try again in a few minutes.",
+                   t0, whose)
+        return "stored"
     agent = acc["agents"][0]
     chat_reply(account, m["chat"], f"Linked. You can write to {agent_display(agent)} here now."
                if person_may(person["id"], agent) else "Linked.", t0, person["id"])

@@ -1614,7 +1614,14 @@ def licence_tools(person):
     return person_access(person)["tools"]
 
 
-def licence_users():
+SHOP_OPEN = False           # D166: True only from the release that opens the shop; never a setting, file or env var
+LICENCE_FREE_FLOOR = "licence_free_floor"   # kv: grandfathered count on first start with SHOP_OPEN and no Teams token
+LICENCE_FREE_CAP = 10                       # upper bound of the grandfathered free floor (Gap 3)
+LICENCE_UNREAD = "licence_unread"           # kv: SHA-256 of stored tokens whose claims could not be read, newest last
+LICENCE_UNREAD_MOST = 16
+
+
+def licence_users(team=None, strict=False):
     """The count that the licence's poll sends (the coordinator's D81 and D92, 25 November 2026): 1 for the owner, and 1
     for each person of the fleet's People list (POST /ui/people) whose role has tools on (licence_tools, asked first)
     and who can write to an agent, by D85: a way to write that reaches an agent which person_reaches, the gate that
@@ -1627,31 +1634,169 @@ def licence_users():
       account's agent (acc["agents"][0], as person_route takes it). An account that the owner removed is not in
       chat_apps();
     - a Founderizer app link: the agents that the Teams part's link_agents gives by link_inbound's own checks (an
-      active link; an agent of `list`). With no loaded part a link is no way: no message of it is taken. A fault of
-      the part gives one line, and no link is a way for the rest of this count.
-    Left out, because they are no mark of the person: Pause all (chat_apps_paused, the owner's stop of every chat),
-    conversation_refusal (whether the agent can chat now: see person_reaches), a list that narrows the person's use of
-    an agent (person_scopes), and each check of one message or one day (its words, its size, a saved secret, a link's
-    rate or hold, the day's counts). No agent is counted, and the count carries no name."""
-    accounts = [acc for acc in chat_apps().values() if chat_enabled(acc)]
-    links = teams_part("person_links")
-    count = 1
-    for person in read_rows("SELECT * FROM people ORDER BY id"):
-        if not licence_tools(person):
-            continue                # a role with tools off: no user, whatever it can reach (D92)
-        apps = {r["app"] for r in read_rows("SELECT app, handle, alias FROM person_handles WHERE person=?",
-                                            (person["id"],))
-                if not owner_handle(r["app"], r["handle"], r["alias"])}
-        agents_reached = [acc["agents"][0] for acc in accounts if acc["app"] in apps]
-        if links:
-            try:
-                agents_reached += links.link_agents(person)
-            except Exception:       # a fault of a part never stops the poll: one line, and no link is a way
-                print_fault()
-                links = None
-        if any(person_reaches(person, agent) is None for agent in agents_reached):
-            count += 1
-    return count
+      active link; an agent of `list`). With no loaded part a link is no way: no message of it is taken. When `strict`
+      is True (a write's licence_room check), a fault of the part raises 503 licence_count_failed instead of lowering
+      the count.
+    `team`: evaluate against a candidate team.json dict without mutating global TEAM."""
+    with (team_as(team) if team is not None else contextlib.nullcontext()):
+        accounts = [acc for acc in chat_apps().values() if chat_enabled(acc)]
+        links = teams_part("person_links")
+        v2 = contacts_v2()
+        mark = read_row("SELECT v FROM kv WHERE k='contacts_v2_roles'")
+        unconverted = not (mark and mark["v"])
+        count = 1
+        for person in read_rows("SELECT * FROM people ORDER BY id"):
+            # When evaluating a candidate contacts.v2=True team before contacts_v2_on() renames DB rows,
+            # apply ROLES_RENAMED so licence_tools/person_daily/person_reaches reads the post-conversion role (audit P1 #4).
+            effective = dict(person, role=ROLES_RENAMED[person["role"]]) \
+                if team is not None and v2 and unconverted and person["role"] in ROLES_RENAMED else person
+            if not licence_tools(effective):
+                continue                # a role with tools off: no user, whatever it can reach (D92)
+            apps = {r["app"] for r in read_rows("SELECT app, handle, alias FROM person_handles WHERE person=?",
+                                                (person["id"],))
+                    if not owner_handle(r["app"], r["handle"], r["alias"])}
+            agents_reached = [acc["agents"][0] for acc in accounts if acc["app"] in apps]
+            if links:
+                try:
+                    agents_reached += links.link_agents(effective)
+                except Exception:
+                    print_fault()
+                    if strict:
+                        raise Refusal(503, "The licences cannot be counted now. Try again in a minute.",
+                                      extra={"code": "licence_count_failed"}) from None
+                    links = None
+            if any(person_reaches(effective, agent) is None for agent in agents_reached):
+                count += 1
+        return count
+
+
+def licence_bought():
+    """The licences of the newest verified Teams token that this hub holds, or None when the fleet holds no Teams
+    token. {"users", "next_users", "ended"}. Read-only (read_row only)."""
+    row = read_row("SELECT token, plan, verified, ended FROM entitlement WHERE id=1")
+    if not (row and row["token"] and row["verified"] and row["plan"] == TEAMS_PLAN):
+        return None
+    try:
+        claims = releases.read_entitlement(row["token"])
+    except Exception:
+        return {"users": 0, "next_users": None, "ended": row["ended"] is not None}
+    return {"users": claims.get("users") or 0, "next_users": claims.get("next_users"),
+            "ended": row["ended"] is not None}
+
+
+def licence_unread():
+    """Inside a write's transaction: log once per unreadable stored Teams token (by 12-char SHA-256 prefix only)."""
+    if not getattr(TX, "open", 0):
+        return
+    row = read_row("SELECT token, plan, verified FROM entitlement WHERE id=1")
+    if not (row and row["token"] and row["verified"] and row["plan"] == TEAMS_PLAN):
+        return
+    try:
+        releases.read_entitlement(row["token"])
+        return
+    except Exception as e:
+        why = str(e) if isinstance(e, releases.Untrusted) else type(e).__name__
+    digest = hashlib.sha256(row["token"].encode()).hexdigest()
+    mark = read_row("SELECT v FROM kv WHERE k=?", (LICENCE_UNREAD,))
+    try:
+        said = json.loads(mark["v"]) if mark else []
+    except ValueError:
+        said = []
+    said = [d for d in said if isinstance(d, str)] if isinstance(said, list) else []
+    if digest in said:
+        return
+    in_transaction("licence_unread")
+    DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+               (LICENCE_UNREAD, json.dumps((said + [digest])[-LICENCE_UNREAD_MOST:])))
+    log_row("hub", f"this fleet holds a licence token that the hub cannot read (SHA-256 {digest[:12]}): {why}. "
+                   f"It counts no licence of it")
+
+
+def licence_free_floor_settle():
+    """Once on the first start of a SHOP_OPEN=True release for a Free fleet (no Teams token): record the fleet's
+    existing counted users (capped at LICENCE_FREE_CAP) in kv so existing staff can be toggled/unblocked without
+    breaking, while adding new staff past that number requires Teams (Gap 3 / D166)."""
+    if not SHOP_OPEN or licence_bought() is not None:
+        return
+    if read_row("SELECT v FROM kv WHERE k=?", (LICENCE_FREE_FLOOR,)):
+        return
+    floor = max(1, min(LICENCE_FREE_CAP, licence_users()))
+    with transaction():
+        DB.execute("INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)", (LICENCE_FREE_FLOOR, str(floor)))
+
+
+def licence_free_floor():
+    """The grandfathered user ceiling for an existing Free fleet when SHOP_OPEN is True, or 1 if none is stored."""
+    row = read_row("SELECT v FROM kv WHERE k=?", (LICENCE_FREE_FLOOR,))
+    if row and isinstance(row["v"], str) and row["v"].isdigit():
+        return max(1, min(LICENCE_FREE_CAP, int(row["v"])))
+    return 1
+
+
+def licence_limit():
+    """The most users that a write which raises the count may leave, and why: {"most", "why"}, or None when nothing
+    is refused (D147, D154, D166, Gap 1 + Gap 3):
+    1. Signed ended word: {"most": 1, "why": "ended"}, whatever SHOP_OPEN says (no free floor for ended Teams).
+    2. No Teams token (or old users=0 token): None while SHOP_OPEN is False; {"most": licence_free_floor(), "why": "none"}
+       once SHOP_OPEN is True.
+    3. Verified Teams token with users >= 1: {"most": max(1, min(users, next_users)), "why": "bought"}."""
+    bought = licence_bought()
+    if bought is not None and bought["ended"]:
+        return {"most": 1, "why": "ended"}
+    if bought is None:
+        return {"most": licence_free_floor(), "why": "none"} if SHOP_OPEN else None
+    if bought["users"] < 1:
+        return {"most": 1, "why": "none"} if SHOP_OPEN else None
+    most = bought["users"] if bought["next_users"] is None else min(bought["users"], bought["next_users"])
+    return {"most": max(1, most), "why": "bought"}
+
+
+def licence_before(team=None):
+    """Read inside a write's transaction before its mutations: the count now (strict), or None when unlimited."""
+    if SHOP_OPEN and licence_bought() is None and read_row("SELECT v FROM kv WHERE k=?", (LICENCE_FREE_FLOOR,)) is None \
+            and getattr(TX, "open", 0):
+        floor = max(1, min(LICENCE_FREE_CAP, licence_users(team, strict=True)))
+        in_transaction("licence_before")
+        DB.execute("INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)", (LICENCE_FREE_FLOOR, str(floor)))
+    licence_unread()
+    return None if licence_limit() is None else licence_users(team, strict=True)
+
+
+def licence_left(team=None, strict=False):
+    """Free licences remaining now (may be negative on an over-seat fleet), or None when unlimited."""
+    limit = licence_limit()
+    return None if limit is None else limit["most"] - licence_users(team, strict=strict)
+
+
+def licence_counts(person):
+    """True when `person` (dict with role, daily, blocked) has tools on and can count as a seat."""
+    if not person or person.get("blocked") is not None or not licence_tools(person):
+        return False
+    daily = person_daily({"role": person.get("role"), "daily": person.get("daily")})
+    return daily is None or daily > 0
+
+
+def licence_room(before, person_after=None, team=None):
+    """The one seat gate for every Core and Teams write (Gap 1 + Gap 2, D147/D154/D166). Call inside the write's
+    transaction after mutations and before commit: refuses 409 licence_full (rolling back the whole write) if the
+    change raises licence_users() above licence_limit()["most"]. Never refuses a write that keeps or lowers the count,
+    even on an over-seat fleet."""
+    limit, left = licence_limit(), licence_left(team, strict=True)
+    if limit is None or left is None:
+        return None
+    left -= 1 if person_after is not None and licence_counts(person_after) else 0
+    after = limit["most"] - left
+    if left < 0 and (before is None or after > before):
+        more = after - limit["most"]
+        fields = {"code": "licence_full", "needed": after, "most": limit["most"], "limit": limit["why"], "more": more}
+        if limit["why"] == "bought":
+            msg = "This needs 1 more licence." if more == 1 else f"This needs {more} more licences."
+            fields["names"] = {"more": more}
+        else:
+            msg = f"This needs {after} {'licence' if after == 1 else 'licences'}. You have none."
+            fields["names"] = {"needed": after}
+        raise Refusal(409, msg, extra=fields)
+    return left
 
 
 def licence_asked(digest):

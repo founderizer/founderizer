@@ -1535,17 +1535,17 @@ class HelperSide(unittest.TestCase):
 
     def test_while_the_timed_renewal_is_off_only_a_session_s_ask_brings_a_new_token(self):
         """T-12616: the CRM binds an MCP session to the token that opened it and refuses each call of that session
-        with another token (HTTP 403), and the tool proxy keeps its session. So the helper mints again on its own
-        time no more (fleet.MINT_RENEW_ON_TIME off), as before release 2026.11.1059: a token whose time has come stays
-        as it is, and a session that got HTTP 401 and asked (ipc_renew_mint) still gets a new one at once, and
-        only once."""
+        with another token (HTTP 403). With fleet.MINT_RENEW_ON_TIME off (the switch back, should the proxy's new
+        session fail), the helper mints again on its own time no more, as before release 2026.11.1059: a token
+        whose time has come stays as it is, and a session that got HTTP 401 and asked (ipc_renew_mint) still gets a
+        new one at once, and only once."""
         catalog, hub, vault, reports = self.minting("https://crm.example/mcp")
         helper, said = self.renewing({"T-3": "claude"})
         generation = "0123456789ab"
         helper.window_attempt = lambda ref: f"{generation}:1"
         helper.keep_mints_running = unittest.mock.Mock()
         with patch.object(fleet, "team_catalog", lambda: catalog), patch.object(fleet, "http", hub), \
-                patch.object(fleet, "do_request", vault):
+                patch.object(fleet, "do_request", vault), patch.object(fleet, "MINT_RENEW_ON_TIME", False):
             first = fleet.mint_tokens("dev", "T-3", 1, {"FLEET_TOOLS": "sample"}, window="T-3")["sample"]
             path = Path(fleet.mint_path("dev", "T-3", "sample"))
             due = json.loads(path.read_text())["asks"]

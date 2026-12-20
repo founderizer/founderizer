@@ -341,6 +341,9 @@ def save_settings(changes, facts=None, only_unset=False):
         validate_team(team)
     except ValueError as e:
         raise Refusal(400, str(e)) from None
+    if "contacts.v2" in changed:
+        count_before = licence_before()
+        licence_room(count_before, team=team)       # Gap 1 / D147: turning contacts.v2 on cannot exceed licences
     data = (json.dumps(team, indent=2) + "\n").encode()
     said = ", ".join(f"{k} to {json.dumps(after[k]) if k in after else 'its default'}" if k in changes else
                      f"the runtime fact {k}" for k in changed)

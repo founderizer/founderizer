@@ -1131,13 +1131,14 @@ class HelperRoutes:
         owner = [k for k in catalog if k["scope"] == "owner" and k["path"] in listed]
         # a reviewer's start has a file whose text comes from a web page by its name and the reason alone, so that its
         # helper does not report it as missing (Release, 5 December 2026)
-        page = {k["path"] for k in owner if page_sourced(k)} if is_reviewer(agent) else set()
-        files = {k["path"]: REVIEWER_PAGE_TEXT.format(path=k["path"]) if k["path"] in page else knowledge_text(k)
+        replaced = {k["path"] for k in owner if page_sourced(k)} if is_reviewer(agent) else set()
+        files = {k["path"]: REVIEWER_PAGE_TEXT.format(path=k["path"]) if k["path"] in replaced else knowledge_text(k)
                  for k in owner}
         unread = sorted(path for path, text in files.items() if text is None)
         if unread:
             return self.json(503, {"error": f"{', '.join(unread)} cannot be read now"})
-        return self.json(200, {"files": {path: mask_secrets(text) for path, text in files.items()}})
+        pages = sorted(k["path"] for k in owner if page_sourced(k) and k["path"] not in replaced)
+        return self.json(200, {"files": {path: mask_secrets(text) for path, text in files.items()}, "page": pages})
 
     def helper_knowledge_missing(self, agent):
         """POST /helper/knowledge/<agent> {"missing": [path]}: a start of the agent lacks these knowledge files, which

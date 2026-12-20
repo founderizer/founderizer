@@ -2697,10 +2697,10 @@ class HubRoutes(OwnerAPI):
         body still names `agents`, which the platform reads no more after its next release; a person's name, a machine
         or anything of the work rides along; a renewed token is not kept because of its count's name."""
         held = self.token(plan="teams", machines=0, agents=5)       # what a hub holds today: signed before D81
-        renewed = self.licence(until=2100000000, users=3)          # our side after its release: `users`
+        renewed = self.licence(until=2100000000, users=10)         # peak 4 counted users at :2755
         older = self.token(plan="teams", machines=0, agents=5, until=2200000000)   # and before it: `agents`
         answers = [{"token": renewed, "fleet": hub.fleet_id(), "plan": "teams", "until": 2100000000, "machines": 0,
-                    "users": 3, "renews": False},
+                    "users": 10, "renews": False},
                    {"token": older, "fleet": hub.fleet_id(), "plan": "teams", "until": 2200000000, "machines": 0,
                     "agents": 5, "renews": True}]
 

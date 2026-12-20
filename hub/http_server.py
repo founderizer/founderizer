@@ -2169,6 +2169,12 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 return links.ui_links(self, int(parts[2]))
             if not self.ui_allowed():       # behind the gate of each owner route all the same: address, key, device
                 return
+        if parts == ["ui", "people", "accounts"]:   # Teams accounts: fleet-level account settings, keys, reset, view
+            links = teams_part("person_links")
+            if links:
+                return links.ui_accounts(self)
+            if not self.ui_allowed():
+                return
         if len(parts) == 3 and parts[:2] == ["ui", "conversations"] and re.fullmatch(r"[1-9][0-9]*", parts[2]):
             return self.ui_conversation_control(int(parts[2]))
         if parts == ["ui", "people", "codes"]:

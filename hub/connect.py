@@ -3126,7 +3126,8 @@ MANAGER_OPS = {
         "/ui/vault/client",
         # people: who may write to agents, the invite of a member's app (Founderizer for Teams), the owner's own chat
         # accounts, and chat apps that run again
-        "/ui/people", "/ui/people/{}/handles", "/ui/people/{}/links", "/ui/roles", "/ui/people/codes",
+        "/ui/people", "/ui/people/{}/handles", "/ui/people/{}/links", "/ui/people/accounts", "/ui/roles",
+        "/ui/people/codes",
         "/ui/people/handles",
         "/ui/team/chat-apps", "/ui/chat-apps/pause paused=false", "/ui/chat-apps/{}/{}", "/ui/chat-apps/{}/token",
         # releases, the release control hold (a stop of the release server: the owner's decision), the claim of
@@ -3972,11 +3973,13 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
             return (409, refusal_words.answer("request_answered"))
         if need is not None and need["kind"] == JOIN_KIND:
             # Teams design 4, S9: Refuse, or the code that the owner types (never a session's words: C27), and never a
-            # file; with no part, Refuse only (design 1's refusal for a code)
+            # file; with no part, Refuse only (design 1's refusal for a code). The part gets the hand too: an account
+            # device's Let in is the owner's own press (app or device), never a chat's (SPEC 2.5), which owner_force
+            # alone does not tell
             try:
                 links = teams_part("person_links")
                 if links:
-                    links.join_check(need, value, choice, files, owner_force(hand))
+                    links.join_check(need, value, choice, files, owner_force(hand), hand)
                 elif choice is None or files:
                     need_teams(part_there=False)
             except Refusal as e:
@@ -4085,45 +4088,48 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
         # The event, receipt, optional answer and the links of the files commit together. No helper ack claims
         # delivery.
         closed = []
-        with committed():
-            # edit_in_place: an edit of a message that nothing has read is that message with other words, and
-            # not a correction under it. The question is asked here, inside the write, so a read_messages of
-            # the same moment wins and this edit falls back to a correction.
-            edited = previous is not None and not files and message_unread(previous)
-            if edited:
-                skills = owner_message_replace(previous, value, request_id, created, via, mentions=mentions,
-                                               unsure=unsure, hand=hand, session=session, use=use, voice=voice)
-                event_id, created = previous["event_id"], previous["created"]
-            else:
-                event_id = owner_message_rows(request_id, kind, need, value, client, recipient, replaces, created,
-                                              files=rows, chosen=None if ticked is not None else
-                                              stepped[0] if stepped else choice, step_chose=step_chose,
-                                              device=via, connection=connection, about=about,
-                                              session=session, place=owner_place(device),
-                                              mentions=mentions, unsure=unsure, skills=skills, ask=card,
-                                              note=need_run_note(need, ran["status"], ran_output) if ran is not None
-                                              else (team_answer_note(need, choice, stepped) or given or
-                                                    need_words_note(need, choice, ticked, value, hand, step_pressed)
-                                                    or "") + need_proposal_answer_note(need),
-                                              pictured=need_picture_note(need, choice, ticked), voice=voice)
-                if isinstance(pressed, dict):       # owner API 1.214: kept for the plan's steps after this transaction
-                    team_plan_pressed_rows(need, pressed, created)
-                elif need is not None and choice is not None and team_card(need) and \
-                        choice == len(need_options(need)) - 1:
-                    team_said_no_rows(need, created)        # rule C: the owner's press of No holds
-                if ticked is not None and need is not None:
-                    DB.execute("UPDATE needs SET chose=? WHERE id=?", (json.dumps(ticked), need["id"]))
-                if ran is not None:     # the item keeps the end that its opened card shows (NEED_RUN_SHOWN_CHARS)
-                    DB.execute("UPDATE needs SET run_status=?, run_output=? WHERE id=?",
-                               (ran["status"], need_run_tail(ran_output, NEED_RUN_SHOWN_CHARS), need["id"]))
-                if yes is not None:
-                    DB.execute("UPDATE needs SET approval=? WHERE id=?",
-                               (json.dumps({"statement": yes, "signature": signed}), need["id"]))
-                    if need is not None and not edited and (choice == 1 and host or choice == 0 and auto):
-                        # a newer signed mode of the server, and the close of an open Set back to Auto card of it,
-                        # which asks about the one before, commit together
-                        closed = door_auto_close_rows(host or auto, "full" if host else "auto", created,
-                                                      but=need["id"])
+        try:
+            with committed():
+                # edit_in_place: an edit of a message that nothing has read is that message with other words, and
+                # not a correction under it. The question is asked here, inside the write, so a read_messages of
+                # the same moment wins and this edit falls back to a correction.
+                edited = previous is not None and not files and message_unread(previous)
+                if edited:
+                    skills = owner_message_replace(previous, value, request_id, created, via, mentions=mentions,
+                                                   unsure=unsure, hand=hand, session=session, use=use, voice=voice)
+                    event_id, created = previous["event_id"], previous["created"]
+                else:
+                    event_id = owner_message_rows(request_id, kind, need, value, client, recipient, replaces, created,
+                                                  files=rows, chosen=None if ticked is not None else
+                                                  stepped[0] if stepped else choice, step_chose=step_chose,
+                                                  device=via, connection=connection, about=about,
+                                                  session=session, place=owner_place(device),
+                                                  mentions=mentions, unsure=unsure, skills=skills, ask=card,
+                                                  note=need_run_note(need, ran["status"], ran_output) if ran is not None
+                                                  else (team_answer_note(need, choice, stepped) or given or
+                                                        need_words_note(need, choice, ticked, value, hand, step_pressed)
+                                                        or "") + need_proposal_answer_note(need),
+                                                  pictured=need_picture_note(need, choice, ticked), voice=voice)
+                    if isinstance(pressed, dict):       # owner API 1.214: kept for the plan's steps after this transaction
+                        team_plan_pressed_rows(need, pressed, created)
+                    elif need is not None and choice is not None and team_card(need) and \
+                            choice == len(need_options(need)) - 1:
+                        team_said_no_rows(need, created)        # rule C: the owner's press of No holds
+                    if ticked is not None and need is not None:
+                        DB.execute("UPDATE needs SET chose=? WHERE id=?", (json.dumps(ticked), need["id"]))
+                    if ran is not None:     # the item keeps the end that its opened card shows (NEED_RUN_SHOWN_CHARS)
+                        DB.execute("UPDATE needs SET run_status=?, run_output=? WHERE id=?",
+                                   (ran["status"], need_run_tail(ran_output, NEED_RUN_SHOWN_CHARS), need["id"]))
+                    if yes is not None:
+                        DB.execute("UPDATE needs SET approval=? WHERE id=?",
+                                   (json.dumps({"statement": yes, "signature": signed}), need["id"]))
+                        if need is not None and not edited and (choice == 1 and host or choice == 0 and auto):
+                            # a newer signed mode of the server, and the close of an open Set back to Auto card of it,
+                            # which asks about the one before, commit together
+                            closed = door_auto_close_rows(host or auto, "full" if host else "auto", created,
+                                                          but=need["id"])
+        except Refusal as e:
+            return (e.status, refusal_body(e))
         if closed:
             door_auto_told(host or auto, "full" if host else "auto", closed)
         answer = (200, dict(ok=True, request_id=request_id, event_id=event_id,

@@ -52,6 +52,10 @@ RENEW_LOOK = .5             # seconds between two reads of the token file in tha
 RENEW_ASK_TIMEOUT = 10      # seconds for the helper's answer to that ask (--renew-socket)
 RENEW_TOKEN = "FLEET_HELPER_TOKEN"      # the variable with the helper's socket token of the window (fleet.MINT_ASK_TOKEN)
 BEARER = re.compile(r"[A-Za-z0-9._~+/=-]{8,4096}")     # a token of the file: one word (fleet.MINTED)
+# The words of an HTTP 403 of a server that binds an MCP session to the token that opened it (the CRM), to a request of
+# that session with another token: the server ran nothing, and a new session with the token of now takes the call.
+SESSION_REFUSED = "MCP session belongs to a different authenticated agent"
+READY = {"jsonrpc": "2.0", "method": "notifications/initialized"}
 
 
 class Output:
@@ -630,6 +634,11 @@ class RemoteMCP:
         self.sockets = set()
         self.reader = None
         self.lock = threading.Lock()
+        # The MCP session as the runtime opened it (T-12616): its own initialize and notifications/initialized, which
+        # a new session replays, the token that opened the session now, and a count of the sessions, so that a call
+        # refused on a session that another call has replaced already takes that one. One new session at a time.
+        self.opening, self.ready, self.session_token, self.generation = None, READY, None, 0
+        self.reopen_lock = threading.Lock()
 
     @contextlib.contextmanager
     def watch(self, sock, reply=None, cancel=False):
@@ -693,12 +702,80 @@ class RemoteMCP:
             time.sleep(RENEW_LOOK)
         return False
 
-    def request(self, url, method, headers, body=None, reply=None, patient=True, cancel=False):
-        """Streams and requests wait without a timeout. A notification or reply waits for TIMEOUT."""
+    def request(self, url, method, headers, body=None, reply=None, patient=True, cancel=False, token=None):
+        """Streams and requests wait without a timeout. A notification or reply waits for TIMEOUT. token: the bearer
+        file's token that the caller read, sent as it is; None reads the file now (authorized)."""
         if self.closed:
             raise ConnectionError("The MCP session ended.")
-        return mcp_request(url, method, self.authorized(headers), body, watch=lambda sock: self.watch(sock, reply, cancel),
+        headers = dict(headers, Authorization="Bearer " + token) if token else self.authorized(headers)
+        return mcp_request(url, method, headers, body, watch=lambda sock: self.watch(sock, reply, cancel),
                            patient=patient, public_only=self.public_only)
+
+    def reopen(self, generation=None):
+        """Open a new MCP session (T-12616) with the runtime's own initialize and notifications/initialized and the
+        bearer file's token of now, and put its Mcp-Session-Id in the place of the old one, which gets a DELETE with
+        its own token, best-effort. generation None: only when the file's token is not the one that opened the session
+        (a renewal); a number: only when no other call replaced that session meanwhile (a refusal of it). Under
+        reopen_lock, so parallel calls share one new session. Raises when the server opened none: the call that asked
+        gets that error, and the next call tries again."""
+        with self.reopen_lock:
+            token = self.token() if self.bearer_file else None
+            with self.lock:
+                old, used = self.headers.get("Mcp-Session-Id"), self.session_token
+                if generation is None and (token is None or token == used) or \
+                        generation is not None and generation != self.generation:
+                    return
+                headers = {k: v for k, v in self.headers.items() if k not in ("Mcp-Session-Id", "MCP-Protocol-Version")}
+            session = self.replay(headers, token)
+            with self.lock:
+                self.headers["Mcp-Session-Id"], self.session_token = session, token
+                self.generation += 1
+        if old:                 # with the token that opened it: the server refuses the old session any other
+            gone = dict(self.headers, **{"Mcp-Session-Id": old})
+            if used:
+                gone["Authorization"] = "Bearer " + used
+            with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+                with mcp_request(self.url, "DELETE", gone, timeout=1, public_only=self.public_only):
+                    pass
+
+    def replay(self, headers, token):
+        """The new session's Mcp-Session-Id: the runtime's initialize, whose result the runtime has already, and its
+        notifications/initialized, with `token`. A message that the server starts meanwhile goes to the runtime."""
+        message = self.opening      # not patient: a server that never answers holds the calls that wait for TIMEOUT
+        with self.request(self.endpoint, "POST", headers, json.dumps(message).encode(), patient=False,
+                          token=token) as res:
+            session = res.getheader("Mcp-Session-Id")
+            if not 200 <= res.status < 300 or not session or not re.fullmatch(r"[!-~]{1,1024}", session):
+                _, text = clean_body(res, MAX_FRAME)
+                raise ConnectionError(f"The MCP server opened no new session: HTTP {res.status}: {text}")
+            opened = False
+            for answer in rpc_messages(res):
+                if "method" in answer:
+                    write_rpc(answer)
+                elif answer.get("id") == message.get("id"):
+                    opened = isinstance(answer.get("result"), dict)
+                    break
+            if not opened:
+                raise ConnectionError("The MCP server opened no new session.")
+        headers = dict(headers, **{"Mcp-Session-Id": session})
+        if "MCP-Protocol-Version" in self.headers:
+            headers["MCP-Protocol-Version"] = self.headers["MCP-Protocol-Version"]
+        with self.request(self.endpoint, "POST", headers, json.dumps(self.ready).encode(), patient=False,
+                          token=token) as res:
+            if not 200 <= res.status < 300:
+                _, text = clean_body(res, MAX_FRAME)
+                raise ConnectionError(f"The MCP server did not take the new session: HTTP {res.status}: {text}")
+        return session
+
+    def http_error(self, message, res, text):
+        """The runtime's reply to an HTTP answer of 300 or more that is not an event stream, from its body `text`."""
+        if res.headers.get_content_type() == "application/json":
+            value = json.loads(text)
+            if isinstance(value, dict) and value.get("jsonrpc") == "2.0" and isinstance(value.get("error"), dict):
+                value["id"] = message.get("id")
+                write_rpc(clean_rpc(value))
+                return
+        write_rpc(rpc_error(message, f"HTTP {res.status}: {text}"))
 
     def start_reader(self, target):
         with self.lock:
@@ -825,16 +902,31 @@ class RemoteMCP:
         init = message.get("method") == "initialize"
         asks = "id" in message and "method" in message
         body = json.dumps(message).encode()
+        if self.opening is not None and not init:
+            self.reopen()       # (T-12616) a token that did not open this session: a new one first, so nothing to retry
         used = self.token() if self.bearer_file else None
-        with self.request(self.endpoint, "POST", self.headers, body, patient=asks, cancel=asks) as res:
+        with self.lock:
+            headers, generation = dict(self.headers), self.generation
+        stale = False
+        with self.request(self.endpoint, "POST", headers, body, patient=asks, cancel=asks, token=used) as res:
             asked = res.status == 401 and again and self.renew is not None and self.asked()
             # the token ended and the helper took the ask: this one call goes again once, and only with a new token
             # (renewed); with none, this 401 is its reply, never a second send that is certain to fail (T-12358)
             retry = asked and self.renewed(used)
             if asked and getattr(getattr(CURRENT, "call", None), "cancelled", False):
                 raise Cancelled("The runtime cancelled the call.")
-            if retry:
+            text = None
+            if not retry and again and not init and self.opening is not None and headers.get("Mcp-Session-Id") and \
+                    res.status in (403, 404) and res.headers.get_content_type() != "text/event-stream":
+                _, text = clean_body(res, MAX_FRAME)
+                # the server ran nothing: it does not know the session (404), or it holds it for the token that
+                # opened it (SESSION_REFUSED). One new session, and this call once more; never a third send
+                stale = res.status == 404 or SESSION_REFUSED in text
+            if retry or stale:
                 pass
+            elif text is not None:
+                self.http_error(message, res, text)     # another 403 or 404, as it came
+                return
             elif init and res.status in (404, 405):
                 pass                # Older HTTP+SSE transport. Only initialize may be retried.
             else:
@@ -842,25 +934,19 @@ class RemoteMCP:
                 if init and 200 <= res.status < 300 and session_id:
                     if not re.fullmatch(r"[!-~]{1,1024}", session_id):
                         raise ValueError("Invalid MCP session id.")
-                    self.headers["Mcp-Session-Id"] = session_id
+                    with self.lock:
+                        self.headers["Mcp-Session-Id"], self.session_token = session_id, used
+                        self.opening = message
                 if 200 <= res.status < 300 and message.get("method") == "notifications/initialized":
+                    self.ready = message
                     self.start_reader(self.receive_notifications)
                 if res.status == 202:
                     if "id" in message and "method" in message:
                         write_rpc(rpc_error(message, "The server accepted the request without a reply."))
                     return
-                if res.status >= 300 and res.headers.get_content_type() not in ("application/json", "text/event-stream"):
+                if res.status >= 300 and res.headers.get_content_type() != "text/event-stream":
                     _, text = clean_body(res, MAX_FRAME)
-                    write_rpc(rpc_error(message, f"HTTP {res.status}: {text}"))
-                    return
-                if res.status >= 300 and res.headers.get_content_type() == "application/json":
-                    _, text = clean_body(res, MAX_FRAME)
-                    value = json.loads(text)
-                    if isinstance(value, dict) and value.get("jsonrpc") == "2.0" and isinstance(value.get("error"), dict):
-                        value["id"] = message.get("id")
-                        write_rpc(clean_rpc(value))
-                    else:
-                        write_rpc(rpc_error(message, f"HTTP {res.status}: {text}"))
+                    self.http_error(message, res, text)
                     return
                 for answer in rpc_messages(res):
                     if init and isinstance(answer.get("result"), dict):
@@ -875,6 +961,11 @@ class RemoteMCP:
                 if "id" in message and "method" in message:
                     write_rpc(rpc_error(message, "The MCP response ended without a reply."))
                 return
+        if stale:
+            if getattr(getattr(CURRENT, "call", None), "cancelled", False):
+                raise Cancelled("The runtime cancelled the call.")
+            self.reopen(generation)
+            return self.call(message, again=False)
         if retry:                   # with the new token; with no helper, or none came, the 401 was the reply
             return self.call(message, again=False)
         self.start_legacy()

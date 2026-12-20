@@ -686,6 +686,9 @@ NOT_TOOLS = {
     "/ui/people/{}/links": "an invite to a member's Founderizer app (Founderizer for Teams), whose one line lets a "
                            "device ask to join: a tool's answer stays in a model's transcript, and an invite must not; "
                            "the owner's app writes it into the file that the owner sends",
+    "/ui/people/accounts": "fleet-level Founderizer for Teams account policy (join mode, owner recovery P-256 keys, "
+                           "signed hub-key reset after restore): only the owner's own app or enrolled device may "
+                           "change account trust settings, never an AI session or MCP tool",
     "/ui/owner/devices/{}/push": "the phone's own push token, which the route takes from the phone only",
     "/ui/owner/devices/{}/recovery": "the recovery code, sealed on the owner's own Mac to a phone's own key once that key "
                                      "matches the one-time value of that app's QR",

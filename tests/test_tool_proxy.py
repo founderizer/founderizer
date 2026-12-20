@@ -1075,6 +1075,236 @@ class MintedToken(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(folder)), ["dev.T-3.f73616d706c65.json", "h.sock"])   # it writes none
 
 
+REFUSED = "MCP session belongs to a different authenticated agent."
+
+
+class BoundSession(BaseHTTPRequestHandler):
+    """A stand-in of the CRM's MCP server (T-12616): it binds each session to the token of its initialize, and answers
+    HTTP 403 REFUSED to a request of that session with any other token, 404 to a session that it does not know (gone),
+    and runs each other tools/call once, into `ran`. Each initialize is kept in `inits` as (token, params)."""
+
+    def log_message(self, *args):
+        pass
+
+    def answer(self, status, value=None, session=None):
+        body = json.dumps(value).encode() if value is not None else b""
+        self.send_response(status)
+        if value is not None:
+            self.send_header("Content-Type", "application/json")
+        if session:
+            self.send_header("Mcp-Session-Id", session)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        server = self.server
+        message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        token = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+        session = self.headers.get("Mcp-Session-Id")
+        with server.mutex:
+            server.posts.append((message.get("method"), message.get("id"), token, session))
+        if message.get("method") == "initialize":
+            time.sleep(server.init_delay)
+            if server.refuse_init:
+                return self.answer(403, {"error": {"code": "forbidden", "message": "No new sessions."}})
+            with server.mutex:
+                server.inits.append((token, message.get("params")))
+                made = f"session-{len(server.inits)}"
+                server.sessions[made] = token
+            return self.answer(200, {"jsonrpc": "2.0", "id": message["id"], "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "crm", "version": "1"}}},
+                session=made)
+        with server.mutex:
+            bound = server.sessions.get(session)
+        if bound is None:
+            return self.answer(404, {"error": {"code": "not_found", "message": "Unknown MCP session."}})
+        if bound != token or server.refuse_all and "id" in message:     # refuse_all: each call of a session
+            return self.answer(403, {"error": {"code": "forbidden", "message": REFUSED}})
+        if server.deny:
+            return self.answer(403, {"error": {"code": "forbidden", "message": "Not allowed to read this ticket."}})
+        if "id" not in message:
+            return self.answer(202)
+        with server.mutex:
+            server.ran.append((message.get("method"), message["id"], session))
+        self.answer(200, {"jsonrpc": "2.0", "id": message["id"],
+                          "result": {"content": [{"type": "text", "text": "ok"}]}})
+
+    def do_GET(self):
+        self.answer(405)
+
+    def do_DELETE(self):
+        token = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+        with self.server.mutex:
+            self.server.deleted.append((self.headers.get("Mcp-Session-Id"), token))
+            self.server.sessions.pop(self.headers.get("Mcp-Session-Id"), None)
+        self.answer(200)
+
+
+class SessionRenewal(unittest.TestCase):
+    """T-12616: after #138 the helper writes a new minted token into the bearer file while the session runs, and the
+    tool proxy put it on each request, but on the MCP session that the first token opened: the CRM refused each call
+    after a renewal (HTTP 403 REFUSED) until the session restarted. Now the proxy opens a new MCP session with the
+    client's own initialize and the token of now (a) before a request when the file's token is not the one that opened
+    the session, with no retry, because nothing was sent, and (b) once after a 404 or that 403 to a request of the
+    session, whose server ran nothing, and sends that call again once. One new session for parallel calls, no loop
+    when the new session is refused too, and any other 403 reaches the runtime as it came."""
+
+    INIT = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {"roots": {}},
+        "clientInfo": {"name": "runtime", "version": "9"}}}
+    READY = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+
+    def setUp(self):
+        import tool_proxy
+        self.tool_proxy = tool_proxy
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), BoundSession)
+        httpd.mutex, httpd.posts, httpd.inits, httpd.sessions = threading.Lock(), [], [], {}
+        httpd.ran, httpd.deleted, httpd.init_delay = [], [], 0
+        httpd.refuse_init = httpd.refuse_all = httpd.deny = False
+        self.httpd = httpd
+        port = self.enterContext(serving(httpd))
+        folder = tempfile.mkdtemp(prefix="fleet-bound-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        self.held = os.path.join(folder, "dev.T-3.f73616d706c65.json")
+        self.give("tok_crm_1.abcdefgh")
+        self.replies = []
+        out = patch.object(tool_proxy, "write_rpc", lambda message, wait=True: self.replies.append(message))
+        out.start()
+        self.addCleanup(out.stop)
+        env = patch.dict(os.environ, TEST_MCP_TOKEN="start-token-1")
+        env.start()
+        self.addCleanup(env.stop)
+        self.session = tool_proxy.RemoteMCP(f"http://127.0.0.1:{port}/mcp", "TEST_MCP_TOKEN", bearer_file=self.held)
+        self.addCleanup(self.session.close)
+
+    def give(self, token):
+        Path(self.held).write_text(json.dumps({"token": token}))
+
+    def open(self):
+        self.session.call(dict(self.INIT))
+        self.session.call(dict(self.READY))
+        self.assertEqual(self.replies[0]["result"]["protocolVersion"], "2025-06-18")
+        self.replies.clear()
+
+    def tool(self, ident):
+        message = {"jsonrpc": "2.0", "id": ident, "method": "tools/call",
+                   "params": {"name": "create_note", "arguments": {"text": "once"}}}
+        try:
+            self.session.call(message)
+        except Exception as error:          # as the proxy's deliver(): a raised call is the runtime's error reply
+            self.replies.append(self.tool_proxy.rpc_error(message, self.tool_proxy.failure_message(error)))
+
+    def calls(self):
+        return [p for p in self.httpd.posts if p[0] == "tools/call"]
+
+    def test_a_call_after_a_renewal_opens_a_new_session_with_the_new_token_and_runs_once(self):
+        self.open()
+        self.tool(1)
+        self.give("tok_crm_2.abcdefgh")                         # the helper renewed the token
+        self.tool(2)
+        self.assertEqual([r.get("id") for r in self.replies], [1, 2])   # no reply of the replayed initialize
+        self.assertTrue(all("result" in r for r in self.replies), self.replies)
+        self.assertEqual(self.httpd.inits, [("tok_crm_1.abcdefgh", self.INIT["params"]),
+                                            ("tok_crm_2.abcdefgh", self.INIT["params"])])   # the client's own
+        self.assertEqual([c[1:] for c in self.calls()],         # sent once: re-opened before, no 403, no retry
+                         [(1, "tok_crm_1.abcdefgh", "session-1"), (2, "tok_crm_2.abcdefgh", "session-2")])
+        self.assertEqual([r[:2] for r in self.httpd.ran], [("tools/call", 1), ("tools/call", 2)])
+        ready = [p for p in self.httpd.posts if p[0] == "notifications/initialized"]
+        self.assertEqual([p[2:] for p in ready], [("tok_crm_1.abcdefgh", "session-1"),
+                                                  ("tok_crm_2.abcdefgh", "session-2")])
+        self.assertEqual(self.httpd.deleted, [("session-1", "tok_crm_1.abcdefgh")])    # the old one, best-effort
+        self.assertEqual(self.session.headers.get("MCP-Protocol-Version"), "2025-06-18")
+        self.tool(3)                                            # the same token: no other session
+        self.assertEqual(len(self.httpd.inits), 2)
+
+    def test_a_404_or_the_session_refusal_opens_a_new_session_once_and_sends_the_call_once_more(self):
+        self.open()
+        for what in ("gone", "bound to another"):
+            with self.subTest(what=what):
+                before, ran = len(self.httpd.inits), len(self.httpd.ran)
+                with self.httpd.mutex:
+                    current = self.session.headers["Mcp-Session-Id"]
+                    if what == "gone":
+                        del self.httpd.sessions[current]
+                    else:
+                        self.httpd.sessions[current] = "tok_of_someone_else.abcdefgh"
+                self.replies.clear()
+                self.tool(7)
+                self.assertIn("result", self.replies[-1], self.replies)
+                self.assertEqual(len(self.replies), 1)
+                self.assertEqual(len(self.httpd.inits), before + 1)
+                self.assertEqual(len(self.httpd.ran), ran + 1)  # the server ran it once: the first send ran nothing
+
+    def test_no_loop_when_the_new_session_is_refused_too(self):
+        self.open()
+        self.give("tok_crm_2.abcdefgh")
+        self.httpd.refuse_init = True                           # (a): the new session is refused: no send at all
+        self.tool(1)
+        self.assertEqual((len(self.replies), "error" in self.replies[-1]), (1, True), self.replies)
+        self.assertEqual(([p[0] for p in self.httpd.posts[2:]], self.httpd.ran), (["initialize"], []))
+        self.httpd.refuse_init = False                          # (b): a new session, and its call refused again
+        self.give("tok_crm_1.abcdefgh")
+        self.httpd.refuse_all, start = True, len(self.httpd.posts)
+        self.replies.clear()
+        self.tool(2)
+        self.assertEqual(len(self.replies), 1)
+        self.assertIn(REFUSED, self.replies[0]["error"]["message"])
+        self.assertEqual([p[0] for p in self.httpd.posts[start:]],
+                         ["tools/call", "initialize", "notifications/initialized", "tools/call"])
+        self.assertEqual(self.httpd.ran, [])
+
+    def test_parallel_calls_after_a_renewal_share_one_new_session(self):
+        self.open()
+        self.give("tok_crm_2.abcdefgh")
+        self.httpd.init_delay = .3                              # the new initialize is slow: the calls meet in it
+        threads = [threading.Thread(target=self.tool, args=(i,)) for i in range(10, 16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual([i[0] for i in self.httpd.inits], ["tok_crm_1.abcdefgh", "tok_crm_2.abcdefgh"])
+        self.assertEqual(sorted(r[1] for r in self.httpd.ran), list(range(10, 16)))
+        self.assertEqual(sorted(r["id"] for r in self.replies if "result" in r), list(range(10, 16)))
+
+    def test_another_403_reaches_the_runtime_as_it_came(self):
+        self.open()
+        self.httpd.deny = True
+        self.tool(4)
+        body = json.dumps({"error": {"code": "forbidden", "message": "Not allowed to read this ticket."}})
+        self.assertEqual(self.replies, [self.tool_proxy.rpc_error({"jsonrpc": "2.0", "id": 4, "method": "tools/call"},
+                                                                  f"HTTP 403: {body}")])
+        self.assertEqual((len(self.httpd.inits), len(self.calls())), (1, 1))     # no new session, no second send
+
+    def test_a_401_retry_opens_a_new_session_with_the_new_token(self):
+        """The helper's renewal on a 401 ask (#138) gives a new token: the call that goes again opens a new session
+        first, and runs once."""
+        self.open()
+        with self.httpd.mutex:                                  # the first token ended
+            self.httpd.sessions[self.session.headers["Mcp-Session-Id"]] = "ended"
+        self.session.renew = ("unused.sock", ("T-3", "0123456789ab", "1"))
+        asked = []
+
+        def ask():
+            asked.append(1)
+            self.give("tok_crm_2.abcdefgh")
+            return True
+        real = BoundSession.do_POST
+
+        def expired(handler):                                   # 401 for the ended token, as the CRM answers
+            token = (handler.headers.get("Authorization") or "").removeprefix("Bearer ")
+            if token == "tok_crm_1.abcdefgh":
+                handler.rfile.read(int(handler.headers["Content-Length"]))
+                return handler.answer(401, {"error": "the token ended"})
+            return real(handler)
+        with patch.object(self.session, "asked", ask), patch.object(BoundSession, "do_POST", expired):
+            self.tool(5)
+        self.assertEqual((asked, len(self.replies)), ([1], 1))
+        self.assertIn("result", self.replies[0], self.replies)
+        self.assertEqual([r[1] for r in self.httpd.ran], [5])
+        self.assertEqual(self.httpd.inits[-1][0], "tok_crm_2.abcdefgh")
+
+
 class Legacy(unittest.TestCase):
     def test_http_sse_initialize_and_tool_call_share_a_checked_endpoint(self):
         import queue

@@ -3457,11 +3457,13 @@ def knowledge_fts_scores(entries, texts, words):
 
 def search_block(n, entry, lines, hits, named, words):
     """One file of a search result: its path and title, then up to three of its best lines (most words first) with the
-    line before and the line after each, numbered as in the file: "12:" has a word, "11-" is next to such a line."""
+    line before and the line after each, numbered as in the file: "12:" has a word, "11-" is next to such a line.
+    Files outside knowledge/owner/ and knowledge/services.md carry KNOWLEDGE_DATA_LINE on their header."""
     best = sorted(hits, key=lambda i: (-len(hits[i]), i))[:3]
     shown = sorted({j for i in best for j in (i - 1, i, i + 1) if 0 <= j < len(lines)})
+    note = f". {KNOWLEDGE_DATA_LINE}" if knowledge_is_data(entry) else ""
     out = [f"{n}. {entry['path']} ({entry['title']}): {len(named.union(*hits.values()))} of {len(words)} words, "
-           f"matching lines: {len(hits)}"]
+           f"matching lines: {len(hits)}{note}"]
     for before, i in zip([None] + shown, shown):
         if before is not None and i > before + 1:
             out.append("   --")

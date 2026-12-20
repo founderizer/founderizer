@@ -606,10 +606,21 @@ def join_answer_rows(request_id, kind, need, value, chosen, client, recipient, t
     the answer reaches the state read, the history, the answered card and the iPhone); with no part, only a press of
     Refuse came here (phone_submit), and the item keeps that. The event is the owner's own and read at once, so no
     agent's session reads the answer, and the ui_requests row keeps the same words, and the place (owner_message_rows').
-    Returns the event ID."""
+    The part gets the hand of the request (request_hand), so that its own commit holds an account device's Let in to
+    the owner's own hand also for a caller that did not run phone_submit's checks. Returns the event ID."""
     in_transaction("join_answer_rows")
     links = teams_part("person_links")
-    words = links.join_rows(need, value, chosen, t0) if links else value
+    before = licence_before() if links else None
+    words = links.join_rows(need, value, chosen, t0, hand) if links else value
+    if links:
+        try:
+            licence_room(before)            # Gap 1 / D147: any let-in past licences rolls back whole
+        except Refusal as e:
+            extra = getattr(e, "extra", None) or {}
+            if extra.get("code") != "licence_full":
+                raise
+            raise Refusal(409, "No licence is free.",
+                          extra=dict(extra, code="join_no_licence")) from None
     DB.execute("UPDATE needs SET answer=?,answered=?,chosen=? WHERE id=?", (words, t0, chosen, need["id"]))
     event_id = DB.execute("INSERT INTO events(agent,kind,task,text,created,extra,read_at) VALUES(?,?,?,?,?,?,?)",
                           ("owner", "say", None, f"[owner] Answer to Needs-you N-{need['id']}: {words}", t0, "{}",
@@ -3495,6 +3506,13 @@ def save_chat_app(body):
             team["chat_apps"] = conf
         else:
             team.pop("chat_apps", None)
+        if account is not None:
+            try:
+                validate_team(team)
+            except ValueError as e:
+                raise Refusal(400, str(e)) from None
+            before = licence_before()
+            licence_room(before, team=team)     # Gap 1 / D147: enabling/adding a chat account past licences is refused
         return True
     done = "removed" if account is None else "changed"
     result = save_integration(body["base_sha256"], change, f"Owner {done} the chat app account {aid}", left=left)

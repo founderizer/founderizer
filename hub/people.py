@@ -319,9 +319,11 @@ def conversation_notice_again(t0, person=None, app=None, handle=None):
 def start_conversations():
     """The hub's start: once, the marks of the chats of before (settle_conversation_notices), and then what turning
     contacts.v2 on does (contacts_v2_on) for a team.json that came with it on, so that a switch at the same start as
-    the release of the marks starts over the marks that the settle wrote."""
+    the release of the marks starts over the marks that the settle wrote. Also records the grandfathered free floor
+    once if SHOP_OPEN is True and no Teams token exists."""
     settle_conversation_notices()
     contacts_v2_on()
+    licence_free_floor_settle()
 
 
 def settle_conversation_notices():
@@ -2188,6 +2190,7 @@ def person_add_rows(name, role, handles, t0, note=None, daily=None, agents=None)
         raise Refusal(409, code="people_most", names={"most": PEOPLE_MAX})
     for h in handles:
         person_handle_free(h, None)
+    before = licence_before()
     links = teams_part("person_links", need=True) if any(h["app"] == BUILT_IN_APP for h in handles) else None
     pid = DB.execute("INSERT INTO people(id,name,role,note,daily,added) VALUES(?,?,?,?,?,?)",
                      (unused_id("people"), name, role, note, daily, t0)).lastrowid
@@ -2202,6 +2205,7 @@ def person_add_rows(name, role, handles, t0, note=None, daily=None, agents=None)
             h = links.handle(h, pid, t0)
         DB.execute("INSERT INTO person_handles(app,handle,person,name,added) VALUES(?,?,?,?,?)",
                    (h["app"], h["handle"], pid, h["name"], t0))
+    licence_room(before)            # Gap 1 / D147: a new person who counts past the licences is refused whole
     given = agents if agents is not None else person_agents(pid)
     log_row("owner", f"added the {role} P-{pid} with {', '.join(given) if given else 'no agent'}")
     return (person, *done)

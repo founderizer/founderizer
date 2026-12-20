@@ -3184,8 +3184,10 @@ class UiRoutes:
                 hand_refused(CALL.hand, "unblock_from_tool", f"an unblock of P-{p['id']}", self.client_address[0])
                 raise Refusal(409, code="unblock_from_tool")
             changed = sorted(set(body) - {"id"})
+            raises = any(k in body for k in ("role", "daily", "agents", "role_access", "scopes")) or body.get("blocked") is False
             done = ([], [], [])
             with transaction():
+                before = licence_before() if raises else None
                 # P2 piece 2: the mail choices as they were, for the agents that the whole save keeps (a role's set
                 # and the owner's ticks write the list one after the other, and each write drops what it leaves out)
                 kept = DB.execute("SELECT * FROM mail_choices WHERE person=?", (p["id"],)).fetchall()
@@ -3204,11 +3206,14 @@ class UiRoutes:
                     DB.execute("UPDATE people SET blocked=? WHERE id=?", (t0 if body["blocked"] else None, p["id"]))
                     if body["blocked"]:         # L3 (AUTONOMY.md P3): blocking a person ends their standing items
                         standing_person_rows(p["id"], f"{p['name']} is blocked", t0)
+                        conversation_sessions_end(t0, f"{p['name']} is blocked", person=p["id"])
                 if "agents" in body:
                     person_agents_rows(p, body["agents"], t0)
                 if "scopes" in body:        # person access plan, sections 2 and 7
                     done = tuple(one + more for one, more in zip(done, person_scope_rows(p, body["scopes"], t0)))
                 mail_kept_rows(p["id"], kept)
+                if raises:
+                    licence_room(before)        # Gap 1 / D147: role/unblock/daily/agent raise refused past cap
             # after the commit, as person_remove ends a removed person's work: the open work that a newly narrowed
             # conversation opened before its list, and the tokens that the hub kept for the changed conversations
             person_scope_done(p, *done)
@@ -3269,15 +3274,19 @@ class UiRoutes:
             if body["app"] == BUILT_IN_APP:         # Teams design 4, S6: the part makes the row's link, in one write
                 links = teams_part("person_links", need=True)
                 with transaction():
+                    before = licence_before()
                     body = dict(body, **links.handle(body, pid, t0))
                     DB.execute("INSERT INTO person_handles(app,handle,person,name,added) VALUES(?,?,?,?,?)",
                                (body["app"], body["handle"], pid, body["name"], t0))
                     conversation_notice_again(t0, pid, body["app"], body["handle"])   # its chat starts over (B5 0w)
+                    licence_room(before)
             else:
                 with transaction():
+                    before = licence_before()
                     DB.execute("INSERT INTO person_handles(app,handle,person,name,added) VALUES(?,?,?,?,?)",
                                (body["app"], body["handle"], pid, body["name"], t0))
                     conversation_notice_again(t0, pid, body["app"], body["handle"])
+                    licence_room(before)            # Gap 1 / D147: a first chat handle past the licences is refused
             log("owner", f"gave P-{pid} a {CHAT_APP_NAMES.get(body['app'], body['app'])} handle")
             return {"person": person_view(p, t0)}
         return self.ui_command(f"people/{pid}/handles", read, act)
@@ -3383,8 +3392,10 @@ class UiRoutes:
             # open invite holds from a closed role to one with tools is the owner's own hand's. The writes below say
             # what each person reads after them, so they run, and a widening rolls them back (RoleWidens).
             held = [(p, role_closed(p)) for p in read_rows("SELECT * FROM people")]     # each read before the write
+            raises = bool(role["tools"]) or "daily" in body or sets is not None or new != name
             try:
                 with transaction():
+                    before = licence_before() if raises else None
                     if not old:
                         DB.execute("INSERT INTO roles(name,prompt,tools,daily,created,updated) VALUES(?,?,?,?,?,?)",
                                    (name, role["prompt"], int(role["tools"]), role["daily"], t0, t0))
@@ -3411,6 +3422,8 @@ class UiRoutes:
                     log_row("owner", f"added the role {name}" if not old else
                             f"changed the role {name}{' to ' + new if new != name else ''}: "
                             f"{', '.join(changed) or 'nothing'}")
+                    if raises:
+                        licence_room(before)        # Gap 1 / D147: turning tools on or widening role set past cap
             except RoleWidens:
                 hand_refused(CALL.hand, "role_from_tool", f"a change of the role {name} that gives tools to a person "
                                                           f"whom a bind or an invite holds", self.client_address[0])
@@ -3454,8 +3467,12 @@ class UiRoutes:
                         raise ValueError(f"{key} {e}") from None
             facts = runtime_facts_changes(data["runtime_facts"]) if "runtime_facts" in data else {}
             return {"settings": changes, "runtime_facts": facts, "only_unset": data.get("only_unset", False)}
-        return self.ui_command("settings", read, lambda body: save_settings(body["settings"], body["runtime_facts"],
-                                                                            body["only_unset"]), unlocked=True)
+        def act(body):
+            if "contacts.v2" in body["settings"]:       # the seat count and its commit in one hold (licence_room),
+                with kit_lock():                        # in the turn of the hub's writes (KIT)
+                    return save_settings(body["settings"], body["runtime_facts"], body["only_unset"])
+            return save_settings(body["settings"], body["runtime_facts"], body["only_unset"])
+        return self.ui_command("settings", read, act, unlocked=True)
 
     def ui_conversations(self, query):
         """GET /ui/conversations: every conversation between an agent and a person, newest first. agent= and person=
@@ -3539,7 +3556,11 @@ class UiRoutes:
         def act(body):
             if not q1("SELECT 1 FROM owner_handles WHERE app=? AND id=?", (body["app"], body["id"])):
                 raise Refusal(404, "no such owner handle")
-            q("DELETE FROM owner_handles WHERE app=? AND id=?", (body["app"], body["id"]))
+            with transaction():
+                before = licence_before()
+                DB.execute("DELETE FROM owner_handles WHERE app=? AND id=?", (body["app"], body["id"]))
+                # Gap 1 / D147: removing an owner handle can re-enable a person's matching handle
+                licence_room(before)
             log("owner", f"removed an owner handle of {CHAT_APP_NAMES[body['app']]}")
             return {"app": body["app"], "id": body["id"], "deleted": True}
         return self.ui_command("people/handles", read, act)

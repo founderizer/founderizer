@@ -1150,6 +1150,18 @@ def team_read():
 
 
 @contextlib.contextmanager
+def team_as(team):
+    """Run reads in this thread as if `team` were team.json (used to check licence_users before committing a
+    candidate team.json edit such as contacts.v2 or chat_apps)."""
+    prev = SNAP.team
+    SNAP.team = team
+    try:
+        yield
+    finally:
+        SNAP.team = prev
+
+
+@contextlib.contextmanager
 def state_moment():
     """The records, the change token, the clock and the team as they were at one moment, for a read of the state.
     Yields (the change token, the time) of that moment.

@@ -175,8 +175,8 @@ class Isolation(test_agent_auth.Routes):
                 with e:
                     return e.code, json.loads(e.read())
         self.assertEqual(files("alpha", test_agent_auth.BOX, "alpha"),
-                         (200, {"files": {"knowledge/owner/pricing.md": SECRET}}))
-        self.assertEqual(files("solo", SOLO, "solo"), (200, {"files": {}}))
+                         (200, {"files": {"knowledge/owner/pricing.md": SECRET}, "page": []}))
+        self.assertEqual(files("solo", SOLO, "solo"), (200, {"files": {}, "page": []}))
         self.assertEqual(files("alpha", SOLO, "solo")[0], 403)
         def unread(agent, rev, strict=False):       # git fails: a read that is not strict says "no files"
             if strict:
@@ -224,12 +224,51 @@ class Isolation(test_agent_auth.Routes):
                 "knowledge/owner/pricing.md": SECRET,
                 "knowledge/owner/prices.md": "(knowledge/owner/prices.md is not given to a reviewer: its text "
                                              "comes from a web page each day, and an agent of this fleet may "
-                                             "change that page.)"}})
+                                             "change that page.)"}, "page": []})
         code, said = save(None)          # the owner's save, which lists the page for a reviewer, says why
         self.assertEqual((code, said.get("error")), (400, "alpha reviews the work of the team, so it takes no "
                                                          "knowledge file whose text comes from a web page that an "
                                                          "agent may change: leave knowledge/owner/prices.md out "
                                                          "of its Knowledge files"))
+
+    def test_the_helper_answer_names_each_owner_file_whose_text_comes_from_a_web_page(self):
+        """Item 62, part 2: GET /helper/knowledge/<agent> lists sorted paths of given page-sourced owner files under
+        "page" (always present, [] when none), leaving out files replaced for a reviewer so closed starts can head
+        page-sourced owner files as data."""
+        def ask(agent):
+            req = urllib.request.Request(f"{self.base}/helper/knowledge/{agent}", headers={
+                "Authorization": "Bearer " + KEYS[agent], "X-Test-Source": test_agent_auth.BOX})
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30) as r:
+                return r.status, json.loads(r.read())
+
+        self.assertEqual(ask("alpha"), (200, {"files": {"knowledge/owner/pricing.md": SECRET}, "page": []}))
+        zeta = (b"# Zeta\n\nSource: https://shop.example.test/zeta \xc2\xb7 fetched 2026-12-01\n\n"
+                b"Zeta page text.\n")
+        beta = (b"# Beta\n\nSource: http://shop.example.test/beta \xc2\xb7 fetched 2026-12-01\n\n"
+                b"Beta page text.\n")
+        hub.knowledge_add("knowledge/owner/zeta.md", zeta)
+        hub.knowledge_add("knowledge/owner/beta.md", beta)
+        listed = next(p for p in self.request("/ui/profiles?db=test-generation")[1]["profiles"]
+                      if p["agent"] == "alpha")
+        sections = [s for s in listed["sections"] if s["key"] != "knowledge_files"] + [
+            {"key": "knowledge_files", "title": "Knowledge files",
+             "text": "- knowledge/owner/pricing.md\n- knowledge/owner/zeta.md\n- knowledge/owner/beta.md"}]
+        code, _ = self.request("/ui/profiles/alpha", dict(
+            request_id=str(uuid.uuid4()), db="test-generation", base_sha256=listed["sha256"], sections=sections))
+        self.assertEqual(code, 200)
+        hub._revision_cache.update(at=0.0, value=None)
+        hub.KNOWLEDGE_CACHE = (None, [])
+        status, body = ask("alpha")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["page"], ["knowledge/owner/beta.md", "knowledge/owner/zeta.md"])
+        self.assertEqual(set(body["files"]), {
+            "knowledge/owner/pricing.md", "knowledge/owner/beta.md", "knowledge/owner/zeta.md"})
+        hub.TEAM["agents"]["alpha"]["reviewer"] = True
+        status, rev = ask("alpha")
+        self.assertEqual(status, 200)
+        self.assertEqual(rev["page"], [])
+        self.assertIn("not given to a reviewer", rev["files"]["knowledge/owner/beta.md"])
+        self.assertIn("not given to a reviewer", rev["files"]["knowledge/owner/zeta.md"])
 
     def test_a_start_that_lacks_a_listed_file_is_a_fault_that_the_manager_and_the_reports_hear_once(self):
         """POST /helper/knowledge. The bug: an agent worked three days without the owner's rules in its starts, and no

@@ -35,7 +35,7 @@ TEAMS_CALLS = {         # feature -> the names of the functions that Core calls 
     # S11 count, S13 work_note, S14 link_agents (D85: the count of the licence's poll, licence_users); W1 3.1,
     # active_links: a person's active links, the gate of a run of a duty with a person (w1_linked)
     "person_links": ("start", "place", "handle", "handle_view", "person_rows", "link_rows", "join_check", "join_rows",
-                     "join_view", "ui_links", "count", "work_note", "link_agents",
+                     "join_view", "ui_links", "ui_accounts", "count", "work_note", "link_agents",
                      # W1 piece 2 (UI-API.md 1.414): whether a person's app link can draw an own_work card
                      "own_work_app", "active_links"),
     # D87, D88 and D90, the company's name and logo (teams_company.py): company_view for GET /ui/company and for the
@@ -129,10 +129,13 @@ class TeamsHost:
     draft_send: "Callable[..., Any]"
     draft_sends_run: "Callable[..., Any]"
     emit: "Callable[..., Any]"
+    entitlement_keys: "Callable[..., Any]"      # read only: the keys that sign a member account's grant keys
     google_key_ready: "Callable[..., Any]"
     google_sweep: "Callable[..., Any]"
     hand_refused: "Callable[..., Any]"
     in_transaction: "Callable[..., Any]"
+    licence_limit: "Callable[..., Any]"         # read only: the one licence seat ceiling (Gap 1)
+    licence_users: "Callable[..., Any]"         # read only: the count of the account bind's seat check and roster
     links_gone_rows: "Callable[..., Any]"
     log: "Callable[..., Any]"
     log_row: "Callable[..., Any]"
@@ -168,6 +171,7 @@ class TeamsHost:
     set_aside: "Callable[..., Any]"
     setting: "Callable[..., Any]"
     sql_step: "Callable[..., Any]"
+    standing_person_rows: "Callable[..., Any]"  # ends standing items when a member is ended and blocked (audit Bug B)
     teams_data_dir: "Callable[..., Any]"
     teams_licence: "Callable[..., Any]"
     teams_part: "Callable[..., Any]"
