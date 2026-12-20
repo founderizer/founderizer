@@ -114,15 +114,89 @@ def read_recovery_key(key_file=None, stdin=None):
         os.close(held)
 
 
+NO_KEY_MESSAGE = "the Recovery Code is never given on the command line: use stdin or --key-file"
+GENERIC_CLI_ERROR = "this command line is not accepted (values are not shown)"
+
+
+class KeySafeParser(argparse.ArgumentParser):
+    """An ArgumentParser that forces `allow_abbrev=False` and `exit_on_error=True`, and redacts command-line errors
+    through a strict allow-list so a typo like `--ke=CODE`, a failing `type=` converter, a `@file` read error, or a
+    subparser error never echoes a Recovery Code on stderr. The root parser must be a `KeySafeParser`; subparsers
+    created via `add_subparsers()` inherit `KeySafeParser` automatically."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.allow_abbrev = False
+        if not self.exit_on_error:
+            raise TypeError("KeySafeParser requires exit_on_error=True")
+
+    def add_subparsers(self, **kwargs):
+        parser_class = kwargs.setdefault("parser_class", type(self))
+        if not (isinstance(parser_class, type) and issubclass(parser_class, KeySafeParser)):
+            raise TypeError("KeySafeParser subparsers must use a KeySafeParser subclass")
+        return super().add_subparsers(**kwargs)
+
+    def _declared_options(self):
+        names = set()
+        for action in self._actions:
+            if action.option_strings:
+                names.add("/".join(action.option_strings))
+                names.update(action.option_strings)
+        return names
+
+    def _declared_required_names(self):
+        names = set()
+        for action in self._actions:
+            if action.dest == argparse.SUPPRESS:
+                continue
+            if action.option_strings:
+                names.add("/".join(action.option_strings))
+                names.update(action.option_strings)
+            else:
+                label = action.metavar if isinstance(action.metavar, str) else action.dest
+                if label:
+                    names.add(label)
+        return names
+
+    def _safe_error_text(self, message):
+        text = str(message)
+        if text == NO_KEY_MESSAGE:
+            return NO_KEY_MESSAGE
+        req_prefix = "the following arguments are required: "
+        if text.startswith(req_prefix):
+            items = [part.strip() for part in text[len(req_prefix):].split(",")]
+            declared = self._declared_required_names()
+            if items and all(item in declared for item in items):
+                return text
+            return GENERIC_CLI_ERROR
+        if text.startswith("argument ") and ": " in text:
+            head, detail = text.split(": ", 1)
+            option = head[len("argument "):]
+            if option in self._declared_options():
+                if detail == "expected one argument":
+                    return f"argument {option}: expected one argument"
+                return f"argument {option}: value not accepted (not shown)"
+        return GENERIC_CLI_ERROR
+
+    def error(self, message):
+        super().error(self._safe_error_text(message))
+
+
 class NoKeyOption(argparse.Action):
-    """`--key`: refused. Without it argparse reads `--key CODE` as a short form of `--key-file CODE`."""
+    """`--key`: refused explicitly so it gives a direct Recovery Code guidance message."""
 
     def __call__(self, parser, namespace, values, option_string=None):
-        parser.error("the Recovery Code is never given on the command line: use stdin or --key-file")
+        parser.error(NO_KEY_MESSAGE)
 
 
 def key_file_option(parser):
-    """The one option of a command for the key: --key-file. Without it the command reads stdin (read_recovery_key)."""
+    """The one option of a command for the key: --key-file. Without it the command reads stdin (read_recovery_key).
+    Requires a `KeySafeParser` with `exit_on_error=True` so prefix abbreviation stays off and no error echoes values."""
+    if not isinstance(parser, KeySafeParser):
+        raise TypeError("key_file_option requires a KeySafeParser")
+    if not parser.exit_on_error:
+        raise TypeError("key_file_option requires exit_on_error=True")
+    parser.allow_abbrev = False
     parser.add_argument("--key-file", metavar="FILE", help="a file of mode 600 with the Recovery Code or its "
                                                            "AGE-SECRET-KEY-1 key; without it, stdin gives the key")
     parser.add_argument("--key", action=NoKeyOption, nargs="?", help=argparse.SUPPRESS)

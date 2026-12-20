@@ -229,17 +229,76 @@ class KeyInput(unittest.TestCase):
             self.refused(lambda: hub.read_recovery_key(stdin=terminal), CODE)
 
     def test_the_command_line_takes_no_key(self):
-        """argparse reads `--key CODE` as a short form of `--key-file CODE`. Bug: the code is taken, or printed."""
-        parser = argparse.ArgumentParser()
+        """KeySafeParser forces allow_abbrev=False and allow-lists argparse errors so no typo, type= converter,
+        store_true value, @file error, or subparser error echoes a Recovery Code on stderr."""
+        with self.assertRaises(TypeError):
+            hub.key_file_option(argparse.ArgumentParser())
+        for bad in (False, 0, None):
+            with self.subTest(exit_on_error=bad), self.assertRaises(TypeError):
+                hub.KeySafeParser(exit_on_error=bad)
+            with self.subTest(positional_exit_on_error=bad), self.assertRaises(TypeError):
+                hub.KeySafeParser(None, None, None, None, [], argparse.HelpFormatter, "-", None, None, "error",
+                                  True, True, bad)
+        mutated = hub.KeySafeParser()
+        mutated.exit_on_error = False
+        with self.assertRaises(TypeError):
+            hub.key_file_option(mutated)
+
+        def bad_type(value):
+            raise argparse.ArgumentTypeError(f"bad {value}")
+
+        parser = hub.KeySafeParser(allow_abbrev=True, fromfile_prefix_chars="@")
         hub.key_file_option(parser)
+        self.assertFalse(parser.allow_abbrev)
         self.assertEqual(parser.parse_args(["--key-file", "a"]).key_file, "a")
         self.assertIsNone(parser.parse_args([]).key_file)
         self.assertNotIn("--key ", parser.format_help())
-        for line in (["--key", CODE], ["--key=" + CODE], ["--key"], ["--ke", CODE]):
+        parser.add_argument("--count", type=int)
+        parser.add_argument("--custom", type=bad_type)
+        parser.add_argument("--flag", action="store_true")
+        parser.add_argument("--mode", choices=("a", "b"))
+
+        def assert_refused(target, line, *, must_say=""):
             said = io.StringIO()
             with self.subTest(line=line), contextlib.redirect_stderr(said), self.assertRaises(SystemExit):
-                parser.parse_args(line)
-            self.assertNotIn(CODE, said.getvalue())
+                target.parse_args(line)
+            out = said.getvalue()
+            self.assertNotIn(CODE, out)
+            self.assertNotIn(CODE[:9], out)
+            if must_say:
+                self.assertIn(must_say, out)
+
+        assert_refused(parser, ["--key", CODE], must_say=hub.NO_KEY_MESSAGE)
+        assert_refused(parser, ["--key=" + CODE], must_say=hub.NO_KEY_MESSAGE)
+        assert_refused(parser, ["--key"], must_say=hub.NO_KEY_MESSAGE)
+        assert_refused(parser, ["--key-file"], must_say="argument --key-file: expected one argument")
+        assert_refused(parser, ["--custom", CODE], must_say="argument --custom: value not accepted (not shown)")
+        assert_refused(parser, ["--flag=" + CODE], must_say="argument --flag: value not accepted (not shown)")
+        for line in (["--ke", CODE], ["--ke=" + CODE], ["--key-f", CODE], ["--key-f=" + CODE], ["--key-f", "a"],
+                     ["--unknown=" + CODE], [CODE], ["--count=" + CODE], ["--count", CODE], ["--mode=" + CODE],
+                     ["@" + CODE]):
+            assert_refused(parser, line)
+
+        # Subparsers inherit KeySafeParser in both directions (option on parent, or option on subparser).
+        parent_opt = hub.KeySafeParser()
+        hub.key_file_option(parent_opt)
+        sub_a = parent_opt.add_subparsers(dest="cmd", required=True)
+        child_a = sub_a.add_parser("open")
+        self.assertIsInstance(child_a, hub.KeySafeParser)
+        self.assertFalse(child_a.allow_abbrev)
+        self.assertEqual(parent_opt.parse_args(["--key-file", "a", "open"]).key_file, "a")
+        for line in (["--ke=" + CODE, "open"], ["open", "--ke=" + CODE], ["--key", CODE, "open"]):
+            assert_refused(parent_opt, line)
+
+        child_opt = hub.KeySafeParser()
+        sub_b = child_opt.add_subparsers(dest="cmd", required=True)
+        child_b = sub_b.add_parser("open")
+        self.assertIsInstance(child_b, hub.KeySafeParser)
+        hub.key_file_option(child_b)
+        self.assertEqual(child_opt.parse_args(["open", "--key-file", "a"]).key_file, "a")
+        assert_refused(child_opt, ["open", "--key", CODE], must_say=hub.NO_KEY_MESSAGE)
+        for line in (["--ke=" + CODE, "open"], ["open", "--ke=" + CODE], ["open", "--key-f", CODE]):
+            assert_refused(child_opt, line)
 
 
 class Opening(unittest.TestCase):
