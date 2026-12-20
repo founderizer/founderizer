@@ -881,5 +881,80 @@ class Backlog(test_ui_api.OwnerAPI):
         self.assertNotIn("overdue", text)
 
 
+    # ---- the owner's read (GET /ui/backlog)
+
+    def snapshot(self):
+        return [tuple(r) for table in ("backlog_items", "backlog_links", "backlog_notices", "backlog_events", "kv")
+                for r in hub.q(f"SELECT * FROM {table} ORDER BY rowid")]
+
+    def test_ui1_the_owner_reads_every_board_live_and_writes_nothing(self):
+        """GET /ui/backlog: every board, newest first, open items by default, each with its live conditions, blocked
+        or ready, and its links as refs. Bug: the route is missing, hides a board, or writes a row."""
+        gate = self.new("wes", "Example gate", state="parked")
+        child = self.new("wes", "Example child", add_links=[{"relation": "blocked_by", "kind": "item",
+                                                             "ref": f"B-{gate}"}])
+        late = self.new("kai", "Example late", due_at=hub.now() - 60)
+        done = self.new("kai", "Example finished")
+        self.save("kai", id=f"B-{done}", state="done")
+        before = self.snapshot()
+        code, data = self.request("/ui/backlog?db=test-generation")
+        self.assertEqual(code, 200, data)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual([i["id"] for i in data["items"]], [f"B-{late}", f"B-{child}", f"B-{gate}"])
+        self.assertEqual((data["state"], data["agent"], data["next"]), ("open", None, None))
+        self.assertEqual(data["counts"], {"queued": 2, "active": 0, "parked": 1, "done": 1, "dropped": 0,
+                                          "do_not_build": 0})
+        got = {i["id"]: i for i in data["items"]}
+        self.assertEqual((got[f"B-{child}"]["blocked"], got[f"B-{child}"]["ready"]), (True, False))
+        self.assertEqual(got[f"B-{child}"]["links"], [{"relation": "blocked_by", "kind": "item", "ref": f"B-{gate}",
+                                                       "label": ""}])
+        self.assertEqual((got[f"B-{late}"]["ready"], got[f"B-{late}"]["conditions"]), (True, ["overdue"]))
+        self.assertIsNone(got[f"B-{late}"]["fault"])
+        code, data = self.request("/ui/backlog?db=test-generation&agent=kai&state=done")
+        self.assertEqual(([i["id"] for i in data["items"]], data["counts"]["queued"]), ([f"B-{done}"], 1))
+        code, data = self.request("/ui/backlog?db=test-generation&limit=2")
+        self.assertEqual(([i["id"] for i in data["items"]], data["next"]), ([f"B-{late}", f"B-{child}"], child))
+        code, data = self.request(f"/ui/backlog?db=test-generation&before={data['next']}")
+        self.assertEqual([i["id"] for i in data["items"]], [f"B-{gate}"])
+        self.assertEqual(self.request("/ui/backlog?db=old")[0], 409)
+        self.assertEqual(self.request("/ui/backlog")[0], 409)
+        self.assertEqual(self.request("/ui/backlog?db=test-generation&agent=nobody")[0], 404)
+        self.assertEqual(self.request("/ui/backlog?db=test-generation&state=blocked")[0], 400)
+        self.assertEqual(self.request("/ui/backlog?db=test-generation&limit=0")[0], 400)
+        self.assertEqual(self.request("/ui/backlog?db=test-generation&limit=abc")[0], 400)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_ui2_a_faulted_item_keeps_its_columns_and_names_its_fault(self):
+        """A stored ref of no form: the read still answers, the item keeps its columns and links, and fault names the
+        exception (spec 4.2). Bug: one bad row breaks the owner's read."""
+        good = self.new("wes", "Example good", due_at=hub.now() - 60)
+        bad = self.new("wes", "Example broken")
+        hub.q("INSERT INTO backlog_links(item_id,relation,target_kind,target_ref,created,created_by) "
+              "VALUES(?,?,?,?,?,?)", (bad, "blocked_by", "task", "T-x", hub.now(), "wes"))
+        with patch.object(hub, "print_fault") as fault:
+            code, data = self.request("/ui/backlog?db=test-generation")
+        self.assertEqual(code, 200, data)
+        self.assertTrue(fault.called)
+        got = {i["id"]: i for i in data["items"]}
+        self.assertEqual((got[f"B-{bad}"]["fault"], got[f"B-{bad}"]["conditions"], got[f"B-{bad}"]["title"]),
+                         ("BacklogFault", [], "Example broken"))
+        self.assertEqual(got[f"B-{bad}"]["links"][0]["ref"], "T-x")
+        self.assertEqual((got[f"B-{good}"]["fault"], got[f"B-{good}"]["conditions"]), (None, ["overdue"]))
+
+    def test_ui3_the_route_is_typed_and_draws_nothing_new(self):
+        """The route is an owner route of its own with no feature name, so no app draws a new element, and owner_mcp
+        says why it is no tool. Bug: an untyped route, or a ui_features name that an app would draw."""
+        def text(*path):
+            with open(os.path.join(ROOT, *path), encoding="utf-8") as f:
+                return f.read()
+        routes = text("api", "owner_routes.py")         # read as text: no import of a module that keeps a HOME
+        self.assertIn('    Route("GET", "/ui/backlog"),\n', routes)
+        self.assertNotIn('"backlog"', routes)
+        self.assertIn('\n    "/ui/backlog": ', text("owner_mcp.py"))
+        with open(os.path.join(ROOT, "api", "changes", "backlog.md"), encoding="utf-8") as f:
+            words = f.read()
+        self.assertIn("Features: none\nRoutes: `GET /ui/backlog?db=<generation>`", words)
+
+
 if __name__ == "__main__":
     unittest.main()

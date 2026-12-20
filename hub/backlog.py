@@ -1232,3 +1232,71 @@ def t_backlog_save(agent, a):
                 print_fault()
         keep_command(command, {"text": answer}, t0)
     return answer
+
+
+# ---------------------------------------------------------------- the owner's read (GET /ui/backlog)
+
+BACKLOG_UI_PAGE = 100       # items of one GET /ui/backlog at most
+BACKLOG_UI_STATES = ("open",) + BACKLOG_STATES      # open: queued, active and parked together
+
+
+def backlog_ui_item(item, t0):
+    """One item for the owner's read: its columns, its links as refs (never a target's title or answer), its notices,
+    its live conditions and whether it is blocked or ready. A fault stays with the item (spec 4.2): the item comes
+    with its columns and links, `fault` names the exception, and its conditions are empty. read_row only."""
+    links = backlog_links_of(item["id"])
+    view = {"id": bref(item["id"]), **{k: item[k] for k in (
+        "slug", "title", "summary", "done_when", "state", "scope", "priority", "keeper", "assignee", "lane", "wave",
+        "wip_group", "due_at", "recheck_at", "decision_reason", "revision", "created", "updated", "closed_at")},
+        "links": [{"relation": x["relation"], "kind": x["target_kind"], "ref": x["target_ref"], "label": x["label"]}
+                  for x in links],
+        "notices": [], "conditions": [], "blocked": False, "ready": False, "fault": None}
+    try:
+        ev = backlog_eval(item, t0, links)
+        view["notices"] = [{"kind": n["kind"], "detail": n["detail"], "at": n["at"]} for n in ev["notices"]]
+        view["conditions"] = sorted({tag for _key, tag in ev["conds"]})
+        view["blocked"] = backlog_blocked(item, ev)
+        view["ready"] = item["state"] == "queued" and not view["blocked"]
+    except Exception as e:
+        print_fault()
+        view["fault"] = type(e).__name__
+    return view
+
+
+def ui_backlog(handler, query):
+    """GET /ui/backlog?db=<generation>[&agent=<keeper>][&state=<open|state>][&before=<id>][&limit=<1-100>]: the
+    backlog items of the fleet, newest first, for the owner, who reads every board. A read with no write and no
+    model: each item comes with its live conditions, as backlog_list evaluates them. state open (the default) gives
+    queued, active and parked items; counts gives the items of each state, of the agent's board when agent is given."""
+    if not handler.ui_allowed():
+        return
+    generation = kv_get("db_id")
+    if query.get("db") != generation:
+        return handler.json(409, refusal_words.answer("hub_changed"))
+    agent = query.get("agent") or None
+    state = query.get("state") or "open"
+    if state not in BACKLOG_UI_STATES:
+        return handler.json(400, {"error": "state must be one of " + ", ".join(BACKLOG_UI_STATES)})
+    try:
+        before, limit = int(query.get("before") or 0), int(query.get("limit") or BACKLOG_UI_PAGE)
+        if not 0 <= before < 2 ** 53 or not 1 <= limit <= BACKLOG_UI_PAGE:
+            raise ValueError()
+    except ValueError:
+        return handler.json(400, {"error": f"before must be an item id and limit 1 to {BACKLOG_UI_PAGE}"})
+    states = BACKLOG_LIVE if state == "open" else (state,)
+    with LOCK:
+        if agent and agent not in agents() and not read_row("SELECT 1 FROM backlog_items WHERE keeper=? LIMIT 1",
+                                                            (agent,)):
+            return handler.json(404, refusal_words.answer("no_such_agent"))
+        t0 = now()
+        rows = read_rows("SELECT * FROM backlog_items WHERE (?=0 OR id<?) AND (? IS NULL OR keeper=?) AND state IN "
+                         f"({','.join('?' * len(states))}) ORDER BY id DESC LIMIT ?",
+                         (before, before, agent, agent, *states, limit + 1))
+        counts = {s: 0 for s in BACKLOG_STATES}
+        for r in read_rows("SELECT state, COUNT(*) AS n FROM backlog_items WHERE (? IS NULL OR keeper=?) "
+                           "GROUP BY state", (agent, agent)):
+            counts[r["state"]] = r["n"]
+        result = {"db": generation, "agent": agent, "state": state, "counts": counts,
+                  "items": [backlog_ui_item(r, t0) for r in rows[:limit]],
+                  "next": rows[limit]["id"] + 1 if len(rows) > limit else None}
+    return handler.json(200, scrub(result), {"Cache-Control": "no-store"})

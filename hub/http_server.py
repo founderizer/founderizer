@@ -1396,6 +1396,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_responsibility(parts[2], query)
         if parts == ["ui", "standing"]:            # AUTONOMY.md P3
             return self.ui_standing(query)
+        if parts == ["ui", "backlog"]:             # the backlog pack, read only (api/changes/backlog.md)
+            return ui_backlog(self, query)
         if parts == ["ui", "kpis"]:                # lanes/agent-kpis.md, owner API 1.275
             return self.ui_kpis(query)
         if parts == ["ui", "triggers"]:

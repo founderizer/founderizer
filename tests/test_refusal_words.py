@@ -326,6 +326,7 @@ SITES = {
     'ui_artifacts': {'hub_changed': 1, 'no_such_task': 1},
     'ui_attachment_file': {'hub_changed': 1},
     'ui_attachment_upload': {'command_reused_file': 1, 'hub_changed_sending': 1},
+    'ui_backlog': {'hub_changed': 1, 'no_such_agent': 1},
     'ui_backup': {'hub_changed': 1},
     'ui_capacity': {'hub_changed': 1},
     'ui_chat_apps': {'hub_changed': 1},
@@ -653,7 +654,7 @@ class Places(unittest.TestCase):
                 for function, codes in sorted(SITES.items()) for code, count in sorted(codes.items())
                 if found.get(function, {}).get(code, 0) < count]
         self.assertEqual(lost, [])
-        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 258)
+        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 260)
 
     def test_the_english_of_a_sentence_of_the_table_is_written_nowhere_else_in_hub_py(self):
         """One code for each sentence: a place that writes the sentence by hand again has no code. A new place of one

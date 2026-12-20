@@ -715,6 +715,8 @@ NOT_TOOLS = {
                             "customers' conversations see it (customer_visible): the second puts the owner's own "
                             "words before people outside the company, so no tool sets it until the owner decides "
                             "that one may (Wave 2B, 5 December 2026); save_knowledge saves the file itself",
+    "/ui/backlog": "the backlog pack's boards, read only, for the owner's own reads at 0 model tokens; the agents keep "
+                   "their own items with backlog_list and backlog_get, so no owner MCP page is added in v1",
     "/ui/cloud/certs": "registered Founderizer Cloud mTLS client certificates for the owner's own devices, read only "
                        "by the owner's app on their computer (Track B · B1/B2b)",
     "/ui/cloud/certs/enroll": "signs a device P-256 CSR with the hub's cloud CA for the Founderizer Cloud mTLS door, "
