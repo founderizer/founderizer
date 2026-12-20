@@ -2162,6 +2162,69 @@ def session_credentials_file(agent, window):
     return os.path.join(SESSIONS, f"{agent}.{window}.git-credentials")
 
 
+def mask_file(agent, window):
+    """T-12833: the mode-600 file `<agent>.<window>.mask` of SESSIONS with the (variable, value) pairs of the masks of
+    the sessions that this helper started in `window` (Helper.remember_mask): their credential and oauth tokens were
+    only in the env file that the start removed, so a helper that starts again later (each release) reads them here
+    for a session that runs on (Helper.window_mask). No session reads it, and a Mac box gives its session no such name
+    (MAC_BOX_OWN_FILES). It stays while its window lives and goes at the first sweep after (sweep_sessions)."""
+    if not (isinstance(agent, str) and agent and isinstance(window, str) and window and "." not in window
+            and "/" not in window):
+        return None
+    return os.path.join(SESSIONS, f"{agent}.{window}.mask")
+
+
+def mask_window(agent, name):
+    """The window of `<agent>.<window>.mask` in `SESSIONS` (mask_file), or None."""
+    prefix, suffix = agent + ".", ".mask"
+    if name.startswith(prefix) and name.endswith(suffix):
+        window = name[len(prefix):-len(suffix)]
+        return window if window and "." not in window else None
+    return None
+
+
+def read_mask_file(agent, window):
+    """[(variable, value)] of a window's mask file (mask_file); [] for one that cannot be read."""
+    path = mask_file(agent, window)
+    try:
+        with open(path, "rb") as f:
+            data = json.loads(f.read(SECRET_FILE_MOST))
+    except (OSError, TypeError, ValueError, RecursionError):
+        return []
+    pairs = data.get("pairs") if isinstance(data, dict) else None
+    return [(p[0], p[1]) for p in pairs if isinstance(p, list) and len(p) == 2
+            and isinstance(p[0], str) and isinstance(p[1], str)] if isinstance(pairs, list) else []
+
+
+def write_mask_file(agent, window, pairs):
+    """Add (variable, value) pairs to a window's mask file, written whole as a new mode-600 file that takes the old
+    one's place, under TOKENS_LOCK, so that the sweep never removes it between the read and the write. The pairs of an
+    earlier start of the window stay: a session of that attempt may still run. Returns its path, or None."""
+    path = mask_file(agent, window)
+    if not path:
+        return None
+    with TOKENS_LOCK:
+        known = read_mask_file(agent, window)
+        seen = {value for _, value in known}
+        fresh = []
+        for label, value in pairs:
+            if isinstance(label, str) and isinstance(value, str) and value not in seen:
+                seen.add(value)
+                fresh.append((label, value))
+        if not fresh and os.path.exists(path):
+            return path
+        os.makedirs(SESSIONS, mode=0o700, exist_ok=True)
+        new = f"{path}.{secrets.token_hex(4)}.new"
+        try:
+            write_private(new, json.dumps({"pairs": [list(p) for p in known + fresh]}))
+            os.replace(new, path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.remove(new)
+            return None
+    return path
+
+
 def creds_window(agent, name):
     """The window of `<agent>.<window>.git-credentials` in `SESSIONS`, or None."""
     prefix, suffix = agent + ".", ".git-credentials"
@@ -12003,7 +12066,7 @@ class Helper:
             for name in names:
                 path = os.path.join(SESSIONS, name)
                 tok_win = tokens_window(self.agent, name) or creds_window(self.agent, name) or \
-                    mint_window(self.agent, name)
+                    mint_window(self.agent, name) or mask_window(self.agent, name)
                 file_win = tok_win or session_file_window(self.agent, name)
                 if file_win and Helper.window_busy(self, file_win):
                     continue
@@ -13887,7 +13950,7 @@ class Helper:
                             env = session_env(
                                 self.agent, self.conf, "task", task_place(self.agent, extra["generation"], window),
                                 closed=isinstance(data.get("shell_off"), dict))
-                            self.remember_mask(session, env, data.get("token"))        # T-11478: for its records
+                            self.remember_mask(session, env, data.get("token"), window=window)    # T-11478: its records
                             with klock if klock is not None else contextlib.nullcontext():
                                 return conversation_work_command(
                                     self.agent, self.run_conf(), extra["generation"], cid, data.get("token"),
@@ -14010,7 +14073,7 @@ class Helper:
                                              closed=extra["shell_off"] if is_closed
                                              else {} if shell_off(self.conf) else None, held=self.jobs_held,
                                              window=task)
-                        self.remember_mask(session, env, token, minted)        # T-11478: for its records
+                        self.remember_mask(session, env, token, minted, window=task)        # T-11478: its records
                         if minted:
                             self.keep_mints_running()   # its tool proxy reads the token file that this start wrote
                         with klock if klock is not None else contextlib.nullcontext(), refusals_for_good():
@@ -15200,10 +15263,11 @@ class Helper:
             return self.report_limit(batch)
         return http("POST", f"/helper/events/{self.agent}", batch, timeout=15)
 
-    def remember_mask(self, session, env, token=None, minted=None):
+    def remember_mask(self, session, env, token=None, minted=None, window=None):
         """T-11478: the mask of the own tokens of a session that this helper starts now (SessionMask): its environment
         (env, which names its tokens file), its credential (token) and the tokens minted for its servers (minted,
-        mint_tokens), for the records of its window (window_mask)."""
+        mint_tokens), for the records of its window (window_mask). T-12833: and its values in the mask file of its
+        window (write_mask_file), for a helper that starts again while the session runs on."""
         pairs = ([("FLEET_SESSION_TOKEN", token)] if isinstance(token, str) else []) + \
             [(lifecycle.mcp_variable(name), value) for name, value in (minted or {}).items() if isinstance(name, str)]
         mask = SessionMask(env or {}, pairs)
@@ -15212,6 +15276,10 @@ class Helper:
             masks[session] = mask
             while len(masks) > SESSION_MASKS_KEPT:
                 masks.pop(next(iter(masks)))
+        if window:
+            with mask.lock:
+                kept = [(label, value) for value, label in mask.labels.items()]
+            write_mask_file(self.agent, window, kept)
         return mask
 
     def mask_mint(self, old, new, server):
@@ -15232,8 +15300,10 @@ class Helper:
         (threads.Tailer). A session that this helper started has what it was given (remember_mask). One that ran
         before this helper started has what the helper can still know of it: its token for the helper's socket
         (ipc_token) and the tokens file of its window (tokens_file), which each mask also looks for when it has none,
-        at most once in TOKENS_LOOK_EVERY seconds. The credential of such a session and its oauth tokens were only in
-        the env file that its start removed: its own runner masks them where it has one (acp_runner)."""
+        at most once in TOKENS_LOOK_EVERY seconds, and the values that the helper which started it kept in its window's
+        mask file (read_mask_file, T-12833): its credential and oauth tokens, which were only in the env file that its
+        start removed. The same holds for a session whose mask dropped out of session_masks (SESSION_MASKS_KEPT,
+        T-12836): its mask is built again here, with the same file."""
         with SESSION_MASKS_LOCK:
             masks = self.__dict__.setdefault("session_masks", {})
             mask = masks.get(session)
@@ -15245,6 +15315,7 @@ class Helper:
                     with contextlib.suppress(OSError, ValueError):
                         mask.add([("FLEET_HELPER_TOKEN", ipc_token(self.agent, generation, name, attempt, make=False))])
                     mask.add(window_mints(self.agent, name))
+                mask.add(read_mask_file(self.agent, name))
         if not mask.path and time.monotonic() - mask.looked >= TOKENS_LOOK_EVERY:
             mask.looked = time.monotonic()
             mask.watch(window_tokens_path(self.agent, name))

@@ -18738,7 +18738,7 @@
     "python",
     "swift"
    ],
-   "description": "Team: The company's name and logo, for Founderizer for Teams, which a member's app shows over the company's agents from a later release. name: one line of at most 60 characters, or null to remove it. logo_file: the path of a picture file on this Mac, or null to remove the logo. A whole PNG of 64 x 64 px in at most 12,288 bytes, as the hub takes it, goes as it is, with its colour profile; any other picture goes as such a PNG in sRGB, fitted whole on a clear ground, and the answer's picture says which. The hub also keeps a 128 px logo for the join page: a picture of 128 px or more gives a sharp one. A field left out stays as it is.",
+   "description": "Team: The company's name and logo, for Founderizer Business, which a member's app shows over the company's agents from a later release. name: one line of at most 60 characters, or null to remove it. logo_file: the path of a picture file on this Mac, or null to remove the logo. A whole PNG of 64 x 64 px in at most 12,288 bytes, as the hub takes it, goes as it is, with its colour profile; any other picture goes as such a PNG in sRGB, fitted whole on a clear ground, and the answer's picture says which. The hub also keeps a 128 px logo for the join page: a picture of 128 px or more gives a sharp one. A field left out stays as it is.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -20180,7 +20180,7 @@
     "python",
     "swift"
    ],
-   "description": "People: The people who may write to an agent from Discord or WhatsApp: add one, change one, or remove one with delete true and its id. role is one of the roles that fleet_read(page=\"people\") lists; agents are the agents they may reach; daily is their own message limit, or null for the role's own; a field left out stays as it is. scopes, for a person who is there already, maps an agent of their list to null (All: whatever that agent holds) or to a list {\"repo:<owner/name>\": \"read\" or \"write\", \"secret:bws://<uuid>\": \"use\" or \"read\"} of what that agent holds: their conversation with it then runs locked, and the hub makes each repository call for it. role_access true (Founderizer for Teams) gives a person who is there their role's set again, whole; a new person whose role has a set needs no agents; a change of role writes the new role's set first, so scopes in that write name only an agent that the person has after the set and the agents of that write are written, else the hub refuses the whole write. This tool and save_role are the only writers of the people tables, so nothing a person says can widen their own access. Only the owner binds a stranger's account to a person, in the Founderizer app on the owner's computer (UI-API.md 1.395): handles of a new person (but a Founderizer row) get 409 handle_from_tool; a role with tools (a deputy's or a manager's too) for a person who has or had a chat handle or an open invite gets 409 role_from_tool; blocked false of a blocked person gets 409 unblock_from_tool. Give such a person no handles, and tell the owner what to press (People: Add on a sender that wrote and was not answered; the person's page for a role or an unblock). A removal and a block work.",
+   "description": "People: The people who may write to an agent from Discord or WhatsApp: add one, change one, or remove one with delete true and its id. role is one of the roles that fleet_read(page=\"people\") lists; agents are the agents they may reach; daily is their own message limit, or null for the role's own; a field left out stays as it is. scopes, for a person who is there already, maps an agent of their list to null (All: whatever that agent holds) or to a list {\"repo:<owner/name>\": \"read\" or \"write\", \"secret:bws://<uuid>\": \"use\" or \"read\"} of what that agent holds: their conversation with it then runs locked, and the hub makes each repository call for it. role_access true (Founderizer Business) gives a person who is there their role's set again, whole; a new person whose role has a set needs no agents; a change of role writes the new role's set first, so scopes in that write name only an agent that the person has after the set and the agents of that write are written, else the hub refuses the whole write. This tool and save_role are the only writers of the people tables, so nothing a person says can widen their own access. Only the owner binds a stranger's account to a person, in the Founderizer app on the owner's computer (UI-API.md 1.395): handles of a new person (but a Founderizer row) get 409 handle_from_tool; a role with tools (a deputy's or a manager's too) for a person who has or had a chat handle or an open invite gets 409 role_from_tool; blocked false of a blocked person gets 409 unblock_from_tool. Give such a person no handles, and tell the owner what to press (People: Add on a sender that wrote and was not answered; the person's page for a role or an unblock). A removal and a block work.",
    "feature": "people",
    "fields": [
     "id",
@@ -20281,7 +20281,7 @@
     "python",
     "swift"
    ],
-   "description": "People: One role of the people who may write to an agent: add one, change one, rename one with rename (its people keep it), or delete one with delete true. A name that is not there yet is a new role, which needs prompt and tools; a change writes only the fields it gives. To copy a role, add a new one with its fields. prompt is what the agent is told about such a person, in the owner's own words: what it does for them, what it shares with whom, whether they may give it instructions or targets, and what they decide. tools true runs their conversations with the agent's own tools; false keeps them closed, for outsiders. daily is the messages a day of a closed role, or null for no limit; a role with tools has none. A role that a person holds cannot be deleted. People hold these roles once the setting contacts.v2 is on. access is the role's set (Founderizer for Teams): it maps each agent that a person of this role may talk to to null (All: whatever that agent holds) or to a list as scopes of save_person. It replaces the whole set. Each person who holds the role takes the change, but for a pair that the owner changed by hand: fleet_read(page=\"roles\") names who differs. {} takes from them what the set gave. null takes the set away and changes nobody. Leave access out unless you change the set. A change that takes a person who has or had a chat handle or an open invite from a closed role to one with tools is the owner's own, on the role's page in the Founderizer app: this tool gets 409 role_from_tool for it (UI-API.md 1.395).",
+   "description": "People: One role of the people who may write to an agent: add one, change one, rename one with rename (its people keep it), or delete one with delete true. A name that is not there yet is a new role, which needs prompt and tools; a change writes only the fields it gives. To copy a role, add a new one with its fields. prompt is what the agent is told about such a person, in the owner's own words: what it does for them, what it shares with whom, whether they may give it instructions or targets, and what they decide. tools true runs their conversations with the agent's own tools; false keeps them closed, for outsiders. daily is the messages a day of a closed role, or null for no limit; a role with tools has none. A role that a person holds cannot be deleted. People hold these roles once the setting contacts.v2 is on. access is the role's set (Founderizer Business): it maps each agent that a person of this role may talk to to null (All: whatever that agent holds) or to a list as scopes of save_person. It replaces the whole set. Each person who holds the role takes the change, but for a pair that the owner changed by hand: fleet_read(page=\"roles\") names who differs. {} takes from them what the set gave. null takes the set away and changes nobody. Leave access out unless you change the set. A change that takes a person who has or had a chat handle or an open invite from a closed role to one with tools is the owner's own, on the role's page in the Founderizer app: this tool gets 409 role_from_tool for it (UI-API.md 1.395).",
    "feature": null,
    "fields": [
     "name",
@@ -20903,7 +20903,7 @@
     "python",
     "swift"
    ],
-   "description": "Releases: Turn Founderizer for Teams on for this fleet with the key of its purchase (FZ-XXXX-XXXX-XXXX), when the Founderizer app is not on this computer: the app gives the key itself. The hub trades the key at founderizer.com for this fleet's licence. The key is for one use, and the hub keeps only its SHA-256. A refusal (a key that is unknown, used or older than 30 days) says why, and changes nothing.",
+   "description": "Releases: Turn Founderizer Business on for this fleet with the key of its purchase (FZ-XXXX-XXXX-XXXX), when the Founderizer app is not on this computer: the app gives the key itself. The hub trades the key at founderizer.com for this fleet's licence. The key is for one use, and the hub keeps only its SHA-256. A refusal (a key that is unknown, used or older than 30 days) says why, and changes nothing.",
    "feature": "teams_claim",
    "fields": [
     "claim_key"
@@ -20935,7 +20935,7 @@
    "revision_page": null,
    "route": "/ui/teams/claim",
    "wait": 45,
-   "what": "the claim of Founderizer for Teams",
+   "what": "the claim of Founderizer Business",
    "whole": []
   },
   {
@@ -21249,5 +21249,5 @@
    "whole": []
   }
  ],
- "version": "d5c41f7d2d6d9123bc45d0c12e4c3aef232a154b2ea0b1d1aef531f43f6b7ab4"
+ "version": "9c65f15d5f5bbfa69e262f6ed2ceedb2cb8a01f0670ef21e8ec06f2f961db33d"
 }

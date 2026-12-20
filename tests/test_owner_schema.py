@@ -70,6 +70,18 @@ class OwnerCatalog(unittest.TestCase):
                 names = re.search(r'// Owner tool names\n(.*?)// End owner tool names', source, re.S)
                 self.assertEqual(set(re.findall(r'"(\w+)"', names[1])), set(tools))
 
+    def test_tool_words_name_founderizer_business_and_never_for_teams(self):
+        # The paid edition is Founderizer Business (G-15): no tool's description, field description or "what" says
+        # the old name. Ids stay: claim_teams, /ui/teams/claim and the field teams are contract, not words.
+        table = json.loads((ROOT / "owner-tools.json").read_bytes())
+        old = {t["name"]: re.findall(r".{0,40}for\s+Teams.{0,20}", json.dumps(t, ensure_ascii=False))
+               for t in table["tools"] + table["program_tools"]}
+        self.assertEqual({name: hits for name, hits in old.items() if hits}, {})
+        for name in ("claim_teams", "save_company"):
+            with self.subTest(name=name):
+                self.assertIn("Founderizer Business", json.dumps(
+                    next(t for t in table["tools"] + table["program_tools"] if t["name"] == name)))
+
     @unittest.skipUnless((ROOT / "app").is_dir(), "the native parity vectors belong to the source checkout")
     def test_shared_requests_follow_the_declared_method_path_and_fields(self):
         # The Python fixture producer and the Swift parity suite execute these same calls.
