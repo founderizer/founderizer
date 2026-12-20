@@ -2670,6 +2670,7 @@ def ui_features():
         (["secret_replace"] if central_replaces(ok=ok) else []) + \
         (["contact_roles"] if contacts_v2() else []) + (["connected_apps"] if capp_ready() else []) + \
         (["connect_offer"] if capp_offer() else []) + (["pages"] if pages_open() else []) + \
+        (["tool_read"] if tool_read_open() else []) + (["microsoft"] if microsoft_open() else []) + \
         (["cloud_mtls"] if CFG.get("cloud_ca_dir") and CFG.get("cloud_socket") and CLOUD_SOCKET_ACTIVE else []) + teams_features()
 
 

@@ -183,8 +183,11 @@ class Draws(DrawsCase):
         self.assertTrue(hub.apps_draw(NAME))
         self.assertEqual(self.said(), {"computer": [NAME]})
         self.assertFalse(hub.apps_draw("a_newer_name"))
-        for bad in ("", "Need_Pictures", NAME + ";q=1", NAME + ",", "need-pictures", ",".join([NAME] * 17),
-                    NAME + "," + "x" * 41, ",".join([NAME] + ["x" * 40] * 13)):   # the last: 546 characters
+        for kept in (NAME + ",", NAME + "," + "x" * 41):        # a bad name beside it is dropped alone (T-A0)
+            self.read(draws=kept)
+            self.assertEqual(self.said(), {"computer": [NAME]}, kept)
+        for bad in ("", "Need_Pictures", NAME + ";q=1", "need-pictures", ",".join([NAME] * 17),
+                    ",".join([NAME] + ["x" * 40] * 13)):        # the last: 546 characters
             self.read(draws=NAME)
             self.assertTrue(hub.apps_draw(NAME), bad)
             self.read(draws=bad)                                # the read itself is answered

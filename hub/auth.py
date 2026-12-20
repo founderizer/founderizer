@@ -2002,8 +2002,13 @@ APP_DRAWS = {"need_pictures": "pictures as the options of a Needs-you item",    
              "pages": "interactive artifacts that an agent keeps",   # artifacts stage 1, piece 1 step A (dormant)
              "need_proposal": "a proposal box on a Needs-you item",  # owner API 1.432: draft email or change diff
              # not need_proposal: the apps of 2 December 2026 say that one, with the layout for which the send is held
-             "need_proposal_send": "the whole email of a Needs-you item wherever its Send it can be pressed"}
-DRAWS_NAME = re.compile(r"[a-z_]{1,40}")
+             "need_proposal_send": "the whole email of a Needs-you item wherever its Send it can be pressed",
+             # onboarding item T-A0: Microsoft 365's connect, its consent and its Access Receipt (microsoft_drawn). A
+             # hub of before 20 December 2026 reads a name with a digit as no header at all, so an app says it only to
+             # a hub whose ui_features has "microsoft" (api/changes/onboarding_contract.md)
+             "microsoft_365": "the Microsoft 365 connect, its consent and its Access Receipt"}
+DRAWS_NAME = re.compile(r"[a-z0-9_]{1,40}")
+MICROSOFT_DRAWS = "microsoft_365"   # the name in APP_DRAWS of an app that shows Microsoft 365 (microsoft_drawn)
 DRAWS_NAMES_MOST = 16           # names in one header
 DRAWS_CHARS = 512               # characters of one header
 DRAWS_COMPUTER = "computer"     # app_draws.app of the owner's computer; a device's is device/<name> (device_app)
@@ -2020,15 +2025,17 @@ def device_app(device):
 
 def draws_names(value):
     """The names of APP_DRAWS that a value of X-Fleet-Draws holds, in the table's order and each once. A name that
-    the table does not have is dropped: a newer app may send a name that this hub does not know yet. A value that
-    does not parse (more than DRAWS_CHARS characters or DRAWS_NAMES_MOST names, or a name that is not [a-z_]{1,40};
-    spaces around a name are no part of it) is an empty value, so no value opens a guard by accident."""
+    the table does not have is dropped: a newer app may send a name that this hub does not know yet, and so is a name
+    that is not [a-z0-9_]{1,40} (spaces around a name are no part of it), by itself, so that one later name never takes
+    out the app's other words (onboarding item T-A0; a hub of before read the whole value as empty then). A value of
+    more than DRAWS_CHARS characters or DRAWS_NAMES_MOST names is an empty value, so no value opens a guard by
+    accident."""
     if not isinstance(value, str) or len(value) > DRAWS_CHARS:
         return ()
     said = [name.strip(" \t") for name in value.split(",")]
-    if len(said) > DRAWS_NAMES_MOST or not all(DRAWS_NAME.fullmatch(name) for name in said):
+    if len(said) > DRAWS_NAMES_MOST:
         return ()
-    return tuple(name for name in APP_DRAWS if name in said)
+    return tuple(name for name in APP_DRAWS if name in said and DRAWS_NAME.fullmatch(name))
 
 
 def draws_row(row):
@@ -2170,6 +2177,14 @@ def computer_draws(name, device=None):
     (need_give_key_refusal). device: the app of that enrolled owner device in its place, for a press that only an
     app which shows the thing may make (need_draft_hand). read_rows only."""
     return app_said(DRAWS_COMPUTER if device is None else device_app(device), name)
+
+
+def microsoft_drawn(device=None):
+    """The gate of each Microsoft 365 step that an app shows (activation brief 1.4, Compatibility Gate First): True
+    only while the hub serves Microsoft 365 (microsoft_open) AND the app that makes the step, the owner's computer or
+    that enrolled device, said MICROSOFT_DRAWS with its key of now (computer_draws). A Mac app of before says nothing,
+    so it is never handed a step that it cannot show. read_rows only."""
+    return microsoft_open() and computer_draws(MICROSOFT_DRAWS, device)
 
 
 def save_recovery_copy(device, sealed):

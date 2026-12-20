@@ -1990,7 +1990,9 @@ AHEAD_FEATURES = {"config_keyed"}
 # Features that the hub reads before any helper reports them: Release's helper adds it on its branch follow-config-head
 # (the design "Only the hub's own commits steer a machine", P4). Until then the hub holds no start, which is the safe
 # side. A name here that lifecycle.FEATURES lists fails, so the entry goes when Release's release lands.
-AWAITED_FEATURES = {"steering_check": "P4: the helper checks the steering map before a start"}
+AWAITED_FEATURES = {"steering_check": "P4: the helper checks the steering map before a start",
+                    "tool_read": "T-A0: the helper keeps tool:<name>:read inside its hub boundary; until one says it, "
+                                 "the hub gives no read (team_changes.tool_read_refusal)"}
 
 
 def helper_reports(agent, *features, **data):

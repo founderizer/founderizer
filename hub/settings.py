@@ -1434,6 +1434,19 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
                              f"servers: {', '.join(list(catalog) + sorted(carried - set(catalog)))}")
         if a["role"] == "manager" and (repos or tools):
             raise ValueError("the manager has no repos or tools: they reach task sessions only")
+        if "tool_reads" in a:               # tool:<name>:read (team_changes TOOL_READ): never while its wall is shut
+            reads = a["tool_reads"]
+            if not tool_read_open() or a["role"] not in ("worker", "lead") or not isinstance(reads, list) or \
+                    not reads or len(set(reads)) != len(reads) or \
+                    not all(isinstance(t, str) and t in catalog and t not in tools for t in reads):
+                raise ValueError(f"agent {name}: tool_reads is for a worker or a lead of a hub that gives read-only "
+                                 f"tools: different names of the catalog that it does not hold at use")
+        if MICROSOFT in a:                  # microsoft:<account> (team_changes MICROSOFT): never while its wall is shut
+            got = a[MICROSOFT]
+            if a["role"] not in ("worker", "lead") or not isinstance(got, dict) or \
+                    set(got) != {"account", "level"} or microsoft_refusal(name, got["account"], got["level"]):
+                raise ValueError(f"agent {name}: microsoft is for a worker or a lead of a hub that serves Microsoft "
+                                 f"365: {{account, level}}, <tenant id>.<object id> and read, write or send")
         server_holds(name, a)               # DevOps plan C4: Read or Fix on a server, through the door
         grants = a.get("google")            # owner feature google: a missing service is no access
         if "google" in a and (a["role"] not in ("worker", "lead") or not isinstance(grants, dict) or not grants or not all(

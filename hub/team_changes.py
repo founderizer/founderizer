@@ -47,6 +47,77 @@ RESOURCE_AUDIENCE = "workers"       # a policy's "to": its one audience, any wor
 RESOURCE_LIMIT = 1024               # entries of team.json "resources", their {"owner": true} ones included (pool_default)
 RESOURCE_HISTORY = 10               # grants of one resource that GET /ui/resources carries
 
+# ---------------------------------------------------- Onboarding contract (activation brief 1.2 and 1.4, item T-A0)
+# Two grants that later pieces give, written down before them so that each piece checks the same names, and both shut:
+#   tool:<name>:read     an MCP server's read-only tools, through a hub boundary (brief 1.2). It is no level of
+#                        RESOURCE_LEVELS["tool"], which stays ("use",): every generic path (grant_check, needs_level,
+#                        a card, the pool, GET /ui/resources) refuses or leaves out "read", as a hub of before does. A
+#                        hold of it is the agent's "tool_reads" of team.json, never its "tools", and it is given only
+#                        while tool_read_refusal says None: the hub's wall is open (TOOL_READ_SHIPPED, which the proxy's
+#                        piece opens), the agent's helper says TOOL_READ among its features, and the agent's session can
+#                        never get the tool's credential. An older hub refuses the field and the level, an older helper
+#                        never says the feature, so nothing of before turns a read into a use.
+#   microsoft:<account>  a Microsoft 365 account, read, write or send, as gmail:<account> (brief 1.4). Its <account> is
+#                        "<tid>.<oid>", the tenant and the object id of the account's ID token, two GUIDs in lower case:
+#                        never an email or a UPN, which change and can be reused. A personal account has the consumers
+#                        tenant. It is no kind of RESOURCE_LEVELS yet (the owner's Access page lists those kinds), and
+#                        every grant of it is refused while MICROSOFT_SHIPPED is False (microsoft_refusal).
+# The two walls are opened each by one commit of the piece that serves them (T-M1, T-MS1), never by a word or a setting.
+TOOL_READ = "tool_read"             # the helper feature (machine_status features) and the hub's owner feature
+TOOL_READ_LEVEL = "read"            # the level of tool:<name>:read, beside RESOURCE_LEVELS["tool"]
+TOOL_READ_SHIPPED = False
+MICROSOFT = "microsoft"             # the kind of microsoft:<account>, and the hub's owner feature of Microsoft 365
+MICROSOFT_LEVELS = ("read", "write", "send")        # from the lowest to the highest, as GOOGLE_LEVELS["gmail"]
+MICROSOFT_SERVICES = ("outlook_mail", "outlook_calendar", "onedrive", "sharepoint")
+MICROSOFT_ACCOUNT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\."
+                               r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+MICROSOFT_SHIPPED = False
+
+
+def tool_read_open():
+    """True only while this hub gives read-only tools (TOOL_READ_SHIPPED): ui_features names TOOL_READ then."""
+    return TOOL_READ_SHIPPED
+
+
+def tool_read_refusal(agent, tool, team=None):
+    """Why `agent` may not hold tool:<tool>:read now, in words for the owner and the manager, or None when it may.
+    Fail-closed in this order: the hub's wall; a tool of the team; a worker or a lead; its helper's word TOOL_READ
+    (helper_features, silence is no); and a credential that its session never gets: a tool whose credential is a key
+    of the catalog (resource_uses "key") reaches the session of an agent whose Shell box is on, so such an agent never
+    holds it at read (brief 1.2); the proxy's piece narrows the rest further."""
+    team = TEAM if team is None else team
+    if not tool_read_open():
+        return "This hub does not give an MCP server's read-only tools yet: give it at use, or not at all."
+    if tool not in tool_catalog(team):
+        return f"{tool} is no MCP server of this team."
+    a = (team.get("agents") or {}).get(agent)
+    if not isinstance(a, dict) or a.get("role") not in ("worker", "lead"):
+        return f"{agent} is no worker or lead of this team: only a worker or a lead holds a tool."
+    if TOOL_READ not in helper_features(agent):
+        return f"The machine of {agent} does not say {TOOL_READ} yet: it updates itself, then the grant can go."
+    a_shell_on = not (isinstance(a.get("can"), list) and "shell" not in a["can"])
+    if resource_uses("tool", tool, team)[1] == "key" and a_shell_on:
+        return (f"The key of {tool} would reach the sessions of {agent}, whose Shell box is on, so a read-only grant "
+                f"would hold nothing back: give it at use, or turn the Shell box off.")
+    return None
+
+
+def microsoft_open():
+    """True only while this hub serves Microsoft 365 (MICROSOFT_SHIPPED): ui_features names MICROSOFT then."""
+    return MICROSOFT_SHIPPED
+
+
+def microsoft_refusal(agent, account, level):
+    """Why `agent` may not hold microsoft:<account> at `level` now, or None when it may. While the wall is shut, every
+    grant; then a well-formed account (MICROSOFT_ACCOUNT, never an email) and a level of MICROSOFT_LEVELS."""
+    if not microsoft_open():
+        return "This hub does not serve Microsoft 365 yet."
+    if not isinstance(account, str) or not MICROSOFT_ACCOUNT.fullmatch(account):
+        return "A Microsoft 365 account is <tenant id>.<object id>, two GUIDs in lower case."
+    if level not in MICROSOFT_LEVELS:
+        return f"level must be one of {', '.join(MICROSOFT_LEVELS)} for a Microsoft 365 account."
+    return None
+
 
 def resource_pool():
     """team.json "resources" (owner feature resource_grants): what the owner says about each thing it already holds, by
@@ -1236,11 +1307,17 @@ def resource_hold_set(a, kind, what, level):
         put(field, dict(sorted(held.items())))
         return True
     if kind == "tool":
+        # "use" or none: any other level is refused, so that no level that a later piece names (TOOL_READ_LEVEL) is
+        # ever taken for a use here; a read hold is the agent's "tool_reads", which its own piece writes
+        if level not in (None, "use"):
+            raise ValueError(f"level must be use or none for an MCP server, not {level!r}")
         tools = set(a.get("tools") or [])
         if (what in tools) == bool(level):
             return False
         put("tools", sorted((tools | {what}) if level else (tools - {what})))
         return True
+    if kind not in ("drive", "gmail"):      # microsoft:<account> and every kind to come: never into "google"
+        raise ValueError(f"no hold of the kind {kind!r} here")
     levels = dict(a.get("google") or {})
     want = {"account": what, "level": level} if level else None
     if levels.get(kind) == want or (want is None and (levels.get(kind) or {}).get("account") != what):
