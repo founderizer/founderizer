@@ -822,6 +822,20 @@ def touch(agent):
         q("UPDATE agents SET last_seen=? WHERE name=?", (now(), agent))
 
 
+def window_list_write(agent, alive, t0):
+    """A helper's window list (a poll or a presence ping) and its time t0, in one transaction: a pass of the tick
+    between two commits read the new time with the old list, and could take a window that had just opened for one
+    that had closed (session_end_sweep, Tess's read T-12918, order C). The time alone is quiet; a list that changed
+    counts as the caller's change, and the manager's banner follows it. Returns whether the list changed."""
+    with LOCK:
+        row = q1("SELECT alive IS ? AS same FROM agents WHERE name=?", (alive, agent))
+        with area("quiet" if row and row["same"] else getattr(AREA, "name", "state")), write_tx():
+            moved = DB.execute("UPDATE agents SET alive=? WHERE name=? AND alive IS NOT ?",
+                               (alive, agent, alive)).rowcount
+            DB.execute("UPDATE agents SET alive_ts=? WHERE name=?", (t0, agent))
+    return moved
+
+
 def quiet_for(last_seen, t0):
     """How long a helper has been silent, counted from its last check-in (a poll or a presence ping) or from the hub's
     own start, whichever is later (plan C2): a hub that was down for longer than offline_after judges nobody silent

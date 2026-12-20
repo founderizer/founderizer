@@ -30,7 +30,7 @@ class UiTeamRoutes:
         def read(data):
             key = data.get("claim_key")
             if not (isinstance(key, str) and 0 < len(key.strip()) <= 64):
-                raise ValueError("claim_key must be the key of a purchase of Founderizer for Teams")
+                raise ValueError("claim_key must be the key of a purchase of Founderizer Business")
             passing["key"] = key.strip()
             return {"claim_key_sha256": hashlib.sha256(passing["key"].encode()).hexdigest()}
 
@@ -61,7 +61,7 @@ class UiTeamRoutes:
                 log("owner", "the claim of Founderizer for Teams got a token that is not this fleet's licence signed "
                              "by our entitlement key, so the hub did not keep it")
                 raise Refusal(502, "the release channel answered with a token that is not this fleet's licence of "
-                                   "Founderizer for Teams")
+                                   "Founderizer Business")
             try:
                 store_entitlement(answer["token"], answer["renews"])
             except releases.Untrusted as e:
@@ -1512,6 +1512,34 @@ class UiTeamRoutes:
         with LOCK:
             view = vault_view()
         return self.json(200, dict(view, db=kv_get("db_id")), {"Cache-Control": "no-store"})
+
+    def ui_vault_kept(self, query):
+        """GET /ui/vault/kept (owner feature kept_logins, design B1 of backlog 25): {db, kept_logins}, the secrets that a
+        restore of an older copy kept out of removal and that the central vault held at the reconciler's last read
+        (kept_shown), or {"state": "unreadable"} as kept_logins when the hub cannot trust its list. It never asks the
+        central vault itself."""
+        if not self.ui_allowed():
+            return
+        if query.get("db") != kv_get("db_id"):
+            return self.json(409, refusal_words.answer("hub_changed"))
+        return self.json(200, {"db": kv_get("db_id"), "kept_logins": kept_shown(CFG.get("db_path"))},
+                         {"Cache-Control": "no-store"})
+
+    def kept_body(self, data):
+        """The body of POST /ui/vault/kept/put-back and /delete: {request_id, db, login}."""
+        extra = sorted(set(data) - {"request_id", "db", "login"})
+        if extra:
+            raise ValueError(f"unknown field {extra[0]}")
+        return {"login": self.login_reference(data.get("login"))}
+
+    def ui_vault_kept_put_back(self):
+        """POST /ui/vault/kept/put-back (owner feature kept_logins): kept_put_back. The owner's app then signs the
+        secret into the pool itself."""
+        return self.ui_command("vault/kept/put-back", self.kept_body, kept_put_back, kit=True)
+
+    def ui_vault_kept_delete(self):
+        """POST /ui/vault/kept/delete (owner feature kept_logins): Delete for good, kept_delete."""
+        return self.ui_command("vault/kept/delete", self.kept_body, kept_delete)
 
     def ui_door(self, query):
         """GET /ui/door (owner feature door_setup): what door_view says, for the app's round that keeps the door."""

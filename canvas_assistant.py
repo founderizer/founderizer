@@ -663,13 +663,13 @@ def propose_turn(message, current_nodes, company_name="", model_output=None, web
         ops = [{"op": "invite_human", "agent_id": target["id"], "email": email}]
         cards = validate_cards([{
             "id": "invite-1",
-            "prompt": f"Invite {email} to collaborate on {target['display_name']} ({target['title']}) via Founderizer for Teams",
+            "prompt": f"Invite {email} to collaborate on {target['display_name']} ({target['title']}) via Founderizer Business",
             "accept_label": "Add invite",
             "skip_label": "Skip",
             "operations": ops,
         }], normalized_nodes)
         return {
-            "reply": f"Ready to add a Teams placeholder for {email} on {target['display_name']}. They will choose their own name when they join.",
+            "reply": f"Ready to add a Founderizer Business placeholder for {email} on {target['display_name']}. They will choose their own name when they join.",
             "cards": cards,
             **({"website": website_info} if website_info else {}),
         }

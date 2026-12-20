@@ -384,7 +384,8 @@ CREATE TABLE IF NOT EXISTS trigger_history(id INTEGER PRIMARY KEY, trigger_id IN
 CREATE TABLE IF NOT EXISTS agent_keys(agent TEXT PRIMARY KEY, sha256 TEXT NOT NULL, created REAL NOT NULL,
   source TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS session_credentials(sha256 TEXT PRIMARY KEY, agent TEXT NOT NULL, kind TEXT NOT NULL,
-  generation TEXT NOT NULL, task INTEGER, attempt INTEGER, created REAL NOT NULL, revoked REAL, ready REAL);
+  generation TEXT NOT NULL, task INTEGER, attempt INTEGER, created REAL NOT NULL, revoked REAL, ready REAL,
+  listed REAL, stopped REAL);
 CREATE TABLE IF NOT EXISTS responsibilities(id INTEGER PRIMARY KEY, agent TEXT NOT NULL,
   text TEXT NOT NULL,
   state TEXT NOT NULL, revision INTEGER NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,

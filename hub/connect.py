@@ -3131,7 +3131,7 @@ MANAGER_OPS = {
         "/ui/team/mcp", "/ui/mcp/connect", "/ui/mcp/finish", "/ui/mcp/disconnect", "/ui/mcp/package", "/ui/mcp/find",
         "/ui/google/connect", "/ui/google/finish", "/ui/google/disconnect", "/ui/secrets/add", "/ui/secrets/import",
         "/ui/secrets/fingerprints", "/ui/vault/intake", "/ui/vault/pin", "/ui/vault/recovery", "/ui/vault/grant",
-        "/ui/vault/client",
+        "/ui/vault/client", "/ui/vault/kept/put-back", "/ui/vault/kept/delete",
         # people: who may write to agents, the invite of a member's app (Founderizer for Teams), the owner's own chat
         # accounts, and chat apps that run again
         "/ui/people", "/ui/people/{}/handles", "/ui/people/{}/links", "/ui/people/accounts", "/ui/roles",

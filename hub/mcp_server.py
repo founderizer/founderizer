@@ -3922,6 +3922,12 @@ def board_html():
                  f"It runs team.json as it is, and every owner write of that file is refused until the rule is "
                  f"met, except that a write may carry an MCP server of the owner on as it is: no session gets that "
                  f"server.</p>")
+    # The list of the secrets that a restore kept (design B1), where team_problem is said: no removal while it is not
+    # trusted. The words for the owner are the apps' (kept_logins "unreadable"); the board is the operator's.
+    if kept_references(CFG.get("db_path")) is None:
+        p.append("<p class='warn'><b>The hub cannot trust its list of kept secrets</b> (restore-kept.json beside its "
+                 "records, or a restore's list that waits for a start). It removes no secret from the central vault "
+                 "until it can; agents keep working.</p>")
     # The same shape for the schema: the hub starts without a step its own records refused (build_schema), so this
     # is the fourth place that says which one, beside /ui/health, the hub's output and the log.
     for says in json.loads(kv_get("schema_problems") or "[]"):

@@ -630,7 +630,10 @@ def migrate(schema_stepped=False):
         # C2b-S6: the certificate that renewed into this one (POST /ui/cloud/certs/renew), so a revoke ends the chain
         "cloud_device_certs": {"renewed_from": "TEXT"},
         "mac_setups": {"chatgpt": "INTEGER"},
-        "session_credentials": {"ready": "REAL"},   # owner feature chat_warm: when its owner chat listed its tools
+        # ready: owner feature chat_warm, when its owner chat listed its tools; listed and stopped (T-12922): a
+        # conversation's, when a window list first showed its window and when its conversation was first found not
+        # open (session_end_sweep)
+        "session_credentials": {"ready": "REAL", "listed": "REAL", "stopped": "REAL"},
         # AUTONOMY.md P8: each session's four kinds of tokens apart, its model calls, the share of its first call that
         # came from the cache (helper feature session_kinds); and what the hub adds: its runtime, kind and task kind,
         # account, and its percentage points of that account's main usage window
@@ -848,6 +851,8 @@ def migrate(schema_stepped=False):
         "CREATE INDEX IF NOT EXISTS session_credential_generation ON session_credentials(agent, kind, generation)",
         "CREATE INDEX IF NOT EXISTS session_credential_attempt ON session_credentials(agent, kind, task, attempt, "
         "created)",
+        # (and the live ones of tasks and conversations, at each pass of the tick: session_end_sweep, T-12849)
+        "CREATE INDEX IF NOT EXISTS session_credential_live ON session_credentials(kind) WHERE revoked IS NULL",
         # the check runs that a helper holds, at each poll (lost_checks), and the check event of one run, at its send
         # and at its result (dispatch_check, check_result): each read went through every event of the agent, or of
         # the fleet. The send and the result of a run delete its check event, so the index holds the events of the

@@ -4647,7 +4647,7 @@ class Admin(WithServer):
         # and so refuses it with teams_off; a null left out would be a write of nothing, refused with other words
         with self.assertRaises(Refused) as caught:
             client.call("save_role", name="peer", access=None)
-        self.assertIn("This needs Founderizer for Teams, which this fleet does not have.", str(caught.exception))
+        self.assertIn("This needs Founderizer Business, which this fleet does not have.", str(caught.exception))
 
     def test_a_whole_value_made_from_an_older_read_of_the_team_is_the_hubs_refusal_and_the_change_stays(self):
         """with_base's `whole` (the review of 20 November 2026): the reporting lines and an agent's lists go with the
@@ -7174,7 +7174,7 @@ def parity_cases():
     case("save_company: a hub of an older release", "save_company", {"name": "Example Labs"},
          lambda s, r: parity_json(404, {"error": "not found"}) if r["method"] == "POST" else None)
     case("save_company: a fleet with no Teams", "save_company", {"name": "Example Labs"},
-         lambda s, r: parity_json(409, {"error": "This needs Founderizer for Teams, which this fleet does not have.",
+         lambda s, r: parity_json(409, {"error": "This needs Founderizer Business, which this fleet does not have.",
                                         "code": "teams_off"}) if r["method"] == "POST" else None)
     case("save_company: a new generation, read again once", "save_company", {"logo_file": "<tmp>/logo.png"},
          lambda s, r: (s.update(db="g2", moved=1), parity_json(409, {"error": "hub generation changed; refresh "

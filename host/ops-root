@@ -211,6 +211,7 @@ ROOT_RUNS = (
     "/etc/ca-certificates.conf", "/etc/ssl/openssl.cnf", "/etc/python3/", "/etc/perl/",
     "/etc/dpkg/", "/etc/kernel/", "/etc/initramfs-tools/", "/etc/needrestart/", "/etc/network/",
     "/etc/networkd-dispatcher/", "/etc/dhcp/", "/etc/letsencrypt/renewal/", "/etc/letsencrypt/renewal-hooks/", "/etc/letsencrypt/cli.ini")
+# and, beside them, the log shipper's key file (LOG_SHIP_ENV, below), which its unit reads as root
 
 
 def python_etc(root):
@@ -816,16 +817,18 @@ CHECKS = {
     "vhost-new": lambda a: [check_app_name(one(a, "vhost-new", "the app's name"))],
     "hide": lambda a: check_hide(a),
     "user-memory": lambda a: check_user_memory(a),
+    "log-ship": lambda a: check_log_ship(a),
 }
 
 
 # Rule forms that never run on a machine of the fleet (fleet_machine). same, covers and drop compare and delete files
 # as root with no box: two empty files are "the same", and an empty file can be a mark that the machine needs, such as
 # /var/lib/systemd/linger/<user>, without which an agent's helper does not start at the next boot. place puts a key
-# where an old one is, and no key of the door's is placed where agents run. The door refuses them first
+# where an old one is, and no key of the door's is placed where agents run. log-ship sends the journal out, and there
+# it holds what agents and the hub print, and its writer key would be a key of the door's. The door refuses them first
 # (door_targets.decide_host, door_providers.key_place).
 FLEET_REFUSED = {"same": "compares no files", "covers": "compares no files", "drop": "deletes no file",
-                 "place": "places no key"}
+                 "place": "places no key", "log-ship": "ships no log"}
 
 
 # ---- rule forms
@@ -5032,11 +5035,11 @@ def fetch(url, path, limit):
                     break
                 size += len(chunk)
                 if size > limit:
-                    raise Refused(f"the runner's archive is over {limit // 1024 ** 2} MiB")
+                    raise Refused(f"the archive at {url} is over {limit // 1024 ** 2} MiB")
                 digest.update(chunk)
                 f.write(chunk)
     except (OSError, urllib.error.URLError) as e:
-        raise Failed(f"the runner's archive did not download: {e}") from None
+        raise Failed(f"the archive at {url} did not download: {e}") from None
     return digest.hexdigest()
 
 
@@ -5117,6 +5120,204 @@ def do_runner_new(req, data):
         with contextlib.suppress(OSError):
             os.remove(archive)
     return f"{given['name']} runs as {user} ({unit}), with the labels self-hosted, linux, {arch} and {app}"
+
+
+# ---- the log store's shipper (G-6 step 7: the locked log store)
+#
+# log-ship <host> <bucket> <region> ships this host's journal to a Backblaze B2 bucket through its S3 API, under
+# <host>/, with Vector: a third-party program that this form installs on the host and that Founderizer's own code
+# never runs. The release is pinned with the SHA-256 of each archive from Vector's own release (its SHA256SUMS file),
+# and root checks the archive before any byte of it is unpacked or run. The program, its settings and its unit are in
+# places that no file install writes (PROTECTED, ROOT_RUNS), so no agent's file changes what it runs or where it
+# sends. It runs as a user of its own that systemd makes for it (DynamicUser), which reads the journal by the
+# systemd-journal group and nothing more. Its key is in a root-only file of empty lines that no box reads (HIDDEN)
+# and no file install writes (ROOT_RUNS), where the door's key-place puts the key of key-mint-writer, which writes
+# only under <host>/, with the old value sha256(""); systemd reads the file before it drops root, and Vector takes
+# the key from its environment by the AWS SDK's own chain (0.63 expands no ${...} in its settings without a flag that
+# stays off). The door refuses a <host> that is not its target. The endpoint is Backblaze's own for the region, so the
+# words choose no other service. The health check is off: a key that may only write cannot list the bucket. A second
+# run writes the settings and the unit again, never empties a key that is there, and restarts the service, which is
+# also how a placed key starts working.
+LOG_SHIP_VERSION = "0.63.0"         # published 30 November 2026; the sums are from vector-0.63.0-SHA256SUMS
+LOG_SHIP_SHA256 = {"x86_64": "f69d412daca83eb4bd7bf561c92202b2ddf29123a8766412866a3d3a9a11f2cf",
+                   "aarch64": "aec0855c07d594639ffb658640e4ae0efe2fec3dbb9a402c495887f4eab0bd76"}
+LOG_SHIP_TRIPLE = {"x86_64": "x86_64-unknown-linux-musl", "aarch64": "aarch64-unknown-linux-musl"}
+LOG_SHIP_RELEASES = "https://github.com/vectordotdev/vector/releases/download"
+LOG_SHIP_MAX = 128 * 1024 * 1024            # bytes of the archive (57 MiB for 0.63.0)
+LOG_SHIP_LIB = "/usr/local/lib/ops-log-ship"
+LOG_SHIP_ENV = "/etc/credstore/ops-log-ship.env"
+# The unit reads this file as root, and a line of it decides what the shipper loads and runs (VECTOR_CONFIG_YAML adds
+# settings whose exec source runs commands as the shipper's user, which holds the writer key): so no file install
+# writes it (ROOT_RUNS), and key-place's place, which refuses only PROTECTED, still fills its lines. The box's hold
+# never makes it, since it is hidden (hold_root_runs).
+ROOT_RUNS += (LOG_SHIP_ENV,)
+LOG_SHIP_UNIT = "ops-log-ship.service"
+LOG_SHIP_DATA = "/var/lib/ops-log-ship"     # StateDirectory=ops-log-ship: the journal's checkpoint
+LOG_SHIP_KEYS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+# What would add settings to Vector or send the AWS SDK to another key, profile or endpoint. systemd applies
+# UnsetEnvironment= last, also to what EnvironmentFile= gave (systemd.exec(5), from 235), and takes names, no pattern.
+LOG_SHIP_UNSET = ("VECTOR_CONFIG", "VECTOR_CONFIG_YAML", "VECTOR_CONFIG_TOML", "VECTOR_CONFIG_JSON",
+                  "VECTOR_CONFIG_DIR", "VECTOR_WATCH_CONFIG", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+                  "AWS_PROFILE", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL_STS")
+LOG_SHIP_HOST = re.compile(r"[a-z0-9][a-z0-9.-]{0,62}")      # a host's name at the door (door_targets.TARGET)
+LOG_SHIP_BUCKET = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{5,62}")
+LOG_SHIP_REGION = re.compile(r"[a-z]{2}-[a-z]+-[0-9]{3}")     # us-west-004, eu-central-003
+
+
+def check_log_ship(args):
+    if len(args) != 3:
+        raise Refused("log-ship takes the host's name at the door, the bucket's name and its Backblaze region, "
+                      "like us-west-004")
+    host, bucket, region = args
+    if not LOG_SHIP_HOST.fullmatch(host) or ".." in host:
+        raise Refused(f"{host!r} is not a host's name at the door")
+    if not LOG_SHIP_BUCKET.fullmatch(bucket):
+        raise Refused(f"{bucket!r} is not a bucket's name: 6 to 63 letters, digits and hyphens")
+    if not LOG_SHIP_REGION.fullmatch(region):
+        raise Refused(f"{region!r} is not a Backblaze region, like us-west-004")
+    return [host, bucket, region]
+
+
+def log_ship_settings(host, bucket, region):
+    return f"""# ops-root log-ship writes this file at each run: this host's journal to the log store.
+data_dir: "{LOG_SHIP_DATA}"
+sources:
+  journal:
+    type: journald
+sinks:
+  store:
+    type: aws_s3
+    inputs: ["journal"]
+    endpoint: "https://s3.{region}.backblazeb2.com"
+    region: "{region}"
+    bucket: "{bucket}"
+    key_prefix: "{host}/%Y/%m/%d/"
+    compression: gzip
+    encoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    healthcheck:
+      enabled: false
+    acknowledgements:
+      enabled: true
+""".encode()
+
+
+def log_ship_unit(binary, conf):
+    return f"""[Unit]
+Description=Ships this host's journal to the log store (ops-root log-ship)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile={LOG_SHIP_ENV}
+UnsetEnvironment={" ".join(LOG_SHIP_UNSET)}
+ExecStartPre={binary} validate --no-environment {conf}
+ExecStart={binary} --config {conf}
+DynamicUser=yes
+SupplementaryGroups=systemd-journal
+StateDirectory=ops-log-ship
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+UMask=077
+
+[Install]
+WantedBy=multi-user.target
+""".encode()
+
+
+def log_ship_env_state():
+    """None when the key's file is absent; "kept" when it is root's own plain file of mode 0600, which may hold a key
+    that key-place put there; Refused otherwise, before anything is written."""
+    try:
+        st = os.lstat(P(LOG_SHIP_ENV))
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or (os.geteuid() == 0 and st.st_uid != 0):
+        raise Refused(f"{LOG_SHIP_ENV} is there and is no plain file of mode 0600 that root owns: log-ship changes "
+                      f"nothing while it is so")
+    return "kept"
+
+
+def log_ship_binary(archive, triple, path):
+    """Vector's one program from the checked archive into path, by a rename; nothing else of the archive."""
+    want = f"vector-{triple}/bin/vector"
+    try:
+        with tarfile.open(archive, "r:gz") as t:
+            found = [m for m in t.getmembers() if os.path.normpath(m.name) == want and m.isfile()]
+            if len(found) != 1:
+                raise Failed(f"Vector's archive has no {want}: nothing was installed")
+            source = t.extractfile(found[0])
+            fd, temp = tempfile.mkstemp(dir=os.path.dirname(P(path)), prefix=".ops-root-")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    shutil.copyfileobj(source, f)
+                os.chmod(temp, 0o755)
+                os.replace(temp, P(path))
+            finally:
+                with contextlib.suppress(OSError):
+                    os.remove(temp)
+    except (tarfile.TarError, OSError) as e:
+        raise Failed(f"Vector's archive did not unpack: {e}") from None
+
+
+@form("log-ship", kind="own", window="restart",
+      help=f"ship this host's journal to the log store: <host> <bucket> <region>; Vector {LOG_SHIP_VERSION}, checked "
+           f"against its pinned SHA-256, as a service of its own; key-place then puts the writer key in "
+           f"{LOG_SHIP_ENV}")
+def do_log_ship(req, data):
+    host, bucket, region = req["args"]
+    triple = LOG_SHIP_TRIPLE.get(machine())
+    if triple is None:
+        raise Refused(f"Vector has no pinned build for {machine()}")
+    env = log_ship_env_state()
+    binary, conf = f"{LOG_SHIP_LIB}/vector-{LOG_SHIP_VERSION}", f"{LOG_SHIP_LIB}/vector.yaml"
+    if not plain(binary):
+        name = f"vector-{LOG_SHIP_VERSION}-{triple}.tar.gz"
+        archive = P(f"{STATE}/log-ship-{name}")
+        try:
+            os.makedirs(os.path.dirname(archive), exist_ok=True)
+            if fetch(f"{LOG_SHIP_RELEASES}/v{LOG_SHIP_VERSION}/{name}", archive, LOG_SHIP_MAX) != \
+                    LOG_SHIP_SHA256.get(machine()):
+                raise Refused(f"{name} does not have the SHA-256 that Vector publishes with it: nothing was installed")
+            os.makedirs(P(LOG_SHIP_LIB), exist_ok=True)
+            os.chmod(P(LOG_SHIP_LIB), 0o755)
+            log_ship_binary(archive, triple, binary)
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(archive)
+    replace(conf, log_ship_settings(host, bucket, region), 0o644)
+    os.makedirs(P("/etc/systemd/system"), exist_ok=True)
+    replace(f"/etc/systemd/system/{LOG_SHIP_UNIT}", log_ship_unit(binary, conf), 0o644)
+    if env is None:
+        if not os.path.isdir(P(os.path.dirname(LOG_SHIP_ENV))):
+            os.makedirs(P(os.path.dirname(LOG_SHIP_ENV)), exist_ok=True)
+            os.chmod(P(os.path.dirname(LOG_SHIP_ENV)), 0o700)
+        replace(LOG_SHIP_ENV, "".join(f"{k}=\n" for k in LOG_SHIP_KEYS).encode(), 0o600)
+    checked(systemctl("daemon-reload"), None)
+    checked(systemctl("enable", LOG_SHIP_UNIT), None)
+    status, out = systemctl("restart", LOG_SHIP_UNIT)
+    if status != 0:
+        _, log = run(["journalctl", "--no-pager", "-o", "cat", "-n", "20", "-u", LOG_SHIP_UNIT], timeout=60)
+        raise Failed(f"{LOG_SHIP_UNIT} did not start: {out.strip()}\n{log[-2000:]}")
+    return (f"{LOG_SHIP_UNIT} ships this host's journal to {bucket} under {host}/ with Vector {LOG_SHIP_VERSION}; "
+            f"{LOG_SHIP_ENV} " + ("is kept as it was" if env else "is new, with empty key lines") +
+            f": key-place puts the writer key there with the old value {hashlib.sha256(b'').hexdigest()}, then "
+            f"restart {LOG_SHIP_UNIT}")
 
 
 # ---- the app's vhost (new-projects plan N7)

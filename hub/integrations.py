@@ -3849,7 +3849,7 @@ def page_parse_config(raw_bytes):
             raise Refusal(400, f"list {lname!r} has unsupported fields: {', '.join(sorted(extra_spec))}")
         kind, vtype = spec.get("kind"), spec.get("type")
         if kind in ("own", "one each"):
-            raise Refusal(400, f"list {lname!r}: kind {kind!r} requires Founderizer for Teams (Core supports agent, "
+            raise Refusal(400, f"list {lname!r}: kind {kind!r} requires Founderizer Business (Core supports agent, "
                                f"open, log)")
         if not isinstance(kind, str) or kind not in PAGE_LIST_KINDS:
             raise Refusal(400, f"list {lname!r}: kind must be one of agent, open, log")
@@ -4286,7 +4286,7 @@ def page_write_row(page_row, list_row, op, key, value, by, hand, made_by, revisi
         raise PageRefused(403, "You may not write rows of this artifact.")
     kind = list_row["kind"]
     if kind not in PAGE_LIST_KINDS:
-        raise PageRefused(400, f"List kind {kind} requires Founderizer for Teams.")
+        raise PageRefused(400, f"List kind {kind} requires Founderizer Business.")
     if kind == "agent" and not is_keeper:
         raise PageRefused(403, f"Only the keeper ({writers['keeper']}) may write the agent list {list_row['name']}.")
     if op not in ("put", "add", "remove", "strike"):

@@ -423,6 +423,11 @@ def decide_host(access, agent, me, host, op, args, never, content=None, lookups=
     if h.get("kind") == "fleet" and op in OPS_ROOT.FLEET_REFUSED:
         return refused(f"{host} is a machine of the fleet, where agents run and their keys are: {op} "
                        f"{OPS_ROOT.FLEET_REFUSED[op]} there", **common)
+    # log-ship's first word is where the host's journal goes in the log store, and only the door knows the target's
+    # name: the host keeps no record of it (T-12387, N1)
+    if op == "log-ship" and checked[0] != host:
+        return refused(f"log-ship on {host} ships {host}'s own journal: its first word is {host}, not {checked[0]}",
+                       **common)
     value = None
     if op in DOOR_VALUE:            # N4: 32 random bytes of the door, or the key that the owner saved for this setting
         if content:

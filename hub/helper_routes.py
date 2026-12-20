@@ -1640,8 +1640,9 @@ class HelperRoutes:
                 if kind == "chat" and DB.execute("SELECT 1 FROM session_credentials WHERE agent=? AND kind='chat' AND "
                                                  "revoked IS NULL AND ready IS NULL LIMIT 1", (agent,)).fetchone():
                     chat_without_tools()        # the chat that this one replaces never had its tools
+                # a task's new credential ends those of its attempt and of every attempt before it (T-12849)
                 DB.execute("UPDATE session_credentials SET revoked=? WHERE agent=? AND kind=? AND revoked IS NULL AND "
-                           "(? IS NULL OR (task=? AND attempt=?))", (t0, agent, kind, task, task, attempt))
+                           "(? IS NULL OR (task=? AND attempt<=?))", (t0, agent, kind, task, task, attempt))
                 DB.execute("INSERT INTO session_credentials(sha256,agent,kind,generation,task,attempt,created) "
                            "VALUES(?,?,?,?,?,?,?)", (hashlib.sha256(token.encode()).hexdigest(), agent, kind,
                                                      generation, task, attempt, t0))
@@ -3139,14 +3140,11 @@ class HelperRoutes:
                                             "and alive (the window list) are optional"})
         touch(agent)
         t0 = now()
-        with area("quiet"):     # tmux did not answer: the windows are not known now, and no list is read
-            q("UPDATE agents SET alive_ts=? WHERE name=?", (t0 if alive is not None else None, agent))
-        if alive is not None:
-            with write_tx():
-                moved = DB.execute("UPDATE agents SET alive=? WHERE name=? AND alive IS NOT ?",
-                                   (alive, agent, alive)).rowcount
-            if moved and agent == manager_name():
-                manager_flag_update(t0)
+        if alive is None:
+            with area("quiet"):     # tmux did not answer: the windows are not known now, and no list is read
+                q("UPDATE agents SET alive_ts=NULL WHERE name=?", (agent,))
+        elif window_list_write(agent, alive, t0) and agent == manager_name():
+            manager_flag_update(t0)
         with LOCK:
             presence_ping(agent, " ".join(CONTROL.sub(" ", step).split()), task, t0 - age, t0)
         return self.json(200, {"ok": True})

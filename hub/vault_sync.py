@@ -3,8 +3,8 @@
 # manager saves an MCP server; a task that waits on the owner's secret; a key into each machine's own vault; the central
 # vault.
 
-import base64, hashlib, json, lifecycle, math, mcp, os, re, secrets, socket, stat, threading, time, urllib.error
-import urllib.parse, urllib.request, uuid, wakeups
+import base64, contextlib, hashlib, json, lifecycle, math, mcp, os, re, secrets, socket, stat, threading, time
+import urllib.error, urllib.parse, urllib.request, uuid, wakeups
 
 
 # ---------------------------------------------------------------- secret requests (owner feature secret_requests)
@@ -2512,7 +2512,8 @@ CENTRAL_REQUEST = "central:"    # the request_id of a delivery the reconciler ma
 CENTRAL_MEMBER = "vault/central.json"      # the central vault's export in a copy of the fleet (backup_bundle)
 WITHDRAW_WAIT = DEPOSIT_WAIT    # seconds a withdrawal waits for its machine before it is dropped
 CENTRAL_START = {"status": None, "read_at": None, "tried_at": 0.0, "error": None, "due": False, "grants": None,
-                 "passed_at": 0.0, "said": None, "signing": 0, "signed_at": None}
+                 "passed_at": 0.0, "said": None, "signing": 0, "signed_at": None,
+                 "inventory": None}
 CENTRAL_SEEN = "central_seen"   # kv: a central vault answered this hub once, so its silence is news for the manager
 # A central vault that never answered this hub (its install on the hub's server never ran or stopped): no news for the
 # manager, because nothing was there to start again, but the error report's code `vault` stands for the hub's own server
@@ -3247,7 +3248,8 @@ def kept_references(db_path):
     "v" is the integer 1; "kept" is a list, which may be empty; each entry is an object with at least those five
     fields of those types (an int of any size or a finite float for "at", never a bool); "login" matches BWS_REF
     whole, with no space or other character around it, its hex digits in either case. Other fields, of the object or
-    of an entry, are not read.
+    of an entry, are not read here: an entry's "grant" and "pooled" (kept_entry) are read only by kept_grant, which
+    takes one of another shape as no record.
 
     - No `db_path` (records with no file): frozenset(), as there is no place for the file.
     - No kept file and no `<kept file>.staged`: frozenset(), the state of a fleet that had no such restore.
@@ -3256,13 +3258,26 @@ def kept_references(db_path):
       not JSON (also too deeply nested) or not of the shape above; a link to nowhere; or one that cannot be read (any
       other OSError): None.
 
-    B0 writes no kept file: a restore writes it (B1). A read of one small file, under the caller's LOCK if it holds
-    it."""
+    A same-server restore writes it (kept_staged, kept_restored); Put back and Delete for good rewrite it (kept_write).
+    A read of one small file, under the caller's LOCK if it holds it."""
     if not db_path:
         return frozenset()
+    entries = kept_list(db_path)
+    return None if entries is None else frozenset(entry["login"].lower() for entry in entries)
+
+
+def kept_list(db_path):
+    """The entries of the kept file (kept_references), each as the file holds it: [] for no file, None when it cannot
+    be trusted, also while a restore's `.staged` list waits for a start."""
     path = db_path + RESTORE_KEPT
     if os.path.lexists(path + ".staged"):
         return None
+    return kept_file_entries(path)
+
+
+def kept_file_entries(path):
+    """The entries of one kept file of the shape that kept_references gives, as a list: [] when there is no file, None
+    when it cannot be trusted (kept_references says when)."""
     try:
         # never a wait: a fifo or another file that is not a regular one is not trusted, and its open does not block
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
@@ -3273,21 +3288,249 @@ def kept_references(db_path):
             return None
         data = json.loads(text.decode("utf-8"))
     except FileNotFoundError:
-        return None if os.path.lexists(path) else frozenset()       # a link to nowhere is not a missing file
+        return None if os.path.lexists(path) else []        # a link to nowhere is not a missing file
     except (OSError, ValueError, RecursionError):
         return None
     if not (isinstance(data, dict) and type(data.get("v")) is int and data["v"] == 1
             and isinstance(data.get("kept"), list)):
         return None
-    refs = set()
     for entry in data["kept"]:
         if not (isinstance(entry, dict) and isinstance(entry.get("login"), str) and BWS_REF.fullmatch(entry["login"])
                 and isinstance(entry.get("title"), str) and isinstance(entry.get("kind"), str)
                 and "env" in entry and (entry["env"] is None or isinstance(entry["env"], str))
                 and (type(entry.get("at")) is int or type(entry.get("at")) is float and math.isfinite(entry["at"]))):
             return None
-        refs.add(entry["login"].lower())
-    return frozenset(refs)
+    return data["kept"]
+
+
+KEPT_LOCK = threading.Lock()    # one write of the kept file at a time (kept_write): Put back, Delete, a restore
+
+
+def kept_entry(ref, entry, at, grant=None, pooled=None):
+    """One entry of the kept file for a catalog entry (kept_references gives the shape), with the secret's pool as it
+    stood before the restore unpooled it: `grant`, the standing that the owner's app signs its pool at
+    (resource_standing: {"max", "to", "by"}, or None where only the owner gives it: their "Only you", a key that moves
+    money, a fleet key, one that the vault already held out of its pool), and `pooled`, whether the central vault's
+    last status named it in the pool. Both are None when the hub had no status of the central vault to read."""
+    return {"login": ref.lower(), "title": str(entry.get("title") or ref), "kind": str(entry.get("kind") or "login"),
+            "env": entry["env"] if isinstance(entry.get("env"), str) else None, "at": at, "grant": grant,
+            "pooled": pooled}
+
+
+def kept_grant(entry):
+    """(grant, pooled) of a kept entry (kept_entry), each as Put back and the list give it: a grant only when it is an
+    object whose "max", "to" and "by" are text, and pooled only when it is true or false. An entry with no record, or
+    one of another shape, gives (None, None): the owner's app then signs no pool, which gives nobody the secret."""
+    grant, pooled = entry.get("grant"), entry.get("pooled")
+    if not (isinstance(grant, dict) and all(isinstance(grant.get(k), str) and grant[k] for k in ("max", "to", "by"))):
+        grant = None
+    return ({k: grant[k] for k in ("max", "to", "by")} if grant else None), (pooled if type(pooled) is bool else None)
+
+
+def kept_write(path, entries):
+    """Write a kept file (kept_references gives its shape) whole, through `<path>.part` and os.replace, so a reader
+    finds the old list or the new one and never half of one. An empty list is written as one: the hub never deletes
+    the file. A list longer than RESTORE_KEPT_MAX, or a write that fails, refuses its step with 503 and leaves the file
+    as it was."""
+    data = (json.dumps({"v": 1, "kept": entries}, separators=(",", ":")) + "\n").encode()
+    if len(data) > RESTORE_KEPT_MAX:
+        raise Refusal(503, "the list of kept secrets would be longer than the hub keeps")
+    part = path + ".part"
+    try:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, path)
+    except OSError as e:
+        with contextlib.suppress(OSError):
+            os.remove(part)
+        raise Refusal(503, f"the hub cannot write its list of kept secrets: {e.strerror or e}") from None
+
+
+def kept_joined(older, newer):
+    """Two lists of kept entries joined, as {lower-case login: entry}: each secret once, with the oldest time that
+    either list kept it, and the record of its pool (grant, pooled) of `newer`, a restore's list, which recorded it
+    later than `older`, the kept file, did (Sam's B-1: an older record can give a pool that the owner took back
+    since). Within one list, the entry of the oldest time."""
+    out = {}
+    for entries, later in ((older, False), (newer, True)):
+        mine = {}
+        for entry in entries:
+            ref = entry["login"].lower()
+            if ref not in mine or entry["at"] < mine[ref]["at"]:
+                mine[ref] = dict(entry, login=ref)
+        for ref, entry in mine.items():
+            if ref not in out:
+                out[ref] = entry
+            elif later:
+                out[ref] = dict(entry, at=min(entry["at"], out[ref]["at"]))
+    return out
+
+
+def kept_staged(db_path, copy_logins, t0):
+    """A restore's list of kept secrets (design B1, backlog 25), written as `<db>.restore-kept.json.staged` for the
+    next start (kept_restored, which makes it the kept file or joins it to that file): (this hub's catalog now ∪ the
+    kept list ∪ a list that an earlier restore staged) − the copy's catalog, each secret of the catalog with its pool as
+    it stands now (kept_entry), also when an older entry names it, whose record of the pool is older than the owner's
+    last change. An entry keeps the oldest time that it was kept. A hub with no catalog and no
+    list (a new server) writes nothing. A kept list that cannot be trusted, or a write that fails, refuses the restore
+    (503), before the records have their name. Returns the number of entries written, or None."""
+    if not db_path:
+        return None
+    path = db_path + RESTORE_KEPT
+    # the pool of each secret of the catalog now, before the restore takes it out and a round unpools it (Put back
+    # gives it back to the owner's app); read before KEPT_LOCK, as resource_standing reads the vault's status
+    with CENTRAL_LOCK:
+        status = CENTRAL.get("status")
+    pool = central_signatures(status)[1] if isinstance(status, dict) and isinstance(status.get("pool"), list) else None
+    # with no status, the hub knows neither the pool nor the keys that move money (money_secrets): no record then
+    standing = {ref: (None, None) if pool is None else (resource_standing(f"secret:{ref}"), ref.lower() in pool)
+                for ref in logins() if isinstance(ref, str) and BWS_REF.fullmatch(ref)}
+    with KEPT_LOCK:
+        kept, staged = kept_file_entries(path), kept_file_entries(path + ".staged")
+        if kept is None or staged is None:
+            raise Refusal(503, "the hub cannot read its list of kept secrets, so it restores no copy until it can")
+        out = kept_joined(kept, staged)
+        for ref, entry in sorted(logins().items()):
+            if isinstance(ref, str) and BWS_REF.fullmatch(ref) and isinstance(entry, dict):
+                # a secret of the catalog takes its pool as it stands now, never an older entry's record (Sam's B-1)
+                fresh = kept_entry(ref, entry, t0, *standing.get(ref, (None, None)))
+                old = out.get(ref.lower())
+                out[ref.lower()] = dict(fresh, at=min(old["at"], t0)) if old else fresh
+        copy = {ref.lower() for ref in (copy_logins or {}) if isinstance(ref, str)}
+        entries = [entry for ref, entry in sorted(out.items()) if ref not in copy]
+        if not entries and not kept and not os.path.lexists(path) and not os.path.lexists(path + ".staged"):
+            return None
+        kept_write(path + ".staged", entries)
+    return len(entries)
+
+
+def kept_restored(db_path, taken):
+    """At the start, after take_restore: a restore's staged list of kept secrets (kept_staged) becomes this server's
+    kept file when the start took the records: it already holds the kept file's entries, less the ones that the copy
+    brought back, so it replaces the file. When the start did not take them, the list joins the kept file instead (a
+    union; an entry keeps the oldest time, and the record of its pool from the list, which is the newer one), because
+    the restore can have committed the copy's team.json before a later step refused it, and then the list is all that
+    keeps the newer secrets out of removal. An entry whose secret the catalog (the start's team.json) still holds does
+    no harm there: kept_shown leaves it out, Put back only takes it off the list, and it keeps no record of its pool
+    (grant and pooled null), because the owner can change that pool from now on and a later removal from the catalog
+    must not bring an older one back. A list or kept file that cannot be read or written stays as it is, and removals
+    wait (kept_references). Returns the line for the log, or None when no list waited."""
+    if not db_path:
+        return None
+    path = db_path + RESTORE_KEPT
+    staged = path + ".staged"
+    if not os.path.lexists(staged):
+        return None
+    try:
+        if taken:
+            os.replace(staged, path)
+            return "the restore's list of kept secrets is this server's now"
+        with KEPT_LOCK:
+            kept, waiting = kept_file_entries(path), kept_file_entries(staged)
+            if kept is None or waiting is None:
+                return ("the restore's list of kept secrets is still waiting (the hub cannot read it or its kept file): "
+                        "no secret is removed")
+            out = kept_joined(kept, waiting)
+            catalog = {ref.lower() for ref in logins() if isinstance(ref, str)}
+            for ref in out:             # a secret of the catalog: its pool is the owner's to change from now on
+                if ref in catalog:
+                    out[ref].update(grant=None, pooled=None)
+            kept_write(path, [out[ref] for ref in sorted(out)])
+            os.remove(staged)
+        return ("the start did not take the restore's records, so the secrets of its list stay kept: the owner puts "
+                "them back or deletes them")
+    except Refusal as e:
+        return f"the restore's list of kept secrets is still waiting ({e}): no secret is removed"
+    except OSError as e:
+        return f"the restore's list of kept secrets is still waiting ({e.strerror or e}): no secret is removed"
+
+
+def kept_shown(db_path):
+    """GET /ui/vault/kept (owner feature kept_logins): the kept secrets that the central vault held at the reconciler's
+    last read of its inventory and that the catalog does not hold (the owner sees a secret once), each {login, title,
+    kind, env, at, grant, pooled} (kept_grant), sorted; none before a first read; or {"state": "unreadable"} when the
+    kept file cannot be trusted (also while a restore's list waits for a start)."""
+    entries = kept_list(db_path) if db_path else []
+    if entries is None:
+        return {"state": "unreadable"}
+    with CENTRAL_LOCK:
+        inventory = CENTRAL.get("inventory") or frozenset()
+    catalog = {ref.lower() for ref in logins() if isinstance(ref, str)}
+    shown = {}
+    for entry in entries:
+        ref = entry["login"].lower()
+        if ref in inventory and ref not in catalog:
+            grant, pooled = kept_grant(entry)
+            shown.setdefault(ref, {"login": ref, "title": entry["title"], "kind": entry["kind"], "env": entry["env"],
+                                   "at": entry["at"], "grant": grant, "pooled": pooled})
+    return [shown[ref] for ref in sorted(shown)]
+
+
+def kept_taken(db_path, ref):
+    """(the kept entries, the one of `ref`) for Put back and Delete for good, under KEPT_LOCK: 409 while a restore's
+    list waits for a start, 503 when the kept file cannot be trusted, 404 not_kept when `ref` is not kept."""
+    if not db_path:
+        raise Refusal(404, "this secret is not kept", extra={"code": "not_kept"})
+    if os.path.lexists(db_path + RESTORE_KEPT + ".staged"):
+        raise Refusal(409, "a restore's list of kept secrets waits for the hub to start again")
+    entries = kept_file_entries(db_path + RESTORE_KEPT)
+    if entries is None:
+        raise Refusal(503, "the hub cannot read its list of kept secrets")
+    mine = [entry for entry in entries if entry["login"].lower() == ref]
+    if not mine:
+        raise Refusal(404, "this secret is not kept", extra={"code": "not_kept"})
+    return entries, mine[0]
+
+
+def kept_put_back(body):
+    """POST /ui/vault/kept/put-back (owner feature kept_logins): a kept secret goes back into the catalog with the
+    title, kind and variable name that the kept list holds, in one commit, and then leaves the kept list. The pool is
+    the owner's app's: it signs the secret into the pool itself, at `grant` of the answer, the standing that the secret
+    had before the restore (kept_grant); null where only the owner gave it then, or where the entry has no record, and
+    the app then signs no pool. A reference that the catalog has already only leaves the list. An API key whose
+    variable name another key of the catalog has is refused (409, key_named)."""
+    db_path, ref = CFG.get("db_path"), body["login"]
+    with KEPT_LOCK:
+        entries, kept = kept_taken(db_path, ref)
+        rev = kit_revision(fresh=True)
+        team, _current, _ = team_view(rev)
+        catalog = dict(team.get("logins") or {})
+        entry = {"title": kept["title"], "kind": kept["kind"]}
+        if kept["env"] is not None:
+            entry["env"] = kept["env"]
+        if ref not in catalog:
+            if entry["kind"] == "api_key" and key_named(team, entry.get("env"), ref):
+                raise Refusal(409, f"The list already has an API key named {entry.get('env')}, and it takes no "
+                                   f"second key of that name.")
+            team["logins"] = dict(catalog, **{ref: entry})
+            try:
+                validate_team(team)
+            except ValueError as e:
+                raise Refusal(400, str(e)) from None
+            rev = commit_kit_file("team.json", (json.dumps(team, indent=2) + "\n").encode(),
+                                  f"Owner put back the kept {entry['kind'].replace('_', ' ')} {entry['title']}")
+            apply_team(team)
+            log("owner", f"put {ref} ({entry['title']}) back into the catalog in {rev[:12]}")
+        kept_write(db_path + RESTORE_KEPT, [e for e in entries if e["login"].lower() != ref])
+    central_due()
+    grant, pooled = kept_grant(kept)
+    return {"login": ref, "title": entry["title"], "revision": rev, "grant": grant, "pooled": pooled}
+
+
+def kept_delete(body):
+    """POST /ui/vault/kept/delete (owner feature kept_logins): Delete for good. The secret leaves the kept list, and
+    the reconciler's next pass removes its value from the central vault as it removes any secret out of the catalog
+    (central_removals)."""
+    db_path, ref = CFG.get("db_path"), body["login"]
+    with KEPT_LOCK:
+        entries, kept = kept_taken(db_path, ref)
+        kept_write(db_path + RESTORE_KEPT, [e for e in entries if e["login"].lower() != ref])
+    log("owner", f"deleted the kept secret {ref} ({kept['title']}) for good: the central vault removes its value next")
+    central_due()
+    return {"login": ref, "deleted": True}
 
 
 def central_removals(inventory, signed):
@@ -3305,6 +3548,8 @@ def central_removals(inventory, signed):
     # (central_pool_due), since it deletes nothing. The release gate reads by ast that this function calls it.
     kept = kept_references(CFG.get("db_path"))
     if kept is None:
+        central_said("the hub cannot trust its list of kept secrets (restore-kept.json beside its records), so it "
+                     "removes no secret from the central vault until it can")
         return []
     left = inventory - set(logins()) - {ref for ref, _machine in granted} - set(pooled) - kept
     for (_machine, ref), (d, w) in central_holdings().items():
@@ -3346,6 +3591,8 @@ def central_reconcile(t0=None):
     listed = central_call("inventory").get("logins")
     inventory = {ref.lower() for ref in (listed if isinstance(listed, list) else [])
                  if isinstance(ref, str) and BWS_REF.fullmatch(ref)}
+    with CENTRAL_LOCK:
+        CENTRAL["inventory"] = frozenset(inventory)     # for the kept list that the owner sees (kept_shown)
     with LOCK:
         deliver, withdraw = central_plan(pins, inventory, t0, signed, status)
         # the word that the central vault needs to seal a key that it made (vault.py seal): only for a machine whose

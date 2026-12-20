@@ -1273,7 +1273,7 @@ class UiRoutes:
 
         def act(body):
             if teams_kept() and not teams_token(passing["token"]):
-                raise Refusal(409, "this fleet keeps its licence of Founderizer for Teams, and this token is not that "
+                raise Refusal(409, "this fleet keeps its licence of Founderizer Business, and this token is not that "
                                    "licence, so the hub did not keep it")
             try:
                 return store_entitlement(passing["token"])

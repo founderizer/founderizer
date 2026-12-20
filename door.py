@@ -1782,6 +1782,11 @@ class Door:
     def minted(self, key_id):
         return key_id in read_json(MINTED_FILE, {})
 
+    def minted_record(self, key_id):
+        """The door's record of a key that it minted (keep_minted), or None."""
+        record = read_json(MINTED_FILE, {}).get(key_id)
+        return record if isinstance(record, dict) else None
+
     def keep_made(self, target, key):
         """A thing that a write through the door made, by its provider account: a later delete of it may run as an
         agent's own call (door_providers.made_keys)."""
@@ -1912,16 +1917,21 @@ class Door:
             return False
         return mode_statement(access, entry.get("statement"), entry.get("signature")) == (host, "full", entry.get("at"))
 
-    def keep_minted(self, answer):
-        """A key that the door minted: its id goes in the minted list, and its secret into the door's own secrets,
-        where only the door reads it, until the door places it."""
+    def keep_minted(self, answer, about=None):
+        """A key that the door minted: its id goes in the minted list, with the form that minted it and the name and
+        prefix (<host>/) that the door gave it (about), which key-place and key-revoke check; its secret goes into the
+        door's own secrets, where only the door reads it, until the door places it. A record of before has no form
+        and no prefix, and its key works as it did."""
         key_id = answer.get("applicationKeyId") or answer.get("id")
         value = answer.get("applicationKey") or answer.get("key")
         if not isinstance(key_id, str) or not isinstance(value, str):
             raise door_providers.Stop("the provider gave no key id and value")
+        about = about if isinstance(about, dict) else {}
+        record = {"at": round(now()), "name": answer.get("keyName") or about.get("keyName")}
+        record.update({k: about[k] for k in ("form", "namePrefix") if isinstance(about.get(k), str)})
         with self.lock:
             minted = read_json(MINTED_FILE, {})
-            minted[key_id] = {"at": round(now()), "name": answer.get("keyName")}
+            minted[key_id] = record
             write_json(MINTED_FILE, minted)
         path = os.path.join(P(SECRETS_DIR), "minted-" + hashlib.sha256(key_id.encode()).hexdigest())
         write_secret_file(path, f"{key_id}:{value}")
@@ -2240,7 +2250,7 @@ class Door:
         needs it: a file at the head of the branch that the commit goes to, the npm registry, a release run, the
         state of the default branch, a repository's default branch."""
         kind, _, repo = target.partition(":") if isinstance(target, str) else ("", "", "")
-        facts = {"minted": self.minted, "default_branch": lambda name: GitHub(self, access, name).branch(),
+        facts = {"minted": self.minted, "minted_record": self.minted_record, "default_branch": lambda name: GitHub(self, access, name).branch(),
                  # what a write through the door made at this target (made_keys): a Cloudflare record of its own
                  # takes an ACME challenge, and its challenge's end, as a rule (door_providers.cloudflare)
                  "made": lambda key: isinstance(target, str) and self.made(target, key),
@@ -2448,7 +2458,8 @@ class Door:
                 "keep_work_key": lambda made: self.keep_work_key(target, made),
                 "key_lock": self.held(self.key_locks, target), "now": now,
                 "said": lambda action, outcome, why: self.key_said(target, action, outcome, why),
-                "keep": lambda kind, value: self.forget_minted(value) if kind == "revoked" else self.keep_minted(value),
+                "keep": lambda kind, value, about=None: self.forget_minted(value) if kind == "revoked" else
+                self.keep_minted(value, about),
                 "made": lambda key: self.keep_made(target, key),
                 "repos": self.repo_record,
                 "account": lambda account_id: self.keep_account(access, target, account_id),

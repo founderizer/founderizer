@@ -4700,7 +4700,7 @@ def teams_fetch(lock):
     import teamspack
     token = teams_licence()
     if not token:
-        return None, "this fleet holds no licence of Founderizer for Teams now"
+        return None, "this fleet holds no licence of Founderizer Business now"
     status, body = teamspack.fetch(teams_address(lock["sha256"]), lock, token)
     if status == 200 and isinstance(body, bytes):
         return body, None
@@ -5048,9 +5048,9 @@ def teams_package_for(manifest, origin, bundled=False):
             return None
         kv_set("teams_waited", waited + 1)
     host = releases._host(release_channel()) or "the release channel"
-    return run.answer(releases.KEPT, "hold", f"Release {manifest['version']} waits for its Teams code, which this "
-                                             f"server could not get from {host} ({why}). This fleet stays at "
-                                             f"{run.pinned[:12]}.")
+    return run.answer(releases.KEPT, "hold", f"Release {manifest['version']} waits for its Founderizer Business code, "
+                                             f"which this server could not get from {host} ({why}). This fleet stays "
+                                             f"at {run.pinned[:12]}.")
 
 
 def teams_lock_moved(old, new):

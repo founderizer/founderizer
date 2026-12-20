@@ -189,8 +189,8 @@ OLD = {
     # 1.279)
     "about_unreadable": "{agent} cannot read this work in its chat, so it cannot get a message about it",
     # a Teams part, which hub.need_teams refuses (teams-design-1, 3.8)
-    "teams_off": "This needs Founderizer for Teams, which this fleet does not have.",
-    "teams_part_missing": "This fleet has Founderizer for Teams, but its hub has not loaded this part of it.",
+    "teams_off": "This needs Founderizer Business, which this fleet does not have.",
+    "teams_part_missing": "This fleet has Founderizer Business, but its hub has not loaded this part of it.",
     # a request for a new value of a key that the fleet holds (the area "Vault, keys and access", UI-API.md 1.295)
     "secret_value_asked": "This request asks for a new value of {name}: type it in the request's form.",
     "secret_app_setting": "{name} is a setting of an app on a host: its new value changes on that host, not here.",
@@ -524,6 +524,14 @@ class Table(unittest.TestCase):
         for code, text in WORDS.items():
             self.assertEqual(text, text.strip(), code)
             self.assertFalse(any(ord(c) < 32 for c in text), code)
+
+    def test_the_paid_product_is_named_founderizer_business(self):
+        """The paid product is "Founderizer Business" in every refusal's words; its internal ids (the code teams_off,
+        plan "teams") stay as they were."""
+        for code, text in WORDS.items():
+            self.assertNotIn("Founderizer for Teams", text, code)
+        self.assertIn("Founderizer Business", WORDS["teams_off"])
+        self.assertIn("Founderizer Business", WORDS["teams_part_missing"])
 
 
 class Names(unittest.TestCase):

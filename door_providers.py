@@ -14,8 +14,16 @@ with the rights that these forms need, which Cloudflare ends after a day, and no
     ops backblaze:<account> buckets | keys | files <bucket-id> [prefix]
     ops backblaze:<account> key-mint <host> <bucket-id>            rule: a key for one host, its name as the prefix,
                                                                    no delete right
+    ops backblaze:<account> key-mint-writer <host> <bucket-id>     rule: a host's log key, <host>-logs, that only
+                                                                   writes under <host>/
+    ops backblaze:<account> key-mint-reader <bucket-id>            the owner's: the log reader key, logs-reader, that
+                                                                   lists and reads the bucket and never writes; its
+                                                                   key-place is the owner's too
     ops backblaze:<account> key-place <host> <file> <key-id> <NAME>=id:<sha256> <NAME>=key:<sha256>
-    ops backblaze:<account> key-revoke <key-id>                    rule for a key that the door minted, else the
+                                                                   rule; a key with a host's prefix goes to that host
+                                                                   only
+    ops backblaze:<account> key-revoke <key-id>                    rule for a key that the door minted, with no host
+                                                                   or for a host that the agent holds, else the
                                                                    owner's (a delete of what no agent made)
     ops backblaze:<account> change <b2 call>                       own call (D25), its body as content
     ops cloudflare:<account> zones | records <zone> | tunnels | rulesets <zone>
@@ -130,19 +138,42 @@ def backblaze(access, agent, account, op, args, content, lookups):
         if len(args) != 2 or args[0] not in held_servers(access, agent) or not ID.fullmatch(args[1]):
             return refused("key-mint takes a host that this agent holds and the bucket's id")
         host = args[0]
-        return Decision("rule", "a key for one host: its name as the prefix, no delete right",
-                        target=f"backblaze:{account}", plan={"provider": "backblaze", "account": account, "steps": [
-                            step("POST", "b2_create_key", {
-                                "accountId": "{account_id}", "keyName": host, "bucketId": args[1],
-                                "namePrefix": f"{host}/",
-                                "capabilities": ["listBuckets", "listFiles", "readFiles", "writeFiles"]},
-                                keep="minted")]})
+        return b2_mint("rule", "a key for one host: its name as the prefix, no delete right", account, op, {
+            "accountId": "{account_id}", "keyName": host, "bucketId": args[1], "namePrefix": f"{host}/",
+            "capabilities": ["listBuckets", "listFiles", "readFiles", "writeFiles"]})
+    # The locked log store: each host's shipper adds files under its own prefix and does nothing else, and one key
+    # reads the whole bucket. The writer is a rule: the door fixes every right, and the key stays on the door until
+    # key-place puts it on its own host. The reader gives file contents, which no grant gives, so its mint and each
+    # placement are the owner's: kind full with no host, which runs only with his signed yes to that exact call and
+    # never on a host's Full access (Felix's choice on Milo's B1, 19 December 2026). writeFiles still lets a key hide
+    # (b2_hide_file) a file under its prefix, so the store's tamper resistance comes from the bucket's Object Lock and
+    # lifecycle rules, never from a key.
+    if op == "key-mint-writer":
+        if len(args) != 2 or args[0] not in held_servers(access, agent) or not ID.fullmatch(args[1]):
+            return refused("key-mint-writer takes a host that this agent holds and the bucket's id")
+        host = args[0]
+        return b2_mint("rule", "a log key for one host: it writes under its name as the prefix, and nothing else",
+                       account, op, {"accountId": "{account_id}", "keyName": f"{host}-logs", "bucketId": args[1],
+                                     "namePrefix": f"{host}/", "capabilities": ["writeFiles"]})
+    if op == "key-mint-reader":
+        if len(args) != 1 or not ID.fullmatch(args[0]):
+            return refused("key-mint-reader takes the bucket's id")
+        return b2_mint("full", "the log reader key, which lists and reads every file of the bucket: the owner's call",
+                       account, op, {"accountId": "{account_id}", "keyName": "logs-reader", "bucketId": args[0],
+                                     "capabilities": ["listBuckets", "listFiles", "readFiles"]})
     if op == "key-revoke":
         if len(args) != 1 or not ID.fullmatch(args[0]):
             return refused("key-revoke takes the key's id")
         mine = (lookups.get("minted") or (lambda k: False))(args[0])
-        return Decision("rule" if mine else "own", "a key that the door minted" if mine else
-                        "revoking a key that the door did not mint", target=f"backblaze:{account}",
+        host = minted_host(lookups, args[0]) if mine else None
+        # Milo's B2: ending a host's key stops that host's logs or backups, so only an agent that holds the host ends
+        # it as a rule. Anyone else's revoke is the owner's (full: a plain own call would pass, as deletes() counts a
+        # minted key as made)
+        kind = "own" if not mine else "rule" if host is None or host in held_servers(access, agent) else "full"
+        return Decision(kind, {"rule": "a key that the door minted",
+                               "own": "revoking a key that the door did not mint",
+                               "full": f"revoking {host}'s key, which only an agent that holds {host} does as a rule"
+                               }[kind], target=f"backblaze:{account}",
                         plan={"provider": "backblaze", "account": account,
                               "steps": [dict(step("POST", "b2_delete_key", {"applicationKeyId": args[0]},
                                                   keep="revoked"), key_id=args[0])]})
@@ -182,14 +213,46 @@ def key_place(access, agent, provider, account, args, lookups):
         return refused("a key is never placed on a Fleet machine")
     if not (lookups.get("minted") or (lambda k: False))(key_id):
         return refused(f"{key_id} is no key that the door minted")
+    owner = minted_host(lookups, key_id)
+    if owner is not None and owner != host:     # Milo's B2: a host's key goes to that host and to no other
+        return refused(f"{key_id} is {owner}'s key: it goes only to {owner}")
     places = []
     for pair in pairs:
         m = re.fullmatch(r"([A-Z][A-Z0-9_]{0,63})=(id|key):([0-9a-f]{64})", pair)
         if not m:
             return refused(f"{pair!r} is not NAME=id:<sha256> or NAME=key:<sha256>")
         places.append({"host": host, "file": path, "name": m.group(1), "part": m.group(2), "old": m.group(3)})
+    found = {"provider": provider, "account": account, "place": places, "key": key_id}
+    if minted_form(lookups, key_id) == "key-mint-reader":    # it reads every host's logs: the owner's, never Full
+        return Decision("full", f"the log reader key on {host}: the owner's call", target=f"{provider}:{account}",
+                        plan=found)
     return Decision("rule", "a minted key where the old value is", target=f"{provider}:{account}", host=host,
-                    plan={"provider": provider, "account": account, "place": places, "key": key_id})
+                    plan=found)
+
+
+def b2_mint(kind, why, account, form, body):
+    """A plan that makes one Backblaze key and keeps it on the door, with its form, name and prefix, which the door
+    records with its id: key-place and key-revoke read them (minted_host)."""
+    return Decision(kind, why, target=f"backblaze:{account}", plan={"provider": "backblaze", "account": account,
+                                                                     "steps": [dict(step("POST", "b2_create_key", body,
+                                                                                         keep="minted"), form=form)]})
+
+
+def minted_record(lookups, key_id):
+    record = (lookups.get("minted_record") or (lambda k: None))(key_id)
+    return record if isinstance(record, dict) else {}
+
+
+def minted_form(lookups, key_id):
+    """The form that minted the key, or None for a key minted before the door kept it."""
+    return minted_record(lookups, key_id).get("form")
+
+
+def minted_host(lookups, key_id):
+    """The host whose key this is, from the prefix that the door gave it (<host>/), or None for a key with no prefix:
+    the reader, and every key minted before the door kept its prefix, which work as they did."""
+    prefix = minted_record(lookups, key_id).get("namePrefix")
+    return prefix.removesuffix("/") if isinstance(prefix, str) and prefix else None
 
 
 # ---------------------------------------------------------------- Cloudflare
@@ -462,6 +525,9 @@ def github(access, agent, owner, op, args, content, lookups):
                 not (lookups.get("minted") or (lambda k: False))(args[2]):
             return refused("secret takes the repository, the secret's name, the id of a key the door rotated, and id "
                            "or key: which part of it")
+        if minted_form(lookups, args[2]) in ("key-mint-writer", "key-mint-reader"):     # Felix, Q-1875
+            return refused(f"{args[2]} is a log store key: it stays on the hosts that key-place gives it, and never "
+                           f"goes into a repository secret")
         return Decision("rule", "a new value of a secret that the door rotated", target=f"github:{owner}",
                         plan={"provider": "github", "account": owner, "secret": {"repo": full, "name": args[1],
                                                                                  "key": args[2], "part": args[3]}})
@@ -1287,7 +1353,9 @@ def execute(plan, ctx):
         if need:
             check_need(need, answer, plan, kept)
         if s.get("keep") == "minted":
-            ctx["keep"]("minted", answer)
+            body = s.get("body") if isinstance(s.get("body"), dict) else {}
+            about = {"form": s.get("form"), "keyName": body.get("keyName"), "namePrefix": body.get("namePrefix")}
+            ctx["keep"]("minted", answer, about)        # what the door sent, never the provider's word for it
             if provider == "backblaze":
                 key_works(answer, ctx)
             said.append(f"minted {answer.get('applicationKeyId') or answer.get('id')}: the door keeps its secret" +

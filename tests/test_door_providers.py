@@ -29,6 +29,7 @@ class Stub:
 
     def __init__(self, answers):
         self.answers, self.calls, self.kept, self.hosts, self.runs = answers, [], [], [], []
+        self.about = []         # what the door records of each key that it minted, besides its id: form and prefix
 
     def http(self, method, url, headers, data):
         self.calls.append({"method": method, "url": url, "headers": headers,
@@ -45,7 +46,7 @@ class Stub:
                 # test_door.WorkKeys asks Cloudflare's stand-in what a key is
                 "key_kind": lambda mark: {"kind": "plain", "account_id": credentials.get("account_id"),
                                           "named": credentials.get("account_id"), "at": time.time() - 60},
-                "keep": lambda kind, answer: self.kept.append(answer),
+                "keep": lambda kind, answer, about=None: (self.kept.append(answer), self.about.append(about)),
                 "minted_secret": lambda key: "id-new:secret-new",
                 "host": lambda host, op, args, stdin: (self.hosts.append((host, op, args, stdin)), (0, "placed"))[1],
                 "run": lambda argv, stdin, env: (self.runs.append((argv, stdin, env)), (0, ""))[1],
@@ -137,6 +138,110 @@ class Backblaze(Provider):
                          "Basic " + base64.b64encode(b"k-new:SECRET-NEW").decode())
         self.no_secret_in(stub, out, "SECRET-NEW")
         self.assertEqual(self.decide("key-mint", "web-2", "bucket-1").kind, "refused")     # not this agent's host
+
+    def mint(self, d, name, form):
+        """The b2_create_key body that a mint plan sends, after the new key's answer is kept and signs in. The door
+        records the key's form, its name and its prefix (the host whose key it is) with it, from the body that the
+        door itself sent: key-place and key-revoke read them (Milo's B2 of 19 December 2026)."""
+        stub, out = self.run_plan(d, [self.AUTH, (("POST", "https://api005.example.com/b2api/v3/b2_create_key"),
+                                                  (200, {"applicationKeyId": "k-new", "applicationKey": "SECRET-NEW",
+                                                         "keyName": name}))], secret="keyid:appkey")
+        self.assertEqual(stub.kept[0]["applicationKey"], "SECRET-NEW")         # the door keeps it
+        self.assertEqual(out, "minted k-new: the door keeps its secret, and the new key works")
+        self.assertEqual(stub.calls[2]["headers"]["Authorization"],             # the sign-in check used the new key
+                         "Basic " + base64.b64encode(b"k-new:SECRET-NEW").decode())
+        self.no_secret_in(stub, out, "SECRET-NEW")
+        body = json.loads(stub.calls[1]["body"])
+        self.assertEqual(stub.about, [{"form": form, "keyName": body["keyName"], "namePrefix": body.get("namePrefix")}])
+        return body
+
+    def test_a_backup_key_keeps_the_rights_that_restic_needs(self):
+        """The log store's two forms leave key-mint, the backup key of a host, as it was: restic lists and reads its
+        own repository, so a key with fewer rights would stop the backups that use it."""
+        body = self.mint(self.decide("key-mint", "web-1", "bucket-1"), "web-1", "key-mint")
+        self.assertEqual(body, {"accountId": "acct1", "keyName": "web-1", "bucketId": "bucket-1",
+                                "namePrefix": "web-1/",
+                                "capabilities": ["listBuckets", "listFiles", "readFiles", "writeFiles"]})
+
+    def test_a_log_writer_key_only_writes_under_its_hosts_prefix(self):
+        """key-mint-writer: a host's log shipper can add files under <host>/ and do nothing else: no list, no read,
+        no delete, no other host's prefix (the locked log store). It is kept as minted, so key-place and key-revoke
+        take it."""
+        d = self.decide("key-mint-writer", "web-1", "bucket-1")
+        self.assertEqual(d.kind, "rule")
+        self.assertEqual(self.mint(d, "web-1-logs", "key-mint-writer"),
+                         {"accountId": "acct1", "keyName": "web-1-logs", "bucketId": "bucket-1",
+                          "namePrefix": "web-1/", "capabilities": ["writeFiles"]})
+        for args in (("web-2", "bucket-1"), ("web-1",), ("web-1", "bucket-1", "x"), ("web-1", "-bad")):
+            with self.subTest(args=args):         # another agent's host, a missing or extra argument, a bad id
+                self.assertEqual(self.decide("key-mint-writer", *args).kind, "refused")
+
+    def test_one_bucket_wide_log_reader_key_that_reads_and_never_writes(self):
+        """key-mint-reader: one key named logs-reader that lists and reads every host's logs in the bucket, with no
+        right to write or delete, kept as minted. It gives file contents, which no grant gives, so it is the owner's
+        call: kind full with no host, which runs only with his signed yes to that exact call, and never on a host's
+        Full access (Felix's choice on Milo's B1, 19 December 2026)."""
+        d = self.decide("key-mint-reader", "bucket-1")
+        self.assertEqual((d.kind, d.host), ("full", None))
+        self.assertEqual(self.mint(d, "logs-reader", "key-mint-reader"),
+                         {"accountId": "acct1", "keyName": "logs-reader", "bucketId": "bucket-1",
+                          "capabilities": ["listBuckets", "listFiles", "readFiles"]})
+        for args in ((), ("bucket-1", "x"), ("-bad",)):
+            with self.subTest(args=args):
+                self.assertEqual(self.decide("key-mint-reader", *args).kind, "refused")
+
+    # The door's record of minted keys, as door.py keeps it: a key minted before the door kept form and prefix
+    # (k-minted) has neither, and keeps working as it did
+    RECORDS = {"k-minted": {"at": 1, "name": "web-1"},
+               "k-web1": {"at": 1, "name": "web-1-logs", "form": "key-mint-writer", "namePrefix": "web-1/"},
+               "k-db1": {"at": 1, "name": "db-1-logs", "form": "key-mint-writer", "namePrefix": "db-1/"},
+               "k-web2": {"at": 1, "name": "web-2-logs", "form": "key-mint-writer", "namePrefix": "web-2/"},
+               "k-backup2": {"at": 1, "name": "web-2", "form": "key-mint", "namePrefix": "web-2/"},
+               "k-reader": {"at": 1, "name": "logs-reader", "form": "key-mint-reader"}}
+    KNOWN = {"minted": lambda key: key in Backblaze.RECORDS, "minted_record": lambda key: Backblaze.RECORDS.get(key)}
+
+    def place(self, host, key):
+        return self.decide("key-place", host, "/etc/logs/b2.env", key, "B2_KEY_ID=id:" + "1" * 64,
+                           "B2_KEY=key:" + "2" * 64, lookups=self.KNOWN)
+
+    def test_a_host_s_key_goes_only_to_that_host(self):
+        """Milo's B2: a key minted with a host's name as its prefix goes to that host and to no other, even one where
+        the agent holds Fix, so web-1's log writer cannot write web-1/ logs from db-1. A key of the old record, with no
+        prefix kept, goes where it went before."""
+        self.assertEqual(self.place("web-1", "k-web1").kind, "rule")
+        d = self.place("web-1", "k-db1")                      # ops-one holds Fix on db-1 and on web-1
+        self.assertEqual(d.kind, "refused")
+        self.assertIn("db-1", d.why)
+        self.assertEqual(self.place("db-1", "k-web1").kind, "refused")
+        self.assertEqual(self.place("db-1", "k-db1").kind, "rule")
+        for host in ("web-1", "db-1"):
+            with self.subTest(host=host):
+                self.assertEqual(self.place(host, "k-minted").kind, "rule")
+
+    def test_the_log_reader_goes_to_a_host_only_with_the_owner_s_yes(self):
+        """The reader reads every host's logs: placing it is the owner's call, like its mint, and with no host on the
+        decision, so a host's Full access does not let it through (Felix, Q-1875)."""
+        d = self.place("web-1", "k-reader")
+        self.assertEqual((d.kind, d.host), ("full", None))
+        stub, out = self.run_plan(d, [])                     # with his yes it runs as any placement does
+        self.assertEqual([h[0] for h in stub.hosts], ["web-1", "web-1"])
+        self.assertEqual(self.place("fleet-1", "k-reader").kind, "refused")     # never on a Fleet machine
+
+    def test_a_revoke_is_a_rule_only_for_an_agent_that_holds_the_key_s_host(self):
+        """Milo's B2: ending a host's key stops that host's logs or backups, so it is a rule only for an agent that
+        holds the host; any other agent's revoke goes to the owner, as a revoke of a key the door did not mint does.
+        Keys with no host, the old record's and the reader, are revoked as a rule as before."""
+        decide = lambda key: self.decide("key-revoke", key, lookups=self.KNOWN)     # noqa: E731
+        for key in ("k-web1", "k-db1", "k-minted", "k-reader"):
+            with self.subTest(key=key):
+                self.assertEqual(decide(key).kind, "rule")
+        for key in ("k-web2", "k-backup2"):                   # ops-one does not hold web-2
+            with self.subTest(key=key):
+                d = decide(key)
+                self.assertEqual((d.kind, d.host), ("full", None))
+                self.assertIn("web-2", d.why)
+                self.assertEqual(d.plan["steps"][0]["body"], {"applicationKeyId": key})
+        self.assertEqual(self.decide("key-revoke", "k-other", lookups=self.KNOWN).kind, "own")
 
     def test_a_new_key_that_does_not_sign_in_stops_and_stays_kept_for_its_revoke(self):
         d = self.decide("key-mint", "web-1", "bucket-1")
@@ -438,6 +543,20 @@ class GitHub(Provider):
         self.assertEqual(stub.runs[0][1], b"id-new")
         self.assertEqual(self.decide("secret", "shop", "B2_KEY", "k-other", "key").kind, "refused")
         self.assertEqual(self.decide("secret", "shop", "B2_KEY", "k-minted").kind, "refused")
+
+    def test_a_log_key_never_goes_into_a_repository_secret(self):
+        """A log store key, a host's writer or the reader, stays on the hosts that key-place gives it: a repository
+        secret would take a writer off its host and the reader to every run of the repository (Felix, Q-1875). Other
+        minted keys, and those of the old record with no form, go in as before."""
+        known = Backblaze.KNOWN
+        for key in ("k-web1", "k-reader"):
+            with self.subTest(key=key):
+                d = self.decide("secret", "shop", "B2_KEY", key, "key", lookups=known)
+                self.assertEqual(d.kind, "refused")
+                self.assertIn("log", d.why)
+        for key in ("k-minted", "k-backup2"):
+            with self.subTest(key=key):
+                self.assertEqual(self.decide("secret", "shop", "B2_KEY", key, "key", lookups=known).kind, "rule")
 
     def test_reads_of_alerts_failed_jobs_and_runners_and_a_pull_request(self):
         for op in ("runs", "failed", "alerts", "code-alerts", "secret-alerts", "runners"):

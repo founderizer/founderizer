@@ -1362,6 +1362,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_secret_same(query)
         if parts == ["ui", "vault"]:
             return self.ui_vault(query)
+        if parts == ["ui", "vault", "kept"]:          # design B1 (backlog 25): the secrets that a restore kept
+            return self.ui_vault_kept(query)
         if parts == ["ui", "door"]:                  # DevOps plan 13, items 1 and 3: the app keeps the door
             return self.ui_door(query)
         if parts == ["ui", "backup"]:
@@ -1579,11 +1581,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         if "alive" in query:
             # The window list counts only when it changes; its time is quiet (live_changes). The manager's banner
             # follows a change of its windows at once, not at the next tick.
-            with area("quiet"):
-                q("UPDATE agents SET alive_ts=? WHERE name=?", (now(), agent))
-            with write_tx():
-                moved = DB.execute("UPDATE agents SET alive=? WHERE name=? AND alive IS NOT ?",
-                                   (query["alive"], agent, query["alive"])).rowcount
+            moved = window_list_write(agent, query["alive"], now())
             if moved and agent == manager_name():
                 manager_flag_update(now())
         newest = q1("SELECT COALESCE(MAX(id),0) m FROM events")["m"]
@@ -2219,6 +2217,10 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_vault_grant()
         if parts == ["ui", "vault", "client"]:
             return self.ui_vault_client()
+        if parts == ["ui", "vault", "kept", "put-back"]:
+            return self.ui_vault_kept_put_back()
+        if parts == ["ui", "vault", "kept", "delete"]:
+            return self.ui_vault_kept_delete()
         if parts == ["ui", "team", "accounts"]:
             return self.ui_team_account()
         if parts == ["ui", "team", "repos"]:
@@ -2991,6 +2993,34 @@ def rpc(agent, m, headers, context=None, credential=None):
 LEAK_PIECE = 256        # rows of one table that leak_scan reads in one hold of LOCK
 
 
+# The text columns of the records that leak_scan reads for a registered login, and the count of session credentials
+# (token_count, T-12849) for a whole credential
+LEAK_COLUMNS = {"tasks": ("title", "details", "done_when", "goal", "what", "where_", "how", "check_note", "job_name",
+                "plain"),
+    "notes": ("text",), "questions": ("text", "answer"), "prompts": ("input", "reason"),
+    "rules": ("input",), "needs": ("title", "why", "todo", "answer"), "events": ("text", "extra"),
+    "reminders": ("note", "ci"), "outbox": ("text",), "log": ("what",),
+    # each tool call: its arguments and the start of its answer. call_tool keeps no login there that was
+    # registered when the call came, but a login that the owner registers after the call stays
+    "calls": ("args", "detail"),
+    # a job: also the texts of create_login and save_key, and the request and the answer of call_api
+    "jobs": ("login", "result", "label", "username", "url", "selector", "source_url", "path", "body", "auth",
+             "headers", "response"),
+    "sealed": ("label", "task"), "ui_requests": ("text", "edits", "asked"),
+    "owner_reports": ("text", "about"),
+    "agent_messages": ("text",), "thread_events": ("data",), "holds": ("note", "detail"),
+    "outcomes": ("title", "note"),
+    # a Shell-off session's own words, the customer's email that it gives, and a closing agent's words for
+    # the customers of the tickets that its fix covers
+    "duty_reports": ("summary", "email", "for_customer"), "report_questions": ("words", "email"),
+    "case_notices": ("words",),
+    "ui_controls": ("body", "result"), "chat_out": ("text", "error"), "chat_ignored": ("name", "preview"),
+    "standing": ("words", "measure", "how", "ended_why"),
+    # AUTONOMY.md P6: the words the history keeps, masked when they were indexed but not for a login the
+    # owner registered after that
+    "history": ("text",)}
+
+
 def leak_scan():
     """Look for any registered login in everything the hub has stored.
 
@@ -2999,30 +3029,7 @@ def leak_scan():
     and thread_events, events and history had 187 MiB together. One read of a whole table held LOCK until SQLite gave
     its last row, and every other caller of the hub waited, with all the rows of that table in memory."""
     found = []
-    tables = {"tasks": ("title", "details", "done_when", "goal", "what", "where_", "how", "check_note", "job_name",
-                        "plain"),
-              "notes": ("text",), "questions": ("text", "answer"), "prompts": ("input", "reason"),
-              "rules": ("input",), "needs": ("title", "why", "todo", "answer"), "events": ("text", "extra"),
-              "reminders": ("note", "ci"), "outbox": ("text",), "log": ("what",),
-              # each tool call: its arguments and the start of its answer. call_tool keeps no login there that was
-              # registered when the call came, but a login that the owner registers after the call stays
-              "calls": ("args", "detail"),
-              # a job: also the texts of create_login and save_key, and the request and the answer of call_api
-              "jobs": ("login", "result", "label", "username", "url", "selector", "source_url", "path", "body", "auth",
-                       "headers", "response"),
-              "sealed": ("label", "task"), "ui_requests": ("text", "edits", "asked"),
-              "owner_reports": ("text", "about"),
-              "agent_messages": ("text",), "thread_events": ("data",), "holds": ("note", "detail"),
-              "outcomes": ("title", "note"),
-              # a Shell-off session's own words, the customer's email that it gives, and a closing agent's words for
-              # the customers of the tickets that its fix covers
-              "duty_reports": ("summary", "email", "for_customer"), "report_questions": ("words", "email"),
-              "case_notices": ("words",),
-              "ui_controls": ("body", "result"), "chat_out": ("text", "error"), "chat_ignored": ("name", "preview"),
-              "standing": ("words", "measure", "how", "ended_why"),
-              # AUTONOMY.md P6: the words the history keeps, masked when they were indexed but not for a login the
-              # owner registered after that
-              "history": ("text",)}
+    tables = LEAK_COLUMNS
     for table, cols in tables.items():
         after = None            # the rowid of the last row of the piece before, or None for the first piece
         while True:
@@ -3371,6 +3378,7 @@ def main():
     copy_leftovers_gone(db_path)        # a copy's passing folder that a killed hub left: no copy stays on the host
     replaced_push = kit_push_row_of(db_path)    # a push of the records that a restore may replace now
     restored, restore_says = take_restore(db_path)      # the one moment a hub's records can be replaced
+    kept_says = kept_restored(db_path, restored)        # a restore's kept secrets (design B1): taken or gone with it
     DB = sqlite3.connect(db_path, check_same_thread=False)
     DB.row_factory = sqlite3.Row
     ensure_topics_wired()                   # before its first statement, which any route can make (topics_wire)
@@ -3420,6 +3428,8 @@ def main():
         log("hub", f"the records are not in WAL mode, so each read of the state holds the hub's lock: {unwalled}")
     if restore_says:
         log("hub", restore_says)
+    if kept_says:
+        log("hub", kept_says)
     if unit_says:
         log("hub", unit_says)
     if git_says:
@@ -3467,6 +3477,10 @@ def main():
     settle_action_yes()         # D143: no yes of a name that this team lacks, after the team and its plan's steps
     key_swap_checked()          # and the asks for the owner's word, again after a turn of the manager that failed
     settle_avatars()            # each agent with no avatar its avatar, at first by the apps' rule (UI-API.md 1.426)
+    try:
+        settle_ended_sessions()     # T-12849: the credentials of the sessions that ended before this start
+    except Exception:           # a fault of it stops no start: the tick's step ends them at its next pass
+        print_fault()
     # The heartbeat starts here and not at the first complete pass (tick_heartbeat), so that a hub whose very first
     # pass raises -- a bad row is there before the timers are -- is visible on the owner's screen after TICK_WARN
     # instead of for ever reading as a hub that has not ticked yet. A process with no timers thread (every test)

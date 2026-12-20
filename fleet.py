@@ -2603,8 +2603,14 @@ def prepare_repos(repos, values, place=None, refs=None, notes=None):
                     gitdir = trusted_worktree(own, folder)
                     if gitdir:
                         sync_task_credentials(place, env)
+                        unlink_worktree_config(gitdir, place)
                         migrate_worktree_credentials(place, gitdir)
-                        problem = shared_clone(repo, folder, stalled, env)
+                        fetched = shared_clone(repo, folder, stalled, env)
+                        # whatever the fetch gave: quiet_worktree writes only with the extension on
+                        turned_on = worktree_config_on(folder, env)
+                        unlink_worktree_config(gitdir, place)   # again: a live session can put the link back meanwhile
+                        quieted = quiet_worktree(gitdir)
+                        problem = fetched or turned_on or quieted
                     elif os.path.isfile(os.path.join(own, ".git")):
                         problem = f"{own} is not a worktree of its shared clone"
                     elif MAC_BOX:
@@ -2661,20 +2667,26 @@ def git_out(args, env=None, timeout=None):
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+def worktree_config_on(folder, env):
+    """Turn extensions.worktreeConfig on in a shared clone's own .git/config, unless git already reads it on there:
+    None, else what git said. git takes a repository's extensions from that file alone (no config.worktree, no
+    include), with its last value, so the read is `--local` and the write replaces every value: a later "= false" or
+    the words in a comment no longer keep it off (T-12972, finding 2)."""
+    git = ["git", *ATTEMPT_QUIET, "-C", folder, "config", "--local"]
+    if git_out([*git, "--bool", "--get", "extensions.worktreeConfig"], env) == "true":
+        return None
+    problem = git_problem([*git, "--replace-all", "extensions.worktreeConfig", "true"], env)
+    return problem and f"extensions.worktreeConfig could not be turned on: {problem}"
+
+
 def _ensure_shared_detached(folder, env):
     """Ensure the shared cache clone has `extensions.worktreeConfig=true`, `gc.auto=0`, and a detached `HEAD` with no
     stale local default branch locking `git checkout <default>` or misleading `git push origin <default>`."""
     dotgit = os.path.join(folder, ".git")
-    cfg_path = os.path.join(dotgit, "config")
-    try:
-        with open(cfg_path, encoding="utf-8") as f:
-            cfg = f.read()
-    except OSError:
-        cfg = ""
-    if "worktreeConfig = true" not in cfg:
-        git_problem(["git", *ATTEMPT_QUIET, "-C", folder, "config", "extensions.worktreeConfig", "true"], env)
-    if "auto = 0" not in cfg:
-        git_problem(["git", *ATTEMPT_QUIET, "-C", folder, "config", "gc.auto", "0"], env)
+    worktree_config_on(folder, env)
+    # git's value, as for the extension: the words "auto = 0" were also there with "autoDetach = 0" or in a comment
+    if git_out(["git", *ATTEMPT_QUIET, "-C", folder, "config", "--int", "--get", "gc.auto"], env) != "0":
+        git_problem(["git", *ATTEMPT_QUIET, "-C", folder, "config", "--local", "--replace-all", "gc.auto", "0"], env)
     try:
         with open(os.path.join(dotgit, "HEAD"), encoding="utf-8") as f:
             head_txt = f.read().strip()
@@ -2812,8 +2824,15 @@ def trusted_worktree(own, shared):
     return gitdir
 
 
+# A task's worktree runs no hook and no file-system monitor in its own git either (ATTEMPT_QUIET is only the helper's):
+# a hook or an fsmonitor command that a repository, a session or a tool left would otherwise run at each commit or
+# status of the session's. The settings live in the worktree's own config.worktree, never in the shared .git/config.
+WORKTREE_QUIET = (("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"))
+
+
 def worktree_config_text(helper, upstream=None):
-    """A worktree's own `config.worktree`: no gc, a push to the branch that it tracks, and git's credential helper
+    """A worktree's own `config.worktree`: no gc, no hook and no fsmonitor (WORKTREE_QUIET), a push to the branch that
+    it tracks, and git's credential helper
     bound to the window's file in SESSIONS alone (the empty `helper =` drops every other). upstream: (its branch, the
     default branch of origin) when own_branch_on made the branch, whose tracking then lives here, with the worktree.
     On a Mac, a new branch tracks nothing by itself: git writes a branch's tracking into the shared .git/config, which
@@ -2824,7 +2843,8 @@ def worktree_config_text(helper, upstream=None):
     tracks = (f'[branch "{quoted(upstream[0])}"]\n\tremote = origin\n\tmerge = "refs/heads/{quoted(upstream[1])}"\n'
               if upstream else "")
     return ("[gc]\n\tauto = 0\n"
-            + ("[branch]\n\tautoSetupMerge = false\n" if MAC_BOX else "") +
+            + "[core]\n" + "".join(f"\t{key[len('core.'):]} = {value}\n" for key, value in WORKTREE_QUIET)
+            +("[branch]\n\tautoSetupMerge = false\n" if MAC_BOX else "") +
             "[push]\n\tdefault = upstream\n"
             '[credential "https://github.com"]\n'
             "\thelper = \n"
@@ -2910,6 +2930,52 @@ def migrate_worktree_credentials(place, gitdir):
     for args in (["--add", key, ""], ["--add", key, helper], ["credential.https://github.com.useHttpPath", "true"]):
         if git_problem([*git, *args], None):
             break
+
+
+def unlink_worktree_config(gitdir, place):
+    """A link in place of a task's worktree's config.worktree gets a new file of the helper's, as own_worktree makes
+    one: git writes a config through a link, so the helper's writes would reach wherever it leads (the shared
+    .git/config). prepare_repos calls it before its first write and again right before quiet_worktree, after the
+    fetch, during which a live session could put a link back (T-12972, finding 3)."""
+    if os.path.islink(os.path.join(gitdir, "config.worktree")):
+        write_worktree_config(gitdir, worktree_credential_helper(place))
+
+
+def quiet_worktree(gitdir):
+    """A task's worktree that is used again gets WORKTREE_QUIET in its config.worktree when it lacks it (a worktree of
+    an older helper), or when a session changed it (off a Mac no box keeps a session from that file): git's own edit of
+    those two keys only, so whatever else the worktree's config says stays. gitdir: the worktree's folder in its shared
+    clone (trusted_worktree), never the task's folder. Only with extensions.worktreeConfig on, so that --worktree can
+    never fall back to the shared clone's .git/config. One git when nothing is to change.
+
+    Every include.path and includeIf.<condition>.path of that file goes too: git reads the file that one names where
+    it stands, so one below [core] would set both keys again after the values that this reads (the read follows no
+    include). An include that a session wanted there goes with them.
+
+    The guard reads the extension from the shared .git/config alone (`--local`), as git's own read of the repository's
+    format does: a "worktreeConfig = false" that a session put in config.worktree itself turned the guard off while git
+    still read that file (T-12972, finding 1). None, or what went wrong, for the start to say (finding 4): a write that
+    git refused, such as one behind a config.worktree.lock that something left, or the extension off with work to do."""
+    git = ["git", *ATTEMPT_QUIET, "--git-dir", gitdir, "config"]
+    now = git_out([*git, "--worktree", "--null", "--get-regexp",
+                   r"^(core\.(hookspath|fsmonitor)|include(if\..*)?\.path)$"]) or ""
+    found, includes = {}, set()
+    for entry in filter(None, now.split("\0")):
+        key, _, value = entry.partition("\n")
+        if key.lower().startswith("core."):
+            found.setdefault(key.lower(), []).append(value)
+        else:
+            includes.add(key)       # as git said it: a condition keeps its case, and --unset-all names it exactly
+    todo = [(key, value) for key, value in WORKTREE_QUIET if found.get(key.lower()) != [value]]
+    if not (todo or includes):
+        return None
+    if git_out([*git, "--local", "--bool", "--get", "extensions.worktreeConfig"]) != "true":
+        return "the worktree's hook settings were not put right: extensions.worktreeConfig is off"
+    for args in [["--unset-all", key] for key in sorted(includes)] + [["--replace-all", *pair] for pair in todo]:
+        problem = git_problem([*git, "--worktree", *args], None)
+        if problem:
+            return f"the worktree's hook settings were not put right: {problem}"
+    return None
 
 
 def worktree_staging(place, repo):

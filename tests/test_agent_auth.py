@@ -207,6 +207,290 @@ class Routes(OwnerAPI):
         self.assertEqual(self.mcp(route, BOX, token=again["token"])[0], 200)
         self.assertNotIn(token, json.dumps([dict(r) for r in hub.q("SELECT * FROM session_credentials")]))
 
+    # ---- T-12849: a session's credential ends with its session (made-up values only)
+    def ended(self, t, at):
+        hub.q("UPDATE tasks SET state='completed', delivered=? WHERE id=?", (at, t))
+
+    def test_a_task_s_credential_ends_when_its_ended_session_closes_and_not_before(self):
+        self.register("alpha")
+        t = self.task("alpha")
+        token = self.credential("alpha", BOX, kind="task", task=f"T-{t}", attempt=1)[1]["token"]
+        route, t0 = f"/mcp/alpha/test-generation/T-{t}/1", hub.now() + hub.SESSION_LIST_MARGIN + 1
+        self.report_windows("alpha", [f"T-{t}", "owner-chat"], t0)
+        hub.session_end_sweep(t0)
+        self.assertEqual(self.mcp(route, BOX, token=token)[0], 200)                 # open: it runs
+        self.ended(t, t0)
+        hub.session_end_sweep(t0)
+        # (d) the end turn: its window still runs, so its last calls work
+        self.assertEqual(self.mcp(route, BOX, token=token)[0], 200)
+        self.report_windows("alpha", ["owner-chat"], t0 + 5)                        # its window closed
+        hub.session_end_sweep(t0 + 5)
+        self.assertEqual(self.mcp(route, BOX, token=token)[1].get("auth"), "credential_invalid")
+        # (d) what the helper sends after the end goes with the agent key, which the end does not touch
+        self.assertEqual(self.call("/helper/ack/alpha", {"ids": []}, source=BOX, token=KEYS["alpha"])[0], 200)
+
+    def test_an_ended_task_s_credential_ends_after_the_grace_also_with_no_window_list(self):
+        self.register("alpha")
+        t = self.task("alpha")
+        token = self.credential("alpha", BOX, kind="task", task=f"T-{t}", attempt=1)[1]["token"]
+        route, t0 = f"/mcp/alpha/test-generation/T-{t}/1", hub.now()
+        self.ended(t, t0)
+        hub.q("UPDATE agents SET alive_ts=NULL WHERE name='alpha'")                 # tmux did not answer
+        hub.session_end_sweep(t0 + 5)
+        self.assertEqual(self.mcp(route, BOX, token=token)[0], 200)                 # no list: the end turn goes on
+        self.report_windows("alpha", ["owner-chat"], t0 + 5)                        # a list from before its credential
+        hub.q("UPDATE session_credentials SET created=? WHERE task=?", (t0 + 10, t))
+        hub.session_end_sweep(t0 + 10)
+        self.assertEqual(self.mcp(route, BOX, token=token)[0], 200)
+        hub.session_end_sweep(t0 + hub.SESSION_END_GRACE + 1)
+        self.assertEqual(self.mcp(route, BOX, token=token)[1].get("auth"), "credential_invalid")
+
+    def test_a_new_attempt_s_credential_ends_the_old_attempt_s(self):
+        self.register("alpha")
+        t = self.task("alpha")
+        old = self.credential("alpha", BOX, kind="task", task=f"T-{t}", attempt=1)[1]["token"]
+        hub.q("UPDATE tasks SET attempt=2 WHERE id=?", (t,))
+        new = self.credential("alpha", BOX, kind="task", task=f"T-{t}", attempt=2)[1]["token"]
+        self.assertEqual(self.mcp(f"/mcp/alpha/test-generation/T-{t}/1", BOX, token=old)[1].get("auth"),
+                         "credential_invalid")
+        self.assertEqual(self.mcp(f"/mcp/alpha/test-generation/T-{t}/2", BOX, token=new)[0], 200)
+
+    def test_the_hub_s_start_ends_the_credentials_of_sessions_that_ended_before_it(self):
+        self.register("alpha")
+        running, over, gone = self.task("alpha"), self.task("alpha"), self.task("alpha")
+        tokens = {t: self.credential("alpha", BOX, kind="task", task=f"T-{t}", attempt=1)[1]["token"]
+                  for t in (running, over, gone)}
+        self.ended(over, hub.now() - hub.SESSION_END_GRACE - 1)
+        hub.q("DELETE FROM tasks WHERE id=?", (gone,))
+        hub.q("DELETE FROM log")
+        hub.settle_ended_sessions()
+        for t, code in ((running, 200), (over, 403), (gone, 403)):
+            self.assertEqual(self.mcp(f"/mcp/alpha/test-generation/T-{t}/1", BOX, token=tokens[t])[0], code, t)
+        lines = " ".join(r["what"] for r in hub.q("SELECT what FROM log"))
+        self.assertIn("2 session credentials of ended sessions revoked (task 2)", lines)
+        self.assertIn(f"1 open task holds a session credential from before this start: T-{running}", lines)
+        for t in tokens.values():       # never a value or a hash in the log
+            self.assertNotIn(t, lines)
+            self.assertNotIn(sha(t), lines)
+        hub.q("DELETE FROM log")
+        hub.settle_ended_sessions()     # again: nothing more
+        self.assertNotIn("revoked", " ".join(r["what"] for r in hub.q("SELECT what FROM log")))
+
+    def conversation(self, n, t0, state="open"):
+        """A made-up conversation of alpha's, whose credential came at t0: its number."""
+        cid = hub.ins("INSERT INTO conversations(person,agent,account,chat,state,created,last) "
+                      "VALUES(?,'alpha','acct','chat',?,?,?)", (n, state, t0, t0))
+        hub.q("INSERT INTO session_credentials(sha256,agent,kind,generation,task,created) "
+              "VALUES(?,'alpha','conversation','test-generation',?,?)", (sha(f"made-up-{n}"), cid, t0))
+        return cid
+
+    def revoked(self, cid):
+        return hub.q1("SELECT revoked FROM session_credentials WHERE kind='conversation' AND task=?", (cid,))["revoked"]
+
+    def sweep_with(self, windows, at):
+        self.report_windows("alpha", windows, at)
+        hub.session_end_sweep(at)
+
+    def test_a_conversation_s_credential_ends_with_its_listed_window_or_its_conversation(self):
+        t0, m = hub.now(), hub.SESSION_LIST_MARGIN
+        running, gone, closed, deleted = (self.conversation(n, t0) for n in (1, 2, 3, 4))
+        hub.q("INSERT INTO tasks(id,title,owner,requester,state,created,delivered,needs,attempt) "
+              "VALUES(?,'Work','alpha','manager','completed',?,?,'none',1)",
+              (running, t0, t0 - hub.SESSION_END_GRACE - 1))       # a task of the same number ended: no matter
+        self.sweep_with([f"C-{running}", f"C-{gone}", f"C-{closed}"], t0 + m)       # each window runs
+        hub.q("UPDATE conversations SET state='closed' WHERE id=?", (closed,))
+        hub.q("DELETE FROM conversations WHERE id=?", (deleted,))
+        self.sweep_with([f"C-{running}"], t0 + m + 1)
+        self.assertIsNone(self.revoked(running))        # its window runs
+        self.assertIsNotNone(self.revoked(gone))        # its window is gone
+        self.assertIsNotNone(self.revoked(closed))      # its conversation closed, and the helper closed its window
+        self.assertIsNotNone(self.revoked(deleted))     # its conversation is gone
+
+    def test_an_open_conversation_s_window_counts_as_gone_only_after_a_list_showed_it(self):
+        """Tess's read T-12918, order A: the window opens more than SESSION_LIST_MARGIN after its credential, and a
+        list without it comes in between."""
+        t0, m = hub.now(), hub.SESSION_LIST_MARGIN
+        self.report_windows("alpha", ["C-1"], t0 - 1)               # an older window of the number, before it
+        cid = self.conversation(1, t0)
+        self.assertEqual(cid, 1)
+        hub.session_end_sweep(t0)
+        self.sweep_with(["owner-chat"], t0 + m + 1)                 # its window is not open yet
+        self.assertIsNone(self.revoked(cid))
+        self.sweep_with(["owner-chat", f"C-{cid}"], t0 + m + 6)     # now it runs
+        self.assertIsNone(self.revoked(cid))
+        self.sweep_with(["owner-chat"], t0 + m + 9)                 # and it closed
+        self.assertIsNotNone(self.revoked(cid))
+
+    def test_a_pause_and_a_resume_between_two_lists_end_no_conversation_s_credential(self):
+        """Order B: the owner pauses a conversation and lets it run again, with a pass of the tick between, while its
+        window runs; each list comes SESSION_LIST_MARGIN after the credentials. A conversation that is not open ends
+        with its window, or SESSION_END_GRACE after the pass that first found it so."""
+        t0, grace, m = hub.now(), hub.SESSION_END_GRACE, hub.SESSION_LIST_MARGIN
+        cid = self.conversation(1, t0)
+        window = [f"C-{cid}"]
+        self.sweep_with(window, t0 + m + 5)
+        hub.q("UPDATE conversations SET state='paused' WHERE id=?", (cid,))
+        self.sweep_with(window, t0 + m + 6)
+        self.assertIsNone(self.revoked(cid))
+        hub.q("UPDATE conversations SET state='open' WHERE id=?", (cid,))
+        self.sweep_with(window, t0 + m + 8)
+        self.assertIsNone(self.revoked(cid))
+        hub.q("UPDATE conversations SET state='paused' WHERE id=?", (cid,))
+        self.sweep_with(window, t0 + m + 10)
+        self.sweep_with(window, t0 + m + 6 + grace + 1)            # the first pause's clock ended with its resume
+        self.assertIsNone(self.revoked(cid))
+        self.sweep_with(window, t0 + m + 10 + grace + 1)
+        self.assertIsNotNone(self.revoked(cid))
+        paused = self.conversation(2, t0)                           # paused, and its window closed
+        hub.q("UPDATE conversations SET state='paused' WHERE id=?", (paused,))
+        self.sweep_with([f"C-{paused}"], t0 + m + 5)
+        self.assertIsNone(self.revoked(paused))
+        self.sweep_with([], t0 + m + 7)
+        self.assertIsNotNone(self.revoked(paused))
+
+    def test_an_open_conversation_s_credential_ends_when_no_list_showed_its_window_for_the_grace(self):
+        """Tess's read T-12956, F2: a credential whose window no list ever showed (a row from before the column came,
+        whose window was gone already; a start that opened no window; a window that opened and closed between two
+        lists) ends once a list SESSION_END_GRACE after it lacks its window, and not before."""
+        t0, m, grace = hub.now(), hub.SESSION_LIST_MARGIN, hub.SESSION_END_GRACE
+        before = self.conversation(1, t0 - 30 * 86400)              # from before the upgrade: listed is NULL
+        never = self.conversation(2, t0)                            # its start opened no window
+        self.assertIsNone(hub.q1("SELECT listed FROM session_credentials WHERE task=?", (before,))["listed"])
+        self.sweep_with(["owner-chat"], t0 + m + 1)
+        self.assertIsNotNone(self.revoked(before))
+        self.assertIsNone(self.revoked(never))                      # its window can still open late (order A)
+        self.sweep_with(["owner-chat"], t0 + grace - 1)
+        self.assertIsNone(self.revoked(never))
+        self.sweep_with(["owner-chat", f"C-{never}"], t0 + grace)   # a window that runs keeps it, also so late
+        self.assertIsNone(self.revoked(never))
+        self.sweep_with(["owner-chat"], t0 + grace + 1)
+        self.assertIsNotNone(self.revoked(never))
+
+    def test_a_late_list_with_the_old_window_ends_no_new_conversation_credential(self):
+        """Tess's read T-12956, F3: the helper read the list with the old window C-n before the new start of C-n, and
+        the hub got it after the new credential. It shows nothing of the new window, so the next list, while the new
+        window still starts, ends nothing."""
+        t0, m = hub.now(), hub.SESSION_LIST_MARGIN
+        cid = self.conversation(1, t0)
+        self.sweep_with(["owner-chat", f"C-{cid}"], t0 + 2)        # the old window, read before the new start
+        self.sweep_with(["owner-chat"], t0 + 30)                    # the new window is not open yet
+        self.assertIsNone(self.revoked(cid))
+        self.sweep_with(["owner-chat", f"C-{cid}"], t0 + m)         # now it runs
+        self.sweep_with(["owner-chat"], t0 + m + 5)                 # and it closed
+        self.assertIsNotNone(self.revoked(cid))
+
+    def test_an_ended_task_s_window_counts_as_gone_only_in_a_list_taken_the_margin_after_its_credential(self):
+        """Tess's read T-12956, N2: a list soon after the credential, without the window that still opens, ends
+        nothing; one SESSION_LIST_MARGIN after it does."""
+        self.register("alpha")
+        t = self.task("alpha")
+        token = self.credential("alpha", BOX, kind="task", task=f"T-{t}", attempt=1)[1]["token"]
+        route = f"/mcp/alpha/test-generation/T-{t}/1"
+        t0 = hub.q1("SELECT created FROM session_credentials WHERE task=?", (str(t),))["created"]
+        self.ended(t, t0 + 1)
+        self.report_windows("alpha", ["owner-chat"], t0 + 5)
+        hub.session_end_sweep(t0 + 5)
+        self.assertEqual(self.mcp(route, BOX, token=token)[0], 200)
+        self.report_windows("alpha", ["owner-chat"], t0 + hub.SESSION_LIST_MARGIN)
+        hub.session_end_sweep(t0 + hub.SESSION_LIST_MARGIN)
+        self.assertEqual(self.mcp(route, BOX, token=token)[1].get("auth"), "credential_invalid")
+
+    def test_a_pass_between_a_list_s_time_and_the_list_ends_no_conversation_s_credential(self):
+        """Order C: a pass that reads a new list time with an old list, from before the window."""
+        t0, m = hub.now(), hub.SESSION_LIST_MARGIN
+        cid = self.conversation(1, t0)
+        self.report_windows("alpha", ["owner-chat"], t0 - 1)                  # the last list before its window
+        hub.q("UPDATE agents SET alive_ts=? WHERE name='alpha'", (t0 + m + 1,))
+        hub.session_end_sweep(t0 + m + 1)
+        self.report_windows("alpha", ["owner-chat", f"C-{cid}"], t0 + m + 1)
+        hub.session_end_sweep(t0 + m + 2)
+        self.assertIsNone(self.revoked(cid))
+
+    def test_a_window_list_and_its_time_commit_together(self):
+        """Order C at its cause: the poll and the presence ping wrote the time and the list in two commits."""
+        self.register("alpha")
+        for path, body in (("/events/alpha?delivery=1&after=0&wait=0&alive=owner-chat,C-1", None),
+                           ("/events/alpha?delivery=1&after=0&wait=0&alive=owner-chat,C-1", None),     # unchanged
+                           ("/helper/presence/alpha", {"step": "a step", "age": 0, "alive": "owner-chat"})):
+            seen = []
+            hub.DB.set_trace_callback(seen.append)
+            try:
+                self.assertEqual(self.call(path, body, source=BOX, token=KEYS["alpha"])[0], 200, path)
+            finally:
+                hub.DB.set_trace_callback(None)
+            writes = [i for i, sql in enumerate(seen) if "SET alive_ts=" in sql or "SET alive=" in sql]
+            self.assertTrue(any("SET alive_ts=" in seen[i] for i in writes), (path, seen))
+            self.assertTrue(any("SET alive=" in seen[i] for i in writes), (path, seen))
+            between = seen[min(writes):max(writes)]
+            self.assertFalse([sql for sql in between if sql.strip().upper().startswith(("COMMIT", "BEGIN"))],
+                             (path, between))
+
+    def counted(self):
+        hub.settle_ended_sessions()
+        for thread in threading.enumerate():
+            if thread.name == "session-token-count":
+                thread.join(30)
+        return " ".join(r["what"] for r in hub.q("SELECT what FROM log"))
+
+    def test_the_start_counts_once_the_records_that_hold_a_whole_session_credential(self):
+        """Sage's read (T-12852): (1) a text cell that is not UTF-8 and (5) a BLOB cell are counted, with no fault;
+        (2) no tool name or other text that a caller sent reaches the log; (3) the columns of leak_scan and
+        attempts.turn are read; (4) a standing credential of an older generation worked, as binding_matches takes
+        it; (7) a conversation's number is not a task's."""
+        self.register("alpha")
+        t = self.task("alpha")
+        token = self.credential("alpha", BOX, kind="task", task=f"T-{t}", attempt=1)[1]["token"]
+        standing, conversation = "made-up-standing-" + "s" * 26, "made-up-conversation-" + "c" * 22
+        t0 = hub.now()
+        hub.q("INSERT INTO conversations(id,person,agent,account,chat,state,created,last) "
+              "VALUES(?,1,'alpha','acct','chat','open',?,?)", (t, t0, t0))           # (7) the task's number
+        for value, kind, generation in ((standing, "standing", "old-generation"),
+                                        (conversation, "conversation", "test-generation")):
+            hub.q("INSERT INTO session_credentials(sha256,agent,kind,generation,task,created) VALUES(?,'alpha',?,?,?,?)",
+                  (sha(value), kind, generation, t if kind == "conversation" else None, t0))
+        hub.q("INSERT INTO thread_events(task,attempt,session,seq,type,data,created) VALUES(?,1,'s',1,'tool',?,?)",
+              (t, json.dumps({"out": f"FLEET_SESSION_TOKEN={token}\n"}), t0))
+        hub.q("INSERT INTO thread_events(task,attempt,session,seq,type,data,created) VALUES(?,1,'s',2,'tool',?,?)",
+              (t, b"\xff\xfe a BLOB " + token.encode(), t0))                         # (5)
+        hub.q("INSERT INTO events(agent,kind,task,text,created) VALUES('alpha','say',?,CAST(? AS TEXT),?)",
+              (t, b"\xff not UTF-8 " + conversation.encode(), t0))                   # (1)
+        hub.q("INSERT INTO calls(ts,agent,task,attempt,name,args,ok,detail) VALUES(?,'alpha',?,1,'x',?,1,'')",
+              (t0, t, json.dumps({"text": "x" + token})))               # in a longer run: each window is read
+        hub.q("INSERT INTO calls(ts,agent,task,attempt,name,args,ok,detail) VALUES(?,'alpha',?,1,?,'',0,'')",
+              (t0, t, standing))                                        # (2) a name that a caller sent
+        hub.q("INSERT INTO prompts(task,agent,tool,input,created) VALUES(?,'alpha','Bash',?,?)", (t, standing, t0))
+        hub.q("INSERT INTO attempts(task,attempt,created,turn) VALUES(?,9,?,?)", (t, t0, standing))       # (3)
+        hub.q("DELETE FROM log")
+        lines = self.counted()
+        self.assertIn("session credentials in records: attempts standing 1 (worked before); calls task 1 (worked "
+                      "before); events conversation 1 (worked before); prompts standing 1 (worked before); "
+                      "thread_events task 2 (worked before); 3 distinct, 3 of them worked before the start's pass",
+                      lines)
+        self.assertNotIn("stopped", lines)
+        for value in (token, standing, conversation):
+            self.assertNotIn(value, lines)
+            self.assertNotIn(sha(value), lines)
+        hub.q("DELETE FROM log")
+        self.assertNotIn("in records", self.counted())          # once
+
+    def test_a_fault_of_the_count_stops_no_revocation_and_logs_its_type_alone(self):
+        self.register("alpha")
+        t = self.task("alpha")
+        token = self.credential("alpha", BOX, kind="task", task=f"T-{t}", attempt=1)[1]["token"]
+        hub.q("INSERT INTO thread_events(task,attempt,session,seq,type,data,created) VALUES(?,1,'s',1,'tool',?,?)",
+              (t, token, hub.now()))
+        self.ended(t, hub.now() - hub.SESSION_END_GRACE - 1)
+        hub.q("DELETE FROM log")
+        with patch.object(hub, "token_hits", side_effect=RuntimeError("made-up row text")):
+            lines = self.counted()
+        self.assertEqual(self.mcp(f"/mcp/alpha/test-generation/T-{t}/1", BOX, token=token)[1].get("auth"),
+                         "credential_invalid")
+        self.assertIn("the count of session credentials in records stopped in ", lines)
+        self.assertIn("thread_events (RuntimeError)", lines)
+        self.assertNotIn("made-up row text", lines)
+        with patch.object(hub, "credentials_working", side_effect=RuntimeError("made-up")):
+            hub.settle_ended_sessions()     # a fault before the pass stops it not either
+
     def test_a_keyed_agent_needs_its_credential_on_every_mcp_route_also_while_alone(self):
         """The access review of 10 November 2026: an agent alone on its server took an MCP call with no credential
         on each of its routes, so any user of that machine could act as its owner chat, a conversation, one of its

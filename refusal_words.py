@@ -233,8 +233,8 @@ WORDS = {
     # a Teams part (hub.need_teams, the one place that raises both): the fleet has no Founderizer for Teams, or it
     # has it and the hub has not loaded the part. The words are the design's proposal (teams-design-1, E3 and E4):
     # no route raises them before the seam that loads a part, and their words wait for the owner's yes to them.
-    "teams_off": "This needs Founderizer for Teams, which this fleet does not have.",
-    "teams_part_missing": "This fleet has Founderizer for Teams, but its hub has not loaded this part of it.",
+    "teams_off": "This needs Founderizer Business, which this fleet does not have.",
+    "teams_part_missing": "This fleet has Founderizer Business, but its hub has not loaded this part of it.",
     # an answer of a request for a new value of a key that the fleet holds with another key, or with that key before
     # the owner replaced its value (POST /ui/needs/<id>/secret, UI-API.md 1.295)
     "secret_value_asked": "This request asks for a new value of {name}: type it in the request's form.",

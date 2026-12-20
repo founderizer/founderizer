@@ -2859,14 +2859,14 @@ def reviewer_list_refusals(team, role):
         # None also while Teams is on and this process holds no part of it: reviewer_hub_open loads the parts as the
         # hub's start does, and a part that did not load refuses here, never "no set acts"
         if teams_on() and "role_sets" not in TEAMS_CODE:
-            out.append(f"this fleet has Founderizer for Teams, and this run did not load its part role_sets, so it "
+            out.append(f"this fleet has Founderizer Business, and this run did not load its part role_sets, so it "
                        f"cannot read whether a role's set holds {role}")
     else:
         try:
             roles = [r["name"] for r in read_rows("SELECT name FROM roles ORDER BY created, rowid")
                      if role in (sets.role_agents(r["name"]) or [])]
         except Exception as e:      # no traceback here: root prints this process's lines
-            out.append(f"the role sets of Founderizer for Teams cannot be read now ({type(e).__name__})")
+            out.append(f"the role sets of Founderizer Business cannot be read now ({type(e).__name__})")
         else:
             if roles:
                 out.append(f"the role(s) {', '.join(roles)} have {role} in their set")

@@ -4804,8 +4804,8 @@ class TeamsCode(HubUpdates):
         self.assertEqual(self.run_update(first)[0], 200)
         one = self.newest()
         self.assertEqual((one["state"], one["step"], one["cause"]), (releases.KEPT, "hold", None))
-        self.assertEqual(one["says"], f"Release 2026.10.2 waits for its Teams code, which this server could not get "
-                                      f"from channel.invalid (the channel answered 503). This fleet stays at "
+        self.assertEqual(one["says"], f"Release 2026.10.2 waits for its Founderizer Business code, which this "
+                                      f"server could not get from channel.invalid (the channel answered 503). This fleet stays at "
                                       f"{self.pinned[:12]}.")
         self.assertEqual(self.fetched, [(f"https://channel.invalid/releases/teams/{waits['sha256']}", waits["sha256"],
                                          licence)])

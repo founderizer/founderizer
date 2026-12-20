@@ -2170,6 +2170,218 @@ def stop_finished_sessions(t0):
                             **({"browser_step": True} if browser_step(t["id"]) else {})})       # R7b
 
 
+# ---------------------------------------------------------------- the end of a session's credential (T-12849)
+#
+# A session credential (helper_session, conversation_start) opened its MCP route until a newer one of the same session
+# came, or a key change: nothing ended the one of a task that was over, so a value that leaked into a record kept
+# opening that route from the agent's machine. Now it ends with its session. A task's credential ends when the task
+# moved on to another attempt or is gone, and when the task is over (TERMINAL) and either its window T-<id> is gone from
+# a window list that the helper took SESSION_LIST_MARGIN after the credential, or SESSION_END_GRACE passed since the end,
+# whether or not a list still shows that window.
+#
+# A conversation's credential ends when the conversation is gone, and else only once a window list taken
+# SESSION_LIST_MARGIN or more after the credential showed its window C-<id> (listed): a window can open long after its
+# credential (the helper's start of it syncs, reads the vault and fetches repositories first), so a list without it says
+# nothing before that (Tess's read T-12918, order A), and a list that the helper read before the new start, with the old
+# window of that number, reaches the hub after the new credential (T-12956, F3). An open conversation's then ends when
+# its window is gone from a later list, or when a list SESSION_END_GRACE or more after the credential lacks its window
+# though none showed it: a row from before the column came, a start that opened no window, or a window that opened and
+# closed between two lists (T-12956, F2). One that is not open (paused or closed: the helper closes its window) ends
+# when its window is gone, or SESSION_END_GRACE after a pass of this sweep first found it not open (stopped), which a
+# resume clears: a pause and a resume between two lists end nothing (order B). The window list and its time are written
+# in one transaction (window_list_write), so no pass reads a new time with an old list (order C).
+#
+# What rightly comes after a task's end still works: its end turn runs in a window that is still listed, and the
+# helper's sends (outputs, results, acks) go with the agent key, which this does not touch. Owner-chat and standing
+# credentials are not read here: a newer start of that kind, or a key change, ends them (helper_session,
+# revoke_sessions), and their sessions' records stay on their machine.
+SESSION_LIST_MARGIN = 120       # seconds after a credential from which a window list must show a task's window
+SESSION_END_GRACE = 3600        # seconds after a task's end, or a conversation's stop, that its credential ends anyway
+SESSIONS_LIVE = "SELECT 1 FROM session_credentials WHERE revoked IS NULL AND kind IN ('task','conversation')"
+OPEN_IDS_LINE = 30              # task ids of one line of the start's log
+
+
+def sessions_over(t0):
+    """What the pass at t0 finds of the live task and conversation credentials. Reads only: (over, listed, stopped),
+    the credentials whose session is over [(sha256, kind)], the conversations' whose window a list showed for the
+    first time [sha256], and the conversations' whose stop moved [(sha256, its time or None)]."""
+    lists = {r["name"]: (r["alive_ts"], set(filter(None, (r["alive"] or "").split(","))))
+             for r in q("SELECT name, alive, alive_ts FROM agents")}
+    over, listed, stopped = [], [], []
+    for r in q("SELECT c.sha256, c.agent, c.kind, c.task, c.attempt, c.created, c.listed, c.stopped, t.state, "
+               "t.attempt AS current, t.delivered, v.state AS conversation FROM session_credentials c "
+               "LEFT JOIN tasks t ON c.kind='task' AND t.id=c.task "
+               "LEFT JOIN conversations v ON c.kind='conversation' AND v.id=c.task "
+               "WHERE c.revoked IS NULL AND c.kind IN ('task','conversation')"):
+        at, names = lists.get(r["agent"], (None, set()))
+        window = f"{'T' if r['kind'] == 'task' else 'C'}-{r['task']}"
+        after = at is not None and at >= (r["created"] or 0)        # a list taken after the credential
+        if r["kind"] == "task":
+            gone = after and at >= (r["created"] or 0) + SESSION_LIST_MARGIN and window not in names
+            done = r["state"] is None or r["current"] != r["attempt"] or r["state"] in TERMINAL and \
+                (gone or t0 - (r["delivered"] or r["created"] or 0) > SESSION_END_GRACE)
+        elif r["conversation"] is None:
+            done = True         # the conversation is gone
+        else:
+            since_it = at - (r["created"] or 0) if at is not None else None    # the list's age after the credential
+            shown = r["listed"] is not None or since_it is not None and since_it >= SESSION_LIST_MARGIN and \
+                window in names
+            if shown and r["listed"] is None:
+                listed.append(r["sha256"])
+            gone = after and window not in names and (shown or since_it >= SESSION_END_GRACE)
+            since = None if r["conversation"] == "open" else r["stopped"] or t0
+            if since != r["stopped"]:
+                stopped.append((r["sha256"], since))
+            done = gone or since is not None and t0 - since > SESSION_END_GRACE
+        if done:
+            over.append((r["sha256"], r["kind"]))
+    return over, listed, stopped
+
+
+def sessions_end(t0):
+    """Revoke the credentials of the sessions that are over (sessions_over), and keep what the pass found of the
+    conversations' windows and stops; returns {kind: count}. A row that a newer write revoked first counts not again.
+    Logs counts only, never a value or a hash."""
+    counts, (over, listed, stopped) = {}, sessions_over(t0)
+    if not (over or listed or stopped):
+        return counts
+    with write_tx():
+        for sha256 in listed:
+            DB.execute("UPDATE session_credentials SET listed=? WHERE sha256=? AND listed IS NULL", (t0, sha256))
+        for sha256, since in stopped:
+            DB.execute("UPDATE session_credentials SET stopped=? WHERE sha256=?", (since, sha256))
+        for sha256, kind in over:
+            if DB.execute("UPDATE session_credentials SET revoked=? WHERE sha256=? AND revoked IS NULL",
+                          (t0, sha256)).rowcount:
+                counts[kind] = counts.get(kind, 0) + 1
+    if counts:
+        n = sum(counts.values())
+        log("hub", f"{n} session credential{'s' if n != 1 else ''} of ended sessions revoked (" +
+            ", ".join(f"{kind} {counts[kind]}" for kind in sorted(counts)) + ")")
+    return counts
+
+
+def session_end_sweep(t0):
+    """A step of tick(): the credentials of the sessions that ended since the last pass."""
+    if not q(SESSIONS_LIVE + ' LIMIT 1'):
+        return
+    sessions_end(t0)
+
+
+def settle_ended_sessions():
+    """Once at each start, before the hub answers: the credentials of every session that ended before it, also of
+    the tasks that ended before this release (idempotent: a revoked row is read no more). Then the open tasks that
+    still hold a credential from before this start, by id and count: a running session reads its credential once
+    (fleet.mcp_config_file, CODEX_BEARER_OPTION), so none gets a new one in place, and a new attempt gives one."""
+    t0, before = now(), None
+    with LOCK:
+        if kv_get(TOKEN_COUNT_DONE) is None and not q("SELECT 1 FROM session_credentials LIMIT 1"):
+            kv_set(TOKEN_COUNT_DONE, int(now()))     # a hub that never gave a credential: nothing to count, no line
+        elif kv_get(TOKEN_COUNT_DONE) is None:
+            try:
+                before = credentials_working()      # for the count: what worked before this pass
+            except Exception:
+                print_fault()       # the count goes without it, and the revocation goes on
+        sessions_end(t0)
+        held = [r["task"] for r in q(f"SELECT DISTINCT c.task FROM session_credentials c JOIN tasks t ON t.id=c.task "
+                                     f"AND t.attempt=c.attempt WHERE c.kind='task' AND c.revoked IS NULL AND "
+                                     f"c.created<? AND t.state NOT IN {ENDED_STATES} ORDER BY c.task", (t0,))]
+        for i in range(0, len(held), OPEN_IDS_LINE):
+            part = ", ".join(tref(t) for t in held[i:i + OPEN_IDS_LINE])
+            log("hub", f"{len(held)} open task{'s hold' if len(held) != 1 else ' holds'} a session credential from "
+                       f"before this start: {part}")
+    if before is not None:
+        threading.Thread(target=token_count, args=(before,), name="session-token-count", daemon=True).start()
+
+
+# The count of T-12836, once, in the hub (AM-11824, with Sage's read T-12852): how many records hold a whole session
+# credential, by table and kind, and how many of those credentials worked before the start's pass revoked the ended
+# ones. The same match as T-12836's count_session_tokens.py: each run of TOKEN_RUN characters, each window of
+# TOKEN_WIDTH of it hashed and looked up among the credentials' SHA-256. It reads every row of each text column that
+# leak_scan reads (LEAK_COLUMNS) and attempts.turn, wider than the script's three tables since 18 December: the cause
+# of the leak is older. It reads only, after the start, TOKEN_BATCH rows at a time from a read connection with no
+# LOCK, each row's columns as one BLOB, decoded with replacement: a cell that is not UTF-8 would quote itself in an
+# error, and a BLOB cell would stop a text read. Its log gives counts, table names and an error's type alone, never a
+# value, a hash, a tool's name or any text of a record. A fault ends the count of its table alone; it is done once
+# (kv TOKEN_COUNT_DONE).
+TOKEN_COUNT_DONE = "session_token_count"
+TOKEN_RUN = re.compile(r"[A-Za-z0-9_-]{43,}")
+TOKEN_WIDTH = 43                    # secrets.token_urlsafe(32) (helper_session, conversation_start)
+TOKEN_BATCH = 256                   # rows of one read, as leak_scan's LEAK_PIECE
+TOKEN_PAUSE = 0.05                  # seconds between two batches
+
+
+def token_sources():
+    """(table, SQL of one batch after a rowid) for each table of the count."""
+    for table, cols in dict(LEAK_COLUMNS, attempts=("turn",)).items():
+        body = " || ' ' || ".join(f"COALESCE({c},'')" for c in cols)
+        yield table, f"SELECT rowid AS rid, CAST({body} AS BLOB) AS body FROM {table} WHERE rowid>? ORDER BY rowid " \
+                     f"LIMIT ?"
+
+
+def credentials_working():
+    """The SHA-256 of each session credential that the hub takes now (session_allowed, binding_matches, fence): not
+    revoked; a standing one of any generation (binding_matches reads none for it); another of this generation, and a
+    task's of its task's current attempt. A conversation's number is never read as a task's."""
+    return {r["sha256"] for r in q("SELECT c.sha256 FROM session_credentials c LEFT JOIN tasks t ON c.kind='task' AND "
+                                   "t.id=c.task WHERE c.revoked IS NULL AND (c.kind='standing' OR c.generation=? AND "
+                                   "(c.kind<>'task' OR t.attempt=c.attempt))", (kv_get("db_id"),))}
+
+
+def token_hits(body, kinds):
+    """The SHA-256 of each credential (a key of kinds) whose whole value is in body (bytes or text)."""
+    text = body.decode("utf-8", "replace") if isinstance(body, bytes) else body or ""
+    found = set()
+    for m in TOKEN_RUN.finditer(text):
+        run = m.group(0)
+        for i in range(len(run) - TOKEN_WIDTH + 1):
+            h = hashlib.sha256(run[i:i + TOKEN_WIDTH].encode()).hexdigest()
+            if h in kinds:
+                found.add(h)
+    return found
+
+
+def token_count(before):
+    """The count (a thread of the start). Never raises: a fault is logged by its table and its type alone."""
+    stopped, counts, seen = [], {}, set()
+    try:
+        kinds = {r["sha256"]: r["kind"] for r in db_read("SELECT sha256, kind FROM session_credentials")}
+    except Exception as e:
+        kinds = None
+        stopped.append(f"session_credentials ({type(e).__name__})")
+    for table, sql in token_sources() if kinds is not None else ():
+        last = 0
+        try:
+            while not STOPPING.is_set():
+                rows = db_read(sql, (last, TOKEN_BATCH))
+                for r in rows:
+                    for h in token_hits(r["body"], kinds):
+                        key = (table, kinds[h], h in before)
+                        counts[key] = counts.get(key, 0) + 1
+                        seen.add(h)
+                if len(rows) < TOKEN_BATCH:
+                    break
+                last = rows[-1]["rid"]
+                time.sleep(TOKEN_PAUSE)
+        except Exception as e:
+            stopped.append(f"{table} ({type(e).__name__})")
+    if STOPPING.is_set():
+        return
+    parts = [f"{table} {kind} {n}" + (" (worked before)" if worked else "")
+             for (table, kind, worked), n in sorted(counts.items())]
+    try:
+        with LOCK:
+            if stopped:
+                log("hub", "the count of session credentials in records stopped in " + ", ".join(stopped))
+            if kinds is not None:
+                log("hub", "session credentials in records: " + ("; ".join(parts) if parts else "none") +
+                    f"; {len(seen)} distinct, {len(seen & before)} of them worked before the start's pass")
+            if not stopped:
+                kv_set(TOKEN_COUNT_DONE, int(now()))
+    except Exception:
+        print_fault()
+
+
 TICK_GIVE_WAY = 0.005       # seconds that the timers' pass waits at most, between two steps, for the threads that wait
 #                             for LOCK to take it (TeamLock.give_way)
 
@@ -2293,6 +2505,7 @@ def tick():
     step(profile_orders_measure, t0)    # F15 piece 3: an agent's results before and after an order, to the manager
     step(mcp_renew_sweep, t0)           # the owner, 15 November 2026: an MCP server's access ends (Needs you)
     step(stop_finished_sessions, t0, when=(STOPS_UNSENT, ()))
+    step(session_end_sweep, t0, when=(SESSIONS_LIVE, ()))     # T-12849: a credential ends with its session
     step(offline_sweep, t0)
     step(signed_out_sweep, t0)          # the owner, 16 November 2026: the line knows when an agent cannot work
     step(trigger_sweep, t0)

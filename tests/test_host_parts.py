@@ -43,7 +43,8 @@ def load_tests(loader, _tests, _pattern):
                                                      Accounts, SshdFolder, SshdCalls, SelfUpdate,
                                                      Reader, Tripwire, Scripts, NewApp, AppUnitAndSettings, AppRunner,
                                                      AppVhost, ReleaseHelper, ReleaseHealth, Look, LookBoxLive,
-                                                     FleetMachine, Health, HealthLive, UserMemory, UserMemoryHealth)
+                                                     FleetMachine, Health, HealthLive, UserMemory, UserMemoryHealth,
+                                                     LogShip)
                                for name in cls.__dict__ if name.startswith("test_"))
     # The release helper again where tarfile has no data filter, as on Debian 12
     suite.addTests(ReleaseHelperWithoutFilter(name) for name in ReleaseHelper.__dict__ if name.startswith("test_"))
@@ -312,14 +313,15 @@ class ModeAndLock(HostCase):
     def test_a_rule_only_host_refuses_the_agent_s_own_forms_and_file_installs_by_itself(self):
         self.put("/etc/ops-root/mode", "rule-only\n")
         own = sorted(name for name, f in ROOT.FORMS.items() if f["kind"] == "own")
-        self.assertEqual(own, ["env-add", "exec", "file", "hide", "install", "passwd-lock", "purge", "script",
-                               "unit-new", "vhost-new"])
+        self.assertEqual(own, ["env-add", "exec", "file", "hide", "install", "log-ship", "passwd-lock", "purge",
+                               "script", "unit-new", "vhost-new"])
         self.assertEqual([name for name, f in ROOT.FORMS.items() if f["kind"] == "full"], ["run"])
         self.assertEqual([name for name, f in ROOT.FORMS.items() if f["kind"] == "look"], ["look"])
         self.assertEqual({f["kind"] for f in ROOT.FORMS.values()}, {"rule", "own", "full", "look"})
         for op, args in (("exec", ["ls", "/etc"]), ("install", ["htop"]), ("purge", ["telnetd"]),
                          ("passwd-lock", ["olduser"]), ("file", ["/etc/nginx/x.conf", "0644", "root"]),
-                         ("script", []), ("run", []), ("look", []), ("hide", ["/srv/app/x"])):
+                         ("script", []), ("run", []), ("look", []), ("hide", ["/srv/app/x"]),
+                         ("log-ship", ["web-1", "logs-bucket-1", "us-west-004"])):
             with self.subTest(op=op), self.assertRaisesRegex(
                     ROOT.Refused, "this host is rule-only: only rule forms run here, and no file install"):
                 self.call(op, *args, data=b"x" if op in ("file", "script", "run", "look") else None)
@@ -4665,7 +4667,7 @@ class FleetMachine(HostCase):
         self.put("/etc/nginx/app.env", "TOKEN=old\n")
         old = hashlib.sha256(b"old").hexdigest()
         ada, otto = "/var/lib/systemd/linger/fleet-ada", "/var/lib/systemd/linger/fleet-otto"
-        self.assertEqual(sorted(ROOT.FLEET_REFUSED), ["covers", "drop", "place", "same"])
+        self.assertEqual(sorted(ROOT.FLEET_REFUSED), ["covers", "drop", "log-ship", "place", "same"])
         self.put("/etc/ops-root/fleet", "")
         for op, args, data in (("same", [ada, otto], None), ("covers", [ada, otto], None), ("drop", [ada], None),
                                ("place", ["/etc/nginx/app.env", "TOKEN", old], b"new")):
@@ -6294,6 +6296,245 @@ class AppVhost(AppShape):
         self.assertEqual(self.sticky, {"/etc/nginx/sites-enabled"})
         self.failing, self.nginx = None, [(0, 'nginx: [warn] an old warning')]
         self.assertIn("serves shop.example.com", self.vhost())        # an old warning is not this vhost's
+
+
+class LogShip(HostCase):
+    """The locked log store, G-6 step 7: log-ship installs Vector at one pinned release, whose archive root checks
+    against the pinned SHA-256 before anything of it is unpacked or run; writes its settings to ship the journal to
+    the bucket through Backblaze's S3 API under <host>/, with the health check off; writes the unit, enables, starts
+    and restarts it; and makes the root-only file of the writer key with empty lines, where key-place puts the key
+    that key-mint-writer made, with the old value sha256(""). A second run never empties a key that is there."""
+    EMPTY = hashlib.sha256(b"").hexdigest()
+    BINARY = b"\x7fELF the shipper"
+    LIB = "/usr/local/lib/ops-log-ship"
+    ENV = "/etc/credstore/ops-log-ship.env"
+    UNIT = "/etc/systemd/system/ops-log-ship.service"
+
+    def setUp(self):
+        super().setUp()
+        self.pinned = (ROOT.LOG_SHIP_VERSION, dict(ROOT.LOG_SHIP_SHA256), ROOT.LOG_SHIP_RELEASES)
+        self.ran, self.fetched, self.failing = [], [], None
+        self.archive = self.tar({"./vector-x86_64-unknown-linux-musl/bin/vector": self.BINARY,
+                                 "./vector-x86_64-unknown-linux-musl/config/vector.yaml": b"sources: {}\n"})
+
+        def run(argv, stdin=None, timeout=900, env=None, **_):
+            self.ran.append(argv)
+            if self.failing and self.failing in argv:
+                return 1, f"{self.failing} failed"
+            return 0, ""
+
+        def fetch(url, path, limit):
+            self.fetched.append((url, limit))
+            with open(path, "wb") as f:
+                f.write(self.archive)
+            return hashlib.sha256(self.archive).hexdigest()
+        for p in (patch.object(ROOT, "run", run), patch.object(ROOT, "fetch", fetch),
+                  patch.object(ROOT, "machine", lambda: "x86_64"), patch.object(ROOT, "mode", lambda: "fix"),
+                  patch.object(ROOT, "LOG_SHIP_SHA256", {"x86_64": hashlib.sha256(self.archive).hexdigest(),
+                                                         "aarch64": "1" * 64})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def tar(members):
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz") as t:
+            for name, data in members.items():
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = len(data), 0o755
+                t.addfile(info, io.BytesIO(data))
+        return out.getvalue()
+
+    def ship(self, *args):
+        return self.call("log-ship", *(args or ("web-1", "logs-bucket-1", "us-west-004")))
+
+    def systemctl(self):
+        return [argv[3:] for argv in self.ran if argv[:3] == ["systemctl", "--no-pager", "--no-ask-password"]]
+
+    def test_the_pinned_release_is_vector_0_63_0_with_its_published_sums(self):
+        """Read from vector-0.63.0-SHA256SUMS of Vector's own GitHub release v0.63.0 (published 30 November 2026),
+        and checked against both downloaded archives on 19 December 2026."""
+        self.assertEqual(self.pinned, ("0.63.0", {
+            "x86_64": "f69d412daca83eb4bd7bf561c92202b2ddf29123a8766412866a3d3a9a11f2cf",
+            "aarch64": "aec0855c07d594639ffb658640e4ae0efe2fec3dbb9a402c495887f4eab0bd76"},
+            "https://github.com/vectordotdev/vector/releases/download"))
+
+    def test_log_ship_installs_the_shipper_its_settings_its_unit_and_an_empty_key_file(self):
+        said = self.ship()
+        self.assertIn("web-1/", said)
+        self.assertEqual(self.fetched, [("https://github.com/vectordotdev/vector/releases/download/v0.63.0/"
+                                         "vector-0.63.0-x86_64-unknown-linux-musl.tar.gz", ROOT.LOG_SHIP_MAX)])
+        binary, conf = f"{self.LIB}/vector-0.63.0", f"{self.LIB}/vector.yaml"
+        with open(self.tmp + binary, "rb") as f:
+            self.assertEqual(f.read(), self.BINARY)
+        self.assertEqual(os.stat(self.tmp + binary).st_mode & 0o7777, 0o755)
+        self.assertEqual(sorted(os.listdir(self.tmp + self.LIB)), ["vector-0.63.0", "vector.yaml"])
+        self.assertFalse([n for n in os.listdir(self.tmp + "/var/lib/ops-root") if "log-ship" in n])  # no archive left
+        settings = self.get(conf)
+        for line in ('type: journald', 'type: aws_s3', 'endpoint: "https://s3.us-west-004.backblazeb2.com"',
+                     'region: "us-west-004"', 'bucket: "logs-bucket-1"', 'key_prefix: "web-1/%Y/%m/%d/"',
+                     'healthcheck:\n      enabled: false', 'data_dir: "/var/lib/ops-log-ship"'):
+            self.assertIn(line, settings)
+        unit = self.get(self.UNIT)
+        for line in (f"EnvironmentFile={self.ENV}", "DynamicUser=yes", "SupplementaryGroups=systemd-journal",
+                     f"ExecStartPre={binary} validate --no-environment {conf}",
+                     f"ExecStart={binary} --config {conf}", "StateDirectory=ops-log-ship", "NoNewPrivileges=yes",
+                     "ProtectSystem=strict", "Restart=always", "WantedBy=multi-user.target"):
+            self.assertIn(line + "\n", unit)
+        self.assertNotIn("User=", unit.replace("DynamicUser=", ""))          # never root, never an account of the host
+        self.assertEqual(self.get(self.ENV), "AWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=\n")
+        self.assertEqual(os.stat(self.tmp + self.ENV).st_mode & 0o7777, 0o600)
+        self.assertEqual(os.stat(self.tmp + "/etc/credstore").st_mode & 0o7777, 0o700)
+        self.assertEqual(self.systemctl(), [["daemon-reload"], ["enable", "ops-log-ship.service"],
+                                            ["restart", "ops-log-ship.service"]])
+        self.assertFalse([argv for argv in self.ran if binary in " ".join(argv)])     # root never runs the shipper
+        # where each file is: no file install writes the shipper, its settings or its unit, and no box reads the key;
+        # key-place's place takes the key's file
+        for path in (binary, conf, self.UNIT):
+            self.assertTrue(ROOT.protected(path) or ROOT.root_runs(path), path)
+        self.assertTrue(ROOT.hidden(self.ENV))
+        self.assertEqual(ROOT.check_place([self.ENV, "AWS_ACCESS_KEY_ID", self.EMPTY]),
+                         [self.ENV, "AWS_ACCESS_KEY_ID", self.EMPTY])
+
+    def test_key_place_fills_the_empty_lines_and_a_second_run_keeps_the_key(self):
+        self.ship()
+        for name, value in (("AWS_ACCESS_KEY_ID", b"0042a1b2c3d4e5f60000000009"),
+                            ("AWS_SECRET_ACCESS_KEY", b"K004abcdefghijklmnopqrstuvwxyz0")):
+            self.assertEqual(self.call("place", self.ENV, name, self.EMPTY, data=value),
+                             f"{name} in {self.ENV} has its new value")
+        placed = self.get(self.ENV)
+        self.assertEqual(placed, "AWS_ACCESS_KEY_ID=0042a1b2c3d4e5f60000000009\n"
+                                 "AWS_SECRET_ACCESS_KEY=K004abcdefghijklmnopqrstuvwxyz0\n")
+        self.ran, self.fetched = [], []
+        self.assertIn("kept", self.ship())
+        self.assertEqual(self.get(self.ENV), placed)
+        self.assertEqual(os.stat(self.tmp + self.ENV).st_mode & 0o7777, 0o600)
+        self.assertEqual(self.fetched, [])                                  # the pinned shipper is there already
+        self.assertEqual(self.systemctl()[-1], ["restart", "ops-log-ship.service"])
+
+    def test_an_archive_without_the_pinned_sum_installs_and_runs_nothing(self):
+        self.archive = self.tar({"./vector-x86_64-unknown-linux-musl/bin/vector": b"another program"})
+        with self.assertRaisesRegex(ROOT.Refused, "does not have the SHA-256 that Vector publishes with it"):
+            self.ship()
+        for path in (f"{self.LIB}/vector-0.63.0", f"{self.LIB}/vector.yaml", self.UNIT, self.ENV):
+            self.assertFalse(os.path.lexists(self.tmp + path), path)
+        self.assertEqual(self.systemctl(), [])
+        self.assertFalse([n for n in os.listdir(self.tmp + "/var/lib/ops-root") if "log-ship" in n])
+
+    def test_an_archive_without_the_shipper_installs_nothing(self):
+        self.archive = self.tar({"./vector-x86_64-unknown-linux-musl/bin/other": self.BINARY})
+        with patch.object(ROOT, "LOG_SHIP_SHA256", {"x86_64": hashlib.sha256(self.archive).hexdigest()}), \
+                self.assertRaisesRegex(ROOT.Failed, "has no vector-x86_64-unknown-linux-musl/bin/vector"):
+            self.ship()
+        self.assertFalse(os.path.lexists(self.tmp + f"{self.LIB}/vector-0.63.0"))
+        self.assertEqual(self.systemctl(), [])
+
+    def test_a_key_file_that_is_not_root_s_own_is_refused_and_left(self):
+        os.makedirs(self.tmp + "/etc/credstore")
+        self.put("/etc/nginx/other.env", "AWS_ACCESS_KEY_ID=\n")
+        os.symlink(self.tmp + "/etc/nginx/other.env", self.tmp + self.ENV)
+        with self.assertRaisesRegex(ROOT.Refused, f"{self.ENV} is there and is no plain file of mode 0600"):
+            self.ship()
+        self.assertTrue(os.path.islink(self.tmp + self.ENV))
+        os.remove(self.tmp + self.ENV)
+        self.put(self.ENV, "AWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=\n", 0o644)
+        with self.assertRaisesRegex(ROOT.Refused, f"{self.ENV} is there and is no plain file of mode 0600"):
+            self.ship()
+        self.assertEqual(os.stat(self.tmp + self.ENV).st_mode & 0o7777, 0o644)
+        self.assertEqual(self.systemctl(), [])
+
+    def test_log_ship_refuses_a_machine_of_the_fleet_a_rule_only_host_and_wrong_words(self):
+        self.put("/etc/ops-root/fleet", "")
+        with self.assertRaisesRegex(ROOT.Refused, "this host is a machine of the fleet, where agents run and their "
+                                                  "keys are: log-ship ships no log here"):
+            self.ship()
+        os.remove(self.tmp + "/etc/ops-root/fleet")
+        with patch.object(ROOT, "mode", lambda: "rule-only"), \
+                self.assertRaisesRegex(ROOT.Refused, "this host is rule-only"):
+            self.ship()
+        with patch.object(ROOT, "machine", lambda: "riscv64"), self.assertRaisesRegex(ROOT.Refused, "riscv64"):
+            self.ship()
+        for args in (("web-1", "logs-bucket-1"), ("web-1", "logs-bucket-1", "us-west-004", "x"),
+                     ("web-1/..", "logs-bucket-1", "us-west-004"), ("-web", "logs-bucket-1", "us-west-004"),
+                     ("web-1", "logs\"bucket", "us-west-004"), ("web-1", "lb", "us-west-004"),
+                     ("web-1", "logs-bucket-1", "us-west-004.evil.example"), ("web-1", "logs-bucket-1", "evil/x"),
+                     ("Web-1", "logs-bucket-1", "us-west-004"), ("web-1%", "logs-bucket-1", "us-west-004")):
+            with self.subTest(args=args), self.assertRaises(ROOT.Refused):
+                self.ship(*args)
+        with self.assertRaisesRegex(ROOT.Refused, "log-ship takes nothing on stdin"):
+            self.call("log-ship", "web-1", "logs-bucket-1", "us-west-004", data=b"x")
+        self.assertEqual((self.fetched, self.systemctl()), ([], []))
+        self.assertFalse(os.path.lexists(self.tmp + self.ENV))
+
+    def test_a_start_that_fails_says_so_and_keeps_the_key_file(self):
+        self.failing = "restart"
+        with self.assertRaisesRegex(ROOT.Failed, "restart failed"):
+            self.ship()
+        self.assertEqual(self.get(self.ENV), "AWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=\n")
+
+    def unit_lines(self, key):
+        return [line[len(key) + 1:] for line in self.get(self.UNIT).splitlines() if line.startswith(key + "=")]
+
+    def test_the_start_check_names_the_settings_as_vector_0_63_takes_them(self):
+        """Milo's run of the real 0.63.0 binary (T-12387): `vector validate` takes the settings' path as a positional
+        argument and has no --config option, so `validate --no-environment --config <file>` exits 2, the
+        ExecStartPre fails and the shipper never starts. Bug: --config, or no path at all, in the check."""
+        self.ship()
+        conf = f"{self.LIB}/vector.yaml"
+        self.assertEqual(self.unit_lines("ExecStartPre"), [f"{self.LIB}/vector-0.63.0 validate --no-environment {conf}"])
+        self.assertEqual(self.unit_lines("ExecStart"), [f"{self.LIB}/vector-0.63.0 --config {conf}"])
+
+    def test_the_settings_name_no_key_and_take_nothing_from_the_environment(self):
+        """Vector 0.63 expands ${VAR} in its settings only with --dangerously-allow-env-var-interpolation, so an auth
+        block of ${AWS_...} signs every write with the literal text, and Backblaze answers 403 (T-12387, the real
+        binary). With no auth block, the AWS SDK's own chain reads AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY from
+        the unit's environment, which the key's file gives. The flag stays off: the environment never shapes the
+        settings. Bugs: an auth block, any ${...} in the settings, or the flag in the unit."""
+        self.ship()
+        settings = self.get(f"{self.LIB}/vector.yaml")
+        self.assertNotIn("auth:", settings)
+        self.assertNotIn("$", settings)
+        self.assertNotIn("interpolation", self.get(self.UNIT))
+
+    def test_no_file_install_writes_the_key_s_file_and_place_still_does(self):
+        """An agent with Fix wrote the key's file through `file` (HIDDEN stops reads, not writes): with a
+        VECTOR_CONFIG_YAML line there, Vector loads a second settings file whose exec source runs commands as the
+        shipper's user, which holds the writer key in its environment (T-12387, B3). The file is in ROOT_RUNS:
+        `file` refuses it, whether it is there or not, and key-place's `place` still fills its lines. A box's hold
+        does not make it either, since it is hidden, so a first log-ship finds no empty 0644 file there."""
+        os.makedirs(self.tmp + "/etc/credstore", mode=0o700)
+        data = b"AWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=\nVECTOR_CONFIG_YAML=/etc/nginx/x.yaml\n"
+        digest = hashlib.sha256(data).hexdigest()
+        me = __import__("pwd").getpwuid(os.getuid()).pw_name
+        for there in (False, True):
+            with self.subTest(there=there):
+                if there:
+                    self.ship()
+                with self.assertRaisesRegex(ROOT.Refused, "is in a place where root runs what it finds"):
+                    self.call("file", self.ENV, "0600", me, data=data, sha256=digest)
+                self.assertEqual(os.path.lexists(self.tmp + self.ENV), there)
+        self.assertEqual(self.get(self.ENV), "AWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=\n")
+        self.assertTrue(ROOT.root_runs(self.ENV))
+        self.assertFalse(ROOT.protected(self.ENV))                       # check_place refuses only PROTECTED
+        self.assertEqual(self.call("place", self.ENV, "AWS_ACCESS_KEY_ID", self.EMPTY, data=b"0042a1b2c3d4e5f6"),
+                         f"AWS_ACCESS_KEY_ID in {self.ENV} has its new value")
+        os.remove(self.tmp + self.ENV)
+        ROOT.hold_root_runs()
+        self.assertFalse(os.path.lexists(self.tmp + self.ENV))
+
+    def test_the_unit_unsets_what_would_change_vector_s_settings_or_the_key_s_way(self):
+        """systemd applies UnsetEnvironment= last, also to what EnvironmentFile= gave (systemd.exec(5), from systemd
+        235), and takes names only, with no pattern: so each variable that adds settings to Vector, or that sends
+        the AWS SDK to another key, profile or endpoint, is named. A line in the key's file never reaches the
+        shipper. Bug: one of them is missing."""
+        self.ship()
+        unset = {n for line in self.unit_lines("UnsetEnvironment") for n in line.split()}
+        self.assertLessEqual({"VECTOR_CONFIG", "VECTOR_CONFIG_YAML", "VECTOR_CONFIG_TOML", "VECTOR_CONFIG_JSON",
+                              "VECTOR_CONFIG_DIR", "VECTOR_WATCH_CONFIG", "AWS_CONFIG_FILE",
+                              "AWS_SHARED_CREDENTIALS_FILE", "AWS_PROFILE", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3",
+                              "AWS_ENDPOINT_URL_STS"}, unset)
+        self.assertFalse(unset & set(ROOT.LOG_SHIP_KEYS))                 # the key itself still reaches it
+        self.assertFalse([n for n in unset if not re.fullmatch(r"[A-Z][A-Z0-9_]*", n)])
 
 
 def load_release_helper():

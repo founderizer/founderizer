@@ -458,7 +458,7 @@ class PageTools(DrawsCase):
                                                      {"index.html": "a", "page.json": json.dumps(bad_cfg)})
         self.assertTrue(err)
         self.assertEqual(code, 400)
-        self.assertIn("Founderizer for Teams", text)
+        self.assertIn("Founderizer Business", text)
 
         # H17: whole-version secret scan refuses the entire version on a hit (422)
         secret_val = "tok-page-ver-value-987654"

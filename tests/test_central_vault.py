@@ -1697,6 +1697,332 @@ class Central(WithCentral, OwnerAPI):
                 Path(kept).write_text(text)
                 self.assertIsNone(hub.kept_references(self.path))
 
+    def test_a_kept_file_that_is_no_regular_file_is_never_trusted_and_never_waited_on(self):
+        """B0's two guards, each pinned by a case that passes without it: a fifo that a writer holds open with a good
+        list in it reads as that list unless the read checks for a regular file (S_ISREG), and a fifo with no writer
+        blocks the open unless it is O_NONBLOCK, so that read runs in a thread with a time limit and fails by name."""
+        kept = self.kept_at()
+
+        def read_within(seconds=10):
+            said = {}
+            reader = threading.Thread(target=lambda: said.update(refs=hub.kept_references(self.path)), daemon=True)
+            reader.start()
+            reader.join(seconds)
+            if reader.is_alive():
+                with open(kept, "wb"):              # a writer, so that the open that waits returns
+                    pass
+                self.fail("kept_references waited on a fifo: its open is no longer O_NONBLOCK")
+            return said["refs"]
+
+        os.symlink("/dev/null", kept)
+        self.assertIsNone(read_within())
+        os.remove(kept)
+        os.mkfifo(kept)
+        self.assertIsNone(read_within())                        # no writer: no wait, and not trusted
+        held = os.open(kept, os.O_RDWR)                         # a writer that holds it open, a good list in it
+        try:
+            os.write(held, json.dumps({"v": 1, "kept": []}).encode())
+            self.assertIsNone(read_within())
+        finally:
+            os.close(held)
+
+    # ---- design B1: the owner's list of the kept secrets, Put back and Delete for good (backlog item 25)
+    def kept_listed(self):
+        code, body = self.request("/ui/vault/kept?db=test-generation")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["db"], "test-generation")
+        return body["kept_logins"]
+
+    def kept_command(self, what, ref, **more):
+        return self.request(f"/ui/vault/kept/{what}",
+                            dict({"request_id": str(uuid.uuid4()), "db": "test-generation", "login": ref}, **more))
+
+    def kit_of_team(self):
+        """A configuration checkout with its origin, as the hub's own: Put back commits team.json there."""
+        root = Path(self.tmp.name) / "kept-kit"
+        seed = root / "seed"
+        seed.mkdir(parents=True)
+        (seed / "team.json").write_text(json.dumps(hub.TEAM, indent=2) + "\n")
+        for args, cwd in ((["init", "-q", str(seed)], None), (["add", "-A"], seed),
+                          (["commit", "-q", "-m", "seed"], seed),
+                          (["clone", "-q", "--bare", str(seed), str(root / "origin.git")], None),
+                          (["clone", "-q", str(root / "origin.git"), str(root / "kit")], None)):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+                           cwd=cwd, check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+        hub.CFG["team_path"] = str(root / "kit" / "team.json")
+        self.addCleanup(hub.CFG.pop, "team_path", None)
+        hub._revision_cache.update(at=0.0, value=None)
+        return root / "kit"
+
+    def test_the_owner_sees_the_kept_secrets_that_the_central_vault_holds_and_none_else(self):
+        """kept_logins lists each kept secret that the vault's inventory held at the hub's last read, and none before
+        a first read or for a reference that the inventory lacks; a kept secret is still unpooled."""
+        self.assertIn("kept_logins", self.request("/ui/state")[1]["ui_features"])
+        self.vault.items.update({LOGIN_D: "OLD_KEY"})            # LOGIN_E: kept, but the vault does not hold it
+        self.vault.pool = [LOGIN_D]
+        self.kept_at([self.kept_entry(LOGIN_D), dict(self.kept_entry(LOGIN_E, "GONE"), kind="login", env=None)])
+        self.assertEqual(self.kept_listed(), [])                # no read of the inventory yet
+        hub.central_read()
+        self.assertEqual(self.unpools(), [LOGIN_D])             # still unpooled: no agent gets it
+        self.vault.pool = []
+        hub.central_read()
+        self.assertEqual(hub.central_reconcile()["removed"], [])
+        self.assertEqual(self.kept_listed(), [{"login": LOGIN_D, "title": "OLD_KEY", "kind": "api_key",
+                                               "env": "OLD_KEY", "at": 1766200000, "grant": None,
+                                               "pooled": None}])
+        self.assertIn(LOGIN_D, self.vault.items)
+        self.assertEqual(self.request("/ui/vault/kept?db=other")[0], 409)
+
+    def test_a_kept_secret_that_the_catalog_holds_is_not_listed_until_it_leaves_the_catalog(self):
+        """A start that did not take a restore's records joins its list to the kept file (kept_restored), so the file
+        can name a secret that the catalog still holds: the owner sees it once, in the catalog, and on the kept list
+        only after it leaves the catalog."""
+        self.vault.items.update({LOGIN_D: "OLD_KEY", LOGIN_B: "ops"})
+        self.kept_at([self.kept_entry(LOGIN_D),
+                      dict(self.kept_entry("bws://" + LOGIN_B[len("bws://"):].upper(), "ops"), kind="login", env=None)])
+        hub.central_read()
+        hub.central_reconcile()                                     # its read of the inventory (kept_shown)
+        self.assertEqual([e["login"] for e in self.kept_listed()], [LOGIN_D])
+        del hub.TEAM["logins"][LOGIN_B]                            # Remove from Founderizer
+        self.assertEqual([e["login"] for e in self.kept_listed()], [LOGIN_B, LOGIN_D])
+
+    def test_a_kept_file_that_cannot_be_trusted_is_unreadable_on_the_list_the_board_and_once_in_the_log(self):
+        kept = self.kept_at()
+        self.vault.items.update({LOGIN_D: "OLD_KEY"})
+        for case, make in (("not JSON", lambda: Path(kept).write_text("{not json")),
+                           ("a restore's list that waits", lambda: (
+                               Path(kept).write_text(json.dumps({"v": 1, "kept": []})),
+                               Path(kept + ".staged").write_text(json.dumps({"v": 1, "kept": []}))))):
+            with self.subTest(case):
+                make()
+                try:
+                    hub.central_read()
+                    for _ in range(2):
+                        self.assertEqual(hub.central_reconcile()["removed"], [])
+                    self.assertEqual(self.kept_listed(), {"state": "unreadable"})
+                    self.assertIn("cannot trust its list of kept secrets", hub.CENTRAL["said"])
+                    self.assertEqual(hub.q1("SELECT COUNT(*) n FROM log WHERE what LIKE ?",
+                                            ("%cannot trust its list of kept secrets%",))["n"], 1)
+                    self.assertIn("cannot trust its list of kept secrets", hub.board_html())
+                    for what in ("put-back", "delete"):
+                        self.assertIn(self.kept_command(what, LOGIN_D)[0], (409, 503), what)
+                finally:
+                    for path in (kept, kept + ".staged"):
+                        if os.path.lexists(path):
+                            os.remove(path)
+                    hub.q("DELETE FROM log")
+                    hub.CENTRAL["said"] = None
+        self.assertNotIn("cannot trust its list of kept secrets", hub.board_html())
+        self.assertEqual(self.kept_listed(), [])
+
+    def test_put_back_brings_the_catalog_entry_back_and_takes_it_off_the_list(self):
+        """Put back: the catalog entry comes back in one commit, with its title, kind and variable name, and the secret
+        leaves the kept list; the pool is the app's to sign. A secret that is not kept is 404, an API key whose name
+        the catalog has is 409, and a restore's list that waits refuses it."""
+        kit = self.kit_of_team()
+        self.vault.items.update({LOGIN_D: "OLD_KEY", LOGIN_E: "OPENAI"})
+        kept = self.kept_at([self.kept_entry(LOGIN_D),
+                             dict(self.kept_entry(LOGIN_E, "OPENAI_API_KEY"))])     # LOGIN_A has that name
+        hub.central_read()
+        hub.central_reconcile()
+        Path(kept + ".staged").write_text(json.dumps({"v": 1, "kept": []}))
+        self.assertEqual(self.kept_command("put-back", LOGIN_D)[0], 409)
+        os.remove(kept + ".staged")
+        code, said = self.kept_command("put-back", LOGIN_D)
+        self.assertEqual(code, 200, said)
+        self.assertEqual((said["login"], said["title"]), (LOGIN_D, "OLD_KEY"))
+        committed = json.loads((kit / "team.json").read_text())["logins"][LOGIN_D]
+        self.assertEqual(committed, {"title": "OLD_KEY", "kind": "api_key", "env": "OLD_KEY"})
+        self.assertEqual(hub.logins()[LOGIN_D], committed)
+        self.assertEqual(said["revision"], subprocess.run(["git", "rev-parse", "HEAD"], cwd=kit, capture_output=True,
+                                                          text=True).stdout.strip())
+        self.assertEqual(hub.kept_references(self.path), frozenset({LOGIN_E}))
+        self.assertEqual([e["login"] for e in self.kept_listed()], [LOGIN_E])
+        self.assertEqual(self.kept_command("put-back", LOGIN_D)[1].get("code"), "not_kept")
+        self.assertEqual(self.kept_command("put-back", LOGIN_D)[0], 404)
+        code, said = self.kept_command("put-back", LOGIN_E)
+        self.assertEqual(code, 409, said)
+        self.assertNotIn(LOGIN_E, hub.logins())
+        self.assertEqual(self.kept_command("put-back", LOGIN_D, title="x")[0], 400)     # a field it does not take
+        self.assertEqual(self.kept_command("put-back", "bws://not-a-reference")[0], 400)
+        hub.central_read()
+        self.assertEqual(hub.central_reconcile()["removed"], [])        # D is in the catalog, E still kept
+        self.assertIn(LOGIN_D, self.vault.items)
+
+    def test_a_restore_records_each_kept_secret_s_pool_and_put_back_gives_the_grant_to_sign(self):
+        """Tess's read of the Mac side (finding 1): after the restore the secret is unpooled, so the hub's standing
+        is null for it as for an "Only you" one or a key that moves money. The restore records the pool as it stood
+        (kept_staged), and Put back and the list give the grant that the app signs its pool at: null only where the
+        owner alone gave it, and where the hub had no status or the entry has no record."""
+        self.kept_at()
+        self.vault.items.update({LOGIN_A: "OPENAI_API_KEY", LOGIN_B: "ops", LOGIN_C: "STRIPE_KEY", LOGIN_D: "OLD"})
+        self.vault.pool = [LOGIN_A]
+        hub.TEAM["resources"] = {f"secret:{LOGIN_B}": {"owner": True}}      # their "Only you"
+        with hub.CENTRAL_LOCK:
+            hub.CENTRAL["status"] = None
+        hub.kept_staged(self.path + "-x", {}, 1766200000)                  # no status read yet: no record
+        staged = json.loads(Path(self.path + "-x" + hub.RESTORE_KEPT + ".staged").read_text())["kept"]
+        self.assertEqual({e["login"]: (e.get("grant", "absent"), e.get("pooled", "absent")) for e in staged},
+                         {ref: (None, None) for ref in (LOGIN_A, LOGIN_B, LOGIN_C)})
+        hub.central_read()
+        with hub.CENTRAL_LOCK:
+            hub.CENTRAL["status"] = dict(hub.CENTRAL["status"], money=[LOGIN_C])     # STRIPE_KEY moves money
+        self.assertEqual(hub.kept_staged(self.path, {}, 1766200000), 3)             # a copy with no catalog
+        self.assertEqual(hub.kept_restored(self.path, True), "the restore's list of kept secrets is this server's now")
+        entries = json.loads(Path(self.path + hub.RESTORE_KEPT).read_text())["kept"]
+        Path(self.path + hub.RESTORE_KEPT).write_text(json.dumps({"v": 1, "kept": entries + [
+            self.kept_entry(LOGIN_D)]}))                                            # an entry with no record
+        hub.TEAM["logins"], hub.TEAM["resources"] = {}, {}                          # the copy's catalog, now
+        for agent in hub.TEAM["agents"].values():
+            agent.pop("secrets", None)
+        self.kit_of_team()
+        hub.central_read()
+        hub.central_reconcile()
+        pooled = {"max": hub.default_top("secret"), "to": "workers", "by": "default"}
+        listed = self.kept_listed()
+        self.assertEqual({e["login"]: (e.get("grant", "absent"), e.get("pooled", "absent")) for e in listed},
+                         {LOGIN_A: (pooled, True), LOGIN_B: (None, False), LOGIN_C: (None, False),
+                          LOGIN_D: (None, None)})
+        for ref, grant, was in ((LOGIN_A, pooled, True), (LOGIN_B, None, False), (LOGIN_C, None, False),
+                                (LOGIN_D, None, None)):
+            with self.subTest(ref):
+                code, said = self.kept_command("put-back", ref)
+                self.assertEqual(code, 200, said)
+                self.assertEqual((said.get("grant", "absent"), said.get("pooled", "absent")), (grant, was))
+                self.assertIn(ref, hub.logins())
+        for bad in ([], "read", {"max": "read", "to": "workers"}, {"max": "read", "to": "workers", "by": 1}):
+            with self.subTest(bad=bad):
+                self.assertEqual(hub.kept_grant(dict(self.kept_entry(LOGIN_D), grant=bad, pooled="yes")), (None, None))
+
+    def test_put_back_never_gives_more_than_the_standing_just_before_the_restore(self):
+        """Sam's read (B-1, his probe): a restore refused before its commit leaves a start that joins every secret of
+        the catalog to the kept file. The owner then makes B "Only you", and a later restore of a copy that lacks B
+        must record B's standing of that moment (kept_staged), never the older entry's: Put back gives no pool."""
+        self.kept_at()
+        self.vault.items.update({LOGIN_A: "OPENAI_API_KEY", LOGIN_B: "ops"})
+        self.vault.pool = [LOGIN_A, LOGIN_B]
+        hub.TEAM["resources"] = {}
+        hub.central_read()
+        hub.kept_staged(self.path, {}, 1766100000)          # restore 1, refused before its commit
+        hub.kept_restored(self.path, False)                 # the start takes no records
+        hub.TEAM["resources"] = {f"secret:{LOGIN_B}": {"owner": True}}      # their "Only you": the app unpools it
+        self.vault.pool = [LOGIN_A]
+        hub.central_read()
+        self.assertIsNone(hub.resource_standing(f"secret:{LOGIN_B}"))
+        hub.kept_staged(self.path, {}, 1766200000)          # restore 2, of a copy that lacks B, taken by the start
+        hub.kept_restored(self.path, True)
+        kept = {e["login"]: e for e in json.loads(Path(self.path + hub.RESTORE_KEPT).read_text())["kept"]}
+        self.assertEqual((kept[LOGIN_B]["at"], kept[LOGIN_B]["grant"], kept[LOGIN_B]["pooled"]),
+                         (1766100000, None, False))         # the oldest time, the pool of now
+        hub.TEAM["logins"], hub.TEAM["resources"] = {}, {}
+        for agent in hub.TEAM["agents"].values():
+            agent.pop("secrets", None)
+        self.kit_of_team()
+        hub.central_read()
+        hub.central_reconcile()
+        code, said = self.kept_command("put-back", LOGIN_B)
+        self.assertEqual(code, 200, said)
+        self.assertIsNone(said.get("grant"), "Put back gives a pool to a secret that was 'Only you' at the restore")
+        code, said = self.kept_command("put-back", LOGIN_A)
+        self.assertEqual((code, said.get("grant"), said.get("pooled")),
+                         (200, {"max": hub.default_top("secret"), "to": "workers", "by": "default"}, True), said)
+
+    def test_a_start_that_takes_no_records_keeps_the_restore_s_newer_pool_record(self):
+        """Sam's read (B-1, second channel): the kept file holds an older entry of B with a pool, and a restore whose
+        copy lacks B commits and is then refused (F1). The start joins the lists: B keeps its oldest time, but its pool
+        is the restore's record (kept_restored), never the older one."""
+        self.kept_at([dict(self.kept_entry(LOGIN_B, "ops"), kind="login", env=None, at=5,
+                           grant={"max": "read", "to": "workers", "by": "default"}, pooled=True)])
+        self.vault.items.update({LOGIN_A: "OPENAI_API_KEY", LOGIN_B: "ops"})
+        self.vault.pool = [LOGIN_A]
+        hub.TEAM["resources"] = {f"secret:{LOGIN_B}": {"owner": True}}      # "Only you" when the restore came
+        hub.central_read()
+        hub.kept_staged(self.path, {}, 1766200000)
+        hub.TEAM["logins"], hub.TEAM["resources"] = {}, {}                  # the copy's catalog, committed
+        for agent in hub.TEAM["agents"].values():
+            agent.pop("secrets", None)
+        hub.kept_restored(self.path, False)
+        kept = {e["login"]: e for e in json.loads(Path(self.path + hub.RESTORE_KEPT).read_text())["kept"]}
+        self.assertEqual({ref: (e["at"], e["grant"], e["pooled"]) for ref, e in kept.items()
+                          if ref in (LOGIN_A, LOGIN_B)},
+                         {LOGIN_A: (1766200000, {"max": hub.default_top("secret"), "to": "workers", "by": "default"},
+                                    True),
+                          LOGIN_B: (5, None, False)})
+        self.kit_of_team()
+        hub.central_read()
+        hub.central_reconcile()
+        code, said = self.kept_command("put-back", LOGIN_B)
+        self.assertEqual((code, said.get("grant"), said.get("pooled")), (200, None, False), said)
+
+    def test_a_second_restore_before_the_start_keeps_the_first_restore_s_newer_pool_record(self):
+        """The same channel in kept_staged: the kept file holds an older entry of B with a pool, the first restore
+        records B as "Only you" and commits a copy without B, and a second restore comes before any start. Its list
+        joins the kept file and the first list: B keeps its oldest time and the first restore's record."""
+        self.kept_at([dict(self.kept_entry(LOGIN_B, "ops"), kind="login", env=None, at=5,
+                           grant={"max": "read", "to": "workers", "by": "default"}, pooled=True)])
+        self.vault.items.update({LOGIN_A: "OPENAI_API_KEY", LOGIN_B: "ops"})
+        self.vault.pool = [LOGIN_A]
+        hub.TEAM["resources"] = {f"secret:{LOGIN_B}": {"owner": True}}
+        hub.central_read()
+        hub.kept_staged(self.path, {}, 1766200000)              # the first restore: its copy lacks A and B
+        hub.TEAM["logins"], hub.TEAM["resources"] = {}, {}      # its catalog, committed
+        for agent in hub.TEAM["agents"].values():
+            agent.pop("secrets", None)
+        hub.kept_staged(self.path, {}, 1766300000)              # the second restore, before a start
+        staged = json.loads(Path(self.path + hub.RESTORE_KEPT + ".staged").read_text())["kept"]
+        self.assertEqual({e["login"]: (e["at"], e["grant"], e["pooled"]) for e in staged
+                          if e["login"] in (LOGIN_A, LOGIN_B)},
+                         {LOGIN_A: (1766200000, {"max": hub.default_top("secret"), "to": "workers", "by": "default"},
+                                    True),
+                          LOGIN_B: (5, None, False)})
+        older = dict(self.kept_entry(LOGIN_B.upper().replace("BWS://", "bws://")), at=5, grant={"max": "read"},
+                     pooled=True)
+        joined = hub.kept_joined([dict(older, at=7), older], [dict(self.kept_entry(LOGIN_B), at=9, grant=None,
+                                                                    pooled=False)])
+        self.assertEqual(joined, {LOGIN_B: dict(self.kept_entry(LOGIN_B), at=5, grant=None, pooled=False)})
+
+    def test_a_start_that_takes_no_records_keeps_no_pool_record_of_a_secret_that_the_catalog_holds(self):
+        """A restore refused before its commit: the start joins every secret of the catalog to the kept file. Its pool
+        is the owner's to change from then on, so the entry keeps no record (kept_restored): when the owner later
+        removes it from the catalog, the list and Put back give no pool to sign."""
+        self.kept_at()
+        self.vault.items.update({LOGIN_A: "OPENAI_API_KEY", LOGIN_B: "ops"})
+        self.vault.pool = [LOGIN_A, LOGIN_B]
+        hub.TEAM["resources"] = {}
+        hub.central_read()
+        hub.kept_staged(self.path, {}, 1766200000)
+        hub.kept_restored(self.path, False)
+        kept = json.loads(Path(self.path + hub.RESTORE_KEPT).read_text())["kept"]
+        self.assertEqual({e["login"]: (e["at"], e["grant"], e["pooled"]) for e in kept
+                          if e["login"] in (LOGIN_A, LOGIN_B)},
+                         {LOGIN_A: (1766200000, None, None), LOGIN_B: (1766200000, None, None)})
+        hub.TEAM["resources"] = {f"secret:{LOGIN_B}": {"owner": True}}      # "Only you", then Remove from Founderizer
+        self.vault.pool = [LOGIN_A]
+        del hub.TEAM["logins"][LOGIN_B]
+        for agent in hub.TEAM["agents"].values():
+            (agent.get("secrets") or {}).pop(LOGIN_B, None)
+        self.kit_of_team()
+        hub.central_read()
+        hub.central_reconcile()
+        self.assertEqual([(e["login"], e["grant"], e["pooled"]) for e in self.kept_listed()], [(LOGIN_B, None, None)])
+        code, said = self.kept_command("put-back", LOGIN_B)
+        self.assertEqual((code, said.get("grant"), said.get("pooled")), (200, None, None), said)
+
+    def test_delete_for_good_takes_it_off_the_list_and_the_next_pass_removes_the_value(self):
+        """Delete for good: off the kept list, and the next pass removes the value as for any secret out of the
+        catalog; a normal removal with no restore still removes in the same pass."""
+        kept = self.kept_at([self.kept_entry(LOGIN_D)])
+        self.vault.items.update({LOGIN_D: "OLD_KEY", LOGIN_E: "GONE_KEY"})
+        hub.central_read()
+        self.assertEqual(hub.central_reconcile()["removed"], [LOGIN_E])     # the normal removal
+        code, said = self.kept_command("delete", LOGIN_D)
+        self.assertEqual((code, said["login"], said["deleted"]), (200, LOGIN_D, True), said)
+        self.assertEqual(json.loads(Path(kept).read_text()), {"v": 1, "kept": []})     # written, never deleted
+        self.assertEqual(self.kept_command("delete", LOGIN_D)[0], 404)
+        hub.central_read()
+        self.assertEqual(hub.central_reconcile()["removed"], [LOGIN_D])
+        self.assertNotIn(LOGIN_D, self.vault.items)
+
     # ---- the one rule about the socket
     def test_the_central_vault_is_never_asked_under_the_hub_s_lock(self):
         with hub.LOCK:

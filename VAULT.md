@@ -1897,7 +1897,8 @@ host.
     closed). A secret out of the catalog gets one too, because the hub reads that as their removal and the vault removes
     no value that a pool names. While the hub runs on a `team.json` that breaks its own rules, the round owes no such
     unpool and no new pool, and the hub removes no value from the central vault; but a restore of an older `team.json`
-    that keeps those rules is read as it is, so each secret that it lacks is unpooled and its value removed. Their "Only
+    that keeps those rules is read as it is, so each secret that it lacks is unpooled. On the same server its value is
+    kept (limit 40); elsewhere the value is removed once no machine holds a copy. Their "Only
     you" from before 1.328, which took the entry out when no entry meant theirs, became `{"owner": true}` at the first
     start of 1.328 (`pool_default_keep_seed`).
 
@@ -2247,6 +2248,19 @@ host.
     text, and after 256 checks that find nothing the hub searches that text for it by its hash: an honest text with
     many such copies is no hit, and past the bounds of a file's search the file is too costly, not a hit (`hub.py`
     `secret_spans_each`).
+
+40. **The secrets that a restore kept.** A restore of an older copy on the same server keeps each secret of the
+    catalog that the copy lacks out of removal (backlog item 25, design B): the hub writes their list beside its records,
+    `<db>.restore-kept.json`, which no copy carries (`hub.py` `kept_staged`, `kept_restored`), and the owner's Secrets
+    page lists them (GET `/ui/vault/kept`) with Put back and Delete for good. They stay unpooled, so no agent gets one
+    until the owner puts it back and the app signs it into the pool. While the hub cannot trust that file (it is not
+    JSON or not of its shape, it cannot be read, or a restore's list still waits for a start), it removes no value from
+    the central vault (`kept_references`). A restore that is refused after it committed the copy's `team.json` leaves
+    its list waiting, so removals wait until the next start; that start, which takes no records, joins the list to the
+    kept file, and the page leaves out each kept secret that the catalog still holds. A restore on a new server keeps
+    nothing: that hub has no catalog. **Known
+    limit:** a kept file that someone deletes by hand on the hub's server after a restore reads as a fleet with no
+    restore, so removals go on and the values of the secrets it kept are removed from the central vault.
 
 ## What the owner must do
 

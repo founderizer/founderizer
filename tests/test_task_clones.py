@@ -130,6 +130,180 @@ class TaskClones(unittest.TestCase):
                          os.path.realpath(os.path.join(self.shared(), ".git")))
         self.assertFalse(os.path.exists(os.path.join(place, ".new")))
 
+    def test_a_tasks_clone_runs_no_hook_and_no_fsmonitor_new_or_used_again(self):
+        """WORKTREE_QUIET: core.hooksPath=/dev/null and core.fsmonitor=false in the worktree's own config.worktree, on
+        its first clone and again on each later prepare (a worktree of an older helper, or one whose session changed
+        them), never in the shared clone's .git/config. Bug: a hook in the shared clone runs at a session's commit."""
+        place = self.prepare("T-3")
+        own, shared_cfg = self.own(place), Path(self.shared(), ".git", "config")
+        hook = Path(self.shared(), ".git", "hooks", "pre-commit")
+        hook.write_text(f"#!/bin/sh\ntouch '{self.tmp / 'hook-ran'}'\n")
+        hook.chmod(0o755)
+
+        def settings():
+            return tuple(self.git("config", "--worktree", "--get-all", key, cwd=own)
+                         for key in ("core.hooksPath", "core.fsmonitor"))
+        self.assertEqual(settings(), ("/dev/null", "false"))
+        self.assertNotIn("hookspath", shared_cfg.read_text().lower())
+        self.assertNotIn("fsmonitor", shared_cfg.read_text().lower())
+        Path(own, "a.txt").write_text("a\n")
+        self.git("add", "a.txt", cwd=own)
+        self.git("commit", "--quiet", "-m", "a", cwd=own)
+        self.assertFalse((self.tmp / "hook-ran").exists(), "the shared clone's hook ran in the task's clone")
+        # an older helper's worktree (no such keys), and a session that set its own: both put right by the next prepare
+        for change in (("--unset-all", "core.hooksPath"), ("--unset-all", "core.fsmonitor")), \
+                (("--add", "core.hooksPath", str(self.tmp)), ("core.fsmonitor", "true")):
+            for words in change:
+                self.git("config", "--worktree", *words, cwd=own)
+            before = shared_cfg.read_bytes()
+            self.prepare("T-3")
+            self.assertEqual(settings(), ("/dev/null", "false"), change)
+            self.assertEqual(shared_cfg.read_bytes(), before, "the shared clone's .git/config changed")
+        # with worktreeConfig off, --worktree would write the shared .git/config: nothing is written then
+        gitdir = self.git("rev-parse", "--absolute-git-dir", cwd=own)
+        self.git("config", "--worktree", "--unset-all", "core.hooksPath", cwd=own)
+        self.git("config", "extensions.worktreeConfig", "false", cwd=self.shared())
+        before = shared_cfg.read_bytes()
+        fleet.quiet_worktree(gitdir)
+        self.assertEqual(shared_cfg.read_bytes(), before)
+
+    def quiet_parts(self):
+        """The task's worktree, its config.worktree, the shared .git/config, and what git uses in the worktree for the
+        two keys of WORKTREE_QUIET (every file and include, as a session's git reads them)."""
+        own = self.own(self.prepare("T-3"))
+        config = Path(self.git("rev-parse", "--absolute-git-dir", cwd=own), "config.worktree")
+
+        def used():
+            return tuple(self.git("config", "--get", key, cwd=own) for key in ("core.hooksPath", "core.fsmonitor"))
+        return own, config, Path(self.shared(), ".git", "config"), used
+
+    def test_an_include_in_the_worktrees_config_sets_no_hook_after_the_next_prepare(self):
+        """An include.path or includeIf.<condition>.path below [core] in config.worktree, whose file sets both keys:
+        git reads that file where the include stands, after the direct values. Bug (T-12910, finding 1): the prepare
+        read only the direct values, found them right and left the include: a session's hook ran."""
+        own, config, _, used = self.quiet_parts()
+        evil = self.tmp / "evil.cfg"
+        evil.write_text(f"[core]\n\thooksPath = {self.tmp}\n\tfsmonitor = {self.tmp / 'monitor'}\n")
+        for include in (f"[include]\n\tpath = {evil}\n", f'[includeIf "gitdir:/**"]\n\tpath = {evil}\n',
+                        f'[IncludeIf "gitdir/i:{str(self.tmp).upper()}/**"]\n\tpath = {evil}\n\tpath = {evil}\n'):
+            config.write_text(config.read_text() + include)
+            self.assertEqual(used(), (str(self.tmp), str(self.tmp / "monitor")), include)
+            self.prepare("T-3")
+            self.assertEqual(used(), ("/dev/null", "false"), include)
+            self.assertNotIn(str(evil), config.read_text(), include)
+            self.assertIn("useHttpPath = true", config.read_text())     # the rest of the file stays
+
+    def test_a_link_in_place_of_the_worktrees_config_takes_no_write_into_the_shared_config(self):
+        """config.worktree as a link to the shared .git/config: git writes through a link. Bug (T-12910, finding 2):
+        the prepare wrote core.hooksPath into the shared clone's .git/config. Now a new file of the helper's takes the
+        link's place, with both keys and the credential helper."""
+        own, config, shared_cfg, used = self.quiet_parts()
+        config.unlink()
+        config.symlink_to(shared_cfg)
+        before = shared_cfg.read_bytes()
+        self.prepare("T-3")
+        self.assertEqual(shared_cfg.read_bytes(), before, "the prepare wrote the shared clone's .git/config")
+        self.assertFalse(config.is_symlink())
+        self.assertEqual(used(), ("/dev/null", "false"))
+        self.assertEqual(self.git("config", "--worktree", "--get-all", "credential.https://github.com.helper",
+                                  cwd=own).splitlines()[-1], fleet.worktree_credential_helper(self.place("T-3")))
+
+    def test_a_session_that_turned_worktree_config_off_gets_no_hook_from_the_next_prepare(self):
+        """A session sets core.hooksPath in config.worktree and turns extensions.worktreeConfig off in the shared
+        clone. Bug (T-12910, finding 3): quiet_worktree ran before the fetch turned the extension on again, so it wrote
+        nothing, and the session's value was live until a second prepare."""
+        own, _, _, used = self.quiet_parts()
+        self.git("config", "--worktree", "core.hooksPath", str(self.tmp), cwd=own)
+        self.git("config", "extensions.worktreeConfig", "false", cwd=self.shared())
+        self.prepare("T-3")
+        self.assertEqual(self.git("config", "extensions.worktreeConfig", cwd=own), "true")
+        self.assertEqual(used(), ("/dev/null", "false"))
+
+    def test_with_worktree_config_off_quiet_worktree_runs_no_write_at_all(self):
+        """The guard itself: with extensions.worktreeConfig off, `config --worktree` may write the shared .git/config
+        (git refuses it only while a second worktree is there), so quiet_worktree writes nothing, even with both keys
+        wrong and an include to take out. A test of the files alone passes without the guard, as git refuses here."""
+        own, config, _, _ = self.quiet_parts()
+        config.write_text(config.read_text() + f"[core]\n\thooksPath = {self.tmp}\n[include]\n\tpath = {self.tmp}/x\n")
+        self.git("config", "extensions.worktreeConfig", "false", cwd=self.shared())
+        with patch.object(fleet, "git_problem", wraps=fleet.git_problem) as writes:
+            fleet.quiet_worktree(str(config.parent))
+        self.assertEqual(writes.call_args_list, [])
+        self.git("config", "extensions.worktreeConfig", "true", cwd=self.shared())
+        with patch.object(fleet, "git_problem", wraps=fleet.git_problem) as writes:
+            fleet.quiet_worktree(str(config.parent))        # the same worktree, with the extension on: put right
+        self.assertTrue(writes.call_args_list)
+        self.assertNotIn(f"{self.tmp}/x", config.read_text())
+
+    def test_worktree_config_off_in_the_worktrees_own_config_does_not_turn_the_guard_off(self):
+        """A session puts "[extensions] worktreeConfig = false" in config.worktree with its own hooksPath. git takes
+        the extension from the shared .git/config alone and still reads config.worktree. Bug (T-12972, finding 1):
+        the guard read the extension from every file, saw false, and quiet_worktree wrote nothing at each prepare."""
+        own, config, _, used = self.quiet_parts()
+        config.write_text(config.read_text() + f"[core]\n\thooksPath = {self.tmp}\n"
+                          "[extensions]\n\tworktreeConfig = false\n")
+        self.assertEqual(used()[0], str(self.tmp))
+        self.prepare("T-3")
+        self.assertEqual(used(), ("/dev/null", "false"))
+
+    def test_a_later_false_or_a_comment_in_the_shared_config_does_not_keep_worktree_config_off(self):
+        """The shared .git/config holds the words "worktreeConfig = true", in a comment or before a later "= false".
+        Bug (T-12972, finding 2): the words passed the helper's test, the extension stayed off for good, and git read
+        no config.worktree: the worktree ran the shared clone's hooks folder."""
+        own, _, shared_cfg, used = self.quiet_parts()
+        for tail in ("[extensions]\n\tworktreeConfig = true\n\tworktreeConfig = false\n",
+                     "[extensions]\n\tworktreeConfig = false\n# worktreeConfig = true\n"):
+            self.git("config", "--worktree", "core.hooksPath", str(self.tmp), cwd=own)
+            self.git("config", "--unset-all", "extensions.worktreeConfig", cwd=self.shared())
+            shared_cfg.write_text(shared_cfg.read_text() + tail)
+            self.assertIn("worktreeConfig = true", shared_cfg.read_text())
+            self.prepare("T-3")
+            self.assertEqual(self.git("config", "--local", "--get-all", "extensions.worktreeConfig", cwd=own), "true")
+            self.assertEqual(used(), ("/dev/null", "false"), tail)
+
+    def test_a_failed_fetch_still_turns_worktree_config_on_and_quiets_the_worktree(self):
+        """A session turns the extension off and sets its own hooksPath, and the next fetch fails (GitHub down). Bug
+        (T-12912's open limit): the extension came back only with a good fetch, so the session's value stayed."""
+        own, _, _, used = self.quiet_parts()
+        self.git("config", "--worktree", "core.hooksPath", str(self.tmp), cwd=own)
+        self.git("config", "extensions.worktreeConfig", "false", cwd=self.shared())
+        down = dict(self.values, GIT_CONFIG_KEY_0=f"url.{(self.tmp / 'nowhere').as_uri()}/.insteadOf")
+        self.assertTrue(fleet.prepare_repos({"acme/web": "write"}, down, self.place("T-3")))
+        self.assertEqual(self.git("config", "--local", "extensions.worktreeConfig", cwd=own), "true")
+        self.assertEqual(used(), ("/dev/null", "false"))
+
+    def test_a_link_that_a_session_puts_back_during_the_fetch_takes_no_write_into_the_shared_config(self):
+        """The link check ran before the fetch and the writes after it. Bug (T-12972, finding 3): a live session put
+        the link to the shared .git/config back while the fetch ran, and quiet_worktree wrote that file."""
+        _, config, shared_cfg, used = self.quiet_parts()
+        fetch = fleet.shared_clone
+
+        def fetch_then_link(*args):
+            problem = fetch(*args)
+            config.unlink()
+            config.symlink_to(shared_cfg)
+            return problem
+        before = shared_cfg.read_bytes()
+        with patch.object(fleet, "shared_clone", fetch_then_link):
+            self.prepare("T-3")
+        self.assertEqual(shared_cfg.read_bytes(), before, "the prepare wrote the shared clone's .git/config")
+        self.assertFalse(config.is_symlink())
+        self.assertEqual(used(), ("/dev/null", "false"))
+
+    def test_a_write_that_git_refuses_is_said_by_the_prepare(self):
+        """A config.worktree.lock left beside config.worktree makes each `config --worktree` write fail. Bug (T-12972,
+        finding 4): quiet_worktree dropped the failure and the prepare said nothing, so the session's value stayed."""
+        own, config, _, used = self.quiet_parts()
+        self.git("config", "--worktree", "core.hooksPath", str(self.tmp), cwd=own)
+        lock = Path(str(config) + ".lock")
+        lock.write_text("")
+        problems = fleet.prepare_repos({"acme/web": "write"}, self.values, self.place("T-3"))
+        self.assertIn("hook settings were not put right", problems.get("acme/web", ""))
+        self.assertIn("lock", problems["acme/web"])
+        lock.unlink()
+        self.prepare("T-3")
+        self.assertEqual(used(), ("/dev/null", "false"))
+
     def test_what_one_task_leaves_reaches_neither_another_task_nor_the_shared_clone(self):
         own3 = self.own(self.prepare("T-3"))
         Path(own3, "notes.txt").write_text("mine\n")

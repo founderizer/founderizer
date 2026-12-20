@@ -683,10 +683,10 @@ NOT_TOOLS = {
     "/ui/owner/devices/{}/certify": "a statement signed with the owner's own key, which only their app on their Mac "
                                     "holds, once the phone's key matches the one-time value of that app's QR",
     "/ui/restore": "a whole fleet restored over this one, from a file this server would have to carry",
-    "/ui/people/{}/links": "an invite to a member's Founderizer app (Founderizer for Teams), whose one line lets a "
+    "/ui/people/{}/links": "an invite to a member's Founderizer app (Founderizer Business), whose one line lets a "
                            "device ask to join: a tool's answer stays in a model's transcript, and an invite must not; "
                            "the owner's app writes it into the file that the owner sends",
-    "/ui/people/accounts": "fleet-level Founderizer for Teams account policy (join mode, owner recovery P-256 keys, "
+    "/ui/people/accounts": "fleet-level Founderizer Business account policy (join mode, owner recovery P-256 keys, "
                            "signed hub-key reset after restore): only the owner's own app or enrolled device may "
                            "change account trust settings, never an AI session or MCP tool",
     "/ui/owner/devices/{}/push": "the phone's own push token, which the route takes from the phone only",
@@ -734,6 +734,13 @@ NOT_TOOLS = {
     "/ui/vault/launch": "forwards an owner-signed 1-hour cloud launch statement to the central vault so newly joined "
                         "cloud workers can be auto-pinned; requires the owner's P-256 key in the app, never an agent "
                         "or MCP tool (Wave C2b)",
+    "/ui/vault/kept": "the list of the secrets that a restore kept, which only the app's Secrets page reads, beside "
+                      "its Put back and Delete for good: the owner's own presses, which no tool sends either",
+    "/ui/vault/kept/put-back": "a secret that a restore kept goes back to the catalog, and the owner's own app then "
+                               "signs it into the pool with the owner's key, which only their app on their Mac holds",
+    "/ui/vault/kept/delete": "Delete for good of a secret that a restore kept: the central vault then removes its "
+                             "value and bars its name for good, which only the owner's own press in their app may "
+                             "start",
 }
 
 # The fields of an owner route that only the owner's own app sends, which no tool here sends, each with its reason:

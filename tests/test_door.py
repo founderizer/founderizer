@@ -1650,7 +1650,7 @@ class Refusals(DoorCase):
                 self.assertIn(self.decide("ci-1", op, *args).kind, ("read", "rule"))
         self.assertEqual(self.decide("fleet-1", "place", "/etc/a.env", "TOKEN", "0" * 64).why,
                          "place is the door's own form")
-        self.assertEqual(sorted(door_targets.OPS_ROOT.FLEET_REFUSED), ["covers", "drop", "place", "same"])
+        self.assertEqual(sorted(door_targets.OPS_ROOT.FLEET_REFUSED), ["covers", "drop", "log-ship", "place", "same"])
 
     def test_a_form_of_a_new_app_on_a_rule_only_host(self):
         """ops-root refuses the forms that make things for a new app on a rule-only host. The door refuses them first,
@@ -1674,7 +1674,44 @@ class Refusals(DoorCase):
                             content=b"x" if op in door_targets.HOST_CONTENT else None)
             self.assertEqual((d.kind, d.why.startswith("ci-1 is rule-only: ")), ("refused", True), (op, d))
 
-    BLOCK = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: shop\n"
+    def test_the_log_shipper_runs_on_a_fix_host_and_never_on_a_machine_of_the_fleet(self):
+        """log-ship (the locked log store, G-6 step 7) is the agent's own call on a host that it holds at Fix, where
+        key-place then puts the writer key in its file. A machine of the fleet ships no log, whatever its mode in the
+        door's file, as key-place places no key there: its journal holds what agents and the hub print. A rule-only
+        host refuses it, and the door says so first. Bugs: the door passes it to a machine of the fleet that is held
+        at Fix, or to a rule-only host, and leaves the refusal to the host."""
+        args = ("web-1", "logs-bucket-1", "us-west-004")
+        self.assertEqual(self.decide("web-1", "log-ship", *args).kind, "own")
+        held = json.loads(json.dumps(ACCESS))
+        held["hosts"]["fleet-1"]["mode"] = "fix"
+        held["agents"]["ops-one"]["servers"]["fleet-1"] = "fix"
+        for access in (ACCESS, held):
+            d = door_targets.decide(access, "ops-one", "fleet-1", "log-ship", ["fleet-1", *args[1:]], None, {})
+            self.assertEqual((d.kind, d.why), ("refused", "fleet-1 is a machine of the fleet, where agents run and "
+                                                          "their keys are: log-ship ships no log there"))
+        d = self.decide("ci-1", "log-ship", "ci-1", *args[1:])
+        self.assertEqual((d.kind, d.why), ("refused", "ci-1 is rule-only: agents of two businesses hold it at Fix, so "
+                                                      "only rule forms run there, and no file install"))
+        for bad in (("web-1", "logs-bucket-1", "us-west-004.evil.example"), ("web-1/x", "logs-bucket-1", "us-west-004"),
+                    ("web-1", "logs bucket", "us-west-004"), ("web-1", "logs-bucket-1")):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.decide("web-1", "log-ship", *bad).kind, "refused")
+
+    def test_the_log_shipper_names_only_the_host_that_it_runs_on(self):
+        """log-ship's first word is the prefix under which the host writes its journal in the log store, and the
+        writer key that key-place puts there writes only under its own host's name. Only the door knows the target's
+        name (the host keeps no record of it), so the door refuses a log-ship whose <host> is another host's: on web-1
+        it would ship web-1's journal as web-2's, or with a key that cannot write there, silently (T-12387, N1). Bug:
+        the door passes it with any well-formed host name."""
+        args = ("logs-bucket-1", "us-west-004")
+        self.assertEqual(self.decide("web-1", "log-ship", "web-1", *args).kind, "own")
+        for other in ("web-2", "ci-1", "db-1", "web-10", "web"):
+            with self.subTest(other=other):
+                d = self.decide("web-1", "log-ship", other, *args)
+                self.assertEqual((d.kind, d.why), ("refused", f"log-ship on web-1 ships web-1's own journal: its "
+                                                              f"first word is web-1, not {other}"))
+
+    BLOCK ="apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: shop\n"
 
     def test_a_manifest_that_is_not_block_style_is_refused(self):
         """Code reads a manifest with patterns, line by line. YAML can write a refused form so that no line pattern
@@ -6053,6 +6090,30 @@ class MadeDeletes(DoorCase):
         self.assertFalse(self.door.minted("k-minted"))
         with self.assertRaisesRegex(door_providers.Stop, "holds no value of k-minted"):
             self.door.minted_secret("k-minted")
+
+    def test_a_minted_key_keeps_its_form_and_host_and_another_host_s_key_is_the_owner_s(self):
+        """Milo's B2: the door records a minted key's form, name and prefix, and its checks read them. ops-one holds
+        web-1, not web-2: web-2's log key goes to no other host, and ops-one's revoke of it, like a mint of the log
+        reader, waits for the owner's signed yes to that exact call. A key of the old record, with no form, is
+        revoked as a rule as before (test_a_key_the_door_minted_is_made)."""
+        self.door.keep_minted({"applicationKeyId": "k-web2", "applicationKey": "SECRET-NEW", "keyName": "web-2-logs"},
+                              {"form": "key-mint-writer", "keyName": "web-2-logs", "namePrefix": "web-2/"})
+        record = door.read_json(door.MINTED_FILE, {})["k-web2"]
+        self.assertEqual({k: record.get(k) for k in ("name", "form", "namePrefix")},
+                         {"name": "web-2-logs", "form": "key-mint-writer", "namePrefix": "web-2/"})
+        self.assertNotIn("SECRET-NEW", json.dumps(record))
+        self.assertEqual(self.door.minted_record("k-web2"), record)
+        self.assertIsNone(self.door.minted_record("k-other"))
+        for op, args in (("key-revoke", ["k-web2"]), ("key-mint-reader", ["bucket-1"])):
+            with self.subTest(op=op):
+                got = self.call(ONE, "backblaze:one", op, *args)
+                self.assertEqual((got["ok"], got["kind"], got["route"]), (False, "refused", "yes"), got)
+                self.assertIn(f"Its call hash is {got['call']}", got["why"])
+        got = self.call(ONE, "backblaze:one", "key-place", "web-1", "/etc/logs/b2.env", "k-web2",
+                        "B2_KEY=key:" + "2" * 64)
+        self.assertEqual((got["kind"], got["route"]), ("refused", "none"), got)
+        self.assertIn("web-2", got["why"])
+        self.assertEqual(self.stubs.http_calls, [])
 
 
 class HostPath(DoorCase):

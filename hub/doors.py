@@ -4082,6 +4082,12 @@ def bundle_staged(bundle, db_path, commit, replace):
     # yesterday's copy onto the machine it was taken from, whose configuration has not moved since.
     changed = {path: body for path, body in files.items() if here.get(path) != body}
     written = sorted(changed)
+    # Design B1 (backlog 25): the secrets of this hub's catalog that the copy lacks are kept out of removal, in a list
+    # beside the records for the next start (kept_staged, kept_restored), which makes it this server's list when it
+    # takes the records and joins it to that list when it does not: a refusal after the commit below has moved the
+    # catalog all the same. Before the configuration moves, so that a list that cannot be written refuses the whole
+    # restore.
+    kept_staged(db_path, json.loads(files["team.json"]).get("logins"), now())
     # A copy from after step (c) closes the configuration before it reaches the ref, and opens it again when the
     # staging does not finish and the copy's configuration did not reach the ref (config_keyed_restoring)
     with config_keyed_restoring(bundle["records"], bundle["manifest"]["fleet_id"], now()) as note:

@@ -36,6 +36,7 @@ import urllib.error
 import urllib.request
 import uuid
 import zipfile
+from pathlib import Path
 from unittest.mock import patch
 
 import hub
@@ -50,6 +51,9 @@ OWNER = {"addresses": {"owner": "127.0.0.1", "hub": "127.0.0.2", "vps": "127.0.0
                     "vps": {"role": "worker", "runtime": "codex", "machine": "vps", "can": ["shell"],
                             "vault": "broker", "vault_recipient": "age1" + "q" * 58}},
          "hub": {"machine": "hub", "port": 8765}}
+KEPT_X = "bws://a1111111-2222-4333-8444-55555555555b"     # design B1: secrets of the live catalog that a copy lacks
+KEPT_Y = "bws://b1111111-2222-4333-8444-55555555555b"
+KEPT_Z = "bws://c1111111-2222-4333-8444-55555555555b"
 PROFILE = "# Profile: vps\n\n**Character.** Careful.\n"
 BRAND = "# Brand\n\nBlue, and the owner's own.\n"
 
@@ -1971,6 +1975,148 @@ class Restore(Fixture):
         self.assertEqual(put_aside.execute("SELECT title FROM tasks WHERE id=9").fetchone()[0], "later work")
         proc.terminate()
         proc.wait(timeout=20)
+
+    # ---- design B1 (backlog item 25): a same-server restore keeps the secrets that its copy lacks
+    def kept_files(self):
+        """(the kept file, the restore's staged list) of these records, each as its references or None when absent."""
+        out = []
+        for path in (self.path + hub.RESTORE_KEPT, self.path + hub.RESTORE_KEPT + ".staged"):
+            out.append(sorted(e["login"] for e in json.loads(Path(path).read_text())["kept"])
+                       if os.path.exists(path) else None)
+        return tuple(out)
+
+    def test_a_same_server_restore_keeps_the_secrets_its_copy_lacks_until_a_start_takes_them(self):
+        """kept = (the live catalog and the kept list) less the copy's catalog, staged beside the records for the start
+        that takes them; a second restore before that start merges its list; the start that takes the records makes it
+        the kept file."""
+        _fleet, data = self.copy_of_a_fleet()
+        hub.TEAM["logins"] = {KEPT_X: {"title": "NEW_KEY", "kind": "api_key", "env": "NEW_KEY"}}   # after the copy
+        Path(self.path + hub.RESTORE_KEPT).write_text(json.dumps({"v": 1, "kept": [
+            {"login": KEPT_Z, "title": "OLDER", "kind": "login", "env": None, "at": 5}]}))
+        code, answer = self.send(data, query="&replace=yes")
+        self.assertEqual(code, 200, answer)
+        self.assertEqual(self.kept_files(), ([KEPT_Z], [KEPT_X, KEPT_Z]))
+        self.assertIsNone(hub.kept_references(self.path))      # no removal while the list waits
+        hub.TEAM["logins"] = {KEPT_Y: {"title": "site · ops", "kind": "login"}}       # a second restore, same start
+        code, answer = self.send(data, query="&replace=yes")
+        self.assertEqual(code, 200, answer)
+        self.assertEqual(self.kept_files(), ([KEPT_Z], [KEPT_X, KEPT_Y, KEPT_Z]))
+        staged = json.loads(Path(self.path + hub.RESTORE_KEPT + ".staged").read_text())["kept"]
+        self.assertEqual({e["login"]: (e["title"], e["kind"], e["env"]) for e in staged},
+                         {KEPT_X: ("NEW_KEY", "api_key", "NEW_KEY"), KEPT_Y: ("site · ops", "login", None),
+                          KEPT_Z: ("OLDER", "login", None)})
+        self.assertEqual(next(e["at"] for e in staged if e["login"] == KEPT_Z), 5)        # the oldest time stays
+        proc, _base = self.start_real_hub()
+        proc.terminate()
+        proc.wait(timeout=20)
+        self.assertEqual(self.kept_files(), ([KEPT_X, KEPT_Y, KEPT_Z], None))
+        self.assertEqual(hub.kept_references(self.path), frozenset({KEPT_X, KEPT_Y, KEPT_Z}))
+
+    def test_a_start_that_does_not_take_the_records_joins_the_restores_kept_list_to_the_kept_file(self):
+        """The copy's team.json is committed by then, so the staged list is what keeps the newer secret: it joins the
+        kept file (each entry with its oldest time), and removals go on for every secret that neither holds."""
+        _fleet, data = self.copy_of_a_fleet()
+        hub.TEAM["logins"] = {KEPT_X: {"title": "NEW_KEY", "kind": "api_key", "env": "NEW_KEY"}}
+        Path(self.path + hub.RESTORE_KEPT).write_text(json.dumps({"v": 1, "kept": [
+            {"login": KEPT_Z.upper().replace("BWS://", "bws://"), "title": "OLDER", "kind": "login", "env": None,
+             "at": 5}]}))
+        code, answer = self.send(data, query="&replace=yes")
+        self.assertEqual(code, 200, answer)
+        self.assertEqual(self.kept_files(), ([KEPT_Z.upper().replace("BWS://", "bws://")], [KEPT_X, KEPT_Z]))
+        with open(self.path + hub.RESTORE_SUFFIX, "r+b") as f:     # the disk spoils the records while they wait
+            f.seek(4096)
+            f.write(b"\xff" * 2048)
+        proc, _base = self.start_real_hub()
+        proc.terminate()
+        proc.wait(timeout=20)
+        self.assertEqual(self.kept_files(), ([KEPT_X, KEPT_Z], None))
+        self.assertEqual(hub.kept_references(self.path), frozenset({KEPT_X, KEPT_Z}))
+        kept = json.loads(Path(self.path + hub.RESTORE_KEPT).read_text())["kept"]
+        self.assertEqual({e["login"]: e["at"] for e in kept}[KEPT_Z], 5)
+
+    def test_a_restore_refused_after_its_commit_keeps_the_newer_secret_and_removals_go_on_after_the_start(self):
+        """Sam's read (F1, N1): the restore commits the copy's team.json and a later step refuses it, so no records
+        get their name. The next start takes none, and the newer secret, now in no catalog, must stay kept: never
+        removed by central_removals. That start also ends the wait: the kept list is readable, and removals go on."""
+        _fleet, data = self.copy_of_a_fleet()
+        team = json.loads(git("show", "HEAD:team.json", cwd=self.kit))       # the newer secret, committed
+        team["logins"] = dict(team.get("logins") or {}, **{KEPT_X: {"title": "NEW_KEY", "kind": "api_key",
+                                                                     "env": "NEW_KEY"}})
+        hub.commit_kit_file("team.json", (json.dumps(team, indent=2) + "\n").encode(), "the owner adds NEW_KEY")
+        hub.apply_team(team)
+        before = git("rev-parse", "HEAD", cwd=self.kit)
+        os.mkdir(self.path + hub.OWNER_RESTORED + ".part")      # a step after the commit fails
+        code, answer = self.send(data, query="&replace=yes")
+        self.assertGreaterEqual(code, 400, answer)
+        self.assertNotEqual(git("rev-parse", "HEAD", cwd=self.kit), before)       # the copy's configuration landed
+        committed = json.loads(git("show", "HEAD:team.json", cwd=self.kit)).get("logins") or {}
+        self.assertNotIn(KEPT_X, committed)
+        self.assertFalse(os.path.exists(self.path + hub.RESTORE_SUFFIX))
+        self.assertEqual(self.kept_files(), (None, [KEPT_X]))
+        self.assertIsNone(hub.kept_references(self.path))           # until the next start, removals wait (N1)
+        os.rmdir(self.path + hub.OWNER_RESTORED + ".part")
+        proc, _base = self.start_real_hub()
+        proc.terminate()
+        proc.wait(timeout=20)
+        self.assertEqual(self.kept_files()[1], None)
+        self.assertIn(KEPT_X, self.kept_files()[0] or [])
+        self.assertIn(KEPT_X, hub.kept_references(self.path))      # kept, and not None: removals go on
+        hub.TEAM["logins"] = committed
+        hub.CFG["db_path"] = self.path
+        self.addCleanup(hub.CFG.pop, "db_path", None)
+        with hub.CENTRAL_LOCK:
+            inventory = hub.CENTRAL.get("inventory")
+            hub.CENTRAL["inventory"] = frozenset({KEPT_X})
+        self.addCleanup(hub.CENTRAL.__setitem__, "inventory", inventory)
+        self.assertEqual([e["login"] for e in hub.kept_shown(self.path)], [KEPT_X])    # the owner sees it kept
+
+    def test_a_kept_list_that_cannot_be_written_or_read_refuses_the_restore_before_the_records_are_named(self):
+        _fleet, data = self.copy_of_a_fleet()
+        hub.TEAM["logins"] = {KEPT_X: {"title": "NEW_KEY", "kind": "api_key", "env": "NEW_KEY"}}
+        before = git("rev-parse", "HEAD", cwd=self.kit)
+        os.mkdir(self.path + hub.RESTORE_KEPT + ".staged.part")         # the write cannot open its part file
+        code, answer = self.send(data, query="&replace=yes")
+        self.assertEqual(code, 503, answer)
+        os.rmdir(self.path + hub.RESTORE_KEPT + ".staged.part")
+        Path(self.path + hub.RESTORE_KEPT).write_text("{not json")       # a kept list that cannot be trusted
+        code, answer = self.send(data, query="&replace=yes")
+        self.assertEqual(code, 503, answer)
+        self.assertFalse(os.path.exists(self.path + hub.RESTORE_SUFFIX))
+        self.assertFalse(os.path.lexists(self.path + hub.RESTORE_KEPT + ".staged"))
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), before)
+
+    def test_a_copy_never_brings_a_kept_list_and_a_new_server_shows_none(self):
+        """Design 5.2: no copy carries a kept list, a copy that adds one is refused, and a restore onto a new server,
+        which has no catalog, keeps and lists nothing."""
+        _fleet, data = self.copy_of_a_fleet()
+        self.assertEqual([n for n in zipfile.ZipFile(io.BytesIO(data)).namelist() if "kept" in n], [])
+        self.new_machine()
+        for name in ("config/restore-kept.json", "fleet.sqlite3.restore-kept.json", "restore-kept.json"):
+            with self.subTest(name):
+                code, answer = self.send(self.carrying(data, name))
+                self.assertEqual(code, 422, answer)
+        code, answer = self.send(data)
+        self.assertEqual(code, 200, answer)
+        self.assertEqual(self.kept_files(), (None, None))
+        code, listed = self.request("/ui/vault/kept?db=test-generation")
+        self.assertEqual((code, listed.get("kept_logins")), (200, []), listed)
+
+    @staticmethod
+    def carrying(data, name):
+        """The copy with one more file `name`, named in its manifest with its true size and SHA-256."""
+        old = zipfile.ZipFile(io.BytesIO(data))
+        members = {n: old.read(n) for n in old.namelist()}
+        body = json.dumps({"v": 1, "kept": []}).encode()
+        members[name] = body
+        manifest = json.loads(members["fleet.json"])
+        manifest["files"] = dict(manifest["files"], **{name: {"bytes": len(body),
+                                                              "sha256": hashlib.sha256(body).hexdigest()}})
+        members["fleet.json"] = json.dumps(manifest).encode()
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+            for n, b in members.items():
+                zf.writestr(n, b)
+        return buffer.getvalue()
 
     def test_a_repeat_of_the_same_request_restores_once(self):
         _fleet, data = self.copy_of_a_fleet()
