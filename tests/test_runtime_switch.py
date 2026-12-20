@@ -680,7 +680,10 @@ class HelperSide(unittest.TestCase):
         with life.gate:                                         # an update is under way: the check event stays pending
             self.assertRaises(lifecycle.Updating, h.begin_outside)
         inside = []
+        h.poll_db = "db-1"              # on Linux the vault fills only T-9's own browser (Helper.signin_tab_refusal)
         with patch("fleet.do_signin", side_effect=lambda *a: inside.append(h.outside) or "signed in"), \
+                patch("fleet.browser_pages_read", return_value=("db-1", "T-9", "chrome-1", "1:2")), \
+                patch("fleet.screen_key_mark", return_value="1:2"), \
                 patch("fleet.http", return_value=(200, {})), patch.object(h, "say"):
             h.login_job("signin", "T-9", {"login": "bws://login", "job": 3})
         self.assertEqual((inside, h.outside), ([1], 0))

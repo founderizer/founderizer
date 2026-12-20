@@ -408,7 +408,8 @@ AGENT_KV = ("account_refused:",     # account_refused, 23 November 2026
             "first_agent:",         # P5 piece J: the fleet's first agent (FIRST_AGENT)
             "helper_prints:", "helper_prints_said:",    # the fingerprint route's hour and its log marks (Vault)
             "door_agent:",          # which agent an entry of the door's file is (DOOR_AGENT)
-            "page_chat_read:")      # artifacts stage 1 (H8): newest owner-chat read rows/hands for 5.3 free-words gate
+            "page_chat_read:",      # artifacts stage 1 (H8): newest owner-chat read rows/hands for 5.3 free-words gate
+            "claude_env:")          # prompt-injection item 2: newest ~/.claude.json env fault names (helper_claude_env)
 # The same, with more after the name: `<prefix><agent>:<window, task or item>`.
 AGENT_KV_SCOPED = ("listed:", "untaken:", "chased:",
                    "packs:")        # R20: the capability packs that a session turned on (session_packs)

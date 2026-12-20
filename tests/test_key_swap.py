@@ -13,6 +13,7 @@ first server (the units under systemd)."""
 import base64
 import contextlib
 import errno
+import faulthandler
 import hashlib
 import http.client
 import http.server
@@ -26,6 +27,7 @@ import shlex
 import shutil
 import stat
 import socket
+import select
 import ssl
 import subprocess
 import sys
@@ -53,10 +55,18 @@ HOST, OTHER_HOST = "api.example.com", "files.example.com"
 KEY = "sk-example-only-key-0123456789abcdef"                # made up: the "real" key of these tests
 PLACE = "vaultswap_" + "a1" * 20
 OPENSSL = shutil.which("openssl") or "/usr/bin/openssl"
+POLL = select.poll          # the real one: a test patches select.poll (vault.select is this module) to make it fail
 
 
 def setUpModule():
     scratch_home()      # no test of this file reads or writes the real home folder (leftovers.scratch_home)
+    # A module that still runs after 540 s writes the stack of each thread to stderr, before CI ends it at 600 s
+    # with no name of a test (.github/ci_py_shard.py): the trace names the wait.
+    faulthandler.dump_traceback_later(540)
+
+
+def tearDownModule():
+    faulthandler.cancel_dump_traceback_later()
 
 
 def load_tests(loader, _tests, _pattern):
@@ -917,7 +927,7 @@ class Proxy(unittest.TestCase):
             seen.append((type(site_side), type(client_side)))
             raise RuntimeError("a fault of the reader")
         with patch.object(vault, "swap_relay_down", broken), patch.object(vault, "log", lambda text: None):
-            done = threading.Thread(target=vault.swap_scrub_both,
+            done = threading.Thread(target=vault.swap_scrub_both, daemon=True,
                                     args=(client, site, b"POST", [(KEY.encode(), PLACE.encode())], b"body"))
             done.start()
             done.join(10)
@@ -968,7 +978,7 @@ class Proxy(unittest.TestCase):
         site_peer.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: %d\r\n\r\n" % len(echoed) + echoed)
         site_peer.shutdown(socket.SHUT_WR)
         done = threading.Thread(target=vault.swap_scrub_both,
-                                args=(client, site, b"GET", [(KEY.encode(), PLACE.encode())], b""))
+                                args=(client, site, b"GET", [(KEY.encode(), PLACE.encode())], b""), daemon=True)
         done.start()
         done.join(10)
         self.assertFalse(done.is_alive())
@@ -1666,7 +1676,17 @@ class Start(unittest.TestCase):
                 os.close(theirs)
             except OSError:
                 pass
-        return out, (os.read(mine, 16) if pipe is None else None)
+        return out, (self.word(mine) if pipe is None else None)
+
+    def word(self, mine, seconds=30):
+        """What the old process reads on the pipe: the candidate's word, or b"" when it closed its end with none. A
+        bounded wait: a plain os.read() waits for ever while a copy of the other end stays open anywhere, and then
+        the test, and the whole module with it, never ended (CI's 600 s limit), where this fails with its name."""
+        look = POLL()
+        look.register(mine, select.POLLIN)
+        if not look.poll(seconds * 1000):
+            self.fail(f"no word and no end on the pipe in {seconds} seconds")
+        return os.read(mine, 16)
 
     def test_a_candidate_takes_the_listener_and_says_that_it_is_the_main_process(self):
         path, notify = self.notify_socket()
@@ -2430,7 +2450,7 @@ class BrokerPart(test_vault.VaultBroker):
             return second
         with patch.object(vault, "hub", answers), \
                 patch.object(vault.Swaps, "keep", side_effect=vault.Refused("the vault could not keep its list")):
-            older = threading.Thread(target=lambda: got.update(first=self.swap(name)))
+            older = threading.Thread(target=lambda: got.update(first=self.swap(name)), daemon=True)
             older.start()
             self.assertTrue(inside.wait(10))
             clock.now += 1                                                      # the second question leaves later

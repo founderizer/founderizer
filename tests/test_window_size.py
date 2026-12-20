@@ -188,7 +188,7 @@ class Sizes(unittest.TestCase):
         self.assertEqual(self.private(system), self.rules_and(prompt + fleet.github_text(env, servers)))
         config = json.loads(self.private(words[words.index("--mcp-config") + 1]))
         self.assertEqual(sorted(config["mcpServers"]), sorted(["fleet", *servers]))
-        settings = json.loads(words[words.index("--settings") + 1])  # bounded: one rule for each server
+        settings = json.loads(Path(words[words.index("--settings") + 1]).read_text())  # bounded: one rule for each server
         self.assertEqual(settings["permissions"]["allow"][1:1 + len(SERVERS)], [f"mcp__{t}__*" for t in SERVERS])
         self.assertIn("WebFetch", settings["permissions"]["deny"])
         self.assertNotIn(fleet.WEB_TOOL, settings["permissions"]["allow"])

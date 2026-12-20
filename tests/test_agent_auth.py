@@ -746,7 +746,8 @@ class HelperSide(unittest.TestCase):
             self.assertNotIn(token, command, name)
             words = fleet.launch_words(command)
             self.assertIn(os.path.basename(words[0]), ("claude", "codex", os.path.basename(fleet.sys.executable)), name)
-            path = next(p for p in self.files().values() if str(p) in command and p.suffix == "." + kind)
+            path = next(p for p in self.files().values() if str(p) in command and p.suffix == "." + kind and
+                        (kind != "json" or f"--mcp-config {p}" in command))     # not its settings file
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, name)
             text = path.read_text()
             self.assertIn(token, text, name)
@@ -764,7 +765,8 @@ class HelperSide(unittest.TestCase):
         # bearer (test_screen_runner checks the thread's configuration): no word of the command names the token
         self.assertEqual(os.path.basename(fleet.launch_words(cases[1][1])[1]), "screen_runner.py")
         self.assertIn('"http://hub:8765/mcp/manager"', (self.home / "sessions" / next(
-            n for n in self.files() if n.startswith("manager.") and n.endswith(".json"))).read_text())
+            n for n in self.files() if n.startswith("manager.") and n.endswith(".json") and
+            f"--mcp-config {self.home / 'sessions' / n}" in cases[3][1])).read_text())     # not its settings file
         self.assertIn("--strict-mcp-config --mcp-config", cases[3][1])
         legacy = fleet.session_command("alpha", self.conf("claude"), "Go.", task="T-3", generation="g", session="s")
         # no env file: the runner first, and the start's env words before Claude Code (claude_runner.py)

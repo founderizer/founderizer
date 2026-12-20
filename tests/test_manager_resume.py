@@ -35,6 +35,13 @@ PROMPT_FILE = re.compile(r"manager\.manager\.[0-9a-f]{16}\.md")
 THREAD = "0d1e2f3a-4b5c-4d6e-8f70-8192a3b4c5d6"
 
 
+def settled(command):
+    """`command` with the text of each settings file in place of its name: each start writes its settings into a new
+    mode-600 file (fleet.settings_file), so two starts with the same settings name two files."""
+    return re.sub(r"(--settings )(\S+)", lambda m: m.group(1) + shlex.quote(Path(shlex.split(m.group(2))[0]).read_text()),
+                  command)
+
+
 def first_prompt(words):
     """The first prompt that a start gives its program: the text of its runner's prompt file, or None with none."""
     return Path(words[words.index("--prompt-file") + 1]).read_text() if "--prompt-file" in words else None
@@ -75,7 +82,7 @@ class ManagerResume(unittest.TestCase):
 
     def words(self, conf=MANAGER, generation="g1"):
         command, session, record, note = fleet.manager_start("manager", conf, generation, TOKEN)
-        return shlex.split(command), session, record, note
+        return shlex.split(settled(command)), session, record, note
 
     def test_a_first_start_is_a_new_conversation_with_the_first_prompt_and_its_record(self):
         words, session, record, note = self.words()
@@ -293,14 +300,14 @@ for line in sys.stdin:
         (name, command, kw), (cli_name, cli_command, _) = seen["helper"], seen["cli"]
         new, cli_new = kw["session"], option["@fleet_session"]       # set with the window's start
         self.assertEqual((name, cli_name, list(option)), ("manager", "manager", ["@fleet_session"]))
-        self.assertEqual(PROMPT_FILE.sub("FILE", command.replace(new, "ID")),           # but for the new id and the
-                         PROMPT_FILE.sub("FILE", cli_command.replace(cli_new, "ID")))   # new file of its first prompt
+        self.assertEqual(PROMPT_FILE.sub("FILE", settled(command).replace(new, "ID")),  # but for the new id and the
+                         PROMPT_FILE.sub("FILE", settled(cli_command).replace(cli_new, "ID")))  # new prompt file
         self.assertEqual(json.loads(first)["session"], new)
         self.assertEqual(json.loads(self.record.read_bytes())["session"], cli_new)
         self.assertEqual(said, "manager: session started")
         self.conversation(cli_new)
         seen, first, option, said, printed = run(resume=True)
-        self.assertEqual(seen["helper"][1], seen["cli"][1])             # the same command
+        self.assertEqual(settled(seen["helper"][1]), settled(seen["cli"][1]))   # the same command, settings too
         self.assertIn(f"--resume {cli_new} ", seen["cli"][1])
         self.assertEqual((seen["helper"][2]["session"], option["@fleet_session"]), (cli_new, cli_new))
         self.assertEqual(json.loads(first)["session"], cli_new)

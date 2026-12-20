@@ -110,8 +110,14 @@ class Handover(VaultBroker):
                     break
                 time.sleep(0.05)
             self.assertEqual(len(jobs), 1, events)
-            # until the tool's answer: on Linux a sign-in job runs in a thread of its own (Helper.signin_job)
-            with patch.object(fleet, "vault_socket", return_value=self.sockets[agent]):
+            # until the tool's answer: on Linux a sign-in job runs in a thread of its own (Helper.signin_job), and
+            # the vault fills only the asking task's own browser (Helper.signin_tab_refusal): this machine's Chrome
+            # holds that task's pages
+            helper.poll_db = "db-e2e"
+            pages = ("db-e2e", jobs[0]["task"], "chrome-e2e", "1:2")
+            with patch.object(fleet, "vault_socket", return_value=self.sockets[agent]), \
+                    patch.object(fleet, "browser_pages_read", return_value=pages), \
+                    patch.object(fleet, "screen_key_mark", return_value="1:2"):
                 helper.handle(jobs[0])
                 return answer.result(30)
 

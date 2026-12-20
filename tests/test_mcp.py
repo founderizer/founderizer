@@ -1489,7 +1489,7 @@ class HelperSide(unittest.TestCase):
         servers = json.loads(Path(words[words.index("--mcp-config") + 1]).read_text())["mcpServers"]
         self.assertEqual(servers["crm"]["args"][-5:], ["mcp-http", "--url-env", "FLEET_TOOL_PROXY_URL", "--bearer-env", TOKEN])
         self.assertEqual(servers["crm"]["env"], {"FLEET_TOOL_PROXY_URL": CRM["url"], TOKEN: "${%s}" % TOKEN})
-        self.assertEqual(json.loads(words[words.index("--settings") + 1])["permissions"]["allow"],
+        self.assertEqual(json.loads(Path(words[words.index("--settings") + 1]).read_text())["permissions"]["allow"],
                          ["mcp__fleet__*", "mcp__crm__*"])      # no Workflow (AUTONOMY.md decision 50)
         prompt = start_text(words)                  # from the file of its appended system prompt
         self.assertIn("Your MCP servers besides Fleet's: crm (Acme CRM). Their tools are mcp__<server>__*.", prompt)

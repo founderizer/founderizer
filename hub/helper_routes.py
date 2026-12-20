@@ -6,6 +6,13 @@ import base64, contextlib, diagnostics, functools, hashlib, hmac, json, lifecycl
 import subprocess, threading, time, unicodedata, uuid
 
 
+# helper_claude_env: the windows of a Claude start, the form of a variable's name, and the most names of one report
+# (fleet.CLAUDE_ENV_NAME and fleet.CLAUDE_ENV_REPORT_MOST, which test_shell_box holds to these)
+CLAUDE_ENV_WINDOW = re.compile(r"T-[1-9][0-9]{0,17}|C-[1-9][0-9]{0,11}|manager|owner-chat|conversation")
+CLAUDE_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,199}")
+CLAUDE_ENV_NAMES = 64
+
+
 class HelperRoutes:
     """The routes of the helpers, hooks, the bridge, the servers and the code: methods of Handler,
     which takes them as its third base. Each one runs as a method of Handler (self is its request)."""
@@ -1232,6 +1239,12 @@ class HelperRoutes:
         the line that it reports (manager_flag_update). "untaken" with error, {"code", "message"}: the error of its
         provider at which the session's newest turn ended, which the owner's warning then names (untaken_error).
 
+        "claude_env" (the owner's hardening spec of 7 December 2026, item 2, fleet.report_claude_env): the names of
+        the env map of the machine user's ~/.claude.json, which the start of the window `task` gives as empty or with
+        the session's own value (names, at most CLAUDE_ENV_NAMES, and how many more), or refused: the helper's words
+        of a start that the file refused. Names only, never a value: the hub's log says them, and the newest of each
+        agent stays (claude_env:<agent>).
+
         "undelivered" is the word of a helper of release 2026.11.399 only, for an owner chat whose line it could
         not type at ten polls in a row. The hub takes it and keeps nothing of it: the hub itself says when an owner's
         chat message is late, by its own clock (chat_late_sweep), and a helper of this version sends no such word."""
@@ -1242,9 +1255,11 @@ class HelperRoutes:
         body = self.form() if self.body() else {}
         kind, seen, still = body.get("kind"), body.get("attempt"), body.get("still")
         if kind not in (None, "shown", "gone", "untaken", "start_failed", "frozen", "moving", "limit", "closed",
-                        "undelivered", "conversation_failed"):
+                        "undelivered", "conversation_failed", "claude_env"):
             return self.json(400, {"error": "kind is shown, gone, untaken, start_failed, frozen, moving, limit, "
-                                            "closed, undelivered or conversation_failed"})
+                                            "closed, undelivered, conversation_failed or claude_env"})
+        if kind == "claude_env":
+            return self.helper_claude_env(agent, task, body)
         if seen is not None and (isinstance(seen, bool) or not isinstance(seen, int) or seen < 1) or \
                 still is not None and not isinstance(still, bool):
             return self.json(400, {"error": "attempt is a whole number of 1 or more, and still is true or false"})
@@ -1493,6 +1508,26 @@ class HelperRoutes:
             if why:
                 screen_told(t, agent, why)
         self.json(200, {})
+
+    def helper_claude_env(self, agent, window, body):
+        """helper_dialog's kind "claude_env": a fault of the machine user's ~/.claude.json at a start of `window`."""
+        names, more, refused = body.get("names"), body.get("more", 0), body.get("refused")
+        if not CLAUDE_ENV_WINDOW.fullmatch(str(window)) or not isinstance(names, list) or \
+                len(names) > CLAUDE_ENV_NAMES or \
+                not all(isinstance(n, str) and CLAUDE_ENV_NAME.fullmatch(n) for n in names) or \
+                isinstance(more, bool) or not isinstance(more, int) or more < 0 or \
+                refused is not None and not isinstance(refused, str) or not (names or refused):
+            return self.json(400, {"error": "claude_env names its window, and names (variable names, at most "
+                                            f"{CLAUDE_ENV_NAMES}) with how many more, or refused"})
+        why = text_field(refused, 200, False) if refused else None
+        with area("quiet"):
+            kv_set(f"claude_env:{agent}", json.dumps({"window": window, "names": names, "more": more,
+                                                      "refused": why, "at": now()}))
+        log("hub", f"{agent}'s helper: at the start of {window}, " + (
+            f"~/.claude.json refused it: {why}" if why else
+            f"the env map of ~/.claude.json names {', '.join(names)}" + (f" and {more} more" if more else "") +
+            ": the start's settings give each, never the map's value"))
+        return self.json(200, {})
 
     def helper_key(self, agent):
         """Enrollment (owner API 1.12): the helper of an agent alone on its address registers the SHA-256 of the key

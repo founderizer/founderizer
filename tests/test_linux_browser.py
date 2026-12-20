@@ -838,7 +838,7 @@ class BrowserStart(unittest.TestCase):
         self.assertEqual(server["env"], checked["env"])
         wrapped = {k: server[k] for k in ("command", "args", "env")}
         self.assertNotIn("--chrome", claude)
-        allow = json.loads(claude[claude.index("--settings") + 1])["permissions"]["allow"]
+        allow = json.loads(Path(claude[claude.index("--settings") + 1]).read_text())["permissions"]["allow"]
         self.assertEqual(sorted(a for a in allow if "browser" in a or "chrome" in a),
                          sorted(f"mcp__{fleet.BROWSER_SERVER}__{name}" for name in fleet.browser_tools()))
         envfile = re.match(r"\. (\S+) && rm -f ", codex).group(1)

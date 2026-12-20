@@ -723,7 +723,7 @@ class HelperSide(unittest.TestCase):
         self.assertEqual(servers["fleet"]["headers"], {"Authorization": "Bearer " + "s" * 43})
         self.assertEqual(servers["github"]["args"][-4:], ["mcp-stdio", "--", PROGRAM, "stdio"])
         self.assertEqual(servers["github"]["env"], {"GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_PERSONAL_ACCESS_TOKEN}"})
-        settings = json.loads(words[words.index("--settings") + 1])
+        settings = json.loads(Path(words[words.index("--settings") + 1]).read_text())
         # and no Workflow: a task session has none (AUTONOMY.md decision 50)
         self.assertEqual(settings["permissions"]["allow"], ["mcp__fleet__*", "mcp__github__*"])
         prompt = start_text(words)

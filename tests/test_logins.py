@@ -4,6 +4,7 @@ Dummy data; no network, no account and no real token."""
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,6 +14,11 @@ import unittest
 from unittest.mock import patch
 
 import fleet
+from leftovers import scratch_home
+
+
+def setUpModule():
+    scratch_home()
 
 
 SECRET_ID = "11111111-1111-4111-8111-111111111111"
@@ -131,10 +137,87 @@ class HelperLogins(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][0], "age")
 
 
+class SigninTabOwner(unittest.TestCase):
+    """Helper-side check on Linux: the helper lets sign_in proceed only while the agent's own Chrome holds the asking
+    task's pages from the current browser unit start (Helper.signin_tab_refusal), and never for another task."""
+
+    def job(self, pages, task="T-5", platform="linux", db="db-1", mark="1:2"):
+        helper = fleet.Helper.__new__(fleet.Helper)
+        helper.agent, helper.jobs_held, helper.report_waits, helper.poll_db = "studio", {}, {}, db
+        posted = []
+        with patch.object(fleet.sys, "platform", platform), patch.object(fleet, "vault_mode", return_value="broker"), \
+                patch.object(fleet, "browser_pages_read", return_value=pages), \
+                patch.object(fleet, "screen_key_mark", return_value=mark), \
+                patch.object(fleet, "do_signin", return_value="Signed in on https://example.com") as signin, \
+                patch.object(fleet, "http", side_effect=lambda *a, **k: posted.append(a) or (200, {})), \
+                patch.object(helper, "begin_outside", create=True), patch.object(helper, "end_outside", create=True), \
+                patch.object(helper, "say", create=True):
+            helper.login_job("signin", task, {"job": 7, "login": REF})
+        return signin, posted
+
+    def test_fills_the_asking_tasks_own_browser(self):
+        signin, posted = self.job(("db-1", "T-5", "chrome-1", "1:2"))
+        signin.assert_called_once_with(REF, "studio", "T-5", 7)
+        self.assertEqual(posted, [("POST", "/helper/job/studio/7",
+                                   {"ok": True, "text": "Signed in on https://example.com"})])
+
+    def test_refuses_the_browser_of_another_task_or_of_nobody(self):
+        for pages, db, mark in (
+            (("db-1", "T-6", "chrome-1", "1:2"), "db-1", "1:2"),        # another task's pages
+            (("db-0", "T-5", "chrome-1", "1:2"), "db-1", "1:2"),        # the same number, another hub database
+            (("db-1", "T-5", "chrome-1", "1:2"), "db-1", "9:9"),        # stale browser unit start
+            (("db-1", "T-5", "chrome-1", "1:2"), "db-1", None),         # no screen key mark
+            (("db-1", "T-5", "chrome-1", "1:2"), None, "1:2"),          # no poll yet: no database to compare
+            (None, "db-1", "1:2"), ((), "db-1", "1:2"),                 # no Chrome, or a name of nobody
+        ):
+            with self.subTest(pages=pages, db=db, mark=mark):
+                signin, posted = self.job(pages, db=db, mark=mark)
+                signin.assert_not_called()
+                self.assertEqual(posted, [("POST", "/helper/job/studio/7",
+                                           {"ok": False, "text": fleet.SIGNIN_NOT_MINE})])
+
+    def test_a_mac_vault_picks_its_own_tab(self):
+        """On a Mac the vault fills the owner's Chrome: the agent's Linux browser record says nothing there."""
+        signin, _ = self.job(None, platform="darwin")
+        signin.assert_called_once()
+
+    def test_without_broker_mode_sign_in_refuses_no_credentials(self):
+        """Sam review (#207): when vault_mode is 'none', login_job does not run the browser helper check and fails with
+        NO_CREDENTIALS."""
+        for mode in ("none",):
+            with self.subTest(vault_mode=mode):
+                helper = fleet.Helper.__new__(fleet.Helper)
+                helper.agent, helper.jobs_held, helper.report_waits, helper.poll_db = "studio", {}, {}, "db-1"
+                posted = []
+                with patch.object(fleet.sys, "platform", "linux"), patch.object(fleet, "vault_mode", return_value=mode), \
+                        patch.object(fleet, "browser_pages_read", return_value=None), \
+                        patch.object(fleet, "http", side_effect=lambda *a, **k: posted.append(a) or (200, {})), \
+                        patch.object(helper, "begin_outside", create=True), patch.object(helper, "end_outside", create=True), \
+                        patch.object(helper, "say", create=True):
+                    helper.login_job("signin", "T-5", {"job": 7, "login": REF})
+                self.assertEqual(posted, [("POST", "/helper/job/studio/7",
+                                           {"ok": False, "text": fleet.NO_CREDENTIALS})])
+
+    def test_a_handover_needs_no_browser(self):
+        helper = fleet.Helper.__new__(fleet.Helper)
+        helper.agent, helper.jobs_held, helper.report_waits, helper.poll_db = "studio", {}, {}, "db-1"
+        with patch.object(fleet.sys, "platform", "linux"), patch.object(fleet, "vault_mode", return_value="broker"), \
+                patch.object(fleet, "browser_pages_read", return_value=None), \
+                patch.object(fleet, "do_handover", return_value="sealed:9 is the name") as handover, \
+                patch.object(fleet, "http", return_value=(200, {})), \
+                patch.object(helper, "begin_outside", create=True), patch.object(helper, "end_outside", create=True), \
+                patch.object(helper, "say", create=True):
+            helper.login_job("handover", "T-5", {"job": 7, "login": REF, "to": "vps"})
+        handover.assert_called_once()
+
+
 class SignupFill(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("node"), "needs Node to run the fill script")
     def fill(self, *fields):
         """Each field gives its type and optionally its autocomplete, initial value and form number."""
+        if not shutil.which("node"):
+            if os.environ.get("CI"):
+                self.fail("needs Node to run the fill script in CI")
+            self.skipTest("needs Node to run the fill script")
         js = fleet.FILL_JS % (json.dumps("user@example.com"), json.dumps("example-password"))
         script = """
             const submissions = [];
@@ -196,6 +279,17 @@ class SignupFill(unittest.TestCase):
         self.assertEqual(self.fill(["email"], ["password"], ["password", "new-password", "", 1]),
                          [["user@example.com", "example-password", ""], [0], "filled",
                           [["input", "change"], ["input", "change"], []]])
+
+    def test_signup_with_a_name_field_before_the_password_fills_only_the_new_password(self):
+        """A sign-up form whose empty name field comes first, then the email, then the new password and its
+        confirmation: the name is not taken for the user field, the email is the person's to type, both new password
+        fields get the password, and the form is not submitted."""
+        for name in (["text", "name"], ["", "name"], ["text", "given-name"]):
+            with self.subTest(name=name):
+                self.assertEqual(self.fill(name, ["email", "email"], ["password", "new-password"],
+                                           ["password", "new-password"]),
+                                 [["", "", "example-password", "example-password"], [], "filled-password-only",
+                                  [[], [], ["input", "change"], ["input", "change"]]])
 
     def test_no_password_leaves_the_form_alone(self):
         self.assertEqual(self.fill(["text", "name", "Pat"]), [["Pat"], [], "no-form", [[]]])

@@ -810,16 +810,23 @@ class OwnerAPI(unittest.TestCase):
                             "guard": guard}
 
     def tearDown(self):
-        self.server.shutdown()
+        # Bound shutdown() and join() so a stuck serve_forever loop fails fast with diagnostics instead of hanging CI.
+        stop = threading.Thread(target=self.server.shutdown, daemon=True)
+        stop.start()
+        stop.join(15)
         # A request that outlived its client's timeout ends before the cleanups: without the test's team_path, its next
         # git steps would run in this checkout (hub.kit_dir). The request threads are daemons, and server_close does
         # not wait for them.
         with self.server.idle:
             self.server.idle.wait_for(lambda: not self.server.busy, 60)
         self.server.server_close()
-        self.thread.join()
+        self.thread.join(15)
+        stuck = (stop.is_alive(), self.thread.is_alive(), self.server.busy)
         hub.DB.close()
         self.tmp.cleanup()
+        if any(stuck):
+            self.fail(f"test server teardown timed out: shutdown_alive={stuck[0]} "
+                      f"server_alive={stuck[1]} busy={stuck[2]}")
 
     def request(self, path="/ui/state", body=None, headers=None, source=None):
         headers = dict(headers or {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-swift/1/test"})

@@ -1057,7 +1057,10 @@ class HelperJobs(unittest.TestCase):
         def http(method, path, body=None, timeout=40):
             return answers["ack" if "/helper/ack/" in path else "job"].pop(0), {}
         event = {"id": 5, "kind": "signin", "task": "T-3", "text": "", "extra": {"job": 9, "login": LOGIN_A}}
+        helper.poll_db = "db-1"         # on Linux the vault fills only T-3's own browser (Helper.signin_tab_refusal)
         with patch.object(fleet, "http", http), patch.object(helper, "say"), \
+                patch.object(fleet, "browser_pages_read", return_value=("db-1", "T-3", "chrome-1", "1:2")), \
+                patch.object(fleet, "screen_key_mark", return_value="1:2"), \
                 patch.object(fleet, "do_signin", lambda *args: ran.append(args) or "Signed in."):
             with self.assertRaises(fleet.Refused):
                 helper.handle(event)            # the hub did not take the ack: the job does not run

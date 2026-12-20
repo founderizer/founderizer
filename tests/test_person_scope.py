@@ -4,6 +4,7 @@ with the hub as its door for repositories. An in-process hub with a temporary da
 (test_people's fixture, through test_contacts_v2's Base), and test_thread_door's in-memory GitHub as the door's far
 side: no bridge, no platform, no model, no network and no live hub."""
 import json
+import shlex
 import unittest
 import uuid
 from unittest.mock import patch
@@ -20,6 +21,13 @@ REPO, OTHER = "acme/crm", "acme/web"        # OTHER is test_thread_door's reposi
 ORIGINAL_THREAD_REQUEST = hub.thread_request      # the real one, which the Door class patches for most of its tests
 KEY = "bws://11111111-2222-4333-8444-555555555555"         # an API key that the agent reads
 LOGIN = "bws://66666666-7777-4888-9999-000000000000"       # a login that the agent's vault uses for it
+
+
+def settings_text(command):
+    """The text of the settings file that a Claude start's command names (fleet.settings_file)."""
+    words = shlex.split(command.split(" && exec ", 1)[-1])
+    with open(words[words.index("--settings") + 1], encoding="utf-8") as f:
+        return f.read()
 
 
 def setUpModule():
@@ -674,15 +682,16 @@ class Narrowed(Base):
                                              "token", "the rules", mode="narrowed")
         self.assertIn("--tools ''", command)
         self.assertIn("--strict-mcp-config", command)
+        settings = settings_text(command)                       # its mode-600 file (fleet.settings_file)
         for name in fleet.NARROWED_TOOLS:
-            self.assertIn(f"mcp__fleet__{name}", command)
-        self.assertNotIn("mcp__fleet__ask_team", command)
+            self.assertIn(f"mcp__fleet__{name}", settings)
+        self.assertNotIn("mcp__fleet__ask_team", settings)
         for leak in ("GH_TOKEN", "FLEET_GIT_TOKENS", "FLEET_REPOS"):
-            self.assertNotIn(leak, command)
+            self.assertNotIn(leak, command + settings)
         closed = fleet.conversation_command("studio", hub.TEAM["agents"]["studio"], "test-generation", 7,
                                             "http://127.0.0.1:8765/mcp/studio/test-generation/conversation/7",
                                             "token", "the rules")
-        self.assertNotIn("mcp__fleet__repo_change", closed)
+        self.assertNotIn("mcp__fleet__repo_change", closed + settings_text(closed))
 
     def test_its_tasks_carry_the_person_and_have_the_allowlist_only(self):
         cid = self.says(PAT, "Please fix the form of the CRM")["conversation"]
