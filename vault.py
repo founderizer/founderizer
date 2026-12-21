@@ -565,6 +565,9 @@ def hub(conf, method, path, body=None):
         if e.code == 403 and isinstance(data, dict) and data.get("auth") in ("os_user", "os_user_shared"):
             raise Refused("the hub gives this agent's vault nothing now: its key came from another user account, or "
                           "it shares its user account with another agent") from None
+        if e.code == 403 and isinstance(data, dict) and data.get("auth") == "cloud_key_required":
+            raise Refused("this Founderizer Cloud hub takes no call for this agent without its key, which its server's "
+                          "own service makes at the install") from None
         if e.code == 403 and isinstance(data, dict) and data.get("auth"):      # one fixed text, as the Mac vault helper
             raise Refused("the hub did not accept this agent's key") from None
         return e.code, data

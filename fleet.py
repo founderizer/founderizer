@@ -320,8 +320,9 @@ def http(method, path, data=None, timeout=40):
         code, answer = http_once(method, path, data, timeout, key)
         # Owner API 1.12: the hub registers a new key a moment before the helper puts its key file in place. A request
         # that left without a key in that moment is refused once (key_required) and goes again, now with the key.
-        if not (code == 403 and isinstance(answer, dict) and answer.get("auth") == "key_required" and not key
-                and AGENT and load_agent_key(AGENT)):
+        # A cloud hub's port says cloud_key_required to each call without a key: the install's key file can come too.
+        if not (code == 403 and isinstance(answer, dict) and answer.get("auth") in ("key_required", "cloud_key_required")
+                and not key and AGENT and load_agent_key(AGENT)):
             return code, answer
     return code, answer
 
@@ -9181,10 +9182,10 @@ def cmd_key(args):
 def enroll_key(agent):
     """Owner API 1.12: the first time, make this agent's key and register its SHA-256 with the hub. The hub takes it
     only while the agent is alone on its address and its machine has no server service that registers its agents'
-    keys; on a shared machine the owner registers the key. The key file appears only after the hub has the key, so no
-    request carries a key that the hub does not know. True when the agent has its key; None when the hub takes no key
-    from this helper, because the server service of this machine registers it (at the install) or the owner does;
-    False otherwise."""
+    keys, and never on a Founderizer Cloud hub (cloud_key_required); on a shared machine the owner registers the key.
+    The key file appears only after the hub has the key, so no request carries a key that the hub does not know. True
+    when the agent has its key; None when the hub takes no key from this helper, because the server service of this
+    machine registers it (at the install) or the owner does; False otherwise."""
     if load_agent_key(agent):
         return True
     os.makedirs(HOME, mode=0o700, exist_ok=True)
@@ -9200,10 +9201,13 @@ def enroll_key(agent):
         key = secrets.token_urlsafe(32)
         write_private(pending, key + "\n")
     code, data = http("POST", f"/helper/key/{agent}", {"sha256": hashlib.sha256(key.encode()).hexdigest()}, timeout=15)
-    if code == 409 and data.get("by") == "server":
+    cloud = code == 403 and isinstance(data, dict) and data.get("auth") == "cloud_key_required"
+    if cloud or code == 409 and data.get("by") == "server":
         with contextlib.suppress(FileNotFoundError):
             os.remove(pending)          # never registered: the key file comes from the server service or the owner
-        print(f"agent key not registered: {str(data.get('error') or '')[:160]}", flush=True)
+        print("agent key not registered: this Founderizer Cloud hub takes an agent's first key only from its server's "
+              "own service, at the install; this helper waits for its key file" if cloud else
+              f"agent key not registered: {str(data.get('error') or '')[:160]}", flush=True)
         return None
     if code != 200:
         print(f"agent key not registered ({code}): {str(data.get('error') or '')[:160]}", flush=True)

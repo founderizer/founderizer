@@ -4,6 +4,7 @@ stand-in process tables. No real host, credential, session or AI call."""
 import ast
 import hashlib
 import inspect
+import io
 import json
 import os
 import pwd
@@ -675,6 +676,20 @@ class Routes(OwnerAPI):
         self.assertEqual(hub.agent_key("solo")["sha256"], digest)
         self.assertIsNone(hub.agent_key("alpha"))
 
+    def test_a_cloud_hub_takes_no_first_key_by_address_alone(self):
+        """On a Founderizer Cloud hub's port no address alone is an agent (Cloud A1a): a first key comes from the
+        install job of the agent's server service (hub.install_key) and never from the agent's address, also before
+        that server's first reading names install_key (the coverage review of T-13199). The bug: 200 and the key."""
+        digest = sha(KEYS["solo"])
+        with patch.dict(hub.CFG, cloud_mode=True):
+            code, data = self.call("/helper/key/solo", {"sha256": digest}, source=SOLO)
+            self.assertEqual((code, data.get("auth")), (403, "cloud_key_required"), data)
+            self.assertIn("Founderizer Cloud hub", data["error"])
+            self.assertIsNone(hub.agent_key("solo"))
+            self.assertIn(f"REFUSED a call for solo from {SOLO}: cloud_key_required",
+                          [r["what"] for r in hub.q("SELECT what FROM log WHERE agent='hub'")])
+        self.assertEqual(self.call("/helper/key/solo", {"sha256": digest}, source=SOLO)[0], 200)   # not cloud: as before
+
     def test_a_server_whose_service_registers_keys_takes_none_from_its_address(self):
         """The service of a server that joined with a code makes each agent's key in that agent's own home at its
         install and registers it (hub.install_key). The address of such a server names nobody for a key: any user of
@@ -1319,6 +1334,46 @@ class HelperSide(unittest.TestCase):
             self.assertFalse(h.enroll())
             self.assertEqual(enroll_key.call_count, 2)
         self.assertEqual((killed, running, h.chat_started), ([], ["owner-chat", "C-4"], ("g", 2)))
+
+    def test_on_a_cloud_hub_the_helper_waits_for_the_key_of_its_install_and_says_why(self):
+        """A cloud hub refuses a first key from a helper (403, cloud_key_required): enroll_key gives None, as for a
+        server service that registers keys, removes its pending key and says why in plain words. The bug: False (a try
+        each minute), a pending key left behind, and a bare code."""
+        refused = {"error": "this is a Founderizer Cloud hub", "auth": "cloud_key_required"}
+        with patch.object(fleet, "http", return_value=(403, refused)) as http, \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertIsNone(fleet.enroll_key("alpha"))
+        http.assert_called_once()
+        self.assertEqual(list(self.home.iterdir()), [])                 # no key file, and no pending key
+        self.assertIn("this Founderizer Cloud hub takes an agent's first key only from its server's own service, at "
+                      "the install", out.getvalue())
+
+    def test_a_request_that_met_cloud_key_required_goes_once_more_with_the_install_key(self):
+        """A request that left without a key while the install's key file arrived meets cloud_key_required, and goes
+        once more, now with that key. The bug: the refusal reaches the caller, and no second try."""
+        sent = []
+
+        def once(method, path, data, timeout, key, base=None):
+            sent.append(key)
+            if key is None:
+                self.key()                              # the install's key file arrives meanwhile
+                return 403, {"auth": "cloud_key_required"}
+            return 200, {}
+        fleet.AGENT = "alpha"
+        with patch.object(fleet, "http_once", side_effect=once):
+            self.assertEqual(fleet.http("GET", "/events/alpha"), (200, {}))
+        self.assertEqual(sent, [None, KEYS["alpha"]])
+
+    def test_the_vault_broker_names_cloud_key_required_in_a_fixed_sentence(self):
+        """The vault broker names a cloud hub's cloud_key_required in a fixed sentence of its own. The bug: the
+        general "did not accept this agent's key", which sends a reader to the wrong key."""
+        refused = {"error": "this is a Founderizer Cloud hub", "auth": "cloud_key_required"}
+        error = vault.urllib.error.HTTPError("u", 403, "no", {}, io.BytesIO(json.dumps(refused).encode()))
+        with patch.object(vault.urllib.request, "Request"), patch.object(vault.NO_PROXY, "open", side_effect=error):
+            with self.assertRaises(vault.Refused) as raised:
+                vault.hub({"hub": "http://hub:8765"}, "GET", "/helper/vault/alpha")
+        self.assertEqual(str(raised.exception), "this Founderizer Cloud hub takes no call for this agent without its "
+                                                "key, which its server's own service makes at the install")
 
     def test_the_windows_whose_credential_the_hub_revoked_close_and_start_again(self):
         """The hub names in its poll answer (revoked) the standing session and the owner chat whose newest credential

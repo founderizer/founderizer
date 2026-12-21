@@ -1312,6 +1312,25 @@ class Servers(OwnerAPI):
         self.assertEqual(self.service(f"/server/mini/jobs/{job + 1}", {"state": "running", "step": "service",
                                       "detail": "x", "prompt": None, "key_sha256": sha("one")})[0], 404)
 
+    def test_a_cloud_hub_takes_a_first_key_from_the_install_and_none_from_the_agents_address(self):
+        """How a cloud worker gets its first agent key (the coverage review of T-13199): its server service, which
+        joined the cloud hub with a cloud code, makes the key in the agent's own home at the install job's key step and
+        sends its SHA-256 with that job (hub.install_key); cloud-init only runs the join. The refusal of a first key by
+        address alone (cloud_key_required) must not stop that path: it gives the key, and the helper's own try, also
+        before the server's first reading names install_key, gives none."""
+        self.joined()
+        job = self.add_agent()[1]["job"]
+        with patch.dict(hub.CFG, cloud_mode=True):
+            code, data = self.request("/helper/key/scout", {"sha256": sha("one")}, source=NEW,
+                                      headers={"Content-Type": "application/json", "X-Fleet-Client": "server-test"})
+            self.assertEqual((code, data.get("auth")), (403, "cloud_key_required"), data)
+            self.assertIsNone(hub.agent_key("scout"))
+            self.assertEqual(self.service(f"/server/mini/jobs/{job}", {"state": "running", "step": "service",
+                                                                      "detail": "Starting Scout.", "prompt": None,
+                                                                      "key_sha256": sha("one")})[0], 200)
+        self.assertEqual((hub.agent_key("scout")["sha256"],
+                          hub.q1("SELECT source FROM agent_keys WHERE agent='scout'")["source"]), (sha("one"), "server"))
+
     def test_a_job_reports_its_steps_and_the_sign_in(self):
         self.joined()
         job = self.add_agent()[1]["job"]

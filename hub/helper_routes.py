@@ -1546,9 +1546,16 @@ class HelperRoutes:
         shared machine only the owner registers keys. On a server whose own service registers its agents' keys
         (INSTALL_KEY: the install job's key step) only that service and the owner do: any user of that machine can
         call from its address, and its first key would be that user's (the access review of 10 and 11 November
-        2026). The answer then says so ("by": "server"), and the helper asks no more."""
+        2026). The answer then says so ("by": "server"), and the helper asks no more. A Founderizer Cloud hub's port
+        takes no first key by address alone at all (cloud_key_required, Cloud A1a, as allowed()): each agent there gets
+        its first key from its server's install (hub.install_key), also before that server's first reading names
+        INSTALL_KEY."""
         if agent not in agents():
             return self.json(404, {"error": "unknown agent"})
+        if cloud_mode() and not getattr(self, "cloud_socket", False):
+            return self.refuse(agent, "cloud_key_required", f"this is a Founderizer Cloud hub: {agent}'s first key "
+                                                            f"comes from its server's own service, at the install, "
+                                                            f"and never from an address alone")
         self.works_for(agent)           # no allowed() here: a key of a name that left would wait for its next agent
         want, src = address_of(agent), self.client_address[0]
         if not want or src != want:
