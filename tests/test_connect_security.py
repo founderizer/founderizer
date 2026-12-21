@@ -57,6 +57,102 @@ PARTS = {
 BIND = {}
 
 
+class CatalogInstall:
+    """BIND["catalog"]: the real fleet_mcp_proxy.Proxy in a new folder, with a stand-in hub (session "s-dev" is the agent
+    dev with read; any other session is not valid) and a stand-in server. A test-only seed signs; never a release key."""
+    SEEDS = {"release": bytes(range(32)), "other": bytes(range(1, 33))}
+
+    def __init__(self):
+        import tempfile
+        import releases
+        self.folder = tempfile.mkdtemp(prefix="catalog-gate-")
+        self.keys = [releases.public_key(self.SEEDS["release"])]
+        self.clock, self.vendor_tools, self.calls, self.said = 0, {}, [], []
+        self.restart()
+
+    def restart(self):
+        import fleet_mcp_proxy
+        at = self
+
+        class Vendor:
+            def __init__(self, entry, cancelled, hidden_module):
+                pass
+
+            def start(self):
+                import mcp_catalog
+                return {"tools": [{"name": name, "description": tool["description"], "parameters": tool["schema"],
+                                   "schema_sha256": mcp_catalog.schema_sha256(tool["schema"]), "read_only_hint": None}
+                                  for name, tool in at.vendor_tools.items()]}
+
+            def call(self, name, args):
+                at.calls.append((name, args))
+                return {"text": "ok", "error": False}
+
+            def close(self):
+                pass
+
+        def introspect(session, connection, tool=None):
+            if session != "s-dev":
+                return {"valid": False}
+            return {"valid": True, "agent": "dev", "grant": "read", "provider": "vendor", "account": "dev@vendor",
+                    "connection": connection, "tool": tool}
+
+        self.proxy = fleet_mcp_proxy.Proxy(catalog_path=str(Path(self.folder) / "catalog.json"), keys=self.keys,
+                                           state=self.folder, introspect=introspect, client_class=Vendor,
+                                           now=lambda: self.clock, notify=lambda n: self.said.append(json.dumps(n)))
+
+    @staticmethod
+    def rules(schema):
+        kinds = {"string": {"type": "string", "max_length": 200}, "boolean": {"type": "boolean"},
+                 "integer": {"type": "integer"}}
+        return {"properties": {k: kinds[v["type"]] for k, v in schema.get("properties", {}).items()},
+                "required": list(schema.get("required", []))}
+
+    def signed(self, version, expires_at, tools, key="release"):
+        import mcp_catalog
+        import signed_policy
+        payload = {"kind": mcp_catalog.KIND, "counter": version, "issued": expires_at - 86400 * 60,
+                   "expires": expires_at, "providers": [{"id": "vendor", "url": "https://mcp.vendor.example/mcp",
+                                                         "tools": [{"name": name, "description": tool["description"],
+                                                                    "schema_sha256": mcp_catalog.schema_sha256(
+                                                                        tool["schema"]),
+                                                                    "access": "read",
+                                                                    "args": self.rules(tool["schema"])}
+                                                                   for name, tool in tools.items()]}]}
+        return signed_policy.sign(self.SEEDS[key], payload)
+
+    def take(self, raw, now):
+        self.clock = now
+        return self.proxy.offer(raw)
+
+    def vendor(self, tools):
+        self.vendor_tools = dict(tools)
+
+    def ask(self, agent, now, **request):
+        self.clock = now
+        request.update(v=1, session="s-" + agent if agent else "", connection="c-1", grant="read",
+                       access_token="test-token")
+        return self.proxy.handle(request)
+
+    def listed(self, agent, now):
+        reply = self.ask(agent, now, op="list")
+        return {tool["name"]: tool["description"] for tool in reply.get("tools", [])}
+
+    def call(self, agent, name, args, now):
+        reply = self.ask(agent, now, op="call", tool=name, args=args)
+        return None if reply["ok"] else reply["refusal"]
+
+    def reached(self):
+        return len(self.calls)
+
+    def notices(self):
+        return list(self.said)
+
+
+if (Path(ROOT) / "fleet_mcp_proxy.py").exists():
+    BIND["catalog"] = CatalogInstall
+
+
 def need(case, part):
     """The part's adapter. Skips, with a printed line, while the part is not in this tree; fails when it is and
     nothing binds it."""
