@@ -286,6 +286,94 @@ class LiveChanges(ManagerSwitch):
         self.assertFalse(set(missing) & {"runtime_not_installed", "runtime_not_signed_in", "runtime_sign_in_unknown"})
         self.assertIs(hub.signed_in_now("manager", "codex"), True)
 
+    def test_a_skipped_sign_in_at_the_mac_or_none_is_not_recorded_as_signed_in(self):
+        """An install that skipped sign-in (`at_the_mac` during a Mac sitting, or `none` on a model account / a
+        runtime with no sign-in) must not be reported as signed_in True by finished_sign_in, signed_in_now or
+        /ui/state (AgentReads)."""
+        t0 = hub.now()
+        hub.TEAM["accounts"] = {"gemini": {"provider": "google", "kind": "key", "secret": "bws://k"}}
+        hub.TEAM["agents"].update({
+            "juno": {"role": "worker", "runtime": "claude", "machine": "mini", "can": [], "active": False},
+            "scout": {"role": "worker", "runtime": "claude", "machine": "box", "can": []},
+            "gem": {"role": "worker", "runtime": "opencode", "machine": "box", "can": [], "account": "gemini"},
+        })
+        hub.TEAM["agents"]["scout"]["account"] = "gemini"
+        # 1. at_the_mac: Mac sitting install ended done at step='sign_in' without running sign_in_step
+        hub.q("INSERT INTO mac_setups(server,agent,runtime,state,created,updated) VALUES('mini','juno','claude',"
+              "'waiting',?,?)", (t0 - 10, t0 - 5))
+        hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES('juno',?,?)",
+              (json.dumps({"runtime": {"name": "claude", "signed_in": False},
+                           "runtimes": {"claude": {"version": "2.1", "signed_in": False}}}), t0 - 2))
+        hub.ins("INSERT INTO server_jobs(server,kind,agent,runtime,state,step,created,updated) "
+                "VALUES('mini','install','juno','claude','done','sign_in',?,?)", (t0 - 4, t0))
+        for mac_state, mac_updated in (("waiting", t0 - 5), ("finished", t0 + 1), ("checking", t0 + 2),
+                                       ("done", t0 + 3), ("stopped", t0 + 4)):
+            hub.q("UPDATE mac_setups SET state=?, updated=? WHERE server='mini'", (mac_state, mac_updated))
+            with self.subTest(mac_state=mac_state):
+                self.assertIsNone(hub.finished_sign_in("juno", "claude"))
+                self.assertIsNone(hub.finished_sign_in("juno", "claude", installed=True))
+                self.assertIs(hub.signed_in_now("juno", "claude"), False)
+                state = {a["name"]: a["signed_in"] for a in self.request("/ui/state")[1]["agents"]}
+                self.assertIs(state["juno"], False)
+                with hub.LOCK:
+                    reads = hub.agent_reads()
+                    self.assertEqual(hub.agent_view("juno", hub.agents()["juno"], reads)["signed_in"],
+                                     hub.agent_view("juno", hub.agents()["juno"])["signed_in"])
+        # A genuine sign-in job still marks juno signed in even while mac_setups exists
+        lid = hub.ins("INSERT INTO signin_jobs(agent,runtime,state,created,updated) VALUES('juno','claude','done',?,?)",
+                      (t0 + 1, t0 + 2))
+        self.assertEqual(hub.finished_sign_in("juno", "claude"), t0 + 2)
+        self.assertIs(hub.signed_in_now("juno", "claude"), True)
+        state = {a["name"]: a["signed_in"] for a in self.request("/ui/state")[1]["agents"]}
+        self.assertIs(state["juno"], True)
+        hub.q("DELETE FROM signin_jobs WHERE id=?", (lid,))
+        # A later install created after a 'done' mac_setups row (created > mac_setups.updated) ran sign_in_step and counts
+        hub.q("UPDATE mac_setups SET state='done', updated=? WHERE server='mini'", (t0 + 3,))
+        done_jid = hub.ins("INSERT INTO server_jobs(server,kind,agent,runtime,state,step,created,updated) "
+                           "VALUES('mini','install','juno','claude','done','sign_in',?,?)", (t0 + 4, t0 + 5))
+        self.assertEqual(hub.finished_sign_in("juno", "claude"), t0 + 5)
+        self.assertEqual(hub.finished_sign_in("juno", "claude", installed=True), t0 + 5)
+        self.assertIs(hub.signed_in_now("juno", "claude"), True)
+        state = {a["name"]: a["signed_in"] for a in self.request("/ui/state")[1]["agents"]}
+        self.assertIs(state["juno"], True)
+        with hub.LOCK:
+            reads = hub.agent_reads()
+            self.assertEqual(hub.agent_view("juno", hub.agents()["juno"], reads)["signed_in"],
+                             hub.agent_view("juno", hub.agents()["juno"])["signed_in"])
+        hub.q("DELETE FROM server_jobs WHERE id=?", (done_jid,))
+        # A retry install created after mac_setups stopped (created > mac_setups.updated) ran sign_in_step and counts
+        hub.q("UPDATE mac_setups SET state='stopped', updated=? WHERE server='mini'", (t0 + 4,))
+        hub.ins("INSERT INTO server_jobs(server,kind,agent,runtime,state,step,created,updated) "
+                "VALUES('mini','install','juno','claude','done','sign_in',?,?)", (t0 + 5, t0 + 6))
+        self.assertEqual(hub.finished_sign_in("juno", "claude"), t0 + 6)
+        self.assertIs(hub.signed_in_now("juno", "claude"), True)
+        # 2. none: model-account install (even on a runtime with sign_in) and non-sign-in runtime install
+        hub.ins("INSERT INTO server_jobs(server,kind,agent,runtime,state,step,created,updated) "
+                "VALUES('box','install','scout','claude','done','sign_in',?,?)", (t0 - 4, t0))
+        hub.ins("INSERT INTO server_jobs(server,kind,agent,runtime,state,step,created,updated) "
+                "VALUES('box','install','gem','opencode','done','sign_in',?,?)", (t0 - 4, t0))
+        self.assertIsNone(hub.finished_sign_in("scout", "claude"))
+        self.assertIsNone(hub.finished_sign_in("scout", "claude", installed=True))
+        self.assertIsNone(hub.signed_in_now("scout", "claude"))
+        self.assertIsNone(hub.finished_sign_in("gem", "opencode"))
+        self.assertIsNone(hub.signed_in_now("gem", "opencode"))
+        state = {a["name"]: a["signed_in"] for a in self.request("/ui/state")[1]["agents"]}
+        self.assertIsNone(state["scout"])
+        self.assertIsNone(state["gem"])
+        # A prepare job (switching off a model account to codex) still runs sign_in_step and DOES count
+        hub.ins("INSERT INTO server_jobs(server,kind,agent,runtime,state,step,created,updated) "
+                "VALUES('box','prepare','scout','codex','done','sign_in',?,?)", (t0 + 1, t0 + 2))
+        self.assertEqual(hub.finished_sign_in("scout", "codex", installed=True), t0 + 2)
+        self.assertIs(hub.signed_in_now("scout", "codex"), True)
+        # 3. Normal install (neither at_the_mac nor none) still counts as signed in
+        vps_rt = hub.agents()["vps"]["runtime"]
+        hub.ins("INSERT INTO server_jobs(server,kind,agent,runtime,state,step,created,updated) "
+                "VALUES('box','install','vps',?,'done','sign_in',?,?)", (vps_rt, t0 - 1, t0))
+        self.assertEqual(hub.finished_sign_in("vps", vps_rt), t0)
+        self.assertIs(hub.signed_in_now("vps", vps_rt), True)
+        state = {a["name"]: a["signed_in"] for a in self.request("/ui/state")[1]["agents"]}
+        self.assertIs(state["vps"], True)
+
     def test_the_banner_follows_the_managers_own_report_without_a_tick(self):
         self.status(claude=False)
         self.assertEqual(hub.kv_get("mgr_flag_kind"), "signed_out")

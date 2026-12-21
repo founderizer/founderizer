@@ -2,7 +2,7 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds tasks: holds,
 # outcomes and usage limits.
 
-import datetime, fnmatch, json, os, re, time, wakeups
+import datetime, fnmatch, json, lifecycle, os, re, time, wakeups
 
 
 # ---------------------------------------------------------------- holds, outcomes and usage limits
@@ -715,9 +715,18 @@ class AgentReads:
         self.held, self.held_ends = limit_reads(q)
         self.limits = {agent: lim for (agent, route), lim in self.held.items() if route == "primary"}
         self.status = {r["agent"]: r for r in q("SELECT agent, data, reported FROM machine_status")}
-        self.jobs = {(r["agent"], r["runtime"]): r["t"] for r in q(
-            "SELECT agent, runtime, MAX(updated) t FROM server_jobs WHERE state='done' AND step='sign_in' AND "
-            "kind IN ('install','prepare') AND agent IS NOT NULL AND runtime IS NOT NULL GROUP BY agent, runtime")}
+        team = team_read()
+        no_signin = {n for n, a in (team.get("agents") or {}).items() if lifecycle.model_account(team, a)}
+        self.jobs = {}
+        for r in q(
+            "SELECT agent, runtime, kind, MAX(updated) t FROM server_jobs WHERE state='done' AND step='sign_in' AND "
+            "kind IN ('install','prepare') AND agent IS NOT NULL AND runtime IS NOT NULL AND NOT (kind='install' AND "
+            "EXISTS (SELECT 1 FROM mac_setups m WHERE m.server=server_jobs.server AND m.agent=server_jobs.agent AND "
+            "(m.state IN ('add','waiting') OR server_jobs.created<=m.updated))) GROUP BY agent, runtime, kind"):
+            if r["runtime"] in LOGIN_RUNTIMES and not (r["kind"] == "install" and r["agent"] in no_signin):
+                key = (r["agent"], r["runtime"])
+                if r["t"] is not None and (key not in self.jobs or r["t"] > self.jobs[key]):
+                    self.jobs[key] = r["t"]
         self.logins = {(r["agent"], r["runtime"]): r["t"] for r in q(
             "SELECT agent, runtime, MAX(updated) t FROM signin_jobs WHERE state='done' GROUP BY agent, runtime")}
         self.keys = {r["agent"] for r in q("SELECT agent FROM agent_keys")}

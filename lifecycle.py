@@ -5645,6 +5645,8 @@ def check_server(account, key, kept=None, call=model_call, clock=time.time, want
     from what was kept (kept_account); else the kept result stands."""
     address = account["address"]
     status, answer = call("GET", f"{address}/models", key=key, timeout=30)
+    if status in (401, 403):
+        return "failed", KEY_REFUSED, None
     models = server_models(answer) if status == 200 else []
     if status != 200 or not isinstance(answer, dict):
         return "failed", NO_ANSWER, None
@@ -5706,15 +5708,24 @@ def check_server(account, key, kept=None, call=model_call, clock=time.time, want
 
 
 def check_key(account, key, call=model_call):
-    """The setup check of a key account: the provider's own call answers 200 with the key. No model is called."""
+    """The setup check of a key account: the provider's own call answers 200 with the key. No model is called.
+    A network error, a 5xx, or a 429 is no answer, not a refusal of the key."""
     check = account.get("check")
     if not key:
         return "failed", NO_KEY
     if not check:
         return "failed", KEY_REFUSED
-    status, _ = call(check["method"], check["url"], key=key, body=check.get("body"), timeout=30,
-                     header=check.get("header"))
-    return ("ok", "") if status == 200 else ("failed", KEY_REFUSED)
+    try:
+        status, _ = call(check["method"], check["url"], key=key, body=check.get("body"), timeout=30,
+                         header=check.get("header"))
+    except (OSError, http.client.HTTPException):
+        return "failed", NO_ANSWER
+    if status == 200:
+        return "ok", ""
+    if status is None or status == 429 or (
+            isinstance(status, int) and not isinstance(status, bool) and 500 <= status < 600):
+        return "failed", NO_ANSWER
+    return "failed", KEY_REFUSED
 
 
 # Where a machine keeps the saved checks that its own sessions wrote, by the SHA-256 of their bytes:
@@ -7030,13 +7041,14 @@ class Lifecycle:
             # stand again after a later failure, with an older list (decision D19, the review's T5)
             forget_account(self.home, account, keep=path)
         elif state != "ok" and detail != NO_ANSWER:
-            # a server that is open, or that no model of passes, keeps no model, under any agent's name; a model that
-            # this agent names and that failed keeps no result of that model. One that only does not answer now keeps
-            # what its last check proved, for when it answers again
+            # a server that is open, whose key is refused, or that no model of passes, keeps no model, under any
+            # agent's name; a model that this agent names and that failed keeps no result of that model. One that only
+            # does not answer now keeps what its last check proved, for when it answers again
             with contextlib.suppress(OSError):
                 os.remove(account_path(self.home, self.agent))
             named = wanted if not wanted or wanted.startswith("own/") else "own/" + wanted
-            forget_account(self.home, account, model=None if detail == OPEN_SERVER or not wanted else named)
+            forget_account(self.home, account,
+                           model=None if detail in (OPEN_SERVER, KEY_REFUSED) or not wanted else named)
         return self.account_words(account, state, detail, wanted)
 
     def account_words(self, account, state, detail, model=None):

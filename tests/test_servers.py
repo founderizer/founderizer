@@ -813,6 +813,70 @@ class Servers(OwnerAPI):
         self.assertNotIn(KEY, json.dumps([dict(r) for r in hub.q("SELECT * FROM log")]))
         self.assertEqual(self.count("signin_jobs"), 0)
 
+    def test_server_jobs_answers_fresh_config_head_additively(self):
+        """GET /server/<name>/jobs carries the hub's fresh config_head beside jobs, and omits it cleanly when none."""
+        self.joined()
+        head = git("rev-parse", "HEAD", cwd=self.kit)
+        hub._revision_cache.update(at=hub.now(), value="0" * 40, folder=hub.kit_dir())
+        status, answer = self.service("/server/mini/jobs")
+        self.assertEqual((status, answer["jobs"], answer.get("config_head")), (200, [], head), answer)
+        self.add_agent()
+        new_head = git("rev-parse", "HEAD", cwd=self.kit)
+        self.assertNotEqual(new_head, head)
+        hub._revision_cache.update(at=hub.now(), value=head, folder=hub.kit_dir())
+        status, answer = self.service("/server/mini/jobs")
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(len(answer["jobs"]), 1)
+        self.assertEqual(answer.get("config_head"), new_head, answer)
+        with patch.object(hub, "config_head", return_value=None):
+            status, answer = self.service("/server/mini/jobs")
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(len(answer["jobs"]), 1)
+        self.assertNotIn("config_head", answer)
+
+    def test_server_job_done_skips_sign_in_side_effects_for_model_account_and_runs_for_ordinary_install(self):
+        """POST /server/<name>/jobs/<id> skips signed_in_beside and sign_in_resumes for a model-account or
+        at-the-Mac install, and runs them for an ordinary install (including one created after a 'done' mac_setups)."""
+        self.joined()
+        ordinary_job = self.add_agent()[1]["job"]
+        # Model-account agent on the same server (Claude + key account -> sign_in='none')
+        team = json.loads((self.kit / "team.json").read_text())
+        team["accounts"] = {"gemkey": {"provider": "google", "kind": "key", "secret": "bws://k"}}
+        team["agents"]["modelbot"] = {"role": "worker", "runtime": "claude", "machine": "mini", "can": [],
+                                      "account": "gemkey"}
+        (self.kit / "team.json").write_text(json.dumps(team))
+        hub.apply_team(team)
+        t0 = hub.now()
+        model_job = hub.ins("INSERT INTO server_jobs(server,kind,agent,runtime,state,created,updated) "
+                            "VALUES('mini','install','modelbot','claude','running',?,?)", (t0, t0))
+        with patch.object(hub, "signed_in_beside") as beside, patch.object(hub, "sign_in_resumes") as resumes:
+            status, answer = self.service(f"/server/mini/jobs/{model_job}", {"state": "done", "step": "sign_in"})
+        self.assertEqual((status, answer.get("state")), (200, "done"), answer)
+        beside.assert_not_called()
+        resumes.assert_not_called()
+        with patch.object(hub, "signed_in_beside") as beside, patch.object(hub, "sign_in_resumes") as resumes:
+            status, answer = self.service(f"/server/mini/jobs/{ordinary_job}", {"state": "done", "step": "sign_in"})
+        self.assertEqual((status, answer.get("state")), (200, "done"), answer)
+        beside.assert_called_once_with("scout")
+        resumes.assert_called_once_with("scout", "claude")
+        # Install created after a 'done' mac_setups row runs sign-in side effects; one created before does not.
+        hub.q("INSERT INTO mac_setups(server,agent,runtime,state,created,updated) VALUES('mini','scout','claude',"
+              "'done',?,?)", (t0 - 10, t0 - 5))
+        sitting_job = hub.ins("INSERT INTO server_jobs(server,kind,agent,runtime,state,created,updated) "
+                              "VALUES('mini','install','scout','claude','running',?,?)", (t0 - 6, t0 - 6))
+        after_done_job = hub.ins("INSERT INTO server_jobs(server,kind,agent,runtime,state,created,updated) "
+                                 "VALUES('mini','install','scout','claude','running',?,?)", (t0 + 1, t0 + 1))
+        with patch.object(hub, "signed_in_beside") as beside, patch.object(hub, "sign_in_resumes") as resumes:
+            status, answer = self.service(f"/server/mini/jobs/{sitting_job}", {"state": "done", "step": "sign_in"})
+        self.assertEqual((status, answer.get("state")), (200, "done"), answer)
+        beside.assert_not_called()
+        resumes.assert_not_called()
+        with patch.object(hub, "signed_in_beside") as beside, patch.object(hub, "sign_in_resumes") as resumes:
+            status, answer = self.service(f"/server/mini/jobs/{after_done_job}", {"state": "done", "step": "sign_in"})
+        self.assertEqual((status, answer.get("state")), (200, "done"), answer)
+        beside.assert_called_once_with("scout")
+        resumes.assert_called_once_with("scout", "claude")
+
     def test_a_server_starts_the_sign_in_of_its_own_agents_only(self):
         """POST /server/<name>/signin is the one way the install and the prepare step reach a sign-in, and it reaches
         the sign-in of this server's own agents and of nothing else."""

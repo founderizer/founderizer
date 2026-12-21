@@ -391,12 +391,20 @@ def sign_in_waits(t):
 def finished_sign_in(agent, runtime, installed=False, reads=None):
     """When the newest sign-in of that runtime on the agent's machine ended done, or None: a sign-in job, or an
     install or a preparation that ended done at its sign-in step, which the server service reaches only once the
-    runtime is installed and signed in (server.py sign_in_step). installed: only those, which also installed it."""
+    runtime is installed and signed in (server.py sign_in_step). An install whose sign-in was skipped (`none` on a
+    model account or a runtime with no sign-in; `at_the_mac` during a new Mac's sitting) never counts. installed: only
+    those server jobs, which also installed it."""
+    if runtime not in LOGIN_RUNTIMES:
+        return None
     if reads is not None and not installed:            # agent_reads(): every agent's, read once
         job, login = reads.jobs.get((agent, runtime)), reads.logins.get((agent, runtime))
         return max([t for t in (job, login) if t], default=None)
+    skip_install = bool(lifecycle.model_account(team_read(), agents().get(agent)))
     job = q1("SELECT MAX(updated) t FROM server_jobs WHERE agent=? AND runtime=? AND state='done' AND step='sign_in' "
-             "AND kind IN ('install','prepare')", (agent, runtime))["t"]
+             "AND kind IN ('install','prepare') AND NOT (kind='install' AND (? OR EXISTS ("
+             "SELECT 1 FROM mac_setups m WHERE m.server=server_jobs.server AND m.agent=server_jobs.agent "
+             "AND (m.state IN ('add','waiting') OR server_jobs.created<=m.updated))))",
+             (agent, runtime, 1 if skip_install else 0))["t"]
     if installed:
         return job
     login = q1("SELECT MAX(updated) t FROM signin_jobs WHERE agent=? AND runtime=? AND state='done'",

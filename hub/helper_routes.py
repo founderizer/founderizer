@@ -404,8 +404,10 @@ class HelperRoutes:
         return self.json(200, server_needs(name))
 
     def server_jobs(self, name):
-        """GET /server/<name>/jobs: the open jobs of this server, oldest first. A rename job also names the agent's
-        old name (was), and a job for an agent that keeps the OS user of an earlier name names that user."""
+        """GET /server/<name>/jobs: the open jobs of this server, oldest first, with the hub's own configuration tip
+        (config_head) so a server service follows a commit that just added a job without waiting for its next status
+        report. A rename job also names the agent's old name (was), and a job for an agent that keeps the OS user of
+        an earlier name names that user."""
         name = self.server_caller(name)
         if name is None:
             return
@@ -425,7 +427,8 @@ class HelperRoutes:
             jobs.append(dict(job, **({"was": r["was"]} if r["was"] else {}), **({"user": user} if user else {}),
                              **({"sign_in": "none"} if none else {"sign_in": "at_the_mac"} if here else {}),
                              **({"provider_label": account_label(none)} if none and account_label(none) else {})))
-        return self.json(200, {"jobs": jobs})
+        head = config_head()        # fresh hub config tip, beside the status route's own (additive for older helpers)
+        return self.json(200, {"jobs": jobs, **({CONFIG_HEAD: head} if head else {})})
 
     def server_signin(self, name):
         """POST /server/<name>/signin: this server asks the hub to sign one of its agents in (owner feature
@@ -492,14 +495,21 @@ class HelperRoutes:
                 if row["kind"] in ("install", "prepare"):
                     status_now(row["agent"])
                     if update["state"] == "done" and update["step"] == "sign_in":
-                        # An install or a preparation always ends done at this step (server.py), with a sign-in that
-                        # its service made itself (Codex), with one that a sign-in job of the hub made, or with none.
-                        # This report closed the job, so no later reading finds it open (end_signed_in_waits): each
-                        # agent beside it of the same OS user is asked here.
-                        signed_in_beside(row["agent"])
-                        # The report of the server's own service is an end of a sign-in too (Codex on a server
-                        # has no sign-in job of the hub). It does not say whether a sign-in was made (sign_in_resumes).
-                        sign_in_resumes(row["agent"], row["runtime"])
+                        skipped = row["kind"] == "install" and (
+                            row["runtime"] not in LOGIN_RUNTIMES
+                            or bool(lifecycle.model_account(team_read(), agents().get(row["agent"])))
+                            or bool(q1("SELECT 1 FROM mac_setups WHERE server=? AND agent=? AND "
+                                       "(state IN ('add','waiting') OR ?<=updated)",
+                                       (name, row["agent"], row["created"]))))
+                        if not skipped:
+                            # An install or a preparation always ends done at this step (server.py), with a sign-in that
+                            # its service made itself (Codex), with one that a sign-in job of the hub made, or with none.
+                            # This report closed the job, so no later reading finds it open (end_signed_in_waits): each
+                            # agent beside it of the same OS user is asked here.
+                            signed_in_beside(row["agent"])
+                            # The report of the server's own service is an end of a sign-in too (Codex on a server
+                            # has no sign-in job of the hub). It does not say whether a sign-in was made (sign_in_resumes).
+                            sign_in_resumes(row["agent"], row["runtime"])
                 if row["kind"] == "remove" and update["state"] == "done":
                     with transaction():
                         free_name(row["agent"])     # agent_remove: nothing of it is left on its server
