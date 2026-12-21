@@ -376,5 +376,144 @@ class McpApiTest(unittest.TestCase):
         self.assertTrue(self.refused(mcp.refresh, self.s.url + "/oauth/token", CLIENT, None, REFRESH).unknown)
 
 
+class ConnectedAppsTest(unittest.TestCase):
+    """A customer's app is a separate choice from an arbitrary custom MCP address."""
+
+    jira = "read:jira:agent-interface"
+    wiki = "read:confluence:agent-interface"
+    cloud = "d2fc6bbd-e07b-4264-90ca-36358d70c304"
+
+    def documents(self, provider):
+        if provider == "holded":
+            issuer = "https://app.holded.com"
+            resource = {"resource": "https://mcp.holded.com/mcp", "authorization_servers": [issuer]}
+            auth = {"issuer": issuer, "authorization_endpoint": issuer + "/api/v2/mcp/oauth/authorize",
+                    "token_endpoint": issuer + "/api/v2/mcp/oauth/token",
+                    "registration_endpoint": issuer + "/api/v2/mcp/oauth/register"}
+        else:
+            host = "https://auth.atlassian.com"
+            issuer = host + "/Site123"
+            resource = {"resource": "https://mcp.atlassian.com/v2/mcp", "authorization_servers": [issuer],
+                        "scopes_supported": [self.jira, "write:jira:agent-interface", "email", "offline_access",
+                                             "manage:jira:agent-interface", self.wiki, "delete:confluence:agent-interface"]}
+            auth = {"issuer": issuer, "authorization_endpoint": host + "/authorize",
+                    "token_endpoint": host + "/oauth/token", "registration_endpoint": issuer + "/dcr/register"}
+        auth.update(code_challenge_methods_supported=["S256"], grant_types_supported=["authorization_code",
+                                                                                      "refresh_token"])
+        return resource, auth
+
+    def discover(self, provider, resource, auth, **options):
+        with patch.object(mcp, "_json", side_effect=[(resource, {}), (auth, {})]) as fetch:
+            found = mcp.discover_app(provider, **options)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertTrue(all(call.args[0] == "GET" and len(call.args) == 2 for call in fetch.call_args_list))
+        return found
+
+    def test_select_one_app_even_when_atlassian_offers_all_permissions(self):
+        for provider, scope in (("jira", self.jira), ("confluence", self.wiki)):
+            found = self.discover(provider, *self.documents(provider))
+            self.assertEqual(found["scopes"], [scope])
+            self.assertEqual(found["resource"], "https://mcp.atlassian.com/v2/mcp")
+            self.assertEqual(mcp.app_url(provider), found["resource"] + "?tools=all")
+            self.assertEqual(found["grants"], ["authorization_code"])
+            with patch.object(mcp, "_json", return_value=({"client_id": CLIENT}, {})) as call:
+                mcp.register(found["registration_endpoint"], "http://127.0.0.1:44121/",
+                             scopes=found["scopes"], grants=found["grants"])
+            self.assertEqual(call.call_args.kwargs["body"]["scope"], scope)
+            consent = mcp.consent_url(found["authorization_endpoint"], CLIENT, "http://127.0.0.1:44121/",
+                                      "state", "challenge", found["scopes"], found["resource"])
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(consent).query)
+            self.assertEqual(query["scope"], [scope])
+            self.assertEqual(query["resource"], [found["resource"]])
+            self.assertEqual(query["code_challenge_method"], ["S256"])
+
+    def test_renewal_is_explicit_and_never_grants_write(self):
+        found = self.discover("jira", *self.documents("jira"), renew=True)
+        self.assertEqual(found["scopes"], [self.jira, "offline_access"])
+        self.assertEqual(found["grants"], ["authorization_code", "refresh_token"])
+        for omitted in (self.jira, "offline_access"):
+            resource, auth = self.documents("jira")
+            resource["scopes_supported"].remove(omitted)
+            with self.assertRaises(mcp.McpError):
+                self.discover("jira", resource, auth, renew=True)
+        for field in ("grant_types_supported", "code_challenge_methods_supported", "issuer"):
+            resource, auth = self.documents("confluence")
+            del auth[field]
+            with self.assertRaises(mcp.McpError):
+                self.discover("confluence", resource, auth, renew=True)
+
+    def test_holded_chooses_permissions_on_its_own_page(self):
+        for renew in (False, True):
+            found = self.discover("holded", *self.documents("holded"), renew=renew)
+            self.assertEqual(found["scopes"], [])
+            self.assertEqual(found["resource"], mcp.app_url("holded"))
+            self.assertEqual("refresh_token" in found["grants"], renew)
+        resource, auth = self.documents("holded")
+        resource["scopes_supported"] = ["admin"]
+        with self.assertRaises(mcp.McpError):
+            self.discover("holded", resource, auth)
+
+    def test_explicit_renewal_and_a_token_never_widen_the_permission(self):
+        for app in ("jira", "confluence", "holded"):
+            for bad in ("false", 1, None):
+                with patch.object(mcp, "_json") as fetch, self.assertRaises(mcp.McpError):
+                    mcp.discover_app(app, renew=bad)
+                fetch.assert_not_called()
+            got = mcp._tokens({"access_token": ACCESS, "refresh_token": REFRESH})
+            self.assertIsNone(mcp.app_tokens(app, got)["refresh_token"])
+            self.assertEqual(mcp.app_tokens(app, got, renew=True)["refresh_token"], REFRESH)
+            for extra in ("email", "write:jira:agent-interface", "read:me", "manage:confluence:agent-interface"):
+                with self.assertRaises(mcp.McpError) as raised:
+                    mcp.app_tokens(app, dict(got, scopes=[self.jira, extra]), renew=True)
+                self.assertFalse(any(value in str(raised.exception) for value in (ACCESS, REFRESH, extra)))
+        for app, scope in (("jira", self.jira), ("confluence", self.wiki)):
+            got = mcp._tokens({"access_token": ACCESS, "scope": scope, "refresh_token": REFRESH})
+            self.assertEqual(mcp.app_tokens(app, got, renew=True), got)
+            more = dict(got, scopes=[scope, "offline_access"])
+            self.assertEqual(mcp.app_tokens(app, more, renew=True), more)
+            for scopes in ([self.jira, self.wiki], ["offline_access"], [scope, "offline_access"]):
+                with self.assertRaises(mcp.McpError):
+                    mcp.app_tokens(app, dict(got, scopes=scopes))
+
+    def test_a_server_cannot_redirect_discovery_or_registration(self):
+        for name in ("crm", "https://example.com", "", None, []):
+            with patch.object(mcp, "_json") as fetch, self.assertRaises(mcp.McpError):
+                mcp.discover_app(name)
+            fetch.assert_not_called()
+        for provider in ("jira", "holded"):
+            for url in ("https://other.invalid", "https://auth.atlassian.com@other.invalid/path",
+                        "https://app.holded.com.invalid", "https://auth.atlassian.com/site/redirect",
+                        "http://127.0.0.1:53304"):
+                resource, auth = self.documents(provider)
+                resource["authorization_servers"] = [url]
+                with patch.object(mcp, "_json", return_value=(resource, {})) as fetch, self.assertRaises(mcp.McpError):
+                    mcp.discover_app(provider)
+                self.assertEqual(fetch.call_count, 1)
+            for field in ("authorization_endpoint", "registration_endpoint", "token_endpoint", "issuer"):
+                resource, auth = self.documents(provider)
+                auth[field] += "?redirect=other"
+                with self.assertRaises(mcp.McpError):
+                    self.discover(provider, resource, auth)
+            resource, auth = self.documents(provider)
+            resource["resource"] += "/other"
+            with self.assertRaises(mcp.McpError):
+                self.discover(provider, resource, auth)
+
+    def test_site_lookup_uses_only_the_chosen_atlassian_host_and_no_credentials(self):
+        for site in ("north-1", "north-1.atlassian.net", "https://North-1.atlassian.net/", "north-1.atlassian.net/"):
+            with patch.object(mcp, "_json", return_value=({"cloudId": self.cloud}, {})) as get:
+                self.assertEqual(mcp.atlassian_cloud_id(site), self.cloud)
+            get.assert_called_once_with("GET", "https://north-1.atlassian.net/_edge/tenant_info")
+        for site in ("", "https://north", "evil.example", "..", "foo.atlassian.net.example", "foo.atlassian.net:443",
+                     "foo.atlassian.net@evil.com", "abc.atlassian.net/wiki", "abc.atlassian.net?site=other",
+                     "https://127.0.0.1/", "http://north.atlassian.net", "a.b.atlassian.net", None):
+            with patch.object(mcp, "_json") as get, self.assertRaises(mcp.McpError):
+                mcp.atlassian_cloud_id(site)
+            get.assert_not_called()
+        for bad in (None, "foo", "a" * 36, "https://example.org", [self.cloud]):
+            with patch.object(mcp, "_json", return_value=({"cloudId": bad}, {})), self.assertRaises(mcp.McpError):
+                mcp.atlassian_cloud_id("north")
+
+
 if __name__ == "__main__":
     unittest.main()

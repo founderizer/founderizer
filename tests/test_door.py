@@ -6115,6 +6115,21 @@ class MadeDeletes(DoorCase):
         self.assertIn("web-2", got["why"])
         self.assertEqual(self.stubs.http_calls, [])
 
+    def test_a_minted_key_is_not_deleted_through_change_past_key_revoke_s_rule(self):
+        """Hugo's read of #152: `change b2_delete_key` was the agent's own call, and made() counts every minted key as
+        made, so another host's log key was revoked with no signed yes, past key-revoke's rule. The end of a key goes
+        through key-revoke alone."""
+        self.door.keep_minted({"applicationKeyId": "k-web2", "applicationKey": "SECRET-NEW", "keyName": "web-2-logs"},
+                              {"form": "key-mint-writer", "keyName": "web-2-logs", "namePrefix": "web-2/"})
+        for key in ("k-web2", "k-other"):
+            with self.subTest(key=key):
+                got = self.call(ONE, "backblaze:one", "change", "b2_delete_key",
+                                content=json.dumps({"applicationKeyId": key}).encode())
+                self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
+                self.assertIn("key-revoke", got["why"])
+        self.assertTrue(self.door.minted("k-web2"))
+        self.assertEqual(self.stubs.http_calls, [])
+
 
 class HostPath(DoorCase):
     """Plan N1: a file install on the whole path, with no stub of the door's ssh. The door's own ssh_call makes the

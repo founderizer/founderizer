@@ -1373,6 +1373,8 @@ class NotListed(Provider):
             ("tailscale:net", ["POST", "/tailnet/-/webhooks"], b'{"endpointUrl": "https://x"}', "refused", "secret"),
             ("tailscale:net", ["POST", "/tailnet/-/user-invites"], b"[]", "refused", "link")])
         self.assertEqual(self.decide("change", "b2_create_key", content=b"{}", target="backblaze:one").kind, "refused")
+        self.assertEqual(self.decide("change", "b2_delete_key", content=b'{"applicationKeyId": "k1"}',
+                                     target="backblaze:one").kind, "refused")
 
     def test_a_write_that_gives_a_shell_or_a_disk_s_copy_away_is_never_sent(self):
         """The same two faults in the other providers' own calls: a login on a machine, and a copy of a disk or of a
@@ -1546,7 +1548,6 @@ class NotListed(Provider):
                                   ("b2_delete_file_version", {"fileId": "f1", "fileName": "a"}, ["file:f1"]),
                                   ("b2_cancel_large_file", {"fileId": "f2"}, ["file:f2"]),
                                   ("b2_hide_file", {"bucketId": "bk1", "fileName": "a/b"}, ["name:bk1/a/b"]),
-                                  ("b2_delete_key", {"applicationKeyId": "k1"}, ["key:k1"]),
                                   ("b2_delete_other", {}, ["b2_delete_other:?"]),
                                   ("b2_update_bucket", {"bucketId": "bk1"}, [])):
             with self.subTest(call=name):

@@ -187,6 +187,8 @@ def backblaze(access, agent, account, op, args, content, lookups):
             return refused(f"{name} is a read, or its answer is a token: a read that is not listed stays refused")
         if name == "b2_create_key":
             return refused("a new key's answer is its secret: the door's key-mint makes one for a host and keeps it")
+        if name == "b2_delete_key":                # Hugo's read of #152: here a minted key counted as made, past
+            return refused("a key ends through key-revoke, whose rule says who may end which host's key")
         body = json_body(content) if content else {}
         if body is False or not isinstance(body, dict):
             return refused("the body is one JSON object of at most 64 KiB")

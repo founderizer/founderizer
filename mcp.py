@@ -378,6 +378,104 @@ def discover(url, site=None):
                 resource=address(str(resource.get("resource") or ""), host=_host(url)))
 
 
+# A connection to an app has a narrower policy than a custom server. Pick the app by its trusted id, never by
+# a name or URL supplied by an agent. The two Atlassian apps have separate consents on the same MCP server.
+ATLASSIAN_URL = "https://mcp.atlassian.com/v2/mcp?tools=all"
+APPS = {"jira": (ATLASSIAN_URL, "read:jira:agent-interface"),
+        "confluence": (ATLASSIAN_URL, "read:confluence:agent-interface"),
+        "holded": ("https://mcp.holded.com/mcp", None)}  # Holded asks the owner to choose areas on its own page.
+ATLASSIAN_SITE = re.compile(r"(https://)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(\.atlassian\.net/?)?")
+CLOUD_ID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", re.ASCII | re.I)
+
+
+def _app(provider):
+    if not isinstance(provider, str) or provider not in APPS:
+        raise McpError("Unknown connected app.")
+    return APPS[provider]
+
+
+def _app_scopes(provider, renew):
+    if not isinstance(renew, bool):
+        raise McpError("Choose whether the app can renew access.")
+    _, scope = _app(provider)
+    return ([scope] + (["offline_access"] if renew else [])) if scope else []
+
+
+def app_url(provider):
+    """The proxy's MCP address. Atlassian lists individual tools with tools=all. Its OAuth resource has no query."""
+    return _app(provider)[0]
+
+
+def discover_app(provider, *, renew=False):
+    """The endpoints and permissions for register() and consent_url(). Never copy every supported scope into a
+    sign-in. Check the issuer before a second GET, and every endpoint before a registration, code or token can go.
+    The ordinary discover() fallback to a challenge or to another site does not apply to a built-in app."""
+    scopes = _app_scopes(provider, renew)
+    resource = app_url(provider).split("?")[0]
+    parts = urllib.parse.urlsplit(resource)
+    doc, _ = _json("GET", "https://" + parts.netloc + "/.well-known/oauth-protected-resource" + parts.path)
+    servers = doc.get("authorization_servers")
+    if doc.get("resource") != resource or not isinstance(servers, list) or len(servers) != 1 or \
+            not isinstance(servers[0], str):
+        raise McpError("The app did not confirm its OAuth resource and issuer.")
+    issuer = servers[0]
+    holded = provider == "holded"
+    if holded:
+        host = "https://app.holded.com"
+        if issuer != host:
+            raise McpError("Unexpected Holded issuer.")
+        base = host + "/api/v2/mcp/oauth"
+        ends = dict(authorization_endpoint=base + "/authorize", token_endpoint=base + "/token",
+                    registration_endpoint=base + "/register")
+    else:
+        host = "https://auth.atlassian.com"
+        if not re.fullmatch(r"https://auth\.atlassian\.com/[A-Za-z0-9_-]{1,128}", issuer):
+            raise McpError("Unexpected Atlassian issuer.")
+        ends = dict(authorization_endpoint=host + "/authorize", token_endpoint=host + "/oauth/token",
+                    registration_endpoint=issuer + "/dcr/register")
+    auth, _ = _json("GET", host + "/.well-known/oauth-authorization-server" + issuer[len(host):])
+    if auth.get("issuer") != issuer or any(auth.get(k) != v for k, v in ends.items()):
+        raise McpError("The app changed its sign-in endpoints.")
+    methods = auth.get("code_challenge_methods_supported")
+    supported = auth.get("grant_types_supported")
+    grants = ["authorization_code"] + (["refresh_token"] if renew else [])
+    if not isinstance(methods, list) or "S256" not in methods or not isinstance(supported, list) or \
+            any(g not in supported for g in grants):
+        raise McpError("The app does not support this sign-in method.")
+    if holded:
+        if doc.get("scopes_supported") or auth.get("scopes_supported"):
+            raise McpError("Holded changed how you select permissions. Check the app before connecting.")
+    else:
+        offered = doc.get("scopes_supported")
+        if not isinstance(offered, list) or any(scope not in offered for scope in scopes):
+            raise McpError("Atlassian does not offer the requested permissions for this app.")
+    return dict(ends, issuer=issuer, resource=resource, scopes=scopes, grants=grants, takes_metadata=False)
+
+
+def app_tokens(provider, got, *, renew=False):
+    """Check exchange() and refresh() before storing a built-in app's credentials. An OAuth server can omit
+    unchanged scopes. It may also issue a refresh token even when only authorization_code was requested (Holded).
+    The proxy still has to enforce the tool and account grant on every call, including when scopes are omitted."""
+    expected = _app_scopes(provider, renew)
+    scopes = got["scopes"]
+    if scopes and (any(s not in expected for s in scopes) or _app(provider)[1] not in scopes):
+        raise McpError("The app returned different permissions. Connect the app again.")
+    return dict(got, refresh_token=got["refresh_token"] if renew else None)
+
+
+def atlassian_cloud_id(site):
+    """Resolve the site the owner selected without requesting a user profile or access to other sites. An
+    identifier is not proof of access. Verify it by reading the selected app with the customer's own token."""
+    match = ATLASSIAN_SITE.fullmatch(site.strip().lower()) if isinstance(site, str) and site.isascii() else None
+    if not match or (match[1] and not match[3]):
+        raise McpError("Enter your Atlassian site name or its https:// address ending in .atlassian.net.")
+    data, _ = _json("GET", "https://" + match[2] + ".atlassian.net/_edge/tenant_info")
+    cloud = data.get("cloudId")
+    if not isinstance(cloud, str) or not CLOUD_ID.fullmatch(cloud):
+        raise McpError("Atlassian did not return a valid site ID.")
+    return cloud.lower()
+
+
 def register(endpoint, redirect_uri, name="Founderizer", scopes=(), grants=()):
     """The hub as a new client of one authorization server (RFC 7591): {client_id, client_secret}. A server that gives
     no secret makes a public client, which PKCE protects. A server without this endpoint needs a client that the owner
