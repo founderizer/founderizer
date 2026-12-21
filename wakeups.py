@@ -932,6 +932,13 @@ def describe(rule, when):
         since = rule.get("failing_since")
         lines.append(f"  Failing" + (f" since {when(since)}" if since else "") + f": {rule['failures']} check "
                      f"error(s) in a row, and no valid value since. Fix the check; the next valid value clears this.")
+    goal = rule.get("goal")
+    if goal:            # T-12995: a goal that is not active starts no task, but for a duty's watch, which wakes with none
+        lines.append(f"  Goal: {goal['ref']}, {goal['state']}." + ("" if goal["state"] == "active" else
+                     " It starts no task for this goal; a duty's watch wakes with no goal. Change it with save_trigger."))
+    if rule.get("open_since"):
+        lines.append(f"  Open run since {when(rule['open_since'])}: more than 3 of its intervals, and no other run "
+                     f"starts until it ends. Its last run says why.")
     if rule.get("last_run"):
         lines.append(f"  Last {run_text(run_shown(rule, rule['last_run']), when)}")
     lines.append(f"  Wake-ups in the last 24 hours: {rule.get('tasks_24h', 0)}.")

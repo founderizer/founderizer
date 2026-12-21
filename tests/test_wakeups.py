@@ -800,9 +800,16 @@ class HubGlue(OwnerAPI):
         self.assertEqual(self.post(runner, extra, value=10)[1]["decision"], "quiet")
         self.tick(t["next_due"] + 900)
         runner, extra = self.sent()
-        self.assertNotEqual(self.post(runner, extra, value=11)[1]["decision"], "started")
-        self.assertIsNone(self.runs(t["id"])[-1]["event_id"])
-        self.assertEqual(self.model_events(), before)                      # no manager or worker model start
+        self.assertEqual(self.post(runner, extra, value=11)[1]["decision"], "not_started")   # no hold (T-12995)
+        told = hub.q1("SELECT * FROM events WHERE id=?", (self.runs(t["id"])[-1]["event_id"],))
+        self.assertEqual((told["agent"], told["kind"]), ("manager", "say"))     # the holder hears it once
+        self.assertIn("the owner paused it", told["text"])
+        hub.q("UPDATE events SET read_at=? WHERE id=?", (hub.now(), told["id"]))
+        self.tick(hub.trigger_row(t["id"])["next_due"])
+        runner, extra = self.sent()
+        self.assertEqual(self.post(runner, extra, value=11)[1]["decision"], "not_started")
+        self.assertIsNone(self.runs(t["id"])[-1]["event_id"])              # and only once for that reason
+        self.assertEqual(self.model_events(), before + 1)                  # no wake of a model but that notice
         self.assertEqual(self.new_tasks(), [])
 
     def test_a_match_for_a_worker_under_a_lead_starts_a_parent_and_child_once(self):

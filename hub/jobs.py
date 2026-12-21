@@ -3201,6 +3201,8 @@ def t_see_triggers(agent, a):
             raise ToolError(f"There is no trigger {a['trigger_id']} that you may see.")
         if label is not None:       # its runs are the agent's own work, and its pause reason can be the owner's words
             rule = dict(rule, last_run=None, paused_reason=None)
+        else:                       # T-12995: its goal's state, and a run that stays open
+            rule = see_rule_extra(t, rule, t0)
         if reminder_rule(t) and contact_session(agent):     # WAKEUPS-INTERFACE.md 8: another person's words
             raise ToolError(f"There is no trigger {a['trigger_id']} that you may see.")
         duty = w1_watch_duty(t)
@@ -3226,6 +3228,8 @@ def t_see_triggers(agent, a):
     if label is not None:       # b5-privacy.md, R3: their own rules, with no run and no pause reason
         rules = [(t, dict(rule, last_run=None, paused_reason=None)) for t, rule in rules
                  if rule_saved_label(t["id"]) == label]
+    else:
+        rules = [(t, see_rule_extra(t, rule, t0)) for t, rule in rules]
     # W1 2.3: the watch of a duty with a person is the one line of its duty, and a session that a person drives reads
     # none of them
     watches = w1_watch_ids()
@@ -3236,6 +3240,14 @@ def t_see_triggers(agent, a):
              + (f"\n{SWITCH_RESUME}" if switch_paused_rule(t, label) else "")
              for t, rule in rules if wakeups.may_read(org, agent, rule)]
     return "\n\n".join(shown) or "No wake-up rules that you may see. Create one with save_trigger."
+
+
+def see_rule_extra(t, rule, t0):
+    """A rule's view for see_triggers with its goal and that goal's state, and the time since which a run of it has
+    been open for more than RUN_OPEN_INTERVALS of its intervals (T-12995: a closed goal held a check for a day while
+    its rule showed active). The owner's routes read trigger_view without them."""
+    stuck = run_open_too_long(t, t0)
+    return dict(rule, goal=trigger_goal(t), open_since=stuck["created"] if stuck else None)
 
 
 def switch_paused_rule(t, label):

@@ -624,7 +624,9 @@ class Columns(unittest.TestCase):
         "w1_manager_held:": "a duty with a person: the manager was told of its runtime's hold (hub.W1_MANAGER_HELD)",
         "w1_sent:": "an unknown outcome of a run of a duty with a person: the hub's looks in Sent for it",
         "task_gmail_threads:": "a waking Gmail read-check task's authorized threads (hub.TASK_GMAIL_THREADS)",
-        "check_fails:": "a wake-up rule", "check_lost:": "a run of a check", "check_running:": "a machine check",
+        "check_fails:": "a wake-up rule",
+        "wake_refused:": "a wake-up rule and the hash of the reason that its run could not wake (hub.WAKE_REFUSED)",
+        "check_lost:": "a run of a check", "check_running:": "a machine check",
         "check_after:": "a machine check", "check_probe:": "a machine check",
         "check_queued:": "a machine check", "chat_removed:": "a chat app account",
         "chat_token_confirmed:": "a chat app account: the mark of the token that the owner's own hand saved "

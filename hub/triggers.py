@@ -1327,9 +1327,37 @@ def wakes_24h(t, t0):
 
 def wake_goal(t, task):
     """(goal reference, goal id) of a wake-up: its linked goal must be active (not paused, done, dropped or past its
-    money budget). ToolError otherwise."""
+    money budget). ToolError otherwise. A duty's watch (a rule with a responsibility) whose goal is no longer active
+    wakes with no goal: the duty is standing work that outlives the goal (T-12987: a closed goal silenced a duty's
+    check for a day)."""
     goal = gref(task["goal_id"]) if task["goal_id"] else ""
+    if goal and "responsibility" in t.keys() and t["responsibility"]:
+        g = goal_row(task["goal_id"])
+        if not g or g["state"] != "active":
+            return "", None
     return goal, task_goal(goal)
+
+
+def goal_rules(goal_id):
+    """The ids of the active wake-up rules whose task names this goal."""
+    return [r["id"] for r in q("SELECT id FROM triggers WHERE state='active' AND json_extract(task, '$.goal_id')=? "
+                               "ORDER BY id", (goal_id,))]
+
+
+def goal_rules_said(goal_id):
+    """The words for the one who closes, drops or pauses a goal: the active rules whose task names it (T-12995), or
+    ""."""
+    ids = goal_rules(goal_id)
+    if not ids:
+        return ""
+    return (f" Active wake-up rules whose task names {gref(goal_id)}: {', '.join(f'trigger {i}' for i in ids)}. While "
+            f"it is not active, a duty's watch among them wakes with no goal, and any other starts no task: give it "
+            f"another goal with save_trigger, or pause it with change_trigger.")
+
+
+class DesktopBusy(ToolError):
+    """wake_admission's refusal for a busy desktop (desktop_refusal): a hold with a known end, the other task's, so a
+    line check's run waits with its lines (lines_wake), as no lasting refusal does."""
 
 
 def wake_admission(t, route, task):
@@ -1342,7 +1370,7 @@ def wake_admission(t, route, task):
         raise ToolError(f"{owner} has no {task['needs']}.")
     busy = desktop_refusal(owner, task["needs"], requester)
     if busy:
-        raise ToolError(busy)
+        raise DesktopBusy(busy)
     details = watch_details(t, task)
     guard(requester, task["title"], task["done_when"], details)
     wrong = chat_opening_refusal(details)           # a rule saved before save_trigger refused it: this run's reason
@@ -1989,6 +2017,8 @@ def check_result(t, r, body, t0, stored=None, held=None):
             printed = [x for x in printed if x not in cases["later"]]      # those stay new for the next run
         else:
             state, reason, admission, wake = lines_wake(t, r, new, t0)
+            if state == "refused":          # T-12987: the run ends, and its holder hears it once for each reason
+                state, fail = "not_started", wake_refusal(t, r, reason)
     elif body["ok"]:
         failures, error, detail = 0, None, None
         state, reason, fields = check_decision(t, r, float(body["value"]), t0)     # reads commit: before the transaction
@@ -2093,6 +2123,8 @@ def check_result(t, r, body, t0, stored=None, held=None):
                        f"({','.join('?' * len(lost_ids))})", (r["id"], *lost_ids))
         if not failures:    # a valid run ends a series of errors, and the next series may wake the agent again
             DB.execute("DELETE FROM kv WHERE k=?", (f"check_fails:{t['id']}",))
+        if state == "started" and not r["check_now"]:   # a wake that starts again: a later refusal is told again
+            DB.execute("DELETE FROM kv WHERE k LIKE ?", (f"{WAKE_REFUSED}{t['id']}:%",))
         if pause:
             pause_trigger(t["id"], "hub", pause, t0)
         elif state not in OPEN_RUN and not r["check_now"]:
@@ -2158,12 +2190,18 @@ def lines_wake(t, r, new, t0):
     state, reason = wakeups.lines_decision(new, bool(r["check_now"]), wake, held)
     if state != "started":
         return state, reason, None, wake
-    if route["kind"] == "message":
-        return state, None, {"route": route}, None
+    # T-12987: a lasting refusal never holds the run. "refused" ends it as not_started, its lines are not accepted (the
+    # next run prints them as new again), and check_result tells the holder once (wake_refusal). A busy desktop is a
+    # hold with a known end: the run waits with its lines, as before (T-13160).
     try:
+        if route["kind"] == "message":
+            wake_goal(t, json.loads(t["task"]))
+            return state, None, {"route": route}, None
         return state, None, wake_admission(t, route, json.loads(t["task"])), None
-    except ToolError as e:
+    except DesktopBusy as e:
         return "waiting", str(e), None, None
+    except ToolError as e:
+        return "refused", str(e), None, None
 
 
 # Support plan F2: the sessions of one line watch that run at the same time. A line that finds no room waits: its run
@@ -2277,8 +2315,8 @@ def case_line_task(t):
 
 def lines_held(t, r, route, t0):
     """Why the new lines of a line check cannot start a wake now, or None: the one open case of the duty's key, an
-    unknown outcome of the rule's last task, a usage limit of the agent that it wakes, or a goal that is not active
-    for the fleet manager's message. The run waits with its lines until that ends."""
+    unknown outcome of the rule's last task, or a usage limit of the agent that it wakes. The run waits with its lines
+    until that ends. A goal that is not active holds nothing: lines_wake refuses the wake (T-12987)."""
     if t["responsibility"]:         # owner API 1.13: one key of a duty has at most one open case
         why = duty_block(t, r["due"], t0)
         if why:
@@ -2287,10 +2325,6 @@ def lines_held(t, r, route, t0):
         lim = active_limit(route["to"])
         if lim:
             return f"The manager is at its usage limit until {clock(lim['until'])}."
-        try:
-            wake_goal(t, json.loads(t["task"]))
-        except ToolError as e:
-            return str(e)
         return None
     done = q1("SELECT id FROM tasks WHERE trigger_id=? ORDER BY id DESC LIMIT 1", (t["id"],))
     unknown = q1("SELECT id, checker FROM outcomes WHERE task=? AND state='unknown' ORDER BY id LIMIT 1",
@@ -2376,8 +2410,32 @@ def failure_wake(t, r, body, failures):
     return {"route": route, "wake": open_wake(t), "text": text, "title": title}
 
 
+WAKE_REFUSED = "wake_refused:"     # kv wake_refused:<trigger>:<hash of the reason>: its holder was told (T-12995)
+
+
+def wake_refusal(t, r, reason):
+    """What a refused wake of an agent's line check tells the rule's holder (T-12995), read before the run's
+    transaction, or None: once for each reason (kv WAKE_REFUSED), on the rule's own route, and into the check's open
+    wake when it has one, in failure_wake's form. A lasting refusal tells nothing at each later run."""
+    if not agent_rule(t) or r["check_now"]:
+        return None
+    mark = f"{WAKE_REFUSED}{t['id']}:{hashlib.sha256(reason.encode('utf-8')).hexdigest()[:16]}"
+    if kv_get(mark):
+        return None
+    route, _ = wakeups.wake_route(wake_org(), t["agent"])
+    if route is None:
+        return None
+    title = json.loads(t["task"])["title"]
+    text = (f"The check of trigger {t['id']} ({title}) printed new lines, but the hub could not start their wake-up: "
+            f"{reason} Its lines stay new, so each later run tries again. Fix the rule with save_trigger (its goal, "
+            f"its task), or pause it with change_trigger; see_triggers with trigger_id {t['id']} shows its runs. "
+            f"This is the only notice for this reason.")
+    return {"route": route, "wake": open_wake(t), "text": text, "title": title, "mark": mark, "refused": True}
+
+
 def failure_wake_rows(t, fail, t0):
-    """Inside the run's transaction: the failure wake of failure_wake. Returns (task, event)."""
+    """Inside the run's transaction: the failure wake of failure_wake, or the notice of wake_refusal. Returns (task,
+    event)."""
     in_transaction("failure_wake_rows")
     route, text = fail["route"], fail["text"]
     if fail["wake"]:
@@ -2393,17 +2451,49 @@ def failure_wake_rows(t, fail, t0):
         task, event = admit_task(route["requester"], dict(
             common, owner=route["owner"],
             title=(f'The read "{fail["title"]}" fails'[:200] if fail.get("read") else
+                   (f'The check "{cut_whole(named, 170)}" cannot wake you' if named else
+                    f"The check of trigger {t['id']} cannot wake you") if fail.get("refused") else
                    f'The check "{cut_whole(named, 180)}" fails' if named else f"Fix the check of trigger {t['id']}"),
             details=mask_secrets(text),
             done_when=(f'The read "{fail["title"]}" works again, or you changed or paused its rule, or your '
                        f"requester knows why it cannot."[:2000] if fail.get("read") else
+                       f"Trigger {t['id']} can start its wake-up again, or you changed or paused the rule, or your "
+                       f"requester knows why it cannot." if fail.get("refused") else
                        f"The check of trigger {t['id']} runs without an error again, or you changed or paused the rule."),
             why=(f'Its wake-up rule "{fail["title"]}": the hub cannot make its read.'[:500] if fail.get("read") else
+                 f"Wake-up rule {t['id']}: Founderizer refused its wake-up." if fail.get("refused") else
                  f"Wake-up rule {t['id']}: its check failed {CHECK_FAILS_WAKE} times in a row.")),
             trigger_id=t["id"]), None
     DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-               (f"check_fails:{t['id']}", str(task or event)))
+               (fail.get("mark") or f"check_fails:{t['id']}", str(task or event)))
     return task, event
+
+
+RUN_OPEN_INTERVALS = 3      # a check run open longer than this many intervals of its rule is a broken watch (T-12995)
+
+
+def run_open_too_long(t, t0):
+    """The open scheduled run of a check rule that has been open for more than RUN_OPEN_INTERVALS intervals of its
+    rule, or None. Also a hold with a known end (a usage limit, an open task, an unknown outcome) shows here: it waits
+    as before, and this only says it (T-12995)."""
+    if not t["check_spec"]:
+        return None
+    r = q1("SELECT * FROM trigger_runs WHERE trigger_id=? AND check_now=0 AND state IN ('waiting','sent') ORDER BY id "
+           "LIMIT 1", (t["id"],))
+    if not r:
+        return None
+    slots = trigger_slots(json.loads(t["schedule"]), t["anchor"], r["created"], 2)
+    step = slots[1] - slots[0] if len(slots) == 2 else None
+    return r if step and t0 - r["created"] > RUN_OPEN_INTERVALS * step else None
+
+
+def trigger_goal(t):
+    """{"ref", "state"} of the goal that a rule's task names, or None: see_triggers shows it (T-12995)."""
+    gid = json.loads(t["task"]).get("goal_id") if t["task"] else None
+    if not gid:
+        return None
+    g = goal_row(gid)
+    return {"ref": gref(gid), "state": g["state"] if g else "gone"}
 
 
 def rearm_at(t, t0):

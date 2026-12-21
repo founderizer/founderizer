@@ -1138,7 +1138,7 @@ def t_update_goal(agent, a):
         q("UPDATE goals SET state='done', paused_by=NULL, result=?, revision=revision+1, updated=?, reviewed_at=?, "
           "marker_kind=NULL, marker_since=NULL, marker_detail=NULL, idle_since=NULL WHERE id=?", (result, t0, t0, g["id"]))
         goal_history(g["id"], agent, "done", result)
-        return f"{gref(g['id'])} is done. Report the checked result to the owner with tell_owner."
+        return f"{gref(g['id'])} is done.{goal_rules_said(g['id'])} Report the checked result to the owner with tell_owner."
     said, derived = plan_write(agent, g, a, t0) if plan else ("", None)
     sets, args = ["reviewed_at=?"], [t0]
     if step:
@@ -1315,6 +1315,8 @@ def goal_state_change(g, action, note):
                    f"They are being stopped now. Create no new task for it.",
            "reopen": f"The owner reopened {gref(gid)} ({g['title']}). Plan it again: create tasks with goal=\"{gref(gid)}\" "
                      f"and call update_goal."}[action]
+    if action in ("pause", "done", "drop"):     # T-12995: the rules that name it, for the manager to change or pause
+        say += goal_rules_said(gid)
     emit(mgr, "say", f"[goal {gref(gid)}] {say}" + (f" Owner's note: {note}" if note else ""))
     return extra
 

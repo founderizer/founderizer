@@ -1938,11 +1938,16 @@ def ago(ts):
 
 
 def span(seconds):
-    """A length of time in words: "45 seconds", "3 minutes"."""
+    """A length of time in words, rounded down: "45 seconds" below 90 seconds, "3 minutes" below 2 hours, "5 hours"
+    below 2 days, and "2 days" from there. Each unit starts at 2 of it, so hours and days are never one."""
     s = int(max(0, seconds))
     if s < 90:
         return f"{s} seconds"
-    return f"{s // 60} minutes"
+    if s < 2 * 3600:
+        return f"{s // 60} minutes"
+    if s < 2 * 86400:
+        return f"{s // 3600} hours"
+    return f"{s // 86400} days"
 
 
 LOG = "INSERT INTO log(ts,agent,what) VALUES(?,?,?)"

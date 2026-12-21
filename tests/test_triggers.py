@@ -324,7 +324,7 @@ class Triggers(OwnerAPI):
         hub.q("UPDATE goals SET state='active', paused_by=NULL WHERE id=?", (goal,))
         self.sweep(THU_22 + 7200)                           # no late window: it starts, and says how late
         self.assertEqual(self.last_run(), ("started", None))
-        self.assertIn("It started 120 minutes after that time.",
+        self.assertIn("It started 2 hours after that time.",
                       hub.q1("SELECT details FROM tasks ORDER BY id DESC LIMIT 1")["details"])
         self.assertEqual(self.woken(), woken + 3)           # the start events of the second, third and fourth tasks
         self.assertEqual(self.count("tasks"), 4)
@@ -867,7 +867,7 @@ class Checks(OwnerAPI):
         self.tick(MON_12 + 7200)                        # back two hours later: the check runs on fresh data
         self.assertEqual(self.answer(self.sent(), value=11)[1]["decision"], "started")
         self.assertEqual(hub.trigger_row(tid)["state"], "done")
-        self.assertIn("It started 120 minutes after that time.", hub.q1("SELECT details FROM tasks")["details"])
+        self.assertIn("It started 2 hours after that time.", hub.q1("SELECT details FROM tasks")["details"])
 
     def test_a_one_minute_quiet_check_keeps_one_row_and_its_events_go(self):
         """Plan C12: a quiet run takes the place of the quiet run before it, and a decided run's event is deleted."""

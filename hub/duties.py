@@ -2677,6 +2677,11 @@ def duty_marker(r, t0):
                       (t["id"],))
             return "watch_broken", (f"Watch rule {t['id']} has failed since {clock(since)}"
                                     + (f": {last['error']}" if last else "") + ", with no valid value since.")
+        stuck = run_open_too_long(t, t0)
+        if stuck:           # T-12995: a run that stays open looks active and runs nothing
+            return "watch_broken", (f"Watch rule {t['id']} has had a run open since {clock(stuck['created'])}, more "
+                                    f"than {RUN_OPEN_INTERVALS} of its intervals"
+                                    + (f": {stuck['reason']}" if stuck["reason"] else "") + ".")
     if not live and not reported_to(r["id"]):
         return "no_watch", "This duty has no watch, so no event reaches its agent."
     left = case_left_open(r["id"], stopped=True)
