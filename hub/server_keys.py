@@ -835,6 +835,59 @@ def move_findings(team, agent, a, server, placing, t0):
         yield "signin", "signin", Refusal(409, code="agent_open_signin", names={"agent": shown_role(agent)})
 
 
+def agent_needs_runtime_sign_in(team, conf):
+    """True when this agent waits on a provider OAuth sign-in (`signed_in_now`) rather than an API key, model
+    account, or local model."""
+    runtime = (conf or {}).get("runtime")
+    return bool(runtime_fact(runtime, "sign_in")) and lifecycle.model_account(team, conf) is None and \
+        not local_model(conf or {}, (team or {}).get("accounts"))
+
+
+def agent_login_runtimes(team, conf):
+    """The LOGIN_OUT_RUNTIMES that this agent entry holds a provider sign-in for (not API-key/model-account or
+    local-model primary routes, plus its desktop screen runtime when it has one)."""
+    out = []
+    rt = (conf or {}).get("runtime")
+    if rt in LOGIN_OUT_RUNTIMES and agent_needs_runtime_sign_in(team, conf):
+        out.append(rt)
+    if ((conf or {}).get("screen_command") or "screen" in ((conf or {}).get("can") or [])) and \
+            APP_SERVER_RUNTIME in LOGIN_OUT_RUNTIMES and APP_SERVER_RUNTIME not in out:
+        out.append(APP_SERVER_RUNTIME)
+    return out
+
+
+def old_unit_sign_out(before, after, agent, old, left):
+    """(old_os_user, [runtimes]) whose provider sign-out on `old` is asked for when `agent` is the last agent
+    leaving its old OS-user unit for each runtime, or (None, []) when another agent stays in that unit with the
+    runtime or `agent` held no sign-in runtime."""
+    if not old:
+        return None, []
+    old_unit = agent_os_user(before, agent)
+    if old_unit is None:
+        return None, []
+    leaving = agent_login_runtimes(before, before["agents"][agent])
+    if not leaving:
+        return None, []
+    remaining = set()
+    for other, conf in (after.get("agents") or {}).items():
+        if other == agent or conf.get("placed") is False or conf.get("machine") != old:
+            continue
+        other_unit = agent_os_user(after, other)
+        same_unit = False
+        if other_unit == old_unit:
+            if old_unit[1] == OS_USER_UNKNOWN and left is not None:
+                other_uid = os_user_uid(other, old)
+                same_unit = other_uid is None or other_uid == left
+            else:
+                same_unit = True
+        elif left is not None and os_user_uid(other, old) == left:
+            same_unit = True
+        if same_unit:
+            remaining.update(agent_login_runtimes(after, conf))
+    sign_out = [rt for rt in leaving if rt not in remaining]
+    return (old_unit[1], sign_out) if sign_out else (None, [])
+
+
 def move_agent(agent, body, by="owner"):
     """POST /ui/team/agents/<agent>/move, and the manager's move_agent tool (by: the manager): the agent on a server
     that runs a server service and sent a reading in the last ten minutes, with one OS user for each agent: a Mac
@@ -950,15 +1003,30 @@ def move_agent(agent, body, by="owner"):
                                  + ("; the hub's own server takes agents now" if sharing else ""))
         digest = hashlib.sha256(data).hexdigest()
     linux = server_kind_of(team, server) == "linux"     # read before the transaction: server_reading's q1 commits
+    login_ids = []
+    old_user, sign_out_runtimes = None, []
     with transaction():
         if old != server:
             left = os_user_uid(agent, old)      # before its reading goes: the uid that its siblings were compared with
+            if old is not None:
+                old_user, sign_out_runtimes = old_unit_sign_out(before, team, agent, old, left)
             revoke_sessions(agent, t0)
             DB.execute("DELETE FROM agent_keys WHERE agent=?", (agent,))   # the install there registers its new key
-            for table in ("machine_status", "machine_updates"):
+            login_ids = [r[0] for r in DB.execute("SELECT id FROM signin_jobs WHERE agent=?", (agent,)).fetchall()]
+            for (check,) in DB.execute("SELECT id FROM machine_checks WHERE agent=?", (agent,)).fetchall():
+                DB.execute(f"DELETE FROM kv WHERE k IN ({','.join('?' * len(CHECK_MARKS))})",
+                           tuple(mark + str(check) for mark in CHECK_MARKS))
+            for table in ("machine_status", "machine_updates", "signin_jobs"):
                 DB.execute(f"DELETE FROM {table} WHERE agent=?", (agent,))
-            DB.execute("DELETE FROM kv WHERE k IN (?,?,?)", (f"default_vault:{agent}", SERVICE_USER + agent,
-                                                              CALLER_USER + agent))
+            # Completed/failed checks belonged to the old machine and go; an open requested check fails as replaced so
+            # move_account_check preserves the ["failed", "requested"] transition (D21) without leaking an open check.
+            DB.execute("DELETE FROM machine_checks WHERE agent=? AND state<>'requested'", (agent,))
+            DB.execute("UPDATE machine_checks SET state='failed', completed=?, detail=? "
+                       "WHERE agent=? AND state='requested'", (t0, CHECK_REPLACED, agent))
+            DB.execute("DELETE FROM agent_usage WHERE name=?", (agent,))
+            DB.execute("UPDATE agents SET last_seen=NULL WHERE name=?", (agent,))
+            DB.execute("DELETE FROM kv WHERE k IN (?,?,?,?)", (f"default_vault:{agent}", SERVICE_USER + agent,
+                                                                CALLER_USER + agent, ACCOUNT_REFUSED + agent))
             # build plan 04 (S3b): its new server's defaults are read again, as at a runtime switch; his removal stays
             DB.execute("DELETE FROM kv WHERE k=? AND v<>'2'", (f"default_desktop:{agent}",))
             if not linux:                       # only the Mac's own default applies there
@@ -975,6 +1043,12 @@ def move_agent(agent, body, by="owner"):
                          (server, "install", agent, a["runtime"], "queued", t0, t0)).lastrowid
         if old not in (None, server):
             who = "The owner moved" if by == "owner" else "You moved"
+            sign_out_note = ""
+            if sign_out_runtimes:
+                labels = " and ".join(runtime_label(rt) for rt in sign_out_runtimes)
+                where_old = f"as {old_user} on {old}" if old_user and old_user != OS_USER_UNKNOWN else f"on {old}"
+                sign_out_note = (f" No other agent runs {where_old}: ask the owner to sign {labels} out there "
+                                 f"once {'you run' if agent == by else f'{agent} runs'} on {server}.")
             event_rows([(manager_name(), "say", None, f"[hub] {who} {'yourself' if agent == by else agent} from {old} "
                                                       f"to the server {server}. "
                                                       + ("Your tasks, memory and duties stay with you. This session "
@@ -983,11 +1057,17 @@ def move_agent(agent, body, by="owner"):
                                                          if agent == by else
                                                          f"Its tasks, memory and duties stay with it. Its session "
                                                          f"there starts when {server} has installed it and it is "
-                                                         f"signed in."), None)], t0)
+                                                         f"signed in.") + sign_out_note, None)], t0)
         log_row(by, (f"gave agent {agent} its server {server} with {a['runtime']} in {commit[:12]}: job {job}"
                      if placing else f"moved agent {agent} from {old} to server {server} in {commit[:12]}: job {job}"
                      if old != server else f"asked server {server} again to install {agent}: job {job}")
                 + ("; the hub's own server takes agents now" if sharing else ""))
+        if sign_out_runtimes:
+            log_row("hub", f"asked for sign-out of {', '.join(sign_out_runtimes)} on {old}"
+                           + (f" ({old_user})" if old_user and old_user != OS_USER_UNKNOWN else "")
+                           + f" after last agent {agent} left")
+    for lid in login_ids:
+        LIVE_LOGINS.pop(lid, None)
     if old != server:
         apply_team(team)
         move_account_check(agent, server)   # the AI providers build, D21 and D25: its account's check ran there
@@ -1609,9 +1689,15 @@ def agent_first_message_sweep(t0):
     for row in q(AGENT_FIRSTS_WAITING, kv_range(AGENT_FIRST_MESSAGE)):
         agent = row["k"][len(AGENT_FIRST_MESSAGE):]
         a = agents().get(agent) or {}
+        # An ACP agent's owner_chat depends on its helper's landlock report (hub/db.py owner_chat): wait for the first
+        # machine_status report instead of permanently cancelling the welcome while the agent is still installing.
+        acp_unreported = runtime_fact(a.get("runtime"), "driver") == "acp" and \
+            runtime_fact(a.get("runtime"), "owner_chat") and \
+            not q1("SELECT 1 FROM machine_status WHERE agent=?", (agent,))
         # An agent whose Shell box is off opens no work from its chat and writes no duty (SHELL_OFF_CHAT), so the
         # question would lead the owner to an answer that it cannot act on.
-        if a.get("role") not in ("worker", "lead") or not owner_chat(a, agent) or shell_off(agent) or \
+        if a.get("role") not in ("worker", "lead") or (not acp_unreported and not owner_chat(a, agent)) or \
+                shell_off(agent) or \
                 q1("SELECT 1 FROM ui_requests WHERE recipient=? LIMIT 1", (agent,)) or \
                 q1("SELECT 1 FROM owner_reports WHERE agent=? LIMIT 1", (agent,)) or \
                 q1("SELECT 1 FROM tasks WHERE owner=? AND NOT (requester=? AND title=?) LIMIT 1",
@@ -1619,13 +1705,16 @@ def agent_first_message_sweep(t0):
                 q1("SELECT 1 FROM responsibilities WHERE agent=? LIMIT 1", (agent,)):
             kv_set(row["k"], "none")
             continue
+        if acp_unreported:
+            continue
         # A new Mac's sitting adds its agent this way too (mac_setup_add) and ends with a task of the hub's own, the
         # proof that its browser works (mac_setup_prove). That task is no work of the owner's, so it does not count
         # above (by its title, which a second Finish of the sitting does not clear as it clears the row's task), and
         # the agent writes when the sitting of its own Mac is over. A sitting that stopped holds nothing: the agent's
         # own setup page in the app still finishes it (mac_setup_stop), and then it is active and signed in as any other.
         sitting = q1("SELECT state FROM mac_setups WHERE agent=? AND server=?", (agent, a.get("machine")))
-        if not agent_active(agent) or signed_in_now(agent, a.get("runtime")) is not True or \
+        needs_login = agent_needs_runtime_sign_in(team_read(), a)
+        if not agent_active(agent) or (needs_login and signed_in_now(agent, a.get("runtime")) is not True) or \
                 (sitting and sitting["state"] in MAC_SETUP_OPEN) or not manager_had_its_turn(agent, t0):
             continue
         text = (f"[hub] You are new in this fleet: you run on {a.get('machine')} with {runtime_label(a.get('runtime'))}"
@@ -3161,7 +3250,7 @@ def model_job_view(view, row, team):
     the provider that the owner picked. Each other job as it is."""
     held = lifecycle.model_account(team, (team.get("agents") or {}).get(row["agent"]))
     label = account_label(held) if held else None
-    if not label:
+    if not label or (row["kind"] == "prepare" and row["runtime"] != held["runtime"]):
         return view
     # as GET /server/<name>/jobs gives it to the server's service: such an agent signs in nowhere
     view = dict(view, provider_label=label, sign_in="none",

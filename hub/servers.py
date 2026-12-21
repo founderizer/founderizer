@@ -4261,7 +4261,9 @@ def prepare_server_agent(server, body):
         raise Refusal(409, f"{shown_role(agent)} is not on {server}.")
     if a.get("runtime") == runtime:
         raise Refusal(409, f"{shown_role(agent)} runs {runtime_label(runtime)} already.")
-    if switch_target(a.get("runtime")) != runtime:
+    target = runtime_switch_targets(agent).get(runtime)
+    if a.get("runtime") not in RUNTIMES or target is None or target.get("requires_account") or \
+            runtime not in SWITCH_RUNTIMES or "runtime_not_supported" in (target.get("missing") or []):
         raise Refusal(409, f"{shown_role(agent)} cannot switch to {runtime_label(runtime)}.")
     expire_server_jobs(t0)
     last = q1("SELECT * FROM server_jobs WHERE server=? ORDER BY id DESC LIMIT 1", (server,))

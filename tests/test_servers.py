@@ -1448,9 +1448,12 @@ class Servers(OwnerAPI):
             self.assertIn(words, refused["error"])
         self.assertEqual(self.prepare(runtime="grok")[0], 400)
         self.assertEqual(self.prepare(agent="owner")[0], 400)
-        hub.TEAM["agents"]["scout"]["runtime"] = "grok"
+        hub.TEAM["agents"]["scout"]["runtime"] = "unknown"
         self.assertIn("Scout cannot switch to Codex.", self.prepare()[1]["error"])
         hub.TEAM["agents"]["scout"]["runtime"] = "claude"
+        with self.assertRaises(hub.Refusal) as direct_refused:
+            hub.prepare_server_agent("mini", {"agent": "scout", "runtime": "grok"})
+        self.assertIn("Scout cannot switch to Grok.", str(direct_refused.exception))
         hub.q("UPDATE server_status SET reported=reported-601")
         status, refused = self.prepare()
         self.assertEqual(status, 409, refused)
@@ -1462,6 +1465,116 @@ class Servers(OwnerAPI):
             self.assertIn("mini prepares a provider for scout now", refused["error"])
         self.assertEqual(self.request("/ui/servers/mini/prepare", {"request_id": str(uuid.uuid4()), "db": "test-generation",
                                                                    "agent": "scout", "runtime": "codex"}, source=VPS)[0], 403)
+
+    def test_prepare_allows_grok_and_opencode_agents_to_prepare_claude_and_codex(self):
+        """Wave 21-B Point 1: prepare_server_agent uses runtime_switch_targets instead of the 2-way switch_target
+        cap, so Grok and OpenCode (Gemini) agents can prepare Claude Code or Codex before switching."""
+        self.joined("box", "linux", source=OTHER, user="fleet")
+        self.assertEqual(self.reading("box", source=OTHER, os_name="Ubuntu 24.04.1 LTS",
+                                      features=[hub.INSTALL_KEY, hub.SERVER_MODEL_ACCOUNTS])[0], 200)
+        team = self.origin_team()
+        team["logins"] = {
+            "bws://11111111-1111-1111-1111-111111111111": {
+                "kind": "api_key", "title": "xAI Key", "env": "MODEL_XAI_KEY", "site": "https://api.x.ai"},
+            "bws://22222222-2222-2222-2222-222222222222": {
+                "kind": "api_key", "title": "Google Key", "env": "MODEL_GOOGLE_KEY",
+                "site": "https://generativelanguage.googleapis.com"},
+        }
+        team["accounts"] = {
+            "grok-key": {"kind": "key", "provider": "xai", "title": "Grok",
+                         "secret": "bws://11111111-1111-1111-1111-111111111111"},
+            "gemini": {"kind": "key", "provider": "google", "title": "Gemini",
+                       "secret": "bws://22222222-2222-2222-2222-222222222222"},
+        }
+        team["agents"]["grokbot"] = {"role": "worker", "runtime": "grok", "machine": "box", "can": ["shell", "web"],
+                                     "start": "grok agent stdio", "account": "grok-key", "vault": "none"}
+        team["agents"]["geminibot"] = {"role": "worker", "runtime": "opencode", "machine": "box",
+                                       "can": ["shell", "web"], "start": "opencode acp", "account": "gemini",
+                                       "vault": "none"}
+        hub.TEAM = json.loads(json.dumps(team))
+        for agent in ("grokbot", "geminibot"):
+            for target_rt in ("claude", "codex"):
+                with self.subTest(agent=agent, target=target_rt):
+                    status, receipt = self.prepare("box", agent, target_rt)
+                    self.assertEqual(status, 200, receipt)
+                    self.assertEqual((receipt["agent"], receipt["server"], receipt["runtime"]),
+                                     (agent, "box", target_rt))
+                    shown_job = self.servers()[1]["box"]["job"]
+                    self.assertEqual((shown_job["kind"], shown_job["runtime"]), ("prepare", target_rt))
+                    self.assertNotEqual(shown_job.get("sign_in"), "none")
+                    self.assertIsNone(shown_job.get("provider_label"))
+                    self.assertEqual(self.service(f"/server/box/jobs/{receipt['job']}",
+                                                  {"state": "done", "step": "sign_in"}, source=OTHER)[0], 200)
+        for bad_target in ("opencode", "unknown"):
+            with self.assertRaises(hub.Refusal):
+                hub.prepare_server_agent("box", {"agent": "grokbot", "runtime": bad_target})
+
+    def test_first_message_sweep_does_not_wait_for_sign_in_on_api_key_or_model_account_runtimes(self):
+        """Wave 21-B Point 3: Grok (API-key / model-account runtime) sends its welcome once active without waiting
+        for signed_in_now, while OAuth runtimes (Claude/Codex) still wait for signed_in_now is True."""
+        self.joined("box", "linux", source=OTHER, user="fleet")
+        team = self.origin_team()
+        team["logins"] = {
+            "bws://11111111-1111-1111-1111-111111111111": {
+                "kind": "api_key", "title": "xAI Key", "env": "MODEL_XAI_KEY", "site": "https://api.x.ai"},
+        }
+        team["accounts"] = {
+            "grok-key": {"kind": "key", "provider": "xai", "title": "Grok",
+                         "secret": "bws://11111111-1111-1111-1111-111111111111"},
+        }
+        team["agents"]["grokbot"] = {"role": "worker", "runtime": "grok", "machine": "box", "can": ["shell", "web"],
+                                     "start": "grok agent stdio", "account": "grok-key", "active": True,
+                                     "vault": "none"}
+        team["agents"]["oauthbot"] = {"role": "worker", "runtime": "claude", "machine": "box", "can": ["shell", "web"],
+                                      "start": hub.FULL_ACCESS["claude"]["start"],
+                                      "allow": list(hub.FULL_ACCESS["claude"]["allow"]),
+                                      "active": True, "vault": "none"}
+        hub.TEAM = json.loads(json.dumps(team))
+        hub.kv_set(hub.AGENT_FIRST_MESSAGE + "grokbot", "wait")
+        hub.kv_set(hub.AGENT_FIRST_MESSAGE + "oauthbot", "wait")
+        with patch.object(hub, "signed_in_now", lambda agent, runtime, reads=None: None):
+            with self.subTest("already_reported_landlock_skips_signed_in_now"):
+                hub.TEAM["agents"]["grokready"] = dict(team["agents"]["grokbot"])
+                hub.kv_set(hub.AGENT_FIRST_MESSAGE + "grokready", "wait")
+                hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES('grokready',?,?)",
+                      (json.dumps({"landlock": hub.CHAT_LANDLOCK_FLOOR}), hub.now()))
+                with hub.LOCK:
+                    hub.agent_first_message_sweep(hub.now())
+                self.assertEqual(hub.kv_get(hub.AGENT_FIRST_MESSAGE + "grokready"), "told")
+                ready_asks = [e for e in hub.q("SELECT * FROM events WHERE agent='grokready' AND kind='chat'")
+                              if json.loads(e["extra"]).get("first_message")]
+                self.assertEqual(len(ready_asks), 1)
+                self.assertIn("with Grok", ready_asks[0]["text"])
+            with self.subTest("unreported_acp_waits_for_landlock_then_welcomes_without_sign_in"):
+                # Before grokbot's helper has reported landlock, it stays "wait" instead of being cancelled to "none".
+                self.assertEqual(hub.kv_get(hub.AGENT_FIRST_MESSAGE + "grokbot"), "wait")
+                self.assertEqual(hub.kv_get(hub.AGENT_FIRST_MESSAGE + "oauthbot"), "wait")
+                # Once grokbot's helper reports Landlock >= CHAT_LANDLOCK_FLOOR, its welcome fires with signed_in_now=None;
+                # oauthbot still waits for signed_in_now is True.
+                hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES('grokbot',?,?)",
+                      (json.dumps({"landlock": hub.CHAT_LANDLOCK_FLOOR}), hub.now()))
+                with hub.LOCK:
+                    hub.agent_first_message_sweep(hub.now())
+                self.assertEqual(hub.kv_get(hub.AGENT_FIRST_MESSAGE + "grokbot"), "told")
+                grok_asks = [e for e in hub.q("SELECT * FROM events WHERE agent='grokbot' AND kind='chat'")
+                             if json.loads(e["extra"]).get("first_message")]
+                self.assertEqual(len(grok_asks), 1)
+                self.assertIn("with Grok", grok_asks[0]["text"])
+                self.assertEqual(hub.kv_get(hub.AGENT_FIRST_MESSAGE + "oauthbot"), "wait")
+                self.assertEqual(hub.q("SELECT * FROM events WHERE agent='oauthbot' AND kind='chat'"), [])
+            with self.subTest("insufficient_landlock_cancels_to_none"):
+                hub.TEAM["agents"]["groknoland"] = dict(team["agents"]["grokbot"])
+                hub.kv_set(hub.AGENT_FIRST_MESSAGE + "groknoland", "wait")
+                hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES('groknoland',?,?)",
+                      (json.dumps({"landlock": hub.CHAT_LANDLOCK_FLOOR - 1}), hub.now()))
+                with hub.LOCK:
+                    hub.agent_first_message_sweep(hub.now())
+                self.assertEqual(hub.kv_get(hub.AGENT_FIRST_MESSAGE + "groknoland"), "none")
+        # OAuth worker still fires once signed_in_now becomes True.
+        with patch.object(hub, "signed_in_now", lambda agent, runtime, reads=None: True):
+            with hub.LOCK:
+                hub.agent_first_message_sweep(hub.now())
+        self.assertEqual(hub.kv_get(hub.AGENT_FIRST_MESSAGE + "oauthbot"), "told")
 
     def test_a_failed_preparation_never_installs_the_agent_again(self):
         self.installed()

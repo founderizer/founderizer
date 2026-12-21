@@ -438,6 +438,138 @@ class Moves(Servers):
         self.assertEqual(status, 200, receipt)
         self.assertNotIn("user", self.origin_team()["agents"]["scout"])
 
+    def test_move_clears_stale_signin_usage_checks_last_seen_and_account_refused(self):
+        """Wave 21-B Point 2: move_agent clears signin_jobs (and LIVE_LOGINS), agents.last_seen, agent_usage,
+        machine_checks (and CHECK_MARKS), and account_refused for the moved agent only, while preserving
+        agent_limits (which belong to the provider account); a refused move or same-server retry clears nothing."""
+        t0 = hub.now()
+        self.joined("mac2", "mac", source=MAC2)
+        # Seed stale per-machine records (plus provider-account agent_limits) for both scout (moves) and desk (stays).
+        ids = {}
+        for name, runtime, login_state in (("scout", "codex", "done"), ("desk", "claude", "starting")):
+            lid = hub.ins("INSERT INTO signin_jobs(agent,runtime,state,created,updated) VALUES(?,?,?,?,?)",
+                          (name, runtime, login_state, t0 - 30, t0 - 10))
+            hub.LIVE_LOGINS[lid] = {"url": "https://example.invalid/login", "at": t0}
+            hub.q("INSERT OR REPLACE INTO agents(name,last_seen) VALUES(?,?)", (name, t0 - 5))
+            hub.q("INSERT OR REPLACE INTO agent_usage(name,data) VALUES(?,?)",
+                  (name, json.dumps({"limits": {"account_key": f"acct:{name}"}})))
+            hub.ins("INSERT INTO agent_limits(agent,since,until,reset_known,task) VALUES(?,?,?,?,?)",
+                    (name, t0 - 60, t0 + 3600, 1, None))
+            cid = hub.ins("INSERT INTO machine_checks(agent,requested,state,completed) VALUES(?,?,?,?)",
+                          (name, t0 - 20, "completed", t0 - 10))
+            hub.kv_set(hub.CHECK_MARKS[0] + str(cid), "1")
+            open_cid = hub.ins("INSERT INTO machine_checks(agent,requested,state) VALUES(?,?,'requested')",
+                               (name, t0 - 5))
+            hub.kv_set(hub.CHECK_MARKS[0] + str(open_cid), "1")
+            hub.kv_set(hub.ACCOUNT_REFUSED + name, json.dumps({"at": t0 - 5, "code": "oauth_org_not_allowed",
+                                                               "runtime": runtime}))
+            ids[name] = (lid, cid, open_cid)
+        self.addCleanup(lambda: [hub.LIVE_LOGINS.pop(lid, None) for lid, _, _ in ids.values()])
+
+        # A refused move (mini already runs desk) leaves every record intact.
+        self.assertEqual(self.move("scout", "mini")[0], 409)
+        self.assertIsNotNone(hub.q1("SELECT 1 FROM signin_jobs WHERE agent='scout'"))
+        self.assertIsNotNone(hub.q1("SELECT last_seen FROM agents WHERE name='scout'")["last_seen"])
+        self.assertIsNotNone(hub.q1("SELECT 1 FROM agent_usage WHERE name='scout'"))
+        self.assertIsNotNone(hub.q1("SELECT 1 FROM agent_limits WHERE agent='scout'"))
+        self.assertEqual(len(hub.q("SELECT 1 FROM machine_checks WHERE agent='scout'")), 2)
+        self.assertIsNotNone(hub.kv_get(hub.ACCOUNT_REFUSED + "scout"))
+
+        # Moving scout from box to mac2 clears the 5 per-machine records for scout, preserves agent_limits,
+        # and touches nothing of desk.
+        status, receipt = self.move("scout", "mac2")
+        self.assertEqual(status, 200, receipt)
+        scout_lid, scout_cid, scout_open_cid = ids["scout"]
+        desk_lid, desk_cid, desk_open_cid = ids["desk"]
+        self.assertIsNone(hub.q1("SELECT 1 FROM signin_jobs WHERE agent='scout'"))
+        self.assertNotIn(scout_lid, hub.LIVE_LOGINS)
+        self.assertIsNone(hub.q1("SELECT last_seen FROM agents WHERE name='scout'")["last_seen"])
+        self.assertIsNone(hub.q1("SELECT 1 FROM agent_usage WHERE name='scout'"))
+        self.assertIsNotNone(hub.q1("SELECT 1 FROM agent_limits WHERE agent='scout'"))
+        self.assertIsNone(hub.q1("SELECT 1 FROM machine_checks WHERE agent='scout' AND state<>'failed'"))
+        self.assertEqual([(r["id"], r["state"], r["detail"]) for r in hub.q("SELECT id,state,detail FROM machine_checks WHERE agent='scout'")],
+                         [(scout_open_cid, "failed", hub.CHECK_REPLACED)])
+        self.assertIsNone(hub.kv_get(hub.CHECK_MARKS[0] + str(scout_cid)))
+        self.assertIsNone(hub.kv_get(hub.CHECK_MARKS[0] + str(scout_open_cid)))
+        self.assertIsNone(hub.kv_get(hub.ACCOUNT_REFUSED + "scout"))
+
+        # desk stays untouched.
+        self.assertIsNotNone(hub.q1("SELECT 1 FROM signin_jobs WHERE agent='desk'"))
+        self.assertIn(desk_lid, hub.LIVE_LOGINS)
+        self.assertIsNotNone(hub.q1("SELECT last_seen FROM agents WHERE name='desk'")["last_seen"])
+        self.assertIsNotNone(hub.q1("SELECT 1 FROM agent_usage WHERE name='desk'"))
+        self.assertIsNotNone(hub.q1("SELECT 1 FROM agent_limits WHERE agent='desk'"))
+        self.assertEqual([r["state"] for r in hub.q("SELECT state FROM machine_checks WHERE agent='desk' ORDER BY id")],
+                         ["completed", "requested"])
+        self.assertEqual(hub.kv_get(hub.CHECK_MARKS[0] + str(desk_cid)), "1")
+        self.assertEqual(hub.kv_get(hub.CHECK_MARKS[0] + str(desk_open_cid)), "1")
+        self.assertIsNotNone(hub.kv_get(hub.ACCOUNT_REFUSED + "desk"))
+
+        # A same-server retry after a failed install does not wipe new records on mac2.
+        self.assertEqual(self.service(f"/server/mac2/jobs/{receipt['job']}",
+                                      {"state": "failed", "step": "sign_in", "detail": "Stopped."}, source=MAC2)[0], 200)
+        hub.q("INSERT OR REPLACE INTO agents(name,last_seen) VALUES('scout',?)", (t0,))
+        hub.q("INSERT OR REPLACE INTO agent_usage(name,data) VALUES('scout',?)", (json.dumps({"tokens": None}),))
+        status, again = self.move("scout", "mac2")
+        self.assertEqual(status, 200, again)
+        self.assertEqual(hub.q1("SELECT last_seen FROM agents WHERE name='scout'")["last_seen"], t0)
+        self.assertIsNotNone(hub.q1("SELECT 1 FROM agent_usage WHERE name='scout'"))
+
+    def test_move_asks_for_old_unit_sign_out_only_when_last_agent_leaves(self):
+        """Wave 21-B Point 2: move_agent asks for the old unit's sign-out when its last agent leaves a sign-in
+        runtime unit, and does not ask while another agent remains in that unit or for an API-key runtime."""
+        self.joined("mac2", "mac", source=MAC2)
+        self.joined("mac3", "mac", source="127.0.0.13")
+        # 1. Shared legacy OS user on box: scout and peer share fleet-shared on Codex. Moving scout first does NOT
+        # ask for sign-out because peer still uses Codex in fleet-shared; moving peer next DOES ask for sign-out.
+        team = self.origin_team()
+        team["agents"]["scout"]["user"] = "fleet-shared"
+        team["agents"]["peer"] = dict(team["agents"]["scout"])
+        (self.kit / "team.json").write_text(json.dumps(team, indent=2) + "\n")
+        git("commit", "-q", "-am", "shared legacy user on box", cwd=self.kit)
+        git("push", "-q", "origin", "HEAD", cwd=self.kit)
+        hub._revision_cache.update(at=0.0, value=None)
+        hub.TEAM = json.loads(json.dumps(team))
+        hub.q("INSERT OR REPLACE INTO agent_keys(agent,sha256,created,source) VALUES('peer',?,?,'server')",
+              (sha("peer"), hub.now()))
+
+        status, r1 = self.move("scout", "mac2")
+        self.assertEqual(status, 200, r1)
+        first_msg = hub.q1("SELECT text FROM events WHERE agent='manager' AND text LIKE '%moved scout%' ORDER BY id DESC LIMIT 1")["text"]
+        self.assertNotIn("sign Codex out", first_msg)
+        self.assertIsNone(hub.q1("SELECT 1 FROM log WHERE what LIKE '%asked for sign-out%scout%'"))
+
+        status, r2 = self.move("peer", "mac3")
+        self.assertEqual(status, 200, r2)
+        second_msg = hub.q1("SELECT text FROM events WHERE agent='manager' AND text LIKE '%moved peer%' ORDER BY id DESC LIMIT 1")["text"]
+        self.assertIn("as fleet-shared on box", second_msg)
+        self.assertIn("sign Codex out", second_msg)
+        self.assertIsNotNone(hub.q1("SELECT 1 FROM log WHERE what LIKE '%asked for sign-out of codex on box (fleet-shared)%'"))
+
+        # 2. API-key runtime (Grok) leaving its unit asks for no OAuth sign-out.
+        self.joined("box2", "linux", source="127.0.0.14", user="fleet")
+        self.assertEqual(self.reading("box2", source="127.0.0.14", os_name="Ubuntu 24.04.1 LTS",
+                                      features=[hub.INSTALL_KEY, hub.SERVER_MODEL_ACCOUNTS])[0], 200)
+        team = self.origin_team()
+        team["logins"] = {"bws://11111111-1111-1111-1111-111111111111": {
+            "kind": "api_key", "title": "xAI Key", "env": "MODEL_XAI_KEY", "site": "https://api.x.ai"}}
+        team["accounts"] = {"grok-key": {"kind": "key", "provider": "xai", "title": "Grok",
+                                         "secret": "bws://11111111-1111-1111-1111-111111111111"}}
+        team["agents"]["grokbot"] = {"role": "worker", "runtime": "grok", "machine": "box", "can": ["shell", "web"],
+                                     "start": "grok agent stdio", "account": "grok-key", "vault": "none"}
+        (self.kit / "team.json").write_text(json.dumps(team, indent=2) + "\n")
+        git("commit", "-q", "-am", "add grokbot on box", cwd=self.kit)
+        git("push", "-q", "origin", "HEAD", cwd=self.kit)
+        hub._revision_cache.update(at=0.0, value=None)
+        hub.TEAM = json.loads(json.dumps(team))
+        hub.q("INSERT OR REPLACE INTO agent_keys(agent,sha256,created,source) VALUES('grokbot',?,?,'server')",
+              (sha("grokbot"), hub.now()))
+        status, r3 = self.move("grokbot", "box2")
+        self.assertEqual(status, 200, r3)
+        grok_msg = hub.q1("SELECT text FROM events WHERE agent='manager' AND text LIKE '%moved grokbot%' ORDER BY id DESC LIMIT 1")["text"]
+        self.assertNotIn("sign ", grok_msg)
+        self.assertIsNone(hub.q1("SELECT 1 FROM log WHERE what LIKE '%asked for sign-out%grokbot%'"))
+
     def shape(self, step):
         """The step of the slider "Your fleet's servers" that the owner chose last, as set_shape keeps it (None: no
         step)."""

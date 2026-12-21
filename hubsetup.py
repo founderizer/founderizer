@@ -5869,6 +5869,12 @@ def cloud_gate_install(root, p, *, listen, run, kit, python, sleep, with_mainten
     return "made" if changed or written[0] else "there"
 
 
+# The hub's own name in each post to the platform: Cloudflare's edge on platform.founderizer.com refuses Python's
+# default "Python-urllib/3.x" with 403 error 1010 before the platform sees it, so a first boot that sent no name of its
+# own was refused for every Cloud hub. It is the word that releases.HUB_AGENT sends to the same platform.
+CLOUD_AGENT = "founderizer-hub"
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """A redirect is an answer, never a second request: the callback token goes to its one address alone."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -5881,7 +5887,8 @@ def cloud_post(url, data, timeout=CLOUD_CALLBACK_ANSWER):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect,
                                          urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     request = urllib.request.Request(url, data=data, method="POST",
-                                     headers={"Content-Type": "application/json", "Accept": "application/json"})
+                                     headers={"Content-Type": "application/json", "Accept": "application/json",
+                                              "User-Agent": CLOUD_AGENT})
     try:
         with opener.open(request, timeout=timeout) as answer:
             status, body, headers = answer.status, answer.read(CLOUD_FILE_MOST), answer.headers
