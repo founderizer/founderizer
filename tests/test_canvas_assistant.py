@@ -10,6 +10,7 @@ python3 -m unittest -v test_canvas_assistant
 """
 
 import copy
+import json
 import unittest
 
 import canvas_assistant
@@ -381,6 +382,7 @@ class ProposalAndHubRouteTests(test_ui_api.OwnerAPI):
         self.assertEqual(mgr_rem["cards"], [])
 
     def test_hub_templates_and_assistant_propose_routes_are_owner_gated_and_proposal_only(self):
+        hub.kv_set(hub.FIRST_RESULT, hub.FIRST_BEFORE)      # a fleet past its first job: the whole canvas is open
         db_id = hub.kv_get("db_id")
         status, state = self.request("/ui/state")
         self.assertEqual(status, 200)
@@ -427,6 +429,7 @@ class ProposalAndHubRouteTests(test_ui_api.OwnerAPI):
 
 
     def test_hub_propose_route_refuses_empty_and_malformed_canvas_with_400_never_500(self):
+        hub.kv_set(hub.FIRST_RESULT, hub.FIRST_BEFORE)      # a fleet past its first job: the owner's canvas is read
         db_id = hub.kv_get("db_id")
         for nodes, code in (([], "missing_manager"), ([None], "invalid_node"),
                             ([{"id": "manager", "role": ["manager"], "display_name": "J", "title": "T"}], "invalid_role"),
@@ -451,6 +454,96 @@ class ProposalAndHubRouteTests(test_ui_api.OwnerAPI):
         self.assertEqual(status, 200, proposed)
         self.assertEqual(proposed["cards"][0]["operations"][0]["capabilities"], ["web"])
 
+    def test_first_job_route_reads_the_live_team_and_holds_manager_plus_one_specialist(self):
+        """The Day-0 bypass: while the first job runs (first_jobs_open), a canvas that the client sends must not
+        hide the live team's specialist, and no card may add a second agent, a lead, or a Shell-on specialist."""
+        db_id = hub.kv_get("db_id")
+        hub.settle_first_jobs()             # the first start of a customer's fleet: no worker
+        self.assertTrue(hub.first_jobs_open())
+        manager_only = [{"id": "manager", "role": "manager", "display_name": "Nova", "title": "Fleet Manager"}]
+
+        # Only the Manager: the first card adds one worker under the Manager, Shell-off, also for "Lead" words.
+        status, proposed = self.request("/ui/company/assistant/propose", {"db": db_id, "message": "Add a Sales Lead"})
+        self.assertEqual(status, 200, proposed)
+        op = proposed["cards"][0]["operations"][0]
+        self.assertEqual((op["role"], op["reports_to"], op["capabilities"]), ("worker", "manager", ["web"]))
+
+        # The first agent is there: a client canvas with the Manager alone is not read, and a second agent is refused.
+        hub.TEAM["agents"]["mara"] = {"role": "worker", "title": "Client emails", "reports_to": "manager", "can": ["web"]}
+        team_before = copy.deepcopy(hub.TEAM)
+        for body in ({"message": "Add a Support Specialist", "nodes": manager_only},
+                     {"message": "Add a Support Specialist"},
+                     {"message": "Add billing", "nodes": manager_only, "model_output": (
+                         '<canvas_proposal>{"operations":[{"op":"add_agent","id":"billing","display_name":"Clara",'
+                         '"role":"worker","title":"Billing","reports_to":"manager"}]}</canvas_proposal>')}):
+            status, refused = self.request("/ui/company/assistant/propose", {"db": db_id, **body})
+            self.assertEqual(status, 400, (body, refused))
+            self.assertEqual(refused["error"], "first_job_team")
+            self.assertEqual(refused["message"], "At most 2 agents per company canvas.")
+        self.assertEqual(hub.TEAM, team_before)
+
+        # Past the first result, the canvas is the owner's again.
+        hub.kv_set(hub.FIRST_RESULT, hub.FIRST_BEFORE)
+        status, proposed = self.request("/ui/company/assistant/propose", {"db": db_id, "message": "Add a Sales Lead"})
+        self.assertEqual(status, 200, proposed)
+        self.assertEqual(proposed["cards"][0]["operations"][0]["role"], "lead")
+
+
+class FirstJobAndBlueprintTests(unittest.TestCase):
+    MANAGER = [{"id": "manager", "role": "manager", "display_name": "Nova", "title": "Fleet Manager"}]
+
+    def proposal(self, ops):
+        return "<canvas_proposal>" + json.dumps({"operations": ops}) + "</canvas_proposal>"
+
+    def test_first_job_cards_hold_manager_plus_one_shell_off_specialist(self):
+        mara = {"op": "add_agent", "id": "mara", "display_name": "Mara", "role": "worker", "title": "Client emails",
+                "reports_to": "manager", "capabilities": ["shell", "web", "browser"]}
+        got = canvas_assistant.propose_turn("Add mara", self.MANAGER, model_output=self.proposal([mara]),
+                                            first_job=True)
+        self.assertEqual(got["cards"][0]["operations"][0]["capabilities"], ["web"],
+                         "model output must not turn the Shell box on for the first specialist")
+        self.assertEqual(got["cards"][0]["preview_count"], 2)
+        refused = (
+            [mara, dict(mara, id="leo", display_name="Leo", title="Invoices")],      # a second agent
+            [dict(mara, role="lead")],                                                # a lead brings a team
+        )
+        for ops in refused:
+            with self.assertRaises(canvas_assistant.CanvasError) as e:
+                canvas_assistant.propose_turn("Add", self.MANAGER, model_output=self.proposal(ops), first_job=True)
+            self.assertEqual((e.exception.code, e.exception.message),
+                             ("first_job_team", "At most 2 agents per company canvas."))
+        # Without the first job the same lead card is valid, and the given boxes stay as the owner's.
+        got = canvas_assistant.propose_turn("Add", self.MANAGER, model_output=self.proposal([dict(mara, role="lead")]))
+        self.assertEqual(got["cards"][0]["operations"][0]["capabilities"], ["shell", "web", "browser"])
+
+    def test_blueprints_are_manager_plus_one_specialist_with_a_sample_preview(self):
+        bps = canvas_assistant.blueprints()
+        self.assertEqual([b["blueprint_id"] for b in bps], ["client-emails", "invoices", "quotes", "sales"])
+        titles = [j["title"] for j in hub.FIRST_JOBS]
+        for bp in bps:
+            self.assertEqual(titles.count(bp["first_job_id"]), 1, bp["blueprint_id"])
+            nodes = bp["nodes"]
+            self.assertEqual([n["role"] for n in nodes], ["manager", "worker"])
+            self.assertEqual(nodes[0]["capabilities"], ["shell", "web"], "the Manager is Shell-on")
+            self.assertEqual(nodes[1]["reports_to"], "manager")
+            self.assertEqual(nodes[1]["capabilities"], canvas_assistant.default_capabilities("worker", nodes[1]["title"]))
+            self.assertEqual(bp["preview"], {"kind": "sample_output", "label": "sample output", "runs": "none"})
+            self.assertEqual(canvas_assistant.validate_cards(
+                [{"prompt": "Start", "operations": [dict(nodes[1], op="add_agent")]}], nodes[:1],
+                first_job=True)[0]["preview_count"], 2)
+        self.assertEqual(canvas_assistant.blueprint("client-emails")["nodes"][1]["display_name"], "Mara")
+        self.assertIsNone(canvas_assistant.blueprint("nope"))
+        # Role packs compose: the first pack's title, the instructions in order, and only the boxes that all give.
+        a, b = canvas_assistant.ROLE_PACKS["client-emails"], canvas_assistant.ROLE_PACKS["sales"]
+        both = canvas_assistant.compose_role_packs(["client-emails", "sales"])
+        self.assertEqual(both["title"], a["title"])
+        self.assertEqual(both["instructions"], a["instructions"] + " " + b["instructions"])
+        self.assertEqual(both["capabilities"], [c for c in a["capabilities"] if c in b["capabilities"]])
+        self.assertEqual(both["first_job_id"], a["first_job_id"])
+        with self.assertRaises(canvas_assistant.CanvasError):
+            canvas_assistant.compose_role_packs(["nope"])
+
+
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
     suite.addTests(loader.loadTestsFromTestCase(CanvasOperationsTests))
@@ -460,6 +553,8 @@ def load_tests(loader, _tests, _pattern):
     suite.addTest(ProposalAndHubRouteTests("test_model_proposal_validator_and_deterministic_commands"))
     suite.addTest(ProposalAndHubRouteTests("test_hub_templates_and_assistant_propose_routes_are_owner_gated_and_proposal_only"))
     suite.addTest(ProposalAndHubRouteTests("test_hub_propose_route_refuses_empty_and_malformed_canvas_with_400_never_500"))
+    suite.addTest(ProposalAndHubRouteTests("test_first_job_route_reads_the_live_team_and_holds_manager_plus_one_specialist"))
+    suite.addTests(loader.loadTestsFromTestCase(FirstJobAndBlueprintTests))
     return suite
 
 

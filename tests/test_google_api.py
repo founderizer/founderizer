@@ -595,6 +595,42 @@ class GoogleApiTest(unittest.TestCase):
         self.assertNotIn("pageToken", args(self.g.requests[-1]))
         self.assertEqual(len(self.g.find("GET", "/gmail/v1/users/me/labels")), 1)
 
+    def test_gmail_replied_selection_reads_headers_only(self):
+        """The Sent-style selection: the people that the owner wrote to in Sent, and the Inbox mail from them, by
+        headers alone. No message is read whole, and no snippet of an unselected mail comes back."""
+        lists = {"SENT": [{"id": "s1", "threadId": "t1"}, {"id": "s2", "threadId": "t2"}],
+                 "INBOX": [{"id": "i1", "threadId": "t1"}, {"id": "i2", "threadId": "t3"}, {"id": "i3", "threadId": "t4"}]}
+
+        def listed(handler, req):
+            label = args(req).get("labelIds", "")
+            data = json.dumps({"messages": lists.get(label, [])}).encode()
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(data)))
+            handler.end_headers()
+            handler.wfile.write(data)
+        self.g.on("GET", "/gmail/v1/users/me/messages", listed)
+        heads = {"s1": [("To", "Ana <ana@client.com>, owner@example.com"), ("Cc", "no-reply@shop.com")],
+                 "s2": [("To", "tom@client.com")],
+                 "i1": [("From", "Ana <ANA@client.com>")],
+                 "i2": [("From", "news@shop.com"), ("List-Id", "<news.shop.com>")],
+                 "i3": [("From", "stranger@else.com")]}
+        for mid, h in heads.items():
+            self.g.on("GET", "/gmail/v1/users/me/messages/" + mid, {
+                "id": mid, "threadId": "t", "snippet": "PRIVATE BODY TEXT",
+                "payload": {"headers": [{"name": n, "value": v} for n, v in h]}})
+        got = google.gmail_replied_selection(ACCESS, after=1, own=("owner@example.com",))
+        self.assertEqual(got, {"contacts": ["ana@client.com", "tom@client.com"], "selected": [("t1", "i1")],
+                               "whole": True})
+        self.assertNotIn("PRIVATE", json.dumps(got))
+        reads = [r for r in self.g.requests if r["path"].startswith("/gmail/v1/users/me/messages/")]
+        self.assertEqual(len(reads), 5)
+        for r in reads:
+            self.assertEqual(args(r)["format"], "metadata", r["path"])
+        self.assertEqual(google.replied_contacts([{"to": "a@x.com", "cc": "mailer-daemon@x.com"}], own=("a@x.com",)), [])
+        self.assertEqual(google.select_replied([{"id": "m", "thread": "t", "from": "B <b@x.com>"}], ["b@x.com"]),
+                         [("t", "m")])
+
     def test_gmail_message(self):
         plain = "Hello Ana,\r\nthe plan is ready??? ✓\r\n".encode()
         self.assertTrue("-" in b64(plain) or "_" in b64(plain))      # a base64url body, not base64

@@ -695,6 +695,51 @@ def gmail_ids(access, label_ids, after, before=None, limit=500):
     raise GoogleError("Gmail's list of messages did not end")      # no answer to use: not "more than the limit"
 
 
+
+SENT_HEADERS = ("To", "Cc")
+INBOX_HEADERS = ("From", "Auto-Submitted", "Precedence", "List-Id", "X-Auto-Response-Suppress")
+
+
+def replied_contacts(sent_heads, own=()):
+    """The addresses that the owner wrote to: To and Cc of the Sent heads, without the owner's own addresses and
+    without automatic senders (no-reply and the like). Sorted."""
+    mine = {str(a).strip().lower() for a in own or ()}
+    found = set()
+    for h in sent_heads or ():
+        for addr in extract_addresses(h.get("to"), h.get("cc")):
+            if addr not in mine and not is_automatic_mail({"from": addr}):
+                found.add(addr)
+    return sorted(found)
+
+
+def select_replied(heads, contacts):
+    """[(thread id, message id)] of the heads whose From is one of contacts, without automatic mail."""
+    wanted = set(contacts or ())
+    return [(h.get("thread"), h.get("id")) for h in heads or ()
+            if not is_automatic_mail(h) and any(a in wanted for a in extract_addresses(h.get("from")))]
+
+
+def _meta_head(access, message_id, names):
+    """The named headers of one message, read with format=metadata: no body, and no snippet is kept."""
+    msg = _gmail(access, "GET", "/messages/" + _q(message_id), {"format": "metadata", "metadataHeaders": list(names)})
+    h = _headers(msg.get("payload"))
+    return {name.lower().replace("-", "_"): h.get(name.lower(), "") for name in names}
+
+
+def gmail_replied_selection(access, after, before=None, own=(), limit=200):
+    """The Sent-style selection of the owner's mail, by headers only: the people that the owner wrote to in Sent
+    since the second `after`, and the Inbox mail from them. {"contacts", "selected": [(thread id, message id)],
+    "whole"}. Each message is read with format=metadata and a fixed header set, so no unselected mail's body or
+    snippet reaches a caller, and a model reads only the selected ones afterwards. whole is False when a list was
+    cut at `limit` (gmail_ids)."""
+    sent, whole = gmail_ids(access, ["SENT"], after, before, limit)
+    contacts = replied_contacts([_meta_head(access, m, SENT_HEADERS) for _, m in sent], own)
+    if not contacts:
+        return {"contacts": [], "selected": [], "whole": whole}
+    inbox, whole_inbox = gmail_ids(access, ["INBOX"], after, before, limit)
+    heads = [dict(_meta_head(access, m, INBOX_HEADERS), thread=t, id=m) for t, m in inbox]
+    return {"contacts": contacts, "selected": select_replied(heads, contacts), "whole": whole and whole_inbox}
+
 def reply_subject(subject, reply):
     """The subject that an email has when it goes out: its own, or, for a reply (a dict with the subject of the email
     that it answers) with none, "Re: " and that subject, once. P1 T6's text of a draft (hub.draft_mail) shows this

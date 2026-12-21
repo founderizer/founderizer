@@ -2459,8 +2459,12 @@ class UiRoutes:
         generation = kv_get("db_id")
         if data.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
+        # While the first job runs, the live team is the canvas: a client's nodes could hide the first agent and pass
+        # a second one (the Day-0 bypass), and each card holds the Manager + 1 Specialist (canvas_assistant first_job).
+        first_job = first_jobs_open()
         with LOCK:
-            nodes = data.get("nodes") if isinstance(data.get("nodes"), list) else canvas_assistant.team_to_canvas_nodes(TEAM)
+            nodes = data.get("nodes") if isinstance(data.get("nodes"), list) and not first_job else \
+                canvas_assistant.team_to_canvas_nodes(TEAM)
         try:
             result = canvas_assistant.propose_turn(
                 message=data.get("message"),
@@ -2468,6 +2472,7 @@ class UiRoutes:
                 company_name=str(data.get("company_name") or ""),
                 model_output=data.get("model_output"),
                 website=data.get("website"),
+                first_job=first_job,
             )
         except canvas_assistant.CanvasError as e:
             return self.json(400, {"error": e.code, "message": e.message}, {"Cache-Control": "no-store"})

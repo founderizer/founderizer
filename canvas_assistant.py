@@ -27,6 +27,7 @@ MAX_NODES = 64
 MAX_CARDS = 6
 MAX_OPS_PER_CARD = 12
 MAX_MESSAGE_LEN = 4000
+FIRST_JOB_AGENTS = 2          # while the fleet's first job runs (hub first_jobs_open): the Manager and 1 Specialist
 
 AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 RESERVED_IDS = frozenset({"owner", "hub", "system", "admin", "fleet", "all", "everyone", "none", "null"})
@@ -287,6 +288,89 @@ def default_capabilities(role, title):
     return ["shell", "web", "browser"] if BROWSER_TITLE_RE.search(title) else ["shell", "web"]
 
 
+# Day-0 Role Packs and Workflow Blueprints: data only, hub side. A blueprint's id is the app's first job
+# (Onboarding.swift OnboardingJob), and its first_job_id is the title of exactly one hub FIRST_JOBS entry. Each is
+# Job-First: the Manager (Shell-on) and 1 Specialist (fail-closed boxes). Its preview is the app's own sample output,
+# marked so: nothing runs off the hub for it, and no planned agent is stored (no table).
+ROLE_PACKS = {
+    pack["id"]: dict(pack, capabilities=default_capabilities("worker", pack["title"])) for pack in (
+        {"id": "client-emails", "title": "Client emails", "first_job_id": "Client emails", "instructions":
+            "Read the client emails and write a reply to each as a draft for the owner to approve."},
+        {"id": "invoices", "title": "Invoices and payments", "first_job_id": "Invoices", "instructions":
+            "Check which invoices are paid and which are late, and write each reminder as a draft for the owner "
+            "to approve."},
+        {"id": "quotes", "title": "Quotes and orders", "first_job_id": "Quotes and orders", "instructions":
+            "Read the requests for quotes and the orders, and write each answer as a draft for the owner to approve."},
+        {"id": "sales", "title": "Sales follow-up", "first_job_id": "Sales follow-up", "instructions":
+            "Find the clients who wait for an answer or a call, and write each message as a draft for the owner to "
+            "approve."},
+    )
+}
+BLUEPRINT_SPECIALISTS = (("client-emails", "mara", "Mara"), ("invoices", "leo", "Leo"), ("quotes", "noa", "Noa"),
+                         ("sales", "hugo", "Hugo"))
+SAMPLE_PREVIEW = {"kind": "sample_output", "label": "sample output", "runs": "none"}
+
+
+def compose_role_packs(pack_ids):
+    """One Specialist from several Role Packs: the first pack's title and first job, the instructions in order, and
+    only the boxes that every pack gives (fail closed)."""
+    packs = [ROLE_PACKS.get(p) if isinstance(p, str) else None for p in pack_ids or ()]
+    if not packs or None in packs:
+        raise CanvasError("unknown_role_pack", "Unknown role pack.")
+    return {"id": "+".join(p["id"] for p in packs), "title": packs[0]["title"],
+            "first_job_id": packs[0]["first_job_id"],
+            "instructions": " ".join(p["instructions"] for p in packs),
+            "capabilities": [c for c in packs[0]["capabilities"] if all(c in p["capabilities"] for p in packs)]}
+
+
+def blueprints():
+    """The Day-0 Workflow Blueprints, in the app's order (new copies)."""
+    out = []
+    for bid, sid, name in BLUEPRINT_SPECIALISTS:
+        pack = compose_role_packs([bid])
+        out.append({
+            "blueprint_id": bid,
+            "first_job_id": pack["first_job_id"],
+            "role_packs": [bid],
+            "nodes": [
+                _node("manager", "Nova", "manager", "Fleet Manager",
+                      "Plan the work, check it, and take what needs the owner up to them.", capabilities=("shell", "web")),
+                _node(sid, name, "worker", pack["title"], pack["instructions"], reports_to="manager",
+                      capabilities=pack["capabilities"]),
+            ],
+            "preview": dict(SAMPLE_PREVIEW),
+        })
+    return out
+
+
+def blueprint(blueprint_id):
+    return next((b for b in blueprints() if b["blueprint_id"] == blueprint_id), None)
+
+
+def _first_job_ops(ops):
+    """While the first job runs, an added agent gets no box beyond its fail-closed default (model output cannot turn
+    the Shell box on); a copy, so the card shows what is checked."""
+    out = []
+    for op in ops:
+        if isinstance(op, dict) and op.get("op") == "add_agent" and isinstance(op.get("capabilities"), list):
+            allowed = default_capabilities("worker", op.get("title"))
+            op = dict(op, capabilities=[c for c in op["capabilities"] if c in allowed])
+        out.append(op)
+    return out
+
+
+def _first_job_check(before, preview):
+    """While the first job runs, a card may add only 1 Specialist: a worker under the Manager, beside the Manager
+    alone. A card that adds no agent (rename, remove, invite) stays open, also on a bigger live team."""
+    known = {n["id"] for n in before}
+    manager_id = next(n["id"] for n in preview if n["role"] == "manager")
+    added = [n for n in preview if n["id"] not in known]
+    others = [n for n in preview if n["role"] != "manager"]
+    if added and (len(others) > FIRST_JOB_AGENTS - 1 or
+                  any(n["role"] != "worker" or (n["reports_to"] or manager_id) != manager_id for n in added)):
+        raise CanvasError("first_job_team", f"At most {FIRST_JOB_AGENTS} agents per company canvas.")
+
+
 def _lookup(by_id, nid):
     """The node with id `nid`, or None for a missing or non-text id (an unhashable id must never raise TypeError)."""
     return by_id.get(nid) if isinstance(nid, str) else None
@@ -515,8 +599,9 @@ def apply_operations(nodes, operations):
     return working
 
 
-def validate_cards(cards, current_nodes):
-    """Validate proposed `CanvasDecisionCard`s against `current_nodes`; raises CanvasError if any card is invalid."""
+def validate_cards(cards, current_nodes, first_job=False):
+    """Validate proposed `CanvasDecisionCard`s against `current_nodes`; raises CanvasError if any card is invalid.
+    first_job (hub first_jobs_open): each card also holds the Job-First team, Manager + 1 Specialist (hub side only)."""
     if not isinstance(cards, list) or len(cards) > MAX_CARDS:
         raise CanvasError("invalid_cards", f"At most {MAX_CARDS} decision cards per turn.")
     validated = []
@@ -534,7 +619,11 @@ def validate_cards(cards, current_nodes):
         ops = raw.get("operations")
         if not isinstance(ops, list) or not ops:
             raise CanvasError("empty_card_operations", "Each decision card needs at least one operation.")
+        if first_job:
+            ops = _first_job_ops(ops)
         preview = apply_operations(current_nodes, ops)
+        if first_job:
+            _first_job_check(_normalize_canvas(current_nodes)[0], preview)
         validated.append({
             "id": cid,
             "prompt": prompt,
@@ -547,7 +636,7 @@ def validate_cards(cards, current_nodes):
     return validated
 
 
-def parse_model_proposal(raw_text, current_nodes):
+def parse_model_proposal(raw_text, current_nodes, first_job=False):
     """Parse and strictly validate a `<canvas_proposal>{...}</canvas_proposal>` block emitted by a Manager turn.
 
     Any invalid operation or rule violation (deleting Manager, Manager human invite, cycle, secret leak) causes the
@@ -582,7 +671,7 @@ def parse_model_proposal(raw_text, current_nodes):
             "skip_label": str(payload.get("skip_label") or "Skip"),
             "operations": payload["operations"],
         }]
-    cards = validate_cards(raw_cards or [], current_nodes)
+    cards = validate_cards(raw_cards or [], current_nodes, first_job)
     return {"reply": reply, "cards": cards}
 
 
@@ -617,8 +706,9 @@ def _find_node(nodes, text):
     return None
 
 
-def propose_turn(message, current_nodes, company_name="", model_output=None, website=None):
-    """Produce validated `CanvasDecisionCard` proposals for one assistant chat turn (proposal-only, zero mutations)."""
+def propose_turn(message, current_nodes, company_name="", model_output=None, website=None, first_job=False):
+    """Produce validated `CanvasDecisionCard` proposals for one assistant chat turn (proposal-only, zero mutations).
+    first_job: the hub's first_jobs_open(), which the caller passes with the live team as current_nodes."""
     if not isinstance(message, str) or not message.strip():
         raise CanvasError("empty_message", "Write a short instruction for your team.")
     if len(message) > MAX_MESSAGE_LEN:
@@ -636,7 +726,7 @@ def propose_turn(message, current_nodes, company_name="", model_output=None, web
         website_info = {"url": safe_website_url(website), "source": "untrusted_website_data", "requires_owner_preview": True}
 
     if model_output is not None:
-        parsed = parse_model_proposal(model_output, normalized_nodes)
+        parsed = parse_model_proposal(model_output, normalized_nodes, first_job)
         out = {"reply": parsed["reply"], "cards": parsed["cards"]}
         if website_info:
             out["website"] = website_info
@@ -707,9 +797,9 @@ def propose_turn(message, current_nodes, company_name="", model_output=None, web
         raw_role = m_add.group(1).strip().rstrip(".")
         parent_hint = (m_add.group(2) or "").strip()
         is_lead = bool(re.search(r"\b(?:lead|head|director|vp)\b", raw_role, re.IGNORECASE))
-        role = "lead" if is_lead else "worker"
+        role = "lead" if is_lead and not first_job else "worker"
         parent = _find_node(normalized_nodes, parent_hint) if parent_hint else manager
-        if parent is None or parent["role"] not in ("manager", "lead"):
+        if first_job or parent is None or parent["role"] not in ("manager", "lead"):
             parent = manager
         title = _display_from_title(raw_role)
         nid = _slug_id(title, taken)
@@ -730,7 +820,7 @@ def propose_turn(message, current_nodes, company_name="", model_output=None, web
             "accept_label": "Add to team",
             "skip_label": "Skip",
             "operations": ops,
-        }], normalized_nodes)
+        }], normalized_nodes, first_job)
         return {
             "reply": f"I drafted {title} under {parent['display_name']}. Apply the card to place them on your canvas.",
             "cards": cards,

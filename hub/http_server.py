@@ -453,8 +453,9 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         if who == "owner":
             return True if address_only else self.owner_key_allowed()
         self.works_for(who)             # before the next line: a name that left since its route looked it up is held
-        if who not in agents():         # by the lock too, at the route's next take of it
-            return True
+        if who not in agents():         # by the lock too, and answers 404 here as below, never passes on to its route
+            self.json(404, {"error": "unknown agent"})
+            return False
         token, keyed, shared = self.bearer(), agent_key(who) is not None, shared_machine(who)
         # A rename holds the lock for its whole commit, so this call may have waited in agent_key while its name left.
         # It must not read `no_key`: its helper would delete the key file that the rename's job moves.

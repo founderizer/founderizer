@@ -143,6 +143,30 @@ class Routes(OwnerAPI):
         self.assertEqual(ack("beta")[1].get("auth"), "key_required")             # never the address rule again
         self.assertEqual(ack("beta", token=KEYS["beta"])[1].get("auth"), "no_key")
 
+    def test_an_agent_removed_during_the_call_gets_404_from_allowed(self):
+        """allowed() for a name that left the fleet between its route's look-up and the check after works_for: 404
+        (unknown agent) and False, as the check after agent_key answers (the coverage review of T-13199), for a helper
+        route and a broker route alike, with no key and with one. The bug: True, so the route went on for a name that
+        is gone, held only at its next take of the lock, and a route that took none answered as if it were there."""
+        self.register("solo")
+        for broker, token in ((False, None), (True, None), (False, KEYS["solo"]), (True, KEYS["solo"])):
+            said, team = [], json.loads(json.dumps(hub.TEAM))
+            handler = hub.Handler.__new__(hub.Handler)
+            handler.client_address = (SOLO, 4321)
+            handler.headers = {"Authorization": "Bearer " + token} if token else {}
+            handler.json = lambda code, body, headers=None: said.append((code, body))
+            handler.helper_generation_ok = lambda: True
+            handler.broker_allowed = lambda who: True
+
+            def leaves(agent):
+                hub.TEAM["agents"].pop(agent)               # the owner removes solo while its call runs
+            handler.works_for = leaves
+            try:
+                self.assertIs(handler.allowed("solo", broker=broker), False, (broker, token))
+                self.assertEqual(said, [(404, {"error": "unknown agent"})], (broker, token))
+            finally:
+                hub.TEAM["agents"]["solo"] = team["agents"]["solo"]
+
     def test_a_name_whose_machine_has_no_address_is_refused_from_every_caller(self):
         """An agent whose machine is in no "addresses" was taken from any caller, with no key and no credential: the
         address check was skipped where there was no address, and one address names nobody is not the same as no
