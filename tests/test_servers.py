@@ -1795,10 +1795,16 @@ class ServerService(Servers):
             user, rest = rest[3], rest[6:]
             home = self.made.get(user, "/home/" + user)
             self.assertEqual(rest[:3], [f"HOME={home}", f"XDG_RUNTIME_DIR=/run/user/{(self.accounts(user) or (0,))[0]}",
-                                        f"PATH={home}/.local/bin:{self.mod.AGENT_PATH}"], argv)
+                                        f"PATH={self.mod.AGENT_PATH}"], argv)      # Tess T-12928 finding 3
             rest = rest[3:]
         if rest[:2] in (["sh", "-c"], ["/bin/sh", "-c"]) and rest[2].startswith('cd "$1" && shift'):
             folder, rest = rest[4], rest[5:]
+        # the agent's own code, in its manager: from its folder (in_folder), else from its home (Tess T-13046 finding 1)
+        wraps = self.mod.IN_MANAGER if folder else self.mod.in_manager(self.made.get(user, "/home/" + str(user)))
+        if rest[:len(wraps)] == wraps:
+            self.assertTrue(user, argv)
+            rest = rest[len(wraps):]
+        self.assertFalse(rest[:1] == ["/usr/bin/systemd-run"], f"a manager's run from another folder: {argv}")
         return user, folder, rest
 
     def hub_client(self, key=None, source=NEW):
@@ -1819,7 +1825,7 @@ class ServerService(Servers):
             if user and user not in self.made:
                 return 1, "", f"sudo: a password is required for {user}"
             where = folder or cwd
-            if inner[:2] in (["sh", "-c"], ["/bin/sh", "-c"]) and inner[2].startswith("command -v"):
+            if inner[:2] in (["sh", "-c"], ["/bin/sh", "-c"]) and "command -v" in inner[2]:     # agent_exe's look
                 path = self.exe_of(inner[-1], self.made.get(user) or self.home)
                 return (0, path, "") if path else (1, "", "")
             if inner[0] == "git" or inner[0] in ("cat", "test") or inner[:3] == ["rm", "-rf", "--"] or \
@@ -2946,6 +2952,65 @@ class ServerService(Servers):
         self.assertEqual(self.servers()[1]["mini"]["job"]["state"], "done")
         self.assertEqual([argv[1:] for argv, _cwd, _user in self.commands if argv[1:3] == ["fleet.py", "install-pinned"]],
                          [["fleet.py", "install-pinned", "opencode"]])
+
+    def test_t12989_4_the_agents_own_runtime_comes_first_and_every_runtime_runs_in_its_manager(self):
+        """Tess T-12989 finding 4. Bug: the look finds a system-wide /usr/bin/claude before the agent's own
+        ~/.local/bin/claude (worker-1 has both), so the server reads another copy than the agent runs; and a runtime
+        outside the agent's home runs as sudo's child, outside its manager, though it reads settings that the agent
+        writes and that can name commands."""
+        self.join_linux()
+        svc = self.service()
+        self.agent_user_made("fleet-scout")
+        raw = []
+        def run(argv, cwd=None, timeout=120, env=None):
+            raw.append([str(a) for a in argv])
+            inner = self.becomes(argv)[2]
+            look = inner[:2] == ["/bin/sh", "-c"] and "command -v" in inner[2]
+            return (0, "/usr/bin/claude", "") if look else (0, "", "")
+        svc.run = run
+        self.assertEqual(svc.agent_exe("claude", "fleet-scout"), "/usr/bin/claude")
+        look = self.becomes(raw[-1])[2]
+        # the look itself, by the real shell: the agent's own copy first, then the machine's PATH
+        home, system = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(home), True)
+        self.addCleanup(shutil.rmtree, str(system), True)
+        for folder in (home / ".local" / "bin", system):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "claude").write_text("#!/bin/sh\n")
+            (folder / "claude").chmod(0o755)
+        def found():
+            out = subprocess.run(look, env={"HOME": str(home), "PATH": str(system)}, capture_output=True, text=True,
+                                 timeout=30)
+            return out.stdout.strip()
+        self.assertEqual(found(), f"{home}/.local/bin/claude")
+        (home / ".local" / "bin" / "claude").chmod(0o644)       # there, but it cannot run
+        self.assertEqual(found(), f"{system}/claude")
+        (home / ".local" / "bin" / "claude").unlink()
+        self.assertEqual(found(), f"{system}/claude")
+        # a runtime that the look found runs in the agent's manager, wherever it lies; other commands as before
+        def in_manager(argv):           # from the agent's home (Tess T-13046 finding 1)
+            wraps = self.mod.in_manager(self.made.get("fleet-scout", "/home/fleet-scout"))
+            return any(argv[i:i + len(wraps)] == wraps for i in range(len(argv)))
+        raw.clear()
+        svc.agent_run("fleet-scout")(["/usr/bin/claude", "auth", "status"])
+        self.assertTrue(in_manager(raw[-1]), raw[-1])
+        svc.agent_run("fleet-scout")(["cat", "/etc/hostname"])
+        self.assertFalse(in_manager(raw[-1]), raw[-1])
+        # Codex's sign-in, with a program outside the agent's home
+        class Login:
+            def __init__(inner, argv, stdout=None, **_):
+                raw.append([str(a) for a in argv])
+                os.write(stdout, b"Open https://auth.openai.com/codex/device\nEnter ABCD-12345\n")
+            def poll(inner):
+                return 0
+        svc.popen = Login
+        svc.post = lambda *a, **kw: None
+        svc.wait_signed_in = lambda *a, **kw: None
+        svc.agent_sh = lambda *a, **kw: (0, "", "")
+        raw.clear()
+        svc.codex_sign_in({"id": 1}, "/usr/bin/codex", "fleet-scout")
+        self.assertEqual(self.becomes(raw[-1])[2], ["/usr/bin/codex", "login", "--device-auth"])
+        self.assertTrue(in_manager(raw[-1]), raw[-1])
 
     def test_a_download_that_could_not_reach_the_internet_is_tried_again_and_no_other_failure_is(self):
         self.join_by_script(self.code()["code"])

@@ -3021,13 +3021,22 @@ def describe_task(t, details=None):
 # pair stays hidden from each reviewer until both are in: in the tool's answer, in the calls record, and in read_output
 # of the other review task's files (review_files_hidden). The setting reviews.required (team.json settings, read at
 # each decision; not in SETTINGS, so no owner route shows it until the owner chooses) says how many counting verdicts a
-# PR needs; a value that its check refuses reads as two on every PR. The trial (review_trial) keeps, for each PR and
-# head, what each rule would give, with each review's minutes and tokens. review_ok is the poster's one read (True only
-# on a pass); review_passes gives the same outcome with its reason.
+# PR needs; a value that its check refuses reads as two on every PR, each with a second model family, and says why in
+# its reason, and validate_team refuses it where it is written (reviews_check). second_family names the PRs that need an
+# agree from an agent whose runtime has a known maker other than Anthropic, as the verdict kept it when it was given
+# (review_verdicts.maker): path globs, and "@two_read" for every PR that needs two reads; it has no wait cap and no
+# fallback. counting, when set, narrows who counts to the agents that it lists now (and that held no write), for the
+# verdicts already given too. Each review task of a head adds its files and lines (review_head). The excluded agents
+# come from the task record (review_excluded), and a review task with no build task that the hub holds takes no
+# verdict. The trial (review_trial) keeps, for each PR and head, what each rule would give, with each review's minutes
+# and tokens. review_ok is the poster's one read (True only on a pass); review_passes gives the same outcome with its
+# reason.
 
 REVIEW_RULES = ("one_small_two_rest", "two_all")
 REVIEWS_DEFAULT = {"rule": "one_small_two_rest", "small_lines": 150,
-                   "boundary": ["fleet.py", "owner_mcp.py", "hub/*", "api/owner_*"]}
+                   "boundary": ["fleet.py", "owner_mcp.py", "hub/*", "api/owner_*"], "second_family": [],
+                   "counting": None}
+REVIEW_TWO_READ = "@two_read"       # second_family's word for every PR that needs two reads
 REVIEW_REPO = "founderizer-gate/founderizer-source"
 REVIEW_HEAD = re.compile(r"[0-9a-f]{40}")
 REVIEW_BRANCH = re.compile(r"(?:feat|fix|chore)/([a-z0-9-]+)")
@@ -3035,27 +3044,118 @@ REVIEW_FINDINGS_MAX = 50
 REVIEW_FINDING_CHARS = 4000
 
 
-def reviews_setting():
-    """reviews.required now, as {"rule", "small_lines", "boundary", "refused"}: a rule's name alone, or an object with
-    any of the three keys over the default. No value at all is the default. A value that the check refuses fails
-    closed: two_all, with the default thresholds, and refused True, so that a broken setting never asks fewer
-    verdicts."""
-    stored = team_read().get("settings")
-    value = stored.get("reviews.required") if isinstance(stored, dict) else None
-    out = dict(json.loads(json.dumps(REVIEWS_DEFAULT)), refused=False)
-    if not isinstance(stored, dict) or "reviews.required" not in stored:
-        return out
-    closed = dict(out, rule="two_all", refused=True)
+def reviews_check(value):
+    """A value of reviews.required as the whole setting over the default, or ValueError that names what is wrong: a
+    rule's name alone, or an object with any of the keys of REVIEWS_DEFAULT. An unknown or misspelt key is refused, never
+    read as the default, so that a typing error never loosens the check."""
+    out = json.loads(json.dumps(REVIEWS_DEFAULT))
     if isinstance(value, str):
         value = {"rule": value}
-    if not isinstance(value, dict) or set(value) - set(REVIEWS_DEFAULT):
-        return closed
-    rule, lines, boundary = value.get("rule", out["rule"]), value.get("small_lines", out["small_lines"]), \
-        value.get("boundary", out["boundary"])
-    if rule not in REVIEW_RULES or isinstance(lines, bool) or not isinstance(lines, int) or lines < 0 or \
-            not isinstance(boundary, list) or not all(isinstance(g, str) and g for g in boundary):
-        return closed
-    return {"rule": rule, "small_lines": lines, "boundary": list(boundary), "refused": False}
+    if not isinstance(value, dict):
+        raise ValueError(f"must be a rule ({', '.join(REVIEW_RULES)}) or an object of {', '.join(REVIEWS_DEFAULT)}")
+    unknown = sorted(str(k) for k in set(value) - set(REVIEWS_DEFAULT))
+    if unknown:
+        raise ValueError(f"has the unknown key {', '.join(repr(k[:40]) for k in unknown)}; its keys are "
+                         f"{', '.join(REVIEWS_DEFAULT)}")
+    out.update(value)
+    if out["rule"] not in REVIEW_RULES:
+        raise ValueError(f"rule must be one of {', '.join(REVIEW_RULES)}")
+    lines = out["small_lines"]
+    if isinstance(lines, bool) or not isinstance(lines, int) or lines < 0:
+        raise ValueError("small_lines must be a whole number from 0")
+    for key in ("boundary", "second_family"):
+        if not isinstance(out[key], list) or not all(isinstance(g, str) and g for g in out[key]):
+            raise ValueError(f"{key} must be a list of path globs" +
+                             (f", or {REVIEW_TWO_READ} for every PR that needs two reads" if key != "boundary" else ""))
+        for g in out[key]:          # a glob that matches no path that git lists would switch the rule off in silence
+            if g != g.strip() or g.startswith(("/", "./")) or g.endswith("/") or \
+                    (g.startswith("@") and (key == "boundary" or g != REVIEW_TWO_READ)):
+                raise ValueError(f"{key} has {g[:60]!r}, which can match no changed file: a glob is a path from the "
+                                 f"top folder of the code as git lists it, with no outer spaces, no leading / or ./ and "
+                                 f"no trailing /" + (f"; {REVIEW_TWO_READ} is the one word that starts with @"
+                                                     if key != "boundary" else "; it has no word that starts with @"))
+    if out["counting"] is not None and (not isinstance(out["counting"], list) or
+                                        not all(isinstance(a, str) and a for a in out["counting"])):
+        raise ValueError("counting must be a list of the names of reviewer agents")
+    return dict(out, boundary=list(out["boundary"]), second_family=list(out["second_family"]),
+                counting=None if out["counting"] is None else list(out["counting"]))
+
+
+def reviews_setting():
+    """reviews.required now, as the keys of REVIEWS_DEFAULT with "refused" and "problem". No value at all is the
+    default. A value that reviews_check refuses fails closed: two_all with the second model family on every PR,
+    refused True, and the check's words in problem, which review_passes says, so that a broken setting never asks
+    fewer verdicts and never falls back in silence."""
+    team = team_read()
+    stored = team.get("settings", {})
+    if isinstance(stored, dict) and "reviews.required" not in stored:
+        return dict(json.loads(json.dumps(REVIEWS_DEFAULT)), refused=False, problem=None)
+    try:
+        if not isinstance(stored, dict):
+            raise ValueError("cannot be read: settings is not an object of the names of settings and their values")
+        return dict(reviews_check(stored["reviews.required"]), refused=False, problem=None)
+    except ValueError as e:
+        return dict(json.loads(json.dumps(REVIEWS_DEFAULT)), rule="two_all", second_family=[REVIEW_TWO_READ],
+                    refused=True, problem=str(e))
+
+
+def review_maker(agent):
+    """The maker of `agent`'s runtime now (team.json), or None: a runtime of several makers' models, or none. The verdict
+    keeps it (review_verdicts.maker), so that a later change of the agent's runtime never changes a verdict given. A
+    switch waits only for a running turn, so t_review_verdict keeps None when the review attempt was made at or before
+    the agent's last switch (runtime_since), or has no time: that session may still run the runtime it began with."""
+    return (RUNTIMES.get((agents().get(agent) or {}).get("runtime")) or {}).get("maker")
+
+
+def review_other_family(maker):
+    """True when `maker`, as a verdict keeps it, is known and is not Anthropic: a second model family. None (a runtime
+    of several makers' models, none, or a verdict of before the column) is not."""
+    return bool(maker) and maker != "Anthropic"
+
+
+def review_excluded(task):
+    """The agents that the task record of review row `task` refuses, read now: the builder and lead of the row, and the
+    owners and requesters of every task of the PR's build. The build is the build task; the tasks that it follows, up
+    the chain; their subtasks, those subtasks' own, and every task that follows any of them; and, through each review
+    task of the PR or of the build task, the task that the review follows, the tasks that follow that review (a fix of
+    what it found) and the build task that it read. Each task of the build also gives the owners and requesters of the
+    tasks above it by parent, up to the top job, but not their other subtasks: an author of a sibling task with no link
+    to the build is not seen, so the rota links each author's task to the build task. A review task passes the walk on
+    and gives nobody: its owner and requester are the reviewer and the rota, and its subtasks, whose requester is the
+    reviewer, are not walked."""
+    out = {a for a in (task["builder"], task["lead"]) if a}
+    if task["build_task"] is None:
+        return out
+    seeds = [r["task"] for r in read_rows("SELECT task FROM review_tasks WHERE build_task=? OR (repo=? AND pr=?)",
+                                          (task["build_task"], task["repo"], task["pr"]))]
+    todo, seen = [task["build_task"], *seeds], set()
+    while todo:
+        tid = todo.pop()
+        if tid is None or tid in seen:
+            continue
+        seen.add(tid)
+        row = read_row("SELECT t.owner, t.requester, t.follows, t.parent, rt.task review, rt.build_task read FROM "
+                       "tasks t LEFT JOIN review_tasks rt ON rt.task=t.id WHERE t.id=?", (tid,))
+        if row is None:
+            continue
+        if row["review"] is None:
+            out.update(a for a in (row["owner"], row["requester"]) if a)
+            up, above = row["parent"], set()
+            while up is not None and up not in above:         # the jobs above it, without their other subtasks
+                above.add(up)
+                p = read_row("SELECT owner, requester, parent FROM tasks WHERE id=?", (up,))
+                if p is None:
+                    break
+                if review_task_row(up) is None:
+                    out.update(a for a in (p["owner"], p["requester"]) if a)
+                up = p["parent"]
+            todo.append(row["follows"])
+            todo.extend(r["id"] for r in read_rows("SELECT id FROM tasks WHERE parent=? OR follows=?", (tid, tid)))
+        else:
+            todo.append(row["read"])
+            todo.append(row["follows"])
+            todo.extend(r["id"] for r in read_rows("SELECT id FROM tasks WHERE follows=?", (tid,)))
+    return out
 
 
 def review_branch_agent(branch):
@@ -3072,7 +3172,9 @@ def review_task_open(tid, pr, head, branch, lines, files, protected=False, build
                      repo=REVIEW_REPO):
     """Mark task `tid` as the review of PR `pr` of `repo` at `head`: its branch, its changed lines and files, whether it
     touches a CODEOWNERS path (`protected`, which the opener reads), and the build task, whose owner (the builder) and
-    requester (the lead, or `lead`) may not give its verdict. Then the trial row of that head."""
+    requester (the lead, or `lead`) may not give its verdict. Then the trial row of that head. `files` is what the
+    globs of reviews.required are matched with, and nothing else: a renamed file goes in it with its old path and its
+    new one, so that a move out of hub/ still needs what hub/* asks."""
     head = str(head or "").lower()
     if isinstance(pr, bool) or not isinstance(pr, int) or pr < 1 or not REVIEW_HEAD.fullmatch(head) or \
             isinstance(lines, bool) or not isinstance(lines, int) or lines < 0 or \
@@ -3095,32 +3197,56 @@ def review_task_row(tid):
     return read_row("SELECT * FROM review_tasks WHERE task=?", (tid,)) if tid else None
 
 
+def review_head(repo, pr, head):
+    """What the review tasks of PR `pr` of `repo` at `head` say of it together, or None before the first: the union of
+    their files, the largest count of lines, and protected when any of them is, so that no one task's narrower list
+    decides the rule."""
+    rows = read_rows("SELECT lines, files, protected FROM review_tasks WHERE repo=? AND pr=? AND head=? ORDER BY task",
+                     (repo, pr, head))
+    if not rows:
+        return None
+    files = []
+    for r in rows:
+        files += [f for f in json.loads(r["files"]) if f not in files]
+    return {"lines": max(r["lines"] for r in rows), "files": files, "protected": any(r["protected"] for r in rows)}
+
+
 def review_needed(conf, rule, lines, files, protected):
-    """How many counting verdicts `rule` asks of a PR of these lines and files: two_all two; one_small_two_rest one
-    under conf's small_lines with no boundary file and no CODEOWNERS path, else two."""
+    """(count, second) for a PR of these lines and files under `rule`: count is how many counting verdicts it needs
+    (two_all two; one_small_two_rest one under conf's small_lines with no boundary file and no CODEOWNERS path, else
+    two), and second whether one of its counting agrees must come from a second model family (conf's second_family:
+    a file that one of its globs names, or "@two_read" and a count of two)."""
     if rule == "two_all":
-        return 2
-    small = lines < conf["small_lines"] and not protected and \
-        not any(fnmatch.fnmatchcase(f, g) for f in files for g in conf["boundary"])
-    return 1 if small else 2
+        need = 2
+    else:
+        small = lines < conf["small_lines"] and not protected and \
+            not any(fnmatch.fnmatchcase(f, g) for f in files for g in conf["boundary"])
+        need = 1 if small else 2
+    globs = conf.get("second_family") or []
+    second = need >= 2 and REVIEW_TWO_READ in globs or \
+        any(fnmatch.fnmatchcase(f, g) for f in files for g in globs if g != REVIEW_TWO_READ)
+    return need, second
 
 
 def review_outcome(pr, head, rule, conf=None, repo=REVIEW_REPO):
     """(passes, reason) of PR `pr` of `repo` at `head` under `rule`: no counting 'changes', and counting agrees from as
     many different agents as the rule needs."""
     conf = conf or reviews_setting()
-    task = read_row("SELECT * FROM review_tasks WHERE repo=? AND pr=? AND head=? ORDER BY task LIMIT 1",
-                    (repo, pr, head))
+    task = review_head(repo, pr, head)
     if task is None:
         return False, f"PR {pr} has no review task at head {head[:12]}."
-    need = review_needed(conf, rule, task["lines"], json.loads(task["files"]), task["protected"])
-    counting = read_rows("SELECT agent, verdict FROM review_verdicts WHERE repo=? AND pr=? AND head=? AND counts=1 "
-                         "ORDER BY id", (repo, pr, head))
+    need, second = review_needed(conf, rule, task["lines"], task["files"], task["protected"])
+    counting = [v for v in read_rows("SELECT agent, verdict, maker FROM review_verdicts WHERE repo=? AND pr=? AND "
+                                     "head=? AND counts=1 ORDER BY id", (repo, pr, head))
+                if conf["counting"] is None or v["agent"] in conf["counting"]]    # the list now, also for verdicts given
     asked = sorted({v["agent"] for v in counting if v["verdict"] == "changes"})
     if asked:
         return False, f"PR {pr} at {head[:12]}: changes asked by {', '.join(asked)}."
-    agree = len({v["agent"] for v in counting if v["verdict"] == "agree"})
+    agreed = {v["agent"]: v["maker"] for v in counting if v["verdict"] == "agree"}
+    agree = len(agreed)
     said = f"PR {pr} at {head[:12]}: {min(agree, need)} of {need} counting verdicts agree ({rule})."
+    if second and not any(review_other_family(m) for m in agreed.values()):
+        return False, said + " It waits for a counting agree from a second model family (not Claude)."
     return agree >= need, said
 
 
@@ -3129,7 +3255,8 @@ def review_passes(pr, head, repo=REVIEW_REPO):
     conf = reviews_setting()
     passed, said = review_outcome(pr, str(head or "").lower(), conf["rule"], conf, repo)
     if conf["refused"]:
-        said += " The setting reviews.required is not valid, so two verdicts are needed on every PR."
+        said += (f" The setting reviews.required is not valid ({conf['problem']}), so two verdicts, one of them from a "
+                 f"second model family, are needed on every PR.")
     return passed, said
 
 
@@ -3146,11 +3273,10 @@ def review_trial_update(pr, head, repo=REVIEW_REPO):
     """The trial row of PR `pr` of `repo` at `head`: what each rule would give now ('pass' or 'wait'), the rule in
     force, and the PR's lines and whether it is small."""
     conf = reviews_setting()
-    task = read_row("SELECT * FROM review_tasks WHERE repo=? AND pr=? AND head=? ORDER BY task LIMIT 1",
-                    (repo, pr, head))
+    task = review_head(repo, pr, head)
     if task is None:
         return
-    small = review_needed(conf, "one_small_two_rest", task["lines"], json.loads(task["files"]), task["protected"]) == 1
+    small = review_needed(conf, "one_small_two_rest", task["lines"], task["files"], task["protected"])[0] == 1
     one, two = ("pass" if review_outcome(pr, head, rule, conf, repo)[0] else "wait" for rule in REVIEW_RULES)
     q("INSERT INTO review_trial(repo, pr, head, rule, one_small_two_rest, two_all, lines, small, updated) "
       "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(repo, pr, head) DO UPDATE SET rule=excluded.rule, "
@@ -3252,22 +3378,47 @@ def t_review_verdict(agent, a):
         raise ToolError("You hold the build task of this PR: you wrote the change, so your verdict on it is refused.")
     if task["lead"] and agent == task["lead"]:
         raise ToolError("You gave the build task of this PR, so your verdict on it is refused.")
+    if task["build_task"] is None or not read_row("SELECT 1 FROM tasks WHERE id=?", (task["build_task"],)):
+        raise ToolError("This review task names no build task that the hub holds, so the hub cannot tell who wrote "
+                        "the change, and no verdict on it is taken.")
+    if agent in review_excluded(task):
+        raise ToolError("You hold or gave a part of the build task of this PR (a subtask or a follow-up of it), so "
+                        "your verdict on it is refused.")
     if read_row("SELECT 1 FROM review_verdicts WHERE task=?", (tid,)):
         raise ToolError(f"{tref(tid)} has its verdict already: one verdict for each review task.")
     if read_row("SELECT 1 FROM review_verdicts WHERE repo=? AND pr=? AND head=? AND agent=?", (repo, pr, head, agent)):
         raise ToolError(f"You gave a verdict on PR {pr} at {head[:12]} already: one verdict for each agent of a head.")
     findings = review_findings(a.get("findings"), verdict)
+    # The session's start is when the hub made its attempt (attempts.created), before the session runs: its first call
+    # (attempts.started) can come after a switch that did not wait for it while it sat idle. No time: maker unknown.
+    made = read_row("SELECT created FROM attempts WHERE task=? AND attempt=?", (tid, t["attempt"]))
+    began = made["created"] if made else None
+    since = float(kv_get("runtime_since:" + agent) or 0)
+    switched = bool(since) and (began is None or began <= since)   # begun on the runtime before the switch: unknown
+    maker = None if switched else review_maker(agent)
     level = ((agents().get(agent) or {}).get("repos") or {}).get(repo)
-    counts = level not in ("write", "deploy")
-    why = "counts" if counts else f"advisory: {agent} holds {level} on {repo}"
+    conf = reviews_setting()
+    listed = conf["counting"] is None or agent in conf["counting"]
+    counts = level not in ("write", "deploy") and listed
+    why = "counts" if counts else (f"advisory: {agent} holds {level} on {repo}" if listed else
+                                   f"advisory: {agent} is not in the counting list of reviews.required")
     with transaction():
         q("INSERT INTO review_verdicts(task, repo, pr, head, agent, verdict, findings, counts, why, started, at, "
-          "tokens) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+          "tokens, maker) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
           (tid, repo, pr, head, agent, verdict, json.dumps(findings), 1 if counts else 0, why,
-           t["started"] or t["created"], now(), review_tokens(tid, agent)))
+           t["started"] or t["created"], now(), review_tokens(tid, agent), maker))
         review_trial_update(pr, head, repo)
     said = f"Your verdict on PR {pr} at {head[:12]} is kept: {verdict}" + \
-        ("." if counts else f". It is advisory and does not count: you hold {level} on {repo}.")
+        ("." if counts else f". It is advisory and does not count: you hold {level} on {repo}." if listed else
+         ". It is advisory and does not count: you are not in the counting list of the setting reviews.required.")
+    whole = review_head(repo, pr, head)
+    if counts and review_needed(conf, conf["rule"], whole["lines"], whole["files"], whole["protected"])[1] \
+            and not review_other_family(maker):
+        runtime = (agents().get(agent) or {}).get("runtime") or "none"
+        said += (f" This PR needs an agree from a second model family, and this session began before your switch to "
+                 f"{runtime}, so its maker is not known and your verdict does not complete it alone." if switched else
+                 f" This PR needs an agree from a second model family, and your runtime, {runtime}, is not of one (a "
+                 f"known maker other than Anthropic), so your verdict does not complete it alone.")
     seen = [v for v in review_verdicts_seen(agent, pr, head, repo) if v["task"] != tid]
     if seen:
         said += "\n\nThe other verdicts of this head:" + "".join(

@@ -370,7 +370,7 @@ as_agent() {    # $1: an agent's own OS user; the rest: the command, as that use
     fi
     # shellcheck disable=SC2016
     runuser -u "$agent_as" -- env HOME="/home/$agent_as" XDG_RUNTIME_DIR="/run/user/$(id -u "$agent_as")" \
-        PATH="/home/$agent_as/.local/bin:/usr/local/bin:/usr/bin:/bin" sh -c 'cd "$HOME" && exec "$@"' sh "$@" 8>&-
+        PATH="/usr/local/bin:/usr/bin:/bin" sh -c 'cd "$HOME" && exec "$@"' sh "$@" 8>&-
 }
 
 # ---------------------------------------------------------------- the steps

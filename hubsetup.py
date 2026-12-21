@@ -656,7 +656,7 @@ def agent_users(team, machine, check=False, run=None):
             raise Stop(f"the agents {users[user]} and {agent} would share the OS user {user} on {machine}: each agent "
                        f"needs a user of its own")
         users[user] = agent
-    done = []
+    done, new = [], []
     for agent in agents:
         user = agent_user(agent, team["agents"][agent])
         before = kv(run(user_reading(user))[1])
@@ -672,6 +672,8 @@ def agent_users(team, machine, check=False, run=None):
             done.append((agent, user, "would make"))
             continue
         code, out, err = run(user_script(user))
+        if before.get("exists") != "yes":
+            new.append(user)
         after = kv(run(user_reading(user))[1])
         if code != 0 or after.get("exists") != "yes":
             raise Stop(f"the user {user} of the agent {agent} could not be made: {(err or out).strip()[-300:]}")
@@ -688,7 +690,23 @@ def agent_users(team, machine, check=False, run=None):
             say(f"  {user} has no lingering on this machine, so its own services would not survive a reboot; "
                 f"nothing of {agent} runs as it yet")
         done.append((agent, user, "made"))
+    if new:
+        agents_apart_new(new, run)
     return done
+
+
+def agents_apart_new(new, run):
+    """Each agent user that agent_users just made, kept apart (agents_apart) from its first real start: lingering
+    started its manager before the drop-ins were there, and nothing of the agent runs as it yet, so agents_apart starts
+    that idle manager again, with its own /proc, umask and temporary folder. Root's command fleet-agent-user
+    (helper_script, whose bytes devops pins) does not take the step: root's next maintenance (maintain_machine) does.
+    Fails closed: a user of the join that is not kept apart stops the join."""
+    code, out, err = run("/usr/bin/python3 -I -c " + shlex.quote(_APART_PY) + " " + " ".join(new))
+    said = (out or "").strip().removeprefix("fleet: ")
+    if code != 0:
+        raise Stop(f"the users {', '.join(new)} could not be kept apart from the other agents: "
+                   f"{(err or said).strip()[-300:] or 'no words'}")
+    say(said)
 
 
 def browser_runtime_script():
@@ -2077,6 +2095,609 @@ def harden_memory(check, run, root=""):
             "of them when that and their part of the swap are full, and SSH and Tailscale keep the rest")
 
 
+# ---------------------------------------------------------------- each agent's user apart on its server (D1)
+
+# Each agent runs as an OS user of its own (agent_users), and its home is its own (mode 700). Three paths stayed open
+# between two agents of one server, and between an agent and the fleet's own services: every user saw every other
+# user's processes and their command lines in /proc, a session's umask (0002) left its files in the shared /tmp open
+# to every user, and one agent's job could take the memory of all of them (harden_memory caps all users together, not
+# one). So each agent user gets two drop-ins of systemd's, both written by root alone:
+#   - its slice (user-<uid>.slice), MemoryMax=AGENT_MEMORY: one agent's runaway job is ended alone, before it takes
+#     the memory of the hub and the other agents. A share and not 1,750 MB: a builder's tests may need more, and must
+#     not be killed. A code reviewer runs no tests and gets 1,750 MB through ops-root's user-memory form, whose file
+#     (50-fleet-user-memory.conf) sorts after AGENT_APART, so it decides.
+#   - its manager (user@<uid>.service), which starts the agent's helper, and with it the runtime, the sessions and
+#     their tools: ProtectProc=invisible gives that manager and everything it starts a /proc of their own with
+#     hidepid=invisible, so the agent sees only its own processes; TMPDIR names a folder in its home, of mode 700, so a
+#     program that takes its temporary files where TMPDIR says leaves none in the shared /tmp; FLEET_AGENT_APART is the
+#     mark of the drop-in's text (apart_mark), by which this step knows a manager that runs with it. No UMask=: Ubuntu's
+#     pam_umask sets 0002 after it (Tess T-12928 finding 1), so the helper sets its own (fleet.private_umask).
+# The limits are written for every agent user, also one whose ~/.tmp is not a folder of its own (a file, a link): that
+# manager gets no TMPDIR, and the user is named in APART_WAITING (finding 7). Every other user (root, the hub's, the
+# vault's, the egress gate's, a login) keeps the whole /proc. ProtectProc and TMPDIR hold from the next start of that
+# user's manager (a start of the server, or of user@<uid>.service). Lingering starts a new user's manager before they
+# exist (the join's agent_users, Add agent's fleet-agent-user, whose bytes devops pins and which stays as it is): so
+# this step starts again a manager that runs without them when nothing of its agent runs, and only then, because a
+# restart would end the agent's sessions; it reads the manager again after that restart, and never restarts it a
+# second time for the same text (APART_RESTARTED), so a restart that does not give them is said and not repeated every
+# run. A busy manager, or one that cannot be read, waits for its next start (finding 6). Each such user is named in
+# APART_WAITING. The join takes the step for the users it made (agents_apart_new), root's maintenance
+# (maintain_machine) for every user. The slice's limit holds at systemd's next reload, which this step makes, and makes
+# again at each run until one succeeds (APART_RELOAD, finding 8).
+# An agent user can make no cron or at job (APART_DENY): such a job runs in system.slice, outside both limits and with
+# the host's whole /proc (finding 4). A job that an agent made before leaves the spool for APART_JOBS, root's alone.
+# An agent user is what the fleet calls one (ports.py, vault.py, ops-root's user-memory): in AGENT_GROUP, by its own
+# group or as a member, not in APART_BROWSERS (a browser's user runs its browser in user.slice itself), not uid 0. A
+# file of this step's whose uid is no agent user's (a user removed, whose uid a later user would take) goes.
+AGENT_APART = "40-fleet-agent-apart.conf"
+AGENT_MEMORY = "75%"
+AGENT_TMP = ".tmp"
+APART_UNITS = "/etc/systemd/system"
+APART_BROWSERS = "fleet-browsers"       # ports.BROWSER_GROUP
+APART_HOME = r"/home/[a-z_][a-z0-9_-]{0,31}"
+APART_STATE = "/var/lib/fleet-agent-apart"              # root's own, mode 755 (its files say no secret)
+APART_WAITING = APART_STATE + "/waiting"    # the agent users that are not wholly apart yet, one line of why for each
+APART_RESTARTED = APART_STATE + "/restarted"    # "<uid> <mark>": a manager this step restarted for that text
+APART_RELOAD = APART_STATE + "/reload"      # there while systemd has not read a change of this step's
+APART_JOBS = APART_STATE + "/jobs"          # the cron and at jobs that agent users made before APART_DENY
+APART_DENY = ("/etc/cron.deny", "/etc/at.deny")
+APART_ALLOW = ("/etc/cron.allow", "/etc/at.allow")      # where one is there, cron or at reads it and not the deny file
+APART_DENY_SHUT = ("/etc/at.deny",)     # where it is not there, its program already lets no user but root (at(1))
+APART_SPOOLS = ("/var/spool/cron/crontabs", "/var/spool/cron/atjobs")
+
+
+def apart_texts(home, tmp=True):
+    """(the slice's drop-in, the manager's drop-in) of one agent user whose home is `home`; `tmp`: its AGENT_TMP is a
+    folder of its own, which TMPDIR then names. The manager's ends with the mark of its text (apart_mark)."""
+    head = "# Founderizer writes this file (hubsetup.py agents_apart) for one agent's user.\n" \
+           "# To undo it: delete it, then run  systemctl daemon-reload\n"
+    body = "[Service]\nProtectProc=invisible\n" + (f"Environment=TMPDIR={home}/{AGENT_TMP}\n" if tmp else "")
+    mark = hashlib.sha256(body.encode()).hexdigest()[:16]
+    return (head + "[Slice]\nMemoryAccounting=yes\nMemoryMax=" + AGENT_MEMORY + "\n",
+            head + body + f"Environment=FLEET_AGENT_APART={mark}\n")
+
+
+def apart_mark(text):
+    "The mark of a manager's drop-in: what its manager's environment holds when it runs with that text."
+    return re.search(r"^Environment=FLEET_AGENT_APART=([0-9a-f]+)$", text, re.M)[1]
+
+
+def apart_accounts(root=""):
+    """[(name, uid, gid, home)] of each agent user of this server, from its own files (passwd and group)."""
+    groups = {}
+    with open(root + "/etc/group", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            part = line.rstrip("\n").split(":")
+            if len(part) == 4 and part[2].isdigit():
+                groups[part[0]] = (int(part[2]), set(filter(None, part[3].split(","))))
+    found = []
+    with open(root + "/etc/passwd", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            part = line.rstrip("\n").split(":")
+            if len(part) != 7 or not part[2].isdigit() or not part[3].isdigit():
+                continue
+            name, uid, gid, home = part[0], int(part[2]), int(part[3]), part[5]
+            def member(group):
+                return group in groups and (gid == groups[group][0] or name in groups[group][1])
+            if uid != 0 and member(AGENT_GROUP) and not member(APART_BROWSERS):
+                found.append((name, uid, gid, home))
+    return found
+
+
+def apart_tmp(path, uid, gid, check):
+    """The agent's own temporary folder `path` (its home's AGENT_TMP), mode 700 and its own: made or put right with
+    the folder's own descriptor, never by a name that the agent could turn into a link to a file of root's. None when
+    it is as it should be or now is, else the words of why not."""
+    home = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if check:
+            try:
+                st = os.stat(os.path.basename(path), dir_fd=home, follow_symlinks=False)
+            except FileNotFoundError:
+                return "would make it"
+            if not stat_dir(st.st_mode):
+                return f"{path} is no folder"
+            return None if (st.st_uid, st.st_gid, st.st_mode & 0o7777) == (uid, gid, 0o700) else "would put it right"
+        try:
+            os.mkdir(os.path.basename(path), 0o700, dir_fd=home)
+        except FileExistsError:
+            pass
+        try:
+            fd = os.open(os.path.basename(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home)
+        except OSError as e:        # a link (ELOOP) or a file (ENOTDIR) of the agent's own: root follows neither
+            return f"{path} is no folder ({os.strerror(e.errno)})"
+        try:
+            st = os.fstat(fd)
+            if (st.st_uid, st.st_gid) != (uid, gid):
+                os.fchown(fd, uid, gid)
+            if st.st_mode & 0o7777 != 0o700:
+                os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+        return None
+    finally:
+        os.close(home)
+
+
+def stat_dir(mode):
+    return mode & 0o170000 == 0o040000
+
+
+def apart_put(path, text, like=None):
+    """Root's file `path` with `text`, written whole beside it and renamed over it, of mode 644, or of the mode, owner
+    and group of `like` (the stat of the file it replaces); its folder is made with mode 755. True when it changed."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == text:
+                return False
+    except FileNotFoundError:
+        pass
+    folder = os.path.dirname(path)
+    os.makedirs(folder, mode=0o755, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=folder, prefix=".fleet-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        if like is not None:
+            os.chown(temp, like.st_uid, like.st_gid)
+        os.chmod(temp, like.st_mode & 0o7777 if like is not None else 0o644)
+        os.replace(temp, path)
+    except BaseException:
+        if os.path.exists(temp):
+            os.remove(temp)
+        raise
+    return True
+
+
+def apart_manager(uid, mark, run, root=""):
+    """(the pid of user@<uid>.service's manager or 0, whether it runs with the drop-in whose mark is `mark` (its
+    environment holds FLEET_AGENT_APART=<mark>), the pids of every other process of that uid but the manager's own
+    (sd-pam)). Of the last two, None where /proc cannot say (Tess T-12928 finding 6): that is a wait, never an idle
+    manager. pam_umask sets the manager's umask whatever its unit says, so the umask tells nothing (finding 1).
+    A systemctl that cannot say is (None, None, None), never "no manager" (Tess T-12989). The mark counts only in a
+    manager that started after its drop-in was written: the agent's own user.conf can put the mark, which is public,
+    in its manager's environment (ManagerEnvironment=), and daemon-reexec keeps the pid and its start (T-12989 6)."""
+    code, out, _err = run(f"systemctl show -p MainPID --value user@{uid}.service")
+    if code != 0 or not out.strip().isdigit():
+        return None, None, None
+    pid = int(out.strip())
+    if not pid:
+        return 0, None, []
+    try:
+        with open(f"{root}/proc/{pid}/environ", "rb") as f:
+            has = f"FLEET_AGENT_APART={mark}".encode() in f.read().split(b"\0")
+        if has:     # btime is whole seconds, so the start read may be up to one second early
+            has = apart_started(pid, root) + 1 >= os.stat(
+                f"{root}{APART_UNITS}/user@{uid}.service.d/{AGENT_APART}").st_mtime
+    except (OSError, ValueError, IndexError, StopIteration):
+        has = None
+    try:
+        entries = os.listdir(root + "/proc")
+    except OSError:
+        return pid, has, None
+    others = []
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == pid:
+            continue
+        try:
+            with open(f"{root}/proc/{entry}/status", encoding="utf-8", errors="replace") as f:
+                fields = dict(line.rstrip("\n").split(":", 1) for line in f if ":" in line)
+        except OSError:         # a process that ended meanwhile
+            continue
+        if fields.get("Uid", "").split()[:1] == [str(uid)] and fields.get("Name", "").strip() != "(sd-pam)":
+            others.append(int(entry))
+    return pid, has, sorted(others)
+
+
+def apart_started(pid, root=""):
+    "When process `pid` started, in seconds since the epoch: /proc/stat's btime and field 22 of /proc/<pid>/stat."
+    with open(f"{root}/proc/stat", encoding="ascii", errors="replace") as f:
+        boot = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+    with open(f"{root}/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+        ticks = int(f.read().rsplit(")", 1)[1].split()[19])     # its name, in brackets, may hold anything
+    return boot + ticks / os.sysconf("SC_CLK_TCK")
+
+
+def apart_keep(src, folder):
+    """Moves the job `src` into `folder` (root's alone) under a name that no kept job has yet, so that no job is ever
+    overwritten (Tess T-12989 finding 5): a link, which never replaces a name, then the removal of `src`; across two
+    file systems a copy instead of the link. The name that it took."""
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    base = os.path.basename(src)
+    for number in range(10000):
+        keep = f"{folder}/{base}" + (f".{number}" if number else "")
+        try:
+            os.link(src, keep, follow_symlinks=False)
+        except FileExistsError:
+            continue
+        except OSError as e:
+            if e.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP):
+                raise
+            try:
+                out = os.open(keep, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            except FileExistsError:
+                continue
+            try:
+                into = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    while True:
+                        chunk = os.read(into, 1 << 16)
+                        if not chunk:
+                            break
+                        while chunk:            # a short write (a size limit) never cuts the job short
+                            chunk = chunk[os.write(out, chunk):]
+                finally:
+                    os.close(into)
+                os.fsync(out)
+            except BaseException:
+                os.close(out)
+                os.remove(keep)
+                raise
+            os.close(out)
+        os.remove(src)
+        return keep
+    raise RuntimeError(f"no free name for {base} in {folder}")
+
+
+def apart_jobs(names, uids, check, root=""):
+    """No cron or at job of an agent user (finding 4): its name in each file of APART_DENY, whose lines of the
+    server's own, mode, owner and group stay; a job that one made before goes from the spool to APART_JOBS (root's
+    alone), never run and never deleted. (files that change or would, words)."""
+    changed, words = 0, []
+    for path in APART_DENY:
+        try:
+            with open(root + path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            like = os.lstat(root + path)
+        except FileNotFoundError:
+            text, like = "", None
+        if like is not None and not (like.st_mode & 0o170000 == 0o100000):
+            words.append(f"{path} is no file of its own, so it stays as it is")
+            continue
+        if like is None and path in APART_DENY_SHUT:    # at(1): with neither file only root may, and a new
+            continue                                    # at.deny would let every user it does not name (T-12989)
+        listed = {line.strip() for line in text.splitlines()}
+        new = [name for name in names if name not in listed]
+        if new:
+            changed += 1
+            if not check:
+                apart_put(root + path, text + ("\n" if text and not text.endswith("\n") else "")
+                          + "".join(name + "\n" for name in new), like)
+    for path in APART_ALLOW:
+        try:
+            with open(root + path, encoding="utf-8", errors="replace") as f:
+                listed = [name for name in names if name in {line.strip() for line in f}]
+        except OSError:
+            continue
+        if listed:
+            words.append(f"{path} lets " + ", ".join(listed) + " make jobs all the same")
+    moved = 0
+    for spool in APART_SPOOLS:
+        try:
+            entries = sorted(os.listdir(root + spool))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                st = os.lstat(f"{root}{spool}/{entry}")
+            except OSError:
+                continue
+            if not (st.st_mode & 0o170000 == 0o100000) or (entry not in names and st.st_uid not in uids):
+                continue
+            moved += 1
+            if not check:
+                apart_keep(f"{root}{spool}/{entry}", f"{root}{APART_JOBS}/{os.path.basename(spool)}")
+    changed += moved
+    if moved and not check:
+        words.append(f"{moved} cron or at jobs of agent users kept in {APART_JOBS}, where none runs")
+    if changed and not check:
+        words.insert(0, "no cron or at job for " + ", ".join(names))
+    return changed, words
+
+
+def apart_lines(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return set(f.read().splitlines())
+    except FileNotFoundError:
+        return set()
+
+
+def agents_apart(check=False, run=None, root="", accounts=None, must=()):
+    """Each agent user of this server apart from the others (the drop-ins above, APART_DENY), and no file of this
+    step's for a uid that is no agent user's. Safe to run again: a file that is as it should be is left as it is, and
+    systemd reloads only after a change, or while one was not read (APART_RELOAD). A manager that runs without the
+    drop-ins (its environment has not their mark: lingering started it before them, as for a user of Add agent's
+    fleet-agent-user) starts again when nothing of its agent runs, and is read again after it; one whose agent runs,
+    or that cannot be read, waits for its next start, and is never stopped here: that would end the agent's sessions.
+    Each user that is not wholly apart is named in the words and in APART_WAITING, which Felix's reading reads.
+    `must`: users that the join just made, for whom a wait or a missing part is a fault (RuntimeError, after the rest
+    is done). The words of what it did."""
+    run = run or (lambda script: (lambda r: (r.returncode, r.stdout, r.stderr))(
+        subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)))
+    accounts = apart_accounts(root) if accounts is None else accounts
+    units = root + APART_UNITS
+    done, notmp, changed, kept = [], [], [], []
+    for name, uid, gid, home in accounts:
+        if not re.fullmatch(APART_HOME, home):
+            why = f"its home {home!r} is not one that the fleet makes"
+        else:
+            try:
+                why = apart_tmp(root + home + "/" + AGENT_TMP, uid, gid, check)
+            except OSError as e:        # no home, or a home that is a link: root makes nothing in it
+                why = f"its home: {os.strerror(e.errno) if e.errno else e}"
+        tmp = not why or why.startswith("would")
+        if not tmp:
+            notmp.append((name, why))
+        slice_text, manager_text = apart_texts(home, tmp)
+        files = ((f"{units}/user-{uid}.slice.d/{AGENT_APART}", slice_text),
+                 (f"{units}/user@{uid}.service.d/{AGENT_APART}", manager_text))
+        for path, text in files:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    same = f.read() == text
+            except FileNotFoundError:
+                same = False
+            if not same:
+                changed.append(path)
+                if not check:       # the mark before the change (Tess T-12989 finding 3): a stop leaves the reload due
+                    apart_put(root + APART_RELOAD, "systemd has not read a change of agents_apart yet\n")
+                    apart_put(path, text)
+        done.append(name)
+        kept.append((name, uid, apart_mark(manager_text)))
+    uids = {uid for _n, uid, _g, _h in accounts}
+    try:
+        names = sorted(os.listdir(units))
+    except FileNotFoundError:
+        names = []
+    for folder in names:
+        number = re.fullmatch(r"user(?:-|@)([0-9]{1,10})\.(?:slice|service)\.d", folder)
+        path = f"{units}/{folder}/{AGENT_APART}"
+        if number and int(number[1]) not in uids and os.path.lexists(path):
+            changed.append(path)
+            if not check:
+                apart_put(root + APART_RELOAD, "systemd has not read a change of agents_apart yet\n")
+                os.remove(path)
+                try:
+                    os.rmdir(f"{units}/{folder}")       # only when empty: a file of the server's own stays
+                except OSError:
+                    pass
+    jobs, job_words = apart_jobs(done, uids, check, root) if done else (0, [])
+    words = ("would keep " if check else "keeps ") + (", ".join(done) or "no agent user") + " apart"
+    if notmp:
+        words += "; no private temporary folder: " + "; ".join(f"{n} ({why})" for n, why in notmp)
+    if check:
+        count = len(changed) + jobs
+        return words + (f" ({count} files would change)" if count else "")
+    reload_mark = root + APART_RELOAD
+    if changed or os.path.lexists(reload_mark):
+        code, out, err = run("systemctl daemon-reload")
+        if code != 0:
+            words += f"; systemd has not read the change yet ({(err or out).strip()[-200:] or 'no words'})"
+            apart_must(must, [n for n, _w in notmp] + [n for n, _u, _m in kept])
+            return words
+        os.remove(reload_mark)
+        words += ": the memory limit holds now"
+    words += "".join("; " + w for w in job_words)
+    restarted = apart_lines(root + APART_RESTARTED)
+    started, waiting, failed, still = [], [], [], set()
+    for name, uid, mark in kept:
+        pid, has, others = apart_manager(uid, mark, run, root)
+        if pid is None:             # systemd cannot say: a wait, never "no manager"
+            waiting.append(name)
+            continue
+        if not pid or has:          # no manager yet (its first start has them), or one that has them
+            continue
+        if has is None or others is None or others:
+            waiting.append(name)
+            continue
+        if f"{uid} {mark}" in restarted:        # restarted once for this text already: never again for it
+            failed.append(name)
+            still.add(f"{uid} {mark}")
+            continue
+        code, _out, _err = run(f"systemctl try-restart user@{uid}.service")
+        again, has, _others = apart_manager(uid, mark, run, root) if code == 0 else (0, False, [])
+        if code == 0 and (again == 0 or has):      # None: systemd cannot say, so no success
+            started.append(name)
+        else:
+            failed.append(name)
+            still.add(f"{uid} {mark}")
+    if still:
+        apart_put(root + APART_RESTARTED, "".join(line + "\n" for line in sorted(still)))
+    elif os.path.lexists(root + APART_RESTARTED):
+        os.remove(root + APART_RESTARTED)
+    apart_record(root, notmp, waiting, failed)
+    if started:
+        words += "; started the idle manager of " + ", ".join(started) + " again, which now has them"
+    if failed:
+        words += "; apart: its manager's restart did not give them: " + ", ".join(failed)
+    if waiting:
+        words += "; apart: waits for its manager's restart: " + ", ".join(waiting)
+    apart_must(must, [n for n, _w in notmp] + waiting + failed)
+    return words
+
+
+def apart_record(root, notmp, waiting, failed):
+    """APART_WAITING: one line for each agent user that is not wholly apart, or no file when none is."""
+    path = root + APART_WAITING
+    lines = ([f"apart: no private temporary folder: {name} ({why})\n" for name, why in notmp]
+             + [f"apart: its manager's restart did not give them: {name}\n" for name in failed]
+             + [f"apart: waits for its manager's restart: {name}\n" for name in waiting])
+    if lines:
+        apart_put(path, "".join(lines))
+    elif os.path.lexists(path):
+        os.remove(path)
+
+
+def apart_must(must, short):
+    "A RuntimeError when a user of `must` is in `short` (not wholly apart)."
+    missed = [name for name in must if name in short]
+    if missed:
+        raise RuntimeError("not kept apart: " + ", ".join(missed))
+
+
+_APART_PY = ("import errno,hashlib,os,re,subprocess,tempfile\n"
+             + "".join(f"{name} = {globals()[name]!r}\n" for name in (
+                 "AGENT_GROUP", "AGENT_APART", "AGENT_MEMORY", "AGENT_TMP", "APART_UNITS", "APART_BROWSERS",
+                 "APART_HOME", "APART_STATE", "APART_WAITING", "APART_RESTARTED", "APART_RELOAD", "APART_JOBS",
+                 "APART_DENY", "APART_ALLOW", "APART_DENY_SHUT", "APART_SPOOLS"))
+             + "".join(inspect.getsource(part) for part in (
+                 apart_texts, apart_mark, apart_accounts, apart_tmp, stat_dir, apart_put, apart_manager, apart_started,
+                 apart_keep, apart_jobs, apart_lines, agents_apart, apart_record, apart_must))
+             + "import sys\nprint('fleet: ' + agents_apart(must=sys.argv[1:]))\n")
+
+
+# ---------------------------------------------------------------- the host's /proc on a reviewer's server (D1)
+
+# Tess T-12928 finding 2: a process of an agent's uid that runs outside its manager (a sudo -u of this service's, a
+# login) can open /proc/<pid>/root/proc of any process that the manager started (the same uid may), which is the
+# host's whole /proc again. On a server that holds a reviewer agent, whose network the gate limits (the hub's setting
+# egress.allow, which the gate keeps as a policy of mode "allow" in PROC_POLICY: one list, D3's), the host's /proc is
+# mounted with hidepid=invisible (Felix, Q-2006): no user sees another user's processes there, but the members of
+# PROC_GROUP. The readers of the fleet's that need them get that group: systemd-logind (sessions, and so sudo's and
+# SSH's logins), polkit, fleet-vault (its takeover check reads the browser user's x11vnc), and ops-agent where the
+# host kit made it (its ps). Every other server keeps /proc, logind and polkit exactly as they are: a policy that is
+# not there, cannot be read, is of another mode or names no agent user of this server changes nothing. Each reader
+# restarts only when its drop-in is new; systemd-logind keeps its sessions over a restart (systemd 255 of Ubuntu
+# 24.04: they are kept in /run/systemd and handed back through its file-descriptor store), which this step checks by
+# their count before and after. The host state it adds is the PR's "Planned host change" list, which devops pins.
+PROC_POLICY = "/var/lib/founderizer-egress/policy.json"    # vault.EGRESS_STATE + "/policy.json"
+PROC_GROUP = "fleet-proc"
+PROC_DROPIN = "40-fleet-proc.conf"
+PROC_READERS = ("systemd-logind.service", "polkit.service", "fleet-vault.service")
+PROC_OPS = "ops-agent"
+PROC_FSTAB = "/etc/fstab"
+# The readers whose drop-in is written and that have not restarted since, one a line (Tess T-12989 finding 1): written
+# before the first drop-in, and each reader leaves it only after its own restart succeeded, so a run that stopped
+# half-way (a failed reload or restart, logind's count) is finished by the next one before /proc is hidden.
+PROC_PENDING = APART_STATE + "/proc-readers"
+PROC_FLAGS = "nosuid,nodev,noexec"      # the host's /proc has them: a remount takes its flags from the fstab line
+
+
+def proc_reviewers(root=""):
+    """The agent users of this server that the gate's policy of mode "allow" names; [] when there is none, or the
+    policy cannot be read or is of another shape."""
+    try:
+        with open(root + PROC_POLICY, encoding="utf-8") as f:
+            policy = json.load(f)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(policy, dict) or policy.get("version") != 2 or policy.get("mode") != "allow" \
+            or not isinstance(policy.get("users"), list):
+        return []
+    try:
+        agents = {name for name, _u, _g, _h in apart_accounts(root)}
+    except OSError:
+        return []
+    return [name for name in policy["users"] if isinstance(name, str) and name in agents]
+
+
+def proc_group(root=""):
+    "(gid, members) of PROC_GROUP, or None where this server has no such group."
+    with open(root + "/etc/group", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            part = line.rstrip("\n").split(":")
+            if len(part) == 4 and part[0] == PROC_GROUP and part[2].isdigit():
+                return int(part[2]), set(filter(None, part[3].split(",")))
+    return None
+
+
+def proc_line(gid):
+    "The line of PROC_FSTAB that mounts the host's /proc hidden, as this step writes it."
+    return f"proc\t/proc\tproc\tdefaults,{PROC_FLAGS},hidepid=invisible,gid={gid}\t0 0"
+
+
+def proc_hidden(check, run, root=""):
+    """The host's /proc with hidepid=invisible on a server that holds a reviewer agent (proc_reviewers), and its
+    readers in PROC_GROUP; nothing at all on any other. Safe to run again: each part checks first. The words of what
+    it did; a RuntimeError where a part failed, before /proc is hidden."""
+    reviewers = proc_reviewers(root)
+    if not reviewers:
+        return "the host's /proc stays as it is: this server holds no reviewer agent"
+    try:
+        with open(root + PROC_FSTAB, encoding="utf-8", errors="replace") as f:
+            fstab = f.read()
+        like = os.lstat(root + PROC_FSTAB)
+    except FileNotFoundError:
+        fstab, like = "", None
+    lines = fstab.splitlines()
+    own = [line for line in lines if not line.lstrip().startswith("#") and line.split()[1:2] == ["/proc"]]
+    group = proc_group(root)
+    if check:
+        return "would hide the host's /proc from all but its readers (for " + ", ".join(reviewers) + ")"
+    if own and (group is None or own != [proc_line(group[0])]):
+        raise RuntimeError(f"{PROC_FSTAB} has a /proc line of the server's own ({own[0]!r}): /proc stays as it is")
+    if group is None:
+        code, out, err = run(f"groupadd --system {PROC_GROUP}")
+        group = proc_group(root)
+        if group is None:
+            raise RuntimeError(f"no group {PROC_GROUP}: {(err or out).strip()[-200:] or code}")
+    gid, members = group
+    line = proc_line(gid)
+    try:
+        with open(root + "/etc/passwd", encoding="utf-8", errors="replace") as f:
+            ops = any(entry.split(":", 1)[0] == PROC_OPS for entry in f)
+    except OSError:
+        ops = False
+    if ops and PROC_OPS not in members:
+        code, out, err = run(f"usermod -a -G {PROC_GROUP} {PROC_OPS}")
+        if code != 0:
+            raise RuntimeError(f"{PROC_OPS} is not in {PROC_GROUP}: {(err or out).strip()[-200:]}")
+    head = "# Founderizer writes this file (hubsetup.py proc_hidden): this reader sees the host's whole /proc.\n"
+    text, pending = head + f"[Service]\nSupplementaryGroups={PROC_GROUP}\n", root + PROC_PENDING
+    paths = {unit: f"{root}{APART_UNITS}/{unit}.d/{PROC_DROPIN}" for unit in PROC_READERS}
+    waits = apart_lines(pending)
+    new = []
+    for unit in PROC_READERS:
+        try:
+            with open(paths[unit], encoding="utf-8") as f:
+                same = f.read() == text
+        except FileNotFoundError:
+            same = False
+        if unit in waits or not same:
+            new.append(unit)
+
+    def left(units):
+        if units:
+            apart_put(pending, "".join(unit + "\n" for unit in units))
+        elif os.path.lexists(pending):
+            os.remove(pending)
+    left(new)                           # before the first drop-in
+    for unit in PROC_READERS:
+        apart_put(paths[unit], text)
+    if new:
+        code, out, err = run("systemctl daemon-reload")
+        if code != 0:
+            raise RuntimeError(f"systemd has not read the readers' group: {(err or out).strip()[-200:]}")
+    for number, unit in enumerate(new):
+        lost = None
+        if unit == "systemd-logind.service":
+            before = run("loginctl list-sessions --no-legend")[1].splitlines()
+            code, out, err = run(f"systemctl try-restart {unit}")
+            after = run("loginctl list-sessions --no-legend")[1].splitlines()
+            if len(after) < len(before):
+                lost = (f"logind's restart lost sessions ({len(before)} before, {len(after)} after): "
+                        "/proc stays as it is")
+        else:
+            code, out, err = run(f"systemctl try-restart {unit}")
+        if code != 0 and run(f"systemctl show -p LoadState --value {unit}")[1].strip() not in ("not-found", "masked"):
+            raise RuntimeError(f"{unit} did not restart, so it has no {PROC_GROUP} yet: /proc stays as it is: "
+                               f"{(err or out).strip()[-200:] or code}")
+        left(new[number + 1:])          # this one has the group now (or is not installed)
+        if lost:
+            raise RuntimeError(lost)
+    if not own:
+        apart_put(root + PROC_FSTAB, fstab + ("\n" if fstab and not fstab.endswith("\n") else "") + line + "\n",
+                  like)
+    wanted = {"hidepid=invisible", f"gid={gid}", *PROC_FLAGS.split(",")}
+    if not wanted <= set(run("findmnt -n -o OPTIONS /proc")[1].strip().split(",")):
+        code, out, err = run(f"mount -o remount,{PROC_FLAGS},hidepid=invisible,gid={gid} /proc")
+        if not wanted <= set(run("findmnt -n -o OPTIONS /proc")[1].strip().split(",")):
+            raise RuntimeError(f"/proc did not take hidepid: {(err or out).strip()[-200:] or code}")
+        return "hides the host's /proc from all but its readers now (for " + ", ".join(reviewers) + ")"
+    return "hides the host's /proc from all but its readers (for " + ", ".join(reviewers) + ")"
+
+
 def harden_panic(check, run, root=""):
     """After a kernel panic the kernel restarts the server (RESTART_PANIC_TEXT), where Ubuntu's default waits forever.
     Each setting of the server's own stays: a sysctl file that sets kernel.panic (system_sysctl_setting), a link at
@@ -2253,6 +2874,8 @@ def maintain_machine(hub=False):
              ("Tailscale", harden_tailscale, (False, _shell)),
              ("swap", harden_swap, (False, _shell)),
              ("memory", harden_memory, (False, _shell)),
+             ("agents apart", agents_apart, (False, _shell)),
+             ("the host's /proc", proc_hidden, (False, _shell)),
              ("restart", harden_panic, (False, _shell)),
              ("watchdog", harden_watchdog, (False, _shell)))
     for name, part, arguments in steps:

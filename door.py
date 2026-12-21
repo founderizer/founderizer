@@ -745,13 +745,38 @@ def own_server(own, host):
     return found or ("fleet" if host.get("kind") == "fleet" else None)
 
 
+def validate_calls(calls, hosts):
+    """The owner's fixed calls of an app (`calls`): only billing-ops, {host, unit, project, environment, port, notices,
+    callers: {action: [agent, ...]}}, each of its values checked as ops-root checks the call. No entry: no caller."""
+    if calls is None:
+        return
+    if not isinstance(calls, dict) or set(calls) - {"billing-ops"}:
+        raise ValueError("calls is {billing-ops: {...}}: no other call is known")
+    entry = calls.get("billing-ops")
+    keys = {"host", "unit", "project", "environment", "port", "notices", "callers"}
+    if not isinstance(entry, dict) or set(entry) != keys:
+        raise ValueError(f"calls.billing-ops is {{{', '.join(sorted(keys))}}}")
+    if entry["host"] not in hosts:
+        raise ValueError(f"calls.billing-ops names the host {entry['host']!r}, which is no host of this file")
+    try:
+        door_targets.OPS_ROOT.check_billing_call({k: entry[k] for k in ("unit", "project", "environment", "port")})
+    except door_targets.OPS_ROOT.Refused as e:
+        raise ValueError(f"calls.billing-ops: {e}") from None
+    callers = entry["callers"]
+    if not isinstance(entry["notices"], bool) or not isinstance(callers, dict) or \
+            any(a not in door_targets.OPS_ROOT.BILLING_ACTIONS or not isinstance(c, list) or
+                any(not isinstance(x, str) or not NAME.fullmatch(x) for x in c) for a, c in callers.items()):
+        raise ValueError("calls.billing-ops: notices is true or false, and callers lists agents for each action of "
+                         + ", ".join(door_targets.OPS_ROOT.BILLING_ACTIONS))
+
+
 def validate_access(data):
     """The access file, checked whole: ValueError with the first thing wrong. An address that two agents share, or
     the hub's address on an agent, is refused, because the door tells callers apart by address alone."""
     if not isinstance(data, dict) or data.get("v") != 1:
         raise ValueError("the access file is {v: 1, ...}")
     known = {"v", "hub", "agents", "hosts", "credentials", "windows", "never", "workflows", "exposure", "pools",
-             "images", "owner_keys", "fleet", "databases", "central_sign_public"}
+             "images", "owner_keys", "fleet", "databases", "central_sign_public", "calls"}
     if set(data) - known:
         raise ValueError(f"unknown field {sorted(set(data) - known)[0]}")
     if data.get("central_sign_public") is not None:
@@ -773,6 +798,7 @@ def validate_access(data):
     if "fleet" in data and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", str(data["fleet"])):
         raise ValueError("fleet is the fleet's id, which the owner's signed statements name")
     hosts, own = data.get("hosts") or {}, own_servers(data)
+    validate_calls(data.get("calls"), hosts)
     for name, h in hosts.items():
         if not HOST.fullmatch(name) or not isinstance(h, dict):
             raise ValueError(f"host {name!r} is not a host name")
@@ -2103,6 +2129,8 @@ class Door:
                           f"helper comes with a later release")
         if d.plan is None:
             req = {"v": 1, "op": op, "args": d.args}
+            if d.call is not None:      # billing-ops: the app of the owner's entry, never the caller's words
+                req["call"] = d.call
             stdin = content if op in door_targets.HOST_CONTENT else None
             if stdin is not None:       # ops-root installs only the bytes that have the request's sha256
                 req["sha256"] = hashlib.sha256(stdin).hexdigest()

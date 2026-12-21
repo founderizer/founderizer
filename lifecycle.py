@@ -3469,7 +3469,7 @@ def may_take(kit, target, run=None, floor=None, head="HEAD"):
         return None
     changed = changed_paths(kit, run, old, new)
     if changed is None:
-        return f"git could not compare {old[:12]} with {new[:12]}"
+        return GitFailed(f"git could not compare {old[:12]} with {new[:12]}")
     brought = [path for path, mode in changed if mode != GONE]
     # on every checkout: git's core.ignorecase misses a checkout moved to another disk, a folder that folds case on
     # Linux and a .git/config that a session changed (the decision on Release's readers of round 8); a new pair is
@@ -3477,7 +3477,7 @@ def may_take(kit, target, run=None, floor=None, head="HEAD"):
     if brought:
         now, was = tree_folds(kit, run, new), tree_folds(kit, run, old)
         if now is None or was is None:
-            return f"git could not list the files of {new[:12] if now is None else old[:12]}"
+            return GitFailed(f"git could not list the files of {new[:12] if now is None else old[:12]}")
         pair = made_pair(now[1], was[0], brought)
         if pair:
             return (f"{new[:12]} brings {pair[0]}, which a disk that ignores case (a Mac) holds as the same file or "
@@ -3515,7 +3515,7 @@ def may_take(kit, target, run=None, floor=None, head="HEAD"):
         return f"release {version} does not descend from the newest release this user took ({lowest[:12]})"
     apart = changed_paths(kit, run, revision, new)
     if apart is None:
-        return f"git could not compare {new[:12]} with release {version}"
+        return GitFailed(f"git could not compare {new[:12]} with release {version}")
     other = [path for path, _ in apart if path != RELEASE_FILE and not data_path(path)]
     if other:
         return f"{new[:12]} is not release {version}: it differs in {other[0]}"
@@ -4077,6 +4077,13 @@ class PagesLeft(str):
     this reason last."""
 
 
+class GitFailed(str):
+    """A move's reason when a git call failed for a passing reason while the hub answers (a fetch that the network or
+    a killed fetch's lock broke, a comparison or a listing that failed under load): it says nothing of the commit, so
+    it is never a refusal, and a caller tries the same commit again later (server.Service.update's growing wait). A
+    refusal by a rule, and a merge that did not fast-forward, stay a plain str or Refused."""
+
+
 class NoAnswer(str):
     """A follow's reason when no address of the hub's code answered, a fetch or a listing: the hub's restart or the
     network, a try for later and never a refusal of the commit (server.Service.update keeps the target's try)."""
@@ -4222,7 +4229,7 @@ def _restore(kit, bare, base, commit, run, tell):
     code, out, err = git("diff-files", "--name-only", *attributes)
     other, more, why = git("ls-files", "--others", *(f"--exclude={kept}" for kept in FOLLOW_KEPT), *everything)
     if code != 0 or other != 0:
-        return f"git could not compare the checkout with the hub's commit: {(err or why)[-200:]}"
+        return GitFailed(f"git could not compare the checkout with the hub's commit: {(err or why)[-200:]}")
     changed, extra = out.splitlines(), more.splitlines()
     for args, due in ((("checkout", "-q", *attributes), changed), (clean, extra)):
         code, _, err = git(*args) if due else (0, "", "")
@@ -4239,7 +4246,7 @@ def _restore(kit, bare, base, commit, run, tell):
     git("update-index", "-q", "--refresh")
     code, out, err = git("diff-files", "--name-only", *everything)
     if code != 0:
-        return f"git could not compare the checkout with the hub's commit: {err[-200:]}"
+        return GitFailed(f"git could not compare the checkout with the hub's commit: {err[-200:]}")
     changed += out.splitlines()
     if base != commit:
         # the files' state stays for each one that the move does not change; one that differs is set below
@@ -4393,7 +4400,7 @@ def _follow_hub_commit(kit, commit, addresses, run, floor, starts, place, tell):
     else:
         said = f"git fetch of the hub's {CONFIG_BRANCH} ref failed: {first[-200:]}"
         answers = any(hub_answers(url, run) for url in addresses)
-        return (said if answers else NoAnswer(said)), answers
+        return (GitFailed(said) if answers else NoAnswer(said)), answers
     _git(bare, hard, "update-ref", "-d", FOLLOW_SEED)
     place_of, _, name = url.rpartition("/")
     _CODE_ANSWERED[place_of] = name
@@ -4524,7 +4531,7 @@ def _set_back(kit, run, tell):
     code, out, err = _git(kit, hard, "-c", "core.quotePath=true", "diff", "--no-ext-diff", "--name-only", "HEAD",
                           *mine)
     if code != 0:
-        return f"git could not compare the checkout with its own commit: {err[-200:]}"
+        return GitFailed(f"git could not compare the checkout with its own commit: {err[-200:]}")
     changed, held = [line for line in out.splitlines() if line], _commit(kit, hard, "HEAD") or "HEAD"
     if not changed:
         return None
@@ -4582,7 +4589,7 @@ def follow_config_ref(kit, run=None, floor=None, starts=None, head=None, code=No
         return problem
     code, _, err = git("fetch", "-q", "origin")
     if code != 0:
-        return "git fetch failed: " + err[-200:]
+        return GitFailed("git fetch failed: " + err[-200:])
     # a change of outputs/ is a task's work, which no move touches: the hub keeps the files that it sends (R15)
     if git("status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude)outputs/")[1]:
         return "the checkout has its own changes, so it stays where it is"

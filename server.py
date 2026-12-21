@@ -65,6 +65,10 @@ KEY_FILE = os.path.join(FLEET, "server.key")
 CONF_FILE = os.path.join(FLEET, "server.json")
 LABEL, UNIT = "com.agentfleet.server", "fleet-server.service"
 REPORT_EVERY = 300              # seconds between readings
+# A move of this checkout that failed for a passing reason (Service.update: a start check that did not end in time, a
+# git call that failed under load) waits before its next try of the same revision: this many seconds, doubled with
+# each failed try, and never longer than the cap.
+UPDATE_RETRY_FIRST, UPDATE_RETRY_CAP = 60, 1800
 # The features of this service that the hub reads: it reports its status while a job runs too (beating), so the
 # hub tells a long step of a live server from a server that stopped, with no clock of its own (plan C2).
 JOB_HEARTBEAT = "job_heartbeat"
@@ -90,11 +94,24 @@ PATH_ENV = os.pathsep.join([os.path.join(HOME, ".local", "bin"), "/opt/homebrew/
 LABELS = {name: e["label"] for name, e in lifecycle.RUNTIMES.items() if e["sign_in"] or e["pinned"]}
 NAME = re.compile(r"[a-z][a-z0-9-]{1,30}")
 # One agent's own OS user (hubsetup.AGENT_USER), the one root command that makes it (hubsetup.HELPER), and the PATH
-# of a command run as that user: its own ~/.local/bin, then the machine's.
+# of a command run as that user: the machine's alone. Its own ~/.local/bin came first, so a program that the agent put
+# there (systemctl, git, mv) ran in place of the machine's, outside its manager (Tess T-12928 finding 3).
 AGENT_USER = "fleet-%s"
 USER_NAME = re.compile(r"fleet-[a-z][a-z0-9-]{1,25}")       # a user a job names: an agent keeps it after a rename
 AGENT_HELPER = "/usr/local/sbin/fleet-agent-user"
 AGENT_PATH = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+# The agent's own code (a program in its home, its runtime, its checkout's code) runs as a service of the agent's own
+# manager (user@<uid>.service), with its hidden /proc, its memory limit and its temporary folder
+# (hubsetup.agents_apart), never as sudo's child in system.slice. --same-dir keeps the folder, --wait and --pipe the
+# exit status, input and output, so the caller sees what it saw before (systemd 255 of Ubuntu 24.04).
+IN_MANAGER = ["/usr/bin/systemd-run", "--user", "--quiet", "--pipe", "--wait", "--collect", "--same-dir",
+              "--service-type=exec", f"--setenv=PATH={AGENT_PATH}", "--"]
+
+
+def in_manager(home):
+    """IN_MANAGER from the agent's own home: --same-dir would give the manager this service's own folder, which sits
+    under a home of mode 700 that the agent may not enter, so the unit could not start (Tess T-13046 finding 1)."""
+    return [f"--working-directory={home}" if a == "--same-dir" else a for a in IN_MANAGER]
 # The live proof's listener (Service.prove_port), as an agent and by the system's own Python, never one of the agent's
 # PATH: it takes the agent's lock of the port that it tries (lifecycle.BROWSER_LOCK for the DevTools port, which the
 # start of its browser takes too; lifecycle.STEP_LOCK for the step port, which the step's bind takes) for five seconds
@@ -213,6 +230,11 @@ def failed(step, words, raw=None):
     if raw:
         print(f"{step or 'job'}: {ANSI.sub('', str(raw).strip())[-2000:]}", file=sys.stderr, flush=True)
     return StepFailed(step, words)
+
+
+class Passing(str):
+    """Service.update's reason for a move that failed for a passing reason of this machine (a git call that failed
+    under load): no refusal, so the revision keeps its tries, as lifecycle.CheckTimedOut does."""
 
 
 class Gone(Exception):
@@ -596,6 +618,7 @@ class Service:
         self.users = users              # (OS user) -> (uid, home) or None: which agent user this machine has
         self.lives = lives or self.agent_lifecycle      # (OS user) -> the reading of that agent's runtime
         self.kept = {}                  # one reading for each agent user, because each makes its own git call
+        self.exes = {}                  # (OS user) -> the runtime programs agent_exe gave: each runs in its manager
         self.life = life or lifecycle.Lifecycle(kit, None, {}, None, lambda: False, platform_name=platform, home=home)
         self.loaded = self.revision()
         self.desired = self.last_report = None
@@ -605,6 +628,7 @@ class Service:
         self.code = lifecycle.code_addresses(getattr(hub, "url", None))
         self.chrome_opened = self.report_at = None      # keep_chrome: when it last opened Chrome, and the reading due
         self.stuck = None               # a revision that did not fast-forward: no new try for it
+        self.retry = None               # (revision, tries, monotonic time of the next try) after a passing failure
         self.updating = None            # the revision that this checkout moves to now, which each reading says
         self.proof_lock = threading.Lock()     # one live proof of the browser ports at a time (browser_proof)
         self.browser_prepared = {}
@@ -659,22 +683,33 @@ class Service:
         `~/fleet-<agent>` where the agents share this service's user."""
         return os.path.join(self.home_of(user), f"fleet-{agent}") if user else f"~/fleet-{agent}"
 
-    def as_agent(self, user, argv):
+    def as_agent(self, user, argv, manager=None):
         """argv as that agent's own OS user, through the one sudoers line the installers put in place: its own HOME,
-        PATH and user services. This service has no root and the agent's home is of mode 700, so this is the only
-        way it reaches it. Without a user, argv as it is."""
+        the machine's PATH (AGENT_PATH) and its user services. This service has no root and the agent's home is of
+        mode 700, so this is the only way it reaches it. `manager`: argv is the agent's own code, which then runs in
+        its manager (IN_MANAGER); by default, when its program is in the agent's home. Without a user, argv as it
+        is."""
         if not user:
             return list(argv)
         uid, home = self.users(user) or (0, f"/home/{user}")
+        argv = [str(a) for a in argv]
+        if manager or (manager is None and argv[:1] and argv[0].startswith(home.rstrip("/") + "/")):
+            argv = in_manager(home) + argv
         return ["sudo", "-n", "-u", user, "--", "env", f"HOME={home}", f"XDG_RUNTIME_DIR=/run/user/{uid}",
-                f"PATH={home}/.local/bin{os.pathsep}{AGENT_PATH}"] + list(argv)
+                f"PATH={AGENT_PATH}"] + argv
 
-    def in_folder(self, user, folder, argv):
+    def in_folder(self, user, folder, argv, manager=None):
         """argv as that agent's own user, from that folder: sudo cannot be given a folder this service may not
-        open, so the folder is entered after it has become the user."""
+        open, so the folder is entered after it has become the user. Code that runs in the agent's home (its
+        checkout) is the agent's to write, so it runs in the agent's manager (as_agent's `manager`)."""
         if not user:
             return list(argv), folder
-        return self.as_agent(user, ["sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", folder] + list(argv)), None
+        home = (self.users(user) or (0, f"/home/{user}"))[1].rstrip("/") + "/"
+        argv = [str(a) for a in argv]
+        if manager or (manager is None and (str(folder).startswith(home) or argv[:1] and argv[0].startswith(home))):
+            argv = IN_MANAGER + argv
+        return self.as_agent(user, ["sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", folder] + argv,
+                             manager=False), None
 
     def agent_run(self, user):
         """A `run` for another module (lifecycle), every command of it taken as that agent's own user. sudo does not
@@ -685,7 +720,8 @@ class Service:
             if user and env is not None and argv[:1] == ["git"]:
                 argv, env = lifecycle.hardened_git(argv[1:], env, through=self.as_agent(user, []))
                 return self.run(argv, cwd=cwd, timeout=timeout, env=env)
-            return self.run(self.as_agent(user, argv), cwd=cwd, timeout=timeout, env=env)
+            own = bool(user and argv[:1] and str(argv[0]) in self.exes.get(user, ()))
+            return self.run(self.as_agent(user, argv, manager=own or None), cwd=cwd, timeout=timeout, env=env)
         return run
 
     def agent_life(self, user):
@@ -1708,7 +1744,8 @@ class Service:
                                             f"Try again when it can." if offline else f"{label} did not install. Try again.")
             self.sleep(onboard.NETWORK_WAIT)
         if runtime == "claude":         # its updates follow the stable channel, as after the SSH setup
-            self.run(self.as_agent(user, [sys.executable, "-c", onboard.CLAUDE_CHANNEL, exe]), timeout=120)
+            self.run(self.as_agent(user, [sys.executable, "-c", onboard.CLAUDE_CHANNEL, exe], manager=True),
+                     timeout=120)
         return exe
 
     def agent_sh(self, user, script, timeout=120):
@@ -1730,20 +1767,30 @@ class Service:
                 return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
             code, _out, _err = self.run(self.as_agent(user, ["/bin/sh", "-c", '[ -f "$1" ] && [ -x "$1" ]', "sh",
                                                              path]))
-            return path if code == 0 else None
+            return self.agent_exe_kept(user, path if code == 0 else None)
         if not user:
             return lifecycle.exe(runtime, self.home)
+        # the agent's own copy first, as its session finds it, and the machine's PATH only where it has none that runs
+        # (Tess T-12989 finding 4: a system-wide copy beside it is not the one the agent runs)
         code, out, _err = self.run(self.as_agent(user, [
-            "/bin/sh", "-c", 'command -v "$1" || { [ -x "$HOME/.local/bin/$1" ] && printf %s "$HOME/.local/bin/$1"; }',
+            "/bin/sh", "-c", 'if [ -f "$HOME/.local/bin/$1" ] && [ -x "$HOME/.local/bin/$1" ]; then '
+                             'printf %s "$HOME/.local/bin/$1"; else command -v "$1"; fi',
             "sh", runtime]))
-        return (out.strip() or None) if code == 0 else None
+        return self.agent_exe_kept(user, (out.strip() or None) if code == 0 else None)
+
+    def agent_exe_kept(self, user, path):
+        """agent_exe's answer, kept for agent_run: the runtime reads settings that its agent writes and that can name
+        commands, so it runs in the agent's manager (IN_MANAGER) wherever the program lies."""
+        if user and path:
+            self.exes.setdefault(user, set()).add(path)
+        return path
 
     def program_answers(self, label, runtime, exe, folder, user=None):
         """The proof that the agent's pinned program runs (PINNED_ANSWERS): it starts once, as the agent's own user
         in the agent's checkout, with a folder of its own as a session has it, and answers ACP's `initialize`. A
         program that does not answer fails the job at its runtime step: a file of the right bytes can still need what
         this machine does not have. Its own words go to this service's log."""
-        argv, cwd = self.in_folder(user, folder, [sys.executable, "-c", PINNED_ANSWERS, runtime, exe])
+        argv, cwd = self.in_folder(user, folder, [sys.executable, "-c", PINNED_ANSWERS, runtime, exe], manager=True)
         code, out, err = self.run(argv, cwd=cwd, timeout=120)
         if code != 0:
             raise failed("runtime", f"{label} did not install. Try again.",
@@ -1950,7 +1997,7 @@ class Service:
         os.makedirs(folder, mode=0o700, exist_ok=True)
         fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            login = self.popen(self.as_agent(user, [exe, "login", "--device-auth"]), stdout=fd,
+            login = self.popen(self.as_agent(user, [exe, "login", "--device-auth"], manager=True), stdout=fd,
                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
                                env=dict(os.environ, PATH=PATH_ENV))
         finally:
@@ -2016,7 +2063,10 @@ class Service:
         gets no second try. Before each move the release's own start check runs on this machine (lifecycle.take,
         `starts`): a release that does not start here moves nothing and starts nothing, and the line on standard
         error says which release and why; a later revision of the same release is refused at once. A check that did
-        not end in time moves nothing either, and the next revision is checked again.
+        not end in time moves nothing either, and neither does a git call that failed (Passing, lifecycle.GitFailed: a
+        fetch of the hub's config ref while the hub answers, a comparison or a listing): none of these marks the
+        revision stuck, and its next try waits UPDATE_RETRY_FIRST seconds, doubled with each failed try up to
+        UPDATE_RETRY_CAP; a new target tries at once.
 
         When the status answer named the hub's own commit (config_head), the checkout follows exactly that commit, from
         the hub's own address and a bare repository of this service's own (lifecycle.follow_hub_commit), and never the
@@ -2035,6 +2085,8 @@ class Service:
         target = head or desired
         if not desired or target in (self.loaded, self.stuck):
             return
+        if self.retry and self.retry[0] == target and self.clock() < self.retry[2]:
+            return                      # a passing failure of this revision: its next try waits (UPDATE_RETRY_FIRST)
         if self.run(["git", "-C", self.kit, "fetch", "-q", "origin"], timeout=120)[0] != 0:
             return                      # no network: this revision keeps its try for the next round
         code, out, _ = self.run(["git", "-C", self.kit, "diff", "--name-only", self.loaded or "HEAD", target])
@@ -2045,7 +2097,7 @@ class Service:
             self.report_now()
         # Every move under the one check (lifecycle.may_take), and the release's start check on this machine: onto
         # the ref, and onto the hub's revision when no commit of the hub's was named.
-        problem = "git diff failed" if code != 0 else \
+        problem = Passing("git diff failed") if code != 0 else \
             lifecycle.follow_config_ref(self.kit, self.run, self.floor, starts="server", head=head, code=self.code,
                                         tell=self.said_follow) or \
             (None if head else lifecycle.take(self.kit, desired, self.run, self.floor, starts="server"))
@@ -2060,9 +2112,22 @@ class Service:
                 self.updating = None
                 self.report_now()
             return
+        if isinstance(problem, (lifecycle.CheckTimedOut, lifecycle.GitFailed, Passing)):
+            # no refusal: the checkout and the floor stay, and the revision is tried again after a growing wait
+            tries = self.retry[1] + 1 if self.retry and self.retry[0] == target else 1
+            wait = min(UPDATE_RETRY_CAP, UPDATE_RETRY_FIRST * 2 ** min(tries - 1, 16))
+            self.retry = (target, tries, self.clock() + wait)
+            if isinstance(problem, (lifecycle.GitFailed, Passing)):
+                self.said_follow(f"{problem}; this server tries {target[:12]} again in {wait} seconds")
+            else:
+                print(problem, file=sys.stderr, flush=True)
+            if self.updating:
+                self.updating = None
+                self.report_now()
+            return
         if problem:
             self.stuck = target
-            if isinstance(problem, (lifecycle.Refused, lifecycle.CheckTimedOut)):
+            if isinstance(problem, lifecycle.Refused):
                 print(problem, file=sys.stderr, flush=True)
             else:
                 branch = lifecycle.checkout_branch(self.kit, self.run) or "this checkout"
@@ -2074,7 +2139,7 @@ class Service:
             return
         if loads:
             self.restart()              # a task's output and an agent's skill are no code that this service loads
-        self.loaded, self.updating = target, None
+        self.loaded, self.updating, self.retry = target, None, None
 
     @staticmethod
     def said_follow(line):

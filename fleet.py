@@ -7234,6 +7234,12 @@ FORGET_SKEW = 600       # seconds between the hub's clock and this machine's tha
 # Claude Code's own temporary folder of this user: <project>/<session>/ holds a session's scratchpad and the output of
 # its background commands (2.1.311 on the fleet's Linux machines and 2.1.312 on a Mac, 19 November 2026)
 CLAUDE_TMP = os.path.join("/tmp", f"claude-{os.getuid()}")
+# and where TMPDIR names the agent's own temporary folder (hubsetup.agents_apart: ~/.tmp on a joined server), the same
+# folder there: a runtime that follows TMPDIR leaves its sessions' scratch in that one, which forget_files reads too.
+# TMPDIR as it is, never tempfile.gettempdir(): that one tries to write in each folder it knows, and on a full disk
+# raises at import, so that no command of fleet.py starts (Tess T-12928 finding 5).
+CLAUDE_TMPS = tuple(dict.fromkeys((CLAUDE_TMP,) + (
+    (os.path.join(os.environ["TMPDIR"], f"claude-{os.getuid()}"),) if os.environ.get("TMPDIR") else ())))
 
 
 def forget_path(root, *parts):
@@ -7339,8 +7345,8 @@ def forget_files(agent, windows, sessions, conversations, cache):
     - Claude Code (CLAUDE_CONFIG_DIR, else ~/.claude): each session's transcript projects/*/<session>.jsonl, in every
       project folder, its folder projects/*/<session>/ (its subagents, its tool results, its title), and its folders
       file-history/<session>, session-env/<session> and tasks/<session> (as Claude Code 2.1.311 and 2.1.312 name
-      them on the fleet's machines); and its temporary folder CLAUDE_TMP/*/<session>/, when CLAUDE_TMP is a folder of
-      this user;
+      them on the fleet's machines); and its temporary folder CLAUDE_TMP/*/<session>/ and its copy in TMPDIR
+      (CLAUDE_TMPS), each when it is a folder of this user;
     - a closed conversation's own sessions, which no record names: each transcript in the project of its folder
       CHATS/<id> (only those sessions work there; the project's name is made from the real path of CHATS, so a link
       at CHATS/<id> names no other project) that changed since the conversation began, less FORGET_SKEW, with the
@@ -7378,11 +7384,14 @@ def forget_files(agent, windows, sessions, conversations, cache):
         project_names = os.listdir(projects) if not os.path.islink(projects) else []
     except OSError:
         project_names = []
-    try:
-        own = os.lstat(CLAUDE_TMP)
-        temporary = os.listdir(CLAUDE_TMP) if stat.S_ISDIR(own.st_mode) and own.st_uid == os.getuid() else []
-    except OSError:
-        temporary = []
+    temporary = []
+    for base in CLAUDE_TMPS:
+        try:
+            own = os.lstat(base)
+            if stat.S_ISDIR(own.st_mode) and own.st_uid == os.getuid():
+                temporary += [(base, project) for project in os.listdir(base)]
+        except OSError:
+            pass
     # a Codex session in the runner names its thread in its record file, which goes below: its thread first
     known = cache.setdefault("runner", {})
     for session in sorted(sessions):
@@ -7391,8 +7400,8 @@ def forget_files(agent, windows, sessions, conversations, cache):
     for session in sorted(found):
         for project in project_names:
             gone += forget_path(projects, project, session + ".jsonl") + forget_path(projects, project, session)
-        for project in temporary:
-            gone += forget_path(CLAUDE_TMP, project, session)
+        for base, project in temporary:
+            gone += forget_path(base, project, session)
         for kind in ("file-history", "session-env", "tasks"):
             gone += forget_path(claude, kind, session)
         gone += forget_path(HOME, f"screen-{session}.jsonl")
@@ -20222,7 +20231,17 @@ def cmd_browser_ready(args, wait=10.0, proc="/proc", cgroups="/sys/fs/cgroup"):
     sys.exit(f"no process of this unit listens on 127.0.0.1:{port} after {wait:.0f} s")
 
 
+def private_umask():
+    """umask 0077 for the helper and all that it starts (its runtime, its sessions and their tools) on Linux, where
+    each agent has an OS user of its own: a file that one leaves in the shared /tmp is not open to another agent's
+    user. The unit's UMask= cannot give it: Ubuntu's pam_umask sets 0002 in the user's manager after it, and every
+    unit of that manager takes the manager's (Tess T-12928 finding 1). A Mac runs one agent as its desktop account."""
+    if sys.platform.startswith("linux"):
+        os.umask(0o077)
+
+
 def cmd_run(args):
+    private_umask()                 # before anything of the helper's is made
     agent, conf = args.agent, agent_conf(args.agent)
     if not shutil.which("tmux"):
         die("tmux is not installed")

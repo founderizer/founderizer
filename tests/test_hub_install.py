@@ -103,8 +103,8 @@ def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
     for cls in (Template, Repository, Claim, SecondClaim, AgentUsers, FleetId, VerifyStep, Prompt, PromptThroughSudo,
                 CheckMode, Systems, ZoneData, NoProviderCredential, ProviderToolsRefuse, RuntimeInstall, Firewall,
-                Harden, HardenMemory, HardenRestart, HubTcp, NetworkStep, PackageStops, PackageLists, AptUpdate,
-                ReleasesReach, PortStep, OwnerAccess, HubStartNoWait):
+                Harden, HardenMemory, AgentsApart, ProcHidden, HardenRestart, HubTcp, NetworkStep, PackageStops,
+                PackageLists, AptUpdate, ReleasesReach, PortStep, OwnerAccess, HubStartNoWait):
         suite.addTests(loader.loadTestsFromTestCase(cls))
     return suite
 
@@ -3713,6 +3713,761 @@ class HardenMemory(unittest.TestCase):
                                       "not permitted)", self.LIMIT_SET])
         self.assertEqual(said.getvalue().splitlines()[3:5], ["Founderizer: " + line for line in lines[3:5]])
         self.assertEqual(len(lines), 7)
+
+
+class AgentsApart(unittest.TestCase):
+    """D1 (Felix's reviewer plan, T-12848): each agent's user of a joined server apart from the others. Its slice has a
+    memory limit of its own, and its manager (user@<uid>.service), which starts the agent's helper, runtime and
+    sessions, gives them a /proc that hides every other user's processes, umask 0077 and a temporary folder in the
+    agent's own home. Only an agent user gets them, a second run changes nothing, and a file of a removed user's uid
+    goes. The server's files are under a folder of the test's own."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fleet-apart-"))
+        self.addCleanup(shutil.rmtree, str(self.root), True)
+        (self.root / "etc/systemd/system").mkdir(parents=True)
+        self.ada, self.bob = 5001, 5002
+        # fleet-ada: a member of the agents' group; fleet-bob: the group is its own; fleet-browser-ada: an agent's
+        # browser, in both groups; fleet-vault: no agent; root: in the group, and still no agent.
+        (self.root / "etc/passwd").write_text(
+            "root:x:0:0:root:/root:/bin/bash\n"
+            f"fleet-ada:x:{self.ada}:5001:,,,:/home/fleet-ada:/bin/bash\n"
+            f"fleet-bob:x:{self.bob}:900:,,,:/home/fleet-bob:/bin/bash\n"
+            "fleet-browser-ada:x:5003:5003:,,,:/home/fleet-browser-ada:/bin/bash\n"
+            "fleet-vault:x:996:996::/var/lib/fleet-vault:/usr/sbin/nologin\n")
+        (self.root / "etc/group").write_text(
+            "root:x:0:\nfleet-agents:x:900:fleet-ada,fleet-browser-ada,root\nfleet-browsers:x:901:fleet-browser-ada\n"
+            "fleet-ada:x:5001:\nfleet-vault:x:996:\n")
+        for user in ("fleet-ada", "fleet-bob", "fleet-browser-ada"):
+            (self.root / "home" / user).mkdir(parents=True, mode=0o700)
+        self.ran, self.owned = [], []
+        patcher = patch.object(os, "fchown", lambda fd, u, g: self.owned.append((os.fstat(fd).st_ino, u, g)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_cmd(self, script, timeout=120):
+        self.ran.append(script)
+        if script.startswith("systemctl show -p MainPID "):
+            return 0, "0\n", ""         # as systemd says it of a manager that does not run; an empty answer is a wait
+        return 0, "", ""
+
+    def changes(self):
+        "The commands that ran, but the readings of each user's manager (apart_manager)."
+        return [script for script in self.ran if not script.startswith("systemctl show -p MainPID ")]
+
+    def apart(self, check=False):
+        return hubsetup.agents_apart(check, self.run_cmd, str(self.root))
+
+    def unit(self, folder):
+        return self.root / "etc/systemd/system" / folder / hubsetup.AGENT_APART
+
+    def test_each_agent_user_and_no_other_gets_a_memory_limit_of_its_own(self):
+        """Bug: no agent user has a limit of its own, so one agent's job takes the memory of the hub and every other
+        agent; or a browser's, the vault's or root's account gets one."""
+        self.apart()
+        for uid in (self.ada, self.bob):
+            text = self.unit(f"user-{uid}.slice.d").read_text()
+            self.assertIn("[Slice]\nMemoryAccounting=yes\nMemoryMax=75%\n", text)
+            self.assertEqual(self.unit(f"user-{uid}.slice.d").stat().st_mode & 0o777, 0o644)
+        self.assertEqual(sorted(p.name for p in (self.root / "etc/systemd/system").iterdir()),
+                         [f"user-{self.ada}.slice.d", f"user-{self.bob}.slice.d",
+                          f"user@{self.ada}.service.d", f"user@{self.bob}.service.d"])
+        self.assertEqual(self.changes(), ["systemctl daemon-reload"])
+
+    def test_a_reviewers_cap_of_the_user_memory_form_decides_over_the_share(self):
+        """Bug: the share's file sorts after ops-root's user-memory file, so a reviewer keeps 75% and not 1,750 MB
+        (systemd: of two drop-ins of one unit, the one whose name sorts last decides)."""
+        self.assertLess(hubsetup.AGENT_APART, "50-fleet-user-memory.conf")   # ops-root's USER_MEMORY_FILE
+
+    def test_the_manager_hides_other_users_processes_with_a_private_umask_and_temporary_folder(self):
+        """Bug: an agent's processes see every other user's command line in /proc, leave files open to all in the
+        shared /tmp (umask 0002), or have no temporary folder of their own."""
+        self.apart()
+        text = self.unit(f"user@{self.ada}.service.d").read_text()
+        self.assertIn("[Service]\nProtectProc=invisible\nEnvironment=TMPDIR=/home/fleet-ada/.tmp\n", text)
+        self.assertNotIn("ProtectProc=default", text)
+        # Tess T-12928 finding 1: Ubuntu's pam_umask sets the manager's umask after systemd's UMask=, so the drop-in
+        # says none (the helper sets its own, fleet.private_umask), and the manager is known by its mark instead
+        self.assertNotIn("UMask", text)
+        self.assertRegex(text, r"\nEnvironment=FLEET_AGENT_APART=[0-9a-f]{16}\n")
+        tmp = self.root / "home/fleet-ada/.tmp"
+        self.assertTrue(tmp.is_dir() and not tmp.is_symlink())
+        self.assertEqual(tmp.stat().st_mode & 0o7777, 0o700)
+        self.assertIn((tmp.stat().st_ino, self.ada, 5001), self.owned, "the folder is the agent's own")
+        self.assertIn((( self.root / "home/fleet-bob/.tmp").stat().st_ino, self.bob, 900), self.owned)
+        self.assertFalse((self.root / "home/fleet-browser-ada/.tmp").exists())
+
+    def test_a_second_run_changes_nothing_and_reloads_nothing(self):
+        """Bug: each run of root's maintenance writes the files again and reloads systemd."""
+        first = self.apart()
+        stamps = {p: p.stat().st_mtime_ns for p in (self.root / "etc/systemd/system").rglob("*.conf")}
+        self.ran.clear()
+        self.assertEqual(self.apart(), "keeps fleet-ada, fleet-bob apart")
+        self.assertEqual(self.changes(), [])
+        self.assertEqual({p: p.stat().st_mtime_ns for p in stamps}, stamps)
+        self.assertTrue(first.startswith("keeps fleet-ada, fleet-bob apart: the memory limit holds now"), first)
+
+    def test_a_check_writes_nothing(self):
+        before = sorted(str(p) for p in self.root.rglob("*"))
+        said = self.apart(check=True)
+        self.assertTrue(said.startswith("would keep fleet-ada, fleet-bob apart ("), said)
+        self.assertIn(" files would change)", said)
+        self.assertEqual(sorted(str(p) for p in self.root.rglob("*")), before)
+        self.assertEqual(list((self.root / "etc/systemd/system").iterdir()), [])
+        self.assertFalse((self.root / "home/fleet-ada/.tmp").exists())
+        self.assertEqual(self.ran, [])
+
+    def test_a_removed_users_files_go_and_the_servers_own_stay(self):
+        """Bug: a file of this step outlives its user, so a user made later with that uid takes its limits; or the
+        removal takes a file of the server's own."""
+        for folder in ("user-4242.slice.d", "user@4242.service.d"):
+            (self.root / "etc/systemd/system" / folder).mkdir()
+            self.unit(folder).write_text("old")
+        own = self.root / "etc/systemd/system/user@4242.service.d/10-own.conf"
+        own.write_text("[Service]\n")
+        self.apart()
+        self.assertFalse((self.root / "etc/systemd/system/user-4242.slice.d").exists())
+        self.assertFalse(self.unit("user@4242.service.d").exists())
+        self.assertEqual(own.read_text(), "[Service]\n")
+
+    def test_a_link_in_the_agents_home_is_never_followed_by_root(self):
+        """Bug: the agent turns ~/.tmp into a link to a folder of root's, and root gives that folder to the agent
+        (chown) or opens it (chmod)."""
+        target = self.root / "etc/secret"
+        target.mkdir(mode=0o755)
+        (self.root / "home/fleet-ada/.tmp").symlink_to(target)
+        said = self.apart()
+        self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+        self.assertEqual([o for o in self.owned if o[0] == target.stat().st_ino], [])
+        self.assertIn("fleet-ada (", said)
+        # Tess T-12928 finding 7: the limits are written all the same, with no TMPDIR that names the link
+        text = self.unit(f"user@{self.ada}.service.d").read_text()
+        self.assertIn("ProtectProc=invisible", text)
+        self.assertNotIn("TMPDIR", text)
+        self.assertTrue(self.unit(f"user@{self.bob}.service.d").exists(), "the other agent is kept apart all the same")
+
+    def mark(self, uid):
+        "The mark of the manager drop-in of `uid` as the step wrote it."
+        return re.search(r"^Environment=FLEET_AGENT_APART=(\S+)$", self.unit(f"user@{uid}.service.d").read_text(),
+                         re.M)[1]
+
+    def manager(self, uid, pid, mark, *others, umask="0002", after=None):
+        """The fake /proc of a manager of `uid` whose environment has the drop-in's `mark` (None: none, as a manager
+        that started before the drop-in), with `umask` (pam_umask's 0002 on Ubuntu, whatever the unit says), and
+        its other processes `others` ((pid, name)). `after`: whether it started after its drop-in was written; by
+        default when it has the mark, as a manager that systemd started with the drop-in has."""
+        for number, name, mask in ((pid, "systemd", umask), (pid + 1, "(sd-pam)", "0022")) + tuple(
+                (n, name, "0002") for n, name in others):
+            folder = self.root / "proc" / str(number)
+            folder.mkdir(parents=True)
+            (folder / "status").write_text(f"Name:\t{name}\nUmask:\t{mask}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        self.environ(pid, mark)
+        self.started(pid, bool(mark) if after is None else after)
+        self.pids[uid] = pid
+
+    BOOT = int(time.time()) - 100000
+
+    def started(self, pid, after):
+        """The start of the fake process `pid` (its /proc/<pid>/stat, field 22, in clock ticks since the boot that
+        /proc/stat's btime names): a minute after now (`after`), or at boot, long before any drop-in."""
+        (self.root / "proc").mkdir(exist_ok=True)
+        (self.root / "proc/stat").write_text(f"cpu  1 2 3 4\nbtime {self.BOOT}\nprocesses 9\n")
+        ticks = int((time.time() + 60 - self.BOOT) * os.sysconf("SC_CLK_TCK")) if after else 0
+        (self.root / "proc" / str(pid) / "stat").write_text(
+            f"{pid} (systemd) S 1 {pid} {pid} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 {ticks} 0 0\n")
+
+    def environ(self, pid, mark):
+        (self.root / "proc" / str(pid) / "environ").write_bytes(
+            b"HOME=/home/x\0" + (f"FLEET_AGENT_APART={mark}\0".encode() if mark else b""))
+
+    def run_managers(self, script, timeout=120):
+        self.ran.append(script)
+        found = re.fullmatch(r"systemctl show -p MainPID --value user@([0-9]+)\.service", script)
+        if found:
+            return 0, f"{self.pids.get(int(found[1]), 0)}\n", ""
+        found = re.fullmatch(r"systemctl try-restart user@([0-9]+)\.service", script)
+        if found and int(found[1]) in getattr(self, "restart_gives", ()):     # it comes back with the drop-ins
+            self.environ(self.pids[int(found[1])], self.mark(int(found[1])))
+            self.started(self.pids[int(found[1])], True)
+        return 0, "", ""
+
+    def test_an_idle_manager_without_them_starts_again_and_a_busy_one_waits(self):
+        """Felix (Q-2000): Add agent's fleet-agent-user turns lingering on, so the manager of a new reviewer starts
+        before the drop-ins exist. Bug: root's maintenance writes them and that manager runs on without them until the
+        server restarts; or it restarts a manager whose agent runs, which ends its sessions; or the wait is said
+        nowhere that the reading after install can see."""
+        self.pids = {}
+        self.manager(self.ada, 700, None)                           # idle: only the manager and its (sd-pam)
+        self.manager(self.bob, 800, None, (810, "python3"))         # its helper runs
+        self.restart_gives = {self.ada}
+        said = hubsetup.agents_apart(False, self.run_managers, str(self.root))
+        self.assertIn(f"systemctl try-restart user@{self.ada}.service", self.ran)
+        self.assertNotIn(f"systemctl try-restart user@{self.bob}.service", self.ran)
+        self.assertIn("started the idle manager of fleet-ada again", said)
+        self.assertIn("apart: waits for its manager's restart: fleet-bob", said)
+        record = self.root / hubsetup.APART_WAITING.lstrip("/")
+        self.assertEqual(record.read_text(), "apart: waits for its manager's restart: fleet-bob\n")
+        # fleet-bob's manager starts again (the server restarts): it has the drop-ins, and the record goes
+        shutil.rmtree(self.root / "proc")
+        self.pids = {}
+        self.manager(self.ada, 1000, self.mark(self.ada))
+        self.manager(self.bob, 900, self.mark(self.bob), (910, "python3"))
+        self.ran.clear()
+        said = hubsetup.agents_apart(False, self.run_managers, str(self.root))
+        self.assertEqual([r for r in self.ran if "try-restart" in r], [])
+        self.assertNotIn("waits", said)
+        self.assertFalse(record.exists())
+
+    def test_a_new_agent_user_of_the_join_is_kept_apart_from_its_first_real_start(self):
+        """Bug: the join's lingering starts a new agent's manager before its drop-ins exist, so a reviewer joined on a
+        new server runs with the whole /proc and umask 0002 until the server next starts; or a fault of the step still
+        lets the join go on; or the step changes the bytes of fleet-agent-user, which devops pins (lint_rules)."""
+        self.assertNotIn(hubsetup._APART_PY, hubsetup.user_script("fleet-vera"))
+        self.assertNotIn("agents_apart", hubsetup.helper_script())
+        made, said = [], []
+        def run(script):
+            made.append(script)
+            return (0, "fleet: keeps fleet-vera apart", "") if "agents_apart(" in script else (0, "exists=no", "")
+        with patch.object(hubsetup, "say", said.append):
+            hubsetup.agents_apart_new(["fleet-vera"], run)
+        self.assertEqual(made, ["/usr/bin/python3 -I -c " + shlex.quote(hubsetup._APART_PY) + " fleet-vera"])
+        self.assertEqual(said, ["keeps fleet-vera apart"])
+        with self.assertRaisesRegex(hubsetup.Stop, "fleet-vera could not be kept apart"):
+            hubsetup.agents_apart_new(["fleet-vera"],
+                                      lambda script: (1, "", "RuntimeError: not kept apart: fleet-vera"))
+        compile(hubsetup._APART_PY, "apart", "exec")
+
+    def test_a_user_that_the_join_made_and_that_waits_is_a_fault(self):
+        """Bug: a user that the join just made is skipped or left waiting, and the join says nothing of it."""
+        self.pids = {}
+        self.manager(self.ada, 700, None, (710, "bash"))
+        with self.assertRaisesRegex(RuntimeError, "not kept apart: fleet-ada"):
+            hubsetup.agents_apart(False, self.run_managers, str(self.root), must=["fleet-ada"])
+        self.assertTrue(self.unit(f"user@{self.bob}.service.d").exists(), "the rest is done all the same")
+
+    # ---- Tess's findings on PR #260 at f1ae68615 (T-12928)
+
+    def test_finding_1_a_manager_is_known_by_its_mark_and_not_by_its_umask(self):
+        """Bug: the step takes a manager's umask for the sign of its drop-ins. pam_umask sets 0002 after systemd's
+        UMask=, so a manager that has them reads as one that lacks them, and one with 0077 from elsewhere as one
+        that has them."""
+        self.pids = {}
+        self.apart()                                                # the drop-ins, and so their marks
+        self.manager(self.ada, 700, self.mark(self.ada), umask="0002")      # has them: pam_umask's 0002 all the same
+        self.manager(self.bob, 800, None, umask="0077")             # started before them, whatever its umask
+        self.ran.clear()
+        hubsetup.agents_apart(False, self.run_managers, str(self.root))
+        self.assertNotIn(f"systemctl try-restart user@{self.ada}.service", self.ran)
+        self.assertIn(f"systemctl try-restart user@{self.bob}.service", self.ran)
+
+    def test_finding_1_a_restart_that_did_not_give_them_is_said_and_not_made_again(self):
+        """Bug: the manager is restarted at every maintenance run (about every 15 minutes) and the words say that it
+        now has them, because nobody reads it again after its restart."""
+        self.pids = {}
+        self.manager(self.ada, 700, None)               # idle, and its restart brings it back without them
+        self.manager(self.bob, 800, None, (810, "python3"))
+        record = self.root / hubsetup.APART_WAITING.lstrip("/")
+        for _ in range(3):
+            said = hubsetup.agents_apart(False, self.run_managers, str(self.root))
+            self.assertNotIn("now has them", said)
+            self.assertIn("fleet-ada", record.read_text())
+        self.assertEqual([r for r in self.ran if "try-restart" in r], [f"systemctl try-restart user@{self.ada}.service"])
+        self.assertIn("restart did not give them: fleet-ada", record.read_text())
+
+    def test_finding_6_a_proc_or_a_manager_that_cannot_be_read_means_wait(self):
+        """Bug: when /proc cannot be listed, no other process is found and a busy manager is restarted, which ends
+        its agent's sessions; the same when the manager's own environment cannot be read."""
+        self.pids = {self.ada: 700, self.bob: 800}          # systemd names a manager, and /proc has nothing of it
+        said = hubsetup.agents_apart(False, self.run_managers, str(self.root))
+        self.assertEqual([r for r in self.ran if "try-restart" in r], [])
+        self.assertIn("waits for its manager's restart: fleet-ada", said)
+        (self.root / "proc/800").mkdir(parents=True)        # /proc lists, and the manager's environ is not there
+        (self.root / "proc/800/status").write_text(f"Name:\tsystemd\nUid:\t{self.bob}\t{self.bob}\t{self.bob}\n")
+        self.ran.clear()
+        said = hubsetup.agents_apart(False, self.run_managers, str(self.root))
+        self.assertNotIn(f"systemctl try-restart user@{self.bob}.service", self.ran)
+        self.assertIn("fleet-bob", (self.root / hubsetup.APART_WAITING.lstrip("/")).read_text())
+
+    def test_finding_7_a_tmp_that_is_a_file_still_gets_the_limits_and_is_recorded(self):
+        """Bug: `touch ~/.tmp` skips the user before any drop-in is written, so its agent has no memory limit and
+        no hidden /proc, and only the log's words say so."""
+        (self.root / "home/fleet-ada/.tmp").write_text("")
+        said = self.apart()
+        self.assertIn("MemoryMax=75%", self.unit(f"user-{self.ada}.slice.d").read_text())
+        text = self.unit(f"user@{self.ada}.service.d").read_text()
+        self.assertIn("ProtectProc=invisible", text)
+        self.assertNotIn("TMPDIR", text)
+        self.assertIn("fleet-ada", said)
+        record = (self.root / hubsetup.APART_WAITING.lstrip("/")).read_text()
+        self.assertIn("no private temporary folder: fleet-ada", record)
+        self.assertNotIn("fleet-bob", record)
+        with self.assertRaisesRegex(RuntimeError, "not kept apart: fleet-ada"):
+            self.apart_must("fleet-ada")
+
+    def apart_must(self, *must):
+        return hubsetup.agents_apart(False, self.run_cmd, str(self.root), must=must)
+
+    def test_finding_8_a_failed_reload_is_tried_again_at_the_next_run(self):
+        """Bug: the next run finds the files unchanged, reloads nothing, and says that it keeps the agents apart, while
+        systemd still has not read the limits."""
+        answers = {"systemctl daemon-reload": [(1, "", "Failed to reload daemon")]}
+        def run(script, timeout=120):
+            self.ran.append(script)
+            return (answers.get(script) or [(0, "", "")]).pop(0)
+        said = hubsetup.agents_apart(False, run, str(self.root))
+        self.assertIn("systemd has not read the change yet", said)
+        self.ran.clear()
+        said = hubsetup.agents_apart(False, run, str(self.root))     # nothing changed, and systemd reloads now
+        self.assertEqual(self.changes(), ["systemctl daemon-reload"])
+        self.assertIn("the memory limit holds now", said)
+        self.ran.clear()
+        hubsetup.agents_apart(False, run, str(self.root))
+        self.assertEqual(self.changes(), [])
+
+    def test_finding_4_agent_users_can_make_no_cron_or_at_job(self):
+        """Bug: an agent's own cron or at job runs in system.slice, with the host's whole /proc and outside both
+        memory limits. The server's own lines of the deny files, their mode and group stay; a job an agent made
+        before leaves the spool and is kept for root; the browser's and the vault's users are not touched."""
+        etc = self.root / "etc"
+        (etc / "at.deny").write_text("daemon\nnobody\n")
+        os.chmod(etc / "at.deny", 0o640)
+        spool = self.root / "var/spool/cron/crontabs"
+        spool.mkdir(parents=True)
+        (spool / "fleet-ada").write_text("* * * * * sleep 1\n")
+        (spool / "fleet-vault").write_text("# not an agent's\n")
+        said = self.apart()
+        self.assertEqual((etc / "cron.deny").read_text(), "fleet-ada\nfleet-bob\n")
+        self.assertEqual((etc / "at.deny").read_text(), "daemon\nnobody\nfleet-ada\nfleet-bob\n")
+        self.assertEqual((etc / "at.deny").stat().st_mode & 0o777, 0o640)
+        self.assertFalse((spool / "fleet-ada").exists())
+        self.assertTrue((spool / "fleet-vault").exists())
+        kept = self.root / hubsetup.APART_STATE.lstrip("/") / "jobs/crontabs/fleet-ada"
+        self.assertEqual(kept.read_text(), "* * * * * sleep 1\n")
+        self.assertIn("cron", said)
+        stamps = {p: p.stat().st_mtime_ns for p in (etc / "cron.deny", etc / "at.deny")}
+        self.apart()
+        self.assertEqual({p: p.stat().st_mtime_ns for p in stamps}, stamps)
+
+    # ---- Tess's findings on PR #260 at 9758b0ea9 (T-12989)
+
+    def test_t12989_3_a_run_that_stops_after_a_drop_in_leaves_the_reload_due(self):
+        """Bug: the reload mark is written only after every drop-in and after the jobs step, so a run that stops in
+        between (a full disk, a kill, an OSError of apart_jobs) leaves new drop-ins and no mark: the next run finds
+        nothing to change, never reloads, and says that it keeps the agents apart. The same for a removed file."""
+        with patch.object(hubsetup, "apart_jobs", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                self.apart()
+        self.ran.clear()
+        said = self.apart()
+        self.assertEqual(self.changes(), ["systemctl daemon-reload"])
+        self.assertIn("the memory limit holds now", said)
+        for folder in ("user-4242.slice.d", "user@4242.service.d"):         # a removed user's files
+            (self.root / "etc/systemd/system" / folder).mkdir()
+            self.unit(folder).write_text("old")
+        with patch.object(hubsetup, "apart_jobs", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                self.apart()
+        self.ran.clear()
+        self.apart()
+        self.assertEqual(self.changes(), ["systemctl daemon-reload"])
+
+    def test_t12989_5_a_kept_job_is_never_overwritten_and_moves_across_file_systems(self):
+        """Bug: a second crontab of the same user replaces the first in APART_JOBS ("never deleted" is then untrue);
+        and os.replace fails where /var/spool and /var/lib are two file systems, so the run stops half-way."""
+        import errno
+        spool = self.root / "var/spool/cron/crontabs"
+        spool.mkdir(parents=True)
+        kept = self.root / hubsetup.APART_JOBS.lstrip("/") / "crontabs"
+        (spool / "fleet-ada").write_text("* * * * * first\n")
+        self.apart()
+        (spool / "fleet-ada").write_text("* * * * * second\n")
+        self.apart()
+        self.assertFalse((spool / "fleet-ada").exists())
+        self.assertEqual(sorted(p.read_text() for p in kept.iterdir()), ["* * * * * first\n", "* * * * * second\n"])
+        # two file systems: no rename and no link reaches APART_JOBS from the spool
+        (spool / "fleet-bob").write_text("* * * * * third\n")
+        real_replace, real_link = os.replace, os.link
+        def cross(real):
+            def call(src, dst, *a, **kw):
+                if "/var/spool/" in str(src):
+                    raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+                return real(src, dst, *a, **kw)
+            return call
+        with patch.object(os, "replace", cross(real_replace)), patch.object(os, "link", cross(real_link)):
+            self.apart()
+        self.assertFalse((spool / "fleet-bob").exists())
+        self.assertIn("* * * * * third\n", [p.read_text() for p in kept.iterdir()])
+        self.assertEqual(len(list(kept.iterdir())), 3)
+
+    def test_t13046_2_a_short_write_never_cuts_a_kept_job_short(self):
+        """Tess T-13046 finding 2: across two file systems the copy ignored the count that os.write returns, so a
+        short write (a file-size limit) kept 3000 bytes of a 5000-byte job and the job itself was removed."""
+        import errno
+        spool = self.root / "var/spool/cron/crontabs"
+        spool.mkdir(parents=True)
+        kept = self.root / hubsetup.APART_JOBS.lstrip("/") / "crontabs"
+        job = "".join(f"* * * * * job {n:05d}\n" for n in range(5000 // 20)).encode()
+        self.assertEqual(len(job), 5000)
+        (spool / "fleet-ada").write_bytes(job)
+        real_link, real_write = os.link, os.write
+        def link(src, dst, *a, **kw):
+            if "/var/spool/" in str(src):
+                raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+            return real_link(src, dst, *a, **kw)
+        def write(fd, data):            # at most 3000 bytes for each call, as a size limit gives
+            return real_write(fd, bytes(data[:3000]))
+        with patch.object(os, "link", link), patch.object(os, "write", write):
+            self.apart()
+        self.assertFalse((spool / "fleet-ada").exists())
+        self.assertEqual([p.read_bytes() for p in kept.iterdir()], [job])
+
+    def test_t12989_7_no_at_deny_where_at_has_none(self):
+        """at(1): where neither /etc/at.allow nor /etc/at.deny exists, only root may use at. Bug: the step makes
+        /etc/at.deny, and at then lets every user that it does not list make jobs."""
+        etc = self.root / "etc"
+        self.apart()
+        self.assertFalse((etc / "at.deny").exists())
+        self.assertEqual((etc / "cron.deny").read_text(), "fleet-ada\nfleet-bob\n")     # cron: all may, without it
+        (etc / "at.allow").write_text("someone\n")
+        self.apart()
+        self.assertFalse((etc / "at.deny").exists())
+
+    def test_t12989_7_a_failed_systemctl_show_is_a_wait_and_never_a_success(self):
+        """Bug: a `systemctl show` that failed reads as "no manager", so nothing is named as waiting; and after a
+        restart it reads as a manager that has the drop-ins."""
+        self.pids = {}
+        self.manager(self.ada, 700, None)                   # idle and without them: it would be restarted
+        def run(script, timeout=120):
+            self.ran.append(script)
+            if script.startswith("systemctl show -p MainPID "):
+                return 1, "", "Failed to connect to bus: No such file or directory"
+            return 0, "", ""
+        said = hubsetup.agents_apart(False, run, str(self.root))
+        self.assertEqual([r for r in self.ran if "try-restart" in r], [])
+        self.assertIn("waits for its manager's restart: fleet-ada", said)
+        self.assertIn("fleet-ada", (self.root / hubsetup.APART_WAITING.lstrip("/")).read_text())
+        restarted = set()
+        def after(script, timeout=120):                     # systemctl answers before the restart and not after
+            if script.startswith("systemctl try-restart "):
+                restarted.add(script)
+            if script.startswith("systemctl show -p MainPID ") and restarted:
+                self.ran.append(script)
+                return 1, "", "Failed to connect to bus: No such file or directory"
+            return self.run_managers(script, timeout)
+        self.ran.clear()
+        said = hubsetup.agents_apart(False, after, str(self.root))
+        self.assertIn(f"systemctl try-restart user@{self.ada}.service", self.ran)
+        self.assertNotIn("started the idle manager of fleet-ada", said)
+        self.assertIn("fleet-ada", (self.root / hubsetup.APART_WAITING.lstrip("/")).read_text())
+
+    def test_t12989_6_a_mark_in_a_manager_older_than_its_drop_in_is_no_mark(self):
+        """Bug: the mark is a public hash in the manager's environment. The agent's own user.conf can set
+        ManagerEnvironment= with it, and `systemctl --user daemon-reexec` keeps the same pid: a manager that started
+        before the drop-ins then reads as one that has them, and is neither restarted nor named as waiting."""
+        self.pids = {}
+        self.apart()
+        self.manager(self.ada, 700, self.mark(self.ada), after=False)      # the mark, forged, in an old manager
+        self.manager(self.bob, 800, self.mark(self.bob))                   # started with the drop-in
+        self.ran.clear()
+        hubsetup.agents_apart(False, self.run_managers, str(self.root))
+        self.assertIn(f"systemctl try-restart user@{self.ada}.service", self.ran)
+        self.assertNotIn(f"systemctl try-restart user@{self.bob}.service", self.ran)
+
+    def test_the_join_makes_new_users_apart_and_leaves_users_that_were_there(self):
+        team = {"agents": {"vera": {"machine": "box"}, "ivy": {"machine": "box"}}}
+        good = ("exists=yes\nlocked=L\nsudo=no\nlinger=yes\nmode=700\nowner=%s\ngroup=yes\nsubids=yes")
+        state = {"fleet-vera": "exists=no", "fleet-ivy": good % "fleet-ivy"}
+        def run(script):
+            for user in state:
+                if f"id -u {user} " in script.split("\n")[0]:
+                    if "useradd --create-home" in script:
+                        state[user] = good % user
+                        return 0, "", ""
+                    return 0, state[user], ""
+            return 0, "", ""
+        with patch.object(hubsetup, "agents_apart_new") as apart, patch.object(hubsetup, "say"):
+            hubsetup.agent_users(team, "box", run=run)
+        apart.assert_called_once_with(["fleet-vera"], run)
+        with patch.object(hubsetup, "agents_apart_new") as apart, patch.object(hubsetup, "say"):
+            hubsetup.agent_users(team, "box", run=run)
+        apart.assert_not_called()
+
+    def test_root_program_does_the_same_as_the_step(self):
+        """Bug: the copy that root's user_script runs differs from the step that the tests read."""
+        space = {}
+        exec(compile(hubsetup._APART_PY.rsplit("print(", 1)[0], "apart", "exec"), space)
+        said = space["agents_apart"](False, self.run_cmd, str(self.root))
+        self.assertTrue(said.startswith("keeps fleet-ada, fleet-bob apart"), said)
+        self.assertEqual(self.unit(f"user@{self.ada}.service.d").read_text(),
+                         hubsetup.apart_texts("/home/fleet-ada")[1])
+
+    def test_root_maintenance_takes_the_step_on_every_server(self):
+        """Bug: only the join takes it, so an agent user made by the Add agent command of an older helper, or a
+        server joined before this release, is never kept apart."""
+        called = []
+        names = ("harden_npm", "harden_tailscale", "harden_swap", "harden_memory", "harden_panic", "harden_watchdog",
+                 "proc_hidden")
+        with contextlib.ExitStack() as stack:
+            for name in names:
+                stack.enter_context(patch.object(hubsetup, name, return_value=name))
+            stack.enter_context(patch.object(hubsetup, "agents_apart",
+                                             side_effect=lambda *a: called.append(a) or "apart"))
+            stack.enter_context(patch.object(hubsetup.shutil, "which", return_value=None))
+            with contextlib.redirect_stdout(io.StringIO()):
+                hubsetup.maintain_machine(hub=False)
+        self.assertEqual(called, [(False, hubsetup._shell)])
+
+
+class ProcHidden(unittest.TestCase):
+    """Tess T-12928 finding 2, Felix Q-2006: a process of an agent's uid that runs outside its manager (sudo -u, a
+    login, a homes round) opens /proc/<pid>/root/proc of any process of its manager and reads the host's whole /proc.
+    So a server that holds a reviewer agent (a user that the gate's policy of mode "allow", the hub's egress.allow,
+    names) mounts the host's /proc with hidepid=invisible, and the readers that need all of it get its group. Every
+    other server keeps /proc, logind and polkit exactly as they are. The server's files are under a folder of the
+    test's own."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fleet-proc-"))
+        self.addCleanup(shutil.rmtree, str(self.root), True)
+        (self.root / "etc/systemd/system").mkdir(parents=True)
+        (self.root / "etc/passwd").write_text(
+            "root:x:0:0:root:/root:/bin/bash\n"
+            "fleet-rex:x:5001:900:,,,:/home/fleet-rex:/bin/bash\n"
+            "fleet-ada:x:5002:900:,,,:/home/fleet-ada:/bin/bash\n"
+            "ops-agent:x:1500:1500::/home/ops-agent:/bin/bash\n")
+        (self.root / "etc/group").write_text("root:x:0:\nfleet-agents:x:900:\nops-agent:x:1500:\n")
+        self.fstab = "LABEL=cloudimg-rootfs\t/\text4\tdiscard,errors=remount-ro\t0 1\n"
+        (self.root / "etc/fstab").write_text(self.fstab)
+        os.chmod(self.root / "etc/fstab", 0o644)
+        self.options, self.sessions, self.ran = "rw,nosuid,nodev,noexec,relatime", ["1 0 root"], []
+        self.fails, self.loaded = {}, {}      # command: [answers, one for each call]; unit: its LoadState
+
+    def policy(self, value):
+        path = self.root / hubsetup.PROC_POLICY.lstrip("/")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value if isinstance(value, str) else json.dumps(value))
+
+    def reviewer(self, *users):
+        self.policy({"version": 2, "mode": "allow", "users": list(users), "hosts": ["github.com"], "ports": [443]})
+
+    def shell(self, script, timeout=120):
+        self.ran.append(script)
+        if self.fails.get(script):
+            return self.fails[script].pop(0)
+        if script.startswith("systemctl show -p LoadState --value "):
+            return 0, self.loaded.get(script.rsplit(" ", 1)[1], "loaded") + "\n", ""
+        if script == "groupadd --system fleet-proc":
+            with open(self.root / "etc/group", "a") as f:
+                f.write("fleet-proc:x:997:\n")
+        elif script == "usermod -a -G fleet-proc ops-agent":
+            group = self.root / "etc/group"
+            group.write_text(group.read_text().replace("fleet-proc:x:997:\n", "fleet-proc:x:997:ops-agent\n"))
+        elif script == "loginctl list-sessions --no-legend":
+            return 0, "".join(s + "\n" for s in self.sessions), ""
+        elif script == "findmnt -n -o OPTIONS /proc":
+            return 0, self.options + "\n", ""
+        elif script.startswith("mount -o remount,"):
+            self.options = "rw,nosuid,nodev,noexec,relatime," + script.split(",", 1)[1].split(" ")[0]
+        return 0, "", ""
+
+    def hide(self, check=False):
+        return hubsetup.proc_hidden(check, self.shell, str(self.root))
+
+    def tree(self):
+        return {str(p): (p.read_bytes() if p.is_file() else None, p.stat().st_mode) for p in self.root.rglob("*")}
+
+    def dropin(self, unit):
+        return self.root / "etc/systemd/system" / f"{unit}.d" / hubsetup.PROC_DROPIN
+
+    def test_a_server_with_no_reviewer_keeps_proc_logind_and_polkit_as_they_are(self):
+        """Felix (Q-2006): only a server that holds a listed reviewer user changes. Bug: every joined server gets the
+        mount, the group and a restart of logind."""
+        cases = {"no policy": None, "records": {"version": 1, "mode": "records"}, "unreadable": "{not json",
+                 "a list of no user here": {"version": 2, "mode": "allow", "users": ["fleet-zed"], "hosts": [],
+                                            "ports": []},
+                 "empty": {"version": 2, "mode": "allow", "users": [], "hosts": [], "ports": []},
+                 "no agent": {"version": 2, "mode": "allow", "users": ["ops-agent", "root"], "hosts": [],
+                              "ports": []},
+                 "another shape": {"version": 2, "mode": "allow", "users": "fleet-rex"}}
+        for case, value in cases.items():
+            with self.subTest(case):
+                if value is not None:
+                    self.policy(value)
+                before = self.tree()
+                said = self.hide()
+                self.assertEqual(self.ran, [])
+                self.assertEqual(self.tree(), before)
+                self.assertIn("no reviewer", said)
+
+    def test_an_unreadable_policy_file_is_no_change(self):
+        self.reviewer("fleet-rex")
+        os.chmod(self.root / hubsetup.PROC_POLICY.lstrip("/"), 0)
+        if os.geteuid() == 0:
+            self.skipTest("root reads a file of mode 0")
+        self.hide()
+        self.assertEqual(self.ran, [])
+
+    def test_a_reviewer_server_gets_exactly_the_planned_host_change(self):
+        """Bug: the mount hides /proc from logind, polkit or the vault (sessions, sudo and the takeover check stop),
+        or it changes a host file that the PR's list of planned host state does not name (a drift finding)."""
+        self.reviewer("fleet-rex")
+        said = self.hide()
+        self.assertEqual(self.ran, [
+            "groupadd --system fleet-proc",
+            "usermod -a -G fleet-proc ops-agent",
+            "systemctl daemon-reload",
+            "loginctl list-sessions --no-legend",
+            "systemctl try-restart systemd-logind.service",
+            "loginctl list-sessions --no-legend",
+            "systemctl try-restart polkit.service",
+            "systemctl try-restart fleet-vault.service",
+            "findmnt -n -o OPTIONS /proc",
+            "mount -o remount,nosuid,nodev,noexec,hidepid=invisible,gid=997 /proc",
+            "findmnt -n -o OPTIONS /proc"])
+        for unit in ("systemd-logind.service", "polkit.service", "fleet-vault.service"):
+            text = self.dropin(unit).read_text()
+            self.assertTrue(text.endswith("[Service]\nSupplementaryGroups=fleet-proc\n"), text)
+            self.assertEqual(self.dropin(unit).stat().st_mode & 0o777, 0o644)
+        self.assertEqual((self.root / "etc/fstab").read_text(),
+                         self.fstab + "proc\t/proc\tproc\tdefaults,nosuid,nodev,noexec,hidepid=invisible,gid=997\t0 0\n")
+        self.assertEqual((self.root / "etc/fstab").stat().st_mode & 0o777, 0o644)
+        self.assertEqual(sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*") if p.is_file()), sorted([
+            "etc/passwd", "etc/group", "etc/fstab", hubsetup.PROC_POLICY.lstrip("/"),
+            "etc/systemd/system/systemd-logind.service.d/" + hubsetup.PROC_DROPIN,
+            "etc/systemd/system/polkit.service.d/" + hubsetup.PROC_DROPIN,
+            "etc/systemd/system/fleet-vault.service.d/" + hubsetup.PROC_DROPIN]))
+        self.assertIn("hides", said)
+
+    def test_a_second_run_changes_nothing_and_restarts_nothing(self):
+        """Felix (Q-2006): logind restarts only where the step is new on that server."""
+        self.reviewer("fleet-rex")
+        self.hide()
+        before, self.ran = self.tree(), []
+        self.hide()
+        self.assertEqual(self.ran, ["findmnt -n -o OPTIONS /proc"])
+        self.assertEqual(self.tree(), before)
+
+    def test_a_session_that_logind_lost_in_its_restart_is_a_fault_and_proc_stays(self):
+        """Bug: the step goes on when the restart of logind (systemd 255, Ubuntu 24.04, keeps its sessions) lost one."""
+        self.reviewer("fleet-rex")
+        self.sessions = ["1 0 root", "4 5001 fleet-rex"]
+        real = self.shell
+        def run(script, timeout=120):
+            out = real(script, timeout)
+            if script == "systemctl try-restart systemd-logind.service":
+                self.sessions = ["1 0 root"]
+            return out
+        with self.assertRaisesRegex(RuntimeError, "logind"):
+            hubsetup.proc_hidden(False, run, str(self.root))
+        self.assertFalse(any(s.startswith("mount ") for s in self.ran))
+
+    # ---- Tess's findings on PR #260 at 9758b0ea9 (T-12989)
+
+    def restarts(self):
+        return [s for s in self.ran if s.startswith(("systemctl daemon-reload", "systemctl try-restart "))]
+
+    def mounted_after_restarts(self):
+        "Whether /proc was remounted, and only after the last reload or restart of this run."
+        mounts = [i for i, s in enumerate(self.ran) if s.startswith("mount ")]
+        last = max((i for i, s in enumerate(self.ran) if s.startswith("systemctl ") and "show" not in s), default=-1)
+        return bool(mounts) and mounts[0] > last
+
+    def test_t12989_1_a_failed_reload_is_made_again_with_every_restart_before_proc_is_hidden(self):
+        """Bug A1: daemon-reload fails once, so the run stops; the next run finds the drop-ins in place, skips the
+        reload and the restarts, and hides /proc from logind, polkit and the vault, none of which has the group."""
+        self.reviewer("fleet-rex")
+        self.fails = {"systemctl daemon-reload": [(1, "", "Failed to reload daemon: Access denied")]}
+        with self.assertRaisesRegex(RuntimeError, "systemd"):
+            self.hide()
+        self.assertFalse(any(s.startswith("mount ") for s in self.ran))
+        self.ran = []
+        self.hide()
+        self.assertEqual(self.restarts(), ["systemctl daemon-reload", "systemctl try-restart systemd-logind.service",
+                                           "systemctl try-restart polkit.service",
+                                           "systemctl try-restart fleet-vault.service"])
+        self.assertTrue(self.mounted_after_restarts(), self.ran)
+        self.assertFalse((self.root / hubsetup.APART_STATE.lstrip("/") / "proc-readers").exists())
+
+    def test_t12989_1_after_logind_lost_a_session_the_other_readers_still_restart(self):
+        """Bug A2: logind's count falls by one (a normal logout does it), so the run stops before polkit and the
+        vault restart; the next run hides /proc and they were never restarted."""
+        self.reviewer("fleet-rex")
+        self.sessions = ["1 0 root", "4 5001 fleet-rex"]
+        real = self.shell
+        def run(script, timeout=120):
+            out = real(script, timeout)
+            if script == "systemctl try-restart systemd-logind.service":
+                self.sessions = ["1 0 root"]
+            return out
+        with self.assertRaisesRegex(RuntimeError, "logind"):
+            hubsetup.proc_hidden(False, run, str(self.root))
+        self.assertFalse(any(s.startswith("mount ") for s in self.ran))
+        self.ran = []
+        self.hide()
+        self.assertEqual([s for s in self.restarts() if "try-restart" in s],
+                         ["systemctl try-restart polkit.service", "systemctl try-restart fleet-vault.service"])
+        self.assertTrue(self.mounted_after_restarts(), self.ran)
+
+    def test_t12989_1_a_failed_restart_is_a_fault_and_is_made_again(self):
+        """Bug A3: the exit codes of the restarts are ignored, so a polkit or a vault that did not restart loses
+        the host's /proc in the same run, and the run reports success."""
+        self.reviewer("fleet-rex")
+        self.fails = {"systemctl try-restart polkit.service": [(1, "", "Job for polkit.service failed.")]}
+        with self.assertRaisesRegex(RuntimeError, "polkit"):
+            self.hide()
+        self.assertFalse(any(s.startswith("mount ") for s in self.ran))
+        self.ran = []
+        self.hide()
+        self.assertEqual([s for s in self.restarts() if "try-restart" in s],
+                         ["systemctl try-restart polkit.service", "systemctl try-restart fleet-vault.service"])
+        self.assertTrue(self.mounted_after_restarts(), self.ran)
+
+    def test_t12989_1_a_reader_that_is_not_installed_needs_no_restart(self):
+        """A server with no vault or no polkit: try-restart of a unit that is not there is no fault (control)."""
+        self.reviewer("fleet-rex")
+        self.fails = {"systemctl try-restart fleet-vault.service": [(5, "", "Unit fleet-vault.service not found.")]}
+        self.loaded = {"fleet-vault.service": "not-found"}
+        self.assertIn("hides", self.hide())
+        self.assertFalse((self.root / hubsetup.APART_STATE.lstrip("/") / "proc-readers").exists())
+
+    def test_t12989_2_the_proc_line_keeps_nosuid_nodev_and_noexec(self):
+        """Bug: the fstab line is written before the remount, and util-linux takes a remount's flags from fstab, so
+        the host's /proc loses nosuid, nodev and noexec (libmount 2.39.3), and so at each boot."""
+        self.reviewer("fleet-rex")
+        self.hide()
+        line = (self.root / "etc/fstab").read_text().splitlines()[-1]
+        self.assertTrue({"nosuid", "nodev", "noexec"} <= set(line.split()[3].split(",")), line)
+        mount = next(s for s in self.ran if s.startswith("mount "))
+        self.assertTrue({"nosuid", "nodev", "noexec"} <= set(mount.split()[2].split(",")), mount)
+
+    def test_a_proc_line_of_the_servers_own_stays_and_nothing_is_mounted(self):
+        self.reviewer("fleet-rex")
+        (self.root / "etc/fstab").write_text(self.fstab + "proc /proc proc defaults 0 0\n")
+        with self.assertRaisesRegex(RuntimeError, "/proc"):
+            self.hide()
+        self.assertEqual((self.root / "etc/fstab").read_text(), self.fstab + "proc /proc proc defaults 0 0\n")
+        self.assertFalse(any(s.startswith("mount ") for s in self.ran))
+
+    def test_a_check_changes_nothing(self):
+        self.reviewer("fleet-rex")
+        before = self.tree()
+        said = self.hide(check=True)
+        self.assertEqual(self.ran, [])
+        self.assertEqual(self.tree(), before)
+        self.assertIn("would hide", said)
+
+    def test_root_maintenance_takes_the_step(self):
+        called = []
+        names = ("harden_npm", "harden_tailscale", "harden_swap", "harden_memory", "harden_panic", "harden_watchdog",
+                 "agents_apart")
+        with contextlib.ExitStack() as stack:
+            for name in names:
+                stack.enter_context(patch.object(hubsetup, name, return_value=name))
+            stack.enter_context(patch.object(hubsetup, "proc_hidden", side_effect=lambda *a: called.append(a) or "p"))
+            stack.enter_context(patch.object(hubsetup.shutil, "which", return_value=None))
+            with contextlib.redirect_stdout(io.StringIO()):
+                hubsetup.maintain_machine(hub=False)
+        self.assertEqual(called, [(False, hubsetup._shell)])
 
 
 class HardenRestart(unittest.TestCase):

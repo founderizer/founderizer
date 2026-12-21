@@ -1315,6 +1315,15 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
                 check(settings[key])
             except ValueError as e:
                 raise ValueError(f"settings {key} {e}") from None
+    if "reviews.required" in settings:          # not in SETTINGS, so no owner route shows it (hub/tasks.py, T-12930)
+        try:
+            reviews_check(settings["reviews.required"])
+        except ValueError as e:
+            raise ValueError(f"settings reviews.required {e}") from None
+    for key in settings:                        # a misspelt name would leave the check at its default in silence
+        if key not in SETTINGS and key != "reviews.required" and \
+                str(key).lower().replace("_", ".").replace("-", ".").startswith("review"):
+            raise ValueError(f"settings has {str(key)[:40]!r}, which is no setting: did you mean reviews.required?")
     facts = team.get("runtime_facts", {})       # AUTONOMY.md P10: only the runtimes and facts this code knows
     if not isinstance(facts, dict):
         raise ValueError("runtime_facts must map runtimes to the facts the owner set for them")

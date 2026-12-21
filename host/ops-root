@@ -785,6 +785,182 @@ def covered(old, new):
     return any(line.strip() for line in old_lines) and old_lines <= new_lines
 
 
+# ---- an app's billing operation (billing-ops)
+#
+# One fixed call of an app's own ops script, which posts one action to the app's billing endpoint on 127.0.0.1:
+# `node scripts/ops/billingOpsCall.mjs <action> '<json>'` in the folder of the app's unit, as the unit's user, with
+# BILLING_OPS_TOKEN (from the unit's settings files) and PORT as its whole environment, and with no network but
+# 127.0.0.1. The action list is closed and the JSON is one argument, checked key by key against the action's schema: it
+# names the account by its 8-hex reference only, never an address, a recipient, a text, or a customer or subscription
+# of the provider. No shell reads any of it. Which host, unit, project, environment and port, and who may call which
+# action, are the owner's: the door's access file (`calls`), which the door sends as the request's `call`, and which
+# names no caller by default. The notice actions run only when both the door's file and BILLING_NOTICES here say so:
+# BILLING_NOTICES is off, so this release runs status only.
+BILLING_SCRIPT = "scripts/ops/billingOpsCall.mjs"
+BILLING_WAIT = 90
+BILLING_NOTICES = False          # notice-prepare and notice-send: off until the owner decides a release that turns it on
+BILLING_NODE = re.compile(r"/opt/[a-z0-9][a-z0-9-]{0,40}/runtime/node-v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}-linux-x64"
+                          r"/bin/node")
+BILLING_APP_ROOTS = ("/var/www/", "/srv/", "/opt/")
+BILLING_TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{16,512}")
+BILLING_CHARS = re.compile(r'[A-Za-z0-9 "{}:,._@/#-]*')     # the JSON of the schemas below: no shell metacharacter
+BILLING_WORD = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
+_ACCOUNT = re.compile(r"[0-9a-f]{8}")
+_INVOICE = re.compile(r"in_[A-Za-z0-9]{6,64}")
+_NOTE = re.compile(r"[\w .:@/#-]{1,120}", re.ASCII)
+_SIGNED = re.compile(r"[A-Za-z0-9_-]{1,2000}\.[0-9a-f]{64}")
+_CASE = re.compile(r"[A-Za-z0-9][\w/.:-]{0,59}", re.ASCII)
+
+
+def _text(pattern):
+    return lambda v: isinstance(v, str) and pattern.fullmatch(v) is not None
+
+
+def _minutes(v):
+    return isinstance(v, int) and not isinstance(v, bool) and 5 <= v <= 1440
+
+
+# action: (the JSON's byte limit, a notice action, its required keys, its optional keys), each key with its check.
+# Every action also names "project" and "environment", which must be the call's own.
+BILLING_ACTIONS = {
+    "status": (512, False, {"account": _text(_ACCOUNT)}, {"requestedBy": _text(_NOTE)}),
+    "notice-prepare": (512, True, {"account": _text(_ACCOUNT), "invoice": _text(_INVOICE)},
+                       {"validMinutes": _minutes, "requestedBy": _text(_NOTE)}),
+    "notice-send": (4608, True, {"account": _text(_ACCOUNT), "invoice": _text(_INVOICE), "consent": _text(_SIGNED),
+                                 "approval": _text(_SIGNED), "case": _text(_CASE)}, {"requestedBy": _text(_NOTE)}),
+}
+
+
+def check_billing(args):
+    """[action, the JSON as one canonical argument]: Refused for anything outside the action's schema."""
+    if len(args) != 2:
+        raise Refused("billing-ops takes two arguments: the action, and its JSON as one argument")
+    action, text = args
+    if action not in BILLING_ACTIONS:
+        raise Refused(f"billing-ops takes one of the actions {', '.join(BILLING_ACTIONS)}")
+    limit, _, required, optional = BILLING_ACTIONS[action]
+    if len(text.encode("utf-8")) > limit:
+        raise Refused(f"the JSON of {action} is at most {limit} bytes")
+    if not BILLING_CHARS.fullmatch(text):
+        raise Refused("the JSON holds a character that no schema of billing-ops takes, such as a shell metacharacter")
+
+    def no_key_twice(pairs):
+        if len({k for k, _ in pairs}) != len(pairs):
+            raise Refused("the JSON names a key twice")
+        return dict(pairs)
+    try:
+        body = json.loads(text, object_pairs_hook=no_key_twice)
+    except ValueError:
+        raise Refused("the second argument is not JSON") from None
+    if not isinstance(body, dict):
+        raise Refused("the JSON is one object")
+    if not all(isinstance(body.get(k), str) and BILLING_WORD.fullmatch(body[k]) for k in ("project", "environment")):
+        raise Refused("the JSON names its project and its environment")
+    extra = sorted(set(body) - {"project", "environment"} - set(required) - set(optional))
+    if extra:
+        raise Refused(f"{action} takes no key {', '.join(extra)}")
+    for key, ok in {**required, **optional}.items():
+        if key in required and key not in body:
+            raise Refused(f"{action} needs the key {key}")
+        if key in body and not ok(body[key]):
+            raise Refused(f"the value of {key} is not one that {action} takes")
+    return [action, json.dumps(body, separators=(",", ":"))]
+
+
+def check_billing_call(call):
+    """The door's `call` of billing-ops, from the owner's access file: {unit, project, environment, port}."""
+    if not isinstance(call, dict) or set(call) != {"unit", "project", "environment", "port"} or \
+            not all(isinstance(call[k], str) and BILLING_WORD.fullmatch(call[k]) for k in ("project", "environment")) \
+            or type(call["port"]) is not int or not 1024 <= call["port"] <= 65535:
+        raise Refused("billing-ops needs the door's call: {unit, project, environment, port}")
+    return dict(call, unit=check_unit([call["unit"]], name="billing-ops")[0])
+
+
+def billing_unit(unit):
+    """What the app's unit says: its user, its folder, its settings files and its node, each checked. The unit is
+    root's, and nobody else writes it."""
+    path = "/etc/systemd/system/" + unit
+    try:
+        info = os.lstat(P(path))
+    except OSError:
+        raise Refused(f"{path} is not on this host") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != (os.geteuid() if ROOT else 0) or info.st_mode & 0o022:
+        raise Refused(f"{path} is not a file that only root writes")
+    found = {"User": [], "WorkingDirectory": [], "EnvironmentFile": [], "ExecStart": []}
+    for line in read(path).splitlines():
+        key, eq, value = line.strip().partition("=")
+        if eq and key.strip() in found:
+            found[key.strip()].append(value.strip())
+    users, folders = found["User"], found["WorkingDirectory"]
+    if len(users) != 1 or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", users[0]) or users[0] == "root":
+        raise Refused(f"{unit} names no one user of its own")
+    if len(folders) != 1 or os.path.normpath(folders[0]) != folders[0] or \
+            not folders[0].startswith(BILLING_APP_ROOTS):
+        raise Refused(f"{unit} names no app folder under {', '.join(BILLING_APP_ROOTS)}")
+    files = [f.removeprefix("-") for f in found["EnvironmentFile"]]
+    if not files or any(not f.startswith("/") or os.path.normpath(f) != f for f in files):
+        raise Refused(f"{unit} names no settings file")
+    words = found["ExecStart"][0].lstrip("-@:+!").split() if len(found["ExecStart"]) == 1 else []
+    if not words or not BILLING_NODE.fullmatch(words[0]) or not os.path.isfile(P(words[0])):
+        raise Refused(f"{unit} names no bundled node runtime in its ExecStart")
+    return {"user": users[0], "folder": folders[0], "files": files, "node": words[0]}
+
+
+def billing_token(files):
+    """BILLING_OPS_TOKEN as the unit reads it: the last of its settings files that sets it wins."""
+    found = None
+    for path in files:
+        for line in read(path).splitlines():
+            key, eq, value = line.strip().partition("=")
+            if eq and key.strip() == "BILLING_OPS_TOKEN":
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                    value = value[1:-1]
+                found = value
+    if not found or not BILLING_TOKEN.fullmatch(found):
+        raise Refused("the app's settings on this host hold no BILLING_OPS_TOKEN of the form it takes")
+    return found
+
+
+def billing_spawn(argv, env, cwd, timeout):
+    """(status, output) of the call, with exactly this environment: no PATH, no LANG, nothing of root's."""
+    try:
+        r = subprocess.run(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, f"billing-ops took longer than {timeout} seconds"
+    except FileNotFoundError:
+        return 127, "systemd-run is not on this host"
+    return r.returncode, r.stdout[-OUT_MAX:].decode("utf-8", "replace")
+
+
+@form("billing-ops", write=False, help=f"an app's billing operation, as the door's file names it: <action> '<json>' "
+                                        f"({', '.join(BILLING_ACTIONS)}), to the app on 127.0.0.1 only")
+def do_billing(req, data):
+    action, text = req["args"]
+    if BILLING_ACTIONS[action][1] and not BILLING_NOTICES:
+        raise Refused(f"{action} is off on this host: this release runs status only")
+    call = check_billing_call(req.get("call"))
+    body = json.loads(text)
+    if (body["project"], body["environment"]) != (call["project"], call["environment"]):
+        raise Refused(f"billing-ops here serves project {call['project']}, environment {call['environment']}: the "
+                      f"JSON names another")
+    app = billing_unit(call["unit"])
+    folder = os.path.realpath(P(app["folder"]))
+    script = os.path.join(folder, BILLING_SCRIPT)
+    if not os.path.isfile(script) or os.path.islink(script):
+        raise Refused(f"the app's release on this host has no {BILLING_SCRIPT}")
+    token = billing_token(app["files"])
+    argv = ["/usr/bin/systemd-run", "--scope", "--quiet", "--collect", "--uid", app["user"], "--gid", app["user"],
+            "--property", "IPAddressDeny=any", "--property", "IPAddressAllow=127.0.0.1/32", "--",
+            app["node"], BILLING_SCRIPT, action, text]
+    status, out = billing_spawn(argv, {"BILLING_OPS_TOKEN": token, "PORT": str(call["port"])}, folder, BILLING_WAIT)
+    out = out.replace(token, "[token]")
+    if status == 2:
+        raise Failed(f"the app refused {action}: {out.strip()}")
+    return checked((status, out), out)
+
+
 CHECKS = {
     "restart": lambda a: check_unit(a, name="restart"),
     "restart-seq": check_seq,
@@ -818,6 +994,7 @@ CHECKS = {
     "hide": lambda a: check_hide(a),
     "user-memory": lambda a: check_user_memory(a),
     "log-ship": lambda a: check_log_ship(a),
+    "billing-ops": check_billing,
 }
 
 

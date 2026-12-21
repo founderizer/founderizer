@@ -195,6 +195,8 @@ class Decision:
         self.value = more.get("value")
         # what a call hash covers besides the call's own content: a prune's list, which the door made (X3)
         self.hash_content = more.get("hash_content")
+        # what the door sends as the request's call: the app of billing-ops, from the owner's access file (`calls`)
+        self.call = more.get("call")
 
     def __repr__(self):
         return f"Decision({self.kind}, {self.why!r})"
@@ -389,10 +391,45 @@ def rule_only_refusal(access, name, h, lookups, what, **more):
                    **dict(more, route="ask", needs=f"server:{name}"))
 
 
+def decide_billing(access, agent, me, host, h, args, content):
+    """One call of billing-ops (ops-root): only on the host of the owner's entry `calls.billing-ops` of the access
+    file, an action of the closed list with its schema-checked JSON for that entry's project and environment, by a
+    caller that the entry names for that action, and a notice action only while its `notices` is on. With no entry,
+    nobody calls it."""
+    entry = (access.get("calls") or {}).get("billing-ops")
+    common = {"target": host, "host": host, "business": h.get("business")}
+    if not isinstance(entry, dict):
+        return refused("billing-ops has no callers: the owner names them in the door's file", **common)
+    if host != entry["host"]:
+        return refused(f"billing-ops runs on {entry['host']} only", **common)
+    if content:
+        return refused("billing-ops takes no content: its JSON is its second argument", **common)
+    try:
+        checked = OPS_ROOT.check_args("billing-ops", list(args))
+    except OPS_ROOT.Refused as e:
+        return refused(str(e), **common)
+    action, body = checked[0], json.loads(checked[1])
+    if (body["project"], body["environment"]) != (entry["project"], entry["environment"]):
+        return refused(f"billing-ops serves project {entry['project']}, environment {entry['environment']}: the JSON "
+                       f"names another", **common)
+    notice = OPS_ROOT.BILLING_ACTIONS[action][1]
+    if notice and not entry["notices"]:
+        return refused(f"{action} is off at the door: notices wait for the owner's decision", **common)
+    if agent not in (entry["callers"].get(action) or []):
+        return refused(f"{agent} is no caller of billing-ops {action}: the owner names its callers", **common)
+    if me.get("business") != h.get("business"):
+        return refused(f"{host} is a server of another business than {agent}'s", **common)
+    call = {k: entry[k] for k in ("unit", "project", "environment", "port")}
+    return Decision("rule" if notice else "read", f"the billing operation {action} of {entry['project']}",
+                    form="billing-ops", args=checked, write=notice, window=None, reboot=False, call=call, **common)
+
+
 def decide_host(access, agent, me, host, op, args, never, content=None, lookups=None):
     h = (access.get("hosts") or {}).get(host)
     if h is None or host in (never.get("hosts") or []):
         return refused(f"{host} is no host of the door" if h is None else f"{host} is never a target of the door")
+    if op == "billing-ops":         # its callers are the owner's entry calls.billing-ops, whatever else an agent holds
+        return decide_billing(access, agent, me, host, h, args, content)
     level = (me.get("servers") or {}).get(host)
     # what the agent lacks, by the name that ask_my_requester's needs_access takes: the hub names the agent that holds it
     lacks = {"route": "holder", "needs": f"server:{host}", "level": "read" if op in OPS_READ.READS else "fix"}

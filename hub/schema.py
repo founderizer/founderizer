@@ -711,6 +711,9 @@ def migrate(schema_stepped=False):
         "page_versions": {"kit_sha256": "TEXT NOT NULL DEFAULT ''"},
         # the floors of an artifact and of its versions in its keeper's counts (PAGE_FLOOR_BYTES, PAGE_VERSION_FLOOR)
         "page_usage": {"floor_bytes": "INTEGER NOT NULL DEFAULT 0"},
+        # the maker of the reviewer's runtime when it gave the verdict (hub/tasks.py review_maker); NULL for a verdict
+        # of before it, which is no second model family
+        "review_verdicts": {"maker": "TEXT"},
     }.items():
         try:
             have = {r["name"] for r in q(f"PRAGMA table_info({table})")}

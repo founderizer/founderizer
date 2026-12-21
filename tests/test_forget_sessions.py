@@ -2,11 +2,13 @@
 owner's "Yes, as recommended" of 19 November 2026): the helper's event `forget` closes the person's windows, then
 deletes only the runtime's own files of their sessions, and every other file stays. Claude Code's, Codex's and the
 helper's folders are in a temporary folder, and tmux and the hub are stand-ins: no window, runtime or hub runs."""
+import inspect
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -39,6 +41,8 @@ class Forget(unittest.TestCase):
                   patch.object(fleet, "HOME", str(self.home)), patch.object(fleet, "CHATS", str(self.chats)),
                   patch.object(fleet, "SESSIONS", str(self.home / "sessions")),
                   patch.object(fleet, "CLAUDE_TMP", str(self.root / "tmp")),
+                  # D1: the runtime's temporary folder in /tmp, and its copy in TMPDIR (hubsetup.agents_apart)
+                  patch.object(fleet, "CLAUDE_TMPS", (str(self.root / "tmp"), str(self.root / "tmpdir")), create=True),
                   patch.object(fleet, "tmux", self.tmux), patch.object(fleet, "http", self.http)):
             p.start()
             self.addCleanup(p.stop)
@@ -99,6 +103,7 @@ class Forget(unittest.TestCase):
                 self.file(self.claude / "file-history" / theirs / "0507a50b3cad4720@v2"),
                 self.file(self.claude / "tasks" / theirs / "1.json"), self.file(self.home / f"screen-{theirs}.jsonl"),
                 self.file(self.root / "tmp" / project.name / theirs / "tasks" / "b1.output"),
+                self.file(self.root / "tmpdir" / project.name / theirs / "scratchpad" / "notes.md"),
                 self.file(project / f"{unsent}.jsonl"), self.file(self.claude / "session-env" / unsent / "hook.sh"),
                 self.file(chat / f"{closed}.jsonl"),
                 self.file(chat / f"{early}.jsonl", age=3600 + fleet.FORGET_SKEW / 2),
@@ -117,6 +122,7 @@ class Forget(unittest.TestCase):
         outside = self.root / "outside"
         stays = [self.file(project / f"{other}.jsonl"), self.file(self.claude / "file-history" / other / "x@v2"),
                  self.file(self.root / "tmp" / project.name / other / "scratchpad" / "notes.md"),
+                 self.file(self.root / "tmpdir" / project.name / other / "scratchpad" / "notes.md"),
                  self.file(project / f"{owner_chat}.jsonl"),
                  self.file(chat / f"{owner_chat}.jsonl", age=3600 + 2 * fleet.FORGET_SKEW),
                  self.file(self.home / "sessions" / "alpha.T-400.0123456789abcdef.md"),
@@ -220,6 +226,45 @@ class Forget(unittest.TestCase):
         self.assertTrue(kept.exists())
         self.assertEqual(self.killed, [])
         self.assertEqual(self.asked, [("POST", "/helper/ack/alpha", {"ids": [3]})])
+
+
+class TempAtImport(unittest.TestCase):
+    """Tess T-12928 finding 5 and finding 1: what fleet.py takes of the temporary folder and the umask."""
+
+    def start(self, tmpdir):
+        "repr of fleet.CLAUDE_TMPS in a new Python whose tempfile.gettempdir fails, as on a full disk."
+        program = ("import sys, tempfile\nsys.path.insert(0, %r)\n"
+                   "def full(*a):\n    raise FileNotFoundError('No usable temporary directory found in [...]')\n"
+                   "tempfile.gettempdir = full\nimport fleet\nprint(repr(fleet.CLAUDE_TMPS))\n"
+                   % os.path.dirname(os.path.abspath(fleet.__file__)))
+        env = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+        if tmpdir:
+            env["TMPDIR"] = tmpdir
+        return subprocess.run([sys.executable, "-c", program], env=env, capture_output=True, text=True, timeout=120)
+
+    def test_finding_5_fleet_starts_when_no_temporary_folder_is_usable(self):
+        """Bug: fleet.py asks tempfile.gettempdir() when it is imported, which raises on a full disk, so no command of
+        fleet.py starts: not the helper, not the one that would clear the disk."""
+        me = f"claude-{os.getuid()}"
+        r = self.start("/home/fleet-ada/.tmp")
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertEqual(r.stdout.strip(), repr((os.path.join("/tmp", me), "/home/fleet-ada/.tmp/" + me)))
+        r = self.start(None)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertEqual(r.stdout.strip(), repr((os.path.join("/tmp", me),)))
+
+    def test_finding_1_the_helper_sets_its_own_umask_on_linux(self):
+        """Bug: the manager's UMask=0077 does not hold (Ubuntu's pam_umask sets 0002 after it), so the helper, its
+        runtime and its sessions leave files in the shared /tmp open to every other agent's user."""
+        with patch.object(fleet.sys, "platform", "linux"), patch.object(fleet.os, "umask", return_value=0o002) as um:
+            fleet.private_umask()
+        um.assert_called_once_with(0o077)
+        with patch.object(fleet.sys, "platform", "darwin"), patch.object(fleet.os, "umask") as um:
+            fleet.private_umask()
+        um.assert_not_called()
+        start = inspect.getsource(fleet.cmd_run)
+        self.assertLess(start.index("private_umask()"), start.index("Helper(agent, conf)"),
+                        "before the helper starts anything")
 
 
 if __name__ == "__main__":

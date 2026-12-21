@@ -345,6 +345,20 @@ class Check(Repositories):
             git("fetch", "-q", "origin", cwd=self.kit)
             self.assertIn("is not release 2026.11.3", self.may(forged))
 
+    def test_a_git_call_that_failed_is_a_passing_reason_and_a_refusal_is_not(self):
+        """A git call that fails under load says nothing of the commit (lifecycle.GitFailed, which server.Service.update
+        tries again); a refusal stays a plain reason. Bug: both were one plain str, so the server marked a good
+        release stuck for good."""
+        four, forged = self.fleet.release(4), self.fleet.forged()
+        git("fetch", "-q", "origin", cwd=self.kit)
+        with patch.object(lifecycle, "changed_paths", return_value=None):
+            problem = self.may(four)
+        self.assertEqual((type(problem), problem), (lifecycle.GitFailed, f"git could not compare {self.three[:12]} "
+                                                                         f"with {four[:12]}"))
+        refused = self.may(forged)
+        self.assertIn("is not release 2026.11.4", refused)      # a forged commit on release 4: a refusal
+        self.assertNotIsInstance(refused, lifecycle.GitFailed)
+
     def test_a_manifest_signed_by_another_key_is_refused_even_with_that_key_in_the_target(self):
         """The keys are the checkout's own, never the target's: a target cannot bring the key that signs it."""
         revision = git("rev-parse", "HEAD", cwd=self.fleet.pub)
@@ -955,6 +969,97 @@ class ServerUpdate(Mover):
                           if k in ("result", "release", "keeps")},
                          {"result": "refused", "release": "2026.11.4", "keeps": "2026.11.3"})
 
+    # ---- a passing failure (owner direction of 20 Dec: heal what heals): no stuck revision, a growing wait
+    def timed_service(self, now, target):
+        """A service on this checkout whose clock is now[0], with the hub's revision (and commit) `target`."""
+        service = server.Service({"name": "worker-9", "repo": self.fleet.origin}, None, kit=str(self.kit),
+                                 home=str(self.home), floor=str(self.floor), clock=lambda: now[0])
+        if self.exact:
+            service.config_head, service.code = target, [self.fleet.origin]
+        service.restart, service.report = (lambda: None), (lambda homes=True: None)
+        service.desired = target
+        return service
+
+    def test_a_start_check_that_did_not_end_in_time_is_tried_again_after_a_wait_and_marks_nothing_stuck(self):
+        """A loaded server can make a good release's start check run out of time. Bug: update marked the revision
+        stuck, so this server never took that release until the hub's next one."""
+        four = self.fleet.release(4, files={"server.py": STOPS["fleet.py"], "stops.py": STOPS["stops.py"]})
+        now = [1000.0]
+        service = self.timed_service(now, four)
+        with patch.dict(os.environ, START_CASE="wait"), patch.object(lifecycle, "START_CHECK_WAIT", 3), \
+                contextlib.redirect_stderr(io.StringIO()):
+            service.update()
+        self.assertEqual((self.head(), service.loaded, service.stuck), (self.three, self.three, None))
+        with contextlib.redirect_stderr(io.StringIO()):
+            now[0] += server.UPDATE_RETRY_FIRST - 1
+            service.update()                                # its wait is not over: no try
+            self.assertEqual((self.head(), service.loaded), (self.three, self.three))
+            now[0] += 1
+            service.update()                                # the check ends in time now: the release is taken
+        self.assertEqual((self.head(), service.loaded, service.stuck, service.retry), (four, four, None, None))
+
+    def test_a_failed_git_diff_is_tried_again_with_a_growing_capped_wait_and_marks_nothing_stuck(self):
+        """A git diff that fails under load says nothing of the revision. Bug: update marked it stuck for good."""
+        four = self.fleet.release(4)
+        now = [0.0]
+        service = self.timed_service(now, four)
+        real, tries = service.run, []
+
+        def run(argv, *args, **kwargs):
+            if argv[3:4] == ["diff"] and len(tries) < 8:
+                tries.append(now[0])
+                return 128, "", "fatal: cannot allocate memory"
+            return real(argv, *args, **kwargs)
+        service.run = run
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            while now[0] <= 6000:
+                service.update()
+                self.assertIsNone(service.stuck)
+                now[0] += 10
+        self.assertEqual(tries, [0, 60, 180, 420, 900, 1860, 3660, 5460])     # doubled each time, then the cap
+        self.assertEqual((service.retry[:2], server.UPDATE_RETRY_CAP), ((four, 8), 1800))
+        self.assertIn(f"checkout: git diff failed; this server tries {four[:12]} again in 1800 seconds", said.getvalue())
+        self.assertEqual((self.head(), service.loaded), (self.three, self.three))
+        five = self.fleet.release(5)                        # a new target tries at once, and git works again
+        service.desired = five
+        if self.exact:
+            service.config_head = five
+        with contextlib.redirect_stderr(io.StringIO()):
+            service.update()
+        self.assertEqual((self.head(), service.loaded, service.stuck, service.retry), (five, five, None, None))
+
+    def test_a_refused_release_is_never_tried_again_however_long_it_waits(self):
+        """The security line stays: a refusal (a release that does not start here) is stuck, with no retry."""
+        four = self.fleet.release(4, files={"server.py": NO_START["fleet.py"], "broken.py": NO_START["broken.py"]})
+        now = [0.0]
+        service = self.timed_service(now, four)
+        with contextlib.redirect_stderr(io.StringIO()):
+            service.update()
+            self.assertEqual((service.stuck, service.retry), (four, None))
+            fetched = []
+            service.run = lambda argv, *a, **k: fetched.append(argv) or (1, "", "")
+            now[0] += 10 * server.UPDATE_RETRY_CAP
+            service.update()
+        self.assertEqual((fetched, self.head(), service.stuck), ([], self.three, four))
+
+    def test_a_merge_that_does_not_fast_forward_stays_stuck_with_no_retry(self):
+        """The line that stays: a checkout that cannot fast-forward to the revision gets no second try of it; only a
+        passing git failure (lifecycle.GitFailed) waits and tries again."""
+        if self.exact:
+            self.skipTest("the follow of the hub's commit makes no merge")
+        four = self.fleet.release(4)
+        now = [0.0]
+        service = self.timed_service(now, four)
+        real = service.run
+        service.run = lambda argv, *a, **k: (128, "", "fatal: Not possible to fast-forward, aborting.") \
+            if "merge" in argv and "--ff-only" in argv else real(argv, *a, **k)
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            service.update()
+        self.assertIn("git merge failed: fatal: Not possible to fast-forward", said.getvalue())    # not a refusal
+        self.assertEqual((service.stuck, service.retry, self.head()), (four, None, self.three))
+
 
 class ServerNewCheckout(Mover):
     """A new agent's checkout starts at the server's own checked revision (DevOps plan 0.2) and then follows the ref
@@ -993,6 +1098,61 @@ class ServerUpdateExact(ServerUpdate):
                                  home=str(self.home), floor=str(self.floor))
         service.code = [self.fleet.origin]
         return service
+
+    def test_a_failed_hub_fetch_while_the_hub_answers_is_tried_again_and_marks_nothing_stuck(self):
+        """The hub answers but the fetch of its commit fails (a dropped connection under load): nothing is known of
+        the commit. Bug: update marked it stuck, so this server never took the hub's release."""
+        four = self.fleet.release(4)
+        now, fetched, said = [0.0], [], io.StringIO()
+        service = self.timed_service(now, four)
+
+        def dropped(folder, url, run=None):
+            fetched.append(url)
+            return 128, "", "fatal: the remote end hung up unexpectedly"
+        with patch.object(lifecycle, "fetch_config", dropped), patch.object(lifecycle, "hub_answers",
+                                                                             return_value=True), \
+                contextlib.redirect_stderr(said):
+            service.update()
+        self.assertTrue(fetched)
+        self.assertEqual((self.head(), service.loaded, service.stuck, service.retry[:2]),
+                         (self.three, self.three, None, (four, 1)))
+        self.assertIn(f"this server tries {four[:12]} again in {server.UPDATE_RETRY_FIRST} seconds", said.getvalue())
+        now[0] += server.UPDATE_RETRY_FIRST                 # its wait is over, and the fetch works again
+        with contextlib.redirect_stderr(io.StringIO()):
+            service.update()
+        self.assertEqual((self.head(), service.loaded, service.stuck, service.retry), (four, four, None, None))
+
+    def test_a_failed_hub_config_fetch_is_tried_again_after_a_wait_and_marks_nothing_stuck(self):
+        """The hub answers, but its config fetch fails (a killed fetch's lock, a dropped connection, load): a passing
+        failure of git, which says nothing of the commit. Bug: update marked the hub's commit stuck, so this server
+        never followed it until the hub named another one."""
+        four = self.fleet.release(4)
+        now = [0.0]
+        service = self.timed_service(now, four)
+        real, fetches = service.run, []
+
+        def run(argv, *args, **kwargs):
+            if "fetch" in argv and lifecycle.CONFIG_REFSPEC in argv and now[0] < server.UPDATE_RETRY_FIRST:
+                fetches.append(now[0])
+                return 128, "", "fatal: unable to access the hub: Connection reset by peer"
+            return real(argv, *args, **kwargs)
+        service.run = run
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            service.update()
+            self.assertEqual((type(service.retry and service.retry[2]), service.stuck), (float, None), said.getvalue())
+            now[0] = server.UPDATE_RETRY_FIRST - 1
+            service.update()                                # its wait is not over: no try
+        self.assertTrue(fetches, said.getvalue())
+        self.assertEqual({at for at in fetches}, {0.0})
+        self.assertIn(f"this server tries {four[:12]} again in {server.UPDATE_RETRY_FIRST} seconds", said.getvalue())
+        self.assertEqual((self.head(), service.loaded), (self.three, self.three))
+        now[0] = server.UPDATE_RETRY_FIRST
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            service.update()                                # the fetch works again: the hub's commit is taken
+        self.assertEqual((self.head(), service.loaded, service.stuck, service.retry), (four, four, None, None),
+                         said.getvalue())
 
     def test_the_hub_s_revision_before_its_own_commit_is_taken_with_it_and_refuses_nothing(self):
         """The status answer's 30-second revision is an owner's write, and the hub's own commit is a newer release

@@ -1026,7 +1026,7 @@ CREATE TABLE IF NOT EXISTS review_tasks(task INTEGER PRIMARY KEY, repo TEXT NOT 
 CREATE INDEX IF NOT EXISTS review_task_head ON review_tasks(repo, pr, head);
 CREATE TABLE IF NOT EXISTS review_verdicts(id INTEGER PRIMARY KEY, task INTEGER NOT NULL UNIQUE, repo TEXT NOT NULL,
   pr INTEGER NOT NULL, head TEXT NOT NULL, agent TEXT NOT NULL, verdict TEXT NOT NULL, findings TEXT NOT NULL,
-  counts INTEGER NOT NULL, why TEXT NOT NULL, started REAL, at REAL NOT NULL, tokens INTEGER,
+  counts INTEGER NOT NULL, why TEXT NOT NULL, started REAL, at REAL NOT NULL, tokens INTEGER, maker TEXT,
   UNIQUE(repo, pr, head, agent));
 CREATE TABLE IF NOT EXISTS review_trial(repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL,
   rule TEXT NOT NULL, one_small_two_rest TEXT NOT NULL, two_all TEXT NOT NULL, lines INTEGER NOT NULL,

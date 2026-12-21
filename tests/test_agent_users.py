@@ -12,6 +12,7 @@ note says what that run proved.
 import ast
 import contextlib
 import fcntl
+import inspect
 import io
 import os
 from pathlib import Path
@@ -778,6 +779,70 @@ class OneName(unittest.TestCase):
         for wanted in ('fleet.py" service "$agent"', 'systemctl --user enable "fleet-$agent.service"',
                        'hubsetup.py" runtime --runtime "$agent_runtime"'):
             self.assertIn(wanted, text)
+
+    def test_finding_3_a_program_in_the_agents_home_is_never_taken_from_its_path(self):
+        """Tess T-12928 finding 3: ~/.local/bin came first in the PATH of every command that this service and the
+        hub's installer take as an agent's user, so a program that the agent planted there (systemctl, git, mv, tmux)
+        ran in place of the machine's, outside the agent's manager, its memory limit and its hidden /proc."""
+        text = (KIT / "hub.sh").read_text()
+        body = re.search(r"\nas_agent\(\) \{.*?\n\}\n", text, re.S)[0]
+        self.assertNotIn(".local/bin", body)
+        service = object.__new__(server.Service)
+        service.users = lambda user: (5001, "/home/fleet-ada") if user == "fleet-ada" else None
+        argv = service.as_agent("fleet-ada", ["systemctl", "--user", "stop", "fleet-x.service"])
+        self.assertIn(f"PATH={server.AGENT_PATH}", argv)
+        self.assertFalse([a for a in argv if ".local/bin" in a or a.startswith("PATH=/home")], argv)
+        self.assertNotIn("/usr/bin/systemd-run", argv, "a program of the machine's runs as it did")
+        self.assertFalse([d for d in server.AGENT_PATH.split(os.pathsep) if d.startswith("/home/")], server.AGENT_PATH)
+
+    def test_t13046_1_the_manager_runs_the_agents_code_from_the_agents_home(self):
+        """Tess T-13046 finding 1: --same-dir gave the agent's manager this service's own folder (its kit, under a
+        home of mode 700 that the agent may not enter), so the runtime's version, the sign-in status, the channel
+        step and Codex's sign-in could not start on a joined server."""
+        service = object.__new__(server.Service)
+        service.users = lambda user: (5001, "/home/fleet-ada") if user == "fleet-ada" else None
+        exe = "/home/fleet-ada/.local/bin/claude"
+        for argv in (service.as_agent("fleet-ada", [exe, "--version"]),
+                     service.as_agent("fleet-ada", ["/usr/bin/python3", "-c", "x", exe], manager=True),
+                     service.as_agent("fleet-ada", ["/usr/bin/codex", "login", "--device-auth"], manager=True)):
+            run = argv[argv.index("/usr/bin/systemd-run"):]
+            run = run[:run.index("--")]
+            self.assertIn("--working-directory=/home/fleet-ada", run, argv)
+            self.assertNotIn("--same-dir", run, argv)
+        # in_folder enters its folder first and then keeps it: that folder, never this service's
+        argv, _cwd = service.in_folder("fleet-ada", "/home/fleet-ada/fleet-ada", [exe, "acp"])
+        run = argv[argv.index("/usr/bin/systemd-run"):]
+        self.assertIn("--same-dir", run[:run.index("--")])
+        self.assertFalse([a for a in argv if a.startswith("--working-directory")], argv)
+
+    def test_finding_3_the_agents_own_program_runs_inside_its_manager(self):
+        """Bug: this service runs the agent's runtime, which sits in the agent's home and which the agent can write,
+        as a child of sudo in system.slice, with the host's whole /proc and no limit of the agent's."""
+        service = object.__new__(server.Service)
+        service.users = lambda user: (5001, "/home/fleet-ada") if user == "fleet-ada" else None
+        exe = "/home/fleet-ada/.local/bin/claude"
+        argv = service.as_agent("fleet-ada", [exe, "--version"])
+        self.assertEqual(argv[argv.index("/usr/bin/systemd-run"):], server.in_manager("/home/fleet-ada") + [exe, "--version"])
+        self.assertIn("--user", server.IN_MANAGER)
+        self.assertIn("--wait", server.IN_MANAGER)
+        self.assertIn("--same-dir", server.IN_MANAGER)
+        argv = service.as_agent("fleet-ada", ["/usr/bin/python3", "-c", "x", exe], manager=True)
+        self.assertEqual(argv[argv.index("/usr/bin/systemd-run"):],
+                         server.in_manager("/home/fleet-ada") + ["/usr/bin/python3", "-c", "x", exe])
+        argv, cwd = service.in_folder("fleet-ada", "/home/fleet-ada/fleet-ada", [exe, "acp"])
+        self.assertIsNone(cwd)
+        self.assertEqual(argv[-len(server.IN_MANAGER) - 2:], server.IN_MANAGER + [exe, "acp"])
+        self.assertLess(argv.index('cd "$1" && shift && exec "$@"'), argv.index("/usr/bin/systemd-run"),
+                        "the folder first, then the manager's run, which keeps it (--same-dir)")
+        self.assertEqual(service.as_agent(None, [exe]), [exe], "this service's own user, as before")
+        # a program of the machine's that runs the agent's program, or code of the agent's checkout
+        for method, call in (("program_answers", "PINNED_ANSWERS, runtime, exe], manager=True)"),
+                             ("runtime_step", "CLAUDE_CHANNEL, exe], manager=True)")):
+            self.assertIn(call, inspect.getsource(getattr(server.Service, method)), method)
+        argv, _cwd = service.in_folder("fleet-ada", "/home/fleet-ada/fleet-ada", ["/usr/bin/python3", "fleet.py", "key"])
+        self.assertIn("/usr/bin/systemd-run", argv, "the checkout's code is the agent's to write")
+        argv, _cwd = service.in_folder("fleet-ada", "/srv/elsewhere", ["/usr/bin/python3", "x.py"])
+        self.assertNotIn("/usr/bin/systemd-run", argv)
 
     def test_a_mac_runs_its_one_agent_as_its_desktop_account(self):
         """A Mac agent's service is a LaunchAgent of a desktop session, so a second user would have to be logged in
