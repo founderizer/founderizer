@@ -2163,8 +2163,11 @@ class ServerService(Servers):
         self.assertEqual((row["runtime"], row["state"]), ("claude", "starting"))
         self.assertEqual(prompts[0][0], {"kind": "signin", "purpose": "claude_login", "agent": "scout",
                                          "login": row["id"]})
-        self.assertEqual(json.loads(hub.q1("SELECT * FROM events WHERE agent='scout' AND kind='login'")["extra"]),
-                         {"login": row["id"], "runtime": "claude", "replace": False, "another": False})
+        extra = json.loads(hub.q1("SELECT * FROM events WHERE agent='scout' AND kind='login'")["extra"])
+        self.assertIsInstance(extra.pop("sent_at"), int)      # and the server account of the sign-in (T-13014)
+        self.assertEqual(extra, {"login": row["id"], "runtime": "claude", "replace": False, "another": False,
+                                 "expect": {"email": None},
+                                 "unit": {"server": "mini", "provider": "claude", "uid": None, "os_user": None}})
         shown = self.servers()[1]["mini"]["job"]
         self.assertEqual((shown["id"], shown["state"]), (job, "done"))
         # nothing of a terminal is left in what the service said or in what the owner reads

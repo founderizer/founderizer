@@ -2749,10 +2749,10 @@ BACKUP_CONFIG = "config/"           # the owner's own files, under the paths CON
 RESTORE_SUFFIX = ".restore"         # a copy waiting beside the database for the next start to take it
 # What a restore takes of a copy (read_bundle), whatever the copy states, and the backup serves no copy that is more
 # (ui_backup), so each copy that the hub serves restores. The Mac app's restore reads a copy before it sends it, with
-# the first three limits (app/Sources/FleetCore/FleetRestore.swift: the central directory at lines 484-485, fleet.json
-# at line 661), and the hub's follow the app's. RESTORE_UNPACK is the bound of the ZIP format that the Mac app reads
-# (no Zip64), not of the hub's memory: a restore reads its body and unpacks its records to files in pieces, so the room
-# on the hub's disk bounds it (restore_room).
+# the first three limits (app/Sources/FleetCore/FleetRestore.swift: ZipArchive's guard of the central directory, and its
+# read of fleet.json, FleetManifest.manifestMember, at 1 << 20), and the hub's follow the app's. A restore reads its
+# body and unpacks its records and the tasks' files to files in pieces, so the room on the hub's disk bounds them
+# (restore_room), and the owner's files that it holds in memory RESTORE_MEMORY (F14 piece 8).
 BACKUP_ENTRIES_MAX = 20_000
 # R15: the tasks' delivered files of the hub's store go into a copy, newest task first, each under its own path
 # (outputs/T-<id>/...), at most so many and so much: a copy that would pass the limits of a restore with them is no copy
@@ -2761,12 +2761,20 @@ BACKUP_OUTPUTS_FILES = 10_000
 BACKUP_OUTPUTS_BYTES = 1024 * 1024 * 1024
 BACKUP_DIRECTORY_MAX = 4 * 1024 * 1024
 BACKUP_MANIFEST_MAX = 1024 * 1024
+# What a copy unpacks at most for a reader without Zip64 (the Mac app of before F14 piece 8): a copy whose records stay
+# inside zipfile.ZIP64_LIMIT keeps the tasks' files inside it beside them (backup_outputs), and a copy for a client
+# without COPY_ZIP64 holds no more files than this (copy_over_restore).
 RESTORE_UNPACK = 2048 * 1024 * 1024
 # A copy is made and sent through passing files (copy_folder), so its size is bounded by the room on the hub's disk and
-# by the ZIP format that the Mac app reads, never by the hub's memory. Python's zipfile writes the fields of Zip64 for
-# a member of more than zipfile.ZIP64_LIMIT bytes (2,147,483,647), and the Mac app's reader refuses them: records of
-# more than that are refused before anything is written (copy_fits), until both sides read Zip64.
+# by the ZIP format that the client reads, never by the hub's memory. Python's zipfile writes the fields of Zip64 for a
+# member of more than zipfile.ZIP64_LIMIT bytes (2,147,483,647). A client that reads them says so with the request
+# header COPY_ZIP64 (F14 piece 8); for one without it (the Mac app of an older release, which refuses them), records of
+# more than COPY_FORMAT_MAX are refused before anything is written (copy_fits), and a copy has no Zip64 (backup_packed).
 COPY_FORMAT_MAX = 2 ** 31 - 1
+COPY_ZIP64 = "X-Fleet-Zip64"        # its value "1"; the hub updates by itself, an app only with the owner's yes
+# The configuration members and the central vault's store, which a restore reads into memory (bundle_read): each no
+# further than its stated size and one byte, and all of them together no more than this.
+RESTORE_MEMORY = 2048 * 1024 * 1024
 COPY_PART = "founderizer-copy-"     # the passing folder of one copy, beside the records; a start removes what is left
 COPY_RECORDS = "records"            # the names of its files: fixed, and nothing of a request is in them
 COPY_ZIP = "copy.zip"
@@ -3241,15 +3249,16 @@ def copy_leftovers_gone(db_path):
     return gone
 
 
-def copy_fits():
+def copy_fits(zip64=False):
     """Before a copy writes anything (ui_backup, under LOCK): a Refusal when the records cannot go into one copy now.
-    Records of more than COPY_FORMAT_MAX bytes need Zip64, which the Mac app does not read (413, copy_over_format). The
-    hub's disk needs room for the records' file and the zip beside it for a moment, which is at most two times the
-    records, and COPY_RESERVE beside them, because a full disk stops the hub itself (507, copy_no_room, with what is
-    free and what the copy needs, its files and that reserve, as the Mac app writes a size: so the words never say that
-    the disk has more than the copy needs). A disk whose room the system does not say is not refused."""
+    For a client without COPY_ZIP64 (zip64 false), records of more than COPY_FORMAT_MAX bytes need Zip64, which it does
+    not read (413, copy_over_format). The hub's disk needs room for the records' file and the zip beside it for a
+    moment, which is at most two times the records, and COPY_RESERVE beside them, because a full disk stops the hub
+    itself (507, copy_no_room, with what is free and what the copy needs, its files and that reserve, as the Mac app
+    writes a size: so the words never say that the disk has more than the copy needs). A disk whose room the system
+    does not say is not refused."""
     records = q1("PRAGMA page_count")[0] * q1("PRAGMA page_size")[0]
-    if records > COPY_FORMAT_MAX:
+    if records > COPY_FORMAT_MAX and not zip64:
         raise Refusal(413, code="copy_over_format")
     outputs = min(q1("SELECT COALESCE(SUM(size), 0) FROM task_output_files WHERE lost IS NULL")[0],
                   BACKUP_OUTPUTS_BYTES)    # R15
@@ -3373,7 +3382,6 @@ def backup_read(folder, central=None):
         # the records themselves: a restore reads them, not the manifest
         records = os.path.join(folder, COPY_RECORDS) if pinned else records_file(DB, folder)
         config = owner_files()
-        outputs = backup_outputs()
         facts = {"format": BACKUP_FORMAT, "made_at": now(), "fleet_id": fleet, "db_id": kv_get("db_id"),
                  "revision": kit_revision(), "agents": sorted(agents()),
                  # a copy: backup_packed writes these facts with no lock, and this one is TEAM's own object
@@ -3387,10 +3395,11 @@ def backup_read(folder, central=None):
                  "integrity": kv_get("integrity"),
                  # Owner feature central_vault: whether this copy carries the central vault's sealed store, and if
                  # not, why, in one line (central_backup). Public keys and a count, never a value.
-                 "central_vault": entry,
-                 # R15: the tasks' delivered files of the hub's store that this copy holds, and that it left out
-                 "outputs": {"files": len(outputs[0]), "bytes": sum(size for _, _, size in outputs[0]),
-                             "left": outputs[1]}}
+                 "central_vault": entry}
+        outputs = backup_outputs(facts, config, central_member(export))
+        # R15: the tasks' delivered files of the hub's store that this copy holds, and that it left out
+        facts["outputs"] = {"files": len(outputs[0]), "bytes": sum(size for _, _, size in outputs[0]),
+                            "left": outputs[1]}
         # under LOCK with the rows that name them, until backup_packed ends: else a new send of a task could leave such
         # a blob with no row before backup_packed pinned it, and the sweep take it (the R15 second reader's B2-4)
         blob_pin([sha for _, sha, _ in outputs[0]])
@@ -3403,21 +3412,79 @@ def backup_read(folder, central=None):
 BACKUP_STORED = "\0stored"          # backup_read's list of the store's files in its `config`: no path is this
 
 
-def backup_outputs():
+def backup_outputs(facts, config, member):
     """([(path, sha256, size)] of the tasks' delivered files of the hub's store that a copy holds, (R15), the count of
-    those that it leaves out): newest task first, within BACKUP_OUTPUTS_FILES and BACKUP_OUTPUTS_BYTES, and within what a
-    restore unpacks beside the records. A file of the mark `lost`, whose bytes the copy that this hub was restored from
-    did not hold (outputs_not_copied), is left out and counted. Under LOCK, with the records of the copy's moment."""
+    those that it leaves out): newest task first, within BACKUP_OUTPUTS_FILES and BACKUP_OUTPUTS_BYTES, within what a
+    restore without Zip64 unpacks beside records that need none, and within the copy's fleet.json (BACKUP_MANIFEST_MAX)
+    and central directory (BACKUP_DIRECTORY_MAX) that a restore reads, beside what the copy's other members take of
+    them: the facts of its manifest but `outputs`, the owner's files `config` and the central vault's member
+    (central_member). Each file adds its entry of `files` to fleet.json (manifest_file_bytes) and its member to the
+    directory (copy_member_bytes); some 7,000 files of usual paths passed the manifest's bound, and every copy was
+    refused (copy_over_restore). A file of the mark `lost`, whose bytes the copy that this hub was restored from did not
+    hold (outputs_not_copied), is left out and counted. Under LOCK, with the records of the copy's moment."""
+    import zipfile
     records = q1("PRAGMA page_count")[0] * q1("PRAGMA page_size")[0]
-    room = max(0, min(BACKUP_OUTPUTS_BYTES, RESTORE_UNPACK - records - 256 * MIB))
+    # records past ZIP64_LIMIT make a copy that only a reader of Zip64 takes, which the room on its disk bounds
+    room = BACKUP_OUTPUTS_BYTES if records > zipfile.ZIP64_LIMIT else \
+        max(0, min(BACKUP_OUTPUTS_BYTES, RESTORE_UNPACK - records - 256 * MIB))
     rows = read_rows("SELECT path, sha256, size, lost FROM task_output_files ORDER BY task DESC, path")
+    # The numbers that are known only later stand at their largest here, a few bytes of margin: the records' size
+    # (backup_packed sums the file that it writes from the pinned read), and the counts of `outputs`, which
+    # backup_readable can still lower (files, bytes) or raise (left, at most every row).
+    rest = copy_manifest(dict(facts, outputs={"files": BACKUP_OUTPUTS_FILES, "bytes": room, "left": len(rows)}),
+                         (2 ** 63 - 1, "0" * 64), config, member, [])
+    manifest = len(manifest_bytes(rest))
+    # Only a copy whose files can pass ZIP64_LIMIT can have Zip64 (backup_packed): records and files of more than
+    # RESTORE_UNPACK less 256 MiB, which the room above keeps every other copy under
+    zip64 = records + room > RESTORE_UNPACK - 256 * MIB
+    directory = sum(copy_member_bytes(name, zip64) for name in [BACKUP_MANIFEST, "RESTORE.md", *rest["files"]])
     kept, total = [], 0
     for r in [r for r in rows if r["lost"] is None]:    # the restored copy did not hold it: none to read now
-        if len(kept) >= BACKUP_OUTPUTS_FILES or total + r["size"] > room:
+        more = manifest_file_bytes(r["path"], r["sha256"], r["size"]), copy_member_bytes(r["path"], zip64)
+        if len(kept) >= BACKUP_OUTPUTS_FILES or total + r["size"] > room or \
+                manifest + more[0] > BACKUP_MANIFEST_MAX or directory + more[1] > BACKUP_DIRECTORY_MAX:
             break
         kept.append((r["path"], r["sha256"], r["size"]))
-        total += r["size"]
+        total, manifest, directory = total + r["size"], manifest + more[0], directory + more[1]
     return kept, len(rows) - len(kept)
+
+
+def copy_manifest(facts, records, config, member, stored):
+    """fleet.json of a copy, as an object (manifest_bytes): its `facts`, and `files`, each member's size and SHA-256:
+    the records' (records: (size, sha256)), the owner's files `config`, the central vault's member (central_member,
+    or None) and the tasks' delivered files `stored` (backup_outputs). backup_packed writes it, and backup_outputs
+    counts with it, so the two cannot differ."""
+    return dict(facts,
+                files={BACKUP_DB: {"bytes": records[0], "sha256": records[1]},
+                       **{BACKUP_CONFIG + path: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                          for path, data in config.items()},
+                       **({CENTRAL_MEMBER: {"bytes": len(member), "sha256": hashlib.sha256(member).hexdigest()}}
+                          if member else {}),
+                       **{path: {"bytes": size, "sha256": sha} for path, sha, size in stored}})
+
+
+def central_member(export):
+    """The central vault's member of a copy (CENTRAL_MEMBER), its bytes, from what central_backup() exported; None
+    without one."""
+    return json.dumps(export, indent=2, sort_keys=True).encode() if export else None
+
+
+def manifest_file_bytes(path, sha, size):
+    """The bytes that one more entry of `files` adds to fleet.json (manifest_bytes), in whichever place its sorting
+    puts it: its text and the separator that parts it from its neighbour, counted by manifest_bytes itself."""
+    return len(manifest_bytes({"files": {"": 0, path: {"bytes": size, "sha256": sha}}})) - \
+        len(manifest_bytes({"files": {"": 0}}))
+
+
+def copy_member_bytes(name, zip64=False):
+    """The bytes of the member `name` in a copy's central directory, which a restore reads (zip_file_shape): zipfile's
+    fixed header of 46 bytes and the name as zipfile encodes it (ZipInfo cuts it at a NUL; ASCII or UTF-8 give the same
+    length). A copy has no comment. zipfile writes an extra field only for Zip64, for a member whose size, packed size or
+    place in the zip passes ZIP64_LIMIT: zip64 true (a copy that can have Zip64, backup_outputs) counts the largest one,
+    its header of 4 bytes and three fields of 8, because the packed sizes, and so the places, are known only as the
+    copy is written."""
+    import zipfile
+    return zipfile.sizeCentralDir + len(zipfile.ZipInfo(name).filename.encode("utf-8")) + (4 + 3 * 8 if zip64 else 0)
 
 
 def backup_readable(stored):
@@ -3445,7 +3512,7 @@ def backup_readable(stored):
     return kept, lost
 
 
-def backup_packed(read, folder):
+def backup_packed(read, folder, zip64=False):
     """(the zip's path, its manifest) in `folder`, from what backup_read gave: the records' file where a read
     connection holds their moment, the SHA-256 of each file, RESTORE.md and the compression. It reads nothing of the
     hub but from that read connection, so it runs with LOCK free: for 358 MB of records the sums and the compression
@@ -3454,7 +3521,10 @@ def backup_packed(read, folder):
     The records are summed and packed in pieces of COPY_PIECE, and their file goes as soon as the zip holds them, so
     the hub's memory holds no copy (the analysis of the owner's question "why is there a backup limit?", 22 November
     2026), and its disk holds the records' file and the zip for a moment, which copy_fits counted. The zip is new
-    (O_EXCL, O_NOFOLLOW, mode 600) and has no Zip64: a copy that would need it is refused (copy_over_format). A task's
+    (O_EXCL, O_NOFOLLOW, mode 600). For a client of COPY_ZIP64 (zip64 true), it has Zip64 only where zipfile needs it:
+    records of more than ZIP64_LIMIT bytes (F14 piece 8), or records that pack to more, which are packed once more; a
+    copy inside it is the copy of before, byte for byte. For any other client it has no Zip64: a copy that would need
+    it is refused (copy_over_format). A task's
     delivered file of the store goes in when its blob reads whole (backup_readable). backup_read's pins of those files
     end here, also when it fails."""
     import zipfile
@@ -3471,47 +3541,54 @@ def backup_packed(read, folder):
         if lost:
             facts = dict(facts, outputs={"files": len(stored), "bytes": sum(size for _, _, size in stored),
                                          "left": facts["outputs"]["left"] + lost})
-        member = json.dumps(export, indent=2, sort_keys=True).encode() if export else None
+        member = central_member(export)
         size, digest = file_digest(records)
-        manifest = dict(facts,
-                        files={BACKUP_DB: {"bytes": size, "sha256": digest},
-                               **{BACKUP_CONFIG + path: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
-                                  for path, data in config.items()},
-                               **({CENTRAL_MEMBER: {"bytes": len(member), "sha256": hashlib.sha256(member).hexdigest()}}
-                                  if member else {}),
-                               **{path: {"bytes": size, "sha256": sha} for path, sha, size in stored}})
+        manifest = copy_manifest(facts, (size, digest), config, member, stored)
         notes = restore_notes(manifest).encode()
         packed = os.path.join(folder, COPY_ZIP)
-        with os.fdopen(os.open(packed, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w+b") as out:
-            try:
-                with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, allowZip64=False) as zf:
-                    for name, data in [(BACKUP_MANIFEST, manifest_bytes(manifest)), ("RESTORE.md", notes),
-                                       (BACKUP_DB, None),
-                                       *((BACKUP_CONFIG + path, data) for path, data in config.items()),
-                                       *([(CENTRAL_MEMBER, member)] if member else [])]:
-                        # the copy of an hour ago, byte for byte
-                        info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-                        info.compress_type = zipfile.ZIP_DEFLATED
-                        if data is not None:
-                            zf.writestr(info, data)
-                            continue
-                        with open(records, "rb") as source, zf.open(info, "w") as entry:
-                            for piece in iter(lambda: source.read(COPY_PIECE), b""):
+
+        def pack(out, large):
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, allowZip64=zip64) as zf:
+                for name, data in [(BACKUP_MANIFEST, manifest_bytes(manifest)), ("RESTORE.md", notes),
+                                   (BACKUP_DB, None),
+                                   *((BACKUP_CONFIG + path, data) for path, data in config.items()),
+                                   *([(CENTRAL_MEMBER, member)] if member else [])]:
+                    # the copy of an hour ago, byte for byte
+                    info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    if data is not None:
+                        zf.writestr(info, data)
+                        continue
+                    # a member written in pieces has its Zip64 header only when it is asked for at its start; with
+                    # no Zip64 (zip64 false), records past the bound raise zipfile's RuntimeError at their end
+                    with open(records, "rb") as source, zf.open(info, "w", force_zip64=large and zip64) as entry:
+                        for piece in iter(lambda: source.read(COPY_PIECE), b""):
+                            entry.write(piece)
+                for path, sha, _size in stored:     # R15: each in pieces from the store, never whole in memory
+                    info = zipfile.ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    try:
+                        with zf.open(info, "w") as entry:
+                            for piece in blob_pieces(sha):
                                 entry.write(piece)
-                    for path, sha, _size in stored:     # R15: each in pieces from the store, never whole in memory
-                        info = zipfile.ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
-                        info.compress_type = zipfile.ZIP_DEFLATED
-                        try:
-                            with zf.open(info, "w") as entry:
-                                for piece in blob_pieces(sha):
-                                    entry.write(piece)
-                        except BlobFault as e:
-                            raise Refusal(503, f"a task's delivered file cannot be read now ({e}), so no copy was "
-                                               f"made") from None
-            # zipfile's two errors of a size that needs Zip64 with allowZip64 off: a member that packs to more than
-            # ZIP64_LIMIT (RuntimeError, from records that do not pack), and a directory past it (LargeZipFile)
+                    except BlobFault as e:
+                        raise Refusal(503, f"a task's delivered file cannot be read now ({e}), so no copy was "
+                                           f"made") from None
+
+        with os.fdopen(os.open(packed, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w+b") as out:
+            large = size > zipfile.ZIP64_LIMIT
+            try:
+                pack(out, large)
+            # zipfile's two errors of a size that needs Zip64: with allowZip64 off, a directory or a member past
+            # ZIP64_LIMIT (LargeZipFile); and a member opened with no Zip64 header that packs to more (RuntimeError)
             except (zipfile.LargeZipFile, RuntimeError):
-                raise Refusal(413, code="copy_over_format") from None
+                if not zip64:
+                    raise Refusal(413, code="copy_over_format") from None
+                if large:       # once more, with the header, for records that pack to more than ZIP64_LIMIT
+                    raise
+                out.seek(0)
+                out.truncate()
+                pack(out, True)
         os.remove(records)
         return packed, manifest
     finally:
@@ -3523,16 +3600,30 @@ def manifest_bytes(manifest):
     return json.dumps(manifest, indent=2, sort_keys=True).encode()
 
 
-def copy_over_restore(path, manifest):
+def restore_memory(sizes):
+    """The bytes that a restore (read_bundle) holds in memory of a copy whose members have these `sizes` (name: bytes):
+    the owner's files and the central vault's member. At most RESTORE_MEMORY; copy_over_restore asks the same of each
+    copy that the hub serves, so the two cannot differ."""
+    return sum(max(0, size) for name, size in sizes.items()
+               if name == CENTRAL_MEMBER or name.startswith(BACKUP_CONFIG))
+
+
+def copy_over_restore(path, manifest, zip64=False):
     """The words of the first limit of a restore (read_bundle) that the copy at `path` with this manifest passes, or
     None. Each copy that the hub serves is one that a restore takes, on the Mac app and on the hub (ui_backup's 413).
-    Records of a raw image with secure_delete and no VACUUM pack 8:1 to 30:1, so a fleet can state more than
-    RESTORE_UNPACK in a small copy, and its copy would be refused only at the restore, when the old machine is gone. The
-    zip is read from its end and its central directory alone (zip_file_shape)."""
+    For a client of COPY_ZIP64 (zip64 true), the room on the disk of a restore is the new machine's, which the hub
+    cannot know; the members that a restore holds in memory stay inside RESTORE_MEMORY. For any other client, the Mac app of an older release, a restore unpacks at most RESTORE_UNPACK: records of a
+    raw image with secure_delete and no VACUUM pack 8:1 to 30:1, so a fleet can state more than that in a small copy,
+    and its copy would be refused only at the restore, when the old machine is gone. The zip is read from its end and
+    its central directory alone (zip_file_shape)."""
     files = sum(entry["bytes"] for entry in manifest["files"].values())
-    if files > RESTORE_UNPACK:
+    if files > RESTORE_UNPACK and not zip64:
         return (f"the copy holds {-(-files // MIB):,} MiB of files, and a restore unpacks at most "
                 f"{RESTORE_UNPACK // MIB:,} MiB")
+    memory = restore_memory({name: entry["bytes"] for name, entry in manifest["files"].items()})
+    if memory > RESTORE_MEMORY:
+        return (f"the copy holds {-(-memory // MIB):,} MiB of files that a restore holds in memory, and a restore "
+                f"holds at most {RESTORE_MEMORY // MIB:,} MiB")
     with open(path, "rb") as f:
         entries, directory = zip_file_shape(f)
     if entries > BACKUP_ENTRIES_MAX:
@@ -3546,10 +3637,10 @@ def copy_over_restore(path, manifest):
     return None
 
 
-def backup_bundle(folder, central=None):
+def backup_bundle(folder, central=None, zip64=False):
     """One copy of this fleet into `folder`, for a caller that holds LOCK for all of it: (the zip's path, its
-    manifest), with the arguments of backup_read. ui_backup holds LOCK for backup_read only."""
-    return backup_packed(backup_read(folder, central), folder)
+    manifest), with the arguments of backup_read and backup_packed. ui_backup holds LOCK for backup_read only."""
+    return backup_packed(backup_read(folder, central), folder, zip64)
 
 
 def read_bundle(path, records_into):
@@ -3562,7 +3653,7 @@ def read_bundle(path, records_into):
     (CENTRAL_MEMBER) as the copy carries it, or None: it is never a file a restore writes, and the hub never opens it.
 
     The configuration members are read into memory, each no further than its stated size and one byte: together with
-    the records they stay inside RESTORE_UNPACK and inside the room on the disk (restore_room)."""
+    the records they stay inside the room on the disk (restore_room), and together inside RESTORE_MEMORY."""
     try:
         return bundle_read(path, records_into)
     except BaseException:
@@ -3608,14 +3699,16 @@ def bundle_read(path, records_into):
         if not isinstance(listed, dict) or BACKUP_DB not in listed:
             raise Refusal(422, f"this copy does not list its own {BACKUP_DB}")
         # The sizes that the manifest states are the copy's own word: a copy of 65,523 bytes that stated 64 MiB of
-        # records made the hub unpack them and held 128 MiB. Together they stay inside RESTORE_UNPACK and inside the
-        # room on the disk of the records, so each read below, of its stated size and one byte, is inside them too.
+        # records made the hub unpack them and held 128 MiB. Together they stay inside the room on the disk of the
+        # records, and those held in memory inside RESTORE_MEMORY, so each read below, of its stated size and one byte,
+        # is inside them too.
         stated = {name: says["bytes"] if isinstance(says, dict) and type(says.get("bytes")) is int else 0
                   for name, says in listed.items()}
         files = sum(max(0, size) for size in stated.values())
-        if files > RESTORE_UNPACK:
-            raise Refusal(422, f"this copy states {-(-files // MIB):,} MiB of files; a restore unpacks at most "
-                               f"{RESTORE_UNPACK // MIB:,} MiB")
+        memory = restore_memory(stated)
+        if memory > RESTORE_MEMORY:
+            raise Refusal(422, f"this copy states {-(-memory // MIB):,} MiB of files that a restore holds in memory, "
+                               f"and a restore holds at most {RESTORE_MEMORY // MIB:,} MiB")
         restore_room(os.path.dirname(os.path.abspath(records_into)), files)
         read = {}
         for name, says in listed.items():

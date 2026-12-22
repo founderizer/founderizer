@@ -2075,9 +2075,11 @@ def manager_flag_update(t0):
         # The owner's own sign-in of it holds its sign-in warning: the sign-out that a sign-in with another account
         # makes first is that sign-in's, and the owner is at it (23 November 2026: "The manager is not signed in." rang
         # while the owner signed it in with another account). A sign-in that ends without it shows and rings.
-        if kind == "signed_out" and q1(f"SELECT 1 FROM signin_jobs WHERE agent=? AND runtime=? AND {LOGIN_OPEN} AND "
-                                       "updated>=? LIMIT 1", (mgr, (agents().get(mgr) or {}).get("runtime"),
-                                                              t0 - LOGIN_LIFE)):
+        # The sign-in of its server account counts, from any agent's row of it (T-13014).
+        mgr_runtime = (agents().get(mgr) or {}).get("runtime")
+        match, values = login_match(mgr, mgr_runtime)
+        if kind == "signed_out" and q1(f"SELECT 1 FROM signin_jobs WHERE {match} AND runtime=? AND {LOGIN_OPEN} AND "
+                                       "updated>=? LIMIT 1", (*values, mgr_runtime, t0 - LOGIN_LIFE)):
             held = True
         # Its runtime switch waits for the new session: no reader yet, so neither down nor silent. A usage limit of
         # the new session still shows. A switch stalls on a fact (plan C10): a question on the old session's screen,

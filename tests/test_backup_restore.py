@@ -36,6 +36,7 @@ import urllib.error
 import urllib.request
 import uuid
 import zipfile
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -126,6 +127,30 @@ def many_entries(count, comment=0, counts=None, zip64=False):
     record64 = struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, count + 1, count + 1, len(directory), at)
     locator = struct.pack("<IIQI", 0x07064B50, 0, at + len(directory), 1)
     return head[:at] + directory + record64 + locator + bytes(record)
+
+
+def stated_as(data, name, size):
+    """The copy `data` with the size of its member `name` in its fleet.json stated as `size`, packed again."""
+    old = zipfile.ZipFile(io.BytesIO(data))
+    members = {member: old.read(member) for member in old.namelist()}
+    manifest = json.loads(members["fleet.json"])
+    manifest["files"][name] = dict(manifest["files"][name], bytes=size)
+    members["fleet.json"] = json.dumps(manifest).encode()
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        for member, body in members.items():
+            zf.writestr(member, body)
+    return buffer.getvalue()
+
+
+def zip64_package():
+    """A ZIP of two entries with a Zip64 end record and its locator, written by zipfile as a hub writes a copy whose
+    records pass ZIP64_LIMIT (here a limit of 16 bytes, so that a few bytes need it)."""
+    buffer = io.BytesIO()
+    with patch.object(zipfile, "ZIP64_LIMIT", 16), zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("fleet.json", "{}" + " " * 64)
+        zf.writestr("RESTORE.md", "# Restore\n" * 8)
+    return buffer.getvalue()
 
 
 def read(*parts):
@@ -219,9 +244,10 @@ class Fixture(OwnerAPI):
               "VALUES(3,'vps','The shop stays up. Fix what breaks.','active',1,1,1,"
               "'manager',?)", (str(uuid.uuid4()),))
 
-    def download(self, db="test-generation"):
-        req = urllib.request.Request(self.base + "/ui/backup?db=" + db,
-                                     headers={"X-Fleet-Client": "founderizer-swift/1/test"})
+    def download(self, db="test-generation", zip64=False):
+        """GET /ui/backup, with X-Fleet-Zip64: 1 when `zip64` (a client that reads Zip64, F14 piece 8)."""
+        req = urllib.request.Request(self.base + "/ui/backup?db=" + db, headers={
+            "X-Fleet-Client": "founderizer-swift/1/test", **({"X-Fleet-Zip64": "1"} if zip64 else {})})
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             with opener.open(req, timeout=10) as r:
@@ -257,13 +283,14 @@ class Fixture(OwnerAPI):
             hub.DB.execute("INSERT INTO ballast VALUES(?)", (os.urandom(64 * 1024),))
         hub.DB.commit()
 
-    def download_in_pieces(self):
-        """GET /ui/backup as the Mac app takes it: into a file, in pieces, with its SHA-256 read as it comes.
-        (status, headers, bytes, SHA-256, the file)."""
-        req = urllib.request.Request(self.base + "/ui/backup?db=test-generation",
-                                     headers={"X-Fleet-Client": "founderizer-swift/1/test"})
+    def download_in_pieces(self, zip64=False):
+        """GET /ui/backup as the Mac app takes it: into a file, in pieces, with its SHA-256 read as it comes, and with
+        X-Fleet-Zip64: 1 when `zip64`. (status, headers, bytes, SHA-256, the file). The hub sends nothing until the
+        copy is packed, 2 GiB of it in one test: the wait is the app's own, 600 s."""
+        req = urllib.request.Request(self.base + "/ui/backup?db=test-generation", headers={
+            "X-Fleet-Client": "founderizer-swift/1/test", **({"X-Fleet-Zip64": "1"} if zip64 else {})})
         path, digest, size = os.path.join(self.tmp.name, "taken.zip"), hashlib.sha256(), 0
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=60) as r, \
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=600) as r, \
                 open(path, "wb") as f:
             for piece in iter(lambda: r.read(1 << 20), b""):
                 digest.update(piece)
@@ -401,13 +428,15 @@ class Copy(Fixture):
         self.assertIn("team.json", config)
 
     def test_each_copy_that_the_hub_serves_is_one_that_a_restore_takes(self):
-        """A restore unpacks at most RESTORE_UNPACK of a copy's files, takes at most BACKUP_ENTRIES_MAX entries and
-        BACKUP_DIRECTORY_MAX of central directory, and reads at most BACKUP_MANIFEST_MAX of its fleet.json. Records of
-        a raw image with secure_delete and no VACUUM pack 8:1 to 30:1, so a fleet could state more in a small copy, and
-        the owner would learn it only at the restore, when the old machine is gone. So the backup refuses such a copy
-        at once (413), with the limits of the restore, which refuses it too. And records of more than COPY_FORMAT_MAX
-        bytes would need Zip64, which the Mac app does not read: refused with its code before anything is written,
-        and no other size refuses a copy."""
+        """A restore takes at most BACKUP_ENTRIES_MAX entries and BACKUP_DIRECTORY_MAX of central directory, and reads
+        at most BACKUP_MANIFEST_MAX of its fleet.json. A fleet could state more in a small copy, and the owner would
+        learn it only at the restore, when the old machine is gone. So the backup refuses such a copy at once (413),
+        with the limits of the restore, which refuses it too. For a client without X-Fleet-Zip64 (the Mac app of an
+        older release), the copy is the one of before: its restore unpacks at most RESTORE_UNPACK of a copy's files,
+        and records of more than COPY_FORMAT_MAX bytes would need Zip64, which it does not read: refused with its code
+        before anything is written. A client with the header gets neither refusal: the room on the disk of its restore
+        bounds the files (F14 piece 8; Restore's test of the room on its disk). The bugs that it catches: a copy over
+        2 GiB sent to the old app, which refuses it each hour; a new client refused for its size."""
         self.work()
         code, _headers, data = self.download()
         self.assertEqual(code, 200)
@@ -432,10 +461,45 @@ class Copy(Fixture):
                 if limit == "COPY_FORMAT_MAX":
                     self.assertEqual(json.loads(body)["code"], "copy_over_format")
                     self.assertEqual(self.copy_files(), [])
-                else:
+                elif limit != "RESTORE_UNPACK":     # the hub's own restore: the room on its disk bounds the files
                     with self.assertRaises(hub.Refusal):
                         self.bundle(data)
+                code, _headers, body = self.download(zip64=True)
+                if limit in ("COPY_FORMAT_MAX", "RESTORE_UNPACK"):
+                    self.assertEqual(code, 200)
+                    self.bundle(body)
+                else:
+                    self.assertEqual(code, 413)
+                    self.assertRegex(json.loads(body)["error"], words)
         self.assertEqual(self.copy_files(), [])
+
+    def test_records_that_need_zip64_are_refused_to_a_client_without_it(self):
+        """A client without X-Fleet-Zip64 gets no copy with Zip64: records past ZIP64_LIMIT that copy_fits did not
+        refuse (a caller of backup_bundle), and records inside it that deflate makes larger than it, are refused with
+        copy_over_format, as before F14 piece 8, and nothing stays on the disk. The bug that it catches: the old Mac app
+        sent a copy that it refuses as "not a copy of a fleet", each hour (CopyKeeper's retry)."""
+        self.work()
+        code, _headers, data = self.download()
+        self.assertEqual(code, 200)
+        size = zipfile.ZipFile(io.BytesIO(data)).getinfo("fleet.sqlite3").file_size
+        real = zipfile._get_compressor
+
+        def stored_blocks(compress_type, compresslevel=None):
+            if compress_type == zipfile.ZIP_DEFLATED:
+                return zlib.compressobj(0, zlib.DEFLATED, -15)
+            return real(compress_type, compresslevel)
+        with patch.object(zipfile, "ZIP64_LIMIT", size), patch.object(zipfile, "_get_compressor", stored_blocks):
+            code, _headers, body = self.download()
+        self.assertEqual((code, json.loads(body)["code"]), (413, "copy_over_format"))
+        self.assertEqual(self.copy_files(), [])
+        with patch.object(zipfile, "ZIP64_LIMIT", 16 * 1024):
+            with self.assertRaises(hub.Refusal) as refused, hub.LOCK:
+                hub.backup_bundle(tempfile.mkdtemp(dir=self.tmp.name))
+            self.assertEqual((refused.exception.status, refused.exception.extra["code"]),
+                             (413, "copy_over_format"))
+            with hub.LOCK:
+                path, _manifest = hub.backup_bundle(tempfile.mkdtemp(dir=self.tmp.name), zip64=True)
+        self.assertGreater(zipfile.ZipFile(path).getinfo("fleet.sqlite3").file_size, 16 * 1024)
 
     @unittest.skipUnless(os.path.isdir(os.path.join(ROOT, "app")),
                          "the apps' folder app/ is not in this tree (the published repository has none)")
@@ -691,6 +755,80 @@ class Copy(Fixture):
         self.assertEqual(hub.zip_end_record(data), (end, stated))
         self.assertEqual(hub.zip_directory_bytes(data), stated)
         self.assertEqual(hub.zip_file_shape(io.BytesIO(data)), (0, stated))     # refused before zipfile reads it
+
+    def test_a_zip64_end_record_is_read_only_in_the_form_that_the_hub_writes(self):
+        """F14 piece 8: a copy whose records pass ZIP64_LIMIT ends with zipfile's Zip64 end record and its locator, and
+        the hub reads its central directory from that record before zipfile does (zip_file_shape). zipfile of Python
+        3.10 and 3.11 reads the record of 56 bytes right before the locator, and 3.12 and later the one where the
+        locator says, with data of its own between them: so the hub takes only the form in which both are the same
+        record, on one disk, with one count, and a directory that ends where it begins; each other form reads as a
+        directory of 0xFFFFFFFF, which no copy has, and is refused before zipfile reads it. The bugs that it catches: a
+        copy of the hub's own that its restore refuses; a reader that takes a field that it does not bound."""
+        data = zip64_package()
+        record, locator = len(data) - 22 - 20 - 56, len(data) - 22 - 20
+        self.assertEqual((data[record:record + 4], data[locator:locator + 4]), (b"PK\x06\x06", b"PK\x06\x07"))
+        directory = struct.unpack_from("<Q", data, record + 40)[0]
+        self.assertEqual(hub.zip_file_shape(io.BytesIO(data)), (2, directory))
+        self.assertEqual(zipfile.ZipFile(io.BytesIO(data)).namelist(), ["fleet.json", "RESTORE.md"])
+        self.assertEqual(hub.zip_directory_bytes(data), 0xFFFFFFFF)     # an Office file's reader takes no Zip64
+
+        def changed(at, form, value, *more):
+            out = bytearray(data)
+            struct.pack_into(form, out, at, value)
+            if more:
+                struct.pack_into(*more[1:2], out, more[0], *more[2:])
+            return io.BytesIO(bytes(out))
+        for name, broken in (("a locator of two disks", changed(locator + 16, "<I", 2)),
+                             ("a locator on another disk", changed(locator + 4, "<I", 1)),
+                             ("a locator that names another place", changed(locator + 8, "<Q", record - 1)),
+                             # 3.12 reads the record a byte earlier, after a directory that ends there: 3.11 another
+                             ("a locator and a directory a byte earlier", changed(locator + 8, "<Q", record - 1,
+                                                                                  record + 48, "<Q",
+                                                                                  record - directory - 1)),
+                             ("a record with data of its own", changed(record + 4, "<Q", 45)),
+                             ("a record on another disk", changed(record + 16, "<I", 1)),
+                             ("a directory on another disk", changed(record + 20, "<I", 1)),
+                             ("two counts that differ", changed(record + 24, "<Q", 3)),
+                             ("a directory that ends before the record", changed(record + 48, "<Q",
+                                                                                 record - directory - 1)),
+                             ("a record that is not one", changed(record, "<I", 0x06064B51))):
+            with self.subTest(name):
+                self.assertEqual(hub.zip_file_shape(broken)[0], 0)
+                self.assertGreater(hub.zip_file_shape(broken)[1], hub.BACKUP_DIRECTORY_MAX)
+        self.assertEqual(hub.zip_file_shape(io.BytesIO(data[record + 1:])), (0, 0xFFFFFFFF))   # no room for the record
+
+    def test_the_end_record_after_a_zip64_record_states_what_zipfile_writes_there(self):
+        """zipfile writes in the end record after its Zip64 end record each number of the Zip64 record, or 0xFFFF and
+        0xFFFFFFFF where it does not fit, and disks 0. zipfile reads the Zip64 record's numbers and a reader without
+        Zip64 those of the end record, so a copy whose two records differ is read two ways; the hub takes it in no
+        other form (reader A of T-7364). The bug that it catches: such a copy passes zip_file_shape."""
+        data = zip64_package()
+        end = len(data) - 22
+        self.assertEqual(hub.zip_file_shape(io.BytesIO(data))[0], 2)
+        for name, at, form, value in (("a disk of 1", 4, "<H", 1), ("the directory's disk 1", 6, "<H", 1),
+                                      ("a count here of 3", 8, "<H", 3), ("a count of 3", 10, "<H", 3),
+                                      ("a directory a byte larger", 12, "<I",
+                                       struct.unpack_from("<I", data, end + 12)[0] + 1),
+                                      ("a directory a byte later", 16, "<I",
+                                       struct.unpack_from("<I", data, end + 16)[0] + 1)):
+            with self.subTest(name):
+                out = bytearray(data)
+                struct.pack_into(form, out, end + at, value)
+                self.assertEqual(hub.zip_file_shape(io.BytesIO(bytes(out))), (0, 0xFFFFFFFF))
+
+    def test_a_copy_inside_the_zip64_bound_is_the_copy_of_before(self):
+        """F14 piece 8: the hub writes Zip64 only where a size or an offset of the copy passes ZIP64_LIMIT, so a copy
+        inside it keeps the one form that a hub wrote before, the only form that the released Mac app and take_backup
+        read: no extra field, no Zip64 record, version 2.0 in each entry. The bug that it catches: Zip64 written into
+        every copy, which the Mac app of today cannot put back and take_backup refuses."""
+        self.work()
+        code, _headers, data = self.download()
+        self.assertEqual(code, 200)
+        self.assertNotIn(b"PK\x06\x06", data[-200:])
+        self.assertNotIn(b"PK\x06\x07", data[-200:])
+        for info in zipfile.ZipFile(io.BytesIO(data)).infolist():
+            self.assertEqual((info.extra, info.extract_version, info.create_version), (b"", 20, 20), info.filename)
+        self.bundle(data)
 
     def test_no_copy_is_asked_for_inside_a_write(self):
         """SQLite's backup answers "busy" to a source that is in a write, and Python asks it again for ever."""
@@ -2246,6 +2384,145 @@ class Restore(Fixture):
         proc.terminate()
         proc.wait(timeout=20)
 
+    def zip64_records(self, path, end=True):
+        """The records' entry of the copy at `path`, which carries Zip64: the extra field 1 in the central directory,
+        and with `end`, the Zip64 end record and its locator before the end record (a directory after the bound); else
+        none (records past the bound that pack to less than it, and nothing else past it)."""
+        with open(path, "rb") as f:
+            f.seek(-22 - 20 - 56, os.SEEK_END)
+            tail = f.read()
+        self.assertEqual((tail[:4], tail[56:60]) == (b"PK\x06\x06", b"PK\x06\x07"), end)
+        info = zipfile.ZipFile(path).getinfo("fleet.sqlite3")
+        self.assertEqual(struct.unpack_from("<H", info.extra)[0], 1)
+        return info
+
+    def test_records_past_the_zip64_bound_go_into_a_copy_and_come_back(self):
+        """F14 piece 8: records of more than ZIP64_LIMIT go into the copy with the fields of Zip64 (the records' entry,
+        and the offsets and the end record after it), and the hub takes that copy back. ZIP64_LIMIT is 16 KiB here, so
+        records of 2 MiB, which pack to some 50 KiB, pass it, and the directory after them too; the test at the real
+        size is the next one but one. The bugs that it catches: such records refused with copy_over_format, or packed
+        without Zip64 (zipfile's RuntimeError); a copy of the hub's own that its restore refuses (no Zip64 end record
+        read: a directory of 0xFFFFFFFF)."""
+        self.work()
+        fleet = hub.fleet_id()
+        with patch.object(zipfile, "ZIP64_LIMIT", 16 * 1024):
+            status, _headers, _size, _digest, path = self.download_in_pieces(zip64=True)
+        self.assertEqual(status, 200)
+        info = self.zip64_records(path)
+        self.assertGreater(info.compress_size, 16 * 1024)
+        self.new_machine()
+        code, answer = self.send_file(path)
+        self.assertEqual(code, 200, answer)
+        self.assertEqual((answer["fleet_id"], answer["records_bytes"]), (fleet, info.file_size))
+        self.assertEqual(self.copy_files(), [])
+
+    def test_records_that_pack_past_the_bound_are_packed_again_with_zip64(self):
+        """Records inside ZIP64_LIMIT that deflate makes larger than it (bytes that do not pack: deflate adds a few
+        bytes for each block) need Zip64 too, and zipfile knows it only at the entry's end, with its RuntimeError: the
+        hub packs the copy once more with Zip64 for the records, so this copy is made too. Here deflate stores each
+        block (level 0) and ZIP64_LIMIT is the size of the records. The bug that it catches: a copy refused for records
+        that do not pack, at the last bytes below 2 GiB."""
+        self.work()
+        code, _headers, data = self.download()
+        self.assertEqual(code, 200)
+        size = zipfile.ZipFile(io.BytesIO(data)).getinfo("fleet.sqlite3").file_size
+        real = zipfile._get_compressor
+
+        def stored_blocks(compress_type, compresslevel=None):
+            if compress_type == zipfile.ZIP_DEFLATED:
+                return zlib.compressobj(0, zlib.DEFLATED, -15)
+            return real(compress_type, compresslevel)
+        with patch.object(zipfile, "ZIP64_LIMIT", size), patch.object(zipfile, "_get_compressor", stored_blocks):
+            status, _headers, _size, _digest, path = self.download_in_pieces(zip64=True)
+        self.assertEqual(status, 200)
+        info = self.zip64_records(path)
+        self.assertEqual(info.file_size, size)
+        self.assertGreater(info.compress_size, size)
+        with open(path, "rb") as f:
+            self.assertEqual(self.bundle(f.read())["records_bytes"], size)
+        self.assertEqual(self.copy_files(), [])
+
+    def test_a_restore_is_bounded_by_the_room_on_its_disk(self):
+        """F14 piece 8: a restore unpacks the files that a copy states when the disk of the records has room for them
+        and COPY_RESERVE (restore_room), whatever their size: 2 GiB (RESTORE_UNPACK) was the bound of the ZIP that the
+        Mac app read, and no more a bound of the hub. The members that it reads into memory (the owner's files) keep
+        their bound, RESTORE_MEMORY. Records stated as 2,049 MiB on a disk with room for them are read, and found to be
+        not what the manifest says; on a disk without that room, and stated as no read can ask, they are refused with
+        the sizes (507) before a byte is unpacked. The bug that it catches: a restore of records of more than 2 GiB
+        refused for their size."""
+        _fleet, data = self.copy_of_a_fleet()
+        self.new_machine()
+        more = stated_as(data, "fleet.sqlite3", hub.RESTORE_UNPACK + 1)
+        with self.room(1 << 40):
+            code, answer = self.send(more)
+        self.assertEqual((code, answer["error"]), (422, "fleet.sqlite3 in this copy is not the file its own manifest "
+                                                        "describes"))
+        for size in (hub.RESTORE_UNPACK + 1, 2 ** 63 - 1):
+            with self.subTest(size), self.room(hub.RESTORE_UNPACK):
+                code, answer = self.send(stated_as(data, "fleet.sqlite3", size))
+                self.assertEqual((code, answer.get("code")), (507, "restore_no_room"), answer)
+            self.assertFalse(os.path.exists(self.path + hub.RESTORE_SUFFIX + ".part"))
+        self.assertEqual(self.copy_files(), [])
+
+    def test_records_of_more_than_2_gib_go_into_a_copy_and_come_back(self):
+        """F14 piece 8 at the real size: records of 2 GiB and 64 MiB go into a copy with Zip64 and come back, and the
+        fleet that the restore stages is the one that was saved. The records' file of the copy is the hub's records and
+        a sparse tail of zeros that SQLite does not read (the header says the size of the database), so the copy costs
+        the disk nothing but the zip of a few MiB; the restore unpacks the 2 GiB and 64 MiB for real, and the test's
+        folder goes at its end. The bugs that it catches: a copy refused over 2 GiB (copy_over_format, or the 413 of
+        RESTORE_UNPACK), the records packed without Zip64, a restore that refuses them."""
+        self.work()
+        fleet = hub.fleet_id()
+        real, size = hub.records_file, (1 << 31) + (64 << 20)
+
+        def grown(source, folder):
+            path = real(source, folder)
+            os.truncate(path, size)
+            return path
+        with self.room(1 << 40), patch.object(hub, "records_file", grown):
+            status, _headers, taken, _digest, path = self.download_in_pieces(zip64=True)
+        self.assertEqual(status, 200)
+        self.assertLess(taken, 64 << 20)
+        info = self.zip64_records(path, end=False)     # the zip of a few MiB: its directory is far inside the bound
+        self.assertEqual(info.file_size, size)
+        self.new_machine()
+        with self.room(1 << 40):
+            code, answer = self.send_file(path)
+        self.assertEqual(code, 200, answer)
+        self.assertEqual((answer["fleet_id"], answer["records_bytes"]), (fleet, size))
+        staged = self.path + hub.RESTORE_SUFFIX
+        self.assertEqual(os.path.getsize(staged), size)
+        with contextlib.closing(sqlite3.connect(f"file:{staged}?mode=ro", uri=True)) as check:
+            self.assertEqual(check.execute("SELECT v FROM kv WHERE k='fleet_id'").fetchone()[0], fleet)
+        os.remove(staged)
+        os.remove(path)
+        self.assertEqual(self.copy_files(), [])
+
+    def test_no_copy_is_served_whose_files_a_restore_cannot_hold_in_memory(self):
+        """A restore holds the owner's files (config/) and the vault's member in memory, at most RESTORE_MEMORY. A copy
+        over it is refused (413) when it is made, for a client with X-Fleet-Zip64 as for any other, and a copy at the
+        bound itself is served and read back. The records do not count. The bug that it catches: the hub served such a
+        copy to a client of Zip64, and its own restore refused it (422) when the old machine was gone."""
+        _fleet, data = self.copy_of_a_fleet()
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            files = json.loads(zf.read("fleet.json"))["files"]
+        held = sum(f["bytes"] for name, f in files.items() if name.startswith("config/") or name == hub.CENTRAL_MEMBER)
+        self.assertGreater(held, 0)
+        self.assertGreater(files["fleet.sqlite3"]["bytes"], held)
+        for zip64 in (True, False):
+            with self.subTest(zip64=zip64):
+                with patch.object(hub, "RESTORE_MEMORY", held - 1):
+                    with self.assertRaises(urllib.error.HTTPError) as refused:
+                        self.download_in_pieces(zip64=zip64)
+                    self.assertEqual(refused.exception.code, 413)
+                    self.assertIn("a restore holds in memory", json.loads(refused.exception.read())["error"])
+                with patch.object(hub, "RESTORE_MEMORY", held):
+                    status, _headers, _taken, _digest, path = self.download_in_pieces(zip64=zip64)
+                    self.assertEqual(status, 200)
+                    with open(path, "rb") as f:
+                        self.bundle(f.read())
+        self.assertEqual(self.copy_files(), [])
+
     def test_a_restore_unpacks_its_records_with_the_hub_s_lock_free(self):
         """The unpack of a copy's records (up to 2 GiB), its fsync and SQLite's check of them ran under kit_lock, KIT and
         LOCK: each route, the tick and each agent's call waited for them, for minutes on a slow disk. They hold
@@ -2562,12 +2839,6 @@ class Restore(Fixture):
                                             **{name: {"bytes": 7, "sha256": hashlib.sha256(b"theirs\n").hexdigest()}}))
             return change
 
-        def records_stated_as(size):
-            def change(members):
-                files = json.loads(members["fleet.json"])["files"]
-                changed(members, files=dict(files, **{"fleet.sqlite3": dict(files["fleet.sqlite3"], bytes=size)}))
-            return change
-
         def entry_says(name, offset, value):
             """The copy with the bytes at `offset` of the entry `name` in the central directory, which zipfile reads,
             set to `value`: 8 the flags, 16 the CRC-32."""
@@ -2638,9 +2909,13 @@ class Restore(Fixture):
                 ("an entry of Zstandard", zstandard(rebuilt(lambda m: None, zipfile.ZIP_STORED))),
                 # the copy's own manifest gave the bound of each read: 65 KB of copy held 128 MiB (a read of 2^63 bytes
                 # raised OverflowError), and a manifest of 64 MiB of spaces held 141 MiB
-                ("a stated size that no read can ask", rebuilt(records_stated_as(2 ** 63 - 1))),
-                ("records stated as more than a restore unpacks", rebuilt(records_stated_as(hub.RESTORE_UNPACK + 1)),
-                 "this copy states 2,049 MiB of files; a restore unpacks at most 2,048 MiB"),
+                # (a stated size that no read can ask, and records of more than 2 GiB: the room on the disk bounds
+                # them, Restore.test_a_restore_is_bounded_by_the_room_on_its_disk)
+                ("the owner's files stated as more than a restore holds in memory",
+                 rebuilt(lambda m: changed(m, files=dict(json.loads(m["fleet.json"])["files"], **{
+                     config: dict(json.loads(m["fleet.json"])["files"][config], bytes=hub.RESTORE_MEMORY + 1)}))),
+                 "this copy states 2,049 MiB of files that a restore holds in memory, and a restore holds at most "
+                 "2,048 MiB"),
                 ("a manifest after 1 MiB of spaces",
                  rebuilt(lambda m: m.update({"fleet.json": b" " * hub.BACKUP_MANIFEST_MAX + m["fleet.json"]}))),
                 # zipfile's errors, which were no 422: a wrong CRC-32, a broken stream, an encrypted entry (bit 0),

@@ -145,7 +145,7 @@ def setUpModule():
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (Signin, AnotherAccount, NoCredentialKept, HubRestart, HelperSide, NoTokenPath):
+    for cls in (Signin, AnotherAccount, NoCredentialKept, SignInUnit, HubRestart, HelperSide, NoTokenPath):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -242,8 +242,12 @@ class Signin(Machines):
         self.assertEqual((answer["changed"], answer["login"]["state"], answer["login"]["runtime"]),
                          (True, "starting", "claude"))
         event = hub.q1("SELECT * FROM events WHERE agent='solo' AND kind='login' ORDER BY id DESC")
-        self.assertEqual(json.loads(event["extra"]),
-                         {"login": answer["login"]["id"], "runtime": "claude", "replace": False, "another": False})
+        extra = json.loads(event["extra"])
+        self.assertIsInstance(extra.pop("sent_at"), int)
+        # solo's reading names no uid, so its unit is its own (agent:solo), and no account is known before it
+        self.assertEqual(extra, {"login": answer["login"]["id"], "runtime": "claude", "replace": False,
+                                 "another": False, "expect": {"email": None},
+                                 "unit": {"server": "box", "provider": "claude", "uid": None, "os_user": None}})
 
     def test_a_second_start_gives_back_the_open_one(self):
         first = self.start()[1]["login"]["id"]
@@ -398,8 +402,12 @@ class Signin(Machines):
         says("solo", 501, codex=True)                               # the machine's own status ends it
         hub.end_signed_in_waits("solo")
         self.assertEqual((self.row(lid)["state"], asked()), ("done", ["ivy"]))
-        # the helper's own report ends it, where no status came first: a sign-in from ivy's row asks solo
+        # the helper's own report ends it, where no status came first: a sign-in from ivy's row asks solo. That sign-in
+        # was ivy's too (one OS user, T-13014), so a later reading that says signed out comes first
         hub.q("DELETE FROM events WHERE kind='status_now'")
+        hub.q("UPDATE signin_jobs SET updated=updated-60 WHERE id=?", (lid,))
+        says("solo", 501)
+        says("ivy", 501)
         code, answer = self.start(agent="ivy", runtime="codex")
         self.assertEqual(code, 200, answer)
         machine("ivy", answer["login"]["id"], state="done", detail="Codex is signed in on this machine.")
@@ -483,7 +491,8 @@ class Signin(Machines):
         lid = self.open_one(runtime="codex", url=CODEX_URL, wants=False)
         self.assertEqual(self.row(lid)["state"], "needs_owner")
         code, answer = self.start()                 # the codex one is still open
-        self.assertEqual(answer["login"]["runtime"], "codex")
+        self.assertEqual(code, 409, answer)         # so its page never gets the Codex link
+        self.assertIn("open Codex sign-in", answer["error"])
         self.assertEqual(self.machine_report(lid, state="needs_owner", url=CLAUDE_URL, wants_code=True)[0], 400)
 
     def test_done_and_failed_end_it(self):
@@ -685,8 +694,11 @@ class AnotherAccount(Machines):
         self.assertEqual(code, 200, answer)
         self.assertEqual(answer["login"]["state"], "signing_out")
         event = hub.q1("SELECT * FROM events WHERE agent='solo' AND kind='login' ORDER BY id DESC")
-        self.assertEqual(json.loads(event["extra"]),
-                         {"login": answer["login"]["id"], "runtime": "claude", "replace": True, "another": True})
+        sent = json.loads(event["extra"])
+        self.assertEqual(sent,
+                         dict({"login": answer["login"]["id"], "runtime": "claude", "replace": True, "another": True},
+                              unit={"server": "box", "provider": "claude", "uid": None, "os_user": None},
+                              sent_at=sent["sent_at"], expect={"email": None}))
         self.assertEqual(self.count("signin_jobs"), 1, "one job, not a sign-out job and a sign-in job")
 
     def test_asking_for_another_account_when_it_is_already_signed_out_is_an_ordinary_sign_in(self):
@@ -936,6 +948,285 @@ class NoCredentialKept(Machines):
         seen = self.view()
         self.assertEqual((seen["url"], seen["wants_code"]), (None, False))
         self.assertIsNone(self.machine_asks(lid)[1]["code"])
+
+
+class SignInUnit(Machines):
+    """**One sign-in for each server account** (T-13014): the agents of one OS user on one server keep one sign-in of
+    each provider, so the hub keys a sign-in on (server, provider, OS user) and not on the agent whose row the owner
+    pressed. Two agents of a Mac share its desktop account and so one sign-in; two agents of a Linux server each have
+    an OS user of their own and never share one. An agent whose uid no reading gives yet keeps a unit of its own:
+    nothing is shared on a guess."""
+
+    def setUp(self):
+        super().setUp()
+        hub.TEAM["agents"].update(
+            vera={"role": "worker", "runtime": "claude", "machine": "box", "can": ["shell"]},
+            milo={"role": "worker", "runtime": "claude", "machine": "box", "can": ["shell"]})
+
+    def says(self, agent, uid, claude=False, user=None):
+        """That agent's helper reports, as the OS user `uid`."""
+        hub.q("INSERT OR REPLACE INTO agents(name,last_seen) VALUES(?,?)", (agent, hub.now()))
+        data = {"runtimes": {"claude": {"version": "2.1.287", "signed_in": claude},
+                             "codex": {"version": "0.160.0", "signed_in": None}},
+                "access": {"user": user or ("desk" if uid == 501 else f"fleet-{agent}"), "uid": uid},
+                "features": ["status_now", "signin_relink"]}
+        hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES(?,?,?)",
+              (agent, json.dumps(data), hub.now()))
+
+    def machine(self, agent, lid, **fields):        # that agent's own helper, past the key of its machine
+        with hub.LOCK:
+            return hub.login_report(agent, lid, hub.login_input(fields))
+
+    def cancel(self, agent="solo", **changes):
+        return self.request(f"/ui/machines/{agent}/signin/cancel", self.command(**changes))
+
+    def logins_sent(self):
+        return [json.loads(r["extra"]) for r in hub.q("SELECT extra FROM events WHERE kind='login' ORDER BY id")]
+
+    def test_two_agents_of_one_mac_user_share_one_sign_in(self):
+        self.says("vera", 501)
+        self.says("milo", 501)
+        self.assertEqual(hub.sign_in_unit("vera", "claude"), ("box", "claude", 501))
+        self.assertEqual(hub.unit_agents(("box", "claude", 501)), ["milo", "vera"])
+        code, first = self.start("vera")
+        self.assertEqual((code, first["changed"]), (200, True), first)
+        lid = first["login"]["id"]
+        code, joined = self.start("milo")           # a second start joins the running job of that unit
+        self.assertEqual((code, joined["changed"], joined["login"]["id"]), (200, False, lid), joined)
+        self.assertEqual(self.count("signin_jobs"), 1)
+        sent, = self.logins_sent()                  # one unit, one job, one helper event
+        self.assertEqual(sent["unit"], {"server": "box", "provider": "claude", "uid": 501, "os_user": "desk"})
+        self.assertIsInstance(sent["sent_at"], int)
+        self.assertEqual((self.row(lid)["server"], self.row(lid)["uid"]), ("box", 501))
+        # both rows show it, and it names both agents
+        self.machine("vera", lid, state="needs_owner", url=CLAUDE_URL, wants_code=True)
+        for agent in ("vera", "milo"):
+            seen = self.view(agent)
+            self.assertEqual((seen["id"], seen["agents"], seen["url"]), (lid, ["milo", "vera"], CLAUDE_URL))
+        # the code from the other agent's row reaches the one job
+        code, said = self.send_code("milo")
+        self.assertEqual((code, self.row(lid)["state"]), (200, "signing_in"), said)
+        # its end is the sign-in of both: finished_sign_in by unit, read alone and read for every agent at once
+        self.machine("vera", lid, state="done")
+        done = self.row(lid)["updated"]
+        self.assertEqual([hub.finished_sign_in(n, "claude") for n in ("vera", "milo")], [done, done])
+        reads = hub.agent_reads()
+        self.assertEqual([hub.finished_sign_in(n, "claude", reads=reads) for n in ("vera", "milo")], [done, done])
+
+    def test_two_linux_agents_with_their_own_os_users_never_share(self):
+        self.says("vera", 1001)
+        self.says("milo", 1002)
+        self.assertNotEqual(hub.sign_in_unit("vera", "claude"), hub.sign_in_unit("milo", "claude"))
+        self.assertEqual(hub.unit_agents(hub.sign_in_unit("milo", "claude")), ["milo"])
+        code, first = self.start("vera")
+        self.assertEqual(code, 200, first)
+        code, second = self.start("milo")
+        self.assertEqual((code, second["changed"]), (200, True), second)
+        self.assertNotEqual(first["login"]["id"], second["login"]["id"])
+        self.assertEqual(self.count("signin_jobs"), 2)
+        self.assertEqual(self.view("milo")["agents"], ["milo"])
+        self.machine("vera", first["login"]["id"], state="done")
+        self.assertIsNone(hub.finished_sign_in("milo", "claude"))
+        self.assertIsNone(hub.finished_sign_in("milo", "claude", reads=hub.agent_reads()))
+
+    def test_an_agent_with_no_uid_reading_keeps_a_unit_of_its_own(self):
+        self.reports("vera")                        # a reading with no access part
+        self.says("milo", 501)
+        self.assertEqual(hub.sign_in_unit("vera", "claude"), ("box", "claude", "agent:vera"))
+        self.assertEqual(hub.unit_agents(("box", "claude", "agent:vera")), ["vera"])
+        self.assertNotEqual(self.start("vera")[1]["login"]["id"], self.start("milo")[1]["login"]["id"])
+
+    def test_the_owner_cancels_a_sign_in_and_the_machine_stops_at_its_next_look(self):
+        self.says("vera", 501)
+        self.says("milo", 501)
+        lid = self.start("vera")[1]["login"]["id"]
+        code, answer = self.cancel("milo")          # from the other agent's row: the one job of that unit
+        self.assertEqual((code, answer["changed"], answer["login"]["state"]), (200, True, "canceled"), answer)
+        self.assertEqual(self.row(lid)["state"], "canceled")
+        with hub.LOCK:                              # vera's helper at its next look stops
+            self.assertEqual(hub.login_for_machine("vera", lid), {"stop": True, "why": "canceled"})
+        code, again = self.cancel("milo")           # a second cancel changes nothing, and says so
+        self.assertEqual((code, again["changed"]), (200, False), again)
+        self.assertIn("no sign-in running", again["detail"])
+        # a cancel of a sign-in that finished changes nothing either
+        lid = self.start("vera")[1]["login"]["id"]
+        self.machine("vera", lid, state="done")
+        code, late = self.cancel("vera")
+        self.assertEqual((code, late["changed"], self.row(lid)["state"]), (200, False, "done"), late)
+        # the manager cannot cancel, join or send a code: the owner's sign-ins are the owner's class
+        for path in ("/ui/machines/{}/signin", "/ui/machines/{}/signin/code", "/ui/machines/{}/signin/cancel"):
+            self.assertIn(path, hub.MANAGER_OPS["owner"])
+
+    def test_the_expected_account_is_recorded_and_the_verified_one_comes_back(self):
+        self.says("vera", 501)
+        hub.q("INSERT OR REPLACE INTO agent_usage(name,data) VALUES(?,?)", ("vera", json.dumps({"tokens": None, "limits": {
+            "collected_at": hub.now(), "source": "Claude Code /usage cache", "plan": None, "account_key": None,
+            "windows": [], "error": None, "account_email": "vera@example.com"}})))
+        lid = self.start("vera")[1]["login"]["id"]
+        self.assertEqual(self.logins_sent()[-1]["expect"], {"email": "vera@example.com"})
+        self.assertEqual(self.view("vera")["account"],
+                         {"email": None, "expected": "vera@example.com", "verified": False})
+        self.machine("vera", lid, state="done", account={"email": "vera@example.com", "verified": True})
+        self.assertEqual(self.view("vera")["account"],
+                         {"email": "vera@example.com", "expected": "vera@example.com", "verified": True})
+        # the CLI named no account: "account unknown", and never a token read in its place
+        hub.q("UPDATE signin_jobs SET updated=updated-600 WHERE id=?", (lid,))     # a later reading: signed out
+        self.says("vera", 501)
+        lid = self.start("vera")[1]["login"]["id"]
+        self.machine("vera", lid, state="done", account={"email": None, "verified": False})
+        self.assertEqual(self.view("vera")["account"]["email"], None)
+        for bad in ({"email": 5, "verified": True}, {"email": "a@example.com"}, {"email": None, "verified": "yes"},
+                    {"email": "x" * 400 + "@example.com", "verified": True}):
+            with self.subTest(account=bad), self.assertRaises(ValueError):
+                hub.login_input({"state": "done", "account": bad})
+        with self.assertRaises(ValueError):
+            hub.login_input({"state": "failed", "account": {"email": None, "verified": False}})
+
+    def test_a_start_of_the_other_provider_never_joins_the_open_sign_in(self):
+        self.says("vera", 501)
+        self.says("milo", 501)
+        lid = self.start("vera", runtime="codex")[1]["login"]["id"]
+        for agent in ("milo", "vera"):              # from another row of that account, and from its own
+            code, said = self.start(agent, runtime="claude")
+            self.assertEqual(code, 409, said)
+            self.assertIn("Vera has an open Codex sign-in", said["error"])
+        self.assertEqual(self.start("milo", runtime="codex")[1]["login"]["id"], lid)    # the same provider joins
+        self.assertEqual(self.count("signin_jobs"), 1)
+
+    def test_a_sign_in_of_an_earlier_os_user_never_counts(self):
+        def done():
+            return [hub.finished_sign_in("vera", "claude", reads=r) for r in (None, hub.agent_reads())]
+        self.says("vera", 501)
+        old = self.start("vera")[1]["login"]["id"]
+        self.says("vera", 502)                      # its helper now runs as another OS user
+        self.assertIsNone(hub.open_login("vera"))
+        self.assertIsNone(hub.last_login("vera"))
+        new = self.start("vera")[1]
+        self.assertEqual((new["changed"], new["login"]["id"] != old), (True, True), new)
+        hub.q("UPDATE signin_jobs SET state='failed' WHERE id=?", (new["login"]["id"],))
+        self.machine("vera", old, state="done", account={"email": "old@example.com", "verified": True})
+        self.assertEqual(done(), [None, None])
+        self.assertIsNone(hub.expected_account("vera", "claude"))
+        # a row of before units names no account of a server: it stays its agent's own
+        hub.q("UPDATE signin_jobs SET unit=NULL, uid=NULL, server=NULL WHERE id=?", (old,))
+        self.assertEqual(done(), [self.row(old)["updated"]] * 2)
+        self.assertEqual(hub.expected_account("vera", "claude"), "old@example.com")
+
+    def test_a_sign_in_from_before_the_first_uid_reading_stays_the_agents_own(self):
+        """A new agent's sign-in can start before its helper has said its OS user. The reading that names it comes while
+        the owner is at the provider's page, and the code must still find that sign-in."""
+        self.reports("vera")                        # a reading with no access part
+        lid = self.start("vera")[1]["login"]["id"]
+        self.machine("vera", lid, state="needs_owner", url=CLAUDE_URL, wants_code=True)
+        self.says("vera", 501)
+        self.says("milo", 501)
+        self.assertIsNone(hub.open_login("milo"))   # nothing is shared on a guess
+        code, said = self.send_code("vera")
+        self.assertEqual((code, self.row(lid)["state"]), (200, "signing_in"), said)
+        self.machine("vera", lid, state="done")
+        done = self.row(lid)["updated"]
+        self.assertEqual([hub.finished_sign_in("vera", "claude", reads=r) for r in (None, hub.agent_reads())],
+                         [done, done])
+
+    def test_the_expected_account_is_the_newest_that_the_server_account_named(self):
+        def reading(agent, email, at):
+            hub.q("INSERT OR REPLACE INTO agent_usage(name,data) VALUES(?,?)", (agent, json.dumps({
+                "tokens": None, "limits": {"collected_at": at, "source": "Claude Code /usage cache", "plan": None,
+                                           "account_key": None, "windows": [], "error": None,
+                                           "account_email": email}})))
+        self.says("vera", 501)
+        self.says("milo", 501)
+        t0 = hub.now()
+        reading("vera", "stale@example.com", t0 - 900)
+        reading("milo", "peer@example.com", t0 - 600)       # a newer reading of the agent beside it
+        self.assertEqual([hub.expected_account(n, "claude") for n in ("vera", "milo")], ["peer@example.com"] * 2)
+        lid = self.start("milo")[1]["login"]["id"]
+        self.machine("milo", lid, state="done", account={"email": "new@example.com", "verified": True})
+        self.assertEqual(hub.expected_account("vera", "claude"), "new@example.com")     # a newer sign-in than both
+        reading("vera", "newest@example.com", hub.now() + 60)
+        self.assertEqual(hub.expected_account("milo", "claude"), "newest@example.com")
+
+    def test_a_late_done_report_still_names_the_account(self):
+        """The machine's status can end the sign-in before its helper's own report comes (end_signed_in_waits), and
+        only that report names the account."""
+        self.says("vera", 501)
+        lid = self.start("vera")[1]["login"]["id"]
+        self.machine("vera", lid, state="needs_owner", url=CLAUDE_URL, wants_code=True)
+        hub.q("UPDATE signin_jobs SET updated=updated-60 WHERE id=?", (lid,))
+        self.says("vera", 501, claude=True)
+        hub.end_signed_in_waits("vera")
+        ended = self.row(lid)
+        self.assertEqual((ended["state"], ended["account_email"]), ("done", None))
+        account = {"email": "vera@example.com", "verified": True}
+        # another OS user's report names another account
+        self.machine("vera", lid, state="done", account=account, unit={"provider": "claude", "uid": 777})
+        self.assertIsNone(self.row(lid)["account_email"])
+        said = self.machine("vera", lid, state="done", account=account, unit={"provider": "claude", "uid": 501})
+        self.assertEqual(said, {"ok": True, "state": "done"})
+        self.assertEqual((self.row(lid)["account_email"], self.row(lid)["account_verified"], self.row(lid)["updated"]),
+                         ("vera@example.com", 1, ended["updated"]))
+        self.machine("vera", lid, state="done", account={"email": None, "verified": False})     # and it stays
+        self.assertEqual(self.row(lid)["account_email"], "vera@example.com")
+
+    def test_a_report_from_another_os_user_fails_the_job(self):
+        self.says("vera", 501)
+        lid = self.start("vera")[1]["login"]["id"]
+        said = self.machine("vera", lid, state="needs_owner", url=CLAUDE_URL, wants_code=True,
+                            unit={"provider": "claude", "os_user": "other", "uid": 777})
+        self.assertEqual((said["state"], self.row(lid)["state"]), ("failed", "failed"))
+        self.assertIsNone(hub.LIVE_LOGINS.get(lid))
+        lid = self.start("vera")[1]["login"]["id"]      # the same unit goes on as usual
+        said = self.machine("vera", lid, state="needs_owner", url=CLAUDE_URL, wants_code=True,
+                            unit={"provider": "claude", "os_user": "desk", "uid": 501},
+                            timings={"queued": 12, "lock": 3, "probe": 400})
+        self.assertEqual(said["state"], "needs_owner")
+        for bad in ({f"k{i}": 1 for i in range(13)}, {"queued": -1}, {"queued": 3600001}, {"queued": 1.5},
+                    {"queued": True}, {"other": 4}):
+            with self.subTest(timings=bad), self.assertRaises(ValueError):
+                hub.login_input({"state": "starting", "timings": bad})
+
+    def test_a_sign_out_reports_its_start_and_a_lost_one_ends_as_account_unknown(self):
+        self.says("vera", 501, claude=True)
+        lid = self.start("vera", replace=True)[1]["login"]["id"]
+        self.assertEqual(self.row(lid)["state"], "signing_out")
+        said = self.machine("vera", lid, state="signing_out", signout_started=int(time.time() * 1000))
+        self.assertEqual((said["state"], self.row(lid)["state"]), ("signing_out", "signing_out"))
+        # a sign-out that never reported again: the hub cannot know which account is signed in
+        hub.q("UPDATE signin_jobs SET updated=? WHERE id=?", (hub.now() - hub.LOGIN_SIGNOUT_LIFE - 1, lid))
+        hub.expire_logins()
+        self.assertEqual(self.row(lid)["state"], "failed")
+        self.assertIn("not known which account", self.row(lid)["detail"])
+        # signing_out only while the job signs out, and a failed report may say whether it is signed in
+        lid = self.start("vera", replace=True)[1]["login"]["id"]
+        self.machine("vera", lid, state="starting")
+        with self.assertRaises(hub.Refusal):
+            self.machine("vera", lid, state="signing_out", signout_started=int(time.time() * 1000))
+        self.assertEqual(self.machine("vera", lid, state="failed", signed_in=False)["state"], "failed")
+        for bad in ({"state": "failed", "signed_in": "no"}, {"state": "done", "signed_in": True},
+                    {"state": "signing_out"}, {"state": "starting", "signout_started": 5}):
+            with self.subTest(report=bad), self.assertRaises(ValueError):
+                hub.login_input(bad)
+
+    def test_the_owners_code_follows_the_machines_strict_rule(self):
+        lid = self.start()[1]["login"]["id"]
+        self.machine("solo", lid, state="needs_owner", url=CLAUDE_URL, wants_code=True)
+        for bad in ("AbCd1234EfGh", "https://claude.ai/x#y", "claude.ai/x#y", "ab cd#ef", "ab#cd#ef", "#abc", "abc#",
+                    CODE + "\n", CODE + "\r\n", " " + CODE,      # nothing is trimmed: the apps do that
+                    "ab​c#de"):
+            with self.subTest(code=bad):
+                code, said = self.send_code(code=bad)
+                self.assertEqual(code, 400, said)
+                self.assertNotIn(bad, json.dumps(said))
+        self.assertFalse(hub.sign_in_code_ok("codex", "abc#def"))      # Codex takes no code back
+        good = "A" * 60 + "-_." + "#" + "b" * 43
+        self.assertTrue(hub.sign_in_code_ok("claude", good))
+        self.assertTrue(hub.sign_in_code_ok("claude", "_abc#def"))     # base64url: a part can start with - or _
+        if hasattr(fleet, "sign_in_code_ok"):          # the machine's own rule (T-13012): the same answers
+            for text in (good, "_abc#def", good + "\n", "AbCd1234EfGh", "https://claude.ai/x#y", "ab cd#ef",
+                         "ab#cd#ef", "abc#"):
+                self.assertEqual(hub.sign_in_code_ok("claude", text), fleet.sign_in_code_ok("claude", text), text)
+        code, said = self.send_code(code=good)
+        self.assertEqual(code, 200, said)
 
 
 class HubRestart(Machines):

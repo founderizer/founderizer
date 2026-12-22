@@ -1014,8 +1014,9 @@ class HubParityAndAST(unittest.TestCase):
             if path not in ("/health", f"/ui/blobs/{'a' * 64}"):
                 self.assertTrue(hub.device_may(path, method), (method, path))
 
-        # Hub /ui/* headers that the hub reads directly must stay in KEPT.
-        for hdr in (hub.DRAWS_HEADER, hub.PRESENCE_HEADER, hub.TOKEN_FROM_CARD, "User-Agent"):
+        # Hub /ui/* headers that the hub reads directly must stay in KEPT. COPY_ZIP64: without it a cloud fleet's copy
+        # of records over 2 GiB is refused (copy_over_format) to a client that reads Zip64.
+        for hdr in (hub.DRAWS_HEADER, hub.PRESENCE_HEADER, hub.TOKEN_FROM_CARD, hub.COPY_ZIP64, "User-Agent"):
             self.assertEqual(cloud_gate.KEPT.get(hdr.lower()), hdr, hdr)
 
         # Body limits pin hub.py's exact constants (POST /ui/restore intentionally stays at BODY_MAX so the

@@ -699,9 +699,10 @@ class Reads(StateCase):
         # the 5 whose helper names it; the two kinds of sign-in of those 7; the key of the 4 whose helper starts its
         # chat; the chat of the 2 with a key whose chat window runs; the newest press of Stop of each, for its turn end
         # (turn_ended_after), and again for the one with a read message that waits. And (owner API 1.330) the open
-        # limits once more for each task's own `limit`, and the usage twice for the accounts of the desktop task.
+        # limits once more for each task's own `limit`, and the usage twice for the accounts of the desktop task. And
+        # (T-13014) the machine reading again for the server account of the 7 sign-ins (finished_sign_in's unit).
         self.assertEqual(count(before), {"agent_usage": 8 + 2, "agent_limits": 8 + 2 + 1 + 1 + 5,
-                                         "machine_status": 7 + 6 + 7,
+                                         "machine_status": 7 + 6 + 7 + 7,
                                          "server_jobs": 7, "signin_jobs": 7, "agent_keys": 4,
                                          "session_credentials": 2, "kv WHERE k%turn_ended": 8, "chat_stops": 8 + 1})
 

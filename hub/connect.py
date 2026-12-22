@@ -3127,7 +3127,8 @@ MANAGER_OPS = {
         "/ui/settings runtime_facts",
         # servers: money, the owner's sign-ins, keys
         "/ui/servers/join", "/ui/servers/{}/remove", "/ui/servers/grant", "/ui/servers/shape", "/ui/team/access",
-        "/ui/machines/{}/signin", "/ui/machines/{}/signin/code", "/ui/team/accounts", "/ui/team/agents/{}/key",
+        "/ui/machines/{}/signin", "/ui/machines/{}/signin/code", "/ui/machines/{}/signin/cancel", "/ui/team/accounts",
+        "/ui/team/agents/{}/key",
         "/ui/servers/{}/key-swap", "/ui/servers/{}/key-swap-reading",
         # access: a grant outside the pool (in the pool the manager has grant_access), logins, tool sources, secrets
         "/ui/team/repos", "/ui/team/tools", "/ui/team/google", "/ui/secrets/grant", "/ui/resources", "/ui/team/logins",

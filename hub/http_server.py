@@ -2298,6 +2298,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_machine_signin(parts[2])
         if len(parts) == 5 and parts[:2] == ["ui", "machines"] and parts[3:] == ["signin", "code"]:
             return self.ui_machine_signin_code(parts[2])
+        if len(parts) == 5 and parts[:2] == ["ui", "machines"] and parts[3:] == ["signin", "cancel"]:
+            return self.ui_machine_signin_cancel(parts[2])
         if len(parts) == 4 and parts[:2] == ["ui", "machines"] and parts[3] == "update":
             return self.ui_machine_update(parts[2])
         if len(parts) == 4 and parts[:2] == ["ui", "machines"] and parts[3] == "check":

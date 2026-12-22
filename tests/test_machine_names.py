@@ -68,6 +68,9 @@ class Follow(Names):
     def test_a_server_renamed_in_tailscale_is_renamed_in_fleet_everywhere(self):
         hub.q("INSERT INTO deposits(login,machine,agent,recipient,sha256,request_id,created,finished) "
               "VALUES('bws://x','mini','scout','age1x','0',?,?,?)", ("r1", hub.now(), hub.now()))
+        for server in ("mini", "minix"):
+            hub.q("INSERT INTO signin_jobs(agent,runtime,state,created,updated,server,uid,unit) "
+                  "VALUES('scout','claude','done',?,?,?,501,?)", (hub.now(), hub.now(), server, server + "|claude|501"))
         team = self.origin_team()
         team["vault_stores"] = {"mini": "age1" + "q" * 58}
         (self.kit / "team.json").write_text(json.dumps(team, indent=2) + "\n")
@@ -93,6 +96,10 @@ class Follow(Names):
         self.assertIsNotNone(hub.q1("SELECT 1 FROM server_status WHERE server='danas-mini'"))
         self.assertEqual(hub.q1("SELECT machine FROM deposits")["machine"], "danas-mini")
         self.assertIsNone(hub.kv_get("machine_rename"))
+        # its sign-ins keep their server account (T-13014): the server and the server part of the unit move, and a unit
+        # of another server whose name starts the same does not
+        self.assertEqual([tuple(r) for r in hub.q("SELECT server, unit FROM signin_jobs ORDER BY id")],
+                         [("danas-mini", "danas-mini|claude|501"), ("minix", "minix|claude|501")])
         self.assertIn("[hub] The server mini is now called danas-mini, its name in Tailscale. Use danas-mini from now "
                       "on.", self.said())
         view, servers = self.servers()

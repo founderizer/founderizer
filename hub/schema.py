@@ -626,7 +626,10 @@ def migrate(schema_stepped=False):
         "server_jobs": {"was": "TEXT",              # owner feature agent_rename: the name a rename job moves from
                         "timed_out": "INTEGER",     # its sign-in step failed only because the owner's step did not
                         "user": "TEXT"},            # agent_remove: the OS user that a remove job takes away
-        "signin_jobs": {"timed_out": "INTEGER"},    # come in time, and so did that sign-in (UI-API.md, `timed_out`)
+        "signin_jobs": {"timed_out": "INTEGER",    # come in time, and so did that sign-in (UI-API.md, `timed_out`)
+                        # the server account that the sign-in is of, and the account it named (T-13014; db.py)
+                        "server": "TEXT", "uid": "INTEGER", "unit": "TEXT", "expected": "TEXT",
+                        "account_email": "TEXT", "account_verified": "INTEGER"},
         # the first agent of a Mac (mac_setups), and whether its sitting has ChatGPT: null is an app from before the choice
         "join_codes": {"agent": "TEXT", "runtime": "TEXT", "chatgpt": "INTEGER",
                        "cloud": "INTEGER"},     # 1: a cloud code for one name and one private address (C-M3)

@@ -583,6 +583,29 @@ class SignedOut(test_agent_auth.Routes):
         with hub.LOCK:
             hub.need_look_sweep(hub.now())
 
+    def test_a_card_of_a_sign_in_names_every_agent_that_it_signs_in(self):
+        """One sign-in of one server account signs in each agent of that OS user (T-13014), so its one card names each
+        of them: "Sign Vera and Milo in", and not only the agent that the manager named. Agents with OS users of their
+        own keep a sign-in each, and the card names one."""
+        def reads(agent, uid):
+            self.status(agent, features=["agent_key", "status_now"], access={"user": "desk", "uid": uid},
+                        runtimes={"claude": {"signed_in": False}, "codex": {"signed_in": True}})
+            hub.know(agent)
+            hub.q("INSERT OR REPLACE INTO agents(name,last_seen) VALUES(?,?)", (agent, hub.now()))
+
+        alpha, boss = hub.shown_role("alpha"), hub.shown_role("boss")
+        reads("alpha", 501)
+        reads("boss", 1002)
+        nid = self.sign_in_card()
+        self.assertEqual(hub.q1("SELECT title FROM needs WHERE id=?", (nid,))["title"], f"Sign {alpha} in to Claude Code")
+        hub.q("DELETE FROM needs")
+        reads("boss", 501)
+        nid = self.sign_in_card()
+        self.assertEqual(hub.q1("SELECT title FROM needs WHERE id=?", (nid,))["title"],
+                         f"Sign {alpha} and {boss} in to Claude Code")
+        self.assertIn(f"Press Sign in beside Claude Code for {alpha} and {boss},",
+                      hub.q1("SELECT todo FROM needs WHERE id=?", (nid,))["todo"])
+
     def test_a_card_for_its_sign_in_has_the_hubs_step_and_closes_at_the_sign_in(self):
         """The owner, 19 November 2026, of four cards in one hour whose steps the manager wrote from memory: "what agent
         should I open?", "No sign in button appears", "There is no machines page, do you mean Servers?". With sign_in

@@ -1686,7 +1686,7 @@ class ReadOutput(Outputs):
                                              f"it can send it again.")
         self.assertIn("- notes.bin (1 KB, not in the copy that this hub was restored from)",
                       self.words(self.read("manager", task=self.ref)))
-        kept, left = hub.backup_outputs()
+        kept, left = hub.backup_outputs({}, {}, None)
         self.assertEqual((sorted(path for path, _, _ in kept), left),
                          (sorted(set(self.stored_paths()) - {self.out + "notes.bin"}), 1))
         target = Path(tempfile.mkdtemp(dir=self.root)) / "files"
@@ -1698,6 +1698,21 @@ class ReadOutput(Outputs):
         self.commit(self.task, {"notes.bin": b"\x00\x01\x02", "report.md": self.REPORT})     # sent again: kept again
         self.assertEqual(hub.outputs_lost(self.task), set())
         self.assertEqual(hub.blob_bytes(sha), b"\x00\x01\x02")
+
+    def test_a_copy_whose_records_need_zip64_still_holds_the_newest_tasks_files(self):
+        """F14 piece 8: a copy keeps the tasks' files within what the released Mac app unpacks beside the records
+        (RESTORE_UNPACK), so that it reads that copy; records past ZIP64_LIMIT make a copy that only a reader of Zip64
+        takes, and that copy holds the files within BACKUP_OUTPUTS_BYTES, which the room on the disk of its restore
+        bounds. The bug that it catches: a copy of records of more than 2 GiB that holds no task's file, whose restore
+        marks every one of them lost."""
+        self.keyed()
+        records = hub.q1("PRAGMA page_count")[0] * hub.q1("PRAGMA page_size")[0]
+        stored = sorted(self.stored_paths())
+        with patch.object(hub, "RESTORE_UNPACK", records):     # no room beside these records for the released reader
+            self.assertEqual(hub.backup_outputs({}, {}, None), ([], len(stored)))
+            with patch.object(zipfile, "ZIP64_LIMIT", records - 1):
+                kept, left = hub.backup_outputs({}, {}, None)
+        self.assertEqual((sorted(path for path, _, _ in kept), left), (stored, 0))
 
     def stored_paths(self):
         return list(hub.outputs_rows(self.task))

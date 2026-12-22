@@ -139,7 +139,8 @@ def load_tests(loader, _tests, _pattern):
                                                     WorkKeys,
                                                     Workflows, RunnerNew, Probe, CallerGone, Rendered, RenderPath,
                                                     GeneratedFiles, GeneratedPath, OwnerFiles, OwnerPath,
-                                                    SecretReferences, SecretReferencePath, StoreFacts, RepoReach, LongLines,
+                                                    SecretReferences, SecretReferencePath, StoreFacts, StoreKeyPass,
+                                                    StoreKeyRendered, StoreKeyRecords, RepoReach, LongLines,
                                                     ErrorLines, YamlTags, RenderBoxUnit, RenderBoxLive, FolderWrites,
                                                     GitHubTree, WorkflowForm, WorkflowFormRun)
                               for name in cls.__dict__ if name.startswith("test_"))
@@ -651,6 +652,29 @@ class TestHandler(door.Handler):
 
     def source(self):
         return self.headers.get("X-Test-Source") or TestHandler.as_address
+
+
+def post_again_at_the_answer(case, path, body):
+    """Two posts of one route with the hub's token: the second goes as soon as the first one's answer is read, while
+    the door's thread of the first has written that answer and not yet left its route. That is the moment a caller
+    that posts straight after an answer can hit on a loaded machine, held open here so that it is hit every time.
+    Gives both (status, answer)."""
+    written, go = threading.Event(), threading.Event()
+    real = door.Handler.answer
+
+    def answer(handler, status, data):
+        real(handler, status, data)
+        if handler.path == path and not written.is_set():
+            written.set()
+            go.wait(5)
+    with patch.object(door.Handler, "answer", answer):
+        try:
+            first = HubRights.post(case, path, body, case.secrets["token"])
+            case.assertTrue(written.wait(5))
+            second = HubRights.post(case, path, body, case.secrets["token"])
+        finally:
+            go.set()
+    return first, second
 
 
 class Served(DoorCase):
@@ -2904,6 +2928,22 @@ class HubRights(Served):
                 return r.status, json.loads(r.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
+
+    def test_a_code_straight_after_an_answer_is_not_refused_as_running(self):
+        """The door frees the one conversion before it writes the answer: the hub that posts again as soon as it has
+        read an answer gets the door's answer to that post, and never 503 for the conversion that has just ended."""
+        body = {"code": "x", "repo": door_targets.VENDOR_REPOS[0]}
+        first, second = post_again_at_the_answer(self, "/github/app-code", body)
+        self.assertEqual(first[0], 400, first)
+        self.assertEqual(second[0], 400, second)
+        self.assertIn("one of the product's own repositories", second[1]["error"])
+        # and a stop of GitHub's (502) frees it before its answer too
+        def http(method, url, headers, data, **more):
+            raise door_providers.Stop("GitHub does not answer")
+        self.door.http = http
+        first, second = post_again_at_the_answer(self, "/github/app-code", {"code": "c0de", "repo": "one-org/tools"})
+        self.assertEqual((first[0], second[0]), (502, 502), (first, second))
+        self.assertFalse(door.Door.REPO_APP_LOCK.locked())
 
     def get(self, path, token, source=HUB):
         import urllib.request
@@ -12050,11 +12090,1775 @@ class StoreFacts(Served):
         self.assertEqual(self.ask(text), (200, BW_FACTS))
         self.assertLess(time.thread_time() - started, 2.0)
 
-    def test_door_py_holds_no_text_that_the_mac_reads_as_the_pass(self):
-        """The owner's Mac looks in door.py for the text store_keys to learn that the door checks key records (the
-        design's section 7). Until the pass (piece D2) brings that text, door.py must not hold it, also not in a
-        comment, or the Mac writes records that this door does not check. D2 removes this test."""
-        self.assertNotIn("store_keys", slurp(door.__file__, "r"))
+
+KEY_REMOTE = "0b6f1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"
+KEY_RECORD = {"repo": "one-org/cluster", "store_kind": "ClusterSecretStore", "store": "bitwarden-example",
+              "remote": KEY_REMOTE, "namespace": "core", "name": "pay-secret-a1b2c3", "agent": "ops-one", "need": 12}
+KEY_PATH = "apps/core/app/pay-secret.json"
+KEY_OBJECT = {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+              "metadata": {"name": "pay-secret-a1b2c3", "namespace": "core", "labels": {"app": "api"}},
+              "spec": {"refreshInterval": "1h",
+                       "secretStoreRef": {"name": "bitwarden-example", "kind": "ClusterSecretStore"},
+                       "target": {"name": "pay-secret-a1b2c3", "creationPolicy": "Owner"},
+                       "data": [{"secretKey": "secret", "remoteRef": {"key": KEY_REMOTE}}]}}
+KEY_WORDS = f"the owner's key record N-12 (store item {KEY_REMOTE}): "
+# Each change of the record's object that makes it another object: none of them is the object that the owner signed
+KEY_OTHERS = {
+    "another namespace": ("/metadata/namespace", "other"),
+    "no namespace of its own": ("/metadata", {"name": "pay-secret-a1b2c3"}),
+    "another name": ("/metadata/name", "pay-token-a1b2c3"),
+    "a Secret of another name": ("/spec/target/name", "db"),
+    "another item of the store": ("/spec/data/0/remoteRef/key", "11111111-2222-4333-8444-555555555555"),
+    "a second entry": ("/spec/data/1", None),
+    "a property of the item": ("/spec/data/0/remoteRef/property", "note"),
+    "a template": ("/spec/target/template", {"data": {"all": "{{ .secret }}"}}),
+    "a Secret that the operator merges into": ("/spec/target/creationPolicy", "Merge"),
+    "dataFrom": ("/spec/dataFrom", [{"find": {"name": {"regexp": ".*"}}}]),
+    "another store": ("/spec/secretStoreRef/name", "vault"),
+    "a store of the other kind": ("/spec/secretStoreRef/kind", "SecretStore"),
+    "a PushSecret": ("/kind", "PushSecret"),
+    "a generator": ("/apiVersion", "generators.external-secrets.io/v1alpha1"),
+    "a field beside spec": ("/status", {"conditions": []}),
+    "an annotation that is not free": ("/metadata/annotations", {"example.com/sync": "x"}),
+    "a name that is no text": ("/metadata/name", ["pay-secret-a1b2c3"]),
+    # the second reader's cases (V2): without each of these checks, no test failed
+    "an entry that reads another store": ("/spec/data/0/sourceRef",
+                                          {"storeRef": {"name": "vault", "kind": "ClusterSecretStore"}}),
+    "an entry that a generator makes": ("/spec/data/0/sourceRef",
+                                        {"generatorRef": {"apiVersion": "generators.external-secrets.io/v1alpha1",
+                                                          "kind": "Password", "name": "any"}}),
+    "an owner of the object": ("/metadata/ownerReferences",
+                               [{"apiVersion": "v1", "kind": "ConfigMap", "name": "notes", "uid": "1"}]),
+    "a finalizer": ("/metadata/finalizers", ["example.com/hold"]),
+    "a store reference with one more key": ("/spec/secretStoreRef/secretKeyRef", {"name": "db", "key": "password"}),
+    "a label whose value is more than one line": ("/metadata/labels", {"app": "api\nkind: PushSecret"}),
+    "a label whose value is no text": ("/metadata/labels", {"app": 7}),
+    "a refresh time of another form": ("/spec/refreshInterval", "1d"),
+    "a refresh time that is no text": ("/spec/refreshInterval", 3600),
+    "a key of the Secret of another form": ("/spec/data/0/secretKey", "../token"),
+}
+
+
+def key_other(what):
+    "The record's object with one change of KEY_OTHERS."
+    pointer, value = KEY_OTHERS[what]
+    if what == "a second entry":
+        return at(KEY_OBJECT, "/spec/data", KEY_OBJECT["spec"]["data"] * 2)
+    return at(KEY_OBJECT, pointer, value)
+
+
+class StoreKeyPass(unittest.TestCase):
+    """The door's pass of the owner's key records (stage B of the rule for references to Secrets, piece D2; the
+    owner, 21 November 2026: "a new Secret that the commit makes for a key that the owner gave on a key card is to
+    pass by itself"): a new ExternalSecret that is exactly a record's object passes with no card, as a pod's new
+    reference to the record's Secret in the record's namespace; each other object and reference stays as stage A
+    decides it. A record passes only in a file that the render box read as a file of a plain folder
+    (test_a_record_passes_only_in_a_file_of_a_plain_folder_that_no_unit_reads). With no helm on the machine:
+    JSON files, which the door parses itself, and a report as the box gives it."""
+
+    @staticmethod
+    def box(files, units=None, apps=(), **more):
+        """A report of the render box, as door_render.answer gives it for a commit of JSON files. files: {path: (the
+        text at HEAD or None, the units that read it, the box's plain mark or None for a box that gives none)}. The
+        box read the whole tree at HEAD and found no ExternalSecret in it (head_secrets), where more gives no other."""
+        return dict({"v": 1, "ok": True, "head": HEAD_SHA, "units": units or {}, "tags": {}, "generated": [],
+                     "owner": [], "apps": list(apps), "values": [], "any_file": False, "head_secrets": [], "files": {
+                         path: dict({"head": None if old is None else base64.b64encode(
+                             old if isinstance(old, bytes) else old.encode()).decode(),
+                             "units": list(read), "before": None, "after": None},
+                             **({} if plain is None else {"plain": plain}))
+                         for path, (old, read, plain) in files.items()}}, **more)
+
+    def push(self, files, tree=None, records=(KEY_RECORD,), box=True):
+        content = json.dumps({"message": "change", "files": [
+            {"path": p, "delete": True} if t is None else
+            {"path": p, "content": base64.b64encode((t if isinstance(t, str) else json.dumps(t, indent=2)).encode())
+             .decode()} for p, t in files.items()]}).encode()
+        tree = SECRET_TREE if tree is None else tree
+        lookups = {"base_file": lambda p: tree[p].encode() if isinstance(tree.get(p), str) else tree.get(p),
+                   "declared": lambda: door_targets.DOOR_DECLARATION in tree,
+                   "head_tree": lambda: head_of(content, [p for p, t in tree.items() if isinstance(t, (str, bytes))]),
+                   "default_branch": lambda repo: "master"}
+        if records is not None:
+            lookups["store_keys"] = lambda: [dict(r) for r in records]
+        if box:         # the box's reading of plain folders: no unit reads a file of the commit
+            lookups["render"] = lambda given: self.box({p: (lookups["base_file"](p), [], True) for p, _d, _m in given})
+        return door_targets.decide(ACCESS, "ops-one", GITOPS, "push", [], content, lookups)
+
+    def test_a_new_external_secret_that_is_exactly_a_record_s_object_passes_with_no_card(self):
+        """Before the pass, each new ExternalSecret was refused, so a key that the owner gave on a key card reached a
+        cluster only by a person's hand. The decision's words name the record, by its Needs-you item and the item of
+        the store, and a door with no record of it refuses the same commit as before."""
+        d = self.push({KEY_PATH: KEY_OBJECT})
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        for records in ((), None):          # no record, and a door whose lookups give none
+            d = self.push({KEY_PATH: KEY_OBJECT}, records=records)
+            self.assertEqual(d.kind, "refused", d.why)
+            self.assertIn(f"{KEY_PATH}: an external-secrets kind", d.why)
+        # the group's older version is the same object, and so is one with the free fields left out
+        bare = at(at(KEY_OBJECT, "/apiVersion", "external-secrets.io/v1beta1"), "/metadata",
+                  {"name": "pay-secret-a1b2c3", "namespace": "core"})
+        del bare["spec"]["refreshInterval"], bare["spec"]["target"]["creationPolicy"]
+        d = self.push({KEY_PATH: bare})
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+
+    def test_an_object_that_differs_from_the_record_s_in_one_field_is_refused(self):
+        """The pass takes one closed form. Each of these is an object that reads another item, another store or
+        another namespace, or that writes the key somewhere the record does not name (a template, a merged Secret):
+        a pass that compared only the names would let each one in."""
+        for what in KEY_OTHERS:
+            with self.subTest(what=what):
+                self.assertIsNone(door_targets.store_key_of(key_other(what), [KEY_RECORD]))
+                d = self.push({KEY_PATH: key_other(what)})
+                self.assertEqual(d.kind, "refused", (what, d.why))
+        self.assertEqual(door_targets.store_key_of(copy.deepcopy(KEY_OBJECT), [KEY_RECORD]), KEY_RECORD)
+
+    def test_a_record_of_another_repository_or_of_another_place_passes_nothing(self):
+        """A record is for one repository, one namespace, one name, one store and one item. Bug: the owner's yes to
+        a key of one repository lets the same object into another one of the agent's."""
+        for field, value in (("repo", "one-org/ops"), ("namespace", "other"), ("name", "pay-token-a1b2c3"),
+                             ("store", "vault"), ("store_kind", "SecretStore"),
+                             ("remote", "11111111-2222-4333-8444-555555555555")):
+            with self.subTest(field=field):
+                d = self.push({KEY_PATH: KEY_OBJECT}, records=[dict(KEY_RECORD, **{field: value})])
+                self.assertEqual(d.kind, "refused", (field, d.why))
+        for records in ([None, "x", 7], "no list", {"a": KEY_RECORD}):       # what is no list of records is none
+            self.assertEqual(self.push({KEY_PATH: KEY_OBJECT}, records=records).kind, "refused", records)
+
+    def test_the_record_s_object_in_a_list_and_beside_another_held_object_is_refused(self):
+        """The object stands as a document of its own. In a List it is refused, and the pass of one object passes
+        no second object of the operator's kinds in the same file or commit (a bug of the count's allowance)."""
+        d = self.push({KEY_PATH: {"apiVersion": "v1", "kind": "List", "items": [KEY_OBJECT]}})
+        self.assertEqual((d.kind, d.why), ("refused", f"{KEY_PATH}: {door_targets.KEY_IN_LIST}"))
+        other = "apps/core/app/other.json"
+        d = self.push({KEY_PATH: KEY_OBJECT, other: key_other("another item of the store")})
+        self.assertEqual(d.kind, "refused", d.why)
+        self.assertIn(f"{other}: an external-secrets kind", d.why)
+        hidden = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "notes", "namespace": "core"},
+                  "data": {"es.yaml": "apiVersion: external-secrets.io/v1\nkind: PushSecret\n"}}
+        d = self.push({KEY_PATH: KEY_OBJECT, other: hidden})
+        self.assertEqual(d.kind, "refused", d.why)
+        self.assertIn(other, d.why)
+
+    def test_a_change_of_the_record_s_object_at_head_stays_refused(self):
+        """Once the object is at HEAD, it changes as each ExternalSecret does: in its free fields only. Bug: a second
+        record lets a commit point the Secret that a pod already reads at another item."""
+        tree = dict(SECRET_TREE, **{KEY_PATH: json.dumps(KEY_OBJECT, indent=2)})
+        second = dict(KEY_RECORD, remote="11111111-2222-4333-8444-555555555555", need=13)
+        d = self.push({KEY_PATH: key_other("another item of the store")}, tree, records=[KEY_RECORD, second])
+        self.assertEqual(d.kind, "refused", d.why)
+        d = self.push({KEY_PATH: at(KEY_OBJECT, "/spec/data/0/secretKey", "token")}, tree)
+        self.assertEqual(d.kind, "refused", d.why)
+
+    def pod(self, namespace="core"):
+        meta = {"name": "api", "namespace": namespace} if namespace else {"name": "api"}
+        return {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta,
+                "spec": {"replicas": 2, "template": {"spec": {"containers": [
+                    {"name": "api", "image": "ghcr.io/one-org/api:1111111", "env": [
+                        {"name": "DB_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "db", "key": "password"}}}]}]}}}}
+
+    @staticmethod
+    def added(pod, name):
+        pod = copy.deepcopy(pod)
+        pod["spec"]["template"]["spec"]["containers"][0]["env"].append(
+            {"name": "PAY_SECRET", "valueFrom": {"secretKeyRef": {"name": name, "key": "secret"}}})
+        return pod
+
+    def test_a_pod_s_new_reference_to_the_record_s_secret_passes_with_no_card(self):
+        """A pod's new reference is the owner's card (stage A). The owner signed this key for this agent and this
+        namespace, so the reference to its Secret there passes, in each of a pod's forms; the record's name in
+        another namespace, another Secret's name, and an object whose namespace the door does not know keep the
+        card."""
+        pod = self.pod()
+        tree = dict(SECRET_TREE, **{JSON_PATH: json.dumps(pod, indent=2)})
+        d = self.push({JSON_PATH: self.added(pod, "pay-secret-a1b2c3")}, tree)
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        volume = at(pod, "/spec/template/spec/volumes",
+                    [{"name": "key", "secret": {"secretName": "pay-secret-a1b2c3"}}])
+        d = self.push({JSON_PATH: volume}, tree)
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        # with the object and its reference in one commit, the record is named once
+        d = self.push({JSON_PATH: self.added(pod, "pay-secret-a1b2c3"), KEY_PATH: KEY_OBJECT}, tree)
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)], d.why.count("N-12")), ("own", KEY_WORDS, 1), d.why)
+        # the card stays: no record, another Secret, another namespace, a namespace that nothing gives
+        d = self.push({JSON_PATH: self.added(pod, "pay-secret-a1b2c3")}, tree, records=())
+        self.assertEqual((d.kind, d.why), ("full", "a new secretKeyRef: Deployment core/api reads Secret pay-secret-a1b2c3 "
+                                                   "key secret" + CARD), d.why)
+        d = self.push({JSON_PATH: self.added(pod, "admin")}, tree)
+        self.assertEqual((d.kind, d.why), ("full", "a new secretKeyRef: Deployment core/api reads Secret admin key secret"
+                                           + CARD), d.why)
+        for namespace in ("other", None):
+            pod = self.pod(namespace)
+            tree = dict(SECRET_TREE, **{JSON_PATH: json.dumps(pod, indent=2)})
+            d = self.push({JSON_PATH: self.added(pod, "pay-secret-a1b2c3")}, tree)
+            self.assertEqual(d.kind, "full", (namespace, d.why))
+        # a reference that passes carries no other new reference with it
+        pod = self.pod()
+        tree = dict(SECRET_TREE, **{JSON_PATH: json.dumps(pod, indent=2)})
+        d = self.push({JSON_PATH: self.added(self.added(pod, "pay-secret-a1b2c3"), "admin")}, tree)
+        self.assertEqual(d.kind, "full", d.why)
+        self.assertIn("reads Secret admin key secret", d.why)
+        self.assertNotIn("pay-secret-a1b2c3", d.why.split(CARD)[0].split(": ", 1)[1])
+
+    def test_a_commit_uses_three_records_at_most_and_its_words_name_each(self):
+        """The door's record keeps 300 characters of a decision's words. Bug: a commit of many records is recorded
+        with some of them cut off, so the record does not say which keys went into the cluster."""
+        records = [dict(KEY_RECORD, name=f"pay-key{n}-a1b2c3", need=20 + n,
+                        remote=f"0000000{n}-2222-4333-8444-555555555555") for n in range(4)]
+
+        def files(count):
+            return {f"apps/core/app/key{n}.json": at(at(at(KEY_OBJECT, "/metadata/name", r["name"]),
+                                                        "/spec/target/name", r["name"]),
+                                                     "/spec/data/0/remoteRef/key", r["remote"])
+                    for n, r in enumerate(records[:count])}
+        d = self.push(files(3), records=records)
+        self.assertEqual(d.kind, "own", d.why)
+        words = d.why.split(": ")[0]
+        self.assertEqual(words, "the owner's key records " + ", ".join(
+            f"N-{r['need']} (store item {r['remote']})" for r in records[:3]))
+        self.assertLess(len(words), 300)
+        d = self.push(files(4), records=records)
+        self.assertEqual(d.kind, "refused", d.why)
+        self.assertIn("more than 3 of the owner's key records", d.why)
+
+    def test_the_three_records_of_a_commit_are_counted_as_records_and_not_as_items_of_the_store(self):
+        """Bug (the first reader, H2): the count read each record by its Needs-you item and its item of the store
+        alone, so four signed records of one item, for four names, were one, and a commit put four objects into the
+        cluster with one name in the door's record. Each signed record counts once, whatever it shares."""
+        records = [dict(KEY_RECORD, name=f"pay-key{n}-a1b2c3") for n in range(4)]       # one need, one item
+
+        def files(count):
+            return {f"apps/core/app/key{n}.json": at(at(KEY_OBJECT, "/metadata/name", r["name"]),
+                                                     "/spec/target/name", r["name"])
+                    for n, r in enumerate(records[:count])}
+        d = self.push(files(3), records=records)
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        d = self.push(files(4), records=records)
+        self.assertEqual(d.kind, "refused", d.why)
+        self.assertIn("more than 3 of the owner's key records", d.why)
+        # the same record for an object and for a pod's reference to its Secret is one record
+        pod = self.pod()
+        tree = dict(SECRET_TREE, **{JSON_PATH: json.dumps(pod, indent=2)})
+        more = dict(files(3), **{JSON_PATH: self.added(self.added(self.added(
+            pod, "pay-key0-a1b2c3"), "pay-key1-a1b2c3"), "pay-key2-a1b2c3")})
+        d = self.push(more, tree, records=records)
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+
+    def test_the_words_of_the_records_and_of_a_card_s_references_fit_the_door_s_record_together(self):
+        """Bug (both readers): the records' words stand before the card's, and the door's record keeps 300
+        characters of both. Three records take 192 of them, so a card of two new references, which fits alone, was
+        cut after its first 108 characters, and the record lacked a reference that the owner is asked about. Such a
+        commit is refused; one whose words fit together keeps its card, whole in the first 300 characters."""
+        records = [dict(KEY_RECORD, name=f"pay-key{n}-a1b2c3", need=20 + n,
+                        remote=f"0000000{n}-2222-4333-8444-555555555555") for n in range(3)]
+        pod = self.pod()
+        tree = dict(SECRET_TREE, **{JSON_PATH: json.dumps(pod, indent=2)})
+
+        def files(count, pod):
+            return dict({f"apps/core/app/key{n}.json": at(at(at(KEY_OBJECT, "/metadata/name", r["name"]),
+                                                             "/spec/target/name", r["name"]),
+                                                          "/spec/data/0/remoteRef/key", r["remote"])
+                         for n, r in enumerate(records[:count])}, **{JSON_PATH: pod})
+        one = "a new secretKeyRef: Deployment core/api reads Secret admin key secret"
+        two = one + "; a new secretKeyRef: Deployment core/api reads Secret root key secret"
+        lead = "the owner's key records " + ", ".join(f"N-{r['need']} (store item {r['remote']})" for r in records)
+        self.assertEqual((len(lead) + 2, len(lead) + 2 + len(one) <= 300 < len(lead) + 2 + len(two)), (192, True))
+        d = self.push(files(3, self.added(self.added(pod, "admin"), "root")), tree, records=records)
+        self.assertEqual(d.kind, "refused", d.why)
+        self.assertIn("2 new references to Secrets and uses key records of the owner", d.why)
+        self.assertIn("300 characters", d.why)
+        # the same card with one record, and one reference with three records, fit: the card stays, whole
+        d = self.push(files(1, self.added(self.added(pod, "admin"), "root")), tree, records=records)
+        self.assertEqual((d.kind, d.why), ("full", f"the owner's key record N-20 (store item {records[0]['remote']}): "
+                                                   f"{two}{CARD}"))
+        self.assertIn(two, d.why[:300])
+        d = self.push(files(3, self.added(pod, "admin")), tree, records=records)
+        self.assertEqual((d.kind, d.why), ("full", f"{lead}: {one}{CARD}"))
+        self.assertIn(one, d.why[:300])
+        # with no record, the card's own limit is the 300 characters, as before
+        d = self.push({JSON_PATH: self.added(self.added(pod, "admin"), "root")}, tree, records=())
+        self.assertEqual((d.kind, d.why), ("full", two + CARD))
+
+    def test_a_pod_with_no_namespace_of_its_own_keeps_the_card_whatever_the_applications_say(self):
+        """Bug (the first reader, H1): two Applications of HEAD apply one folder, the first to core and the second
+        to other, and the door took the first one's namespace for an object that writes none. With a record for core
+        alone, the pod's new reference passed with no card, also for the copy that the second Application runs in
+        other, which reads a Secret of that name there that the owner never signed. Bug (the second read): the pass
+        stayed where each Application that the door knows gives core, and the door does not know each one. The
+        reference passes only when the pod writes the record's namespace itself."""
+        def rows(*spaces, root="apps/core/app"):
+            return [{"root": root, "recurse": True, "namespace": space} for space in spaces]
+
+        def decided(pod, apps):
+            report = dict(self.box({JSON_PATH: (json.dumps(pod, indent=2), [], True)}), apps=apps)
+            files = [(JSON_PATH, json.dumps(self.added(pod, "pay-secret-a1b2c3"), indent=2).encode(), "100644")]
+            return door_targets.gitops_files({"store_keys": lambda: [dict(KEY_RECORD)]}, "push", GITOPS, {}, files,
+                                             report)
+        bare, card = self.pod(None), "a new secretKeyRef: Deployment api reads Secret pay-secret-a1b2c3 key secret" + CARD
+        for apps in (rows("core", "other"), rows("other", "core"), rows("core", ""), rows("core", "core", "other"),
+                     rows(""), [], None, rows("core"), rows("core", "core")):
+            with self.subTest(apps=apps):
+                d = decided(bare, apps)
+                self.assertEqual((d.kind, d.why), ("full", card))
+        for pod, apps in ((self.pod(), rows("core")), (self.pod(), rows("core", "other")),
+                          (self.pod(), rows("other")), (self.pod(), None)):
+            with self.subTest(pod=pod["metadata"], apps=apps):
+                d = decided(pod, apps)
+                self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        for apps in (rows("core"), rows("other"), None):        # the record's name in a namespace that it does not name
+            with self.subTest(other=apps):
+                d = decided(self.pod("other"), apps)
+                self.assertEqual((d.kind, d.why.count("reads Secret pay-secret-a1b2c3 key secret")), ("full", 1), d.why)
+        # a render's objects keep the card, whatever they write and whatever the unit's Applications say
+        # (test_a_rendered_unit_passes_by_no_record)
+
+        def rendered(pod, apps):
+            report = dict(self.unit([self.added(pod, "pay-secret-a1b2c3")], [pod]), apps=apps)
+            why, cards = door_targets.render_refusal(report, {"pay-secret-a1b2c3", "secret"})
+            return why, len(cards)
+        for apps in (rows("core", "other", root="overlays/prod"), rows("core", "", root="overlays/prod"),
+                     rows("other", root="overlays/prod"), rows("core", root="overlays/dev"), None,
+                     rows("core", root="overlays/prod"),
+                     rows("core", "core", root="overlays/prod") + rows("other", root="overlays/dev")):
+            for pod in (bare, self.pod(), self.pod("other")):
+                with self.subTest(rendered=apps, pod=pod["metadata"]):
+                    self.assertEqual(rendered(pod, apps), (None, 1))
+        # no reading of the Applications gives the pass again
+        self.assertFalse(hasattr(door_targets, "one_destination"))
+
+    def test_an_application_that_the_door_cannot_follow_sends_the_folder_elsewhere_and_the_card_stays(self):
+        """Bug (the second read of H1): the door knows an Application's folder and namespace only where both are
+        plain text. A plain Application sends apps/core/app to core; an ApplicationSet with a list generator sends
+        apps/{{folder}}, with folder core/app, to other, and the door drops that row. Each row that it kept said
+        core, so a Deployment with no namespace of its own passed its new reference by the record for core, also
+        for the copy in other. The same with a plain path whose templatePatch changes the destination, and with two
+        Applications. Each keeps the card; the object that writes core itself passes, but under a templatePatch,
+        which can give each source of the set a namespace of its own, and beside a source whose path is a template,
+        which can be a source of any folder (the box marks no file plain in either: T-13823, blocker 1)."""
+        def app(name, path, namespace):
+            return {"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": name},
+                    "spec": {"project": "default", "destination": {"name": "in-cluster", "namespace": namespace},
+                             "source": {"repoURL": "https://github.com/one-org/cluster", "path": path,
+                                        "directory": {"include": "*"}}}}
+
+        def app_set(path, namespace, patch=None):
+            one = app("{{name}}", path, namespace)
+            spec = {"generators": [{"list": {"elements": [{"name": "other", "folder": "core/app"}]}}],
+                    "template": {"metadata": one["metadata"], "spec": one["spec"]}}
+            if patch:
+                spec["templatePatch"] = patch
+            return {"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "metadata": {"name": "more"},
+                    "spec": spec}
+
+        def decided(pod, apps):
+            found = [(a, f"argocd/{n}.yaml") for n, a in enumerate(apps)]
+            rows = door_render.app_roots(found)
+            plain = door_render.plain_files([(found, None)] * 2, [], [JSON_PATH])[JSON_PATH]
+            report = dict(self.box({JSON_PATH: (json.dumps(pod, indent=2), [], plain)}), apps=rows)
+            files = [(JSON_PATH, json.dumps(self.added(pod, "pay-secret-a1b2c3"), indent=2).encode(), "100644")]
+            return rows, door_targets.gitops_files({"store_keys": lambda: [dict(KEY_RECORD)]}, "push", GITOPS, {},
+                                                   files, report)
+        plain = app("core", "apps/core/app", "core")
+        card = "a new secretKeyRef: Deployment api reads Secret pay-secret-a1b2c3 key secret" + CARD
+        cases = {"an ApplicationSet whose path is a template": [plain, app_set("apps/{{folder}}", "other")],
+                 "a templatePatch that changes the destination": [plain, app_set(
+                     "apps/core/app", "core", "spec:\n  destination:\n    namespace: other\n")],
+                 "two Applications": [plain, app("other", "apps/core/app", "other")],
+                 "one Application": [plain]}
+        for what, apps in cases.items():
+            with self.subTest(what=what):
+                rows, d = decided(self.pod(None), apps)
+                self.assertEqual((d.kind, d.why), ("full", card), rows)
+                rows, d = decided(self.pod(), apps)
+                if "templatePatch" in what or "path is a template" in what:
+                    self.assertEqual((d.kind, d.why), ("full", card.replace("Deployment api", "Deployment core/api")))
+                else:
+                    self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        # the inputs are the reader's: each row that the door keeps of the first two cases says core
+        for what in list(cases)[:2]:
+            rows = door_render.app_roots([(a, "argocd/a.yaml") for a in cases[what]])
+            self.assertEqual({r["namespace"] for r in rows if r["root"] == "apps/core/app"}, {"core"}, what)
+
+    DEPLOY = "apps/core/app/deploy.json"
+
+    @staticmethod
+    def app(name="core", path="apps/core/app", namespace="core", **source):
+        "An Application of a folder of the repository; source: more fields of its source."
+        return {"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": name},
+                "spec": {"project": "default", "destination": {"name": "in-cluster", "namespace": namespace},
+                         "source": dict({"repoURL": "https://github.com/one-org/cluster", "path": path}, **source)}}
+
+    @classmethod
+    def folder(cls, name="core", path="apps/core/app", namespace="core", **directory):
+        """An Application that names Argo CD's directory type for its folder in a way that Argo CD keeps (an include
+        of every file, or the fields given): the one source that the box marks a file plain under."""
+        return cls.app(name, path, namespace, directory=directory or {"include": "*"})
+
+    def reference(self, report, pod=None, path=DEPLOY, records=(KEY_RECORD,)):
+        "The decision on a commit that adds a reference to the record's Secret to the pod of one JSON file of HEAD."
+        pod = self.pod() if pod is None else pod
+        files = [(path, json.dumps(self.added(pod, "pay-secret-a1b2c3"), indent=2).encode(), "100644")]
+        return door_targets.gitops_files({"store_keys": lambda: [dict(r) for r in records],
+                                          "base_file": lambda p: json.dumps(pod, indent=2).encode()},
+                                         "push", GITOPS, {}, files, report)
+
+    def carded(self, d):
+        "The owner's card for the reference to the record's Secret, with no word of a key record."
+        self.assertEqual(d.kind, "full", d.why)
+        self.assertIn("reads Secret pay-secret-a1b2c3 key secret", d.why)
+        self.assertNotIn("key record", d.why)
+
+    def test_a_record_passes_only_in_a_file_of_a_plain_folder_that_no_unit_reads(self):
+        """The rule after four ways to move a pod out of the record's namespace (Felix, 21 December 2026): a record
+        passes only in a JSON or YAML file that a plain directory source of the repository applies as it is. The
+        box says so for each file of the commit (plain), no chart and no Kustomize folder reads the file (units),
+        and no reader of the tree is one that the box cannot follow (any_file). Each of the three alone keeps the
+        card, as a box that does not say it and a door with no box; and the record's ExternalSecret stays refused
+        there, as before the pass."""
+        head, uid = json.dumps(self.pod(), indent=2), "kustomize:apps/core/app"
+        found = [(self.folder(), "argocd/core.yaml")]
+        apps = door_render.app_roots(found)
+        unit = {uid: {"kind": "kustomize", "root": "apps/core/app", "ok": True, "changed": []}}
+
+        def boxes(path, old):
+            good = self.box({path: (old, [], True)}, apps=apps)
+            less = copy.deepcopy(good)
+            del less["files"][path]["units"]
+            return good, {
+                "a unit reads the file": self.box({path: (old, [uid], True)}, units=unit, apps=apps),
+                "no file of a plain folder": self.box({path: (old, [], False)}, apps=apps),
+                "an older box, which marks no file": self.box({path: (old, [], None)}, apps=apps),
+                "a mark that is not the box's True": self.box({path: (old, [], 1)}, apps=apps),
+                "a reader that the box cannot follow": self.box({path: (old, [], True)}, apps=apps, any_file=True),
+                "a box that names no such reader": {k: v for k, v in good.items() if k != "any_file"},
+                "a file with no list of its units": less,
+                "no box": None}
+
+        def secret(report):
+            files = [(KEY_PATH, json.dumps(KEY_OBJECT, indent=2).encode(), "100644")]
+            return door_targets.gitops_files({"store_keys": lambda: [dict(KEY_RECORD)]}, "push", GITOPS, {}, files,
+                                             report)
+        good, others = boxes(self.DEPLOY, head)
+        d = self.reference(good)
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        for what, report in others.items():
+            with self.subTest(what=what):
+                self.carded(self.reference(report))
+        good, others = boxes(KEY_PATH, None)
+        d = secret(good)
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        for what, report in others.items():
+            with self.subTest(what=what, kind="ExternalSecret"):
+                d = secret(report)
+                self.assertEqual(d.kind, "refused", d.why)
+                self.assertIn(f"{KEY_PATH}: an external-secrets kind", d.why)
+        # the door's own check, by its name: each of the three, and nothing else of a report
+        self.assertIs(door_targets.store_key_place(good, good["files"][KEY_PATH]), True)
+        self.assertIs(door_targets.store_key_place(None, {"units": [], "plain": True}), False)
+        # and the mark is the box's own for this tree: one Application applies the folder as it is
+        plain = door_render.plain_files([(found, None)] * 2, [], [self.DEPLOY, KEY_PATH])
+        self.assertEqual(plain, {self.DEPLOY: True, KEY_PATH: True})
+
+    def test_the_box_marks_a_file_plain_only_under_a_plain_directory_source(self):
+        """door_render.plain_files, the box's mark of each file of a commit: True when an Application of the tree
+        after the commit applies the file's folder with no helm, kustomize or plugin field, and no source of either
+        tree with one of them names that folder or one above it (their namespace and values fields move an object
+        that writes a namespace of its own). A source whose path is a template, a templatePatch, a generator with a
+        template of its own, and an Application that the parser cannot read can each be such a source of any
+        folder."""
+        def marked(after, head=None, unread=(None, None), links=(), path=self.DEPLOY):
+            trees = [([(a, f"argocd/{n}.yaml") for n, a in enumerate(found)], bad)
+                     for found, bad in zip((after if head is None else head, after), unread)]
+            return door_render.plain_files(trees, list(links), [path])[path]
+
+        def app_set(spec, **more):
+            one = self.app("{{name}}", **more)
+            return {"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "metadata": {"name": "more"},
+                    "spec": dict({"generators": [{"list": {"elements": [{"name": "other"}]}}],
+                                  "template": {"metadata": one["metadata"], "spec": one["spec"]}}, **spec)}
+        mode = {"include": "*"}
+        plain, other = self.folder(), self.folder("other", "apps/other")
+        self.assertIs(marked([plain]), True)
+        self.assertIs(marked([plain, other]), True)
+        # a plain source of a template whose path only a cluster knows can be a source of this folder, with a
+        # filter of its own: in either tree
+        self.assertIs(marked([plain, app_set({}, path="apps/{{name}}", directory=mode)]), False)
+        self.assertIs(marked([plain], head=[plain, app_set({}, path="apps/{{name}}", directory=mode)]), False)
+        self.assertIs(marked([self.app(directory={"recurse": True})], path="apps/core/app/more/deploy.json"), True)
+        self.assertIs(marked([self.app(path="apps", directory={"recurse": True})]), True)
+        self.assertIs(marked([app_set({}, directory=mode)]), True)
+        cases = {
+            "no Application of the folder": [other],
+            "no Application": [],
+            "a folder below one that is not read with its folders": [self.folder(path="apps")],
+            "a namespace of Kustomize": [self.app(kustomize={"namespace": "other"})],
+            "Kustomize options that are empty": [self.app(kustomize={})],
+            "a namespace of Helm": [self.app(helm={"namespace": "other"})],
+            "values of Helm": [self.app(helm={"values": "namespace: other\n"})],
+            "a plugin": [self.app(plugin={"name": "any"})],
+            "a source with such a field and an empty chart": [plain, self.app("two", chart="", helm={})],
+            "an Application with a source hydrator": [plain, at(self.app("two", "apps/other"), "/spec/sourceHydrator", {
+                "drySource": {"repoURL": "https://github.com/one-org/cluster", "path": "apps/core/app"}})],
+            "a second Application with a namespace of Kustomize": [plain, self.app("two", kustomize={
+                "namespace": "other"})],
+            "such a source of a folder above": [plain, self.app("two", "apps", kustomize={"namespace": "other"})],
+            "such a source of the top folder": [plain, self.app("two", ".", kustomize={"namespace": "other"})],
+            "such a source whose path is a template": [plain, app_set({}, path="apps/{{name}}", kustomize={
+                "namespace": "other"})],
+            "such a source with no path": [plain, self.app("two", None, helm={"namespace": "other"})],
+            "such a source among several": [plain, at(self.app("two", "apps/other"), "/spec/sources", [
+                {"repoURL": "https://github.com/one-org/cluster", "path": "apps/core/app",
+                 "kustomize": {"namespace": "other"}}])],
+            "a templatePatch": [plain, app_set({"templatePatch": "spec:\n  source:\n    kustomize:\n"
+                                                                 "      namespace: other\n"}, path="apps/other")],
+            "a generator with a template of its own": [plain, app_set({"generators": [{"list": {
+                "elements": [{"name": "other"}], "template": {"spec": {"source": {"kustomize": {
+                    "namespace": "other"}}}}}}]}, path="apps/other")],
+            "such a generator inside another": [plain, app_set({"generators": [{"matrix": {"generators": [
+                {"list": {"elements": [], "template": {}}}]}}]}, path="apps/other")],
+        }
+        for what, found in cases.items():
+            with self.subTest(what=what):
+                self.assertIs(marked(found), False)
+        moved = self.app("two", kustomize={"namespace": "other"})
+        self.assertIs(marked([plain, self.app("two", "apps/other", kustomize={"namespace": "other"})]), True)
+        # a chart of a helm repository with its values is a source of no folder
+        self.assertIs(marked([plain, self.app("two", None, chart="redis", helm={"values": "a: b\n"})]), True)
+        self.assertIs(marked([plain], head=[plain, moved]), False)      # a source of HEAD can still be in the cluster
+        self.assertIs(marked([plain, moved], head=[plain]), False)
+        self.assertIs(marked([other], head=[plain]), False)             # after the commit, no Application applies it
+        self.assertIs(marked([plain], unread=("argocd/bad.yaml", None)), False)
+        self.assertIs(marked([plain], unread=(None, "argocd/bad.yaml")), False)
+        # a link shows the folder at a second path, which such a source names
+        links = [("apps/alias", "apps/core/app")]
+        self.assertIs(marked([plain, self.app("two", "apps/alias", kustomize={"namespace": "other"})], links=links),
+                      False)
+        self.assertIs(marked([plain, self.app("two", "apps/alias")], links=links), False)     # one with no mode
+        self.assertIs(marked([plain, self.folder("two", "apps/alias")], links=links), True)
+        self.assertIs(marked([self.folder(path="apps/alias")], links=links), True)
+
+    def test_a_folder_whose_source_names_no_directory_mode_keeps_the_card(self):
+        """Bug (Hugo's read of deab2f614, T-13806): a source with a path alone names no tool, so Argo CD chooses one
+        by what the cluster finds in the folder, and a config management plugin that the cluster discovers there
+        renders the same object in another namespace while the door passed it by the record. A file is plain only
+        when every source of either tree that names its folder, a folder above it or a path that only a cluster
+        knows is of the directory type by its own words, in a form that Argo CD keeps: Argo CD's NormalizeSource
+        drops a directory field that is empty or says recurse: false alone and then discovers the tool again, so
+        only recurse: true, an include or an exclude counts, each as plain text. The same input with and without
+        the field: the card stays without it."""
+        head = json.dumps(self.pod(), indent=2)
+
+        def decided(*apps):
+            found = [(a, f"argocd/{n}.yaml") for n, a in enumerate(apps)]
+            plain = door_render.plain_files([(found, None)] * 2, [], [self.DEPLOY])[self.DEPLOY]
+            return plain, self.reference(self.box({self.DEPLOY: (head, [], plain)}, apps=door_render.app_roots(found)))
+        plain, d = decided(self.app(directory={"include": "*"}))
+        self.assertIs(plain, True)
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        plain, d = decided(self.app())                  # the same Application with no directory field
+        self.assertIs(plain, False)
+        self.carded(d)
+
+        def app_set(**more):
+            one = self.app("{{name}}", **more)
+            return {"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "metadata": {"name": "more"},
+                    "spec": {"generators": [{"list": {"elements": [{"name": "other"}]}}],
+                             "template": {"metadata": one["metadata"], "spec": one["spec"]}}}
+        url, good = "https://github.com/one-org/cluster", self.folder()
+        kept = {"recurse: true": [self.app(directory={"recurse": True})],
+                "an include": [self.app(directory={"include": "*.json"})],
+                "an exclude": [self.app(directory={"exclude": "notes.yaml", "recurse": False})],
+                "a template of an ApplicationSet with the field": [app_set(directory={"include": "*"})],
+                "each of two sources of the folder": [good, self.folder("two", namespace="other")],
+                # a chart of a helm repository is a source of no folder, with no field of a tool too
+                "a chart of a helm repository": [good, self.app("two", None, chart="redis")],
+                "a source that is a reference alone": [good, at(self.folder("two", "apps/other"), "/spec/sources", [
+                    {"repoURL": "https://charts.example.com", "chart": "redis",
+                     "helm": {"valueFiles": ["$values/redis.yaml"]}}, {"repoURL": url, "ref": "values"}])]}
+        for what, apps in kept.items():
+            with self.subTest(passes=what):
+                plain, d = decided(*apps)
+                self.assertIs(plain, True)
+                self.assertEqual(d.kind, "own", d.why)
+        dropped = {"an empty directory field": [self.app(directory={})],
+                   "a directory field that is no object": [self.app(directory=True)],
+                   "recurse: false alone": [self.app(directory={"recurse": False})],
+                   "a recurse that is no true of YAML": [self.app(directory={"recurse": "true"})],
+                   "an empty include": [self.app(directory={"include": "", "exclude": ""})],
+                   "jsonnet options alone": [self.app(directory={"jsonnet": {"libs": ["vendor"]}})],
+                   "another field of it alone": [self.app(directory={"disableExtensionFilter": False})],
+                   "an include that a generator fills in": [app_set(directory={"include": "{{name}}"})],
+                   "a template of an ApplicationSet with no field": [app_set()],
+                   "the field beside a tool's": [self.app(directory={"include": "*"}, plugin={"name": "any"})],
+                   "a second source of the folder with no mode": [good, self.app("two", namespace="other")],
+                   # of another folder too: a plugin that the cluster discovers there gets the whole repository
+                   "a source with no mode of another folder": [good, self.app("two", "apps/other")],
+                   "such a source of an ApplicationSet": [good, app_set(path="apps/other")],
+                   "such a source of a folder above": [good, self.app("two", "apps")],
+                   "such a source of the top folder": [good, self.app("two", ".")],
+                   "such a source whose path is a template": [good, app_set(path="apps/{{name}}")],
+                   "such a source with no path": [good, at(self.folder("two", "apps/other"), "/spec/sources",
+                                                           [{"repoURL": url}])],
+                   "such a source with a reference and a path": [good, at(
+                       self.folder("two", "apps/other"), "/spec/sources", [
+                           {"repoURL": url, "ref": "values", "path": "apps/core/app"}])],
+                   "such a source with an empty chart": [good, self.app("two", chart="")],
+                   # the guards of the plain source itself: a chart's field, and a path that only a cluster knows
+                   "the folder's only source with a chart's field": [self.app(chart="", directory={"include": "*"})],
+                   "the folder's only source by a template's path": [app_set(path="apps/{{name}}",
+                                                                           directory={"include": "*"})],
+                   "a source whose chart is a template": [good, app_set(path=None, chart="{{chart}}")],
+                   "such a source among several": [good, at(self.folder("two", "apps/other"), "/spec/sources", [
+                       {"repoURL": url, "path": "apps/core/app"}])]}
+        for what, apps in dropped.items():
+            with self.subTest(card=what):
+                plain, d = decided(*apps)
+                self.assertIs(plain, False)
+                self.carded(d)
+        # a source of HEAD can still be the cluster's: the commit that writes the field does not pass by it
+        trees = [([(self.app(), "argocd/core.yaml")], None), ([(good, "argocd/core.yaml")], None)]
+        self.assertEqual(door_render.plain_files(trees, [], [self.DEPLOY]), {self.DEPLOY: False})
+        self.assertEqual(door_render.plain_files(trees[::-1], [], [self.DEPLOY]), {self.DEPLOY: False})
+        self.assertEqual(door_render.plain_files(trees[1:] * 2, [], [self.DEPLOY]), {self.DEPLOY: True})
+
+    def test_a_source_that_a_cluster_can_still_discover_leaves_no_file_plain(self):
+        """Bug (Hugo's read of a52d48723, T-13816, blocker 1): Argo CD gives a config management plugin the whole
+        repository, and a cluster discovers one for each source that names no type. So a source of ANOTHER folder
+        with no mode got a plugin that reads apps/core/app/deploy.json and writes its pod in another namespace,
+        while the door passed the file by the record. While any source of either tree can still be discovered (no
+        mode, a mode that Argo CD's NormalizeSource takes out, a path that the door cannot know), no file of the
+        repository is plain. Only a source that names Helm or Kustomize itself with an option that Argo CD keeps
+        stays a matter of its own folder, as a chart of a helm repository and a reference alone among several
+        sources apply no folder."""
+        head = json.dumps(self.pod(), indent=2)
+        url, good = "https://github.com/one-org/cluster", self.folder()
+
+        def marked(after, before=None):
+            trees = [([(a, f"argocd/{n}.yaml") for n, a in enumerate(found)], None)
+                     for found in (after if before is None else before, after)]
+            return door_render.plain_files(trees, [], [self.DEPLOY])[self.DEPLOY]
+
+        def app_set(**more):
+            one = self.app("{{name}}", **more)
+            return {"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "metadata": {"name": "more"},
+                    "spec": {"generators": [{"list": {"elements": [{"name": "other"}]}}],
+                             "template": {"metadata": one["metadata"], "spec": one["spec"]}}}
+        other = "apps/other"
+        found = [good, self.app("two", other)]
+        plain = marked(found)
+        self.assertIs(plain, False)
+        rows = door_render.app_roots([(a, "argocd/a.yaml") for a in found])
+        self.carded(self.reference(self.box({self.DEPLOY: (head, [], plain)}, apps=rows)))
+        discovered = {
+            "no mode, in an ApplicationSet": app_set(path=other),
+            "an empty directory field": self.app("two", other, directory={}),
+            "recurse: false alone": self.app("two", other, directory={"recurse": False}),
+            "empty Helm options": self.app("two", other, helm={}),
+            "empty Kustomize options": self.app("two", other, kustomize={}),
+            "Helm options that are no object": self.app("two", other, helm=True),
+            "a Helm option that is empty": self.app("two", other, helm={"values": "", "valueFiles": []}),
+            "a Helm option that is false": self.app("two", other, helm={"skipCrds": False}),
+            "a Helm option that an older Argo CD does not count": self.app("two", other, helm={"skipTests": True}),
+            "a Kustomize option that Argo CD does not count": self.app("two", other, kustomize={
+                "forceCommonLabels": True}),
+            "a Kustomize option that a generator fills in": app_set(path=other, kustomize={"namespace": "{{name}}"}),
+            "a Kustomize option of another type": self.app("two", other, kustomize={"namespace": ["other"]}),
+            "an option that Argo CD does not know": self.app("two", other, kustomize={"other": "x"}),
+            "a plugin": self.app("two", other, plugin={"name": "any"}),
+            "a plugin beside Helm options": self.app("two", other, plugin={}, helm={"values": "a: b\n"}),
+            "the directory field beside empty Helm options": self.app("two", other, directory={"include": "*"},
+                                                                      helm={}),
+            "an empty chart": self.app("two", other, chart=""),
+            # a path that only a cluster knows, with every word of the directory type (Hugo's read of a177c93ca,
+            # T-13823, blocker 1): the door cannot say which folder it is, and which files its filter takes
+            "the directory type by a template's path": app_set(path="apps/{{name}}", directory={"include": "*"}),
+            "the directory type with recurse by a template's path": app_set(path="{{path}}",
+                                                                             directory={"recurse": True}),
+            "the directory type with no path": self.app("two", None, directory={"include": "*"}),
+            "the directory type by a path that is no text": self.app("two", ["apps/other"],
+                                                                      directory={"include": "*"}),
+            "the directory type by a path that leaves the repository": self.app("two", "../other",
+                                                                                directory={"include": "*"}),
+            "a reference alone as the one source": at(self.folder("two", other), "/spec/source",
+                                                      {"repoURL": url, "ref": "values"}),
+            "one of several sources": at(self.folder("two", other), "/spec/sources", [{"repoURL": url,
+                                                                                       "path": other}]),
+        }
+        for what, app in discovered.items():
+            with self.subTest(discovered=what):
+                self.assertIs(marked([good, app]), False)
+                self.assertIs(marked([good], before=[good, app]), False)        # HEAD's can still be the cluster's
+        named = {
+            "a namespace of Kustomize": self.app("two", other, kustomize={"namespace": "other"}),
+            "images of Kustomize": self.app("two", other, kustomize={"images": ["a=b"]}),
+            "labels of Kustomize": self.app("two", other, kustomize={"commonLabels": {"a": "b"}}),
+            "values of Helm": self.app("two", other, helm={"values": "a: b\n"}),
+            "value files of Helm": self.app("two", other, helm={"valueFiles": ["values.yaml"]}),
+            "a release name of Helm": self.app("two", other, helm={"releaseName": "two"}),
+            "the directory type": self.folder("two", other),
+            "a chart of a helm repository": self.app("two", None, chart="redis"),
+            "a reference alone among several sources": at(self.folder("two", other), "/spec/sources", [
+                {"repoURL": "https://charts.example.com", "chart": "redis",
+                 "helm": {"valueFiles": ["$values/redis.yaml"]}}, {"repoURL": url, "ref": "values"}]),
+        }
+        for what, app in named.items():
+            with self.subTest(named=what):
+                self.assertIs(marked([good, app]), True)
+        # a source that names its tool still takes the mark from its own folder and the folders below it
+        self.assertIs(marked([good, self.app("two", kustomize={"namespace": "other"})]), False)
+        self.assertIs(marked([good, self.app("two", "apps", helm={"values": "a: b\n"})]), False)
+
+    def test_a_single_source_that_argo_cd_ignores_makes_no_file_plain(self):
+        """Bug (Hugo's read of a177c93ca, T-13823, blocker 2): an Application with spec.source AND spec.sources.
+        Argo CD ignores spec.source when spec.sources is not empty (GetSources and HasMultipleSources in
+        pkg/apis/application/v1alpha1/types.go). The mark read the two as one list, so with spec.source =
+        {path: apps/core/app, directory: {include: "*"}} and spec.sources = [{path: apps/core/app, directory:
+        {exclude: deploy.json}}] the ignored single source made deploy.json plain, and the door passed its
+        reference by the record, though the cluster applies no such file. The single source makes a file plain only
+        when there is no spec.sources (none, null or an empty list); beside any other spec.sources it proves
+        nothing. Its vetoes stay: a door that reads it as a source refuses more, never less."""
+        head = json.dumps(self.pod(), indent=2)
+        url = "https://github.com/one-org/cluster"
+
+        def source(path="apps/core/app", **more):
+            return dict({"repoURL": url, "path": path}, **more)
+
+        def marked(*apps, before=None):
+            trees = [([(a, f"argocd/{n}.yaml") for n, a in enumerate(found)], None)
+                     for found in (apps if before is None else before, apps)]
+            return door_render.plain_files(trees, [], [self.DEPLOY])[self.DEPLOY]
+
+        def app_set(app):
+            return {"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "metadata": {"name": "more"},
+                    "spec": {"generators": [{"list": {"elements": [{"name": "other"}]}}],
+                             "template": {"metadata": {"name": "{{name}}"}, "spec": app["spec"]}}}
+        left_out = source(directory={"exclude": "deploy.json"})
+        mixed = at(self.folder(), "/spec/sources", [left_out])
+        found = [(mixed, "argocd/core.yaml")]
+        plain = door_render.plain_files([(found, None)] * 2, [], [self.DEPLOY, KEY_PATH])
+        self.assertEqual(plain, {self.DEPLOY: False, KEY_PATH: True})     # the other file is the plural source's
+        self.carded(self.reference(self.box({self.DEPLOY: (head, [], plain[self.DEPLOY])},
+                                            apps=door_render.app_roots(found))))
+        ignored = {
+            "sources that leave the file out": mixed,
+            "the same in a template of an ApplicationSet": app_set(mixed),
+            "sources of another folder": at(self.folder(), "/spec/sources", [source("apps/other",
+                                                                                    directory={"include": "*"})]),
+            "a chart of a helm repository alone": at(self.folder(), "/spec/sources", [
+                {"repoURL": "https://charts.example.com", "chart": "redis"}]),
+            "a chart and a reference alone": at(self.folder(), "/spec/sources", [
+                {"repoURL": "https://charts.example.com", "chart": "redis",
+                 "helm": {"valueFiles": ["$values/redis.yaml"]}}, {"repoURL": url, "ref": "values"}]),
+            # what is no list of sources: Argo CD's reading of it is not the door's to guess
+            "sources that are no objects": at(self.folder(), "/spec/sources", ["apps/core/app"]),
+            "sources that are an object": at(self.folder(), "/spec/sources", {"path": "apps/core/app"}),
+            "sources that are a text": at(self.folder(), "/spec/sources", "apps/core/app"),
+            "sources that are a number": at(self.folder(), "/spec/sources", 0),
+            "sources that are false": at(self.folder(), "/spec/sources", False),
+        }
+        for what, app in ignored.items():
+            with self.subTest(ignored=what):
+                self.assertIs(marked(app), False)
+                self.assertIs(marked(app, before=[self.folder()]), False)   # HEAD's good source is no proof
+        # the single source counts where Argo CD uses it, and the plural ones where they select the file
+        selected = source(directory={"include": "deploy.json"})
+        shared = self.folder()
+        shared["spec"]["sources"] = [shared["spec"]["source"]]       # one object at both places, as a YAML alias
+        used = {
+            "no sources": [self.folder()],
+            "sources: null": [at(self.folder(), "/spec/sources", None)],
+            "an empty list of sources": [at(self.folder(), "/spec/sources", [])],
+            "sources that select the file": [at(self.folder(exclude="deploy.json"), "/spec/sources", [selected])],
+            "the second of the sources": [at(self.folder(exclude="deploy.json"), "/spec/sources", [left_out,
+                                                                                                   selected])],
+            "the same in a template of an ApplicationSet": [app_set(at(self.folder(exclude="deploy.json"),
+                                                                       "/spec/sources", [selected]))],
+            "the same source at both places": [shared],
+            "another Application of the folder": [mixed, self.folder("two")],
+        }
+        for what, apps in used.items():
+            with self.subTest(used=what):
+                self.assertIs(marked(*apps), True)
+        # the ignored single source still vetoes: it is read as a source wherever that refuses more
+        good = at(self.folder(), "/spec/sources", [source(directory={"include": "*"})])
+        self.assertIs(marked(good), True)
+        vetoes = {
+            "no mode, of another folder": source("apps/other"),
+            "no mode, of the folder": source(),
+            "a namespace of Kustomize on the folder": source(kustomize={"namespace": "other"}),
+            "values of Helm on a folder above": source("apps", helm={"values": "a: b\n"}),
+            "a plugin": source("apps/other", plugin={"name": "any"}),
+            "the directory type by a template's path": source("apps/{{name}}", directory={"include": "*"}),
+            "a reference alone": {"repoURL": url, "ref": "values"},
+        }
+        for what, single in vetoes.items():
+            with self.subTest(veto=what):
+                self.assertIs(marked(at(good, "/spec/source", single)), False)
+                self.assertIs(marked(good, before=[at(good, "/spec/source", single)]), False)
+        # and its filter is no veto: an ignored directory source that leaves the file out moves nothing
+        self.assertIs(marked(at(good, "/spec/source", left_out)), True)
+
+    def test_a_template_in_a_path_counts_before_the_path_is_cleaned(self):
+        """Bug (Hugo's read of ccf51a935, T-13836): the mark looked for a template in the source's path only after
+        inside() had normalized it, and normpath takes a template's part away with the .. that follows it. So an
+        ApplicationSet by the path apps/{{folder}}/../core/app with directory.include "*" read as a plain source of
+        apps/core/app: alone it marked deploy.json plain, and beside a good source it took no mark away, in either
+        tree. Argo CD fills the template in first: with folder = core/app the source is apps/core/core/app, and
+        with another value any folder. The mark reads the path as it is written, before any cleaning; and a
+        reference whose name is a template is no reference alone, because a generator can leave it empty."""
+        head = json.dumps(self.pod(), indent=2)
+        url, good = "https://github.com/one-org/cluster", self.folder()
+
+        def marked(after, before=None):
+            trees = [([(a, f"argocd/{n}.yaml") for n, a in enumerate(found)], None)
+                     for found in (after if before is None else before, after)]
+            return door_render.plain_files(trees, [], [self.DEPLOY])[self.DEPLOY]
+
+        def app_set(app):
+            return {"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "metadata": {"name": "more"},
+                    "spec": {"generators": [{"list": {"elements": [{"folder": "core/app"}]}}],
+                             "template": {"metadata": {"name": "more"}, "spec": app["spec"]}}}
+
+        def by(path):
+            return app_set(self.app("more", path, directory={"include": "*"}))
+        hugo = by("apps/{{folder}}/../core/app")
+        found = [(hugo, "argocd/more.yaml")]
+        plain = door_render.plain_files([(found, None)] * 2, [], [self.DEPLOY])[self.DEPLOY]
+        self.assertIs(plain, False)
+        self.carded(self.reference(self.box({self.DEPLOY: (head, [], plain)}, apps=door_render.app_roots(found))))
+        self.assertIs(marked([by("apps/core/app")]), True)            # a template's path of plain text still counts
+        self.assertIs(marked([good]), True)
+        cleaned = {
+            "Hugo's path": hugo,
+            "a template first": by("{{folder}}/../apps/core/app"),
+            "a template last": by("apps/core/app/{{folder}}/.."),
+            "a template after a slash": by("/{{folder}}/../apps/core/app"),
+            "a template in a part that is cleaned away": by("apps/x{{folder}}y/../core/app"),
+            "a template under another folder": by("apps/other/{{folder}}/.."),
+            "such a path with recurse": app_set(self.app("more", "apps/{{folder}}/../core",
+                                                         directory={"recurse": True})),
+            "such a path among several sources": app_set(at(self.folder("more", "apps/other"), "/spec/sources", [
+                {"repoURL": url, "path": "apps/{{folder}}/../core/app", "directory": {"include": "*"}}])),
+            "such a path in a single source that Argo CD ignores": app_set(at(
+                self.app("more", "apps/{{folder}}/../core/app", directory={"include": "*"}), "/spec/sources", [
+                    {"repoURL": url, "path": "apps/core/app", "directory": {"include": "*"}}])),
+            "a reference by a template among several sources": app_set(at(
+                self.folder("more"), "/spec/sources", [
+                    {"repoURL": "https://charts.example.com", "chart": "redis"},
+                    {"repoURL": url, "ref": "{{folder}}"}])),
+        }
+        for what, app in cleaned.items():
+            with self.subTest(cleaned=what):
+                self.assertIs(marked([app]), False)                               # alone, in both trees
+                self.assertIs(marked([good, app]), False)                         # beside a good source
+                self.assertIs(marked([good], before=[good, app]), False)          # HEAD's can still be the cluster's
+                self.assertIs(marked([good, app], before=[good]), False)          # and the commit's own
+
+    def test_a_reference_whose_name_is_a_template_is_no_reference_alone(self):
+        """The fixture "a reference by a template among several sources" of the test above, on its own (Vera's
+        read of d22f370dc, T-13853: in the tests' commit an assert before it stopped that test, so its red was
+        never seen). A source that is a reference alone among several applies no folder, and the mark skips it;
+        one whose name is a template can come out with no name, and is then a source with no path, which a cluster
+        can discover a plugin for. So it leaves no file plain, in either tree; the same source by a name of plain
+        text takes no mark away."""
+        url, good = "https://github.com/one-org/cluster", self.folder()
+
+        def marked(after, before=None):
+            trees = [([(a, f"argocd/{n}.yaml") for n, a in enumerate(found)], None)
+                     for found in (after if before is None else before, after)]
+            return door_render.plain_files(trees, [], [self.DEPLOY])[self.DEPLOY]
+
+        def referred(name, app):
+            app = at(app, "/spec/sources", [{"repoURL": "https://charts.example.com", "chart": "redis"},
+                                            {"repoURL": url, "ref": name}])
+            return {"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "metadata": {"name": "more"},
+                    "spec": {"generators": [{"list": {"elements": [{"folder": "core/app"}]}}],
+                             "template": {"metadata": {"name": "more"}, "spec": app["spec"]}}}
+        for what, app in (("beside a single source that Argo CD ignores", self.folder("more")),
+                          ("beside a single source of another folder", self.folder("more", "apps/other"))):
+            for name in ("{{folder}}", "values-{{folder}}"):
+                with self.subTest(what=what, name=name):
+                    self.assertIs(marked([good, referred(name, app)]), False)
+                    self.assertIs(marked([good], before=[good, referred(name, app)]), False)
+                    self.assertIs(marked([good, referred(name, app)], before=[good]), False)
+            with self.subTest(what=what, name="values"):
+                self.assertIs(marked([good, referred("values", app)]), True)
+
+    def test_a_file_that_a_chart_takes_as_its_values_is_no_plain_file(self):
+        """Bug (Hugo's read of d22f370dc, T-13852, finding 1): one file can be a manifest of a plain folder and the
+        values of a chart at once. An ApplicationSet of the repository with a chart of a helm repository and a
+        reference alone names its value file as $values/apps/core/{{folder}}/../deploy.json: with folder = app/sub
+        that is apps/core/app/deploy.json, the Deployment that the folder's plain source applies. The box's list of
+        value files cleans the path first and holds apps/core/deploy.json, so the door found no values in the file,
+        the mark skipped both sources (a chart of a helm repository, a reference alone), and the pod's new reference
+        passed by the record, though the chart can write the file's spec into a pod of another namespace. A value
+        file or a file parameter whose name holds a template, or that is no text, leaves no file plain, in either
+        tree and before each skip; and a file that a source names as its values from another source ($ref/path) is
+        not plain, under each path at which a link shows it."""
+        head = json.dumps(self.pod(), indent=2)
+        url, good = "https://github.com/one-org/cluster", self.folder()
+
+        def chart(**helm):
+            "An ApplicationSet of a chart of a helm repository, with its values from a reference alone."
+            return {"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "metadata": {"name": "more"},
+                    "spec": {"generators": [{"list": {"elements": [{"folder": "app/sub"}]}}],
+                             "template": {"metadata": {"name": "more"}, "spec": {
+                                 "project": "default", "destination": {"name": "in-cluster", "namespace": "other"},
+                                 "sources": [{"repoURL": "https://charts.example.com", "chart": "redis",
+                                              "targetRevision": "1.0.0", "helm": helm},
+                                             {"repoURL": url, "ref": "values"}]}}}}
+
+        def trees(after, before=None):
+            return [([(a, f"argocd/{n}.yaml") for n, a in enumerate(found)], None)
+                    for found in (after if before is None else before, after)]
+
+        def marked(after, before=None, links=()):
+            return door_render.plain_files(trees(after, before), list(links), [self.DEPLOY])[self.DEPLOY]
+
+        def decided(after, before=None, links=()):
+            "(the box's mark, the decision on the pod's new reference) with the box's own lists of HEAD's tree"
+            both = trees(after, before)
+            plain = door_render.plain_files(both, list(links), [self.DEPLOY])[self.DEPLOY]
+            values = door_render.chart_values(both[0][0])
+            self.assertFalse([v for v in values if door_targets.fnmatch.fnmatchcase(self.DEPLOY, v["path"])], values)
+            return plain, self.reference(self.box({self.DEPLOY: (head, [], plain)}, values=values,
+                                                  apps=door_render.app_roots(both[0][0])))
+        # the same tree with a value file of another name: the mark stays, and the record passes
+        plain, d = decided([good, chart(valueFiles=["$values/redis.yaml"])])
+        self.assertIs(plain, True)
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        alias = [("apps/alias", "apps/core/app")]
+        whole = {
+            "Hugo's input": dict(after=[good, chart(valueFiles=["$values/apps/core/{{folder}}/../deploy.json"])]),
+            "the same of HEAD alone": dict(after=[good], before=[good, chart(valueFiles=[
+                "$values/apps/core/{{folder}}/../deploy.json"])]),
+            "the same as a file parameter": dict(after=[good, chart(fileParameters=[
+                {"name": "spec", "path": "$values/apps/core/{{folder}}/../deploy.json"}])]),
+            "the file by the path of a link": dict(after=[good, chart(valueFiles=["$values/apps/alias/deploy.json"])],
+                                                   links=alias),
+            "the file by its own path, of the commit alone": dict(
+                after=[good, chart(valueFiles=["$values/apps/core/app/deploy.json"])], before=[good]),
+        }
+        for what, case in whole.items():
+            with self.subTest(whole=what):
+                plain, d = decided(**case)
+                self.assertIs(plain, False)
+                self.carded(d)
+        templates = {
+            "a template in the path": chart(valueFiles=["$values/apps/{{folder}}/deploy.json"]),
+            "a template that the cleaning takes away": chart(valueFiles=["$values/apps/core/{{folder}}/../x.json"]),
+            "a template for the whole name": chart(valueFiles=["{{file}}"]),
+            "a template for the reference": chart(valueFiles=["${{folder}}/redis.yaml"]),
+            "a template after a name of plain text": chart(valueFiles=["$values/redis.yaml", "{{file}}"]),
+            "a file parameter by a template": chart(fileParameters=[{"name": "spec", "path": "{{file}}"}]),
+            "a value file that is no text": chart(valueFiles=[["$values/redis.yaml"]]),
+            "value files that are no list": chart(valueFiles={"a": "$values/redis.yaml"}),
+            "a file parameter whose path is no text": chart(fileParameters=[{"name": "spec", "path": 7}]),
+            "file parameters that are no list": chart(fileParameters={"name": "spec", "path": "x"}),
+            "a chart of the repository, of another folder": self.app("two", "apps/other", helm={
+                "valueFiles": ["{{file}}"]}),
+            "a single source that Argo CD ignores": at(
+                self.app("two", None, chart="redis", helm={"valueFiles": ["{{file}}"]}), "/spec/sources", [
+                    {"repoURL": url, "path": "apps/other", "directory": {"include": "*"}}]),
+        }
+        for what, app in templates.items():
+            with self.subTest(template=what):
+                self.assertIs(marked([good, app]), False)
+                self.assertIs(marked([good], before=[good, app]), False)        # HEAD's can still be the cluster's
+                self.assertIs(marked([good, app], before=[good]), False)        # and the commit's own
+        named = {
+            "its own path": (chart(valueFiles=["$values/apps/core/app/deploy.json"]), ()),
+            "a path that cleans to its own": (chart(valueFiles=["$values/apps/core/app/../app/deploy.json"]), ()),
+            "a path from the top folder": (chart(valueFiles=["$values//apps/core/app/deploy.json"]), ()),
+            "its own path after another file": (chart(valueFiles=["$values/redis.yaml",
+                                                                  "$values/apps/core/app/deploy.json"]), ()),
+            "value files that are one text": (chart(valueFiles="$values/apps/core/app/deploy.json"), ()),
+            "a file parameter": (chart(fileParameters=[{"name": "spec",
+                                                        "path": "$values/apps/core/app/deploy.json"}]), ()),
+            "the path of a link to its folder": (chart(valueFiles=["$values/apps/alias/deploy.json"]), alias),
+            "the path of a link to the file": (chart(valueFiles=["$values/values/pay.json"]),
+                                               [("values/pay.json", self.DEPLOY)]),
+        }
+        for what, (app, links) in named.items():
+            with self.subTest(named=what):
+                self.assertIs(marked([good, app], links=links), False)
+                self.assertIs(marked([good], before=[good, app], links=links), False)
+                self.assertIs(marked([good, app], before=[good], links=links), False)
+        others = {
+            "another file of the folder": (chart(valueFiles=["$values/apps/core/app/values.json"]), ()),
+            "the folder": (chart(valueFiles=["$values/apps/core/app"]), ()),
+            "a file of that name in another folder": (chart(valueFiles=["$values/apps/other/deploy.json"]), ()),
+            "a file parameter of another file": (chart(fileParameters=[{"name": "spec",
+                                                                        "path": "$values/redis.yaml"}]), ()),
+            "a file parameter with no path": (chart(fileParameters=[{"name": "spec"}]), ()),
+            "the chart's own value file": (chart(valueFiles=["values-prod.yaml"]), ()),
+            "no value file": (chart(), ()),
+            "a link of another folder": (chart(valueFiles=["$values/apps/alias/deploy.json"]),
+                                         [("apps/alias", "apps/other")]),
+        }
+        for what, (app, links) in others.items():
+            with self.subTest(other=what):
+                self.assertIs(marked([good, app], links=links), True)
+
+    def test_a_record_s_object_that_is_at_head_in_another_place_is_no_new_object(self):
+        """Bug (Hugo's read of d22f370dc, T-13852, finding 2): the door finds an object at HEAD by its place, the
+        root of the first Application that applies its file. An Application with spec.source = {path:
+        apps/core/app} and spec.sources = [{path: apps/core, directory: {recurse: true}}] gives two rows, the single
+        source's first, which Argo CD ignores. One commit moves an ExternalSecret from apps/core/app to
+        apps/core/more and changes its item of the store to a signed record's, with the same namespace and name:
+        the file at HEAD is of the place apps/core/app and the new one of apps/core, so the rule saw a new object,
+        and the record passed a change of an object that a cluster runs. No record passes an object whose group,
+        kind, namespace and name an object at HEAD of any file of the commit has, whatever its place."""
+        url = "https://github.com/one-org/cluster"
+        was, now = KEY_PATH, "apps/core/more/pay-secret.json"
+        app = at(self.folder(), "/spec/sources", [{"repoURL": url, "path": "apps/core",
+                                                   "directory": {"recurse": True}}])
+        found = [(app, "argocd/core.yaml")]
+        rows = door_render.app_roots(found)
+        self.assertEqual([(r["root"], r["recurse"], r["namespace"]) for r in rows],
+                         [("apps/core/app", False, "core"), ("apps/core", True, "core")])
+        plain = door_render.plain_files([(found, None)] * 2, [], [was, now])
+        self.assertEqual(plain, {was: True, now: True})
+        other = key_other("another item of the store")
+
+        def decided(head, apps=rows):
+            "A commit that deletes the file of HEAD and writes the record's object in a file of the other folder."
+            report = dict(self.box({was: (json.dumps(head, indent=2), [], plain[was]),
+                                    now: (None, [], plain[now])}), apps=apps)
+            files = [(now, json.dumps(KEY_OBJECT, indent=2).encode(), "100644"), (was, None, "100644")]
+            return door_targets.gitops_files({"store_keys": lambda: [dict(KEY_RECORD)]}, "push", GITOPS, {}, files,
+                                             report)
+        # with no such object at HEAD, the record's object is new, and passes
+        absent = {"a pod": self.pod(),
+                  "the object of another name": at(at(other, "/metadata/name", "pay-token-a1b2c3"),
+                                                   "/spec/target/name", "pay-token-a1b2c3"),
+                  "the object of another namespace": at(other, "/metadata/namespace", "other")}
+        for what, head in absent.items():
+            with self.subTest(absent=what):
+                d = decided(head)
+                self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        at_head = {"moved and changed": (other, rows),
+                   "the same by the group's older version": (at(other, "/apiVersion", "external-secrets.io/v1beta1"),
+                                                             rows),
+                   "the same in a List": ({"apiVersion": "v1", "kind": "List", "items": [other]}, rows),
+                   "the same where the door knows no Application": (other, []),
+                   "the same with no reading of the Applications": (other, None),
+                   "moved as it is": (copy.deepcopy(KEY_OBJECT), rows),
+                   # the box found no ExternalSecret in the tree here (box): the commit's own file alone says it
+                   "the same with no namespace of its own": (key_other("no namespace of its own"), rows)}
+        for what, (head, apps) in at_head.items():
+            with self.subTest(at_head=what):
+                d = decided(head, apps)
+                self.assertEqual(d.kind, "refused", d.why)
+                self.assertIn(f"{now}: an external-secrets kind", d.why)
+                self.assertNotIn("key record", d.why)
+        # the rule itself: the same object under two places, and under one
+        for place, said in ((("core", "apps/core/app"), "which no commit passes"),
+                            (("core", "apps/core"), "a change of ExternalSecret core/pay-secret-a1b2c3 at HEAD")):
+            with self.subTest(place=place):
+                passed = []
+                why, _cards = door_targets.secret_rule([(other, place)], [(copy.deepcopy(KEY_OBJECT),
+                                                                           ("core", "apps/core"))], now,
+                                                       keys=lambda: [dict(KEY_RECORD)], passed=passed, elsewhere=())
+                self.assertIn(f"{now}: an external-secrets kind", str(why))
+                self.assertIn(said, str(why))
+                self.assertEqual(passed, [])
+        passed = []
+        why, _cards = door_targets.secret_rule([], [(copy.deepcopy(KEY_OBJECT), ("core", "apps/core"))], now,
+                                               keys=lambda: [dict(KEY_RECORD)], passed=passed, elsewhere=())
+        self.assertEqual((why, [record for _o, record in passed]), (None, [KEY_RECORD]))
+        # the commit's side alone (Tess's read of dba8af990, T-14082, gap 2): an object at HEAD with no namespace of
+        # its own, in another place of the commit, with a tree in which the box found no ExternalSecret
+        with self.subTest(at_head="no namespace of its own, by the commit's files alone"):
+            passed = []
+            why, _cards = door_targets.secret_rule(
+                [(key_other("no namespace of its own"), ("core", "apps/core/app"))],
+                [(copy.deepcopy(KEY_OBJECT), ("core", "apps/core"))], now, keys=lambda: [dict(KEY_RECORD)],
+                passed=passed, elsewhere=set())
+            self.assertIn(f"{now}: an external-secrets kind, which no commit passes", str(why))
+            self.assertEqual(passed, [])
+
+    def test_the_rule_passes_no_record_s_object_for_a_caller_that_gives_no_reading_of_the_tree(self):
+        """Hardening (Tess's read of dba8af990, T-14082, note 1): secret_rule's elsewhere was () where a caller gave
+        none, which says that the tree at HEAD was read and holds no ExternalSecret. A later caller with key records
+        and no elsewhere would pass a record's object with no look at the whole tree. With none given, nobody read
+        the tree, and no record passes an object; a caller that read it and found none says so."""
+        after = [(copy.deepcopy(KEY_OBJECT), ("core", "apps/core"))]
+        for what, more, passes in (("none given", {}, False), ("a tree that nobody read", {"elsewhere": None}, False),
+                                   ("a tree with none, as a tuple", {"elsewhere": ()}, True),
+                                   ("a tree with none, as a set", {"elsewhere": set()}, True)):
+            with self.subTest(elsewhere=what):
+                passed = []
+                why, _cards = door_targets.secret_rule([], copy.deepcopy(after), KEY_PATH,
+                                                       keys=lambda: [dict(KEY_RECORD)], passed=passed, **more)
+                self.assertEqual((why is None, [record for _o, record in passed]),
+                                 (passes, [KEY_RECORD] if passes else []), why)
+                if not passes:
+                    self.assertIn(f"{KEY_PATH}: an external-secrets kind, which no commit passes", str(why))
+
+    def test_the_tree_of_the_render_tests_holds_no_text_that_stops_the_reading(self):
+        """Bug of the tests (Vera's read of dba8af990, T-14075, finding 1): CLUSTER, and so SECRET_TREE, holds a
+        chart's template that writes whatever a value holds (extra.yaml: tpl, and no kind), which head_secrets
+        rightly takes for a file that can make an ExternalSecret. So with helm every push of StoreKeyRendered on
+        SECRET_TREE got no list: its pass was refused, and its unread cases were refused for that file and not
+        for their own. StoreKeyRendered.TREE has a template of another kind there. This test needs no helm, so it
+        reads the text alone: it takes each YAML file with a template for one that the parser does not read, and
+        asks makes_secret for the whole file, as head_secrets does."""
+        template = StoreKeyRendered.TEMPLATE
+
+        def stops(tree):
+            return sorted(path for path, text in tree.items() if isinstance(text, str) and "{{" in text and
+                          path.lower().endswith((".yaml", ".yml")) and door_render.makes_secret(text))
+        self.assertEqual(stops(CLUSTER), [template])
+        self.assertEqual(stops(SECRET_TREE), [template])
+        self.assertEqual(stops(StoreKeyRendered.TREE), [])
+        self.assertEqual({path: text for path, text in StoreKeyRendered.TREE.items() if path != template},
+                         {path: text for path, text in SECRET_TREE.items() if path != template})
+        self.assertIn("{{", StoreKeyRendered.TREE[template])
+
+    def test_a_record_s_object_that_is_at_head_in_a_file_that_the_commit_leaves_is_no_new_object(self):
+        """Bug (found in T-13856, on f02de88ce): the rule looked for the record's object at HEAD in the files of the
+        commit alone. A commit that copies an ExternalSecret of HEAD into a new file, with the item of the store of
+        a second signed record, leaves the old file as it is: the rule saw a new object, and the record passed a
+        change of an object that a cluster runs. The render box reads the whole tree at HEAD and gives each
+        ExternalSecret that it found as [group, namespace, name] (head_secrets), or none where it could not read a
+        file that can hold one. No record passes an object that the box found, one that an object with no
+        namespace of its own can be (its Application gives the namespace), or with a box that gives no such list."""
+        key = ["external-secrets.io", "core", "pay-secret-a1b2c3"]
+
+        def decided(report):
+            files = [(KEY_PATH, json.dumps(KEY_OBJECT, indent=2).encode(), "100644")]
+            return door_targets.gitops_files({"store_keys": lambda: [dict(KEY_RECORD)]}, "push", GITOPS, {}, files,
+                                             report)
+
+        def box(**more):
+            return self.box({KEY_PATH: (None, [], True)}, **more)
+        absent = {"no ExternalSecret at HEAD": [],
+                  "one of another name": [["external-secrets.io", "core", "pay-token-a1b2c3"]],
+                  "one of another namespace": [["external-secrets.io", "other", "pay-secret-a1b2c3"]],
+                  "one of another group": [["kubernetes-client.io", "core", "pay-secret-a1b2c3"]]}
+        for what, found in absent.items():
+            with self.subTest(absent=what):
+                d = decided(box(head_secrets=found))
+                self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        less = box()
+        del less["head_secrets"]
+        at_head = {"the same object in a file that the commit leaves": box(head_secrets=[key]),
+                   "the same beside others": box(head_secrets=absent["one of another name"] + [key]),
+                   "the same with no namespace of its own": box(head_secrets=[[key[0], "", key[2]]]),
+                   "a tree that the box could not read": box(head_secrets=None),
+                   "an older box, which gives no list": less,
+                   "a list that is no list": box(head_secrets="external-secrets.io"),
+                   "a list of other things": box(head_secrets=[key[:2]]),
+                   "a list with a name that is no text": box(head_secrets=[key[:2] + [7]]),
+                   "a mapping": box(head_secrets={"core": key}),
+                   "a word that is not the box's": box(head_secrets=True)}
+        for what, report in at_head.items():
+            with self.subTest(at_head=what):
+                d = decided(report)
+                self.assertEqual(d.kind, "refused", d.why)
+                self.assertIn(f"{KEY_PATH}: an external-secrets kind", d.why)
+                self.assertNotIn("key record", d.why)
+        # in a file of the commit too, an object at HEAD with no namespace of its own can be the record's
+        bare = key_other("another item of the store")
+        del bare["metadata"]["namespace"]
+        d = decided(self.box({KEY_PATH: (json.dumps(bare, indent=2), [], True)}))
+        self.assertEqual(d.kind, "refused", d.why)
+        self.assertNotIn("key record", d.why)
+        # the rule itself: what the box found (elsewhere), none for a tree that it did not read
+        after = [(copy.deepcopy(KEY_OBJECT), ("core", "apps/core"))]
+        for elsewhere, passes in ((set(), True), ({("external-secrets.io", "other", "pay-secret-a1b2c3")}, True),
+                                  ({tuple(key)}, False), ({(key[0], "", key[2])}, False), (None, False)):
+            with self.subTest(elsewhere=elsewhere):
+                passed = []
+                why, _cards = door_targets.secret_rule([], after, KEY_PATH, keys=lambda: [dict(KEY_RECORD)],
+                                                       passed=passed, elsewhere=elsewhere)
+                self.assertEqual((why is None, [record for _o, record in passed]),
+                                 (passes, [KEY_RECORD] if passes else []), why)
+
+    def test_the_tree_at_head_gives_each_external_secret_on_a_machine_with_no_helm(self):
+        """The box's reading of the whole tree at HEAD (door_render.head_secrets) on every machine: StoreKeyRendered
+        needs helm, which a machine of the checks does not have (T-14049). The parser here is a stand-in: it reads
+        a document's object from the document's own "#= " line, and reads no document without one. The list holds
+        each ExternalSecret of a .yaml, .yml or .json file. A file with a document that the parser does not read
+        gives no list where its whole text can make one (Felix, 21 December 2026): the word in any case, also over
+        a joined line, an escape, a kind of the lowest indent that is no plain word, or templates and no kind. A
+        chart's template of another kind gives a list, also with a template's line alone between two marks and
+        with a kind that is a template deeper in it."""
+        key = ["external-secrets.io", "core", "pay-secret-a1b2c3"]
+
+        def parser(_runner, texts):
+            lines = [next((x for x in text.split("\n") if x.startswith("#= ")), None) for text in texts]
+            return [json.loads(line[3:]) if line else None for line in lines]
+
+        def es(name="pay-secret-a1b2c3", namespace="core", kind="ExternalSecret"):
+            meta = dict({"name": name}, **({} if namespace is None else {"namespace": namespace}))
+            return {"apiVersion": "external-secrets.io/v1", "kind": kind, "metadata": meta, "spec": {}}
+
+        def doc(o, text="a: 1\n"):
+            return "#= " + json.dumps(o) + "\n" + text
+
+        def found(tree):
+            folder = tempfile.mkdtemp(prefix="door-head-secrets-")
+            self.addCleanup(shutil.rmtree, folder, True)
+            for path, data in tree.items():
+                full = os.path.join(folder, *path.split("/"))
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "wb") as f:
+                    f.write(data if isinstance(data, bytes) else data.encode())
+            with patch.object(door_render, "read_yaml", parser):
+                return door_render.head_secrets(None, folder)
+        deployment = {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "api"}}
+        base = {
+            "apps/a.yaml": doc(deployment),
+            "charts/x/templates/d.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n"
+                                         "  name: {{ .Release.Name }}-more\nspec:\n  volumes:\n"
+                                         "    - kind: {{ .Values.kind }}\n",
+            "charts/x/templates/jobs.yaml": "{{- range .Values.jobs }}\n---\napiVersion: batch/v1\nkind: Job\n"
+                                            "metadata:\n  name: {{ . }}\n{{- end }}\n",
+            "charts/x/values.yaml": doc({"image": "{{ .Values.tag }}"}, 'image: "{{ .Values.tag }}"\n'),
+            "notes/patch.yaml": "- op: replace\n  path: /spec/replicas\n",
+            "notes/README.md": "kind: ExternalSecret {{ x }}\n",
+            "notes/other.yml": doc(es("pay-token-a1b2c3")),
+        }
+        token = ["external-secrets.io", "core", "pay-token-a1b2c3"]
+        self.assertEqual(found(base), [token])
+        holds = {
+            "a .yaml file": {"old/es.yaml": doc(es())},
+            "a file with its name in capitals": {"old/ES.YML": doc(es())},
+            "a later document of a file": {"old/two.yaml": doc(deployment) + "---\n" + doc(es())},
+            "a JSON file": {"old/es.json": json.dumps(es(), indent=2)},
+            "a JSON file that writes the kind with escapes": {
+                "old/es.json": json.dumps(es()).replace('"kind"', '"k\\u0069nd"')
+                                               .replace("ExternalSecret", "External\\u0053ecret")},
+            "an item of a list that gives it its kind": {
+                "old/list.json": json.dumps({"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecretList",
+                                             "items": [{"metadata": {"name": key[2], "namespace": "core"}}]})},
+        }
+        for what, more in holds.items():
+            with self.subTest(holds=what):
+                self.assertEqual(found(dict(base, **more)), [key, token])
+        self.assertEqual(found(dict(base, **{"old/es.yaml": doc(es(namespace=None))})),
+                         [["external-secrets.io", "", key[2]], token])
+        unread = {
+            "a template of the kind with a name that is a template": {
+                "t/es.yaml": "apiVersion: external-secrets.io/v1\nkind: ExternalSecret\nmetadata:\n"
+                             "  name: {{ .Release.Name }}-secret\n"},
+            "the word in another case, deeper": {
+                "t/es.yaml": "kind: ConfigMap\ndata:\n  a: externalsecret {{ x }}\n"},
+            "the word over a joined line": {
+                "t/es.yaml": 'kind: ConfigMap\ndata:\n  a: "External\\\n    Secret"\n  b: {{ x }}\n'},
+            "an escape": {"t/es.yaml": 'kind: ConfigMap\ndata:\n  a: "\\u0045xternal"\n  b: {{ x }}\n'},
+            "a kind that is a template": {"t/es.yaml": "apiVersion: v1\nkind: {{ .Values.kind }}\n"},
+            "a kind in quotation marks": {"t/es.yaml": 'kind: "ConfigMap"\nname: {{ x }}\n'},
+            "a kind of the lowest indent that is a template, after a plain one deeper": {
+                "t/es.yaml": "spec:\n  ref:\n    kind: Issuer\nkind: {{ .Values.kind }}\n"},
+            "templates and no kind at all": {"t/es.yaml": '{{ include "stack.object" . }}\n'},
+            "an object whose kind is a template": {
+                "t/es.yaml": doc({"kind": "{{ .Values.kind }}", "metadata": {"name": "x"}})},
+            "an ExternalSecret whose name is a template": {"t/es.yaml": doc(es(name="{{ .Release.Name }}"))},
+            "an ExternalSecret with no name": {
+                "t/es.yaml": doc({"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+                                  "metadata": {"generateName": "pay-"}})},
+            "an object with no kind beside a line that starts with a template": {
+                "t/es.yaml": doc({"a": 1}, "{{- if .Values.on }}\na: 1\n")},
+            "a file that is no text": {"t/raw.yaml": b"kind: \xff\xfe\n"},
+            "a file over the size that the box reads": {"t/big.yaml": "# " + "x" * door_render.READ_MAX + "\n"},
+            "a JSON file that is no JSON, with the word": {"t/es.json": '{"kind": "ExternalSecret",}'},
+            "a JSON file with a key twice": {"t/es.json": '{"kind": "ExternalSecret", "kind": "ConfigMap"}'},
+            "a stream that no reader splits, with the word": {"t/es.yaml": "--- # ExternalSecret\na: 1\n"},
+            # Tess's read of dba8af990 (T-14082, gap 1): the texts of an ExternalSecret that are no text
+            "an ExternalSecret with no apiVersion": {
+                "t/es.yaml": doc({"kind": "ExternalSecret", "metadata": {"name": key[2], "namespace": "core"}})},
+            "an ExternalSecret whose apiVersion is no text": {"t/es.yaml": doc(dict(es(), apiVersion=7))},
+            "an ExternalSecret whose namespace is no text": {"t/es.yaml": doc(es(namespace=7))},
+            # Vera's read of dba8af990 (T-14075, finding 2): a list's own kind is a plain word, and Kubernetes
+            # applies its items, whose kind a value can give; the word is in the chart's values alone
+            "a list whose item's kind is a template": {
+                "t/list.yaml": "apiVersion: v1\nkind: List\nitems:\n  - apiVersion: external-secrets.io/v1\n"
+                               "    kind: {{ .Values.kind }}\n    metadata:\n      name: pay-secret-a1b2c3\n"
+                               "      namespace: core\n"},
+            "a list whose items a value gives": {
+                "t/list.yaml": "apiVersion: v1\nkind: ConfigMapList\nitems: {{ toYaml .Values.items | nindent 2 }}\n"},
+            "a list with its keys in quotation marks, of an indent of its own": {
+                "t/list.yaml": '  "kind": List\n  "items":\n    - apiVersion: external-secrets.io/v1\n'
+                               "      kind: {{ .Values.kind }}\n"},
+        }
+        for what, more in unread.items():
+            with self.subTest(unread=what):
+                self.assertIsNone(found(dict(base, **more)))
+        others = {
+            "a JSON file that is no JSON": {"t/bad.json": '{"a": 1,}'},
+            "an ExternalSecret of another namespace": {"t/es.yaml": doc(es(namespace="other"))},
+            "another kind of the group": {"t/store.yaml": doc(es(kind="SecretStore"))},
+            "a stream that no reader splits": {"t/notes.yaml": "--- # notes\nkind: ConfigMap\n"},
+            # items deeper than the kind are a field of the object, and make no list of it
+            "a chart's template of another kind with items deeper in it": {
+                "charts/x/templates/v.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n"
+                                             "  name: {{ .Release.Name }}-v\nspec:\n  volumes:\n    - configMap:\n"
+                                             "        items:\n          - key: a\n"
+                                             "            kind: {{ .Values.kind }}\n"},
+        }
+        for what, more in others.items():
+            with self.subTest(others=what):
+                got = found(dict(base, **more))
+                self.assertIsNotNone(got)
+                self.assertNotIn(key, got)
+                self.assertIn(token, got)
+
+    def test_a_file_that_the_folder_s_filter_leaves_out_keeps_the_card(self):
+        """Bug (Hugo's read of a52d48723, T-13816, blocker 2): the mark dropped the source's filters, so with
+        directory.exclude: deploy.json on the folder's source the file still counted as plain and the door passed
+        its reference by the record, though that source applies no such file. One source of the tree after the
+        commit must select the file for certain, as Argo CD's findManifests does (reposerver/repository, read at
+        v3.2.0): a name that ends in .yaml, .yml or .json; the folder itself, or one below it with recurse: true;
+        and the path from the source's folder, which the exclude must not match and the include, if any, must
+        match, each a glob of gobwas/glob with no separator (a * takes a / too). A glob that the box does not
+        evaluate exactly is no proof: the card stays."""
+        head = json.dumps(self.pod(), indent=2)
+        found = [(self.folder(exclude="deploy.json"), "argocd/core.yaml")]
+        plain = door_render.plain_files([(found, None)] * 2, [], [self.DEPLOY, KEY_PATH])
+        self.assertEqual(plain, {self.DEPLOY: False, KEY_PATH: True})
+        self.carded(self.reference(self.box({self.DEPLOY: (head, [], plain[self.DEPLOY])},
+                                            apps=door_render.app_roots(found))))
+        below = "apps/core/app/more/deploy.json"
+
+        def marked(path=self.DEPLOY, **directory):
+            found = [(self.app(directory=directory), "argocd/core.yaml")]
+            return door_render.plain_files([(found, None)] * 2, [], [path])[path]
+        selected = [
+            dict(include="*"), dict(include="**"), dict(include="*.json"), dict(include="deploy.json"),
+            dict(include="dep?oy.json"), dict(include="{*.yaml,*.json}"), dict(include="de{x,ploy}.json"),
+            dict(include="*", exclude=""), dict(include="*", exclude=None),
+            dict(exclude="notes.yaml"), dict(exclude="*.yaml"), dict(exclude="{config.json,env/*}"),
+            dict(exclude="deploy.jso"), dict(exclude="eploy.json"), dict(exclude="deploy.json?"),
+            dict(exclude="Deploy.json"), dict(include="*.json", exclude="pay-*"),
+            dict(path=below, recurse=True), dict(path=below, recurse=True, include="*.json"),
+            dict(path=below, recurse=True, include="more/*"), dict(path=below, recurse=True, exclude="deploy.json"),
+            dict(path=below, recurse=True, include="*/deploy.json"),
+            dict(path="apps/core/app/deploy.yaml", include="*.yaml"), dict(path="apps/core/app/deploy.yml",
+                                                                             recurse=True),
+        ]
+        for case in selected:
+            with self.subTest(selected=case):
+                self.assertIs(marked(**case), True)
+        left_out = [
+            dict(exclude="deploy.json"), dict(exclude="*.json"), dict(exclude="*"), dict(exclude="**"),
+            dict(exclude="dep*"), dict(exclude="*deploy*"), dict(exclude="d?ploy.json"),
+            dict(exclude="{notes.yaml,deploy.json}"), dict(exclude="de{x,ploy}.json"),
+            dict(include="*.yaml"), dict(include="other.json"), dict(include="deploy"), dict(include="?.json"),
+            dict(include="{*.yaml,*.yml}"), dict(include="*.json", exclude="deploy.*"),
+            dict(path=below, recurse=True, exclude="more/*"), dict(path=below, recurse=True, exclude="*deploy.json"),
+            dict(path=below, recurse=True, include="deploy.json"),
+            dict(path=below, include="*"),                                      # a folder below, with no recurse
+            dict(path="apps/core/deploy.json", recurse=True),                   # a folder above
+            # a name that Argo CD takes for no manifest
+            dict(path="apps/core/app/deploy.JSON", include="*"), dict(path="apps/core/app/deploy.json5", include="*"),
+            dict(path="apps/core/app/json", include="*"),
+        ]
+        for case in left_out:
+            with self.subTest(left_out=case):
+                self.assertIs(marked(**case), False)
+        # filters that leave the file selected in Argo CD, in forms that the box does not evaluate, and filters that
+        # are no text: no proof
+        no_proof = [
+            dict(include="[d]eploy.json"), dict(include="deploy\\.json"), dict(include="{deploy.json,{a,b}}"),
+            dict(include="{deploy.json,}"), dict(include="{deploy.json, notes.yaml}"), dict(include="{deploy}.json"),
+            dict(include="*" * 201), dict(include="{d,d}{e,e}{p,p}{l,l}{o,o}{y,y}{.,.}json"),
+            dict(include=["*"]), dict(include=7, recurse=True), dict(include="*", exclude=7),
+            dict(include="*", exclude=["notes.yaml"]), dict(exclude="[n]otes.yaml"), dict(exclude="notes\\.yaml"),
+            dict(exclude="{notes.yaml"), dict(exclude="notes.yaml}"), dict(exclude="{}"),
+            dict(exclude="n\u00f6tes.yaml"), dict(exclude="notes yaml"),
+        ]
+        for case in no_proof:
+            with self.subTest(no_proof=case):
+                self.assertIs(marked(**case), False)
+        # a second source of the folder that selects the file gives the proof
+        both = [(self.folder(exclude="deploy.json"), "argocd/core.yaml"),
+                (self.folder("two", include="deploy.json"), "argocd/two.yaml")]
+        self.assertIs(door_render.plain_files([(both, None)] * 2, [], [self.DEPLOY])[self.DEPLOY], True)
+        # and only one of the tree after the commit: HEAD's source can be gone from the cluster
+        trees = [([(self.folder(), "argocd/core.yaml")], None), (found, None)]
+        self.assertIs(door_render.plain_files(trees, [], [self.DEPLOY])[self.DEPLOY], False)
+        self.assertIs(door_render.plain_files(trees[::-1], [], [self.DEPLOY])[self.DEPLOY], True)
+
+    def test_an_application_s_kustomize_namespace_moves_the_pod_and_the_card_stays(self):
+        """Bug (Hugo's first input, T-13793): apps/core/app/kustomization.yaml lists deploy.json, a Deployment that
+        writes the namespace core, and the Application of the folder sets spec.source.kustomize.namespace: other.
+        The box renders no unit with an Application's Kustomize options, the door skipped the unit, and the JSON
+        file's own reading still passed the new reference by the record for core: Argo CD applies it in other, with
+        no card."""
+        found = [(self.app(kustomize={"namespace": "other"}), "argocd/core.yaml")]
+        with self.assertRaises(door_render.Unknown) as raised:      # as the box finds the unit's inputs
+            door_render.value_sets(found, "kustomize", "apps/core/app")
+        uid = "kustomize:apps/core/app"
+        units = {uid: {"kind": "kustomize", "root": "apps/core/app", "ok": False, "broke": False, "changed": [],
+                       "why": f"an Application gives it {raised.exception}"}}
+        head = json.dumps(self.pod(), indent=2)
+        # each of the two alone keeps the card: the unit that the door skips, and the box's mark of the file
+        self.carded(self.reference(self.box({self.DEPLOY: (head, [uid], True)}, units=units)))
+        plain = door_render.plain_files([(found, None)] * 2, [], [self.DEPLOY])[self.DEPLOY]
+        self.assertIs(plain, False)
+        self.carded(self.reference(self.box({self.DEPLOY: (head, [], plain)})))
+        report = self.box({self.DEPLOY: (head, [uid], plain)}, units=units, apps=door_render.app_roots(found))
+        self.carded(self.reference(report))
+
+    def test_an_argocd_source_file_s_kustomize_namespace_moves_the_pod_and_the_card_stays(self):
+        """Bug (Hugo's second input, T-13793): the same override in apps/core/app/.argocd-source.yaml of HEAD
+        (kustomize: namespace: other), which Argo CD merges into the Application's source. The box runs a plain
+        kustomize build, whose Deployment writes core, so the file's own reading and the render both passed the new
+        reference by the record for core. The box only says that the tree holds such a file (any_file)."""
+        found = [(self.folder(), "argocd/core.yaml")]
+        tree = tempfile.mkdtemp(prefix="door-key-tree-")
+        self.addCleanup(shutil.rmtree, tree, True)
+        os.makedirs(os.path.join(tree, "apps", "core", "app"))
+        head = json.dumps(self.pod(), indent=2)
+        for name, text in ((".argocd-source.yaml", "kustomize:\n  namespace: other\n"),
+                           ("kustomization.yaml", "resources:\n  - deploy.json\n"), ("deploy.json", head)):
+            with open(os.path.join(tree, "apps", "core", "app", name), "w") as f:
+                f.write(text)
+        any_file = door_render.any_file([tree, tree], [(found, None)] * 2, [], False)
+        self.assertIs(any_file, True)
+        uid = "kustomize:apps/core/app"
+
+        def report(read, any_file, plain=True):
+            units = {uid: {"kind": "kustomize", "root": "apps/core/app", "ok": True, "broke": False, "why": "",
+                           "closed": False, "changed": [{
+                               "object": "Deployment core/api", "set": "its own values", "before": [self.pod()],
+                               "after": [self.added(self.pod(), "pay-secret-a1b2c3")]}]}}
+            return self.box({self.DEPLOY: (head, read, plain)}, units=units if read else {},
+                            apps=door_render.app_roots(found), any_file=any_file)
+        self.carded(self.reference(report([uid], any_file)))
+        # each of the two alone keeps it: a unit that renders the file, and the tree's .argocd-source file
+        self.carded(self.reference(report([uid], False)))
+        self.carded(self.reference(report([], any_file)))
+        # the box's mark knows no such file (it reads the Applications alone), so any_file is this input's guard
+        self.assertIs(door_render.plain_files([(found, None)] * 2, [], [self.DEPLOY])[self.DEPLOY], True)
+
+    def test_a_chart_s_namespace_is_the_door_s_guess_and_the_card_stays(self):
+        """Bug (Vera's input, T-13794): the box renders a chart with --namespace default where an Application's
+        destination is a template or missing, and with the chart's own values. A chart whose Deployment writes
+        {{ .Release.Namespace }} then renders an object in default, and with a record for default its new reference
+        passed with no card: an ApplicationSet whose destination is "{{name}}", with the element other, deploys it
+        to other. A rendered unit passes by no record, whatever it renders: here the commit changes the chart's
+        values alone, so only the render shows the reference."""
+        record = dict(KEY_RECORD, namespace="default")
+        one = self.app("{{name}}", "apps/core/chart", "{{name}}")
+        found = [({"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "metadata": {"name": "more"},
+                   "spec": {"generators": [{"list": {"elements": [{"name": "other"}]}}],
+                            "template": {"metadata": one["metadata"], "spec": one["spec"]}}}, "argocd/more.yaml")]
+        sets = door_render.value_sets(found, "helm", "apps/core/chart")
+        self.assertEqual([one["namespace"] for one in sets.values()], [None, None])      # each rendered in default
+        values, uid, pod = "apps/core/chart/values.yaml", "helm:apps/core/chart", self.pod("default")
+        units = {uid: {"kind": "helm", "root": "apps/core/chart", "ok": True, "broke": False, "why": "",
+                       "closed": False, "changed": [
+                           {"object": "Deployment default/api", "set": one["name"], "before": [pod],
+                            "after": [self.added(pod, "pay-secret-a1b2c3")]} for one in sets.values()]}}
+        old, new = "payKey: none\npayField: secret\n", "payKey: pay-secret-a1b2c3\npayField: secret\n"
+        report = self.box({values: (old, [uid], True)}, units=units, apps=door_render.app_roots(found))
+        report["files"][values].update(before=[{"payKey": "none", "payField": "secret"}],
+                                       after=[{"payKey": "pay-secret-a1b2c3", "payField": "secret"}])
+        d = door_targets.gitops_files({"store_keys": lambda: [dict(record)]}, "push", GITOPS, {},
+                                      [(values, new.encode(), "100644")], report)
+        self.carded(d)
+        self.assertEqual(d.why.count("pay-secret-a1b2c3"), 1, d.why)        # one card for the two value sets
+
+    def unit(self, after, before=(), **more):
+        return {"units": {"kustomize:overlays/prod": dict({
+            "kind": "kustomize", "root": "overlays/prod", "ok": True, "changed": [
+                {"object": "an object", "set": "its own values", "before": list(before), "after": list(after)}]},
+            **more)}, "apps": None}
+
+    def test_a_rendered_unit_passes_by_no_record(self):
+        """A chart's or a Kustomize folder's render gets no record (Felix, 21 December 2026: every rendered unit
+        keeps the card, whatever it renders): the rule of a render takes none, so a record's object in a render is
+        refused as each ExternalSecret, and a pod's new reference there is a card."""
+        code = door_targets.render_refusal.__code__
+        self.assertEqual(code.co_varnames[:code.co_argcount + code.co_kwonlyargcount], ("report", "words"))
+        why, cards = door_targets.render_refusal(self.unit([copy.deepcopy(KEY_OBJECT)]), set())
+        self.assertIn("an external-secrets kind", why)
+        pod = self.pod()
+        report = self.unit([self.added(pod, "pay-secret-a1b2c3")], [pod])
+        why, cards = door_targets.render_refusal(report, {"pay-secret-a1b2c3", "secret"})
+        self.assertEqual((why, len(cards)), (None, 1), cards)
+        # through the whole decision: a record's object that only a render shows
+        uid, path = "kustomize:overlays/prod", "overlays/prod/api.json"
+        report = dict(self.box({path: (json.dumps(pod, indent=2), [uid], True)}),
+                      units=self.unit([copy.deepcopy(KEY_OBJECT)])["units"])
+        more = json.dumps(at(pod, "/spec/replicas", 3), indent=2).encode()
+        d = door_targets.gitops_files({"store_keys": lambda: [dict(KEY_RECORD)]}, "push", GITOPS, {},
+                                      [(path, more, "100644")], report)
+        self.assertEqual(d.kind, "refused", d.why)
+        self.assertIn("an external-secrets kind", d.why)
+
+
+KEY_YAML_PATH = "apps/core/app/pay-secret.yaml"
+KEY_YAML = f"""apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: pay-secret-a1b2c3
+  namespace: core
+  labels:
+    app: api
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: bitwarden-example
+    kind: ClusterSecretStore
+  target:
+    name: pay-secret-a1b2c3
+    creationPolicy: Owner
+  data:
+    - secretKey: secret
+      remoteRef:
+        key: {KEY_REMOTE}
+"""
+
+
+class StoreKeyRendered(RenderCase):
+    """The pass of a record's object in a YAML file, which the door reads as objects only where the render box's
+    real parser read it: StoreKeyPass has JSON files alone, which the door parses itself. TREE is SECRET_TREE with
+    a chart's template of another kind in the place of CLUSTER's extra.yaml, which writes whatever a value holds:
+    with that file no tree gives a list of its ExternalSecrets, and no record passes (Vera's read of dba8af990,
+    T-14075, finding 1; StoreKeyPass reads the text of both trees on a machine with no helm)."""
+    TEMPLATE = "monitoring/stack/templates/extra.yaml"
+    TREE = dict(SECRET_TREE, **{TEMPLATE: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n"
+                                          "  name: {{ .Release.Name }}-extra\ndata:\n"
+                                          "  mode: {{ .Values.mode | default \"plain\" | quote }}\n"})
+
+    def test_a_yaml_file_of_a_record_s_object_passes_as_the_render_box_read_it(self):
+        keys = {"store_keys": lambda: [dict(KEY_RECORD)]}
+        d = self.push({KEY_YAML_PATH: KEY_YAML}, self.TREE, more=keys)
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), (d.why, self.last))
+        d = self.push({KEY_YAML_PATH: KEY_YAML}, self.TREE)                 # no record
+        self.assertEqual(d.kind, "refused", d.why)
+        self.assertIn(f"{KEY_YAML_PATH}: an external-secrets kind", d.why)
+        # the same file with one more entry is no record's object
+        d = self.push({KEY_YAML_PATH: KEY_YAML + "    - secretKey: other\n      remoteRef:\n"
+                                                 f"        key: {KEY_REMOTE}\n"}, self.TREE, more=keys)
+        self.assertEqual(d.kind, "refused", d.why)
+        # with no box, no parser of the door reads the file as objects: it stays refused
+        d = self.push({KEY_YAML_PATH: KEY_YAML}, self.TREE, render=False, more=keys)
+        self.assertEqual(d.kind, "refused", d.why)
+
+    def test_the_box_reads_each_external_secret_of_the_whole_tree_at_head(self):
+        """Bug (found in T-13856, on f02de88ce): a commit that copies an ExternalSecret of HEAD into a new file, with
+        another signed record's item of the store, left the file of HEAD alone, and the record passed a change of an
+        object that a cluster runs. The box reads every .yaml, .yml and .json file of the tree at HEAD and gives the
+        ExternalSecrets that it found (head_secrets). A file that the parser does not read as objects gives none
+        of them, and no record passes then, where its text can make an ExternalSecret: it holds the word, a kind
+        that is no plain word, or templates and no kind at all (Felix, 21 December 2026). A file over the size that
+        the box reads, and one that is no text, gives none either. A chart's template of another kind, a list that
+        is no object and an ExternalSecret of another name stop no record."""
+        keys = {"store_keys": lambda: [dict(KEY_RECORD)]}
+        key = ["external-secrets.io", "core", "pay-secret-a1b2c3"]
+        other = KEY_YAML.replace(KEY_REMOTE, "11111111-2222-4333-8444-555555555555")
+        thing = key_other("another item of the store")
+        item = {k: v for k, v in thing.items() if k not in ("kind", "apiVersion")}
+        template = self.TEMPLATE
+        self.assertEqual(other.count("pay-secret-a1b2c3"), 2)
+
+        def decided(more):
+            return self.push({KEY_YAML_PATH: KEY_YAML}, dict(self.TREE, **more), more=keys)
+        found = {
+            "a copy in a folder that no source reads": {"notes/old/es.yaml": other},
+            "a copy in a .yml file": {"notes/old/es.yml": other},
+            "a later document of a file of its folder": {
+                "apps/core/app/more.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: notes\n"
+                                           "  namespace: core\n---\n" + other},
+            "a JSON file": {"notes/es.json": json.dumps(thing, indent=2)},
+            "a JSON file that writes the kind with escapes": {
+                "notes/es.json": json.dumps(thing).replace('"kind"', '"k\\u0069nd"')
+                                                  .replace("ExternalSecret", "External\\u0053ecret")},
+            "an item of a list that gives it its kind": {
+                "notes/list.json": json.dumps({"apiVersion": "external-secrets.io/v1beta1",
+                                               "kind": "ExternalSecretList", "items": [item]})},
+            "a file with a template beside it": {"notes/old/es.yaml": other + "---\nkind: ConfigMap\ndata: {{ x }}\n"},
+        }
+        for what, more in found.items():
+            with self.subTest(found=what):
+                d = decided(more)
+                self.assertEqual(d.kind, "refused", (d.why, self.last))
+                self.assertIn(f"{KEY_YAML_PATH}: an external-secrets kind", d.why)
+                self.assertNotIn("key record", d.why)
+                if what != "a file with a template beside it":
+                    self.assertIn(key, self.last["head_secrets"])
+        d = decided({"notes/old/es.yaml": other.replace("  namespace: core\n", "")})
+        self.assertEqual(d.kind, "refused", (d.why, self.last))
+        self.assertIn(["external-secrets.io", "", "pay-secret-a1b2c3"], self.last["head_secrets"])
+        unread = {
+            "a chart's template of the kind with a name that is a template": {
+                template: "apiVersion: external-secrets.io/v1\nkind: ExternalSecret\nmetadata:\n"
+                          "  name: {{ .Release.Name }}-secret\n  namespace: core\n"},
+            "a template whose kind is a template": {
+                template: "apiVersion: {{ .Values.api }}\nkind: {{ .Values.kind }}\nmetadata:\n"
+                          "  name: {{ .Release.Name }}\n"},
+            "a template whose kind an include gives": {template: '{{ include "stack.object" . }}\n'},
+            "a template that writes what a value holds, as CLUSTER has it": {template: SECRET_TREE[template]},
+            "a list whose item's kind is a template": {
+                template: "apiVersion: v1\nkind: List\nitems:\n  - apiVersion: external-secrets.io/v1\n"
+                          "    kind: {{ .Values.kind }}\n    metadata:\n      name: pay-secret-a1b2c3\n"
+                          "      namespace: core\n"},
+            "a template whose kind is a block of text": {
+                template: "kind: >-\n  {{ .Values.kind }}\nmetadata:\n  name: x\n"},
+            "a file that is no text": {"notes/raw.yaml": b"kind: \xff\xfe\n"},
+            "a file over the size that the box reads": {
+                "notes/big.yaml": "# " + "x" * door_render.READ_MAX + "\nkind: ConfigMap\n"},
+        }
+        for what, more in unread.items():
+            with self.subTest(unread=what):
+                d = decided(more)
+                self.assertEqual(d.kind, "refused", (d.why, self.last))
+                self.assertIn(f"{KEY_YAML_PATH}: an external-secrets kind", d.why)
+                self.assertNotIn("key record", d.why)
+                self.assertIsNone(self.last["head_secrets"])
+        passes = {
+            "a chart's template of a Deployment": {
+                template: "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {{ .Release.Name }}-more\n"
+                          "spec:\n  replicas: {{ .Values.replicas | default 1 }}\n"},
+            "an ExternalSecret of another name": {"notes/old/es.yaml": other.replace("pay-secret-", "pay-token-")},
+            "an ExternalSecret of another namespace": {
+                "notes/old/es.yaml": other.replace("  namespace: core\n", "  namespace: other\n")},
+            "a list that is no object": {"notes/patch.yaml": "- op: replace\n  path: /spec/replicas\n  value: 3\n"},
+        }
+        for what, more in passes.items():
+            with self.subTest(passes=what):
+                d = decided(more)
+                self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), (d.why, self.last))
+                self.assertNotIn(key, self.last["head_secrets"])
+        decided(passes["an ExternalSecret of another name"])
+        self.assertIn(["external-secrets.io", "core", "pay-token-a1b2c3"], self.last["head_secrets"])
+        # a commit with no ExternalSecret in a plain file needs no reading of the tree: the box gives no list
+        d = self.push({KEY_YAML_PATH: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: notes\n"
+                                      "  namespace: core\n"}, self.TREE, more=keys)
+        self.assertIsNone(self.last["head_secrets"])
+
+
+class StoreKeyRecords(Signed, DoorCase):
+    """The door's own check of each key record of its access file (door.store_key): the Mac's ten fields, the
+    owner's statement of exactly them, and the signature of an owner key of the file. The hub carries a record and
+    the Mac writes it; neither is taken on its word."""
+
+    def setUp(self):
+        super().setUp()
+        self.signed_setup()
+        self.file = json.loads(json.dumps(ACCESS))
+        self.file.update(owner_keys=[self.owner_key()], fleet="fleet-1")
+
+    @staticmethod
+    def owner_key():
+        from test_vault_central import OWNER_C
+        return OWNER_C
+
+    def record(self, sign=None, said=None, **fields):
+        "A record as the Mac writes it; said: changes of its statement alone."
+        fields = dict(KEY_RECORD, **fields)
+        statement = vault.canonical(dict(dict(fields, v=1, kind="store-key", fleet="fleet-1", at=round(time.time())),
+                                         **(said or {})))
+        return dict(fields, statement=statement, signature=(sign or self.sign)(statement))
+
+    def checked(self, record, agent="ops-one", repo="one-org/cluster", access=None):
+        return door.store_key(self.file if access is None else access, agent, repo, record)
+
+    def test_a_record_that_the_owner_signed_gives_its_eight_fields(self):
+        self.assertEqual(self.checked(self.record()), KEY_RECORD)
+
+    def test_a_record_that_the_owner_did_not_sign_for_exactly_this_is_none(self):
+        """Each of these is a record that the hub, or whoever writes the door's file, made up, changed or moved. Bug:
+        one of them counts, and its ExternalSecret passes with no yes of the owner's."""
+        from test_vault_central import owner_sign
+        good = self.record()
+        other = dict(good, namespace="other")       # the fields say another namespace than the statement
+        spaced = json.dumps(json.loads(good["statement"]), sort_keys=True)      # the same statement, not canonical
+        cases = {
+            "another key's signature": self.record(sign=lambda s: owner_sign(s, 0x1234567)),
+            "a signature of another statement": dict(good, signature=self.sign(good["statement"] + " ")),
+            "fields that the statement does not say": other,
+            "a statement of another fleet": self.record(said={"fleet": "fleet-2"}),
+            "a statement of another kind": self.record(said={"kind": "door-call"}),
+            "a statement of another version": self.record(said={"v": 2}),
+            "a statement with one more field": self.record(said={"path": "apps"}),
+            "a statement of a far day to come": self.record(said={"at": round(time.time()) + 3 * 86400}),
+            "a statement with a time that is no whole number": self.record(said={"at": 1.5}),
+            "a statement that is not canonical": dict(good, statement=spaced, signature=self.sign(spaced)),
+            "one more field": dict(good, path="apps"),
+            "a field less": {k: v for k, v in good.items() if k != "need"},
+            "no Needs-you item": self.record(need=0),
+            "a Needs-you item that is true": self.record(need=True),
+            "a name that the Mac makes for no key": self.record(name="db"),
+            "an item that is no id of the store": self.record(remote="0b6f-example-db"),
+            "a store of no kind": self.record(store_kind="Secret"),
+            "a namespace that is none": self.record(namespace="Core"),
+            "no record": "pay-secret-a1b2c3",
+        }
+        for what, record in cases.items():
+            with self.subTest(what=what):
+                self.assertIsNone(self.checked(record))
+        # the owner's record of another agent, and of another repository, is none of this one's
+        self.assertIsNone(self.checked(good, agent="ops-two"))
+        self.assertIsNone(self.checked(good, repo="one-org/ops"))
+        theirs = self.record(agent="ops-two")
+        self.assertIsNone(self.checked(theirs))
+        self.assertEqual(self.checked(theirs, agent="ops-two"), dict(KEY_RECORD, agent="ops-two"))
+        # and a door whose file names no owner key, or no fleet, takes no record
+        for less in ("owner_keys", "fleet"):
+            self.assertIsNone(self.checked(good, access={k: v for k, v in self.file.items() if k != less}))
+        self.assertEqual(self.checked(good), KEY_RECORD)
+
+    def test_the_door_gives_a_gitops_commit_the_checked_records_of_its_own_target(self):
+        """The records stand in the agent's GitOps target of the door's file (agents.<agent>.repos.<repo>.store_keys),
+        where the Mac's door round writes them. The decision gets those that pass the check, of this agent and this
+        repository alone, and 100 of the list at most."""
+        good, bad = self.record(), dict(self.record(need=13), signature=self.sign("x"))
+        repos = self.file["agents"]["ops-one"]["repos"]
+        repos["one-org/cluster"]["store_keys"] = [bad, good, "x"]
+        repos["one-org/ops"]["store_keys"] = [self.record(repo="one-org/ops")]         # no GitOps target
+        self.write_access(self.file)
+        access = self.door.access()
+        self.assertEqual(self.door.lookups(access, GITOPS, "ops-one")["store_keys"](), [KEY_RECORD])
+        self.assertEqual(self.door.lookups(access, GITOPS, "ops-two")["store_keys"](), [])
+        self.assertEqual(self.door.lookups(access, GITOPS)["store_keys"](), [])
+        self.assertNotIn("store_keys", self.door.lookups(access, "commit:one-org/ops", "ops-one"))
+        self.assertEqual(door.store_keys(access, "ops-one", "one-org/ops"), [])
+        repos["one-org/cluster"]["store_keys"] = [bad] * door.STORE_KEYS_MOST + [good]
+        self.assertEqual(door.store_keys(self.file, "ops-one", "one-org/cluster"), [])
+        repos["one-org/cluster"]["store_keys"] = [bad] * (door.STORE_KEYS_MOST - 1) + [good]
+        self.assertEqual(door.store_keys(self.file, "ops-one", "one-org/cluster"), [KEY_RECORD])
+
+    def test_the_whole_path_from_the_door_s_file_to_the_decision(self):
+        """The record of the file, checked by door.py, is what the decision's pass reads: the fields have the same
+        names on both sides. Bug: a renamed field, and the pass finds no record or takes each one."""
+        self.file["agents"]["ops-one"]["repos"]["one-org/cluster"]["store_keys"] = [self.record()]
+        content = json.dumps({"message": "change", "files": [{"path": KEY_PATH, "content": base64.b64encode(
+            json.dumps(KEY_OBJECT, indent=2).encode()).decode()}]}).encode()
+
+        def decide(agent):
+            return door_targets.decide(self.file, "ops-one", GITOPS, "push", [], content, {
+                "base_file": lambda p: SECRET_TREE[p].encode() if isinstance(SECRET_TREE.get(p), str) else None,
+                "declared": lambda: False, "default_branch": lambda repo: "master",
+                "head_tree": lambda: head_of(content, [p for p, t in SECRET_TREE.items() if isinstance(t, str)]),
+                "store_keys": lambda: door.store_keys(self.file, agent, "one-org/cluster"),
+                "render": lambda given: StoreKeyPass.box({p: (None, [], True) for p, _d, _m in given})})
+        d = decide("ops-one")
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        self.assertEqual(decide("ops-two").kind, "refused")
+
+    @unittest.skipUnless((pathlib.Path(door.__file__).parent / "app").is_dir(),
+                         "the apps' folder app/ is not in this tree (the published repository has none)")
+    def test_the_record_s_forms_are_the_mac_s(self):
+        """The Mac writes a record only when door.py holds the text store_keys (the design's section 7), and the door
+        takes the fields in the Mac's forms (StoreForm and StoreKeyRecord in app/Sources/FleetCore/StoreKeys.swift).
+        Bug: the door drops a record that the Mac kept, so the object that the owner gave a key for is refused."""
+        self.assertIn("store_keys", slurp(door.__file__, "r"))
+        text = (pathlib.Path(door.__file__).parent / "app/Sources/FleetCore/StoreKeys.swift").read_text()
+        self.assertIn('static func secretName(_ text: String) -> Bool { whole(text, "%s") }'
+                      % door.STORE_KEY_NAME.pattern, text)
+        fields = re.findall(r"public let (\w+): (?:String|Int)", text.split("public struct StoreKeyRecord")[1])
+        self.assertEqual(sorted(fields), sorted(door.STORE_KEY_FIELDS + ("statement", "signature")))
+        said = re.search(r"static func storeKey\(.*?canonical\(\[(.*?)\]\)", text, re.S).group(1)
+        self.assertEqual(sorted(re.findall(r'"(\w+)": \.', said)),
+                         sorted(door.STORE_KEY_FIELDS + ("v", "kind", "fleet", "at")))
+        self.assertEqual(door_targets.STORE_KEY_VERSIONS, door.STORE_VERSIONS)
 
 
 class RepoReach(Served):
@@ -12289,6 +14093,18 @@ class RepoReach(Served):
         self.assertEqual((status, got["error"]), (503, "a read by repository id runs already: ask again when it ends"))
         self.assertEqual(self.calls, [])
         self.assertEqual(self.ask(2, {"12345": [1]})[1]["in"], "yes")
+
+    def test_a_read_straight_after_an_answer_is_not_refused_as_running(self):
+        """The door frees the one read before it writes the answer: the caller that asks again as soon as it has read
+        an answer gets its read, and never 503 for the read that has just ended."""
+        self.app("12345", (77, [1, 2]))
+        first, second = post_again_at_the_answer(self, "/github/repo-reach", {"repo_id": 2, "known": {"12345": [1]}})
+        self.assertEqual((first[0], first[1]["in"]), (200, "yes"), first)
+        self.assertEqual((second[0], second[1].get("in")), (200, "yes"), second)
+        # and a refused read frees it before its answer too
+        first, second = post_again_at_the_answer(self, "/github/repo-reach", {"repo_id": "2", "known": {"12345": [1]}})
+        self.assertEqual((first[0], second[0]), (400, 400), (first, second))
+        self.assertFalse(door.Door.REACH_LOCK.locked())
 
     def test_a_read_past_its_time_is_unknown(self):
         """A read that passes REACH_BUDGET makes no more calls of GitHub and is "unknown" (out_of_time): a caller waits

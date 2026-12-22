@@ -642,6 +642,93 @@ class Copies(OwnerAPI):
         hub.blob_sweep(hub.now())
         self.assertFalse(hub.blob_there(first))         # and once the copy ended, the sweep takes it
 
+    def many_files(self, count, name):
+        """`count` delivered files of 100 tasks each, as rows of the store whose blobs blob_pieces gives (stubbed, for
+        speed: the bytes of each are its path): {sha256: bytes}. name(i): the path of the i-th file in its folder."""
+        blobs, rows = {}, []
+        for i in range(count):
+            path = f"outputs/T-{1000 + i // 100}/{name(i)}"
+            sha = hashlib.sha256(path.encode()).hexdigest()
+            blobs[sha] = path.encode()
+            rows.append((1000 + i // 100, path, sha, len(path.encode()), hub.now()))
+        with hub.write_tx():
+            hub.DB.executemany("INSERT INTO task_output_files(task,path,sha256,size,updated_at) VALUES(?,?,?,?,?)", rows)
+        patcher = patch.object(hub, "blob_pieces", side_effect=lambda sha: iter([blobs[sha]]))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return blobs
+
+    def newest_first(self):
+        return [r["path"] for r in hub.read_rows("SELECT path FROM task_output_files ORDER BY task DESC, path")]
+
+    def test_a_copy_of_10000_files_stops_before_its_fleet_json_passes_what_a_restore_reads(self):
+        """The bug (UP-553): a copy took up to 10,000 delivered files and counted only their bytes, but each file adds
+        some 150 bytes to fleet.json, so from some 7,000 files every copy passed BACKUP_MANIFEST_MAX and was refused
+        (copy_over_restore: "the copy's fleet.json is larger than 1 MiB"). It now stops before that bound, newest task
+        first, and counts the files that it left out."""
+        self.many_files(10_000, lambda i: f"reports/2026-12/section-{i:05d}-summary.md")
+        path, manifest = hub.backup_bundle(tempfile.mkdtemp(dir=self.tmp.name))
+        self.assertIsNone(hub.copy_over_restore(path, manifest))
+        kept = [name for name in manifest["files"] if name.startswith("outputs/")]
+        order = self.newest_first()
+        self.assertEqual(sorted(kept), sorted(order[:len(kept)]))      # the newest, with none skipped
+        self.assertEqual(manifest["outputs"]["left"], 10_000 - len(kept))
+        size = len(hub.manifest_bytes(manifest))
+        self.assertLessEqual(size, hub.BACKUP_MANIFEST_MAX)
+        # and full: the next file would pass the bound, beside the few bytes of margin (backup_outputs' stand-ins)
+        following = order[len(kept)]
+        more = hub.manifest_file_bytes(following, hashlib.sha256(following.encode()).hexdigest(), len(following))
+        self.assertGreater(size + more, hub.BACKUP_MANIFEST_MAX - 32)
+        self.assertGreater(len(kept), 6000)
+
+    def test_a_copy_of_long_paths_stops_before_its_central_directory_passes_what_a_restore_reads(self):
+        """As above, for the central directory (BACKUP_DIRECTORY_MAX). Each file adds more to fleet.json than to the
+        directory, so with the real bounds the manifest's is passed first: the directory's is lowered here to be the
+        one that binds. Its count is exact: the directory that the restore reads (zip_file_shape) is the sum of
+        copy_member_bytes over the copy's members, and the next file would pass it."""
+        self.many_files(10_000, lambda i: f"{'long-folder-name/' * 12}résumé-{i:05d}.md")
+        with patch.object(hub, "BACKUP_DIRECTORY_MAX", 256 * 1024):
+            path, manifest = hub.backup_bundle(tempfile.mkdtemp(dir=self.tmp.name))
+            self.assertIsNone(hub.copy_over_restore(path, manifest))
+        with open(path, "rb") as f:
+            _, directory = hub.zip_file_shape(f)
+        with zipfile.ZipFile(path) as zf:
+            names = zf.namelist()
+        self.assertEqual(directory, sum(hub.copy_member_bytes(name) for name in names))
+        kept = [name for name in names if name.startswith("outputs/")]
+        order = self.newest_first()
+        self.assertEqual(kept, order[:len(kept)])
+        self.assertEqual(manifest["outputs"]["left"], 10_000 - len(kept))
+        self.assertLessEqual(directory, 256 * 1024)
+        self.assertGreater(directory + hub.copy_member_bytes(order[len(kept)]), 256 * 1024)
+        self.assertLess(len(hub.manifest_bytes(manifest)), hub.BACKUP_MANIFEST_MAX)       # the directory bound it
+
+    def test_a_member_of_a_copy_that_can_have_zip64_is_counted_with_the_largest_extra_field_that_zipfile_writes(self):
+        """A copy whose files can pass ZIP64_LIMIT can have Zip64 extra fields in its central directory, for a member
+        whose size, packed size or place passes it, which is known only as the copy is written: copy_member_bytes
+        counts the largest such field for each of its members, and no more than zipfile then writes."""
+        name = "outputs/T-1000/report.md"
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+            zf.writestr(zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0)), b"# Report\n")
+            info = zf.getinfo(name)         # as if it stood past the bound, with sizes past it
+            info.file_size = info.compress_size = info.header_offset = zipfile.ZIP64_LIMIT + 1
+        self.assertEqual(hub.zip_file_shape(data), (1, hub.copy_member_bytes(name, True)))
+        self.assertEqual(hub.copy_member_bytes(name, True) - hub.copy_member_bytes(name), 28)
+
+    def test_a_copy_under_both_bounds_keeps_every_file_as_before(self):
+        """A fleet whose files fit keeps every one, and its copy is the copy of before, byte for byte: the same as with
+        the two bounds out of the way."""
+        self.many_files(3_000, lambda i: f"reports/section-{i:05d}.md")
+        copies = []
+        with patch.object(hub, "now", return_value=1_800_000_000.0):
+            for bounds in ((hub.BACKUP_MANIFEST_MAX, hub.BACKUP_DIRECTORY_MAX), (2 ** 40, 2 ** 40)):
+                with patch.multiple(hub, BACKUP_MANIFEST_MAX=bounds[0], BACKUP_DIRECTORY_MAX=bounds[1]):
+                    path, manifest = hub.backup_bundle(tempfile.mkdtemp(dir=self.tmp.name))
+                copies.append((Path(path).read_bytes(), manifest))
+        self.assertEqual(copies[0][1]["outputs"], {"files": 3_000, "bytes": copies[0][1]["outputs"]["bytes"], "left": 0})
+        self.assertEqual(copies[0], copies[1])
+
 
 class KitWrites(OwnerAPI):
     """commit_kit_file writes the configuration ref with git's plumbing in the bare repository: no clone, nested

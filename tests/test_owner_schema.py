@@ -190,8 +190,8 @@ class OwnerCatalog(unittest.TestCase):
 
     @unittest.skipUnless((ROOT / LOCK).is_file(), "the write-contract lock belongs to the source checkout")
     def test_the_lock_holds_each_write_tools_contract_and_a_change_without_its_reason_fails_the_check(self):
-        """SPEC-V34 3.A6 and DECISIONS.md 2.1.6: the lock holds the contract digest of each of the 80 write tools of
-        this server and 80 Swift write tools. Swift checks its two program-specific descriptions at runtime.
+        """SPEC-V34 3.A6 and DECISIONS.md 2.1.6: the lock holds the contract digest of each of the 81 write tools of
+        this server and 81 Swift write tools. Swift checks its two program-specific descriptions at runtime.
         The two clients share the other catalog contracts. The Swift tests' copy is the same bytes. A write tool whose words change, a write
         tool that is not in the lock and an entry of no write tool each fail --check, which repairs nothing. Bugs: a
         write tool's schema changes under a running session of an older catalog, which then sends a command that the
@@ -204,7 +204,7 @@ class OwnerCatalog(unittest.TestCase):
         swift = {tool["name"]: owner_schema.write_contract(tool)
                  for tool in catalog["tools"] + catalog["program_tools"]
                  if tool["kind"] != "absent" and not tool["annotations"]["readOnlyHint"]}
-        self.assertEqual(len(swift), 80)
+        self.assertEqual(len(swift), 81)
         self.assertEqual(set(lock["swift"]), set(swift))
         for name, digest in swift.items():
             entry = lock["swift"][name]
@@ -216,7 +216,7 @@ class OwnerCatalog(unittest.TestCase):
                 self.assertEqual(entry["sha256"], digest, name)
         self.assertEqual(lock["python"], owner_schema.write_lock())
         writes = [t for t in owner_mcp.tools() if not t["annotations"]["readOnlyHint"]]
-        self.assertEqual(len(writes), 80)
+        self.assertEqual(len(writes), 81)
         self.assertEqual({t["name"]: owner_schema.write_contract(t) for t in writes},
                          {name: entry["sha256"] for name, entry in lock["python"].items()})
         self.assertEqual({lock["python"][name]["reason"] for name in ("goal_state", "stop_chat")},

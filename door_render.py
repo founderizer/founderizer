@@ -1165,6 +1165,246 @@ def app_roots(found):
     return out
 
 
+SOURCE_TOOLS = ("helm", "kustomize", "plugin")       # the fields of a source that give a tool its options
+
+
+def generator_template(node, depth=0):
+    "True for generators of an ApplicationSet with a template of their own, which changes the set's template."
+    if depth > 20:
+        return True
+    if isinstance(node, dict):
+        return "template" in node or any(generator_template(v, depth + 1) for v in node.values())
+    return isinstance(node, list) and any(generator_template(v, depth + 1) for v in node)
+
+
+def directory_mode(source):
+    """True when a source of an Application names Argo CD's directory type itself, in a form that Argo CD keeps: a
+    directory field with recurse: true, an include or an exclude, each as plain text, and no helm, kustomize or
+    plugin field. Argo CD then applies the folder's files as they are and looks for no tool. With no such field it
+    chooses the tool by what the cluster finds in the folder (a config management plugin that the cluster discovers
+    first, then a chart, then Kustomize). A directory field that is empty, or that says recurse: false or other
+    fields alone, is no such word: Argo CD's NormalizeSource (util/argo/argo.go, read at v3.2.0) takes a directory
+    field that is zero out of the source and keeps only its include and exclude, and the cluster chooses again.
+    Jsonnet options alone would be kept too, but they count for nothing here: fewer files are plain."""
+    directory = source.get("directory")
+    if not isinstance(directory, dict) or any(key in source for key in SOURCE_TOOLS):
+        return False
+    return directory.get("recurse") is True or any(
+        isinstance(directory.get(key), str) and directory[key] and "{{" not in directory[key]
+        for key in ("include", "exclude"))
+
+
+# The options of a source that make Argo CD keep its helm or kustomize field, and so the type that the field names:
+# each with a value that is not empty. NormalizeSource (util/argo/argo.go) takes a helm or kustomize field that IsZero
+# out of the source, and the cluster then chooses the tool again. IsZero (pkg/apis/application/v1alpha1/types.go, read
+# at v3.2.0) counts more options than these; the newer ones are left out, because an older Argo CD does not count them.
+TOOL_KEPT = {"helm": {"version": str, "releaseName": str, "values": str, "valueFiles": list, "parameters": list,
+                      "fileParameters": list},
+             "kustomize": {"namePrefix": str, "nameSuffix": str, "version": str, "namespace": str, "images": list,
+                           "commonLabels": dict, "commonAnnotations": dict}}
+
+
+def tool_named(source):
+    """True when a source of an Application names Helm or Kustomize itself, in a form that Argo CD keeps (an option
+    of TOOL_KEPT with a value of its type that is not empty and that no generator fills in), and names no plugin.
+    Argo CD then renders the folder with that tool and discovers none."""
+    if "plugin" in source:
+        return False
+    for tool, kept in TOOL_KEPT.items():
+        options = source.get(tool)
+        if isinstance(options, dict) and any(type(options.get(key)) is kind and options[key] and
+                                             (kind is not str or "{{" not in options[key])
+                                             for key, kind in kept.items()):
+            return True
+    return False
+
+
+# Argo CD's filter of a directory source (reposerver/repository/repository.go, read at v3.2.0: findManifests,
+# getPotentiallyValidManifestFile): a file's name must match MANIFEST_FILE, and its path from the source's folder must
+# not match directory.exclude and must match directory.include, where each is set. Both are globs of gobwas/glob,
+# compiled with no separator (util/glob: glob.Match(pattern, text)), so * and ** each take any run of characters, a /
+# too, and ? takes any one. The box evaluates a glob of plain characters, * and ?, with groups of two or more such
+# choices in braces that hold no braces themselves ({a,b}); a class ([a-z]), an escape, a comma outside braces, an
+# empty choice and every other form is a glob that it does not evaluate (glob_forms: None).
+MANIFEST_FILE = re.compile(r".*\.(?:yaml|yml|json)")          # and .jsonnet, which any_file keeps out of the pass
+GLOB_PLAIN = re.compile(r"[A-Za-z0-9._/*?-]+")
+GLOB_PART = re.compile(r"\{([^{}]*)\}|([^{}]+)")
+GLOB_MAX, GLOB_FORMS = 200, 64
+
+
+def glob_forms(pattern):
+    """The globs with no braces that one glob of a directory source stands for, or None for one that the box does
+    not evaluate."""
+    if not isinstance(pattern, str) or not 0 < len(pattern) <= GLOB_MAX:
+        return None
+    forms, end = [""], 0
+    for part in GLOB_PART.finditer(pattern):
+        choices = [part.group(2)] if part.group(1) is None else part.group(1).split(",")
+        if part.start() != end or part.group(1) is not None and len(choices) < 2 or \
+                not all(GLOB_PLAIN.fullmatch(choice) for choice in choices):
+            return None
+        forms, end = [form + choice for form in forms for choice in choices], part.end()
+        if len(forms) > GLOB_FORMS:
+            return None
+    return forms if end == len(pattern) else None
+
+
+def glob_match(form, text):
+    "True when a glob with no braces (plain characters, * for any run of characters and ? for any one) is all of text."
+    p = t = 0
+    star = mark = None
+    while t < len(text):
+        if p < len(form) and form[p] == "*":
+            star, mark = p, t
+            p += 1
+        elif p < len(form) and form[p] in ("?", text[t]):
+            p, t = p + 1, t + 1
+        elif star is not None:
+            mark += 1
+            p, t = star + 1, mark
+        else:
+            return False
+    return form[p:].strip("*") == ""
+
+
+def selects(directory, rel):
+    """True when it is certain that a directory source with these fields takes the file at the path rel of its
+    folder: the exclude, if any, does not match it and the include, if any, does, each evaluated exactly. A filter
+    that is no text or that the box does not evaluate is no proof."""
+    for key, wanted in (("include", True), ("exclude", False)):
+        if directory.get(key) not in (None, ""):
+            forms = glob_forms(directory[key])
+            if forms is None or any(glob_match(form, rel) for form in forms) is not wanted:
+                return False
+    return True
+
+
+def plain_files(apps, links, paths):
+    """{path: True when a cluster applies this file of the commit as it is}: an Application or an ApplicationSet of
+    the tree after the commit applies its folder as a source that names the directory type itself (directory_mode:
+    a plain directory source) and that takes this file for certain (its name, its folder or recurse: true, and the
+    source's include and exclude as Argo CD evaluates them: selects), and no other source of either tree (a source
+    of HEAD can still be the cluster's) can render it another way. Two kinds of source can. One that names Helm or
+    Kustomize itself in a form that Argo CD keeps (tool_named) can move each object of its folder and of the
+    folders below it to another namespace than the one that the object writes (kustomize.namespace, a chart's
+    values). And one that names no type that Argo CD keeps (no field, a field that NormalizeSource takes out, a
+    plugin) leaves the tool to the cluster, which can discover a config management plugin for it: Argo CD gives a
+    plugin the whole repository, so such a source of ANY folder can read this file and write its objects elsewhere,
+    and no file of the repository is plain while one is there. So door_targets passes an owner's
+    key record only in a file with this mark (store_key_place). A source whose path only a cluster knows (a
+    template's, none, one that is no path of the repository) can be a source of any folder whatever type it names,
+    with a filter of its own: no file is plain then. A
+    templatePatch, a generator with a template of its own, a source hydrator and an Application that the parser
+    cannot read can each be such a source of any folder: no file is plain then. A chart of a helm repository
+    applies no folder, and a source that is a reference alone (a ref, with no path and no chart) among several
+    sources applies nothing. Both still read files as their values (named_values: helm.valueFiles and
+    helm.fileParameters), so those are read before each skip, for every source of either tree: a file that a
+    source names as its values from another source ($<ref>/<path>) is not plain, under each path at which a link
+    shows it, because a chart can write what the file holds into another namespace; and a name that holds a
+    template, or that is no text, is a file that only a cluster knows, so no file is plain then (the template counts
+    in the name as it is written: chart_values cleans the path first, and apps/{{folder}}/../x names any file).
+    The door reads no repoURL here: a source of another git repository counts as one of
+    this repository. Argo CD ignores spec.source when spec.sources is not empty (GetSources in
+    pkg/apis/application/v1alpha1/types.go), so beside any spec.sources but none, null and an empty list the single
+    source makes no file plain; it is still read as a source wherever that takes the mark away, which refuses more
+    and never less. apps: applications() of each tree,
+    HEAD first. links: the links of the tree, under which a source can name the folder by another path.
+    The mark reads the Applications alone. That a chart or a Kustomize folder holds the file is the units' word (a
+    cluster finds those by the folder's own files, with no field of the source), and an .argocd-source file is
+    any_file's: door_targets asks for all three.
+    The assumption that stays, which no reading of the repository can lift: an Application that the repository does
+    not hold (one of another repository, or one that a person made in the cluster) can apply the folder in its own
+    way. The door reads no cluster, so it sees none of them."""
+    moved, plain, valued = set(), [], set()
+    for n, (found, unread) in enumerate(apps):
+        if unread:
+            moved.add("*")
+        for app, _rel in found:
+            spec = app.get("spec") if isinstance(app.get("spec"), dict) else {}
+            loose = app.get("kind") == "ApplicationSet"
+            if loose:
+                template = spec.get("template") if isinstance(spec.get("template"), dict) else {}
+                loose = bool(spec.get("templatePatch")) or generator_template(spec.get("generators"))
+                spec = template.get("spec") if isinstance(template.get("spec"), dict) else {}
+            if loose or "sourceHydrator" in spec:
+                moved.add("*")
+                continue
+            # sources() gives spec.source first, when it is an object. Beside a spec.sources that Argo CD can use
+            # (all but none, null and an empty list) it is ignored there: it proves no file plain, and only vetoes, as
+            # a source that takes the mark away: that refuses more and never less
+            several = spec.get("sources") not in (None, [])
+            for i, (_name, _namespace, source, _every, _patched) in enumerate(sources(app)):
+                single = i == 0 and isinstance(spec.get("source"), dict)
+                # the files that the source takes as its values, BEFORE the skips below: a chart of a helm
+                # repository applies no folder, but it reads a manifest of a plain folder as its values, and can
+                # write what the file holds into another namespace. A name with a template, and one that is no
+                # text, is a file that only a cluster knows; a name of another source ($ref/path) is that file
+                for value in named_values(source):
+                    if not isinstance(value, str) or "{{" in value:
+                        moved.add("*")
+                    elif value.startswith("$"):
+                        valued.add(inside("", value[1:].partition("/")[2]))
+                chart = source.get("chart")
+                if isinstance(chart, str) and chart and "{{" not in chart:
+                    continue            # a chart of a helm repository: a source of no folder
+                if "path" not in source and "chart" not in source and isinstance(source.get("ref"), str) and \
+                        source["ref"] and "{{" not in source["ref"] and \
+                        not any(key in source for key in SOURCE_TOOLS) and not single:
+                    # a reference alone among several sources, whose files the others take as values: it applies
+                    # none. As the one source, Argo CD does not use the ref, and the source is the top folder's.
+                    # A name that is a template can come out empty: then it is a source with no path
+                    continue
+                # the path as it is written: a template counts BEFORE inside() cleans the path, because normpath
+                # takes a template's part away with the .. after it (apps/{{folder}}/../core/app), and Argo CD
+                # fills the template in first
+                raw = source.get("path")
+                root = None if isinstance(raw, str) and "{{" in raw else inside("", raw)
+                if root is None:
+                    # a path that only a cluster knows: a source of any folder, whatever type it names, also the
+                    # directory type, whose filter the door cannot lay on a folder that it does not know
+                    moved.add("*")
+                elif directory_mode(source):
+                    if "chart" not in source and n == len(apps) - 1 and not (single and several):
+                        plain.append((root, source["directory"]))
+                elif tool_named(source):                # Helm or Kustomize by the source's word: its own folder's
+                    moved.add(root)
+                else:           # no type that Argo CD keeps: the cluster can discover a plugin, which gets every file
+                    moved.add("*")
+
+    def reached(root, at):
+        return root in ("*", "") or at == root or at.startswith(root + "/")
+
+    def applied(root, directory, at):
+        folder, _, name = at.rpartition("/")
+        if not MANIFEST_FILE.fullmatch(name) or folder != root and not (
+                directory.get("recurse") is True and (root == "" or folder.startswith(root + "/"))):
+            return False
+        return selects(directory, at[len(root) + 1:] if root else at)
+    out = {}
+    for path in paths:
+        every = [path] + also_at(links, path)
+        out[path] = not any(reached(root, at) for root in moved for at in every) and \
+            not any(at in valued for at in every) and \
+            any(applied(root, directory, at) for root, directory in plain for at in every)
+    return out
+
+
+def named_values(source):
+    """Each file that a source of an Application names as its values, as it is written: the items of
+    helm.valueFiles and the path of each item of helm.fileParameters that has one. A field that is no list and a
+    file parameter that is no object come as None, and an item of the value files or a path that is no text as it
+    is: plain_files reads each name that is no text as a file that only a cluster knows."""
+    helm = source.get("helm") if isinstance(source.get("helm"), dict) else {}
+    files, params = helm.get("valueFiles"), helm.get("fileParameters")
+    out = [] if files is None else list(files) if isinstance(files, list) else [None]
+    for one in [] if params is None else params if isinstance(params, list) else [None]:
+        if not isinstance(one, dict):
+            out.append(None)
+        elif one.get("path") is not None:
+            out.append(one["path"])
+    return out
+
+
 def chart_values(found, exposure=()):
     """[{path, source}]: each path of the repository that a source of an Application takes as its values at HEAD from
     another source (each $<ref>/<path> of its valueFiles and fileParameters, with a template's {{ }} as a *), with
@@ -1451,10 +1691,135 @@ def only_loses(old, new):
     return all(any(line == was for was in at) for line in new)
 
 
+# ---------------------------------------------------------------- the ExternalSecrets of the tree at HEAD
+
+SECRET_WORD = "externalsecret"
+PLAIN_KIND = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+KIND_LINE = re.compile(r"^([ \t]*(?:-[ \t]+)*)[\"']?kind[\"']?[ \t]*:(.*)$", re.M)
+ITEMS_LINE = re.compile(r"^([ \t]*)[\"']?items[\"']?[ \t]*:", re.M)
+TEMPLATE_LINE = re.compile(r"^[ \t]*(?:-[ \t]+)*\{\{", re.M)
+TEXT_ESCAPE = re.compile(r"\\[uUx]")
+LINE_JOIN = re.compile(r"\\\r?\n[ \t]*")
+
+
+def makes_secret(text, yaml_name=True):
+    """True when a text that the parser does not read as an object can make an ExternalSecret (Felix, 21 December
+    2026): it holds the word, in any case and also over a joined line, or an escape that can write it; and for a
+    YAML text, the kind of its lowest indent is no plain word (a template, a quoted or an empty value), or it holds
+    templates and no kind at all; or it is a list, with an items key that is no deeper than that kind: Kubernetes
+    applies a list's items and not the list (door_targets.listed_objects), and the kind of an item, or all the
+    items, can come from a value. A chart's template of another kind is none of them, also with items deeper in
+    it."""
+    if SECRET_WORD in LINE_JOIN.sub("", text).lower() or TEXT_ESCAPE.search(text):
+        return True
+    if not yaml_name:
+        return False
+    kinds = [(len(m.group(1).expandtabs()), re.sub(r"[ \t]#.*", "", m.group(2)).strip())
+             for m in KIND_LINE.finditer(text)]
+    if not kinds:
+        return "{{" in text
+    top = min(col for col, _value in kinds)
+    if any(len(m.group(1).expandtabs()) <= top for m in ITEMS_LINE.finditer(text)):
+        return True
+    return any(col == top and not PLAIN_KIND.fullmatch(value) for col, value in kinds)
+
+
+def secret_named(o):
+    """One object of a file at HEAD: None for one that is no ExternalSecret, [group, namespace, name] for one ("" for
+    no namespace of its own), and False for one that can be any: a kind that is no plain word, or an ExternalSecret
+    whose apiVersion, namespace or name is no plain text."""
+    kind = o.get("kind")
+    if kind is None:
+        return None
+    if not isinstance(kind, str) or not PLAIN_KIND.fullmatch(kind):
+        return False
+    if kind.lower() != SECRET_WORD:
+        return None
+    meta = o.get("metadata") if isinstance(o.get("metadata"), dict) else {}
+    version, name = o.get("apiVersion"), meta.get("name")
+    namespace = "" if meta.get("namespace") is None else meta.get("namespace")
+    if not all(isinstance(x, str) for x in (version, namespace, name)) or not name or \
+            braces([version, namespace, name]):
+        return False
+    return [version.rpartition("/")[0].lower(), namespace, name]
+
+
+def head_secrets(runner, tree):
+    """[[group, namespace, name]] of each ExternalSecret in the .yaml, .yml and .json files of a whole tree, sorted, or
+    None when a file of them can hold one that the box does not read: a file over READ_MAX, one that is no UTF-8, a
+    file with a document that the parser does not read as an object and whose text can make one (makes_secret, on
+    the whole file), an object that can be any (secret_named), and a YAML object with no kind beside a line that
+    starts with a template. A JSON file is read as JSON with each key once. A link that leaves the tree is no file
+    of it. door_targets gives a key record's new object its pass only where none of them has its group, namespace
+    (or none) and name."""
+    import door_targets
+    root, streams, docs = os.path.realpath(tree), [], []
+
+    def once(pairs):
+        found = dict(pairs)
+        if len(found) != len(pairs):
+            raise ValueError("a key twice")
+        return found
+    for folder, dirs, names in os.walk(tree):
+        dirs[:] = sorted(d for d in dirs if d != ".git" and not os.path.islink(os.path.join(folder, d)))
+        for name in sorted(names):
+            if not name.lower().endswith(YAML_NAMES):
+                continue
+            real = os.path.realpath(os.path.join(folder, name))
+            if not real.startswith(root + os.sep) or not os.path.isfile(real):
+                continue
+            if os.path.getsize(real) > READ_MAX:
+                return None
+            with open(real, "rb") as f:
+                data = f.read()
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+            if name.lower().endswith(".json"):
+                try:
+                    docs.append((text, json.loads(text, object_pairs_hook=once), False))
+                except (ValueError, RecursionError):
+                    docs.append((text, None, False))
+                continue
+            parts = file_docs(data)
+            if parts is None:
+                docs.append((text, None, True))         # a stream that no reader splits: read as one text
+            else:
+                streams.append((text, parts))
+    read_yaml(runner, [part for _text, parts in streams for part in parts])     # one run of helm for the tree
+    for text, parts in streams:
+        objects_read = read_yaml(runner, parts)
+        if any(doc is None for doc in objects_read):
+            # A chart's template is judged whole: a line of a template alone between two marks is no object, and
+            # no kind either, in a file whose other documents name theirs.
+            docs.append((text, None, True))
+        docs += [(part, doc, True) for part, doc in zip(parts, objects_read) if doc is not None]
+    found = set()
+    for text, doc, yaml_name in docs:
+        if not isinstance(doc, dict):
+            if makes_secret(text, yaml_name):
+                return None
+            continue
+        if yaml_name and "kind" not in doc and TEMPLATE_LINE.search(text):
+            return None
+        for o in door_targets.listed_objects(doc):
+            named = secret_named(o)
+            if named is False:
+                return None
+            if named:
+                found.add(tuple(named))
+    return [list(key) for key in sorted(found)]
+
+
 def answer(header, tar, blobs, tools, scratch, log=False):
-    """The report of one commit: {ok, files: {path: {head, units, before, after}}, units: {id: unit_report}}. files:
-    the bytes at HEAD of each path of the commit (base64, or None), the units that read it, and its documents at HEAD
-    and after the commit as the parser reads them (read_file). Or {ok: False, skip} when no render can
+    """The report of one commit: {ok, files: {path: {head, units, before, after, plain}}, units: {id: unit_report}}.
+    head_secrets: the ExternalSecrets of the whole tree at HEAD (head_secrets), read only for a commit with the word
+    ExternalSecret in a file that a plain source applies, and None for every other commit and for a tree that the
+    box could not read.
+    files: the bytes at HEAD of each path of the commit (base64, or None), the units that read it, its documents at
+    HEAD and after the commit as the parser reads them (read_file), and whether a plain directory source applies it
+    as it is (plain_files). Or {ok: False, skip} when no render can
     be made of this repository here, whatever the commit, and {ok: False, why} when the render of this commit
     failed: the first keeps the rules that need no render, and the second refuses the commit."""
     if tools is None:
@@ -1503,6 +1868,8 @@ def answer(header, tar, blobs, tools, scratch, log=False):
                            "before": read_file(runner, heads[path]) if path in yaml_names else None,
                            "after": read_file(runner, read(after, path)) if path in yaml_names else None}
         apps = [applications(runner, found_texts) for found_texts in app_texts]
+        for path, mark in plain_files(apps, links, commit).items():
+            files[path]["plain"] = mark
 
         def inputs(n, kind, root):
             """(the value sets that tree n gives a unit, None), or (None, why the door cannot give the unit what a
@@ -1585,7 +1952,14 @@ def answer(header, tar, blobs, tools, scratch, log=False):
                   "generated": generated(runner, before, after, stop=stop), "owner": owned(runner, before),
                   "apps": None if apps[0][1] else app_roots(apps[0][0]),
                   "values": None if apps[0][1] else chart_values(apps[0][0], exposure),
-                  "any_file": any_file(trees, apps, links, lost, kustomize)}
+                  "any_file": any_file(trees, apps, links, lost, kustomize), "head_secrets": None}
+        # last, so that a tree that takes too long to read costs the commit only the key records' pass
+        if any(files[path].get("plain") is True and SECRET_WORD.encode() in (read(after, path) or b"").lower()
+               for path in commit):
+            try:
+                report["head_secrets"] = head_secrets(runner, before)
+            except (Failed, Late, OSError):
+                pass
     except Skip as e:
         return {"v": 1, "ok": False, "skip": str(e)}
     except Late:

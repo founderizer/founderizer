@@ -278,8 +278,9 @@ WORDS = {
     "owner_code_from_tool": "Only the owner can create a code to connect their chat account. They need to do this in "
                             "Founderizer on their computer.",
     # a copy of the fleet (GET /ui/backup): the hub's disk has no room for its passing files now, or its records need
-    # the fields of Zip64, which the Mac app does not read yet (the analysis of F14, 22 November 2026). The sizes are
-    # written as the Mac app writes a size ("1.2 GB")
+    # the fields of Zip64 and the request did not say X-Fleet-Zip64: 1 (hub.COPY_ZIP64), the header of a client that
+    # reads them (F14 piece 8), as an app of an older release does not. The sizes are written as the Mac app writes a
+    # size ("1.2 GB")
     "copy_no_room": "Your server has {free} of free space. Founderizer needs {need} to create a backup.",
     "copy_over_format": "Your team's data exceeds 2 GB. Founderizer can't save that much data in a single backup yet.",
     # a copy that comes back (POST /ui/restore): the hub's disk has no room for its body or for the files that it states.

@@ -1145,15 +1145,23 @@ class UiRoutes:
 
         def read(data):
             code = data.get("code")
-            if not (isinstance(code, str) and code.strip()):
+            if not (isinstance(code, str) and code):
                 raise ValueError("code must be the code the provider gave you")
-            if not USER_CODE.fullmatch(code.strip()):
-                raise ValueError("the code is 4 to 41 characters of letters, digits and dashes, as the provider gave it")
-            passing["code"] = code.strip()
-            return {"agent": agent, "code_sha256": hashlib.sha256(code.strip().encode()).hexdigest()}
+            # the machine's own rule (sign_in_code_ok), on the code exactly as it came: the apps trim what the owner
+            # pastes, and the hub changes nothing in it. The runtime is the sign-in's, which give_login_code checks
+            if not any(sign_in_code_ok(runtime, code) for runtime in LOGIN_WANTS_CODE):
+                raise ValueError(SIGN_IN_CODE_WORDS)
+            passing["code"] = code
+            return {"agent": agent, "code_sha256": hashlib.sha256(code.encode()).hexdigest()}
 
         return self.ui_command(f"machines/{agent}/signin/code", read,
                                lambda body: give_login_code(agent, passing["code"]))
+
+    def ui_machine_signin_cancel(self, agent):
+        """POST /ui/machines/<agent>/signin/cancel: end the sign-in that runs for this agent's server account (owner
+        feature machine_signin, T-13014). Its helper stops at its next look."""
+        return self.ui_command(f"machines/{agent}/signin/cancel", lambda data: {"agent": agent},
+                               lambda body: cancel_machine_login(agent))
 
     def ui_machine_update(self, agent):
         """Ask one machine's helper to update Fleet when it is idle. The helper never interrupts a task for it.
@@ -2171,8 +2179,9 @@ class UiRoutes:
         """One copy of this fleet for the owner's own machine: the records, the owner's own configuration, a
         manifest and RESTORE.md, in one zip. It is made in a passing folder beside the records (copy_folder), sent
         from there in pieces, and the folder goes when the answer ends, also when the client went: no copy stays on
-        the hub's server, and none is whole in its memory. So its size is bounded by the room on that disk and by the
-        ZIP format of the Mac app (copy_fits), and not by a number of the hub's own."""
+        the hub's server, and none is whole in its memory. So its size is bounded by the room on that disk and, for a
+        client without X-Fleet-Zip64 (COPY_ZIP64), by the ZIP format that it reads (copy_fits), and not by a number of
+        the hub's own."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
@@ -2182,6 +2191,7 @@ class UiRoutes:
             return self.json(403, {"error": "owner backups are turned off on this hub"})
         central = central_backup()          # owner feature central_vault: its socket is never asked under LOCK
         google_vault_ask()
+        zip64 = self.headers.get(COPY_ZIP64, "").strip() == "1"     # F14 piece 8: this client reads Zip64
         # One copy in the making and on its way out at a time: each holds its files on the hub's disk until its answer
         # ends, and LOCK keeps a second request (the app and a tool, or a retry) waiting only while the first one
         # reads. So the second waits here for the whole of the first, with LOCK free for everybody else.
@@ -2189,12 +2199,15 @@ class UiRoutes:
             folder = None
             try:
                 with LOCK:
-                    copy_fits()             # before anything is written: the format's bound and the room on the disk
+                    # before anything is written: for a client without X-Fleet-Zip64 the format's bound, and the room
+                    # on the disk
+                    copy_fits(zip64)
                     folder = copy_folder()
                     read = backup_read(folder, central)
-                path, manifest = backup_packed(read, folder)    # the records, the sums and the compression: LOCK free
+                # the records, the sums and the compression: LOCK free
+                path, manifest = backup_packed(read, folder, zip64)
                 del read
-                over = copy_over_restore(path, manifest)
+                over = copy_over_restore(path, manifest, zip64)
                 if over:
                     return self.json(413, {"error": over})
                 size, digest = file_digest(path)
@@ -2272,7 +2285,7 @@ class UiRoutes:
                     early = restore_settled(request_id, asked, client, replace)
                 if early is not None:
                     return self.json(*early)
-                # The unpack of up to 2 GiB, its fsync and SQLite's check of the records hold no LOCK: under kit_lock
+                # The unpack of the records, its fsync and SQLite's check of the records hold no LOCK: under kit_lock
                 # every route, the tick and each agent's call waited for them (the hub-side second reader's note 1, 22
                 # November 2026). They hold KIT, the turn of the writes of the fleet's files, from the unpack to the
                 # commit of the copy's files. A writer that takes its turn waits for all of it and lands after the

@@ -726,11 +726,11 @@ def need_give_closes(r):
 # phone shows the step too, and its own app has no Servers (the validation of piece 1, finding 4).
 NEED_SIGN_IN_WORDS = {
     "en": {"title": "Sign {role} in to {runtime}", "page": "Settings › Servers", "button": "Sign in",
-           "again": "Try again", "whose": " for {role}",
+           "again": "Try again", "whose": " for {role}", "and": " and ",
            "step": "In Founderizer on your Mac, open {page} and choose {server}. Press {button} beside {runtime}"
                    "{whose}, then follow the steps that it opens."},
     "es": {"title": "Inicia la sesión de {role} en {runtime}", "page": "Ajustes › Servidores",
-           "button": "Iniciar sesión", "again": "Reintentar", "whose": " para {role}",
+           "button": "Iniciar sesión", "again": "Reintentar", "whose": " para {role}", "and": " y ",
            "step": "En Founderizer en tu Mac, abre {page} y elige {server}. Pulsa {button} junto a {runtime}{whose} "
                    "y sigue los pasos que se abren."}}
 
@@ -953,6 +953,12 @@ def need_sign_in(a):
     failed = any(row["state"] == "failed" and not row["timed_out"] and row["updated"] > done and
                  (n == name or sign_in_reading(n, runtime) is False) for n, row in row_of)
     words = sign_in_words()             # in the language that the owner's app shows
+    # **One sign-in of a server account signs in each agent of it** (T-13014), so the card names each one that runs
+    # on that runtime: "Sign Vera and Milo in". The Codex of screen tasks is a row of its own for each agent.
+    if runtime in own:
+        names = [n for n in sign_in_peers(name, runtime) if n == name or runtime in sign_in_runtimes(n)[0]]
+        shown = [shown_role(n) for n in names]
+        role = shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + words["and"] + shown[-1]
     return {"agent": name, "runtime": runtime, "server": server,
             "title": words["title"].format(role=role, runtime=label),
             "todo": words["step"].format(page=words["page"], server=server,

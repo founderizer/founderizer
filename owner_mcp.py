@@ -145,6 +145,14 @@ COPY_NEEDED = ("fleet.json", "RESTORE.md", "fleet.sqlite3")         # hub.py BAC
 COPY_ENTRIES_MAX = 20_000                       # hub.py BACKUP_ENTRIES_MAX
 COPY_DIRECTORY_MAX = 4 * 1024 * 1024            # hub.py BACKUP_DIRECTORY_MAX
 COPY_UNPACK_MAX = 2048 * 1024 * 1024 + 2 * 1024 * 1024    # hub.py RESTORE_UNPACK, and BACKUP_MANIFEST_MAX twice
+# hub.COPY_ZIP64, kept here only so that the tests check this program against the hub's name (test_owner_mcp): no read
+# of this program sends it. It is the request header of a copy (GET /ui/backup) that says that its client reads Zip64,
+# so that the hub sends a copy whose records pass 2 GiB; a hub refuses such records to a client without it
+# (copy_over_format). take_backup never sends the header: the owner restores its copy with the Founderizer app, and
+# this program comes with the hub's checkout, not with the app, so it cannot know that the app on this Mac reads Zip64
+# (Felix's reader B, T-7364 and T-7426). Its copy of such records gets the hub's copy_over_format, as before, and
+# copy_fault therefore refuses a Zip64 copy (COPY_NOT_HUBS), as it did before this header.
+COPY_ZIP64 = "X-Fleet-Zip64"
 COPY_WITH_KEY = ("The hub's copy holds a member named owner-access.key or owner-access.pub, which no hub writes: only the "
                  "Founderizer app puts the fleet's access key into a copy, its own. So nothing was kept, and the hub was "
                  "not told that the copy is kept.")

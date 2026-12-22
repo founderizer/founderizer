@@ -2159,7 +2159,8 @@ MACHINE_COLUMNS = (("server_keys", "server"), ("server_status", "server"), ("ser
                    ("first_stores", "machine"), ("egress_servers", "server"), ("egress_hosts", "server"),
                    ("egress_vias", "server"),
                    ("home_items", "server"), ("home_readings", "server"),      # the home reading's rows
-                   ("token_slots", "machine"))     # the machine that a session's agent ran on at a usage report
+                   ("token_slots", "machine"),     # the machine that a session's agent ran on at a usage report
+                   ("signin_jobs", "server"))      # a sign-in's server account (T-13014); its unit moves below
 MACHINE_ROWS = (("server_status", "server"), ("place_hosts", "machine"),    # a key of their own: an old row goes
                 ("first_stores", "machine"), ("egress_servers", "server"))
 MACHINE_MAPS = ("addresses", "servers", "access", "vault_stores")      # the team.json maps keyed by a machine
@@ -2189,6 +2190,9 @@ def rename_machine_rows(old, new):
         DB.execute(f"DELETE FROM {table} WHERE {column}=?", (new,))
     for table, column in MACHINE_COLUMNS:
         DB.execute(f"UPDATE {table} SET {column}=? WHERE {column}=?", (new, old))
+    # the server part of a sign-in's unit, "<server>|<runtime>|<uid>" (releases_sync.unit_key, T-13014)
+    DB.execute("UPDATE signin_jobs SET unit=? || substr(unit, ?) WHERE substr(unit, 1, ?)=?",
+               (new, len(old) + 1, len(old) + 1, old + "|"))
     # the key swap's records of the server: its reading, its asks, a press, and the item that asks for its word; and
     # the desktop sweep's (DESKTOP_KV); and the mark of its install's end (INSTALL_ENDED_KV)
     for prefix in KEY_SWAP_KV + DESKTOP_KV + INSTALL_ENDED_KV:

@@ -655,19 +655,22 @@ def zip_entries(data):
 def zip_directory_bytes(data):
     """The size of the central directory of the ZIP `data`, read before zipfile opens it, from the end record that
     zipfile reads (zip_end_record). 0xFFFFFFFF, which is no copy's, for a found record whose comment does not fit in the
-    bytes, and for one with a Zip64 locator before it, whose record zipfile reads in place of the end record's (the Mac
-    app refuses Zip64, and the hub never writes it: at most 20,000 entries, and records of at most COPY_FORMAT_MAX). 0
-    for bytes with no end record, which zipfile then refuses itself."""
+    bytes, and for one with a Zip64 locator before it, whose record zipfile reads in place of the end record's (an
+    Office file or a ZIP of the owner's has no Zip64; only a copy reads it, zip_file_shape). 0 for bytes with no end
+    record, which zipfile then refuses itself."""
     return zip_end_record(data)[1]
 
 
-def zip_end_record(data):
+def zip_end_record(data, base=None):
     """(where the end record that zipfile reads begins in `data`, the size of the central directory that it states),
     read before zipfile opens the ZIP, as zipfile reads it (its _EndRecData, whose private name a later Python may
     change): the last 22 bytes when they are an end record that states no comment, else the last end record in the
     last 65,536 and 22 bytes (ZIP_SEARCH). A search alone found a later "PK\x05\x06" inside a record whose two counts
     write it, and read 0 bytes where zipfile read 31.3 MiB. (None, 0xFFFFFFFF) for a found record whose comment does not
-    fit in the bytes, and for one with a Zip64 locator before it; (None, 0) for bytes with no end record."""
+    fit in the bytes, and for one with a Zip64 locator before it; (None, 0) for bytes with no end record. base: where
+    `data` begins in its file, for a copy, whose records can need Zip64 (F14 piece 8): a Zip64 locator before the end
+    record then gives where the Zip64 record begins, which is where the directory ends, and its size
+    (zip64_end_record)."""
     if len(data) >= 22 and data[-22:-18] == b"PK\x05\x06" and data[-2:] == b"\0\0":
         end = len(data) - 22
     else:
@@ -677,8 +680,33 @@ def zip_end_record(data):
         if end + 22 + int.from_bytes(data[end + 20:end + 22], "little") > len(data):
             return None, 0xFFFFFFFF
     if end >= 20 and data[end - 20:end - 16] == b"PK\x06\x07":
-        return None, 0xFFFFFFFF
+        return (None, 0xFFFFFFFF) if base is None else zip64_end_record(data, end, base)
     return end, int.from_bytes(data[end + 12:end + 16], "little")
+
+
+def zip64_end_record(data, end, base):
+    """(where the Zip64 end record begins in `data`, the size of the central directory that it states), for the end
+    record at `end` with a Zip64 locator before it, in bytes that begin at `base` of their file: zipfile's own form,
+    which a copy has when its records pass zipfile.ZIP64_LIMIT (backup_packed), and no other. zipfile of Python 3.10 and
+    3.11 reads the record of 56 bytes right before the locator, and 3.12 and later the one where the locator says, with
+    data of the record's own between them; so this takes only the record that is both, with no data of its own, on one
+    disk, with one count, and a directory that ends where it begins, which zipfile of each version reads the same. Each
+    other form is (None, 0xFFFFFFFF), which no copy has. Each field has its bound here or at its caller: the size of the
+    directory BACKUP_DIRECTORY_MAX and the entries BACKUP_ENTRIES_MAX (zip_file_shape counts them in the directory)."""
+    at = end - 20 - 56
+    if at < 0:
+        return None, 0xFFFFFFFF
+    _sig, disk, where, disks = struct.unpack_from("<IIQI", data, end - 20)
+    sig, size, _made, _needs, disk_here, disk_start, here, total, directory, start = \
+        struct.unpack_from("<IQHHIIQQQQ", data, at)
+    # the end record after it states what zipfile writes there: disks 0, and each number, or its marker where it does
+    # not fit, so that a reader without Zip64 finds no other directory (reader A of T-7364)
+    plain = struct.unpack_from("<HHHHII", data, end + 4)
+    if sig != 0x06064B50 or size != 44 or (disk, disks, disk_here, disk_start) != (0, 1, 0, 0) or here != total or \
+            where != base + at or start + directory != where or \
+            plain != (0, 0, min(here, 0xFFFF), min(total, 0xFFFF), min(directory, 0xFFFFFFFF), min(start, 0xFFFFFFFF)):
+        return None, 0xFFFFFFFF
+    return at, directory
 
 
 # How far from its end, beyond the 22 bytes of the end record, zipfile looks for that record: 1 << 16 in Python 3.10 and
@@ -701,7 +729,7 @@ def zip_file_shape(f):
     size = f.seek(0, os.SEEK_END)
     base = max(0, size - ZIP_TAIL)
     f.seek(base)
-    end, directory = zip_end_record(f.read(size - base))
+    end, directory = zip_end_record(f.read(size - base), base)
     if end is None or directory > BACKUP_DIRECTORY_MAX or base + end < directory:
         return 0, directory
     f.seek(base + end - directory)

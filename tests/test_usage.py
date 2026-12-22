@@ -558,6 +558,42 @@ class TokenRecords(unittest.TestCase):
             for reading in (codex.data["limits"], codex.data["screen"]["limits"]):
                 self.assertEqual((reading["account_email"], reading["error"], reading["collected_at"]), (email, error, 3000))
 
+    def test_an_account_that_the_runtime_named_stays_named_with_no_earlier_reading(self):
+        """The runtime named its account and only its limits failed (Unrefreshed), on a helper that had no reading yet:
+        the account's email is the one fact there is, so a reading with no windows keeps it (T-13014), and the hub can
+        say which account a new sign-in made. A runtime that named none keeps no reading, and neither does Claude Code,
+        whose reading needs its account record on disk (test_a_signed_out_claude_with_an_old_account_record_...)."""
+        for runtime, email, kept in (("codex", "owner@example.com", True), ("claude", "owner@example.com", False),
+                                     ("codex", "", False)):
+            with self.subTest(runtime=runtime, email=email):
+                collector = usage.Collector(self.kit, "seo", runtime, lambda data: None, self.home)
+                collector.last_poll = 0
+                fail = "usage.codex_limits" if runtime == "codex" else "usage.claude_limits"
+                with patch("usage.transcript_tokens", return_value=tokens(runtime)), \
+                        patch(fail, side_effect=usage.Unrefreshed(email)), \
+                        patch("usage.claude_cache", side_effect=ValueError("no cache")):
+                    collector.collect()
+                reading = collector.data["limits"]
+                if not kept:
+                    self.assertIsNone(reading)
+                    continue
+                self.assertEqual((reading["account_email"], reading["account_key"], reading["windows"],
+                                  reading["error"], reading["source"]),
+                                 (email, None, [], "Account limits could not be refreshed.",
+                                  usage.LIMIT_SOURCES[runtime]))
+                usage.validate_usage(collector.data, runtime)
+
+    def test_a_signed_out_account_with_no_account_key_keeps_its_name(self):
+        """hub.signed_out_name carries the last email of the same account into a reading that says signed out. An
+        account whose reading has no account_key (the account was named, its limits never read) is the same account
+        when neither reading has one (T-13014); one that changed its key is not."""
+        signed_out = {"account_key": None, "account_email": None, "error": hub.SIGN_IN_REQUIRED}
+        for prior, name in (({"account_key": None, "account_email": "owner@example.com"}, "owner@example.com"),
+                            ({"account_key": "openai:" + "a" * 32, "account_email": "owner@example.com"}, None)):
+            reading = dict(signed_out)
+            hub.signed_out_name(prior, reading)
+            self.assertEqual(reading["account_email"], name)
+
     def test_a_codex_runtime_without_an_account_is_signed_out_not_a_failed_read(self):
         fake = self.home / "fake-codex"                 # an app-server stand-in for initialize, the account and the limits
         script = ("#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    m = json.loads(line)\n"

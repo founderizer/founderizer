@@ -805,6 +805,18 @@ def refresh_failed(reading, failure):
         reading["error"] = "Account limits could not be refreshed."
 
 
+def named_only(runtime, failure):
+    """After Unrefreshed on a helper with no reading yet: the runtime named its account, and only its limits could not
+    be read. The account's email is the one fact there is, so a reading with no windows keeps it (T-13014), and the
+    hub can say which account a new sign-in made. None for any other failure, an account with no email, or Claude Code,
+    whose reading needs its account record on disk."""
+    email = failure.email if isinstance(failure, Unrefreshed) else ""
+    if not email or runtime != "codex":
+        return None
+    return {"collected_at": time.time(), "source": LIMIT_SOURCES[runtime], "plan": None, "account_key": None,
+            "windows": [], "error": "Account limits could not be refreshed.", "account_email": email}
+
+
 def signed_out(reading):
     """After SignedOut: a reading that is kept keeps its windows and their time, but it names no account email."""
     if reading:
@@ -1219,6 +1231,8 @@ class Collector:
                     self.heard("screen", False if isinstance(failure, Unrefreshed) else None)
                     if self.data["screen"]["limits"]:
                         refresh_failed(self.data["screen"]["limits"], failure)
+                    else:
+                        self.data["screen"]["limits"] = named_only(SCREEN_RUNTIME, failure)
             try:
                 self.data["limits"] = keep_windows(self.data["limits"], codex_limits(self.kit) if self.runtime == "codex"
                                                    else claude_limits(self.kit, self.home))
@@ -1236,6 +1250,8 @@ class Collector:
                         pass
                 if self.data["limits"]:
                     refresh_failed(self.data["limits"], failure)
+                else:
+                    self.data["limits"] = named_only(self.runtime, failure)
         validate_usage(self.data, self.runtime)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Numbers, labels, the account key and the account email only. A failed write cannot change task handling.

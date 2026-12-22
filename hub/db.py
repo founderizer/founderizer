@@ -796,8 +796,13 @@ CREATE TABLE IF NOT EXISTS door_copies(id INTEGER PRIMARY KEY, login TEXT NOT NU
 -- the provider's link, the code it shows and the code the owner pastes live in memory only (LIVE_LOGINS) and are
 -- forgotten when they are used, when the sign-in ends and when the hub restarts. `timed_out` (1 or NULL): it failed
 -- only because the owner's own step did not come in time, which the app does not show as a failure.
+-- One row is the sign-in of one server account (T-13014): `unit` is "<server>|<runtime>|<uid or agent:<name>>"
+-- (sign_in_unit), with its `server` and `uid`; `agent` is the agent whose helper runs it. `expected`: the email of the
+-- account that the unit last named when it started; `account_email` and `account_verified` (1 or 0): what the
+-- runtime itself named at its end, NULL for "account unknown". Never a token.
 CREATE TABLE IF NOT EXISTS signin_jobs(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, runtime TEXT NOT NULL,
-  state TEXT NOT NULL, detail TEXT, created REAL NOT NULL, updated REAL NOT NULL, timed_out INTEGER);
+  state TEXT NOT NULL, detail TEXT, created REAL NOT NULL, updated REAL NOT NULL, timed_out INTEGER, server TEXT,
+  uid INTEGER, unit TEXT, expected TEXT, account_email TEXT, account_verified INTEGER);
 -- kind: the kind of app that took the device's key (OWNER_DEVICE_KINDS), NULL for an iPhone from before the kind.
 CREATE TABLE IF NOT EXISTS owner_devices(device TEXT PRIMARY KEY, sha256 TEXT NOT NULL, created REAL NOT NULL,
   last_seen REAL, kind TEXT);

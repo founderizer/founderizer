@@ -103,6 +103,7 @@ KEPT = {
     "x-fleet-draws": "X-Fleet-Draws",
     "x-fleet-present": "X-Fleet-Present",
     "x-fleet-from-card": "X-Fleet-From-Card",
+    "x-fleet-zip64": "X-Fleet-Zip64",           # hub.COPY_ZIP64: this client reads a copy (GET /ui/backup) over 2 GiB
 }
 BROWSER_HEADERS = ("origin", "sec-fetch-site")
 

@@ -2328,12 +2328,15 @@ def loose_read(path, data, old):
         return False
 
 
-def manifest_refusal(old_text, new_text):
-    """The first refused manifest form that the new rendered output has more of than the old, or None."""
+def manifest_refusal(old_text, new_text, keys=0):
+    """The first refused manifest form that the new rendered output has more of than the old, or None. keys: how
+    many objects of the new text are the ExternalSecret of an owner's key record (store_key_of), each of which is
+    one more of the operator's kinds, and of no other form."""
     for what, pattern in MANIFEST_REFUSED.items():
         if what == "a Secret object" and not secret_object(new_text):
             continue                    # the kind's name alone, as a reference to it, is no Secret
-        if len(re.findall(pattern, new_text, re.M)) > len(re.findall(pattern, old_text, re.M)):
+        more = keys if what == "an external-secrets kind" else 0
+        if len(re.findall(pattern, new_text, re.M)) > len(re.findall(pattern, old_text, re.M)) + more:
             return what
     if sa_changed(old_text, new_text):
         return "a changed serviceAccountName"
@@ -4394,8 +4397,192 @@ def pod_runs(o):
         [(k, v) for m in found for k, v in m.items() if "velero.io/" in str(k)]
 
 
+# ---------------------------------------------------------------- the owner's key records (stage B, the pass)
+#
+# The next stage of the rule above (the owner, 21 November 2026: "a new Secret that the commit makes for a key that
+# the owner gave on a key card is to pass by itself"). The owner's Mac writes the key into the cluster's store and
+# signs a record of it: this agent, this repository, this store, this namespace and name of the Secret, and the id
+# of the item in the store (remote). door.py checks each record's signature and form and gives the eight fields
+# (door.store_keys, the lookup store_keys); a door with no such lookup passes nothing here. Then:
+# - a record passes only in a JSON or YAML file that a plain directory source of the repository applies as it is
+#   (store_key_place; Felix, 21 December 2026, after four ways to move a pod out of the record's namespace: an
+#   ApplicationSet's template, an Application's kustomize.namespace, the same in an .argocd-source file, and a
+#   chart that the door renders in the namespace default). The render box says it for each file of the commit;
+#   with no box, in a file that a chart or a Kustomize folder reads, and in each render, no record passes: the
+#   ExternalSecret stays refused and the reference keeps its card. A key in a chart is a round of its own;
+# - a NEW ExternalSecret passes with no card when it is exactly the object of one record (store_key_of): the
+#   record's namespace, written in the object, and name; its store and the store's kind; the Secret of the same
+#   name, which the operator owns; one entry, whose remoteRef has the record's item and nothing else. A field that
+#   this list lacks (a template, dataFrom, a generator, a second entry, a property, another policy) is no such
+#   object, so it stays refused. It stands as a document of its own: in a List it is refused;
+# - a new reference of a pod to the Secret of a record passes with no card when the pod's object writes the
+#   record's namespace itself (store_key_read): the owner signed that key for this agent and that place. An object
+#   that writes no namespace keeps the card, whatever the Applications of its folder say;
+# - a change of such an ExternalSecret at HEAD stays refused (held_change), as each PushSecret, store and generator;
+# - the decision's words name each record that passed, by its Needs-you item and its item of the store, and a
+#   commit takes STORE_KEYS_COMMIT of them at most, so that the door's record keeps them all. No value is on this
+#   path: the door reads no store and no cluster.
+# The holes that stay open: a record names no cluster, so in a repository of two clusters the object passes in each
+# folder that has the record's namespace and a store of the record's name; a Secret of the record's name that
+# a person made in that namespace before is read by the pod that the record's reference passes; and the one
+# assumption of the plain mark, which is the deployment's and not the door's to check: an Application that the
+# repository does not hold (one of another repository, or one that a person made in the cluster) can apply the
+# folder in its own way. And an ExternalSecret that the tree at HEAD makes in a way that the box does not list
+# (door_render.head_secrets) is not seen, so a record's object of its namespace and name counts as new: the ones of
+# a ClusterExternalSecret, of a chart that is packed or of another repository, of a remote Kustomize base, of a
+# Kustomize folder that changes a namespace or a name (namespace, namePrefix, nameSuffix), of a file of another
+# name than .yaml, .yml and .json that a chart's templates folder or a kustomization reads, and of a chart's
+# template whose own kind is a plain word and whose template lines write one more object or document (the box
+# judges such a file by its text: door_render.makes_secret). A record's name ends in six letters that the Mac
+# draws, through the door each other external-secrets kind stays refused and no rendered unit passes a record, and
+# the object that passes is the one that the owner signed.
+# A plugin that the cluster discovers is closed for the repository's own sources: no file is
+# plain while a source of any folder, in either tree, names no type that Argo CD keeps (door_render.plain_files; a
+# plugin gets the whole repository), and a file is plain only where a directory source selects it for certain, by
+# its include and exclude too (door_render.selects). The cost is the deployment's: every source of the repository's
+# Applications needs a directory field with recurse: true, an include or an exclude, or Helm or Kustomize options
+# that Argo CD keeps, before any record passes.
+STORE_KEY_VERSIONS = ("external-secrets.io/v1", "external-secrets.io/v1beta1")     # door.STORE_VERSIONS
+STORE_KEYS_COMMIT = 3       # records that one commit passes: their words fit the 300 characters of the door's record
+STORE_KEY_ENTRY = re.compile(r"[A-Za-z0-9._-]{1,253}")              # a key of the Secret's data
+STORE_KEY_LABEL = re.compile(r"[A-Za-z0-9._/-]{1,253}")             # a label's or an annotation's key
+STORE_KEY_VALUE = re.compile(r"[A-Za-z0-9._:/ -]{0,253}")           # and its value: one line, no mark of YAML
+STORE_KEY_REFRESH = re.compile(r"[0-9]{1,6}[smh]")
+KEY_IN_LIST = "an external-secrets kind inside a List, which no commit passes also for an owner's key record: " \
+              "write the ExternalSecret as a document of its own"
+
+
+def plain_texts(value, keys, values, prefix=None):
+    "True for a mapping of text to text, each of its form (and each key with a prefix of prefix); or for none."
+    if value is None:
+        return True
+    return type(value) is dict and all(
+        type(k) is str and type(v) is str and keys.fullmatch(k) and values.fullmatch(v) and
+        (prefix is None or k.startswith(prefix)) for k, v in value.items())
+
+
+def store_key_of(o, records):
+    """The record whose ExternalSecret this object is, exactly, or None (the comment above). Each text is a text of
+    JSON's or of the real parser's (type str: a plain value of the door's own block reader, which YAML can read as
+    no text, is none), and each mapping holds its listed keys and no other."""
+    if type(o) is not dict or set(o) != {"apiVersion", "kind", "metadata", "spec"} or \
+            o["apiVersion"] not in STORE_KEY_VERSIONS or o["kind"] != "ExternalSecret":
+        return None
+    meta, spec = o["metadata"], o["spec"]
+    if type(meta) is not dict or not {"name", "namespace"} <= set(meta) <= {"name", "namespace", "labels",
+                                                                           "annotations"} or \
+            not plain_texts(meta.get("labels"), STORE_KEY_LABEL, STORE_KEY_VALUE) or \
+            not plain_texts(meta.get("annotations"), STORE_KEY_LABEL, STORE_KEY_VALUE, FREE_ANNOTATIONS):
+        return None
+    if type(spec) is not dict or not {"secretStoreRef", "target", "data"} <= set(spec) <= {
+            "secretStoreRef", "target", "data", "refreshInterval"}:
+        return None
+    interval, target, data = spec.get("refreshInterval"), spec["target"], spec["data"]
+    if interval is not None and not (type(interval) is str and STORE_KEY_REFRESH.fullmatch(interval)):
+        return None
+    if type(target) is not dict or not {"name"} <= set(target) <= {"name", "creationPolicy"} or \
+            target.get("creationPolicy", "Owner") != "Owner" or type(target.get("creationPolicy", "Owner")) is not str:
+        return None
+    if type(data) is not list or len(data) != 1 or type(data[0]) is not dict or \
+            set(data[0]) != {"secretKey", "remoteRef"} or type(data[0]["secretKey"]) is not str or \
+            not STORE_KEY_ENTRY.fullmatch(data[0]["secretKey"]):
+        return None
+    ref, store = data[0]["remoteRef"], spec["secretStoreRef"]
+    if type(ref) is not dict or set(ref) != {"key"} or type(store) is not dict or set(store) != {"name", "kind"}:
+        return None
+    found = (meta["namespace"], meta["name"], target["name"], store["name"], store["kind"], ref["key"])
+    if any(type(value) is not str or not value for value in found):
+        return None
+    return next((r for r in records if isinstance(r, dict) and found == tuple(
+        r.get(k) for k in ("namespace", "name", "name", "store", "store_kind", "remote"))), None)
+
+
+def store_key_read(fact, o, records):
+    """The record whose Secret a pod's new reference reads, or None: a reference to a Secret (no SecretProviderClass)
+    by the record's name, of an object (o) that writes the record's namespace itself, as its metadata.namespace. The
+    namespace of an Application that applies the object never counts: the door does not know each Application of a
+    folder (an ApplicationSet's template, a templatePatch), and the owner signed the key for one namespace."""
+    meta = o.get("metadata") if isinstance(o, dict) and isinstance(o.get("metadata"), dict) else {}
+    space = meta.get("namespace")
+    if fact["what"] != "Secret" or type(fact["name"]) is not str or type(space) is not str or not space:
+        return None
+    return next((r for r in records if isinstance(r, dict) and r.get("name") == fact["name"] and
+                 r.get("namespace") == space), None)
+
+
+def store_key_place(report, info):
+    """True when the owner's key records can pass in one file of a commit (info: the file's entry in the report of
+    the render box): the box read the tree and says that no reader of it takes a file in a way that it cannot follow
+    (any_file is False: no plugin, no templatePatch, no .argocd-source file, no Application that it cannot read), no
+    chart and no Kustomize folder reads the file (its units, an empty list), and each source of the repository that
+    names its folder names the directory type itself, so that the cluster chooses no tool for it, and one of them
+    applies it as it is (plain: door_render.plain_files). There alone a
+    cluster applies an object in the namespace that it writes, as long as no Application outside the repository
+    applies the folder too: the door reads no cluster, so that one assumption stays the deployment's. Each is the
+    box's own word: with no box, with an older box that gives no mark, and with any other value, no record passes."""
+    return isinstance(report, dict) and report.get("any_file") is False and isinstance(info, dict) and \
+        info.get("units") == [] and info.get("plain") is True
+
+
+def store_key_records(lookups, target):
+    """The owner's key records of this call's agent for this GitOps repository, as a function that asks the door
+    once and only when an object or a reference needs them (each record is a check of a signature): the lookup
+    store_keys of door.py, with the records of this repository alone."""
+    once = []
+
+    def records():
+        if not once:
+            found = (lookups.get("store_keys") or (lambda: []))()
+            repo = target.partition(":")[2]
+            once.append([r for r in found if isinstance(r, dict) and r.get("repo") == repo]
+                        if isinstance(found, list) else [])
+        return once[0]
+    return records
+
+
+def store_keys_used(passed):
+    """How many of the owner's key records a commit used: each signed record once, by all of its fields, also where
+    two of them name the same Needs-you item and the same item of the store (one key for two names)."""
+    return len({json.dumps(r, sort_keys=True, default=str) for r in passed})
+
+
+def store_key_words(passed):
+    "The records that a commit passed as the decision's words name them, each once, or None for none."
+    said = sorted({(r.get("need"), r.get("remote")) for r in passed}, key=str)
+    if not said:
+        return None
+    return f"the owner's key record{'s' if len(said) > 1 else ''} " + \
+        ", ".join(f"N-{need} (store item {remote})" for need, remote in said)
+
+
+def tree_secrets(report):
+    """{(group, namespace, name)} of the ExternalSecrets that the render box found in the whole tree at HEAD
+    (door_render.head_secrets), or None: no report, an older box that gives no list, a tree that the box could not
+    read, and any value that is no list of three texts each. With None no key record passes (record_at_head)."""
+    found = report.get("head_secrets") if isinstance(report, dict) else None
+    if not isinstance(found, list) or not all(isinstance(one, list) and len(one) == 3 and
+                                              all(isinstance(text, str) for text in one) for one in found):
+        return None
+    return {tuple(one) for one in found}
+
+
+def record_at_head(o, named_at_head, elsewhere):
+    """True when an object that a key record could pass can be an object at HEAD, so that it is no new object: one
+    of its group, kind, namespace and name in a file of the commit (named_at_head, the head_key of each), or one of
+    its group and name in the namespace or with no namespace of its own (an Application gives it one) there or in
+    any other file of the tree (elsewhere: tree_secrets); and always with elsewhere None, a tree that nobody
+    read."""
+    key = head_key(o)
+    if key is None or elsewhere is None:
+        return True
+    group, kind, namespace, name = key
+    if key in named_at_head or (group, kind, "", name) in named_at_head:
+        return True
+    return any(g.lower() == group.lower() and n == name and ns in ("", namespace) for g, ns, n in elsewhere)
+
+
 def secret_rule(before, after, where, named=True, pool=None, words=None, card_at=None, after_all=None,
-                rendered=None, basis=None):
+                rendered=None, basis=None, keys=None, passed=None, elsewhere=None):
     """The rule of references to Secrets on the objects of one place (A2 to A6). before: [(object, namespace)] at HEAD;
     after: [(object, namespace)] after the commit. where: the place, as the words name it. named: False for a render,
     whose objects the words never name, and whose Secret and key they name only where it is one of words, the words
@@ -4404,15 +4591,31 @@ def secret_rule(before, after, where, named=True, pool=None, words=None, card_at
     in the same place holds it at HEAD; for every kind, when the one that holds it at HEAD is gone from after_all, the
     commit's objects after it (after, when None): a renamed object, and no copy. rendered(source, object): the test
     of an Application's source whose chart a unit rendered whole with that object's own values (rendered_by), for the
-    objects of a file of the commit only. basis: rule_basis(before, pool, after_all), when the caller has it. (why or
+    objects of a file of the commit only. basis: rule_basis(before, pool, after_all), when the caller has it. keys: the
+    owner's key records, as a function (store_key_records), or None for none; passed: a list that gets (the object or
+    None for a reference, the record) of each new ExternalSecret and each new reference that a record passes.
+    elsewhere: the ExternalSecrets of the whole tree at HEAD (tree_secrets), which no record passes, or None for a
+    tree that nobody read, where no record passes an object: a caller that gives none read no tree. (why or
     None, [(form, words)] of each new reference of a pod, which is the owner's to decide)."""
+    records = keys or (lambda: [])
+    passed = [] if passed is None else passed
     if basis is None:
         basis = rule_basis(before, pool, after if after_all is None else after_all)
     heads = basis["heads"]
     if any(len(versions) > VERSIONS_MOST for versions in heads.values()):
         return (f"{where}: an object of the same kind, namespace and name is there in more than {VERSIONS_MOST} "
                 f"versions at HEAD, which the door does not read: a person changes those files outside the door"), []
+    # A record's object is new only when no object at HEAD has its group, kind, namespace and name, whatever its
+    # place: the place is the door's guess from the Applications (an ignored spec.source gives a row too), and an
+    # object that moves between two places is still the one that a cluster runs. At HEAD is the whole tree, and not
+    # the files of the commit alone (record_at_head): a copy of an object in a new file leaves its old file alone.
+    named_at_head = {key for key, _place in heads}
     for form, o, new in held_objects(before, after, rendered, heads):
+        key = store_key_of(o, records()) if new and form == "an external-secrets kind" and \
+            not record_at_head(o, named_at_head, elsewhere) else None
+        if key:
+            passed.append((o, key))     # the object of an owner's key record: it passes with no card
+            continue
         if new:
             return f"{where}: {form}" + ("" if named else ", more than at HEAD") + ", which no commit passes", []
         free = f": a commit changes only its {', '.join(SYSTEM_FREE)}" if kind_of(o)[0].endswith(".cattle.io") else \
@@ -4455,6 +4658,10 @@ def secret_rule(before, after, where, named=True, pool=None, words=None, card_at
                 return f"{where}: {fact['form']} to a Secret by a name that is no plain text, which no commit " \
                        f"passes", []
             name, key = fact["name"], fact["key"]
+            record = store_key_read(fact, o, records())
+            if record:
+                passed.append((None, record))       # the Secret of an owner's key record: no card
+                continue
             if named:
                 said = f"{object_words(o)} reads {fact['what']} {shown(name)}" + \
                     (f" key {shown(key)}" if key is not None else "")
@@ -4530,14 +4737,19 @@ def rendered_by(report, repo, revisions=lambda: {None, "", "HEAD"}):
     return test
 
 
-def reference_card(cards, target, plan):
+def reference_card(cards, target, plan, lead=0):
     """The owner's card for a commit's new references of pods (A10), the references first, or a refusal when their
-    words pass what the door's record keeps."""
+    words pass what the door's record keeps. lead: the characters that stand before them in that record, the words
+    of the owner's key records that the commit used with their mark (store_key_words): both share the record."""
     counted = collections.Counter(cards)
     said = "; ".join(card + (f" ({n} times)" if n > 1 else "") for card, n in counted.items())
     if len(said) > REFERENCES_MOST:
         return refused(f"the commit makes {len(cards)} new references to Secrets, more than the door's record names "
                        f"in {REFERENCES_MOST} characters: commit fewer new references at a time", target=target)
+    if lead + len(said) > REFERENCES_MOST:
+        return refused(f"the commit makes {len(cards)} new references to Secrets and uses key records of the owner, "
+                       f"and the door's record names both in {REFERENCES_MOST} characters, which these pass: commit "
+                       f"the key records first, and the new references in a commit of their own", target=target)
     return Decision("full", f"{said}: a reference to a Secret, which is the owner's to decide, once for each change "
                     f"(the owner, 21 November 2026)", target=target, plan=plan, window="deploy")
 
@@ -4573,7 +4785,8 @@ def render_refusal(report, words=None):
     name its Secret and its key (else each unit's card stays its own: a Secret that only a render names can be another
     one in each unit).
     An Application that a render makes has its helm values held where they name a Secret (helm_changed): no unit
-    rendered with them."""
+    rendered with them. No key record of the owner passes here (store_key_place): a unit renders an object in the
+    namespace that the door gave it, which is not always the cluster's."""
     apps, most = report.get("apps"), {}
     for uid, unit in sorted(report["units"].items()):
         where = unit_name(unit)
@@ -4721,6 +4934,7 @@ def gitops_files(lookups, op, target, plan, files, report):
                 after if isinstance(after, list) and trusted(info) and all(isinstance(d, dict) for d in after) else None
             after_all += namespaced(docs if read is None else read, path)
     own, cards, basis = None, [], None
+    keys, passed = store_key_records(lookups, target), []
     for path, data, mode in files:
         if data is None:
             own = own or f"{path} is deleted"
@@ -4797,17 +5011,26 @@ def gitops_files(lookups, op, target, plan, files, report):
                 return refused(f"{path} holds a Secret object", target=target)
             if reading and reading[0] is not None:
                 basis = basis or rule_basis(before_all, None, after_all)       # once for the commit
+                mine = []
                 why, found = secret_rule(before_all, namespaced(reading[0], path), path, after_all=after_all,
                                          rendered=lambda source, o, path=path: rendered(source, app_key(path, o)),
-                                         basis=basis)
+                                         basis=basis, keys=keys if store_key_place(report, info) else None,
+                                         passed=mine, elsewhere=tree_secrets(report))
                 if why:
                     return refused(why, target=target)
                 cards += [card for _form, card in found]
+                passed += mine
+                # The objects of a key record (in a file of a plain folder alone: store_key_place), each checked
+                # whole (store_key_of): a document of its own, which is
+                # no part of the count of the objects, and one more of the operator's kinds in the count of the text
+                own_keys = {id(o) for o, _record in mine if o is not None}
+                if own_keys - {id(d) for d in reading[0]}:
+                    return refused(f"{path}: {KEY_IN_LIST}", target=target)
                 # The references are the rule's: today's text without their three forms, and the objects with each
                 # reference renamed, as as_block and as as_lines write them (a text value line by line, A7)
                 head = None if reading[1] is None else stripped(reading[1])
-                free = stripped(reading[0])
-                hit = manifest_refusal(neutral(before), neutral(text)) or \
+                free = stripped([d for d in reading[0] if id(d) not in own_keys])
+                hit = manifest_refusal(neutral(before), neutral(text), len(own_keys)) or \
                     manifest_refusal(neutral(before) if head is None else objects_text(head), objects_text(free)) or \
                     manifest_refusal(neutral(before) if head is None else lines_text(head), lines_text(free))
             else:
@@ -4918,11 +5141,21 @@ def gitops_files(lookups, op, target, plan, files, report):
         if why:
             return refused(why, target=target)
         cards += found
-    if cards:
-        return reference_card(cards, target, plan)
-    if own:
-        return Decision("own", own, target=target, plan=plan, window="deploy")
-    return Decision("rule", "a listed GitOps change", target=target, plan=plan, window="deploy")
+    records = [record for _object, record in passed]
+    # the door's record names each key record that let an object or a reference through, first in its words, and a
+    # card's references after them: the card counts those words too (too many records are refused below, whole)
+    lead = f"{store_key_words(records)}: " if records and store_keys_used(records) <= STORE_KEYS_COMMIT else ""
+    d = reference_card(cards, target, plan, len(lead)) if cards else \
+        Decision("own", own, target=target, plan=plan, window="deploy") if own else \
+        Decision("rule", "a listed GitOps change", target=target, plan=plan, window="deploy")
+    if d.kind != "refused" and records:
+        if store_keys_used(records) > STORE_KEYS_COMMIT:
+            return refused(f"the commit uses more than {STORE_KEYS_COMMIT} of the owner's key records, more than "
+                           f"the door's record names: commit fewer of them at a time", target=target)
+        d.why = f"{lead}{d.why}"
+        if d.kind == "rule":
+            d.kind = "own"          # a new object or a new reference is the agent's own call, never a listed change
+    return d
 
 
 # ---------------------------------------------------------------- deploys

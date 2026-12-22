@@ -3,7 +3,8 @@
 # machine in; the release channel (releases, entitlement, the restart in place).
 
 import contextlib, diagnostics, errno, hashlib, json, lifecycle, os, re, refusal_words, releases, shlex, shutil, signal
-import socket, sqlite3, stat, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, zlib
+import socket, sqlite3, stat, subprocess, sys, threading, time, unicodedata, urllib.error, urllib.parse
+import urllib.request, zlib
 
 
 # ---------------------------------------------------------------- the owner signs a machine in (machine_signin)
@@ -30,11 +31,34 @@ LOGIN_LIFE = 900                # seconds a sign-in may take before the hub give
 LOGIN_CODE_LIFE = 180           # seconds the owner's code waits in memory for the machine to take it
 LOGIN_START_LIFE = 240          # seconds a sign-in may stand at `starting`: twice the machine's own wait for a link
 LOGIN_URLS = {name: RUNTIMES[name]["sign_in"]["url"] for name in LOGIN_RUNTIMES}      # the provider's own link
-# A code a provider shows or gives the owner, as the machine that types it allows (fleet.LOGIN_CODE, which types
-# it with `send-keys -l`, so no character of it can act as a key). **Claude's own is `code#state`** — two random
-# parts and a hash, about ninety characters — and a rule of forty-one without a hash refused the only code the
-# owner had: the app would not even light its Send (21 October 2026).
+# The code that a runtime shows on the provider's page (`shows_code`, Codex's device code). The code that the owner
+# pastes back is the stricter sign_in_code_ok below.
 USER_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._#-]{3,200}")
+# **The code that the owner pastes back** follows the machine's own rule (fleet.sign_in_code_ok, T-13012), which types
+# it with `send-keys -l`: Claude's own is `code#state`, two random parts and one hash, about ninety characters, and
+# the hub refuses what the machine would refuse, before it holds it. Never logged, echoed or written.
+CODE_WEB_ADDRESS = re.compile(r"(?i)^(?:[a-z][a-z0-9+.-]*:|www\.|[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::\d+)?/|[0-9][0-9.]*:\d)|//")
+LOGIN_WANTS_CODE = tuple(name for name in LOGIN_RUNTIMES if (RUNTIMES[name]["sign_in"] or {}).get("wants_code"))
+SIGN_IN_CODE_WORDS = "Paste the whole code that the provider's page gave you: one piece with a # in it, and no spaces."
+LOGIN_SIGNOUT_LIFE = 300        # seconds a sign-out may stand silent before the hub gives it up (account unknown)
+# the steps of a sign-in that a helper may time (`timings`, in ms): logged, never kept
+LOGIN_TIMINGS = ("queued", "lock", "probe", "signout", "window", "link", "code_typed", "signed_in")
+LOGIN_TIMING_MAX = 3600000
+ACCOUNT_UNKNOWN = ("Its sign-out did not report back, so it is not known which account is signed in there now. Start "
+                   "the sign-in again.")
+UNIT_MISMATCH = "The sign-in ran as another user of that server than the one it was started for. Start it again."
+
+
+def sign_in_code_ok(runtime, text):
+    """Whether `text` is a code that the owner may paste into that runtime's sign-in: the twin of the machine's own
+    fleet.sign_in_code_ok (T-13012). Only a runtime that waits for a code back; no space, control or format character;
+    no web address; one `code#state` with both parts."""
+    if runtime not in LOGIN_WANTS_CODE or not isinstance(text, str):
+        return False
+    if any(c.isspace() or unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in text) or CODE_WEB_ADDRESS.search(text):
+        return False
+    code, _, state = text.partition("#")
+    return bool(code) and bool(state) and "#" not in state
 # The live part of every open sign-in, by its id: {"url", "show_code", "wants_code", "code", "at"}. In memory, on
 # purpose (see above). A hub restart drops it. The provider's window on the machine stays open, and its helper
 # (feature signin_relink) sends the link again when it next looks (`send_link`); a code that was in memory then is
@@ -55,7 +79,20 @@ def login_view(row, live=True):
     return {"id": row["id"], "runtime": row["runtime"], "state": row["state"], "detail": row["detail"],
             "started_at": row["created"], "updated_at": row["updated"],
             "url": seen.get("url"), "shows_code": seen.get("show_code"), "wants_code": bool(seen.get("wants_code")),
-            "timed_out": bool(row["timed_out"])}
+            "timed_out": bool(row["timed_out"]),
+            # the agents that this sign-in signs in (one server account, T-13014), and its account: the one that the
+            # unit last named when it started, and the one that the runtime itself named at its end (null: unknown)
+            "agents": login_agents(row),
+            "account": {"email": row["account_email"], "expected": row["expected"],
+                        "verified": bool(row["account_verified"])}}
+
+
+def login_agents(row):
+    """The agents of sign-in row `row`: each agent of its server account (unit_agents), with the agent whose helper runs
+    it; only that agent for a row of before units, or of an agent whose uid no reading gave."""
+    if row["unit"] is None or row["uid"] is None:
+        return [row["agent"]]
+    return sorted(set(unit_agents((row["server"], row["runtime"], row["uid"]))) | {row["agent"]})
 
 
 def fail_sign_in_job(row, lid, detail, timed_out=False, t0=None, step=None):
@@ -125,6 +162,13 @@ def expire_logins(t0=None):
         q("UPDATE signin_jobs SET state='failed', detail=?, updated=? WHERE id=?", (words, t0, row["id"]))
         LIVE_LOGINS.pop(row["id"], None)
         sign_in_job_failed(row["id"], words, t0=t0)
+    # **A sign-out that went silent leaves the account unknown** (T-13014): the runtime may be signed out, or still in
+    # the account that the owner was leaving, and no reading of the hub's says which. It ends, and its words say so.
+    for row in q("SELECT * FROM signin_jobs WHERE state='signing_out' AND updated<?", (t0 - LOGIN_SIGNOUT_LIFE,)):
+        q("UPDATE signin_jobs SET state='failed', detail=?, updated=? WHERE id=?", (ACCOUNT_UNKNOWN, t0, row["id"]))
+        LIVE_LOGINS.pop(row["id"], None)
+        log("hub", f"{row['agent']}: sign-in L-{row['id']} ({row['runtime']}) failed: its sign-out did not report back")
+        sign_in_job_failed(row["id"], ACCOUNT_UNKNOWN, t0=t0)
     for one, live in list(LIVE_LOGINS.items()):
         if live.get("code") and t0 - live.get("code_at", t0) > LOGIN_CODE_LIFE:
             live.pop("code", None)              # the machine never came for it: forget it rather than keep it
@@ -133,14 +177,28 @@ def expire_logins(t0=None):
             LIVE_LOGINS.pop(one, None)
 
 
+def login_match(agent, *runtimes):
+    """(SQL, its values): the signin_jobs rows that are a sign-in of this agent's server account for one of `runtimes`
+    (every one with a sign-in when none is given): the rows of its unit (sign_in_unit), and its own rows that name no
+    uid: one of before units, or one that started before its helper had reported its OS user. A row of its own that
+    names another uid is another account's, from before its OS user changed, and never counts."""
+    units = [unit_key(sign_in_unit(agent, runtime)) for runtime in runtimes or LOGIN_RUNTIMES]
+    return (f"(unit IN ({','.join('?' * len(units))}) OR agent=? AND uid IS NULL AND (server IS NULL OR server=?))",
+            (*units, agent, (agents().get(agent) or {}).get("machine") or ""))
+
+
 def open_login(agent):
+    """The open sign-in of this agent: its own, or the one of a server account that it keeps (T-13014), so that a
+    second start, a code and a cancel from any agent of that account reach the one job."""
     expire_logins()
-    return q1(f"SELECT * FROM signin_jobs WHERE agent=? AND {LOGIN_OPEN} ORDER BY id DESC LIMIT 1", (agent,))
+    match, values = login_match(agent)
+    return q1(f"SELECT * FROM signin_jobs WHERE {match} AND {LOGIN_OPEN} ORDER BY id DESC LIMIT 1", values)
 
 
 def last_login(agent):
     expire_logins()
-    return q1("SELECT * FROM signin_jobs WHERE agent=? ORDER BY id DESC LIMIT 1", (agent,))
+    match, values = login_match(agent)
+    return q1(f"SELECT * FROM signin_jobs WHERE {match} ORDER BY id DESC LIMIT 1", values)
 
 
 def signed_in_now(agent, runtime, reads=None):
@@ -396,9 +454,11 @@ def finished_sign_in(agent, runtime, installed=False, reads=None):
     those server jobs, which also installed it."""
     if runtime not in LOGIN_RUNTIMES:
         return None
+    # a sign-in job is the sign-in of its whole server account (T-13014, login_match)
     if reads is not None and not installed:            # agent_reads(): every agent's, read once
         job, login = reads.jobs.get((agent, runtime)), reads.logins.get((agent, runtime))
-        return max([t for t in (job, login) if t], default=None)
+        unit = reads.unit_logins.get(unit_key(sign_in_unit(agent, runtime, reads)))
+        return max([t for t in (job, login, unit) if t], default=None)
     skip_install = bool(lifecycle.model_account(team_read(), agents().get(agent)))
     job = q1("SELECT MAX(updated) t FROM server_jobs WHERE agent=? AND runtime=? AND state='done' AND step='sign_in' "
              "AND kind IN ('install','prepare') AND NOT (kind='install' AND (? OR EXISTS ("
@@ -407,8 +467,9 @@ def finished_sign_in(agent, runtime, installed=False, reads=None):
              (agent, runtime, 1 if skip_install else 0))["t"]
     if installed:
         return job
-    login = q1("SELECT MAX(updated) t FROM signin_jobs WHERE agent=? AND runtime=? AND state='done'",
-               (agent, runtime))["t"]
+    match, values = login_match(agent, runtime)
+    login = q1(f"SELECT MAX(updated) t FROM signin_jobs WHERE {match} AND runtime=? AND state='done'",
+               (*values, runtime))["t"]
     return max([t for t in (job, login) if t], default=None)
 
 
@@ -584,6 +645,9 @@ def start_machine_login(agent, runtime, replace=False):
     if runtime not in LOGIN_RUNTIMES:
         raise Refusal(400, "Choose Claude or ChatGPT.")
     open_one = open_login(agent)
+    if open_one and open_one["runtime"] != runtime:     # never another provider's link for the one asked for
+        raise Refusal(409, f"{shown_role(open_one['agent'])} has an open {runtime_label(open_one['runtime'])} sign-in. "
+                           f"Finish that one or let it run out, then try again.")
     if open_one:
         return {"agent": agent, "login": login_view(open_one, live=False), "changed": False}
     said = signed_in_now(agent, runtime)
@@ -612,13 +676,23 @@ def start_machine_login(agent, runtime, replace=False):
                                 f"has {busy_words(busy)}. Signing out will stop that work too. Finish or "
                                 "stop it first."))
     t0, state = now(), "signing_out" if signed_in else "starting"
-    lid = ins("INSERT INTO signin_jobs(agent,runtime,state,created,updated) VALUES(?,?,?,?,?)",
-              (agent, runtime, state, t0, t0))
+    # one job for one server account (T-13014): its unit, and the account that the unit named last
+    server, _, who = sign_in_unit(agent, runtime)
+    uid = who if isinstance(who, int) else None
+    expected = expected_account(agent, runtime)
+    lid = ins("INSERT INTO signin_jobs(agent,runtime,state,created,updated,server,uid,unit,expected) "
+              "VALUES(?,?,?,?,?,?,?,?,?)",
+              (agent, runtime, state, t0, t0, server or None, uid, unit_key((server, runtime, who)), expected))
     # replace: the helper signs the runtime out first. another: the owner asked for another account, also where this
     # hub's reading says that the runtime is signed out: then the helper asks no account read whether the sign-in
-    # that the machine keeps works (fleet.Helper.sign_in_works), and starts the provider's sign-in.
+    # that the machine keeps works (fleet.Helper.sign_in_works), and starts the provider's sign-in. unit: the server
+    # account that the job is for, which the helper checks against its own (a report of another fails the job);
+    # sent_at: when the hub sent it, in ms; expect: the account that the unit named last, or null.
     emit(agent, "login", f"Sign in to {runtime_label(runtime)}",
-         extra={"login": lid, "runtime": runtime, "replace": signed_in, "another": bool(replace)})
+         extra={"login": lid, "runtime": runtime, "replace": signed_in, "another": bool(replace),
+                "unit": {"server": server or None, "provider": runtime, "uid": uid,
+                         "os_user": os_user_name_own(agent) if uid is not None else None},
+                "sent_at": int(time.time() * 1000), "expect": {"email": expected}})
     log("owner", f"asked {agent} to sign in to {runtime_label(runtime)}"      # never a code and never a link
                  + (" with another account" if signed_in else "") + f" (L-{lid})")
     return {"agent": agent, "changed": True,
@@ -638,9 +712,8 @@ def give_login_code(agent, code):
         ((RUNTIMES.get(row["runtime"]) or {}).get("sign_in") or {}).get("wants_code")
     if row["state"] != "needs_owner" or not wants:
         raise Refusal(409, f"Sign-in status: {row['state']}. No code is needed right now.")
-    if not USER_CODE.fullmatch(code or ""):
-        raise Refusal(400, ("Enter the code from your provider. Use 4 to 41 characters, with letters, numbers and "
-                            "hyphens only."))
+    if not sign_in_code_ok(row["runtime"], code):
+        raise Refusal(400, SIGN_IN_CODE_WORDS)
     live["code"], live["code_at"] = code, now()
     LIVE_LOGINS[row["id"]] = live
     q("UPDATE signin_jobs SET state='signing_in', detail=?, updated=? WHERE id=?",
@@ -656,13 +729,37 @@ def login_report(agent, lid, update):
     row = q1("SELECT * FROM signin_jobs WHERE id=? AND agent=?", (lid, agent))
     if not row:
         raise Refusal(404, "no such sign-in")
+    said, account = update["unit"], update["account"]
+    other = said is not None and (said.get("provider", row["runtime"]) != row["runtime"] or
+                                  row["uid"] is not None and said.get("uid", row["uid"]) != row["uid"])
     if row["state"] not in LOGIN_STATES:
         # The machine's own report may have ended it here first (end_signed_in_waits), and then the machine saying
-        # the same thing is not a conflict: it is the same news, a few seconds later.
+        # the same thing is not a conflict: it is the same news, a few seconds later. Only this report names the
+        # account, so that is kept, and the time of the sign-in's end stays.
         if update["state"] == row["state"]:
+            if account is not None and account["email"] and not other:
+                q("UPDATE signin_jobs SET account_email=?, account_verified=? WHERE id=? AND account_email IS NULL",
+                  (account["email"], 1 if account["verified"] else 0, lid))
             return {"ok": True, "state": row["state"]}
         raise Refusal(409, f"this sign-in is {row['state']}")
     state, detail = update["state"], update["detail"]
+    if update["timings"]:               # numbers only, for the log: how long each step of the sign-in took
+        log("hub", f"{agent}: sign-in L-{lid} took " + ", ".join(f"{k} {v} ms" for k, v in update["timings"].items()))
+    # **A report from another server account ends the job** (T-13014): the helper ran it as another OS user than the
+    # one that the hub started it for, so its sign-in is not the one that the owner asked for
+    if other:
+        q("UPDATE signin_jobs SET state='failed', detail=?, updated=? WHERE id=?", (UNIT_MISMATCH, now(), lid))
+        LIVE_LOGINS.pop(lid, None)
+        log("hub", f"{agent}: sign-in L-{lid} ({row['runtime']}) failed: unit mismatch (uid {row['uid']} started, "
+                   f"{said.get('uid')} reported)")
+        sign_in_job_failed(lid, UNIT_MISMATCH)
+        return {"ok": True, "state": "failed"}
+    # `signing_out`: the helper's word that its sign-out began, only while the job signs out
+    if state == "signing_out":
+        if row["state"] != "signing_out":
+            raise Refusal(409, f"this sign-in is {row['state']}")
+        q("UPDATE signin_jobs SET updated=? WHERE id=?", (now(), lid))
+        return {"ok": True, "state": state}
     # `starting` is the end of a replace's first half and nothing else: a machine must not be able to send a
     # sign-in that is waiting for the owner back to the beginning and drop its link.
     if state == "starting" and row["state"] != "signing_out":
@@ -679,8 +776,13 @@ def login_report(agent, lid, update):
         LIVE_LOGINS.pop(lid, None)      # done or failed: the link and every code are forgotten here
     q("UPDATE signin_jobs SET state=?, detail=?, timed_out=?, updated=? WHERE id=?",
       (state, detail, 1 if update["timed_out"] else None, now(), lid))
+    if account is not None:             # the account that the runtime itself named at the end; email null: unknown
+        q("UPDATE signin_jobs SET account_email=?, account_verified=? WHERE id=?",
+          (account["email"], 1 if account["email"] and account["verified"] else 0, lid))
     if state in ("done", "failed"):
-        log("hub", f"{agent}: sign-in L-{lid} ({row['runtime']}) {state}")
+        log("hub", f"{agent}: sign-in L-{lid} ({row['runtime']}) {state}"
+                   + ("" if update["signed_in"] is None else f", signed in: {update['signed_in']}")
+                   + ("" if account is None or account["email"] else ", account unknown"))
     if state == "failed":
         sign_in_job_failed(lid, detail, update["timed_out"])
     if state == "done":
@@ -699,6 +801,74 @@ def same_sign_in(agent, reads=None):
         return [agent]
     return [agent] + [other for other, a in team.items() if other != agent and a.get("machine") == machine and
                       a.get("placed") is not False and os_user_uid_own(other, reads) == uid]
+
+
+def sign_in_unit(agent, runtime, reads=None):
+    """**The server account that a sign-in of `runtime` for this agent is of** (T-13014): (server, runtime, uid). The
+    agents of one OS user on one server keep one sign-in of each provider (a Mac's agents share its desktop account),
+    and each agent of a Linux server has an OS user of its own. The uid is the agent's helper's own (os_user_uid_own):
+    with none, the third part is "agent:<name>", a unit of that agent alone, so nothing is shared on a guess. The one
+    key of the sign-in lock, of a second start that joins, of finished_sign_in, of the cancel and of the cards; the
+    helper for every other reader too (server.py's jobs read it through unit_agents)."""
+    uid = os_user_uid_own(agent, reads)
+    return ((agents().get(agent) or {}).get("machine") or "", runtime, f"agent:{agent}" if uid is None else uid)
+
+
+def unit_key(unit):
+    """The text of a unit (sign_in_unit) that signin_jobs.unit keeps: "<server>|<runtime>|<uid or agent:<name>>"."""
+    return "|".join(str(part) for part in unit)
+
+
+def unit_agents(unit, reads=None):
+    """The agents of one server account (sign_in_unit), sorted: each placed agent of that server whose helper runs as
+    that uid; the one agent of an "agent:<name>" unit."""
+    server, _runtime, who = unit
+    if not isinstance(who, int):
+        return [str(who).split(":", 1)[-1]]
+    return sorted(name for name, a in agents().items() if a.get("machine") == server and
+                  a.get("placed") is not False and os_user_uid_own(name, reads) == who)
+
+
+def os_user_name_own(agent):
+    """The OS user name of this agent's own newest reading (its helper's `access.user`), or None."""
+    user = (row_data("machine_status", "agent", agent).get("access") or {}).get("user")
+    return user if isinstance(user, str) and 0 < len(user) <= 64 else None
+
+
+def expected_account(agent, runtime):
+    """The email of the account that this agent's server account last named for that runtime, or None: the newest of
+    its agents' usage readings (the runtime names its account there, at `collected_at`) and of the unit's sign-ins that
+    named one at their end. What the helper is told to expect (`expect`) and the app shows beside the account it got."""
+    match, values = login_match(agent, runtime)
+    row = q1(f"SELECT account_email, updated FROM signin_jobs WHERE {match} AND runtime=? AND account_email IS NOT NULL "
+             "ORDER BY updated DESC, id DESC LIMIT 1", (*values, runtime))
+    newest, found = (row["updated"], row["account_email"]) if row else (-1, None)
+    for name in [agent] + [n for n in unit_agents(sign_in_unit(agent, runtime)) if n != agent]:
+        for _route, route_runtime, limits in usage_routes(name):
+            email = (limits or {}).get("account_email") if route_runtime == runtime else None
+            if isinstance(email, str) and email and (limits.get("collected_at") or 0) > newest:
+                newest, found = limits.get("collected_at") or 0, email
+    return found
+
+
+def cancel_machine_login(agent):
+    """POST /ui/machines/<agent>/signin/cancel: the owner ends the sign-in that runs for this agent's server account.
+    Only an open one moves to `canceled`; the helper stops at its next look (login_for_machine answers stop), and a
+    server job that waits for it ends with it. A second cancel, or one of a sign-in that finished, changes nothing and
+    says so."""
+    if agent not in agents():
+        raise Refusal(404, code="no_such_agent")
+    row = open_login(agent)
+    if row is None:
+        return {"agent": agent, "changed": False, "login": login_view(last_login(agent), live=False),
+                "detail": "There is no sign-in running for it on this server, so nothing changed."}
+    t0, words = now(), "The sign-in was canceled."
+    q("UPDATE signin_jobs SET state='canceled', detail=?, updated=? WHERE id=?", (words, t0, row["id"]))
+    LIVE_LOGINS.pop(row["id"], None)            # the link and any code go, as on any other end of a sign-in
+    log("owner", f"canceled the sign-in L-{row['id']} ({runtime_label(row['runtime'])}) of {row['agent']}")
+    sign_in_job_failed(row["id"], words, t0=t0)
+    return {"agent": agent, "changed": True, "detail": words,
+            "login": login_view(q1("SELECT * FROM signin_jobs WHERE id=?", (row["id"],)), live=False)}
 
 
 def newest_sign_in(agent, runtime, reads=None):
@@ -866,8 +1036,33 @@ def sign_in_resumes(agent, runtime):
 def login_input(data):
     """The body of POST /helper/login/<agent>/<id>."""
     state = data.get("state")
-    if state not in ("starting", "needs_owner", "signing_in", "done", "failed"):
-        raise ValueError("state must be starting, needs_owner, signing_in, done or failed")
+    if state not in ("signing_out", "starting", "needs_owner", "signing_in", "done", "failed"):
+        raise ValueError("state must be signing_out, starting, needs_owner, signing_in, done or failed")
+    started = data.get("signout_started")       # signing_out: when the helper's sign-out began, epoch ms
+    if (state == "signing_out") != (started is not None) or \
+            started is not None and not (isinstance(started, int) and not isinstance(started, bool) and started > 0):
+        raise ValueError("signing_out carries signout_started, in epoch milliseconds, and no other state does")
+    unit = data.get("unit")                     # the OS user that ran it, which must be the one it was started for
+    if unit is not None and not (
+            isinstance(unit, dict) and set(unit) <= {"provider", "os_user", "uid"} and
+            isinstance(unit.get("provider", ""), str) and
+            (unit.get("os_user") is None or isinstance(unit["os_user"], str) and len(unit["os_user"]) <= 64) and
+            (unit.get("uid") is None or isinstance(unit["uid"], int) and not isinstance(unit["uid"], bool))):
+        raise ValueError("unit is provider, os_user and uid")
+    timings = data.get("timings")
+    if timings is not None and not (
+            isinstance(timings, dict) and len(timings) <= 12 and set(timings) <= set(LOGIN_TIMINGS) and
+            all(isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= LOGIN_TIMING_MAX for v in timings.values())):
+        raise ValueError(f"timings: at most 12 of {', '.join(LOGIN_TIMINGS)}, each 0 to {LOGIN_TIMING_MAX} ms")
+    signed = data.get("signed_in")              # failed: whether the runtime is signed in after it, where known
+    if signed is not None and not (isinstance(signed, bool) and state == "failed"):
+        raise ValueError("signed_in is true or false, and only with failed")
+    account = data.get("account")               # done: the account that the runtime itself named; email null: unknown
+    if account is not None and not (
+            state == "done" and isinstance(account, dict) and set(account) == {"email", "verified"} and
+            isinstance(account["verified"], bool) and
+            (account["email"] is None or isinstance(account["email"], str) and 0 < len(account["email"]) <= 320)):
+        raise ValueError("account is email (or null) and verified, and only with done")
     detail = data.get("detail")
     if detail is not None and not (isinstance(detail, str) and len(detail) <= 500):
         raise ValueError("detail is at most 500 characters")
@@ -884,7 +1079,8 @@ def login_input(data):
     if not isinstance(timed_out, bool) or (timed_out and state != "failed"):
         raise ValueError("timed_out is true or false, and true only with failed")
     return {"state": state, "detail": detail, "url": url, "shows_code": shown,
-            "wants_code": data.get("wants_code", False), "timed_out": timed_out}
+            "wants_code": data.get("wants_code", False), "timed_out": timed_out, "unit": unit, "timings": timings,
+            "signed_in": signed, "account": account}
 
 
 def login_for_machine(agent, lid):

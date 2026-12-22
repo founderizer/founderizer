@@ -727,8 +727,16 @@ class AgentReads:
                 key = (r["agent"], r["runtime"])
                 if r["t"] is not None and (key not in self.jobs or r["t"] > self.jobs[key]):
                     self.jobs[key] = r["t"]
-        self.logins = {(r["agent"], r["runtime"]): r["t"] for r in q(
-            "SELECT agent, runtime, MAX(updated) t FROM signin_jobs WHERE state='done' GROUP BY agent, runtime")}
+        # the newest done sign-in of each server account (T-13014): a sign-in is the one of each agent of its unit
+        # (finished_sign_in). And of each agent and runtime, only from its rows that name no uid (login_match). One
+        # read of the table for both.
+        self.logins, self.unit_logins = {}, {}
+        for r in q("SELECT agent, runtime, unit, uid, server, MAX(updated) t FROM signin_jobs WHERE state='done' "
+                   "GROUP BY agent, runtime, unit, uid, server"):
+            own = r["uid"] is None and r["server"] in (None, (agents().get(r["agent"]) or {}).get("machine") or "")
+            for kept, key in ((self.logins, (r["agent"], r["runtime"]) if own else None), (self.unit_logins, r["unit"])):
+                if key is not None and (key not in kept or r["t"] > kept[key]):
+                    kept[key] = r["t"]
         self.keys = {r["agent"] for r in q("SELECT agent FROM agent_keys")}
         self.turns = {r["k"][len("turn_ended:"):]: r["v"]
                       for r in q("SELECT k, v FROM kv WHERE k >= 'turn_ended:' AND k < 'turn_ended;'")}

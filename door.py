@@ -1014,6 +1014,64 @@ def approval(access, statement, signature, devices=None):
     return said["call"], said["need"]
 
 
+# ---------------------------------------------------------------- the owner's key records (stage B, piece D2)
+#
+# The owner's Mac writes a key into a cluster's store and signs a record of the item: {v: 1, kind: "store-key", fleet,
+# need, agent, repo, store_kind, store, namespace, name, remote, at} in its canonical form (the Mac's
+# OwnerStatement.storeKey). Its door round writes the record into the GitOps target of that agent, in this door's
+# access file: agents.<agent>.repos.<repo>.store_keys, a list of the Mac's StoreKeyRecord, ten fields each. The pass of
+# door_targets (store_key_of) lets through a new ExternalSecret that is exactly a record's object, so each record is
+# checked here, at each call, against the owner keys of the access file, with nothing taken on the file's word: a
+# record that fails is no record, and its object stays refused. The Mac reads this file for the text store_keys to
+# learn that this door checks records. No key's value is in a record, and the door reads no store.
+STORE_KEY_FIELDS = ("repo", "store_kind", "store", "remote", "namespace", "name", "agent", "need")
+STORE_KEY_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?-[a-z0-9]{6}")       # StoreForm.secretName
+STORE_KEY_STATEMENT, STORE_KEY_SIGNATURE = 4096, 256        # StoreForm.statement, .signature: characters at most
+STORE_KEYS_MOST = 100       # records of one target that a call checks: each new one is a check of a signature
+
+
+def store_key(access, agent, repo, record):
+    """The eight fields of one key record of this agent's GitOps target, or None: the record has its ten fields and
+    no other, each in the Mac's form; it names this agent and this repository; its statement is the owner's statement
+    of exactly these fields for this fleet, with nothing more; and an owner key of the access file signed it."""
+    keys, fleet = access.get("owner_keys"), access.get("fleet")
+    if not keys or not fleet or not isinstance(record, dict) or \
+            set(record) != set(STORE_KEY_FIELDS) | {"statement", "signature"}:
+        return None
+    statement, signature = record["statement"], record["signature"]
+    fields = {k: record[k] for k in STORE_KEY_FIELDS}
+    if type(statement) is not str or type(signature) is not str or len(statement) > STORE_KEY_STATEMENT or \
+            "\n" in statement or not 0 < len(signature) <= STORE_KEY_SIGNATURE or type(fields["need"]) is not int or \
+            fields["need"] < 1 or any(type(v) is not str for k, v in fields.items() if k != "need"):
+        return None
+    if fields["agent"] != agent or fields["repo"] != repo or not STORE_AGENT.fullmatch(fields["agent"]) or \
+            not door_targets.REPO.fullmatch(fields["repo"]) or fields["store_kind"] not in STORE_KINDS or \
+            not KUBE_NAME.fullmatch(fields["store"]) or not KUBE_NAME.fullmatch(fields["namespace"]) or \
+            not STORE_KEY_NAME.fullmatch(fields["name"]) or not STORE_UUID.fullmatch(fields["remote"]):
+        return None
+    try:
+        said = json.loads(statement)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(said, dict) or set(said) != set(STORE_KEY_FIELDS) | {"v", "kind", "fleet", "at"} or \
+            type(said["v"]) is not int or said["v"] != 1 or said["kind"] != "store-key" or said["fleet"] != fleet or \
+            type(said["at"]) is not int or not 0 <= said["at"] <= now() + 86400 or \
+            any(type(said[k]) is not type(v) or said[k] != v for k, v in fields.items()) or \
+            vault.canonical(said) != statement:
+        return None
+    return fields if owner_signed(keys, statement, signature) else None
+
+
+def store_keys(access, agent, repo):
+    "The key records of this agent's GitOps target that pass store_key, the first STORE_KEYS_MOST of its list."
+    entry = (((access.get("agents") or {}).get(agent) or {}).get("repos") or {}).get(repo) \
+        if isinstance(agent, str) and isinstance(repo, str) else None
+    listed = entry.get("store_keys") if isinstance(entry, dict) and entry.get("kind") == "gitops" else None
+    found = (store_key(access, agent, repo, record) for record in (listed if isinstance(listed, list) else [])[
+        :STORE_KEYS_MOST])
+    return [record for record in found if record]
+
+
 def door_grant_statement(access, grant, ref, devices=None):
     """True when `grant` in a sealed door envelope is a valid owner grant statement for `ref` on `door`."""
     keys, fleet = access.get("owner_keys"), access.get("fleet")
@@ -2389,6 +2447,8 @@ class Door:
                     once["default_tree"] = hub.head_tree(default_head())
                 return once["default_tree"]
             facts.update(default_head=default_head, default_tree=default_tree, action_release=hub.action_release)
+            # the owner's key records of this agent for this repository, each checked (store_keys)
+            facts.update(store_keys=lambda: store_keys(access, agent, repo))
             facts.update(prune_listing=listing, removed_object=lambda key: self.removed_object(repo, key),
                          made_object=lambda key: self.made(target, "object:" + key),
                          # a repository that generates files, for a commit that no render writes them for (X3)
@@ -4465,26 +4525,30 @@ class Handler(BaseHTTPRequestHandler):
                                                   "secret"})
             if not self.door.REPO_APP_LOCK.acquire(blocking=False):
                 return self.answer(503, {"error": "a conversion runs already: send this when it ends"})
+            # the lock goes before the answer is written: a caller that posts again as soon as it reads the answer
+            # must not find the conversion that has just ended still running
             try:
-                return self.answer(200, self.door.repo_app_code(data))
+                status, answer = 200, self.door.repo_app_code(data)
             except Refused as e:
-                return self.answer(400, {"error": str(e)})
+                status, answer = 400, {"error": str(e)}
             except door_providers.Stop as e:
-                return self.answer(502, {"error": str(e)})
+                status, answer = 502, {"error": str(e)}
             finally:
                 self.door.REPO_APP_LOCK.release()
+            return self.answer(status, answer)
         if self.path == "/github/repo-reach":
             if not self.door.hub_allowed(self.source(), self.bearer(), "token_sha256"):
                 return self.answer(403, {"error": "whether the Apps reach a repository is the hub's to ask, with its "
                                                   "token secret"})
             if not self.door.REACH_LOCK.acquire(blocking=False):
                 return self.answer(503, {"error": "a read by repository id runs already: ask again when it ends"})
-            try:
-                return self.answer(200, self.door.github_repo_reach(data))
+            try:        # as above: the lock goes before the answer is written
+                status, answer = 200, self.door.github_repo_reach(data)
             except Refused as e:
-                return self.answer(400, {"error": str(e)})
+                status, answer = 400, {"error": str(e)}
             finally:
                 self.door.REACH_LOCK.release()
+            return self.answer(status, answer)
         self.answer(404, {"error": "no such route"})
 
 

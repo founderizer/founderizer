@@ -2492,7 +2492,9 @@ def signed_out_name(prior, reading):
     identity changed is saying that this is not that account, and it carries no name forward."""
     if reading.get("account_email") or reading.get("error") != SIGN_IN_REQUIRED:
         return
-    if prior and prior.get("account_key") and prior.get("account_key") == reading.get("account_key"):
+    # the same account: the same account_key, also where neither reading has one (an account whose runtime named it
+    # but whose limits were never read, usage.Unrefreshed; T-13014)
+    if prior and prior.get("account_key") == reading.get("account_key"):
         reading["account_email"] = prior.get("account_email")
 
 

@@ -942,6 +942,20 @@ class FromNothing(WithServer):
             client.call("decline_secret_request", need=need)
         self.assertIn("already been answered", str(again.exception))
 
+    def test_its_copy_of_records_over_2_gib_is_refused_as_before(self):
+        """take_backup never asks for Zip64 (X-Fleet-Zip64), so a hub refuses it records of more than COPY_FORMAT_MAX
+        with 413 copy_over_format, as it does to an older Mac app, and nothing is kept (F14 piece 8). Here that bound
+        is 1 byte. The bug that it catches: a copy over 2 GiB that the hub counts as kept and the app on the Mac
+        cannot restore."""
+        self.started()
+        where = pathlib.Path(tempfile.mkdtemp(prefix="fleet-copy-"))
+        self.addCleanup(shutil.rmtree, str(where), True)
+        with patch.object(hub, "COPY_FORMAT_MAX", 1), self.assertRaises(Refused) as caught:
+            self.direct("take_backup", path=str(where))
+        self.assertIn(hub.refusal_words.WORDS["copy_over_format"], str(caught.exception))
+        self.assertEqual(list(where.iterdir()), [])
+        self.assertEqual(owner_mcp.COPY_ZIP64, hub.COPY_ZIP64)
+
     def test_it_takes_a_backup_to_this_mac_and_tells_the_hub_it_is_saved(self):
         """The copy goes into a file on this Mac as it arrives, in parts, and that file has the hub's own SHA-256 before
         the hub is told that the copy is kept: a copy of 12 MiB of records that do not pack is kept with a peak of
@@ -1278,12 +1292,12 @@ class NoSecret(WithServer):
         hub.q("UPDATE signin_jobs SET state='needs_owner' WHERE id=?", (lid,))
         hub.LIVE_LOGINS[lid] = {"wants_code": True, "url": "https://claude.ai/oauth/authorize?x=1"}
         self.addCleanup(hub.LIVE_LOGINS.pop, lid, None)
-        given = client.call("sign_in_code", agent="vps", code="ABCD-EFGHJ")
+        given = client.call("sign_in_code", agent="vps", code="AbCd-1234#EfGh")
         self.assertEqual(given["agent"], "vps")
         records = json.dumps([dict(r) for r in hub.q("SELECT * FROM ui_controls")])
-        self.assertNotIn("ABCD-EFGHJ", records)
-        self.assertIn(hashlib.sha256(b"ABCD-EFGHJ").hexdigest(), records)
-        self.assertNotIn("ABCD-EFGHJ", json.dumps([dict(r) for r in hub.q("SELECT * FROM log")]))
+        self.assertNotIn("AbCd-1234#EfGh", records)
+        self.assertIn(hashlib.sha256(b"AbCd-1234#EfGh").hexdigest(), records)
+        self.assertNotIn("AbCd-1234#EfGh", json.dumps([dict(r) for r in hub.q("SELECT * FROM log")]))
 
 
 class Install(unittest.TestCase):
@@ -8102,6 +8116,47 @@ class CopyWithAccessKey(unittest.TestCase):
             with self.subTest(words):
                 self.assertIsNone(self.fault(body))
 
+    def test_take_backup_refuses_a_zip64_copy(self):
+        """take_backup never asks for Zip64 (test_take_backup_never_asks_for_zip64), so a correct hub never sends it a
+        copy with Zip64's records. One that does all the same (a bug of the hub, or a proxy that adds X-Fleet-Zip64)
+        sends a copy that the app on this Mac may not restore, so take_backup refuses it as COPY_NOT_HUBS, keeps
+        nothing and tells the hub nothing, before one byte is inflated: copy_fault reads no Zip64. Here: records of 2
+        GiB and 1 MiB of zeros, as the hub's backup_packed writes them (force_zip64 at the start of a member that
+        passes ZIP64_LIMIT). The bug that it catches: a Zip64 copy kept and confirmed, or a small copy that states
+        sizes of up to 64 GiB inflated. About 20 s: it deflates the records once."""
+        folder = pathlib.Path(tempfile.mkdtemp(prefix="copy-zip64-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        size, piece, out = (1 << 31) + (1 << 20), b"\0" * (8 << 20), io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            for name in _CORE:
+                info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with z.open(info, "w", force_zip64=name == "fleet.sqlite3") as entry:
+                    if name != "fleet.sqlite3":
+                        entry.write(b"example bytes")
+                        continue
+                    for _ in range(size // len(piece)):
+                        entry.write(piece)
+                    entry.write(b"\0" * (size % len(piece)))
+        body, said, inflated = out.getvalue(), [], []
+        made = zipfile.ZipFile(io.BytesIO(body))
+        self.assertEqual(made.getinfo("fleet.sqlite3").file_size, size)
+        self.assertIn(b"\x01\x00\x10\x00", body[made.start_dir:])   # Zip64's extra field in the central entry
+
+        class Answer:
+            headers = {"X-Fleet-Backup-SHA256": hashlib.sha256(body).hexdigest()}
+
+        def get(path, what, into=None):
+            into.write(body)
+            return Answer()
+        with patch.object(owner_mcp, "get", get), \
+                patch.object(owner_mcp, "command", lambda *a, **k: said.append(a) or {"ok": True}), \
+                patch.object(owner_mcp, "inflates_whole", lambda *a: inflated.append(a[1:]) or True), \
+                self.assertRaises(owner_mcp.Refused) as refused:
+            owner_mcp.take_backup({"path": str(folder)})
+        self.assertEqual(str(refused.exception), owner_mcp.COPY_NOT_HUBS)
+        self.assertEqual((said, inflated, list(folder.iterdir())), ([], [], []))
+
     def test_its_names_and_limits_are_the_hubs(self):
         """The names and limits of a copy are the hub's own (a hub's real copy passes in the test of take_backup
         above): the three members of each copy, the key's two names that no file of the fleet takes, and the bounds;
@@ -8126,6 +8181,23 @@ class CopyWithAccessKey(unittest.TestCase):
         # Apple's decoder takes in bytes after a stream's end that come in the same call: 64 bytes one at a time find
         # each such end (the Vault area's reader of 1e27407be); 1, 2 or 8 do not
         self.assertIn("static let tailBytes = 64\n", swift)
+
+    def test_take_backup_never_asks_for_zip64(self):
+        """A copy that take_backup keeps is one that the owner restores with the Founderizer app, and this program
+        comes with the hub's checkout, not with the app: the app on the Mac can be of a release whose restore does not
+        read Zip64. So no read of it asks the hub for a Zip64 copy (X-Fleet-Zip64: 1), in any tree. A bug here gets a
+        copy of records over 2 GiB that the hub counts as kept and an older app refuses as "not a copy of a fleet",
+        where the hub without the header answers 413 copy_over_format (Felix's reader B, T-7364 and T-7426)."""
+        asked = []
+
+        def call(method, path, **kw):
+            asked.append(kw.get("extra") or {})
+            return types.SimpleNamespace(status=200, error=None, data=None)
+        with patch.object(owner_mcp, "generation", lambda fresh=False: 1), patch.object(owner_mcp, "call", call):
+            owner_mcp.answered("/ui/backup", into=object())
+            owner_mcp.answered("/ui/backup", transfer=1)
+            owner_mcp.answered("/ui/state")
+        self.assertEqual([owner_mcp.COPY_ZIP64 in e for e in asked], [False, False, False])
 
     def test_a_copy_that_states_more_than_a_restore_unpacks_is_never_inflated(self):
         """A hub could state 4 GiB of each member in a small copy: the sum of the stated sizes is held to what a
@@ -9994,7 +10066,7 @@ class Parity(unittest.TestCase):
         named = {c["tool"] for c in parity_cases()}
         both = {t["name"] for t in owner_mcp.dump_tools()["tools"] if t["kind"] != "absent"}
         self.assertEqual(both - named, set())
-        self.assertEqual(len(both), 61 + 4 + 13)        # 78 shared (DECISIONS.md 2.1.6)
+        self.assertEqual(len(both), 62 + 4 + 13)        # 79 shared (DECISIONS.md 2.1.6; sign_in_cancel, T-13014)
 
     def test_the_older_hub_rule_is_what_hub_py_answers(self):
         """`parity_older` is read from the hub, not from the program: its dispatch answers an unknown route with 404
@@ -10365,7 +10437,7 @@ class Table(unittest.TestCase):
         built = sum(1 for t in owner_mcp.tools() if getattr(t["run"], "kind", None))
         self.assertEqual(sum(len(kinds.get(k, [])) for k in self.TABLE_KINDS), built)
         self.assertEqual((len(owner_mcp.SWIFT_READS), len(owner_mcp.SWIFT_WRITES), len(owner_mcp.ABSENT), built),
-                         (4, 13, 7, 61))     # 61: stop_chat (DECISIONS.md 2.1.6)
+                         (4, 13, 7, 62))     # 61: stop_chat (DECISIONS.md 2.1.6); 62: sign_in_cancel (T-13014)
         # A runtime tool that has no catalog entry must not enter the published tool map.
         stray = dict(owner_mcp.tools()[0], name="stray")
         with self.assertRaisesRegex(ValueError, "stray"):
@@ -10396,7 +10468,7 @@ class Table(unittest.TestCase):
         self.assertEqual([t["name"] for t in table if t["annotations"]["readOnlyHint"] and t["kind"] in self.TABLE_KINDS],
                          [])
         writes = {t["name"] for t in table if not t["annotations"]["readOnlyHint"] and t["kind"] != "absent"}
-        self.assertEqual(len(writes), 61 + 13)
+        self.assertEqual(len(writes), 62 + 13)
         self.assertTrue(set(owner_mcp.SWIFT_WRITES) <= writes)
 
     def test_a_lost_error_answer_says_that_the_request_can_have_arrived(self):
