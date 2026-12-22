@@ -401,7 +401,7 @@ AGENT_KV = ("account_refused:",     # account_refused, 23 November 2026
             # the pairs of its lessons that its work wrote close (MEMORY_CLOSE_KEY), a lead's task for its team's
             # results (lead_batch_rows) and the machine that it left in its newest move (MOVED): the review of 17
             # November 2026 found them where test_rename's scan of the kv keys did not look
-            "memory_close:", "lead_batch:", "moved_from:",
+            "memory_close:", "memory_turn:", "lead_batch:", "moved_from:",
             "start_lacks:",         # the listed knowledge files that its starts lack (helper_knowledge_missing)
             "profile_long:",        # the free text of its profile at the manager's last ask (PROFILE_LONG)
             "profile_changed:",     # when the owner's save or a pressed plan last changed its profile (PROFILE_CHANGED)

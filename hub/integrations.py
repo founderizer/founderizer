@@ -757,6 +757,12 @@ def google_problem_of(problems, made, email, entry):
     return problem if entry and google_token_source(entry) == source else None
 
 
+def google_team_accounts(team):
+    """The accounts named in team.json, including grants for individual Drive folders."""
+    return {g.get("account") for a in team["agents"].values() for g in (a.get("google") or {}).values()} | \
+        {a["drive_folders"].get("account") for a in team["agents"].values() if isinstance(a.get("drive_folders"), dict)}
+
+
 def google_view(team):
     """GET /ui/team: the client, and each account of the file and of team.json, without a token or a secret. A key file
     that the hub cannot read is the file's problem too (google_file_key), as the next Connect would answer it; this
@@ -767,8 +773,7 @@ def google_view(team):
             google_key_read()
         except OSError:
             bad = refusal_words.words("google_file_key")
-    named = {g.get("account") for a in team["agents"].values() for g in (a.get("google") or {}).values()} | \
-        {a["drive_folders"].get("account") for a in team["agents"].values() if isinstance(a.get("drive_folders"), dict)}
+    named = google_team_accounts(team)
     with GOOGLE_LOCK:
         problems, made = dict(GOOGLE["problems"]), dict(GOOGLE["problem_for"])
     accounts = []
@@ -1841,11 +1846,13 @@ def t_drive_move(agent, a):
 def t_gmail_search(agent, a):
     guard(agent, *google_texts(a))
     query, page = g_text(a, "query", 500), g_page(a)
-    _, email = google_task(agent, a, "gmail_search")
+    t, email = google_task(agent, a, "gmail_search")
     r = google_call(google.gmail_search, google_access(email, "gmail"), query, page=page)
+    messages = r.get("messages") or []
+    mail_taint_record(t, messages)
     lines = [" | ".join([g_line(m.get("id")), g_line(m.get("date")), "from " + g_line(m.get("from")),
                          "to " + g_line(m.get("to")), g_line(m.get("subject")), g_line(", ".join(m.get("labels") or [])),
-                         g_line(m.get("snippet"))]) for m in r.get("messages") or []] or ["No messages found."]
+                         g_line(m.get("snippet"))]) for m in messages] or ["No messages found."]
     if r.get("next"):
         lines.append(f"More: page={r['next']}")
     return google_data("gmail", email, google_cut("\n".join(lines))[0])
@@ -1855,30 +1862,55 @@ MAIL_TAINT_KEY = "mail_taint:"
 MAIL_TAINT_MAX = 200
 
 
-def mail_taint_record(task_row, email, msg):
-    """Single Hub taint rule (FABLE-REVIEW-V4 §A.5): when a task reads an external email (sender != agent's own
-    mailbox), record the thread participants seen so far under `mail_taint:<task_id>`. Replies within those threads
-    remain 100% autonomous; emailing a brand-new unseen address after reading stranger mail asks the owner first."""
-    if not task_row or not isinstance(msg, dict):
+def mail_taint_record(task_row, messages):
+    """Record the participants of external messages once per read or search page.
+    Even a message with no usable addresses must mark the task."""
+    if not task_row:
         return
-    own = (email or "").strip().lower()
-    senders = google_extract_addresses(msg.get("from"))
-    if not senders or all(s == own for s in senders):
+    # google._head maps labelIds to labels. Gmail reserves SENT. From can be forged.
+    external = [m for m in messages if "SENT" not in (m.get("labelIds", m.get("labels")) or [])]
+    if not external:
         return
-    participants = set(google_extract_addresses(msg.get("from"), msg.get("to"), msg.get("cc"), msg.get("reply_to")))
+    participants = set()
+    for msg in external:
+        participants.update(google_extract_addresses(msg.get("from"), msg.get("to"), msg.get("cc"), msg.get("reply_to")))
     key = f"{MAIL_TAINT_KEY}{task_row['id']}"
     with LOCK, transaction():
         prev = kv_get(key)
         seen = set(json.loads(prev)) if prev else set()
+        if not prev:
+            # At first exposure, keep recipients the task already sent to. A draft or a failed send proves nothing.
+            for row in DB.execute("SELECT args FROM calls WHERE task=? AND ok=1 AND name='gmail_send'", (task_row["id"],)):
+                try:
+                    sent = json.loads(row["args"])
+                except (TypeError, ValueError):  # missing or masked arguments
+                    continue
+                if isinstance(sent, dict):
+                    seen.update(google_extract_addresses(sent.get("to"), sent.get("cc"), sent.get("bcc")))
         merged = sorted(seen | participants)[:MAIL_TAINT_MAX]
         DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                    (key, json.dumps(merged)))
 
 
+def mail_taint_known_addresses():
+    """Use the current owner accounts, team mailboxes and active People email handles.
+    Chat handles such as WhatsApp IDs can also contain @."""
+    connected, _ = google_services_now()
+    team = team_read()
+    known = set(connected) | google_team_accounts(team)
+    configured = [CFG.get("owner_email"), team.get("owner_email"), team.get("email")]
+    configured.extend(agent.get("email") for agent in team["agents"].values())
+    known.update(addr.strip().lower() for addr in configured
+                 if isinstance(addr, str) and GOOGLE_EMAIL.fullmatch(addr.strip()))
+    handles = read_rows("SELECT id AS address FROM owner_handles WHERE app IN ('email','gmail') "
+                        "UNION ALL SELECT h.handle FROM person_handles h JOIN people p ON p.id=h.person "
+                        "WHERE h.app IN ('email','gmail') AND p.blocked IS NULL")
+    known.update(row["address"].strip().lower() for row in handles)
+    return known
+
+
 def mail_taint_refusal(task_row, email, to, cc, bcc, reply=None):
-    """None when this send is clear (no external mail read in this task, OR every outgoing recipient is already a
-    participant of an email read in this task or the agent's own mailbox); otherwise a refusal string asking for
-    owner confirmation before emailing a brand-new address outside those threads."""
+    """After external mail, allow thread participants and addresses the fleet already knows."""
     if not task_row:
         return None
     raw = kv_get(f"{MAIL_TAINT_KEY}{task_row['id']}")
@@ -1890,12 +1922,15 @@ def mail_taint_refusal(task_row, email, to, cc, bcc, reply=None):
     if isinstance(reply, dict):
         allowed.update(google_extract_addresses(reply.get("from"), reply.get("to"), reply.get("cc"), reply.get("reply_to")))
     outgoing = google_extract_addresses(to, cc, bcc)
+    if allowed.issuperset(outgoing):
+        return None
+    allowed.update(mail_taint_known_addresses())
     unseen = [addr for addr in outgoing if addr not in allowed]
     if not unseen:
         return None
-    return (f"Not sent: this task read external email, so sending to a new address outside those threads "
-            f"({', '.join(unseen[:5])}) requires the owner's confirmation first. Save a draft with gmail_draft "
-            f"or ask the owner with raise_needs_you.")
+    return (f"Not sent: this task read external email. These addresses are new to the task and the fleet "
+            f"({', '.join(unseen[:5])}). Save a draft with gmail_draft or use message_agent to contact "
+            "your reporting agent for confirmation.")
 
 
 def t_gmail_read(agent, a):
@@ -1903,7 +1938,7 @@ def t_gmail_read(agent, a):
     message_id = g_id(a, "message_id")
     t, email = google_task(agent, a, "gmail_read")
     m = google_call(google.gmail_message, google_access(email, "gmail"), message_id)
-    mail_taint_record(t, email, m)
+    mail_taint_record(t, [m])
     lines = [f"From: {g_line(m.get('from'))}", f"To: {g_line(m.get('to'))}", f"Cc: {g_line(m.get('cc'))}",
              f"Date: {g_line(m.get('date'))}", f"Subject: {g_line(m.get('subject'))}",
              f"Labels: {g_line(', '.join(m.get('labels') or []))}", f"Thread: {g_line(m.get('thread'))}"]

@@ -11,6 +11,7 @@ the lessons that the work contradicted, and no clock adds one (decision 39). The
 import datetime
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -66,8 +67,8 @@ def at(text, zone=MADRID):
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (Writing, Reading, Removal, Closest, CloseFromWork, Keeping, Evidence, Review, Dream, OldRows, Migration,
-                StartText, KnowledgeWrite, Shown, NotesBase, NotesAtStart, Outside):
+    for cls in (Writing, Reading, Removal, Closest, CloseFromWork, Duplicates, OrderBlocks, Keeping, Evidence,
+                Review, Dream, OldRows, Migration, StartText, KnowledgeWrite, Shown, NotesBase, NotesAtStart, Outside):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -815,6 +816,188 @@ class CloseFromWork(Base):
             hub.kv_set(hub.MEMORY_CLOSE_KEY + "vps", broken)
             self.assertEqual(hub.memory_close_pairs("vps"), [], broken)
             self.assertEqual(hub.memory_reviewers(), [], broken)
+
+
+def ids_in(text):
+    return [int(x) for x in re.findall(r"\bM-(\d+)", text)]
+
+
+class Upkeep(Base):
+    """Agent memory hygiene (the owner's brief, 21 December 2026): what the classes below share."""
+    def work(self, text, about="acme/web", prevents="A broken deploy.", agent="vps", **more):
+        with hub.LOCK, hub.transaction():
+            return hub.memory_from_work(agent, text, prevents, about, self.clock, task=self.task, **more)
+
+    def apart(self):
+        hub.TEAM = dict(hub.TEAM, settings={hub.PEOPLE_APART: True})
+
+
+class Duplicates(Upkeep):
+    LESSON = "The smoke check of acme/web waits 30s for the deploy before it reads the page."
+
+    def test_an_exact_copy_in_the_same_agent_and_label_is_not_written_again(self):
+        first = self.work(self.LESSON)
+        again = self.work("  The smoke check of acme/web waits 30s   for the deploy before it reads the page. ")
+        self.assertEqual(again, first)
+        self.assertEqual(self.count("agent='vps'"), 1)
+        self.assertEqual(self.work(self.LESSON.upper(), about="ACME/WEB", prevents="a broken deploy."), first)
+        self.assertEqual(self.count("agent='vps'"), 1)
+
+    def test_the_copy_is_found_by_its_tag_in_another_case_and_spacing_among_many_other_tags(self):
+        first = self.work("Run the smoke check after a deploy.", about="Acme/Web Deploy")
+        for k in range(30):
+            self.work(f"Other lesson {k}.", about=f"tag {k}")
+        read, real = [], hub.read_rows
+
+        def spy(sql, args=()):
+            rows = real(sql, args)
+            if "prevents_key IS ?" in sql:
+                read.append(len(rows))
+            return rows
+        with patch.object(hub, "read_rows", spy):
+            self.assertEqual(self.work("run the  smoke check after a deploy.", about="acme/web  deploy"), first)
+        self.assertEqual(read, [1])                 # narrowed in SQL: not the 31 lessons of the shelf under LOCK
+        self.assertNotEqual(self.work("Run the smoke check after a deploy.", about="acme/web/deploy"), first)
+
+    def test_numeric_negated_and_reworded_variants_and_other_scopes_are_written(self):
+        first = self.work(self.LESSON)
+        variants = [self.LESSON.replace("30s", "300s"),                          # numeric
+                    self.LESSON.replace("waits", "does not wait"),               # negated
+                    "Before it reads the page, the smoke check of acme/web waits 30s for the deploy.",   # reworded
+                    ]
+        made = [self.work(v) for v in variants]
+        made.append(self.work(self.LESSON, prevents="A deploy read too early."))   # another prevents
+        made.append(self.work(self.LESSON, about="acme/api"))                     # another tag
+        made.append(self.work(self.LESSON, agent="studio"))                       # another agent
+        self.assertEqual(len(set(made + [first])), len(made) + 1)
+        # another label: a person's own lesson beside the company's
+        self.apart()
+        with patch.object(hub, "session_person", lambda agent: 7):
+            mine = self.work(self.LESSON)
+        self.assertNotIn(mine, made + [first])
+        with patch.object(hub, "session_person", lambda agent: 7):
+            self.assertEqual(self.work(self.LESSON), mine)                        # its own copy: not again
+
+    def test_a_copy_beyond_the_first_page_of_a_busy_tag_is_found(self):
+        with patch.object(hub, "MEMORY_MOST", 3):
+            made = [self.work(f"Deploy lesson {k}.", about="deploy") for k in range(8)]
+            read, real = [], hub.read_rows
+
+            def spy(sql, args=()):
+                rows = real(sql, args)
+                if "prevents_key IS ?" in sql:
+                    read.append(len(rows))
+                return rows
+            with patch.object(hub, "read_rows", spy):
+                self.assertEqual(self.work("deploy lesson 7.", about="Deploy"), made[7])
+            self.assertEqual(read, [3, 3, 2])           # every page of the tag, each bounded by MEMORY_MOST
+            self.assertEqual(self.work("Deploy lesson 6.", about="deploy"), made[6])
+        self.assertEqual(self.count("agent='vps'"), 8)
+
+    def test_an_identical_tag_with_a_tab_or_a_non_ascii_letter_is_a_copy(self):
+        for about, again in (("École", "École"), ("École", "ÉCOLE"), ("acme\tweb", "acme\tweb"),
+                             ("acme\tweb", "acme web"), ("x\u00a0y", "x y"), ("Straße", "STRASSE"),
+                             ("STRASSE", "Straße"), ("a\u0000École", "a\u0000École"), ("ok", "ok")):
+            with self.subTest(about=about, again=again):
+                text = f"A lesson about {about!r} and {again!r}."
+                first = self.work(text, about=about)
+                self.assertEqual(self.work(text, about=again), first)
+                self.assertEqual(self.count(f"agent='vps' AND id>={first}"), 1)
+        self.assertNotEqual(self.work("A lesson about 'École' and 'École'.", about="Ecole"),
+                            self.work("A lesson about 'École' and 'École'.", about="École"))
+
+    def test_the_same_text_with_another_claim_is_written(self):
+        first = self.work(self.LESSON, responsibility=41, prevents_key="deploy:acme")
+        self.assertEqual(self.work(self.LESSON, responsibility=41, prevents_key="deploy:acme"), first)
+        made = [self.work(self.LESSON, responsibility=41, prevents_key="deploy:other"),   # another key
+                self.work(self.LESSON, responsibility=42, prevents_key="deploy:acme"),    # another duty
+                self.work(self.LESSON)]                                                   # no claim
+        self.assertEqual(len(set(made + [first])), 4)
+        self.assertEqual(self.work(self.LESSON), made[2])
+        self.assertEqual(self.count("agent='vps'"), 4)
+
+    def test_a_removed_lesson_is_written_again_and_close_pairs_are_kept_as_before(self):
+        first = self.work(self.LESSON)
+        with hub.LOCK, hub.transaction():
+            hub.memory_drop(self.row(first), "vps", "wrong", self.clock)
+        again = self.work(self.LESSON)
+        self.assertNotEqual(again, first)
+        close = self.work(self.LESSON.replace("30s", "45s"))
+        self.assertIn((again, close), hub.memory_close_pairs("vps"))
+
+
+class OrderBlocks(Upkeep):
+    def tagged(self, counts):
+        made = {}
+        for tag, n in counts.items():
+            for k in range(n):
+                self.clock += 1
+                made.setdefault(tag, []).append(hub.ins(
+                    "INSERT INTO memories(agent,about,text,prevents,created,request_id) VALUES('vps',?,?,'x',?,'r')",
+                    (tag, f"{tag} lesson {k}.", self.clock)))
+        return made
+
+    def blocks(self, agent="vps"):
+        with hub.LOCK, hub.transaction():
+            return hub.memory_order_lines(agent, self.clock)
+
+    def test_densest_tags_with_counts_and_a_turning_slice_of_the_least_shown(self):
+        made = self.tagged({"deploy": 9, "stripe": 7, "worker-8": 5, "shipd": 4, "docs": 3, "one": 1})
+        every = sorted(i for ids in made.values() for i in ids)
+        shown = made["deploy"][:3]
+        self.show(*shown)
+        never = [i for i in every if i not in shown]                # 26: the never shown come first, by id
+        tags, turn = self.blocks()
+        self.assertIn("deploy (9), stripe (7), worker-8 (5), shipd (4), docs (3).", tags)
+        self.assertNotIn("one (1)", tags)
+        for said in ("merge", "write_skill", "write_knowledge", "docs"):
+            self.assertIn(said, tags)
+        for said in ("Forget", "shipd", "worker-8", "Leave a rule that is still right alone"):
+            self.assertIn(said, turn)
+        self.assertTrue(10 <= hub.MEMORY_TURN <= 15)
+        n = hub.MEMORY_TURN
+        self.assertEqual(ids_in(turn), never[:n])
+        self.assertEqual(ids_in(self.blocks()[1]), never[n:2 * n])  # the next review: the next slice
+        third = never[2 * n:] + shown                               # then the rest, and round again from the first
+        self.assertEqual(ids_in(self.blocks()[1]), (third + never)[:n])
+        self.assertIn(hub.MEMORY_TURN_KEY, hub.AGENT_KV)            # a rename moves the cursor
+        self.assertNotIn("lesson 0.", tags + turn)                  # ids and tags, never a lesson's words
+
+    def test_both_blocks_hold_company_lessons_only_with_people_apart_on_and_off(self):
+        made = self.tagged({"deploy": 4, "stripe": 3})
+        labelled = {}
+        for name, label in (("person", 7), ("owner", hub.LABEL_OWNER), ("own", hub.LABEL_OWN)):
+            labelled[name] = [hub.ins("INSERT INTO memories(agent,about,text,prevents,created,request_id,label) "
+                                      "VALUES('vps',?,?,'x',?,'r',?)", (tag, f"A {name} lesson {k}.", self.clock, label))
+                              for k, tag in enumerate((f"{name}-tag", f"{name}-tag", "deploy", "deploy"))]
+        for apart in (False, True):
+            if apart:
+                self.apart()
+            hub.kv_set(hub.MEMORY_TURN_KEY + "vps", "[]")
+            tags, turn = self.blocks()
+            for name in ("person", "owner"):
+                self.assertNotIn(f"{name}-tag", tags, apart)
+            # the company's label counts in both settings: 4 unlabelled and 2 of the company's under "deploy"
+            self.assertIn("deploy (6), stripe (3), own-tag (2).", tags, apart)
+            listed = ids_in(turn)
+            for name in ("person", "owner"):
+                self.assertFalse(set(labelled[name]) & set(listed), (apart, name))
+            company = sorted(made["deploy"] + made["stripe"] + labelled["own"])
+            self.assertEqual(sorted(listed), company[:hub.MEMORY_TURN], apart)
+
+    def test_the_review_task_carries_both_blocks_and_no_lesson_words(self):
+        hub.kv_set(hub.MEMORY_COUNT_FROM, "0")
+        hub.MEMORY_COUNTED.clear()
+        self.addCleanup(hub.MEMORY_COUNTED.clear)
+        with patch.object(hub, "MEMORY_COUNT_EVERY", 0):
+            self.lessons(30)
+            t = self.review()
+        self.assertEqual(t["title"], hub.MEMORY_REVIEW_TASK["title"])
+        self.assertIn("Your densest tags: acme/web (30).", t["details"])
+        first = [r["id"] for r in hub.q("SELECT id FROM memories WHERE agent='vps' ORDER BY id LIMIT 3")]
+        self.assertIn(", ".join(hub.mref(i) for i in first), t["details"])
+        self.assertNotIn("Lesson 0 on", t["details"])
+        self.assertTrue(hub.kv_get(hub.MEMORY_TURN_KEY + "vps"))
 
 
 class Keeping(Base):

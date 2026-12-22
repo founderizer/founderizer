@@ -833,20 +833,58 @@ def memory_from_work(agent, text, prevents, about, t0, task=None, responsibility
     is lost for good. So it is written, and each lesson the agent already held close to it is kept as a pair for its
     next review (memory_close_rows). `beside` are the lessons the same call wrote: the agent wrote those side by side
     on purpose, as remember new=true does, so they make no pair. The lesson has the label of the session that calls
-    (memory_label_now), and pairs only with the lessons that it may write again (memory_closest; b5-privacy.md R4)."""
+    (memory_label_now), and pairs only with the lessons that it may write again (memory_closest; b5-privacy.md R4).
+
+    **Only a copy is not written again:** a lesson on the shelf of the same agent and label that has the same tag,
+    text and prevents, but for case and runs of spaces, and the same claim; its id is the answer. Any other
+    variant, another number or a "not" included, is written as above. The read under LOCK is narrowed in SQL to the
+    lessons that can hold the same tag (MEMORY_COPY_SQL) and goes in id pages of MEMORY_MOST until none is left, so
+    no busy tag, white space or non-ASCII case hides a copy; memory_plain decides."""
     in_transaction("memory_from_work")
     if bool(responsibility) != bool(prevents_key):
         raise ToolError("A lesson that claims to stop an event needs both the duty and its key, or neither.")
+    label = memory_label_now(agent)
+    said = memory_plain(about, mask_secrets(text), mask_secrets(prevents))
+    after = 0
+    while True:
+        page = read_rows(f"SELECT id, about, text, prevents FROM memories WHERE agent=? AND label IS ? AND "
+                         f"responsibility IS ? AND prevents_key IS ? AND {MEMORY_ON_SHELF} AND {MEMORY_COPY_SQL} "
+                         f"AND id>? ORDER BY id LIMIT ?",
+                         (agent, label, responsibility, prevents_key, memory_copy_key(about), after, MEMORY_MOST))
+        for m in page:
+            if memory_plain(m["about"], m["text"], m["prevents"]) == said:
+                return m["id"]
+        if len(page) < MEMORY_MOST:
+            break
+        after = page[-1]["id"]
     reader = memory_reader(lambda: session_person(agent))
     close = [m["id"] for m in memory_closest(agent, about, text, reader) if m["id"] not in beside]
     mid = DB.execute("INSERT INTO memories(id,agent,about,text,prevents,created,by_task,request_id,"
                      "responsibility,prevents_key,read_untrusted,label) VALUES(?,?,?,?,?,?,?,'',?,?,?,?)",
                      (unused_id("memories"), agent, about, mask_secrets(text), mask_secrets(prevents), t0, task,
-                      responsibility, prevents_key, untrusted_reads(task), memory_label_now(agent))).lastrowid
+                      responsibility, prevents_key, untrusted_reads(task), label)).lastrowid
     memory_indexed(mid)
     if close:
         memory_close_rows(agent, [(held, mid) for held in close])
     return mid
+
+
+def memory_plain(*fields):
+    """The words of a lesson's fields as memory_from_work compares them: case and runs of spaces aside."""
+    return tuple(" ".join(str(f or "").split()).casefold() for f in fields)
+
+
+# memory_from_work's narrowing in SQL, which must hold for every stored tag that memory_plain finds equal: a tag of
+# printable ASCII only (" " to "~") is compared by its exact key, ASCII lower case without spaces, which for such a
+# tag is memory_copy_key's; any other tag (a tab, a non-breaking space, an "É") is read whatever it says, because
+# SQLite's lower() and replace() cannot fold it as Python's casefold() and split() do. GLOB's class is by code point,
+# and GLOB stops at a NUL, which a tag may hold, so a tag with a NUL is read too.
+MEMORY_COPY_SQL = "(lower(replace(about, ' ', ''))=? OR about GLOB '*[^ -~]*' OR instr(about, char(0)) > 0)"
+
+
+def memory_copy_key(about):
+    """The key of a tag that MEMORY_COPY_SQL compares: memory_plain's words without their spaces."""
+    return "".join(str(about or "").split()).casefold()
 
 
 def memory_close_pairs(agent):

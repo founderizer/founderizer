@@ -1031,6 +1031,13 @@ CREATE TABLE IF NOT EXISTS review_verdicts(id INTEGER PRIMARY KEY, task INTEGER 
 CREATE TABLE IF NOT EXISTS review_trial(repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL,
   rule TEXT NOT NULL, one_small_two_rest TEXT NOT NULL, two_all TEXT NOT NULL, lines INTEGER NOT NULL,
   small INTEGER NOT NULL, updated REAL NOT NULL, PRIMARY KEY(repo, pr, head));
+-- Review rounds (kit item W1-6, hub/tasks.py "review rounds"): for each PR, its newest head, the head that a 'changes'
+-- verdict or a CI failure sent back, and two counters; each event once, by its key.
+CREATE TABLE IF NOT EXISTS review_rounds(repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL,
+  sent_back TEXT NOT NULL DEFAULT '', redone_count INTEGER NOT NULL DEFAULT 0,
+  dead_end_blocks INTEGER NOT NULL DEFAULT 0, updated REAL NOT NULL, PRIMARY KEY(repo, pr));
+CREATE TABLE IF NOT EXISTS review_round_events(repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL,
+  kind TEXT NOT NULL, key TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(repo, pr, key));
 
 """
 TOOL_KINDS = ("read", "edit", "delete", "move", "search", "execute", "think", "fetch", "other")

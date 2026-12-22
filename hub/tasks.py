@@ -3191,6 +3191,7 @@ def review_task_open(tid, pr, head, branch, lines, files, protected=False, build
           (tid, repo, pr, head, str(branch or ""), lines, json.dumps(files), 1 if protected else 0, build_task, lead,
            builder, now()))
         review_trial_update(pr, head, repo)
+        review_round_note(repo, pr, head, "new_head")
 
 
 def review_task_row(tid):
@@ -3521,6 +3522,8 @@ def t_review_verdict(agent, a):
           (tid, repo, pr, head, agent, verdict, json.dumps(findings), 1 if counts else 0, why,
            t["started"] or t["created"], now(), review_tokens(tid, agent), maker))
         review_trial_update(pr, head, repo)
+        if verdict == "changes":
+            review_round_note(repo, pr, head, "changes", key=f"changes@{head}:{agent}")
     said = f"Your verdict on PR {pr} at {head[:12]} is kept: {verdict}" + \
         ("." if counts else f". It is advisory and does not count: you hold {level} on {repo}." if listed else
          ". It is advisory and does not count: you are not in the counting list of the setting reviews.required.")
@@ -3540,3 +3543,60 @@ def t_review_verdict(agent, a):
     elif read_row("SELECT COUNT(*) n FROM review_tasks WHERE repo=? AND pr=? AND head=?", (repo, pr, head))["n"] > 1:
         said += " Its pair stays hidden from you until both verdicts are in."
     return said
+
+
+# ---------------------------------------------------------------- review rounds (kit item W1-6, 21 December 2026)
+#
+# Two counters for each PR, internal telemetry that no owner route and no app reads: redone_count, each new head
+# that follows a head that was sent back (a 'changes' verdict, advisory or counting, or a CI failure), and
+# dead_end_blocks, each terminal stop (NO_VERDICT, a merge-queue checks_timed_out eviction, a cancel or a manual
+# unstick). review_round_note takes each event once, by its key (default kind@head; an eviction gives its run as the
+# key, so a second eviction of the same head counts again). An event for a head that the PR had before its newest
+# moves nothing; an event for a head never seen first makes it the newest, as a new head does. review_task_open and
+# review_verdict note their own events; the rota (R2a) and the verdict guard note the rest.
+
+REVIEW_ROUND_BACK = ("changes", "ci_failed")
+REVIEW_ROUND_DEAD = ("no_verdict", "checks_timed_out", "cancelled", "unstuck")
+REVIEW_ROUND_KINDS = ("new_head",) + REVIEW_ROUND_BACK + REVIEW_ROUND_DEAD
+
+
+def review_round_note(repo, pr, head, kind, key=None):
+    """Note one event of PR `pr` of `repo` at `head`: kind is one of REVIEW_ROUND_KINDS; `key` names the event (default
+    kind@head), and a key already noted changes nothing. Raises ValueError, with nothing written, for an unknown kind,
+    a malformed repository, PR, head or key."""
+    head = head.lower() if isinstance(head, str) else ""
+    key = f"{kind}@{head}" if key is None else key
+    if kind not in REVIEW_ROUND_KINDS or not isinstance(repo, str) or not repo or isinstance(pr, bool) or \
+            not isinstance(pr, int) or pr < 1 or not REVIEW_HEAD.fullmatch(head) or not isinstance(key, str) or \
+            not key:
+        raise ValueError("a review round event needs an owner/name, a PR number, a 40-character head, a kind of "
+                         f"{', '.join(REVIEW_ROUND_KINDS)} and a key")
+    with transaction():
+        if read_row("SELECT 1 FROM review_round_events WHERE repo=? AND pr=? AND key=?", (repo, pr, key)):
+            return
+        known = read_row("SELECT 1 FROM review_round_events WHERE repo=? AND pr=? AND head=? LIMIT 1",
+                         (repo, pr, head)) is not None
+        q("INSERT INTO review_round_events(repo, pr, head, kind, key, at) VALUES(?,?,?,?,?,?)",
+          (repo, pr, head, kind, key, now()))
+        row = read_row("SELECT * FROM review_rounds WHERE repo=? AND pr=?", (repo, pr))
+        if row is None:
+            q("INSERT INTO review_rounds(repo, pr, head, updated) VALUES(?,?,?,?)", (repo, pr, head, now()))
+        elif head != row["head"]:
+            if known:
+                return          # an older head of this PR: a late event moves nothing
+            q("UPDATE review_rounds SET head=?, sent_back='', redone_count=redone_count+?, updated=? "
+              "WHERE repo=? AND pr=?", (head, 1 if row["sent_back"] == row["head"] else 0, now(), repo, pr))
+        if kind in REVIEW_ROUND_BACK:
+            q("UPDATE review_rounds SET sent_back=?, updated=? WHERE repo=? AND pr=?", (head, now(), repo, pr))
+        elif kind in REVIEW_ROUND_DEAD:
+            q("UPDATE review_rounds SET dead_end_blocks=dead_end_blocks+1, updated=? WHERE repo=? AND pr=?",
+              (now(), repo, pr))
+
+
+def review_rounds(pr, repo=REVIEW_REPO):
+    """The counters of PR `pr` of `repo`: {"redone_count", "dead_end_blocks", "head"} (zeros and None before any
+    event)."""
+    row = read_row("SELECT * FROM review_rounds WHERE repo=? AND pr=?", (repo, pr))
+    if row is None:
+        return {"redone_count": 0, "dead_end_blocks": 0, "head": None}
+    return {"redone_count": row["redone_count"], "dead_end_blocks": row["dead_end_blocks"], "head": row["head"]}

@@ -2006,6 +2006,50 @@ def duty_reviews(t0):
                              f"review"] if count >= MEMORY_REVIEW_AFTER else [])))
 
 
+MEMORY_TURN = 12                # lessons that one review of the lessons names from the turn (memory_order_lines)
+MEMORY_TURN_KEY = "memory_turn:"    # kv + agent: [when the start showed it last, id] of the last lesson that it named
+MEMORY_DENSE = 5                # tags that one review of the lessons names, the densest, of two lessons or more
+
+
+def memory_order_lines(agent, t0):
+    """Inside the caller's transaction: the two parts that "Put your lessons in order" adds to its task, as ids, tags
+    and counts and never a lesson's words: the densest tags of the agent's shelf, and the next MEMORY_TURN of its
+    lessons that no start showed for longest, or ever (memory_shown), from where the last review stopped
+    (MEMORY_TURN_KEY), round again from the first at the end. No new review starts for them, and nothing is removed:
+    the agent decides. Company lessons only, whatever people.apart says: no label (written while it was off) or the
+    company's (LABEL_OWN, written while it is on), never the owner's (LABEL_OWNER) or a person's, on top of
+    memory_review_sql (b5-privacy.md R4)."""
+    in_transaction("memory_order_lines")
+    label, largs = memory_review_sql()
+    dense = read_rows(f"SELECT about, COUNT(*) n FROM memories WHERE agent=? AND {MEMORY_ON_SHELF} AND "
+                      f"IFNULL(label=?, 1){label} GROUP BY about COLLATE NOCASE HAVING n>=2 ORDER BY n DESC, about LIMIT ?",
+                      (agent, LABEL_OWN, *largs, MEMORY_DENSE))
+    tags = (("Your densest tags: " + ", ".join(f"{mask_secrets(r['about'])} ({r['n']})" for r in dense) + ". Where "
+             "lessons of one tag say the same thing, merge them: keep one, write it again with remember instead_of "
+             "where it needs words of the others, and forget the others. A lesson that is a procedure you repeat "
+             "belongs in a skill (write_skill), the repository's docs or a knowledge file (write_knowledge): move it "
+             "there, then forget it here.") if dense else "")
+    rows = [(r["shown"], r["id"]) for r in read_rows(
+        f"SELECT m.id, IFNULL(s.at, 0) shown FROM memories m LEFT JOIN (SELECT memory, MAX(at) at FROM memory_shown "
+        f"WHERE memory IN (SELECT id FROM memories WHERE agent=?) GROUP BY memory) s ON s.memory=m.id "
+        f"WHERE m.agent=? AND {MEMORY_ON_SHELF} AND IFNULL(m.label=?, 1){memory_review_sql('m')[0]} ORDER BY shown, m.id",
+        (agent, agent, LABEL_OWN, *largs))]
+    try:
+        cursor = tuple(json.loads(kv_get(MEMORY_TURN_KEY + agent) or "[]"))
+    except (TypeError, ValueError):
+        cursor = ()
+    turn = [k for k in rows if len(cursor) == 2 and k > cursor][:MEMORY_TURN]
+    turn += [k for k in rows if k not in turn][:MEMORY_TURN - len(turn)]
+    if not turn:
+        return tags, ""
+    DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+               (MEMORY_TURN_KEY + agent, json.dumps(list(turn[-1]))))
+    return tags, ("Lessons that your starts have shown least lately, or never: "
+                  + ", ".join(mref(mid) for _, mid in turn) + ". Read each with recall memory=\"M-<id>\". Forget "
+                  "one that names a machine, a service or a way of working that is gone (shipd, worker-8 and the "
+                  "like). Leave a rule that is still right alone, however rarely it is needed.")
+
+
 def duty_review_rows(agent, route, news, t0, lessons=(), duties=True, names=(), evidence=(), dreamed=0.0, count=0,
                      rules_only=False):
     """Inside the caller's transaction: one review on the agent's wake-up route (wakeups.wake_route), with the news that
@@ -2036,7 +2080,9 @@ def duty_review_rows(agent, route, news, t0, lessons=(), duties=True, names=(), 
         record["event"] = DB.execute(EVENT, (agent, "say", None, say, t0, json.dumps(LATER_SAY))).lastrowid
     else:
         base = DUTY_REVIEW_TASK if duties else MEMORY_REVIEW_TASK
+        order = [] if duties else [part for part in memory_order_lines(agent, t0) if part]
         task = dict(base, details=base["details"]
+                    + "".join("\n\n" + part for part in order)
                     + (f"\n\nThis review started because your {'wake-up rules' if rules_only else 'duties'} have "
                        f"news since your last one:\n" + "\n".join(news) if news else "")
                     + ("\n\nThe lessons of yours that this review lists:\n" + listed if lessons else "")
