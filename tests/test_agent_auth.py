@@ -134,6 +134,38 @@ class Routes(OwnerAPI):
         self.assertEqual(self.call("/helper/vault/alpha", {"job": 99, "kind": "probe"}, source=BOX,
                                    token=KEYS["alpha"])[0], 404)
 
+    # ---- a cloud hub: no address alone is an agent (Cloud hardening A1a)
+    def cloud(self):
+        return patch.dict(hub.CFG, cloud_mode=True)
+
+    def test_a_cloud_hub_refuses_an_agent_without_a_key_alone_on_its_address(self):
+        ack = lambda **kw: self.call("/helper/ack/solo", {"ids": []}, source=SOLO, **kw)
+        self.assertEqual(ack()[0], 200)                                     # not a cloud hub: the address rule
+        with self.cloud():
+            self.assertEqual((ack()[0], ack()[1].get("auth")), (403, "cloud_key_required"))
+            self.assertEqual(ack(token="made-up")[1].get("auth"), "no_key")        # sent: never taken as absent
+        self.register("solo")
+        with self.cloud():
+            self.assertEqual(ack()[1].get("auth"), "key_required")
+            self.assertEqual(ack(token=KEYS["solo"])[0], 200)               # its key still opens it
+        self.assertEqual(ack(token=KEYS["solo"])[0], 200)
+
+    def test_a_cloud_hub_refuses_a_broker_call_without_the_agents_key(self):
+        sid = hub.ins("INSERT INTO sealed(sender,recipient,task,label,ciphertext,created) VALUES('alpha','solo','',"
+                      "'site','-----BEGIN AGE ENCRYPTED FILE-----',?)", (hub.now(),))
+        routes = (("/helper/vault/solo", {"job": 99, "kind": "probe"}),
+                  ("/helper/vault/solo/fingerprints", {"job": 99, "fingerprints": []}),
+                  (f"/sealed/{sid}?agent=solo&task=", None))
+        for registered in (False, True):
+            for path, body in routes:
+                self.assertNotEqual(self.call(path, body, source=SOLO)[0], 403, (path, registered))   # not cloud
+                with self.cloud():
+                    code, data = self.call(path, body, source=SOLO)
+                    self.assertEqual((code, data.get("auth")), (403, "cloud_key_required"), (path, registered))
+                    if registered:
+                        self.assertNotEqual(self.call(path, body, source=SOLO, token=KEYS["solo"])[0], 403, path)
+            self.register("solo")
+
     def test_on_a_shared_machine_each_agent_needs_its_own_key(self):
         self.register("alpha", "beta")
         ack = lambda who, **kw: self.call(f"/helper/ack/{who}", {"ids": []}, source=BOX, **kw)

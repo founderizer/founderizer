@@ -1207,8 +1207,9 @@ def cloud_cert_prune_removed_devices(ts=None):
 
 
 def cloud_cert_revoke_tbs(tbs_sha256, ts=None):
-    """Revoke one specific cloud certificate by its 64-hex `tbs_sha256` digest, and each one that it renewed into
-    (cloud_cert_descendants_revoked, C2b-S6)."""
+    """Revoke one specific cloud certificate by its 64-hex `tbs_sha256` digest, each one that it renewed from
+    (cloud_cert_ancestors_revoked, backlog 46 M1), and each one that any of those renewed into
+    (cloud_cert_descendants_revoked, C2b-S6): its whole renewal chain."""
     with transaction():
         return cloud_cert_revoke_tbs_rows(tbs_sha256, ts)
 
@@ -1223,12 +1224,34 @@ def cloud_cert_revoke_tbs_rows(tbs_sha256, ts=None):
         "UPDATE cloud_device_certs SET revoked_at=? WHERE tbs_sha256=? AND revoked_at IS NULL",
         (at, tbs_sha256.lower()),
     )
-    return cur.rowcount + cloud_cert_descendants_revoked(at)
+    return cur.rowcount + cloud_cert_ancestors_revoked(tbs_sha256.lower(), at) + cloud_cert_descendants_revoked(at)
+
+
+def cloud_cert_ancestors_revoked(tbs_sha256, ts):
+    """Inside a transaction (backlog 46 M1): each live certificate that `tbs_sha256` renewed from (renewed_from), and
+    the one that that one renewed from, to the first of the chain. A renewal keeps the certificate that renewed valid
+    until its own end (ui_cloud_cert_renew), so a revoke of a stolen phone's newest certificate left the one before it
+    live, which renewed again. cloud_cert_descendants_revoked then ends each renewal of those. The number that this
+    revoked; records with no renewed_from column hold no chain."""
+    in_transaction("cloud_cert_ancestors_revoked")
+    if not any(r[1] == "renewed_from" for r in DB.execute("PRAGMA table_info(cloud_device_certs)").fetchall()):
+        return 0
+    total, seen, digest = 0, {tbs_sha256}, tbs_sha256
+    while True:
+        row = DB.execute("SELECT renewed_from FROM cloud_device_certs WHERE tbs_sha256=?", (digest,)).fetchone()
+        digest = row["renewed_from"] if row is not None else None
+        if not digest or digest in seen:        # the first of the chain, or a loop that no renewal makes
+            return total
+        seen.add(digest)
+        total += DB.execute("UPDATE cloud_device_certs SET revoked_at=? WHERE tbs_sha256=? AND revoked_at IS NULL",
+                            (ts, digest)).rowcount
 
 
 CLOUD_SOCKET_ACTIVE = False  # Set True while the cloud Unix socket server is actively serving (Track B · B2b).
 CLOUD = {"server": None, "thread": None, "socket_path": None, "socket_id": None, "revoked_dirty": None,
-         "owner_wait": None}      # owner_wait: the Event of cloud_owner_waiting while it runs (C2b-S3)
+         "owner_wait": None,      # owner_wait: the Event of cloud_owner_waiting while it runs (C2b-S3)
+         "revoked_pending": None, # (thread, target, joined) of the cloud_sync_later that has not read the records yet
+         "revoked_retry": None}   # the newest thread of cloud_sync_later (backlog 46 L2)
 # Invariant: NEVER acquire LOCK or call log()/q()/ins() while holding CLOUD_LOCK.
 # Canonical lock order is strictly: LOCK -> CLOUD_REVOKE_LOCK -> CLOUD_LOCK.
 CLOUD_LOCK = threading.Lock()
@@ -1520,41 +1543,143 @@ def cloud_sync_revocations(revoked_path=None, best_effort=False, now_ts=None):
     (deadlock-free with callers that hold `LOCK`, such as `save_owner_device` and `apply_team`) and a 24h skew grace.
     From its read to its write it holds revoked.txt's shared lock (cloud_hub.revocation_lock), as root's `cloud-reclaim`
     does, and it merges the file into the records first (cloud_revocations_merged), so a digest that root added is
-    never written away (C2a-M2)."""
+    never written away (C2a-M2).
+
+    No thread waits for root's lock while it holds LOCK (backlog 46 L2): a caller outside LOCK takes root's lock first,
+    waiting up to cloud_hub.REVOKED_LOCK_WAIT, and LOCK after it; a caller that holds LOCK already tries root's lock
+    once (cloud_revoked_flock). If root holds it then, the write is left to a retry thread (cloud_sync_later), which
+    reads the records only after this caller lets LOCK go: the answer is None with best_effort, else TimeoutError,
+    since nothing confirms the write yet."""
     target = revoked_path or CFG.get("cloud_revoked_path")
     if not target:
         return None
-    with LOCK, CLOUD_REVOKE_LOCK:
-        with CLOUD_LOCK:
-            dirty = CLOUD["revoked_dirty"]
-        if dirty and dirty == os.path.realpath(target):
-            log("hub", "cloud revocation list write refused: startup merge failed; preserving unmerged revoked.txt")
-            if best_effort:
-                return None
-            raise OSError("refusing to overwrite unmerged revoked.txt after failed startup merge")
-        ts = now() if now_ts is None else now_ts
+    outside = not LOCK._is_owned() and not getattr(REVOKED_FLOCK, "held", False)
+    with contextlib.ExitStack() as held:
         try:
-            with cloud_hub.revocation_lock(cloud_revoked_lock_path(target)):
-                cloud_revocations_merged(target, ts)
-                rows = q("SELECT tbs_sha256, not_after FROM cloud_device_certs WHERE revoked_at IS NOT NULL")
-                entries = [(r["tbs_sha256"], r["not_after"]) for r in rows]
-                return cloud_hub.write_revocation_list(target, entries, now_ts=ts)
-        except (OSError, ValueError) as e:
-            log("hub", f"cloud revocation list write failed: {type(e).__name__}")
-            if best_effort:
-                return None
-            raise
+            held.enter_context(cloud_revoked_flock(target))
+        except OSError as e:
+            return cloud_revoked_busy(target, e, best_effort, outside)
+        with LOCK, CLOUD_REVOKE_LOCK:
+            return cloud_sync_revocations_held(target, best_effort, now_ts)
+
+
+REVOKED_FLOCK = threading.local()       # .held: this thread holds revoked.txt's shared lock (cloud_revoked_flock)
+
+
+@contextlib.contextmanager
+def cloud_revoked_flock(target):
+    """revoked.txt's shared lock for this thread (cloud_hub.revocation_lock, backlog 46 L2): a thread outside LOCK
+    waits for it up to REVOKED_LOCK_WAIT, one that holds LOCK tries it once (TimeoutError), and one that holds it
+    already (cloud_merge_revocation_file, then its cloud_sync_revocations) takes nothing again: a second open of the
+    file in this process would wait for its own flock."""
+    if getattr(REVOKED_FLOCK, "held", False):
+        yield
+        return
+    with cloud_hub.revocation_lock(cloud_revoked_lock_path(target), wait=0 if LOCK._is_owned() else None):
+        REVOKED_FLOCK.held = True
+        try:
+            yield
+        finally:
+            REVOKED_FLOCK.held = False
+
+
+def cloud_revoked_busy(target, error, best_effort, outside):
+    """cloud_sync_revocations when revoked.txt's shared lock was not taken (`error`): a caller that holds LOCK always
+    leaves the write to a retry that reads the records after it (cloud_sync_later), also while another writer of this
+    hub holds that lock, since that one can have read the records already (PR 284 review); any other fault is the
+    write's failure, as before."""
+    if not outside and isinstance(error, TimeoutError):
+        cloud_sync_later(target)
+        log("hub", "cloud revocation list write waits for root's lock: a retry thread writes it")
+        if best_effort:
+            return None
+        raise error
+    log("hub", f"cloud revocation list write failed: {type(error).__name__}")
+    if best_effort:
+        return None
+    raise error
+
+
+def cloud_sync_later(target, after=None):
+    """Under LOCK (cloud_revoked_busy): a thread that writes revoked.txt once root lets its lock go, outside LOCK, so
+    it waits for root's lock as any caller outside LOCK does. Requests coalesce: while a retry of this target is
+    pending (CLOUD["revoked_pending"]) it starts none and marks that retry as joined, since that retry clears the flag
+    under LOCK before it reads the records (cloud_sync_revocations_held), so it reads what this caller committed.
+    CLOUD["revoked_retry"] is the newest.
+
+    With `after` (cloud_sync_retry, outside LOCK), the retry thread `after` has ended: if it is still pending, it never
+    read the records (it gave up on root's lock, or failed before), so in one step under CLOUD_LOCK it is retired
+    and, if a request joined it, one new retry takes its place: no request finds a pending retry that will not write
+    (PR 284 review). A request that joins the new one is its own, so retries go on only while requests come."""
+    with CLOUD_LOCK:
+        pending = CLOUD["revoked_pending"]
+        if after is not None:
+            if pending is None or pending[0] is not after:
+                return
+            CLOUD["revoked_pending"] = None
+            if not pending[2]:
+                return
+            target = pending[1]
+        elif pending is not None and pending[1] == target:
+            CLOUD["revoked_pending"] = (pending[0], target, True)
+            return
+        thread = threading.Thread(target=cloud_sync_retry, args=(target,), name="cloud-revoked-later", daemon=True)
+        CLOUD["revoked_pending"] = (thread, target, False)
+        CLOUD["revoked_retry"] = thread
+    try:
+        thread.start()
+    except BaseException:
+        cloud_sync_later(target, after=thread)
+        raise
+
+
+def cloud_sync_retry(target):
+    """The body of cloud_sync_later's thread: a best-effort write; however it ends, its pending flag goes, and with
+    it unread each request that joined it gets a new retry (cloud_sync_later with `after`)."""
+    try:
+        cloud_sync_revocations(revoked_path=target, best_effort=True)
+    finally:
+        cloud_sync_later(target, after=threading.current_thread())
+
+
+def cloud_sync_revocations_held(target, best_effort, now_ts):
+    """cloud_sync_revocations under revoked.txt's shared lock, LOCK and CLOUD_REVOKE_LOCK: the merge and the write. A
+    pending retry (cloud_sync_later) clears its flag here, under LOCK and before it reads the records: a request that
+    comes after this starts a new retry, and one that came before is read below."""
+    with CLOUD_LOCK:
+        pending = CLOUD["revoked_pending"]
+        if pending is not None and pending[0] is threading.current_thread():
+            CLOUD["revoked_pending"] = None
+        dirty = CLOUD["revoked_dirty"]
+    if dirty and dirty == os.path.realpath(target):
+        log("hub", "cloud revocation list write refused: startup merge failed; preserving unmerged revoked.txt")
+        if best_effort:
+            return None
+        raise OSError("refusing to overwrite unmerged revoked.txt after failed startup merge")
+    ts = now() if now_ts is None else now_ts
+    try:
+        cloud_revocations_merged(target, ts)
+        rows = q("SELECT tbs_sha256, not_after FROM cloud_device_certs WHERE revoked_at IS NOT NULL")
+        entries = [(r["tbs_sha256"], r["not_after"]) for r in rows]
+        return cloud_hub.write_revocation_list(target, entries, now_ts=ts)
+    except (OSError, ValueError) as e:
+        log("hub", f"cloud revocation list write failed: {type(e).__name__}")
+        if best_effort:
+            return None
+        raise
 
 
 def cloud_merge_revocation_file(revoked_path=None):
     """Startup / post-restore safeguard: merge any digests from existing `revoked.txt` into SQLite so an older
     backup restore can never un-revoke a revoked certificate, prune removed devices, and rewrite `revoked.txt`
     (cloud_sync_revocations, whose merge under the shared lock is cloud_revocations_merged).
-    Acquires `LOCK` before `CLOUD_REVOKE_LOCK` and `CLOUD_LOCK` to preserve canonical lock ordering."""
+    Acquires `LOCK` before `CLOUD_REVOKE_LOCK` and `CLOUD_LOCK` to preserve canonical lock ordering, and revoked.txt's
+    shared lock before `LOCK` (cloud_revoked_flock, backlog 46 L2), so neither its prune nor its write waits for root
+    while it holds LOCK."""
     target = revoked_path or CFG.get("cloud_revoked_path")
     if not target:
         return 0
-    with LOCK:
+    with cloud_revoked_flock(target), LOCK:
         ts = now()
         cloud_hub.read_revocation_list(target)      # a file that is not in its form stops here, before any write
         cloud_cert_prune_removed_devices(ts=ts)

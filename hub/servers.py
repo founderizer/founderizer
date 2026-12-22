@@ -2575,17 +2575,17 @@ def code_join(src, token, t0):
     same). Its first read binds it to `src` (join_codes.address, which join_server asks too), with one line in the
     log: the address, never the code. A cloud code that its server used reads from that server's own address after its
     end too (C2b-S9), while that address is still the machine that it joined as: join.sh fetches with the code at each
-    run, and its join is a replay (join_server)."""
+    run, and its join is a replay (join_server). A used code never reads where another server, with another key, now
+    stands at `src`, and after its end only while its own server does (code_joined_here, backlog 46 L3)."""
     row = join_code_row(token)
     if row is None:
         return "none"
-    if row["cloud"] and row["used"] is not None and row["canceled"] is None and row["address"] == src and \
-            machine_at(src) == row["name"]:
+    if row["cloud"] and row["used"] is not None and row["canceled"] is None and code_joined_here(row, src):
         return "read"       # C2b-S9: join.sh, run again after the code's hour, fetches as the server that joined
     if row["canceled"] is not None or row["expires"] <= t0 or row["address"] not in (None, src):
         return "refused"
-    if row["used"] is not None:         # used: from the address that used it alone, which join_server kept
-        return "read" if row["address"] == src else "refused"
+    if row["used"] is not None:         # used: from the address that used it alone, which join_server kept, while
+        return "read" if not code_replaced_here(row, src) else "refused"     # no other server stands there (L3)
     if row["address"] is None:
         with area("quiet"):
             q("UPDATE join_codes SET address=? WHERE id=? AND address IS NULL AND used IS NULL", (src, row["id"]))
@@ -2593,6 +2593,26 @@ def code_join(src, token, t0):
             return "refused"            # another address read it first, in the same moment
         log("hub", f"a join code was read for the first time, from {src}: only that address reads and joins with it")
     return "read"
+
+
+def code_joined_here(row, src):
+    """True while the server that the used join code `row` joined is still the machine at `src`, with the key that it
+    joined with (join_codes.key_sha256, server_keys), and for a cloud code by the code's own name (backlog 46 L3). A
+    server that left and a new one that joined with the same name and address has its own key, so the old code, from
+    a disk or an image of the old server, neither reads /code/ nor joins again as a replay of the new one."""
+    machine = machine_at(src)
+    if not machine or row["address"] != src or not row["key_sha256"] or (row["cloud"] and machine != row["name"]):
+        return False
+    key = q1("SELECT sha256 FROM server_keys WHERE server=?", (machine,))
+    return key is not None and key["sha256"] == row["key_sha256"]
+
+
+def code_replaced_here(row, src):
+    """True when a machine stands at `src` that is not the server that the used join code `row` joined: one with
+    another key, or a code that recorded none (backlog 46 L3). Until its server is there, as while its join line runs
+    again on the same machine, a used code that has not expired still reads from its own address (R4)."""
+    machine = machine_at(src)
+    return machine is not None and not code_joined_here(row, src)
 
 
 def code_stranded(src, t0):
@@ -3782,7 +3802,7 @@ def join_server(src, body):
         raise Refusal(403, "This join code is not valid. Copy the line again from Founderizer: Settings, Servers, "
                            "Add server.")
     if row["used"] is not None:
-        if row["address"] == src and row["key_sha256"] == body["key_sha256"] and machine_at(src):
+        if row["key_sha256"] == body["key_sha256"] and code_joined_here(row, src):     # backlog 46 L3
             return dict(join_answer(machine_at(src), row), replayed=True)
         log("hub", f"REFUSED a join from {src}: the code of {row['name']} was used")
         raise Refusal(410, "This join code was already used. Make a new code in Founderizer: Settings, Servers, "

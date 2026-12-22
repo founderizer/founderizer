@@ -2118,6 +2118,20 @@ class Door:
                 return self.act(access, d, op, args, content)
         return self.act(access, d, op, args, content)
 
+    def backup_head(self, access, d):
+        """backup-script-install, right before its bytes go to the host: the branch still has the head that the
+        decision read (door_targets.decide_backup). A call that waited for its host behind another one, while the
+        branch took a newer script or pin, sends nothing: the caller's next call is decided on the new head."""
+        _kind, _data, repo, head = d.value
+        branch = door_targets.BACKUP_BRANCH
+        try:
+            now_head = GitHub(self, access, repo).head(branch)
+        except door_providers.Stop as e:
+            raise Refused(f"the door could not read {branch} of {repo} again before the install: {e}") from None
+        if now_head != head:
+            raise Refused(f"{branch} of {repo} moved while this call waited ({head[:12]} to {now_head[:12]}): nothing "
+                          f"went to {d.host}; send the call again")
+
     def held(self, table, key):
         with self.lock:
             lock = table.setdefault(key, threading.Lock())
@@ -2132,10 +2146,14 @@ class Door:
             if d.call is not None:      # billing-ops: the app of the owner's entry, never the caller's words
                 req["call"] = d.call
             stdin = content if op in door_targets.HOST_CONTENT else None
+            if d.value and d.value[0] == "bytes":       # backup-script-install: what the decision itself read
+                stdin = d.value[1]
             if stdin is not None:       # ops-root installs only the bytes that have the request's sha256
                 req["sha256"] = hashlib.sha256(stdin).hexdigest()
-            if d.value:
+            if d.value and d.value[0] != "bytes":
                 stdin = self.runner_input(access, d.value) if d.value[0] == "runner" else self.setting(access, d.value)
+            if d.value and d.value[0] == "bytes":       # under the host's lock, after the wait for it (run)
+                self.backup_head(access, d)
             status, out = self.ssh(access["hosts"][d.host], req, stdin)
             if status == 3:             # ops-root refused it before it ran, and before a script armed the timer
                 said = out.strip().removeprefix("refused: ")
@@ -2285,6 +2303,10 @@ class Door:
                  # hub, door or fleet for a host whose root opens keys of the whole fleet (own_server), else None
                  "own_server": lambda h: own_server(own_servers(access), h),
                  "made_repo": lambda name: self.repo_record("made", name),
+                 # backup-script-install (door_targets.decide_backup): a commit of the caller's devops repository
+                 "commit_facts": lambda name, sha, branch: GitHub(self, access, name).commit_facts(sha, branch),
+                 "file_at": lambda name, path, at: GitHub(self, access, name).file_at_head(path, at, sure=True),
+                 "tree_at": lambda name, at: GitHub(self, access, name).head_entries(at),    # the whole tree, or Stop
                  "made_app": lambda app: [r for r in (read_json(REPOS_FILE, {}).get("made") or {}).values()
                                           if isinstance(r, dict) and r.get("app") == app]}
         if kind not in ("commit", "gitops", "deploy") or not door_targets.REPO.fullmatch(repo):
@@ -3345,6 +3367,27 @@ class GitHub:
         if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40,64}", sha):
             raise door_providers.Stop(f"GitHub gave no head of {branch} in {self.repo} ({status})")
         return sha
+
+    def commit_facts(self, sha, branch):
+        """What backup-script-install asks of one commit (door_targets.decide_backup): {verified: GitHub verified its
+        signature, reason: GitHub's word for that, on_main: it is the head of this branch or a commit before
+        it, head: that head}, or None for a hash that GitHub does not know here. GitHub answers for a commit of any
+        fork by its hash, so on_main is the comparison's own word: the head is ahead of or at the commit, and the
+        commit is their merge base. Each other answer is Stop."""
+        status, got = self.call("GET", f"/repos/{self.repo}/commits/{urllib.parse.quote(sha, safe='')}")
+        if status in (404, 422):
+            return None
+        commit = got.get("commit") if status == 200 and isinstance(got, dict) else None
+        if not isinstance(commit, dict) or got.get("sha") != sha:
+            raise door_providers.Stop(f"GitHub gave no commit {sha} of {self.repo} ({status})")
+        said = commit.get("verification") if isinstance(commit.get("verification"), dict) else {}
+        head = self.head(branch)
+        status, cut = self.call("GET", f"/repos/{self.repo}/compare/{sha}...{head}?per_page=1")
+        if status != 200 or not isinstance(cut, dict):
+            raise door_providers.Stop(f"GitHub did not compare {sha} with the head of {self.repo} ({status})")
+        base = cut.get("merge_base_commit") if isinstance(cut.get("merge_base_commit"), dict) else {}
+        return {"verified": said.get("verified") is True, "reason": str(said.get("reason"))[:40], "head": head,
+                "on_main": cut.get("status") in ("ahead", "identical") and base.get("sha") == sha}
 
     def listing(self, folder, ref):
         "The entries of one folder at ref (the top of the repository for \"\"), as GitHub's contents API lists them."

@@ -3860,8 +3860,8 @@ class UiRoutes:
         name come from that row, never from the body. Its checks and the cap of live certificates of its name
         (cloud_renew_refusal) go before the CSR is signed, outside LOCK, so a refused call costs no OpenSSL run; under
         LOCK they are asked again, and the new certificate is registered beside the old one with renewed_from (C2b-S6):
-        the old one stays valid until its own end, so an answer that is lost costs nothing. 200: issue_device_cert's
-        answer with `device` and `role`."""
+        the old one stays valid until its own end, so an answer that is lost costs nothing, and a revoke of either one
+        ends both (cloud_cert_revoke_tbs, backlog 46 M1). 200: issue_device_cert's answer with `device` and `role`."""
         if not getattr(self, "cloud_socket", False):
             if not self.ui_allowed():
                 return

@@ -995,6 +995,7 @@ CHECKS = {
     "user-memory": lambda a: check_user_memory(a),
     "log-ship": lambda a: check_log_ship(a),
     "billing-ops": check_billing,
+    "backup-script-install": lambda a: check_backup(a),
 }
 
 
@@ -4700,6 +4701,126 @@ def do_file(req, data):
     return said + f"{path} installed ({len(data)} bytes)"
 
 
+# ---- the backup script: one root-run file, from the owner's own repository of this business, read by the door
+
+BACKUP_SCRIPT = "/usr/local/sbin/devops-backup"
+DRIFT_PINS = "/etc/fleet-access-drift/trust-anchors.tsv"    # the owner's file alarm: path, owner, group, mode, SHA-256
+
+
+def check_backup(args):
+    commit = one(args, "backup-script-install", "the commit of the devops repository")
+    if not SHA1.fullmatch(commit):
+        raise Refused("backup-script-install takes one commit of the devops repository, as 40 hex digits: it takes "
+                      "no path and no file")
+    return [commit]
+
+
+def roots_alone(path, kind, what):
+    "The lstat of a path that is of this kind and that only this program's user, root, can change; Refused otherwise."
+    try:
+        held = os.lstat(P(path))
+    except OSError:
+        raise Refused(f"{path} is not on this host, so {what}") from None
+    if not kind(held.st_mode) or held.st_uid != os.geteuid() or held.st_mode & 0o022:
+        raise Refused(f"{path} is a link or not root's alone, so {what}")
+    return held
+
+
+def backup_pin():
+    """(the lines of DRIFT_PINS, the place of the one line of BACKUP_SCRIPT, the list's lstat). Refused when the list
+    or its folder is not root's alone, or when the list has no one such line of five fields: a script that the file
+    alarm does not watch is not installed by this form."""
+    what = "nothing was installed"
+    roots_alone(os.path.dirname(DRIFT_PINS), stat.S_ISDIR, what)
+    held = roots_alone(DRIFT_PINS, stat.S_ISREG, what)
+    try:
+        with open(P(DRIFT_PINS), "rb") as f:
+            lines = f.read().split(b"\n")
+    except OSError:
+        raise Refused(f"{DRIFT_PINS} cannot be read here, so {what}") from None
+    hits = [at for at, line in enumerate(lines) if line.split(b"\t")[0] == BACKUP_SCRIPT.encode()]
+    if len(hits) != 1 or len(lines[hits[0]].split(b"\t")) != 5:
+        raise Refused(f"{DRIFT_PINS} has no one line of {BACKUP_SCRIPT}, so {what}")
+    return lines, hits[0], held
+
+
+def pin_names(line, uid, gid, mode_bits):
+    """Refused unless the list's line of the backup script names this owner, this group (each by its name here, or by
+    its number) and this mode: the file alarm compares those three too, so a script that this form wrote under another
+    of them would ring it after an install that said it passed."""
+    _path, owner, group, mode_word = (field.decode("ascii", "replace") for field in line.split(b"\t")[:4])
+
+    def known(word, number, name_of):
+        try:
+            return word in (str(number), name_of(number)[0])
+        except KeyError:            # a number with no name on this host
+            return word == str(number)
+    if not known(owner, uid, pwd.getpwuid) or not known(group, gid, grp.getgrgid) or \
+            not re.fullmatch(r"[0-7]{3,4}", mode_word) or int(mode_word, 8) != mode_bits:
+        raise Refused(f"{DRIFT_PINS} names {owner}:{group} {mode_word} for {BACKUP_SCRIPT}, and this form writes it as "
+                      f"{uid}:{gid} {mode_bits:04o} (the file's own group and mode, or root's 0755 for a new one), so "
+                      f"nothing was installed")
+
+
+def put_file(path, data, uid, gid, mode_bits):
+    "A file's new bytes with this owner, group and mode, on the disk before a rename puts them in the file's place."
+    fd, temp = tempfile.mkstemp(dir=os.path.dirname(P(path)), prefix=".ops-root-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chown(temp, uid, gid)
+        os.chmod(temp, mode_bits)
+        os.replace(temp, P(path))
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(temp)
+
+
+@form("backup-script-install", window="restart",
+      help=f"{BACKUP_SCRIPT} from a signed commit on the main branch of the devops repository: <commit>; the door "
+           f"reads the bytes itself and sends them")
+def do_backup(req, data):
+    """The one fixed file BACKUP_SCRIPT, which root's timer runs, and then its one line in the file alarm's list
+    (DRIFT_PINS). The request names no path, and this code writes no other. The host cannot read GitHub: that the
+    bytes are the file of a signed commit on the repository's main branch, with this host's pin there, is the door's
+    word (door_targets.decide_backup), as the owner's yes to a `run` is. So this form runs only where a `run` can: on
+    a host in fix mode, which no machine of the fleet is (mode). The bytes have the request's sha256; the file keeps
+    its group and mode (root:root 0755 when it is new) and is root's, and the list's line names that owner, group and
+    mode already (pin_names), or nothing is written; the pin is written second, and a pin that could
+    not be written is a failure that says that the script is installed."""
+    if mode() != "fix":
+        raise Refused(f"this host is rule-only: no {BACKUP_SCRIPT} is installed here through the door")
+    if not data or len(data) > FILE_MAX:
+        raise Refused("backup-script-install takes the script's bytes on stdin (the door's), 1 MiB at most")
+    digest = str(req.get("sha256") or "")
+    if not SHA256.fullmatch(digest) or hashlib.sha256(data).hexdigest() != digest:
+        raise Refused("the bytes do not have the request's sha256")
+    roots_alone(os.path.dirname(BACKUP_SCRIPT), stat.S_ISDIR, "nothing was installed")
+    uid, gid, mode_bits = os.geteuid(), os.getegid(), 0o755
+    if os.path.lexists(P(BACKUP_SCRIPT)):
+        held = roots_alone(BACKUP_SCRIPT, stat.S_ISREG, "nothing was installed")
+        gid, mode_bits = held.st_gid, stat.S_IMODE(held.st_mode) & 0o777
+    lines, at, _held = backup_pin()     # before the script: a host whose list cannot take the pin keeps its old script
+    pin_names(lines[at], uid, gid, mode_bits)
+    with look_writes():
+        try:
+            put_file(BACKUP_SCRIPT, data, uid, gid, mode_bits)
+        except OSError as e:        # the rename is the last step: the old script is whole, or there is none
+            raise Failed(f"{BACKUP_SCRIPT} was not installed ({e}): the script and its line in {DRIFT_PINS} are as "
+                         f"they were") from None
+        try:
+            lines, at, held = backup_pin()
+            lines[at] = b"\t".join(lines[at].split(b"\t")[:4] + [digest.encode()])
+            put_file(DRIFT_PINS, b"\n".join(lines), held.st_uid, held.st_gid, stat.S_IMODE(held.st_mode))
+        except (Refused, OSError) as e:
+            raise Failed(f"{BACKUP_SCRIPT} is installed with sha256 {digest}, but its line in {DRIFT_PINS} was not "
+                         f"changed ({e}): the file alarm rings for it until that line holds this hash") from None
+    return (f"{BACKUP_SCRIPT} installed from commit {req['args'][0]} ({len(data)} bytes, sha256 {digest}); its line "
+            f"in {DRIFT_PINS} holds that hash")
+
+
 # ---- release: a new version of this file, from a signed release only
 
 @form("self-update", help="a new ops-root from a signed release, never an older one (the door sends it)")
@@ -6485,7 +6606,8 @@ def call(req, data=None):
         raise Refused(f"this host is a machine of the fleet, where agents run and their keys are: {op} "
                       f"{FLEET_REFUSED[op]} here")
     if data is not None and op not in ("file", "self-update", "pro-attach", "runner-register", "place", "unit-new",
-                                       "env-new", "env-add", "runner-new", "vhost-new", "script", "run", "look"):
+                                       "env-new", "env-add", "runner-new", "vhost-new", "script", "run", "look",
+                                       "backup-script-install"):
         raise Refused(f"{op} takes nothing on stdin")
     if not f["write"]:
         return f["run"](req, data)

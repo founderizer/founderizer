@@ -752,7 +752,9 @@ cloud_prepare() {   # --cloud, in the place of the private network and the firew
                     # before its hub is installed (hubsetup.py cloud-first-boot --no-callback, which posts nothing
                     # yet), the hub's ports for their own users, as in the firewall step, and then hub.json's private
                     # address, fleet id and name (cloud-hub-info, which checks each one, so this shell parses no
-                    # JSON). As root, from the copy this script runs from, as the firewall.
+                    # JSON). Between them, its own table (cloud_lockdown.py install, from hub.json): in on the private
+                    # network only the hub's port, and the metadata service for root alone, at each start too. As
+                    # root, from the copy this script runs from, as the firewall.
     [ "${cloud:-no}" = yes ] || return 0
     heading "this cloud hub's root steps: the owner's proof, the firewall, no SSH, its certificates and its gate"
     if [ "$check" = yes ]; then
@@ -762,6 +764,8 @@ folders, the first hour's restart hold, the firewall (443 from anywhere for the 
 private range, no SSH), no sshd and root's password locked, root's own clone, the Hub CA, the server certificate, \
 hub.json, the first owner certificate, the central vault, no git service, and the gate with its certificate's renewal \
 timer; it posts nothing to the platform yet, and root's maintenance timer waits for the run after the hub's start"
+        plan "run: python3 -I $tree/cloud_lockdown.py install, which closes the private network but for the hub's \
+port from the fleet's private range, and the metadata service to every user but root, now and at each start"
         plan "run: python3 $tree/hubsetup.py ports --hub-user $HUB_USER --hub-port $port, which keeps the hub's \
 ports for their own users, as on every hub"
         plan "read this hub's private address, its fleet's id and its name from hub.json: python3 $tree/hubsetup.py \
@@ -772,6 +776,9 @@ cloud-hub-info"
     fi
     python3 "$tree/hubsetup.py" cloud-first-boot --hub-user "$HUB_USER" --no-callback </dev/null \
         || stop "this cloud hub's root steps did not end: the line above says why. The first boot runs the line again."
+    python3 -I "$tree/cloud_lockdown.py" install </dev/null \
+        || stop "this cloud hub's private network could not be closed: the line above says why. The first boot runs \
+the line again."
     python3 "$tree/hubsetup.py" ports --hub-user "$HUB_USER" --hub-port "$port" </dev/null \
         || stop "the step of the hub's ports for $HUB_USER did not end: the line above says why. Run the line again."
     said=$(python3 "$tree/hubsetup.py" cloud-hub-info </dev/null) \
@@ -1388,8 +1395,8 @@ store: it says nothing about its owner (PRODUCT.md 4.2)"
 cloud_finish() {    # --cloud: the second run of the cloud hub's root steps (hubsetup.py cloud-first-boot), now that the
                     # hub runs: each step of the first run is done and stays as it is, and once the hub answers GET
                     # /health on its socket, read as the gate reads it, the platform gets the public Hub CA and the
-                    # owner's certificate, and the callback token goes from first-boot.json. As root, from the copy this
-                    # script runs from.
+                    # owner's certificate, and the callback token goes from first-boot.json; then cloud-init's copies
+                    # of the user data go (cloud_lockdown.py scrub). As root, from the copy this script runs from.
     [ "${cloud:-no}" = yes ] || return 0
     heading "the platform: the Hub CA and the owner's certificate, once the hub answers on its socket"
     if [ "$check" = yes ]; then
@@ -1397,11 +1404,16 @@ cloud_finish() {    # --cloud: the second run of the cloud hub's root steps (hub
 starts root's maintenance timer, waits up to 300 seconds for the hub's GET /health on its socket, read as the gate's \
 user, then posts the public Hub CA and the owner's certificate to the platform and takes the callback token out of \
 first-boot.json"
+        plan "run: python3 -I $tree/cloud_lockdown.py scrub, which removes cloud-init's copies of the user data once \
+first-boot.json holds no callback token"
         return 0
     fi
     python3 "$tree/hubsetup.py" cloud-first-boot --hub-user "$HUB_USER" </dev/null \
         || stop "the platform was not told that this cloud hub runs: the line above says why. The first boot runs the \
 line again."
+    python3 -I "$tree/cloud_lockdown.py" scrub </dev/null \
+        || stop "cloud-init's copies of this hub's first boot could not be removed: the line above says why. The first \
+boot runs the line again."
 }
 
 hub_server() {  # only where the owner chose one server for all (FLEET_HUB_SERVER=shared): this server's own server

@@ -681,11 +681,17 @@ apt_daily() {   # apt's two daily services once, to their end: true when both en
 firewall() {    # $1: root's clone. Incoming traffic over the private network only, SSH included: this machine joined it
                 # before this script, and SSH from anywhere else is closed (hubsetup.py firewall). An active firewall
                 # keeps its other rules and its defaults; one that was off keeps open the ports that answered before.
-                # A cloud worker lets in its hub's private address alone, on the interface of its own private
-                # address, and SSH from nowhere (--cloud-worker, --private-ip).
+                # A cloud worker: ufw lets in its hub's private address on the interface of its own private address,
+                # and SSH from nowhere (--cloud-worker, --private-ip); then its own table (cloud_lockdown.py install,
+                # from worker.json) drops every new connection in on the private network, the hub's included, so that
+                # ufw rule lets nothing more in; out, only the hub's port at the hub, and the metadata service for
+                # root alone, at each start too.
     if [ -n "${CLOUD:-}" ]; then
         python3 "$1/hubsetup.py" firewall --cloud-worker "$CLOUD_HUB_IP" --private-ip "$CLOUD_IP" </dev/null \
             || stop "The firewall of this server could not be set: the line above says why. The join tries again."
+        python3 -I "$1/cloud_lockdown.py" install </dev/null \
+            || stop "The private network of this server could not be closed: the line above says why. The join tries \
+again."
         return 0
     fi
     python3 "$1/hubsetup.py" firewall </dev/null \
@@ -880,8 +886,15 @@ The join tries again." ;;
 }
 
 cloud_done() {  # The cloud join ended well: its file goes, with its code, so the unit that runs this line starts it no
-                # more (ConditionPathExists) and no copy of the code stays on this server.
+                # more (ConditionPathExists) and no copy of the code stays on this server: cloud-init's copies of the
+                # user data go too (cloud_lockdown.py scrub, from root's own clone). With the file gone, this unit no
+                # longer tries again: a scrub that fails here starts the scrub's own unit, which tries again on this
+                # boot (Restart=on-failure), and the join is not run again.
     rm -f -- "$CLOUD" || stop "The join is done, but $CLOUD could not be removed."
+    if ! python3 -I "$ROOT_KIT/cloud_lockdown.py" scrub </dev/null; then
+        systemctl start --no-block founderizer-cloud-scrub.service </dev/null || true
+        stop "The join is done, but cloud-init's copies of its code could not be removed: the line above says why."
+    fi
     say "this server joined its fleet, and its join code is gone from it"
 }
 

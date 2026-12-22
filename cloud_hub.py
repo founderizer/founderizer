@@ -519,7 +519,8 @@ def hub_config(conf):
     """hub.json, checked whole: the values that the hub uses, or ValueError for a file that is not a cloud hub's.
     `cloud_mode` false gives {"cloud_mode": False} alone. `listen` (the gate's address, which root's maintenance reads)
     and any key of a later release are left alone. socket_mode is an integer (0o660 is 432), never world-accessible,
-    and git_daemon must be false: a cloud hub serves its code with a key only (C-S6)."""
+    and git_daemon must be false: a cloud hub serves its code with a key only (C-S6). gate_uid is the gate user's uid,
+    never null: the hub asks each peer on its socket for it (backlog 46 L1)."""
     if type(conf.get("v")) is not int or conf["v"] != 1:
         raise ValueError("hub.json is not of version 1")
     if type(conf.get("cloud_mode")) is not bool:
@@ -536,7 +537,7 @@ def hub_config(conf):
     mode, uid, hosts = conf.get("socket_mode"), conf.get("gate_uid"), conf.get("hosts")
     if type(mode) is not int or not 0 < mode <= 0o777 or mode & 0o007:
         raise ValueError("socket_mode must be an integer mode with no bit for others (0o660 is 432)")
-    if uid is not None and (type(uid) is not int or uid < 0):
+    if type(uid) is not int or uid < 0:        # never null or absent: root's first boot writes it (backlog 46 L1)
         raise ValueError("gate_uid must be the gate user's uid")
     if not isinstance(hosts, list) or not 1 <= len(hosts) <= HOSTS_MOST or name not in hosts \
             or not all(isinstance(h, str) and HOSTNAME.fullmatch(h) for h in hosts):

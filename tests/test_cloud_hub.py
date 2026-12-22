@@ -475,14 +475,17 @@ class CloudUnixAuthTests(CloudUnixAuthBase):
     def test_n1_cloud_sync_revocations_never_deadlocks_with_hub_lock(self):
         """Canonical lock order LOCK -> CLOUD_REVOKE_LOCK prevents AB/BA deadlock between LOCK holders and revoke sync."""
         barrier = threading.Barrier(2, timeout=5)
-        errors = []
+        errors, unconfirmed = [], []
 
         def holder():
             try:
                 with hub.LOCK:
                     barrier.wait()
                     time.sleep(0.05)
-                    hub.cloud_sync_revocations(self.revoked_path, best_effort=False)
+                    try:
+                        hub.cloud_sync_revocations(self.revoked_path, best_effort=False)
+                    except TimeoutError as e:   # the syncer held revoked.lock: a retry writes it (PR 284 review)
+                        unconfirmed.append(e)
             except BaseException as e:
                 errors.append(e)
 
@@ -502,6 +505,11 @@ class CloudUnixAuthTests(CloudUnixAuthBase):
         self.assertFalse(t1.is_alive(), "LOCK holder deadlocked with cloud_sync_revocations")
         self.assertFalse(t2.is_alive(), "cloud_sync_revocations deadlocked with LOCK holder")
         self.assertEqual(errors, [])
+        if unconfirmed:                 # a strict sync that could not confirm its write raised, and left a retry
+            later = hub.CLOUD.get("revoked_retry")
+            self.assertIsNotNone(later)
+            later.join(timeout=15)
+            self.assertFalse(later.is_alive(), "the retry of an unconfirmed strict sync deadlocked")
 
     def test_m2r_cloud_phone_can_send_messages_and_answer_needs_until_revoked(self):
         """Cloud phone POST /ui/messages and POST /ui/needs/<id> succeed while active and refuse 403 once revoked."""

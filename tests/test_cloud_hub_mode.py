@@ -14,6 +14,7 @@ test_cloud_hub.
 python3 -m unittest -v test_cloud_hub_mode
 """
 
+import contextlib
 import fcntl
 import hashlib
 import inspect
@@ -335,6 +336,31 @@ class HubConfig(CloudHub):
         self.assertIsNone(hub.cloud_load_config(str(self.dir / "hub.json")))
         self.assertIn("twice", hub.CFG["cloud_config_error"])
 
+    def test_a_cloud_hub_json_with_no_gate_uid_is_not_taken(self):
+        """Backlog 46 L1: hub.json's gate_uid null, or no gate_uid at all, was taken in cloud mode, and the hub then
+        asked no peer uid on its socket (the gate's own route). Root's first boot always writes the gate's uid
+        (hubsetup.cloud_hub_text), so a cloud hub.json without it is not root's: it is refused, cloud mode stays and
+        the socket stays shut."""
+        conf = json.loads(Path(hub_json(self.dir)).read_text())
+        self.assertEqual(cloud_hub.hub_config(conf)["gate_uid"], os.getuid())
+        for value in (None, "absent"):
+            changed = dict(conf, gate_uid=value) if value is None else {k: v for k, v in conf.items() if k != "gate_uid"}
+            with self.assertRaisesRegex(ValueError, "gate_uid", msg=value):
+                cloud_hub.hub_config(changed)
+        self.assertEqual(cloud_hub.hub_config({"v": 1, "cloud_mode": False}), {"cloud_mode": False})
+        hub.cloud_stop()
+        for text in (json.dumps(dict(conf, gate_uid=None)), json.dumps({k: v for k, v in conf.items()
+                                                                         if k != "gate_uid"})):
+            (self.dir / "hub.json").write_text(text)
+            os.chmod(self.dir / "hub.json", 0o640)
+            hub.CFG.clear()
+            hub.CFG.update(self.cfg)
+            self.assertIsNone(hub.cloud_load_config(str(self.dir / "hub.json")), text)
+            self.assertIn("gate_uid", hub.CFG["cloud_config_error"])
+            self.assertTrue(hub.cloud_mode())
+            self.assertIsNone(hub.cloud_start())
+            self.assertFalse((self.dir / "hub.sock").exists())
+
     def test_root_s_files_are_taken_only_as_root_s_with_no_write_for_others(self):
         """The audit's low note: hub.json may become 644 (C2a R2 N8), and either file names the hub's CA, its
         revoked.txt and its owner. Root's 640, 644 and 600 are taken; a file that its group or others can write, a
@@ -431,6 +457,240 @@ class RevokedLock(CloudHub):
             self.assertEqual((self.dir / "revoked.txt").read_bytes(), before)
         finally:
             os.close(fd)
+
+    def test_no_thread_waits_for_root_s_lock_while_it_holds_the_hub_s_lock(self):
+        """Backlog 46 L2: a write of revoked.txt took LOCK and then waited up to REVOKED_LOCK_WAIT (10 s) for root's
+        revoked.lock, so while root's cloud-reclaim held it every request of the hub waited too. A write takes root's
+        lock before LOCK; one that holds LOCK already tries root's lock once, and leaves the write to the thread of
+        this hub that waits for it, or with none to a thread of its own, which writes once root lets go."""
+        phone, other = self.issue("iphone"), self.issue("ipad")
+        hub.cloud_cert_register(phone["tbs_sha256"], "iphone", "device", "iphone", phone["not_after"])
+        hub.cloud_cert_register(other["tbs_sha256"], "ipad", "device", "ipad", other["not_after"])
+        fd = os.open(self.dir / "revoked.lock", os.O_RDWR | os.O_CREAT, 0o660)
+        writer, out, took = None, {}, False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)              # root's cloud-reclaim holds it
+            hub.cloud_cert_revoke_tbs(phone["tbs_sha256"])
+
+            def write():
+                try:
+                    out["value"] = hub.cloud_sync_revocations(best_effort=False)
+                except BaseException as e:      # noqa: BLE001 - the test reads it below
+                    out["error"] = e
+            writer = threading.Thread(target=write, daemon=True)
+            writer.start()
+            time.sleep(0.3)                                 # the writer waits for root's lock now
+            took = hub.LOCK.acquire(timeout=1)
+            self.assertTrue(took, "a write of revoked.txt held LOCK while it waited for root's lock")
+            start = time.monotonic()
+            self.assertIsNone(hub.cloud_sync_revocations(best_effort=True))     # under LOCK: one try, no wait
+            self.assertLess(time.monotonic() - start, 1.0)
+        finally:
+            if took:
+                hub.LOCK.release()
+            os.close(fd)
+        writer.join(5)
+        self.assertFalse(writer.is_alive())
+        self.assertNotIn("error", out)
+        self.assertEqual(self.revoked(), {phone["tbs_sha256"]})
+        fd = os.open(self.dir / "revoked.lock", os.O_RDWR)
+        try:                                                # root alone holds it, and no thread of the hub waits
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with hub.LOCK:
+                hub.cloud_cert_revoke_tbs(other["tbs_sha256"])
+                start = time.monotonic()
+                self.assertIsNone(hub.cloud_sync_revocations(best_effort=True))
+                self.assertLess(time.monotonic() - start, 1.0)
+            self.assertEqual(self.revoked(), {phone["tbs_sha256"]})
+        finally:
+            os.close(fd)
+        later = hub.CLOUD.get("revoked_retry")
+        self.assertIsNotNone(later)
+        later.join(5)
+        self.assertFalse(later.is_alive())
+        self.assertEqual(self.revoked(), {phone["tbs_sha256"], other["tbs_sha256"]})
+
+    def revoke_in_the_writer_s_gap(self, strict):
+        """A writer outside LOCK has written revoked.txt and let LOCK go, and still holds root's lock (it closes it
+        next): it is paused right there, and a revocation is committed under LOCK in that gap and synced. Answers the
+        two digests and the sync's own outcome, once the writer and the retry have ended."""
+        phone, other = self.issue("iphone"), self.issue("ipad")
+        hub.cloud_cert_register(phone["tbs_sha256"], "iphone", "device", "iphone", phone["not_after"])
+        hub.cloud_cert_register(other["tbs_sha256"], "ipad", "device", "ipad", other["not_after"])
+        hub.cloud_cert_revoke_tbs(phone["tbs_sha256"])
+        real, gap, go, out = cloud_hub.revocation_lock, threading.Event(), threading.Event(), {}
+
+        @contextlib.contextmanager
+        def paused(path, wait=None):
+            with real(path, wait=wait):
+                yield
+                if threading.current_thread() is writer and not gap.is_set():
+                    out["writer_held_lock"] = hub.LOCK._is_owned()
+                    gap.set()                               # written, LOCK let go, root's lock still held
+                    go.wait(10)
+        writer = threading.Thread(target=lambda: hub.cloud_sync_revocations(best_effort=False), daemon=True)
+        with patch.object(cloud_hub, "revocation_lock", paused), patch.dict(hub.CLOUD, {"revoked_retry": None}):
+            try:
+                writer.start()
+                self.assertTrue(gap.wait(5))
+                self.assertEqual(self.revoked(), {phone["tbs_sha256"]})
+                with hub.LOCK:
+                    hub.cloud_cert_revoke_tbs(other["tbs_sha256"])
+                    try:
+                        out["value"] = hub.cloud_sync_revocations(best_effort=not strict)
+                    except OSError as e:
+                        out["error"] = e
+            finally:
+                go.set()
+            writer.join(5)
+            self.assertFalse(writer.is_alive())
+            self.assertIs(out.pop("writer_held_lock"), False)
+            later = hub.CLOUD.get("revoked_retry")
+            self.assertIsNotNone(later, "a revocation in the finishing writer's gap started no retry")
+            later.join(5)
+            self.assertFalse(later.is_alive())
+        return {phone["tbs_sha256"], other["tbs_sha256"]}, out
+
+    def test_a_revocation_in_a_finishing_writer_s_gap_reaches_revoked_txt(self):
+        """PR 284 review: a writer outside LOCK counted as one that would still write after it had read the records
+        and let LOCK go, so a revocation committed in that gap started no retry and stayed out of revoked.txt until an
+        unrelated sync. Each contended sync under LOCK asks for a retry, which reads the records after it."""
+        both, out = self.revoke_in_the_writer_s_gap(strict=False)
+        self.assertEqual(out, {"value": None})
+        self.assertEqual(self.revoked(), both)
+
+    def test_a_strict_sync_that_cannot_confirm_its_write_raises(self):
+        """PR 284 review: a strict sync under LOCK that found root's lock taken answered None, as if written. It
+        raises TimeoutError, and the retry writes the revocation all the same."""
+        both, out = self.revoke_in_the_writer_s_gap(strict=True)
+        self.assertIsInstance(out.get("error"), TimeoutError)
+        self.assertEqual(self.revoked(), both)
+
+    def test_contended_syncs_share_one_retry(self):
+        """Retries coalesce: while one has not read the records yet, a contended sync under LOCK starts no second
+        thread, and that one retry writes each revocation committed before it reads. When that retry ends without
+        reading them, the requests that joined it share one new retry."""
+        phone, other = self.issue("iphone"), self.issue("ipad")
+        hub.cloud_cert_register(phone["tbs_sha256"], "iphone", "device", "iphone", phone["not_after"])
+        hub.cloud_cert_register(other["tbs_sha256"], "ipad", "device", "ipad", other["not_after"])
+        fd = os.open(self.dir / "revoked.lock", os.O_RDWR | os.O_CREAT, 0o660)
+        first = None
+        with patch.dict(hub.CLOUD, {"revoked_retry": None}):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)              # root's cloud-reclaim holds it
+                with hub.LOCK:
+                    hub.cloud_cert_revoke_tbs(phone["tbs_sha256"])
+                    self.assertIsNone(hub.cloud_sync_revocations(best_effort=True))
+                    first = hub.CLOUD.get("revoked_retry")
+                    hub.cloud_cert_revoke_tbs(other["tbs_sha256"])
+                    self.assertIsNone(hub.cloud_sync_revocations(best_effort=True))
+                    self.assertIsNotNone(first)
+                    self.assertIs(hub.CLOUD.get("revoked_retry"), first)
+            finally:
+                os.close(fd)
+                if first is not None:
+                    first.join(15)
+            self.assertFalse(first.is_alive())
+        self.assertEqual(self.revoked(), {phone["tbs_sha256"], other["tbs_sha256"]})
+        # Several requests join a retry that has given up on root's lock already (PR 284 review): together they get
+        # exactly one new retry, which writes each of them.
+        late = [self.issue(name) for name in ("mac", "watch", "tv")]
+        for cert in late:
+            hub.cloud_cert_register(cert["tbs_sha256"], cert["cn"], "device", cert["cn"], cert["not_after"])
+        real_lock, real_log, real_retry = cloud_hub.revocation_lock, hub.log, hub.cloud_sync_retry
+        failed, go, ran = threading.Event(), threading.Event(), []
+
+        def of_first():                     # the one retry thread until it has given up
+            return threading.current_thread().name == "cloud-revoked-later" and not failed.is_set()
+
+        def no_wait(path, wait=None):       # the first retry finds root's lock taken and gives up at once
+            return real_lock(path, wait=0 if of_first() else wait)
+
+        def paused(agent, what):            # and stops before the log line of that failure
+            if of_first() and "write failed" in what:
+                failed.set()
+                go.wait(10)
+            return real_log(agent, what)
+
+        def counted(target):
+            ran.append(threading.current_thread())
+            return real_retry(target)
+        fd, first = os.open(self.dir / "revoked.lock", os.O_RDWR), None
+        with patch.object(cloud_hub, "revocation_lock", no_wait), patch.object(hub, "log", paused), \
+                patch.object(hub, "cloud_sync_retry", counted), patch.dict(hub.CLOUD, {"revoked_retry": None}):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)              # root's cloud-reclaim holds it
+                with hub.LOCK:
+                    hub.cloud_cert_revoke_tbs(late[0]["tbs_sha256"])
+                    self.assertIsNone(hub.cloud_sync_revocations(best_effort=True))
+                    first = hub.CLOUD.get("revoked_retry")
+                    self.assertIsNotNone(first)
+                self.assertTrue(failed.wait(5), "the first retry did not give up on root's lock")
+                for cert in late[1:]:
+                    with hub.LOCK:
+                        hub.cloud_cert_revoke_tbs(cert["tbs_sha256"])
+                        self.assertIsNone(hub.cloud_sync_revocations(best_effort=True))
+                        self.assertIs(hub.CLOUD.get("revoked_retry"), first)    # joined: no thread of its own
+            finally:
+                os.close(fd)                                # root lets go, and only then the failed retry goes on
+                go.set()
+            first.join(5)
+            self.assertFalse(first.is_alive())
+            later = hub.CLOUD.get("revoked_retry")
+            self.assertIsNot(later, first, "the requests that joined a failed retry got no retry of their own")
+            later.join(5)
+            self.assertFalse(later.is_alive())
+            self.assertEqual(ran, [first, later], "the requests that joined a failed retry got more than one retry")
+        self.assertEqual(self.revoked(), {phone["tbs_sha256"], other["tbs_sha256"]} | {c["tbs_sha256"] for c in late})
+
+    def test_a_request_that_joined_a_retry_which_then_fails_gets_a_retry_of_its_own(self):
+        """PR 284 review: a retry that gave up on root's lock still counted as pending until it had logged that, and
+        its log line waits for LOCK. A revocation committed under LOCK in that time joined it (no second thread), and
+        the retry then only ended: the entry stayed out of revoked.txt until an unrelated sync. A retry that ends
+        before it read the records hands each request that joined it to one new retry."""
+        phone, other = self.issue("iphone"), self.issue("ipad")
+        hub.cloud_cert_register(phone["tbs_sha256"], "iphone", "device", "iphone", phone["not_after"])
+        hub.cloud_cert_register(other["tbs_sha256"], "ipad", "device", "ipad", other["not_after"])
+        real_lock, real_log = cloud_hub.revocation_lock, hub.log
+        failed, go = threading.Event(), threading.Event()
+
+        def of_first():                     # the one retry thread until it has given up
+            return threading.current_thread().name == "cloud-revoked-later" and not failed.is_set()
+
+        def no_wait(path, wait=None):       # the first retry finds root's lock taken and gives up at once
+            return real_lock(path, wait=0 if of_first() else wait)
+
+        def paused(agent, what):            # and stops before the log line of that failure
+            if of_first() and "write failed" in what:
+                failed.set()
+                go.wait(10)
+            return real_log(agent, what)
+        fd, first = os.open(self.dir / "revoked.lock", os.O_RDWR | os.O_CREAT, 0o660), None
+        with patch.object(cloud_hub, "revocation_lock", no_wait), patch.object(hub, "log", paused), \
+                patch.dict(hub.CLOUD, {"revoked_retry": None}):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)              # root's cloud-reclaim holds it
+                with hub.LOCK:
+                    hub.cloud_cert_revoke_tbs(phone["tbs_sha256"])
+                    self.assertIsNone(hub.cloud_sync_revocations(best_effort=True))
+                    first = hub.CLOUD.get("revoked_retry")
+                    self.assertIsNotNone(first)
+                self.assertTrue(failed.wait(5), "the first retry did not give up on root's lock")
+                with hub.LOCK:
+                    hub.cloud_cert_revoke_tbs(other["tbs_sha256"])
+                    self.assertIsNone(hub.cloud_sync_revocations(best_effort=True))
+                    self.assertIs(hub.CLOUD.get("revoked_retry"), first)        # joined: no second thread
+            finally:
+                os.close(fd)                                # root lets go, and only then the failed retry goes on
+                go.set()
+            first.join(5)
+            self.assertFalse(first.is_alive())
+            later = hub.CLOUD.get("revoked_retry")
+            self.assertIsNot(later, first, "the request that joined a failed retry got no retry of its own")
+            later.join(5)
+            self.assertFalse(later.is_alive())
+            self.assertIsNone(hub.CLOUD.get("revoked_pending"))
+        self.assertEqual(self.revoked(), {phone["tbs_sha256"], other["tbs_sha256"]})
 
 
 class TcpPort(CloudHub):
@@ -794,6 +1054,33 @@ class CloudJoin(CloudHub):
         status, joined = self.join(used["code"], "10.77.0.11")
         self.assertEqual((status, joined.get("replayed")), (200, True), joined)
 
+    def test_a_used_code_is_not_the_code_of_a_new_server_of_the_same_name_and_address(self):
+        """Backlog 46 L3: a used cloud code read /code/ and joined again (a replay) while a machine of its name was at
+        its address, whatever server that was: once its server left and a new one joined with that name and address,
+        the old code, from a disk or an image of the old server, was the new server's too. A used code counts only for
+        the server that it joined, with the key that it joined with."""
+        ip = "10.77.0.11"
+        _, old = self.code("worker-1", ip)
+        self.assertEqual(self.join(old["code"], ip)[0], 200)
+        with hub.LOCK:
+            _, current, _ = hub.team_view(hub.kit_revision(fresh=True))
+            hub.remove_server("worker-1", {"base_sha256": current})
+        status, new = self.code("worker-1", ip)
+        self.assertEqual(status, 200, new)
+        status, joined = self.request("/join", {"code": new["code"], "key_sha256": sha("the new server's key"),
+                                                "kind": "linux", "user": "fleet", "ssh_port": 22}, source=ip)
+        self.assertEqual((status, joined.get("replayed")), (200, False), joined)
+        with patch.object(hub.Handler, "code_run", lambda handler, *run: handler.send(200, "git\n", "text/plain")):
+            self.assertEqual(self.fetch(ip, old["code"]), 403)
+            self.assertEqual(self.fetch(ip, new["code"]), 200)
+        status, said = self.join(old["code"], ip)               # the old server's code and key
+        self.assertEqual(status, 410, said)
+        status, joined = self.request("/join", {"code": new["code"], "key_sha256": sha("the new server's key"),
+                                                "kind": "linux", "user": "fleet", "ssh_port": 22}, source=ip)
+        self.assertEqual((status, joined.get("replayed")), (200, True), joined)
+        self.assertEqual(hub.q1("SELECT sha256 FROM server_keys WHERE server='worker-1'")["sha256"],
+                         sha("the new server's key"))
+
 
 class StandInVault:
     """The central vault's socket as central_call reaches it: one JSON line in, one line out."""
@@ -1149,6 +1436,30 @@ class Revoke(CloudHub):
         hub.cloud_sync_revocations(best_effort=False)
         self.assertEqual(self.revoked(), chain | {other["tbs_sha256"], renewed["tbs_sha256"]})
         self.assertEqual(self.cloud("GET", "/ui/state", self.owner, OWNER_KEY)[0], 200)
+
+    def test_a_revoke_of_a_renewal_ends_each_certificate_that_it_renewed_from_and_their_chain(self):
+        """Backlog 46 M1: a renewal keeps the certificate that renewed valid until its own end, and a revoke by
+        tbs_sha256 went forward along renewed_from alone: a revoke of a stolen phone's newest certificate left the one
+        that it renewed from live, which renewed again. The revoke ends each live certificate that the revoked one
+        renewed from, and each renewal of those, into revoked.txt; another device and the owner stay."""
+        paired = self.pair()
+        _, child = self.renew(paired)
+        _, sibling = self.renew(paired)
+        _, grandchild = self.renew(child)
+        other = self.pair(kind="windows")
+        status, said = self.revoke(tbs_sha256=grandchild["tbs_sha256"])
+        self.assertEqual((status, said.get("revoked_count")), (200, 4), said)
+        chain = {cert["tbs_sha256"] for cert in (paired, child, sibling, grandchild)}
+        self.assertEqual(self.revoked(), chain)
+        for cert in (paired, child, sibling, grandchild):
+            status, said = self.cloud("GET", "/ui/state", cert, paired["device_key"])
+            self.assertEqual((status, said.get("auth")), (403, "cloud_cert_revoked"), cert["cn"])
+        self.assertEqual(self.cloud("GET", "/ui/state", other, other["device_key"])[0], 200)
+        self.assertEqual(self.cloud("GET", "/ui/state", self.owner, OWNER_KEY)[0], 200)
+        _, renewed = self.renew(self.owner)       # the owner's renewal: its parent is the last other live owner's
+        status, said = self.revoke(tbs_sha256=renewed["tbs_sha256"])
+        self.assertEqual((status, said.get("code")), (409, "last_owner_cert"), said)
+        self.assertEqual(self.revoked(), chain)
 
     def test_the_last_live_owner_certificate_is_never_revoked(self):
         """C2b-S6: a revoke of the device `owner`, or of the owner's one certificate and its renewals, locked the cloud

@@ -428,7 +428,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         """True when this call comes from `who`'s own machine with what owner API 1.12 asks. An agent with a key sends
         it on every route, also while it is alone on its address, except broker: a vault route that the machine's
         broker calls, which keeps the address rule while the agent is alone. An agent without a key, alone on its
-        address, keeps the address rule. A credential that is sent but does not match is refused, never taken as
+        address, keeps the address rule. On a Founderizer Cloud hub's port neither keeps it: each agent call, the
+        broker's too, sends the agent's key (cloud_key_required). A credential that is sent but does not match is refused, never taken as
         absent. A name whose machine has no address at all is refused on a hub that checks addresses
         (address_checked), because then the hub cannot tell this caller from any other. Otherwise answers 403 and
         returns False.
@@ -469,6 +470,9 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.refuse(who, "key_mismatch", f"this is not {who}'s agent key") if keyed else \
                 self.refuse(who, "no_key", f"{who} has no registered agent key")
         if not shared and (broker or not keyed):
+            if cloud_mode() and not getattr(self, "cloud_socket", False):      # Cloud A1a: no address alone is an agent
+                return self.refuse(who, "cloud_key_required", f"this is a Founderizer Cloud hub: {who} must send its "
+                                   f"agent key, because no address alone names an agent here")
             ok = self.broker_allowed(who) if broker else True
             return ok and self.helper_generation_ok()
         return self.refuse(who, "key_required", f"{who} shares its machine with other agents: send its agent key"
