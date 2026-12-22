@@ -518,7 +518,7 @@ TOOLS = [
      "earlier page of them), and search=\"<words>\" looks over all of it. Read "
      "it before you repeat anything that leaves the building (rule 9). mine=true reads your own finished tasks "
      "instead, newest first: how each one ended, whether its requester accepted it and why not, and what followed "
-     "it -- so you can see when the same work keeps coming back: one follow-up is a fix, three in a row is a loop. "
+     "it -- so you can see when the same work keeps coming back. "
      "Narrow that list with outcome= and search=. A lead reads the same list for one of its own team with agent=.",
      S({"task_id": TASK_ID, "task": {"type": "string", "description": "A task that this one follows, or one of your "
                                                                       "own, for example T-3"},
@@ -1831,8 +1831,8 @@ TOOLS = [
      "({repo, commit}: a repository that you hold and a whole 40-character commit) the hub watches that commit's "
      "GitHub Actions runs and brings you back with their state when they all completed, when one failed or waits for a "
      "person, or when none appears; so wait for CI this way and not in a shell loop. Calling it "
-     "again for the same task moves the time instead of making a second reminder. For work that repeats, or a check "
-     "that must cost no turn at all, use save_trigger instead: that is a rule, this is one time.",
+     "again for the same task moves the time. For work that repeats, or a check "
+     "that must cost no turn at all, use save_trigger instead.",
      S({"note": {"type": "string", "description": "What you are coming back to, in your own words"},
         "minutes": {"type": "number", "description": "A count of minutes from now"},
         "at": {"type": "string", "description": "A time instead: an ISO date or date and time, for example "

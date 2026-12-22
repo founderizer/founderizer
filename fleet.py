@@ -1126,6 +1126,9 @@ CHAT_STOP_LOOKS = 20
 # Seconds that one cancel of an interrupt waits for the runner's word that the turn ended (Helper.interrupt): more than
 # claude_runner's two steps of CANCEL_WAIT, after which its program ended for good.
 INTERRUPT_WAIT = 30
+# Seconds that a line in the inbox of an idle runner keeps its window open (Helper.between_turns): a runner that works
+# takes its lines ten times a second.
+INBOX_STUCK = 60
 # The helper's loop between two polls (Helper.pause): no pause after a poll that the hub held with no event, and
 # LOOP_PAUSE otherwise. A poll that the hub held lasted at least POLL_HELD seconds; one that came back sooner with no
 # event keeps the whole pause, so no loop runs hot. While a per-window worker handles an event's work, the hub holds
@@ -15540,9 +15543,24 @@ class Helper:
         return turn_state(agent or self.agent, window) in (None, "running", "starting")
 
     def between_turns(self, window):
-        """True when the runner of a window says that its session is idle: no turn runs, none starts, and its program
-        took its last line (runner_io). A window whose runner says nothing is never between turns here."""
-        return turn_state(self.agent, window) == "idle"
+        """True when the runner of a window says that its session is idle and took every line that this helper gave it:
+        no turn runs, none starts, and none is about to (runner_io). A window whose runner says nothing is never
+        between turns here. The inbox is read before the state: a runner says "running" before a line's file goes
+        (runner_io.Inbox.take), so an empty inbox and then an idle state leave no line on its way. Until B-425 only
+        the state was read, and a restart could close the window while a line that waited there began its turn.
+
+        No line holds a window for ever: a runner that says idle and leaves the same oldest line for INBOX_STUCK
+        seconds does not take its lines, and its session counts as between turns again. Nothing is lost with it: the
+        line only tells of messages that stay unread in the hub, which the next session is told of."""
+        waiting = runner_io.waiting(runner_folder(self.agent, window))
+        held = self.__dict__.setdefault("inbox_held", {})      # {window: (its oldest line, since when)}
+        idle = turn_state(self.agent, window) == "idle"
+        if not idle or not waiting:
+            held.pop(window, None)
+            return idle
+        if held.get(window, ("",))[0] != waiting[0]:
+            held[window] = (waiting[0], time.monotonic())
+        return time.monotonic() - held[window][1] >= INBOX_STUCK
 
     def update_busy(self):
         """True while this helper's Fleet update waits (Lifecycle busy): a check or a login job that runs in it, the
