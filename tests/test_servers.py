@@ -1693,7 +1693,9 @@ if __name__ == "__main__":
 
 
 class FakeLife:
-    """The machine reading of the server service, with a sign-in that becomes true after `after` readings."""
+    """The machine reading of the server service, with a sign-in that becomes true after `after` readings. A report
+    of the service reads each runtime once (two readings), and so does the reading that a job gets first from a hub
+    that names no commit in its jobs answer: a test whose sign-in must still be open at its step counts both."""
     def __init__(self, signed_in=True, after=0):
         self.signed_in, self.after, self.reads = signed_in, after, 0
         self.system = "Ubuntu 24.04.1 LTS"     # ServerService.service gives a Mac's service macOS
@@ -2146,7 +2148,7 @@ class ServerService(Servers):
         the same one the Machines page starts; the prompt only says which agent and which sign-in to read, and the
         link, the code and the credential never come near this service."""
         self.join_linux()
-        svc = self.service(life=FakeLife(signed_in=False, after=4))
+        svc = self.service(life=FakeLife(signed_in=False, after=6))
         job = self.add_agent()[1]["job"]
         self.helper_reports()
         prompts = []
@@ -2184,7 +2186,7 @@ class ServerService(Servers):
         """The service step started that helper a moment earlier, so a hub that has not heard from it yet says 503
         and the service asks again. Every other refusal is the agent's or the runtime's and fails the step."""
         self.join_linux()
-        svc = self.service(life=FakeLife(signed_in=False, after=4))
+        svc = self.service(life=FakeLife(signed_in=False, after=6))
         self.add_agent()
         asked = []
         call = svc.hub.call
@@ -2203,7 +2205,7 @@ class ServerService(Servers):
 
     def test_a_hub_that_refuses_the_sign_in_fails_the_step_with_its_own_words(self):
         self.join_linux()
-        svc = self.service(life=FakeLife(signed_in=False, after=4))
+        svc = self.service(life=FakeLife(signed_in=False, after=6))
         self.add_agent()                        # its helper never reports: the hub keeps saying 503
         svc.loop(rounds=1)
         shown = self.servers()[1]["mini"]["job"]
@@ -2239,7 +2241,7 @@ class ServerService(Servers):
                 return 0 if inner.ended else None
             def terminate(inner):
                 inner.ended = True
-        svc = self.service(life=FakeLife(signed_in=False, after=3))
+        svc = self.service(life=FakeLife(signed_in=False, after=5))
         logins = []
         svc.popen = lambda argv, **kw: logins.append(Login(argv, **kw)) or logins[-1]
         seen = []
@@ -2896,11 +2898,12 @@ class ServerService(Servers):
         job = self.pinned_job(svc)
         svc.work(job)
         shown = self.servers()[1]["mini"]["job"]
+        # no sign-in ran, so the job ends at its service and not at a sign-in (T-13011: the hub reads that as one)
         self.assertEqual((shown["state"], shown["step"], shown["detail"]),
-                         ("done", "sign_in", "Scout runs on mini. Open it to finish its setup."))
+                         ("done", "service", "Scout runs on mini. Open it to finish its setup."))
         # the checkout comes before the runtime, because fleet.py of that checkout downloads it; no sign-in step
         self.assertEqual([step for _state, step, _detail in posted],
-                         ["user", "checkout", "runtime", "runtime", "service", "sign_in"])
+                         ["user", "checkout", "runtime", "runtime", "service", "service"])
         self.assertEqual([detail for _state, step, detail in posted if step == "runtime"],
                          ["Looking for OpenCode.", "Installing OpenCode."])
         folder, program = str(self.checkout_of()), self.mod.lifecycle.pinned_path("opencode", self.made["fleet-scout"])
@@ -2921,7 +2924,7 @@ class ServerService(Servers):
         hub.q("UPDATE server_jobs SET state='running' WHERE id=?", (job["id"],))
         svc.work({k: v for k, v in job.items() if k != "sign_in"})
         self.assertEqual(self.servers()[1]["mini"]["job"]["state"], "done")
-        self.assertEqual([step for _state, step, _detail in posted], ["user", "checkout", "runtime", "service", "sign_in"])
+        self.assertEqual([step for _state, step, _detail in posted], ["user", "checkout", "runtime", "service", "service"])
         self.assertEqual([argv[1:3] for argv, _cwd, _user in self.commands if argv[0] == sys.executable],
                          [["fleet.py", "key"], ["fleet.py", "service"], ["-c", self.mod.PINNED_ANSWERS]])
 
@@ -3131,8 +3134,8 @@ class ServerService(Servers):
         svc.work(self.pinned_job(svc, "claude"))
         shown = self.servers()[1]["mini"]["job"]
         self.assertEqual((shown["state"], shown["step"], shown["detail"]),
-                         ("done", "sign_in", "Scout runs on mini. Open it to finish its setup."))
-        self.assertEqual([step for _state, step, _detail in posted], ["user", "runtime", "checkout", "service", "sign_in"])
+                         ("done", "service", "Scout runs on mini. Open it to finish its setup."))
+        self.assertEqual([step for _state, step, _detail in posted], ["user", "runtime", "checkout", "service", "service"])
         self.assertIsNone(hub.q1("SELECT id FROM signin_jobs WHERE agent='scout'"))
 
 

@@ -1424,14 +1424,36 @@ class Service:
                 self.sleep(600)
                 continue
             jobs = answer.get("jobs") if status == 200 else None
+            if jobs:
+                self.take_head(answer)
             for job in jobs or []:
                 with self.beating():
                     self.work(job)
+                # this checkout's own team.json first: the reading names its agents (agents_here), and one taken
+                # before the move named the list from before the job
+                self.update()
                 self.report()
             if jobs == []:
                 self.vault_program()
                 self.update()
             self.sleep(POLL)
+
+    def take_head(self, answer):
+        """The hub's own commit for the jobs of this answer, before the first of them reaches checkout_step. The hub
+        commits team.json (a new agent, a new name) and then queues the job, so the commit of this service's last
+        reading, up to REPORT_EVERY old, can be from before it: the checkout then followed it, and the job stopped at
+        "The repository does not list <agent> yet", or, in a rename, after the files had moved and before the old
+        service ended. The jobs answer names the commit (lifecycle.CONFIG_HEAD, as the status answer does); a hub
+        that names none, or a value that is no commit, gets a reading first, whose answer names it as before."""
+        head = answer.get(lifecycle.CONFIG_HEAD)
+        if isinstance(head, str) and lifecycle.COMMIT.fullmatch(head):
+            self.config_head = head
+            return
+        try:
+            self.report(homes=False)
+        except Exception as e:      # noqa: BLE001 -- the job goes on with the commit it had, as before
+            print(f"The reading before this server's jobs could not be sent: {type(e).__name__}", file=sys.stderr,
+                  flush=True)
 
     @contextlib.contextmanager
     def beating(self):
@@ -1508,9 +1530,13 @@ class Service:
         self.service_step(job, agent, runtime, folder, user)
         if pinned:
             self.program_answers(label, runtime, exe, folder, user)
-        if job.get("sign_in") not in ("at_the_mac", "none") and lifecycle.runtime_fact(runtime, "sign_in"):
+        signs_in = job.get("sign_in") not in ("at_the_mac", "none") and bool(lifecycle.runtime_fact(runtime, "sign_in"))
+        if signs_in:
             self.sign_in_step(job, agent, runtime, exe, user)
-        self.post(job, "done", "sign_in", f"{shown_name(agent)} runs on {self.name}. Open it to finish its setup.")
+        # The hub reads an install that ended done at "sign_in" as a sign-in that finished (finished_sign_in): one
+        # whose sign-in did not run ends at its service, the last step that ran.
+        self.post(job, "done", "sign_in" if signs_in else "service",
+                  f"{shown_name(agent)} runs on {self.name}. Open it to finish its setup.")
 
     # ---- prepare the other runtime of an agent (owner feature runtime_switch)
     def prepare(self, job):
@@ -2056,8 +2082,9 @@ class Service:
 
     # ---- updates
     def update(self):
-        """With no job: the hub's revision, when it changes a Python file or team.json, by a fast-forward of this
-        checkout and a new start of this process. The revision is a commit of the fleet's configuration ref, so the
+        """With no job, and after each job: the hub's revision, when it changes a Python file or team.json, by a
+        fast-forward of this checkout and a new start of this process (a job not yet done stays open on the hub, and
+        the next round takes it). The revision is a commit of the fleet's configuration ref, so the
         checkout follows that ref first (lifecycle.follow_config_ref: it moves a checkout that still stands on the
         code branch, and leaves an origin from before the split as it was). A revision that does not fast-forward
         gets no second try. Before each move the release's own start check runs on this machine (lifecycle.take,
