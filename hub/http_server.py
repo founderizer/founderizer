@@ -3513,6 +3513,7 @@ def main():
     server = hub_server(host, port, listener)
     server.daemon_threads = True
     cloud_start()               # Track B · B2b: bind cloud Unix socket only AFTER TCP bind succeeds (never steal live socket)
+    review_socket_open()        # D4: the review poster's read-only verdict socket, when its user and folder are there
     print(f"Founderizer hub on http://{host}:{port}  board: http://{host}:{port}/board")
     print(f"It answers the Host values: {', '.join(sorted(allowed_hosts(server.server_address)))}.", flush=True)
     print(f"Agents: {', '.join(agents())}. Records: {db_path}.")
@@ -3556,6 +3557,7 @@ def main():
             server.serve_forever()
         except KeyboardInterrupt:
             cloud_stop()
+            review_socket_close()
             with LOCK:
                 error_reports_stopping()
             print("\nstopped")

@@ -2,7 +2,7 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds tasks: holds,
 # outcomes and usage limits.
 
-import datetime, fnmatch, json, lifecycle, os, re, time, wakeups
+import contextlib, datetime, fnmatch, json, lifecycle, os, pwd, re, socketserver, stat, threading, time, wakeups
 
 
 # ---------------------------------------------------------------- holds, outcomes and usage limits
@@ -3267,6 +3267,119 @@ def review_ok(pr, head, repo=REVIEW_REPO):
         return review_passes(pr, head, repo)[0] is True
     except Exception:
         return False
+
+
+# The poster's one road to the verdicts (plan T-12848, D4): the poster runs as its own OS user, REVIEW_USER, and never
+# opens the records. The hub's TCP API cannot tell an OS user, so the hub answers it on a Unix socket of its own in
+# REVIEW_SOCKET_DIR, a folder that setup makes (the hub's user owns it, REVIEW_USER's group reads it, nobody else may
+# write it). The socket opens only when that user and that folder are there, so a hub without them opens nothing and
+# says nothing. Each connection: the peer's uid first (SO_PEERCRED), before a byte of it is read: only REVIEW_USER's
+# uid, looked up at each connection, gets an answer, and every other caller (an agent's user, the hub's own, root)
+# gets {"refused"}. Then one line, {"pr": N, "head": "<40 hex>"} and nothing else, and one line back:
+# {"pr", "head", "pass"} with pass True only when review_passes says so for exactly that head, or {"error"} when the
+# records could not be read, which the poster reads as no answer. It reads in a moment of the records (state_moment,
+# through a query_only reader where the records have one) and writes nothing.
+REVIEW_USER = "founderizer-review"
+REVIEW_SOCKET_DIR = "/var/lib/founderizer-review-verdicts"
+REVIEW_SOCKET_NAME = "hub.sock"
+REVIEW_LINE_MAX = 256
+REVIEW_SOCKET = {"server": None, "thread": None}
+
+
+def review_user_uid():
+    """The uid of REVIEW_USER on this machine now, or None when it has none."""
+    try:
+        return pwd.getpwnam(REVIEW_USER).pw_uid
+    except (KeyError, OSError):
+        return None
+
+
+def review_verdict_answer(uid, line):
+    """The answer of the verdict socket to a caller of `uid` that sent `line` (bytes, without its newline)."""
+    want = review_user_uid()
+    if uid is None or want is None or uid != want:
+        return {"refused": f"only the review poster's user ({REVIEW_USER}) reads verdicts here"}
+    try:
+        asked = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {"refused": "send one line of JSON: {\"pr\": N, \"head\": \"<40 hex>\"}"}
+    if not isinstance(asked, dict) or set(asked) != {"pr", "head"}:
+        return {"refused": "send exactly the keys pr and head"}
+    pr, head = asked["pr"], asked["head"]
+    if type(pr) is not int or not 0 < pr < 10 ** 10 or not isinstance(head, str) or not REVIEW_HEAD.fullmatch(head):
+        return {"refused": "pr is a PR number and head a full commit id in lower case"}
+    try:
+        with state_moment(quiet=True):                   # a reader that does not start writes no log line either
+            passed = review_passes(pr, head)[0] is True
+    except Exception as e:
+        return {"error": f"the verdicts could not be read: {type(e).__name__}"}
+    return {"pr": pr, "head": head, "pass": passed}
+
+
+class ReviewVerdictHandler(socketserver.StreamRequestHandler):
+    timeout = 5
+
+    def handle(self):
+        answer = None
+        uid = cloud_hub.peer_uid(self.connection)
+        if uid is None or uid != review_user_uid():
+            answer = review_verdict_answer(uid, b"")        # refused before a byte of the caller's is read
+        else:
+            try:
+                line = self.rfile.readline(REVIEW_LINE_MAX + 1)
+            except OSError:
+                return
+            if len(line) > REVIEW_LINE_MAX or not line.endswith(b"\n"):
+                answer = {"refused": "send one line of at most 256 bytes"}
+            else:
+                answer = review_verdict_answer(uid, line[:-1])
+        with contextlib.suppress(OSError):
+            self.wfile.write((json.dumps(answer) + "\n").encode())
+
+
+def review_socket_open(folder=None):
+    """Open the verdict socket in `folder` (REVIEW_SOCKET_DIR) when REVIEW_USER and that folder are there, the folder
+    is the hub's user's and no group or other may write it. Returns the server, or None: then nothing is opened and
+    nothing is said, so a hub without the poster's setup starts as before. A fault of the bind is logged."""
+    folder = folder or REVIEW_SOCKET_DIR
+    if REVIEW_SOCKET["server"] is not None or review_user_uid() is None:
+        return REVIEW_SOCKET["server"]
+    try:
+        st = os.lstat(folder)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        return None
+    try:
+        server = cloud_hub.create_cloud_socket(os.path.join(folder, REVIEW_SOCKET_NAME), ReviewVerdictHandler,
+                                               mode=0o660)
+    except (OSError, ValueError) as e:
+        log("hub", f"the review poster's verdict socket did not open: {type(e).__name__}: {e}")
+        return None
+    try:
+        st = os.lstat(server.server_address)
+        server.review_file = (st.st_dev, st.st_ino)        # the file that this server bound, for review_socket_close
+    except OSError:
+        server.review_file = None
+    thread = threading.Thread(target=server.serve_forever, name="review-verdicts", daemon=True)
+    thread.start()
+    REVIEW_SOCKET.update(server=server, thread=thread)
+    return server
+
+
+def review_socket_close():
+    """Close the verdict socket, and remove its file: only the file that it bound itself, and while it still listens,
+    so that no other hub can have taken the path yet (create_cloud_socket takes no live socket's path). A file that is
+    not that one stays, and the next start removes it when it is stale."""
+    server, REVIEW_SOCKET["server"], REVIEW_SOCKET["thread"] = REVIEW_SOCKET["server"], None, None
+    if server is None:
+        return
+    server.shutdown()
+    with contextlib.suppress(OSError):
+        st = os.lstat(server.server_address)
+        if stat.S_ISSOCK(st.st_mode) and getattr(server, "review_file", None) == (st.st_dev, st.st_ino):
+            os.unlink(server.server_address)
+    server.server_close()
 
 
 def review_trial_update(pr, head, repo=REVIEW_REPO):

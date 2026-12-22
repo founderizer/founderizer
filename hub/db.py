@@ -1178,7 +1178,7 @@ def team_as(team):
 
 
 @contextlib.contextmanager
-def state_moment():
+def state_moment(quiet=False):
     """The records, the change token, the clock and the team as they were at one moment, for a read of the state.
     Yields (the change token, the time) of that moment.
 
@@ -1192,7 +1192,9 @@ def state_moment():
     Then this thread reads from that transaction, with no lock held (SNAP), and the writers go on: what
     they commit from then on is in the next read, and moves the token past the one of this read, so an app that waits
     with it reads again. Without a read connection, or when its read cannot start, the whole read holds LOCK, as every
-    read of the state did before 11 November 2026. Inside a moment of its own thread it is that moment."""
+    read of the state did before 11 November 2026. Inside a moment of its own thread it is that moment. `quiet`: a read
+    that must write nothing (the review poster's verdict socket) only prints why its own read could not start, and
+    leaves no line in the hub's log."""
     if SNAP.conn is not None:
         yield SNAP.moment
         return
@@ -1211,13 +1213,15 @@ def state_moment():
                 raise
     except sqlite3.Error as e:
         got = None
-        if READERS.get("told") != str(e):       # once for each new reason, not at each read
-            READERS["told"] = str(e)
+        told = "told_quiet" if quiet else "told"    # a quiet read does not use up the log line of the next read
+        if READERS.get(told) != str(e):         # once for each new reason, not at each read
+            READERS[told] = str(e)
             said = f"a read of the state could not start its own read of the records, so it held the hub's lock for " \
                    f"all of it: {e}"
             print("WARNING: " + said, flush=True)
-            with contextlib.suppress(sqlite3.Error):    # records that refuse a read can refuse this write too
-                log("hub", said)
+            if not quiet:
+                with contextlib.suppress(sqlite3.Error):    # records that refuse a read can refuse this write too
+                    log("hub", said)
     if got is None:
         with LOCK:
             (token, ext), at = change_state(), now()
