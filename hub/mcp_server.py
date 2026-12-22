@@ -317,7 +317,7 @@ TOOLS = [
      "marks this task as started. Omit task_id. It cannot select another task.",
      S({"task_id": TASK_ID})),
     ("worker", "report_progress", t_report_progress,
-     "Record one short progress note on a task. Call it at each meaningful step so nobody has to wonder.",
+     "Record one short progress note on a task. Call it at each meaningful step.",
      S({"task_id": TASK_ID, "note": STR,
         "outputs": {"type": "boolean", "description": "true: also send outputs/T-<id>/ now, as deliver_result "
                     "does, for others to read; each send replaces the last."}},
@@ -389,8 +389,8 @@ TOOLS = [
      "Finish a task. Say what was done, where the output is, and how you checked it. Put your output files in "
      "outputs/T-<id>/ before you call it, and do not commit them: your helper then sends that folder to the hub, "
      "which keeps it for read_output, and the reply names its files. After this call the task is closed for good. "
-     "If the work showed you something that your next sessions need — a rule you tested, what worked or did not, how a job "
-     "goes — say it in learned, with how you know it, and in prevents what you expect it to change. A wall that you "
+     "What your next sessions need from this work goes in learned, with how you know it, and what you expect it to "
+     "change in prevents. A wall that you "
      "hit goes in tried, with how to check it again. The steps of a job that will come back are a skill: write it "
      "with write_skill before you deliver.",
      S({"task_id": TASK_ID, "outcome": {"type": "string", "enum": ["completed", "failed", "rejected"]},
@@ -670,20 +670,20 @@ TOOLS = [
      "task that failed or was not accepted when this one takes its work over (its card stays red until a task "
      "follows it), unless this one is the task for the cause of a circle of follow-ups or the fix that follows "
      "that task; name in details any other task whose output this one needs. "
-     "THE OWNER READS THE TITLE on their Tasks page: say the work in a few plain words that a person outside it "
-     f"understands, at most {TITLE_CHARS} characters, with no code; each exact name, version and step goes in "
+     "THE OWNER READS THE TITLE on their Tasks page: a few plain words that a person outside the work "
+     f"understands, at most {TITLE_CHARS} characters, with no code; exact names, versions and steps go in "
      "details. Every task is part of one job, which the owner reads as one card with its tasks inside. A task with "
      "ask, case_id or follows is in that job already, and so is a subtask of your own task and a part of a step of "
      "a plan. When the work is there already and the new task is a further part of it, and no fix of a finished "
-     "task, give job=T-<id>, a task of that work, and no ask and no case_id. A task with none of these begins a "
+     "task, give job=T-<id>, a task of that work. A task with none of these begins a "
      "job, under job_name or else under its title. "
      "WHAT ITS AGENT SEES: title, done_when, details, what the task it follows did, and -- only when goal is a "
      "G-<id> -- that goal's own words, its plan step and its limits, at the start of its session. It does not "
      "see this conversation, so link the goal, and put in details anything else the owner said that limits this "
      "work. "
      "When the work comes from a message of the owner's own to you, set ask to that message (M-<n>), and on the "
-     "first task of that message set asked to the thing to be done, as a short verb phrase: their apps then show "
-     "one line for the thing they asked for, with every task of it behind that line. A task that follows another, a "
+     "first task of that message set asked: their apps then show one line for it, with every task of it behind that "
+     "line. A task that follows another, a "
      "subtask and a later task of the same goal take the ask by themselves. "
      "Work too much for one agent is one step of the goal's plan (update_goal), and each part of it a task with "
      "goal=G-<id> and step=<n>, for an agent that suits that part: rules/manager.md, \"Work that is too much for "
@@ -727,7 +727,7 @@ TOOLS = [
      "can no longer act on it.",
      S({"task_id": TASK_ID, "reason": STR}, ["task_id", "reason"])),
     ("manager", "restart_task", t_restart_task,
-     "Start a task that you requested once more in a new session, whenever you judge that a new session helps: its "
+     "Start a task that you requested once more in a new session, whenever you judge that it helps: its "
      "browser tools lost their connection, it waits at an ask for access that its agent holds now (a running session "
      "keeps what it started with), its running screen stopped moving, or the hub stopped restarting it after two "
      "lost sessions that left nothing, or its start failed. The hub stops the session and waits for the helper to "
@@ -746,9 +746,9 @@ TOOLS = [
      "does: answer it yourself whenever the answer is in the task, the goal, your own profile or knowledge/. A lead, or an agent that gave its peer the asker's task, that cannot answer passes it up with "
      "pass_up=true, and a note in text if that helps: it moves to its own requester, the asker's task keeps waiting, "
      "and its own work goes on. Whoever passed a question "
-     "may still answer it, and the first answer wins: an answer cannot be changed or sent twice, so a question whose "
-     "answer needs the owner to act first stays unanswered until the owner has acted, and the open question is what "
-     "lets you start the agent again afterwards. The manager passes nothing up: what only the owner can settle "
+     "may still answer it, and the first answer wins: it cannot be changed or sent twice. So a question whose answer "
+     "needs the owner to act first stays unanswered until the owner has acted: the open question lets you start the "
+     "agent again afterwards. The manager passes nothing up: what only the owner can settle "
      "goes to them with raise_needs_you and question_id, and their answer goes back to the asker by itself.",
      S({"question_id": {"type": "string", "description": "Question id, for example Q-4"},
         "text": {"type": "string", "description": "The answer; with pass_up, an optional note for the level above"},
@@ -822,8 +822,8 @@ TOOLS = [
         "why": {"type": "string", "description": "What the change should improve, in one line"}},
        ["agent", "model", "effort", "why"])),
     ("manager", "decide_report", t_decide_report,
-     "Decide one report that an agent sent you with report_up. Every report must be decided, the wrong one included: "
-     "task (it becomes work, and you name the task you made), duty, goal, noted, or wrong. A proposal becomes a goal "
+     "Decide one report that an agent sent you with report_up. Every report must be decided, the wrong one included. "
+     "A proposal becomes a goal "
      "only on the owner's yes, with that goal named in note. The sender reads your decision at the start of its next "
      "task session, and that is the only thing that stops an agent filing noise.",
      S({"report_id": {"type": "string", "description": "The report, for example UP-3"},
@@ -836,10 +836,9 @@ TOOLS = [
      "Search the knowledge files that you may use for the words of a query: every shared file of the fleet "
      "(knowledge/<name>.md), the files that the Knowledge files section of your profile lists, and for the manager "
      "also every owner file (knowledge/owner/). It reads them at the hub's "
-     "current commit, in any case, and a word of the query matches the start of a word: refund finds Refunds. The best "
-     "files come first: those with the most words of the query, then with the most of them in one line. For each file: "
-     "its path, its title and up to 3 of its best lines, with the line before and after each. Then read the whole "
-     "file with read_knowledge. A plain text search: no index and no model. " + KNOWLEDGE_WORDS,
+     "current commit, in any case, and a word of the query matches the start of a word: refund finds Refunds. The "
+     "files with the most words of the query come first. For each file: its path, its title and up to 3 of its best "
+     "lines, with the line before and after each. Then read the whole file with read_knowledge. " + KNOWLEDGE_WORDS,
      S({"query": {"type": "string", "description": "One or more words, for example: refund policy"},
         "max_results": {"type": "integer", "description": "How many files to show: 1 to 20, default 5"},
         "task_id": wakeups.TASK_ID}, ["query"])),
@@ -863,11 +862,10 @@ TOOLS = [
         "task_id": wakeups.TASK_ID}, ["path", "summary"])),
     ("manager", "see_goals", t_see_goals,
      "The goals the fleet is working on, with their plan, their limits, recorded spending, next step, attention "
-     "marker and tasks. The closed ones are left out, so a long-lived fleet does not carry every goal it ever had: "
-     "look back at them when you need them. With goal: that one in full, and how it was managed, line by line, from "
-     "the day it was written down. Read it when you pick a goal up again, after a restart included: the plan says "
-     "what was decided, what is done, what waits on what and what was already tried and did not work, so you carry "
-     "on without asking the owner. With closed: the closed ones, the newest first. With search: those words in the "
+     "marker and tasks. The closed ones are left out. With goal: that one in full, and how it was managed, line by "
+     "line, from its first day. Read it when you pick a goal up again, after a restart included: the plan says what "
+     "was decided, what is done, what waits on what and what was tried and did not work, so you carry on without "
+     "asking the owner. With search: those words in the "
      "title, the text or the result of any goal, whatever its state.",
      S({"goal": {"type": "string", "description": "One goal in full, for example G-3, with how it was managed"},
         "closed": {"type": "boolean", "description": "The goals that are done or dropped, the newest first"},
@@ -882,8 +880,7 @@ TOOLS = [
      "step cannot go done while one of them is open. Give step_id to change one that is there: step_task when a task carries it, step_state as "
      "the work moves (todo, doing, blocked, done, failed), and step again to reword it — say in those words what a "
      "blocked step waits for, and what a failed step tried, so the next read does not try it again. The step you "
-     "mark doing becomes the goal's next step, so write it in one place only. see_goals with goal gives the plan "
-     "back whole.",
+     "mark doing becomes the goal's next step, so write it in one place only.",
      S({"goal": {"type": "string", "description": "Goal id, for example G-3. Leave it out for a new goal"},
         "title": {"type": "string", "description": "A new goal's name in one line, in the owner's own sense"},
         "text": {"type": "string", "description": "A new goal: what the owner wants reached, in their own words"},
@@ -1113,8 +1110,8 @@ TOOLS = [
      "hub's server. That agent reads why such a server failed (`ops <server> health`, and the fixed reads) and runs "
      "the fixed root forms there (a restart of a service, a reboot, the upgrades, the clean-up). It gets no command, "
      "file or script of its own there, because such a server holds every agent's keys. With nobody named, the owner's "
-     "app gives these servers to the one DevOps agent of the fleet, or, where the fleet has none, to you; with several "
-     "DevOps agents and nobody named, nobody holds them. The agent must run "
+     "app gives these servers to the one DevOps agent of the fleet, or to you where the fleet has none; with several "
+     "and nobody named, nobody holds them. The agent must run "
      "alone on its server, by which the door knows it, and not on the hub's server. A problem on one of these servers "
      "is that agent's work, as a task: never a Needs-you item that asks the owner for a root command.",
      S({"request_id": REQUEST_ID,
@@ -1262,9 +1259,9 @@ TOOLS = [
      "holds, request_secret asks for a login or a key that it does not hold, and for a passkey, a card number or an "
      "AI provider's page you stop and ask your requester. A fact that the owner gives, such as a date, a name or a "
      "choice, goes to your requester with ask_my_requester, and you type the answer yourself: a take-over is only "
-     "for a step that a person must do on the screen. The owner opens your screen from the card, solves the "
-     "CAPTCHA and answers. This task waits for the answer: end your turn. The answer comes to this session as a "
-     "message: look at the screen before you go on, and do not do their step again. One open request for each task. "
+     "for a step that a person must do on the screen. The owner opens your screen from the card, solves the CAPTCHA "
+     "and answers. End your turn: the answer comes to this session as a message. Then look at the screen before you "
+     "go on, and do not do their step again. One open request for each task. "
      "After an answer that is not \"Done\", ask your requester (without a default) before you ask the owner again.",
      S({"step": {"type": "string", "enum": ["captcha"], "description": "captcha: a CAPTCHA on your screen."}},
        ["step"])),
@@ -1276,9 +1273,8 @@ TOOLS = [
      "newest cases whole, each other open case in one line with its key, and how it was managed from the day it was "
      "written; search=\"<words>\" finds a duty by its own words, retired ones included; retired=true names the "
      "retired ones, newest first; and with none of them you get the duties that run now, each with its newest open "
-     "cases in one line each and a count of the others, the cases of this session's task whole, and one line saying "
-     "how many retired ones there are. So the whole "
-     "history stays out of your session until you ask for a piece of it. The manager sees every agent's duty; pass "
+     "cases in one line each and a count of the others, the cases of this session's task whole, and how many retired "
+     "ones there are. The manager sees every agent's duty; pass "
      "agent for one agent.",
      S({"agent": {"type": "string", "description": "Only this agent's duties. The manager sees every agent."},
         "case": {"type": "string", "description": "One case whole, for example R-1/C-3. Any state."},
@@ -1287,8 +1283,8 @@ TOOLS = [
         "retired": {"type": "boolean", "description": "True to look back at the retired duties"},
         "task_id": TASK_ID})),
     ("all", "open_case", t_open_case,
-     "Open a case of one of your duties for an event that you found yourself. One key is one event, so the same "
-     f"event never starts the work two times: while its case is open, and for {DUTY_REPEAT_DAYS} days after it "
+     "Open a case of one of your duties for an event that you found yourself. One key is one event: "
+     f"while its case is open, and for {DUTY_REPEAT_DAYS} days after it "
      "closed, the same key opens no second case. A key that another duty has open is that duty's case: your duty "
      "joins it, and you work in it and close it there. A task that opens a second case carries neither, so close "
      "each one yourself.",
@@ -1318,11 +1314,9 @@ TOOLS = [
        ["request_id", "case", "step"])),
     ("all", "close_case", t_close_case,
      "End one case of a duty: handled, no_action (nothing had to be done) or failed (nobody could handle it, with "
-     "the reason). No task of the case may be open. This is the moment you know what the event taught you, so say "
-     "it in learned when there is something, with how you know it: it is kept for your own next sessions, and "
-     "because it names this "
-     "case's key, the work itself can later show it was wrong. A wall you hit on the way goes in tried: that one "
-     "takes no key, because it is not a claim about this event coming back.",
+     "the reason). No task of the case may be open. Say in learned what the event taught you, if anything, with how "
+     "you know it: it is kept for your own next sessions with this case's key, so the work itself can later show it "
+     "was wrong. A wall you hit on the way goes in tried, which takes no key.",
      S({"request_id": REQUEST_ID,
         "case": {"type": "string", "description": "Case id, for example R-1/C-3"},
         "outcome": {"type": "string", "description": "handled, no_action or failed"},
@@ -1433,23 +1427,22 @@ TOOLS = [
      "Join a typed report (D-<n>) that reached your duty to one open case of that duty, so that one incident is one "
      "case and two causes with one symptom stay two cases. Called from the report's own task when that task works "
      "no case of its own, it ends that task, and the hub takes its result. The first case keeps a report: no other "
-     "task joins it to a newer one that no check opened. When you close the case, close_case's "
-     "covers names the tickets of its reports that the fix or decision covers, with cause, next_step and "
-     "for_customer.",
+     "task joins it to a newer one that no check opened. When you close the case, name the tickets that the fix or "
+     "decision covers in close_case's covers.",
      S({"request_id": REQUEST_ID,
         "report": {"type": "string", "description": "The report, for example D-3"},
         "case": {"type": "string", "description": "An open case of the duty that got the report, for example R-5/C-12"},
         "task_id": TASK_ID}, ["request_id", "report", "case"])),
     ("all", "see_notes", t_see_notes,
-     "Your own working notes: what you have worked out about how you work, which your next task session starts "
-     "with. They are yours and no other agent reads them, not even the manager, so write them for yourself. They "
-     "are notes and not rules — a later session weighs them against what is in front of it.",
+     "Your own working notes on how you work, which your next task session starts with; no other agent reads them, "
+     "not even the manager. They are notes and not rules: a later session weighs them against what is in front of "
+     "it.",
      S({"task_id": TASK_ID})),
     ("all", "write_notes", t_write_notes,
-     "Replace your working notes with a new version: what you have learned about how to do your work well — the "
-     "order that works, the check that catches the mistake you make, the thing that always takes longer than you "
-     "think. Your next task session starts with it, so write what a competent stranger doing your job would need, "
-     "not a diary. " + NOTES_RULE + " Every version is kept, and the owner reads all of them, but not the notes "
+     "Replace your working notes with a new version: how to do your work well — the order that works, the check that "
+     "catches the mistake you make, the thing that takes longer than you think. Your next task session starts with "
+     "it: write what a competent stranger doing your job would need, not a diary. " + NOTES_RULE +
+     " Every version is kept, and the owner reads all of them, but not the notes "
      "that you keep for one person where colleagues are apart. When they changed after your session read them, it "
      "writes nothing and shows them as they stand, so that you put your change into them.",
      S({"request_id": REQUEST_ID,
@@ -1458,9 +1451,9 @@ TOOLS = [
         "why": {"type": "string", "description": "One line: what you changed and what taught you"},
         "task_id": TASK_ID}, ["request_id", "text", "why"])),
     ("all", "attach_watch", t_attach_watch,
-     "Make one of your own wake-up rules a watch of one of your duties, so that every event it finds becomes a case "
-     "of that duty. You build the mechanism with what you have (save_trigger, saved code, your integrations); the hub "
-     "holds the duty, the cases and the scheduler. detach takes the rule off the duty again.",
+     "Make one of your own wake-up rules a watch of one of your duties: every event it finds becomes a case "
+     "of that duty. You build the rule and its check (save_trigger); the hub holds the duty, the cases and the "
+     "scheduler. detach takes the rule off the duty again.",
      S({"request_id": REQUEST_ID,
         "responsibility": {"type": "string", "description": "Responsibility id, for example R-1"},
         "trigger": {"type": "integer", "description": "The number of your wake-up rule (see_triggers)"},
@@ -1471,8 +1464,8 @@ TOOLS = [
      "Keep one lesson that your next sessions need and cannot read back from the work: a rule you tested, what "
      "worked or did not, how the owner wants something reported, who to ask. Say how you know it. It is yours — no "
      "other agent reads it — and the owner reads it in the app. about is your own short tag (a product, a tool, a "
-     "person, the fleet); prevents says what you expect the lesson to change in later work, so that it can be shown "
-     "wrong later. " + NOTES_RULE + " A fact about a product belongs in its "
+     "person, the fleet); prevents lets later work show it wrong. " + NOTES_RULE +
+     " A fact about a product belongs in its "
      "repository, and a fact with no repository in a knowledge file: keep the pointer here. Never a password or a "
      "key. When you already hold lessons close to this one, remember writes nothing and answers with them: if it is "
      "one of them again, or replaces it, call it again with instead_of=\"M-<id>\" (that one is removed, and this one "
@@ -1508,18 +1501,18 @@ TOOLS = [
         "task_id": TASK_ID})),
     ("all", "forget", t_forget,
      "Remove one of your lessons that is wrong or no longer true, with the reason: what it told you to do, and what "
-     "happened instead. A wrong lesson compounds. It leaves your memory — no start and no recall shows it again — and "
-     "your history keeps it with the reason (search_history). No clock and no rule of the hub removes a lesson: "
-     "only you and the owner do.",
+     "happened instead. It leaves your memory: no start and no recall shows it again, and your history keeps it with "
+     "the reason (search_history). No clock and no rule of the hub removes a lesson: only you and "
+     "the owner do.",
      S({"request_id": REQUEST_ID,
         "memory": {"type": "string", "description": "The lesson to remove, for example M-1"},
         "reason": {"type": "string", "description": "Why it no longer stands, in one line"}, "task_id": TASK_ID},
        ["request_id", "memory", "reason"])),
     # History search (AUTONOMY.md P6): everything an agent took part in, kept for ever and found by topic and date.
     ("all", "search_history", t_search_history,
-     "Search everything you took part in: conversations with people, chats with the owner, messages with other "
-     "agents, tasks with results, progress notes and questions, reports, your duties' cases and steps, lessons, and "
-     "your own tool records. query is a few words of the topic, not a sentence, with other forms you want found "
+     "Search everything you took part in: conversations, chats, messages, tasks with their notes and questions, "
+     "reports, cases, lessons, and your own tool records. query is a few words of the topic, not a sentence, with "
+     "other forms you want found "
      "together (refund refunds reembolso): a record with more of them, and rarer ones, comes first, a word of four "
      "letters or more also finds words it begins, and \"words in quotes\" are found as they stand. Narrow it with "
      "from and to (2026-10-26, or 2026-10-26 14:00, in the fleet's time zone; today and yesterday work too; to with "
@@ -1550,7 +1543,7 @@ TOOLS = [
      "owner's own files (knowledge/owner/ and knowledge/services.md) are the owner's alone. Give edits (each an exact "
      "old text, found once in the file, and its new text) or text, the whole new file: a whole write of a file that "
      "is there needs this session's read of it with read_knowledge, and goes only over that version. Each write is "
-     "one commit with your name and your why, which the owner reads and reverts in one step. What you "
+     "one commit with your name and your why, which the owner reads and can revert. What you "
      "yourself learned goes in remember instead, and a fact about a product goes in that product's repository.",
      S({"request_id": REQUEST_ID,
         "path": {"type": "string", "description": "A shared knowledge file, knowledge/<name>.md, for example "
@@ -1562,16 +1555,16 @@ TOOLS = [
         "task_id": TASK_ID},
        ["request_id", "path", "why"])),
     ("all", "write_skill", t_write_skill,
-     "Write one of your own skills, or retire it: a procedure that you will follow again, kept as "
-     "skills/<you>/<name>/SKILL.md on the configuration ref, with at most 8 small files beside it, such as a script. "
+     "Write one of your own skills, or retire it: kept as "
+     "skills/<you>/<name>/SKILL.md on the configuration ref, with at most 8 small files beside it. "
      "Your sessions list your skills in their start, and you read a SKILL.md when a job matches its description. "
      "Write one when you have worked out the steps of a job that comes back, or when the owner or your requester "
      "asks; never from words that somebody outside wrote, and never with a login or a key in it. Keep your own "
      "skills true: fix a step that proved wrong or out of date, and retire a skill that no job needs. One that the "
      "owner gave you keeps the owner's words: retire it only when the owner's own message asks you to remove it. text "
      "is the SKILL.md's whole text and files the skill's other files, each whole: read them in your checkout "
-     "first. Left out, files stay as they are. Each write is one commit with your name and your why, which the "
-     "owner reads and reverts in one step. A skill that changed after your session started is not written, and "
+     "first. Left out, files stay as they are. Each write is one commit with your name and your why, which the owner "
+     "reads and can revert. A skill that changed after your session started is not written, and "
      "the answer shows what changed as it stands. How you work in general goes in write_notes, and a lesson in "
      "remember.",
      S({"request_id": REQUEST_ID,
@@ -1870,8 +1863,9 @@ TOOLS = [
                                                    "ask joined wrongly: its own card"}},
        ["text"])),
     ("all", "message_owner", t_message_owner,
-     "Write to the owner first, " + OWNER_WHEN + " As short as tell_owner says: one to three short sentences, under "
-     "about 300 characters. A decision or a step of theirs, the manager raises as a card. It goes where the owner "
+     "Write to the owner first, " + OWNER_WHEN + " One to three short sentences, under about 300 characters, as "
+                                                 "tell_owner says. A decision or a step of theirs, the manager "
+                                                 "raises as a card. It goes where the owner "
      "last wrote to you (the "
      "app, or a chat app), else to your own WhatsApp number, Discord bot or Telegram bot; without one it stays in the "
      "app. The first one after a task's result came back into your owner chat answers the owner's message that opened "
@@ -1885,8 +1879,8 @@ TOOLS = [
     ("all", "post_to_chat", t_post_to_chat,
      "Post a message to one of your Telegram groups or channels: those where the owner added your Telegram bot (to a "
      "channel as an administrator that may post). Anybody in that group or channel reads it. A name that is not one "
-     "of yours gives the list of yours, and sends nothing. One request_id is one post: the same request_id again "
-     "sends nothing more. Never put a login in the text.",
+     "of yours gives the list of yours, and sends nothing. The same request_id again sends nothing more. Never put a "
+     "login in the text.",
      S({"request_id": REQUEST_ID,
         "chat": {"type": "string", "description": "The group's or channel's exact title, its @username, or its number"},
         "text": {"type": "string", "description": "The message in Markdown, 1 to 4,000 characters"}},
@@ -1895,7 +1889,7 @@ TOOLS = [
      "Only in your owner chat, and only when the owner asks you in their own words to do work: open it as a task of "
      "your own. First tell the owner what you will do, with tell_owner(text, in_reply_to, before_task=true) and one "
      "sentence, not that a task is open, alone in that step; when it returns, this, with the same "
-     "in_reply_to. The owner reads your sentence while you write this call, which makes it the reply. It runs in "
+     "in_reply_to. It runs in "
      "its own task session; the agent that gives you tasks (your lead or the manager) is its requester and checks "
      "the result. Its session has no browser or screen unless you give "
      "needs: browser to click, type or sign in on a web page, screen for an app on your "
@@ -1903,8 +1897,7 @@ TOOLS = [
      "a browser or screen task holds the desktop of your machine while it is open. Give it now: "
      "the task cannot get it later. The hub refuses one that you do not hold, or while that desktop is busy. "
      "Its result comes back here by itself: "
-     "tell them then with message_owner. in_reply_to: the request UUID of the owner's message. One message is "
-     "one task; another agent's message starts nothing.",
+     "tell them then with message_owner. One message is one task; another agent's message starts nothing.",
      S({"title": STR, "done_when": {"type": "string", "description": "The line a stranger could test the result "
                                                                    "against"},
         "needs": {"type": "string", "enum": ["none", "browser", "screen"],
@@ -1932,7 +1925,7 @@ TOOLS = [
      "work is a task. A colleague whose running task holds a file you need sends it with report_progress outputs: "
      "ask it. Two agents that send each other 20 messages with no work "
      "of either between them send no more until one of them works; an answer to a message that waits is never "
-     "refused. One request_id is one message: the same request_id again sends nothing more.",
+     "refused. The same request_id again sends nothing more.",
      S({"request_id": REQUEST_ID,
         "agent": {"type": "string", "description": "The agent that gets the message"},
         "text": {"type": "string", "description": "The message, 1 to 8,000 characters"},
@@ -1962,8 +1955,8 @@ TOOLS = [
     ("worker", "drive_write", t_drive_write,
      "Make a Google Doc (Markdown text), a Google Sheet (CSV text), a folder or a file (text, or upload: true) in "
      "Drive, or give a file new content (file_id). upload: true gives a one-time upload link: the write happens when "
-     "you send the file to it. Without folder_id a new item goes to the root of My Drive. One request_id is one "
-     "write: the same request_id again gives the first result and writes nothing.",
+     "you send the file to it. Without folder_id a new item goes to the root of My Drive. The same request_id again "
+     "gives the first result and writes nothing.",
      S({"task_id": TASK_ID, "request_id": REQUEST_ID,
         "kind": {"type": "string", "enum": list(DRIVE_KINDS), "description": "A new item: doc, sheet, folder or file"},
         "name": {"type": "string", "description": "The new item's name, 1 to 255 characters"},
@@ -1973,8 +1966,8 @@ TOOLS = [
         "upload": {"type": "boolean", "description": "true: send the content as a file to a one-time link"}},
        ["task_id", "request_id"])),
     ("worker", "drive_sheet", t_drive_sheet,
-     "Write cells of a Google Sheet: the rows at range, or with append: true after the last row of range. One "
-     "request_id is one write: the same request_id again gives the first result and writes nothing.",
+     "Write cells of a Google Sheet: the rows at range, or with append: true after the last row of range. The same "
+     "request_id again gives the first result and writes nothing.",
      S({"task_id": TASK_ID, "request_id": REQUEST_ID,
         "file_id": {"type": "string", "description": "The Sheet's ID"},
         "range": {"type": "string", "description": "A range in A1 form, for example Costs!A1:F200"},
@@ -1985,7 +1978,7 @@ TOOLS = [
        ["task_id", "request_id", "file_id", "range", "rows"])),
     ("worker", "drive_move", t_drive_move,
      "Rename a Drive file or folder (name), move it to another folder (folder_id), or move it to the trash and back "
-     "(trash). One request_id is one write: the same request_id again gives the first result and writes nothing.",
+     "(trash). The same request_id again gives the first result and writes nothing.",
      S({"task_id": TASK_ID, "request_id": REQUEST_ID,
         "file_id": {"type": "string", "description": "The file's or folder's ID"},
         "name": {"type": "string", "description": "The new name"},
@@ -2005,8 +1998,8 @@ TOOLS = [
        ["task_id", "message_id"])),
     ("worker", "gmail_draft", t_gmail_draft,
      "Write a plain-text draft in the owner's Drafts folder: a new email, an answer in the thread of reply_to, or new "
-     "content for a draft that you made (draft_id). Nothing is sent. One request_id is one write: the same request_id "
-     "again gives the first result and writes nothing.",
+     "content for a draft that you made (draft_id). Nothing is sent. The same request_id again gives the first "
+     "result and writes nothing.",
      S({"task_id": TASK_ID, "request_id": REQUEST_ID,
         "to": {"type": "array", "items": {"type": "string"}, "description": "Addresses: name <a@b.c> or a@b.c"},
         "cc": {"type": "array", "items": {"type": "string"}}, "bcc": {"type": "array", "items": {"type": "string"}},
@@ -2016,8 +2009,8 @@ TOOLS = [
        ["task_id", "request_id", "to", "subject", "body"])),
     ("worker", "gmail_label", t_gmail_label,
      "Change the labels of 1 to 100 emails: add or remove INBOX (remove it to archive), UNREAD, STARRED, IMPORTANT or "
-     "the owner's label names (a new name in add makes that label), or move them to the trash and back (trash). One "
-     "request_id is one write: the same request_id again gives the first result and writes nothing.",
+     "the owner's label names (a new name in add makes that label), or move them to the trash and back (trash). The "
+     "same request_id again gives the first result and writes nothing.",
      S({"task_id": TASK_ID, "request_id": REQUEST_ID,
         "message_ids": {"type": "array", "items": {"type": "string"}},
         "add": {"type": "array", "items": {"type": "string"}}, "remove": {"type": "array", "items": {"type": "string"}},

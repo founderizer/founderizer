@@ -24,6 +24,7 @@ import uuid
 
 import cloud_hub
 import hub
+import hubsetup
 import test_ui_api
 
 CLOUD_HOST = "fleet-1.cloud.example.com"
@@ -211,6 +212,73 @@ class CloudCATests(unittest.TestCase):
             cloud_hub.issue_device_cert(ca_dir, good_csr, cn="Bad CN With Spaces")
         with self.assertRaises(ValueError):
             cloud_hub.issue_device_cert(ca_dir, good_csr, cn="mac-owner-1", days=400)
+
+    def worker_ca(self):
+        """The worker CA's folder, as root's first boot makes it on a hub (hubsetup.cloud_worker_ca)."""
+        folder = self.tmp / "worker-ca"
+        self.assertEqual(hubsetup.cloud_ca(str(folder), stem="worker-ca", cn=hubsetup.CLOUD_WORKER_CA_NAME), "made")
+        return folder
+
+    def test_a_worker_and_a_device_certificate_are_each_of_their_own_ca_alone(self):
+        """Bug: one CA signs both, or the two have one key: a server's certificate is then an owner device's at the
+        gate, and an owner device's is a server's."""
+        owner_ca, worker_ca = self.tmp / "ca", self.worker_ca()
+        _, csr = _make_p256_csr(self.tmp, "same-key")
+        device = cloud_hub.issue_device_cert(owner_ca, csr, cn="mac-owner-1")
+        worker = cloud_hub.issue_worker_cert(worker_ca, csr, "worker-1")
+        self.assertNotEqual(device["ca_pem"], worker["ca_pem"])
+        self.assertEqual(worker["ca_pem"], (worker_ca / "worker-ca.crt").read_text(encoding="ascii"))
+        for name, issued, own, other in (("device", device, owner_ca / "hub-ca.crt", worker_ca / "worker-ca.crt"),
+                                         ("worker", worker, worker_ca / "worker-ca.crt", owner_ca / "hub-ca.crt")):
+            with self.subTest(name=name):
+                crt = self.tmp / f"{name}.crt"
+                crt.write_text(issued["cert_pem"], encoding="ascii")
+                _openssl("verify", "-purpose", "sslclient", "-CAfile", str(own), str(crt), cwd=self.tmp)
+                with self.assertRaises(RuntimeError):
+                    _openssl("verify", "-purpose", "sslclient", "-CAfile", str(other), str(crt), cwd=self.tmp)
+        self.assertEqual(sorted(p.name for p in worker_ca.iterdir()), [".ca-init.lock", "worker-ca.crt", "worker-ca.key"])
+
+    def test_a_worker_certificate_takes_its_name_from_the_caller_and_lives_90_days_at_most(self):
+        """Bug: a server's CSR chooses its own name, CA:TRUE or serverAuth, or a certificate outlives 90 days."""
+        worker_ca = self.worker_ca()
+        _, csr = _make_p256_csr(self.tmp, "greedy", subj="/CN=worker-2",
+                                extra_ext="basicConstraints = critical,CA:TRUE\nextendedKeyUsage = serverAuth\n")
+        issued = cloud_hub.issue_worker_cert(worker_ca, csr, "worker-1")
+        self.assertEqual((issued["cn"], issued["tbs_sha256"]),
+                         ("worker-1", _openssl_tbs_sha256_pem(issued["cert_pem"], self.tmp)))
+        crt = self.tmp / "issued.crt"
+        crt.write_text(issued["cert_pem"], encoding="ascii")
+        subject = _openssl("x509", "-in", str(crt), "-noout", "-subject", cwd=self.tmp).decode()
+        self.assertEqual(subject.replace(" ", "").strip(), "subject=CN=worker-1")
+        text = _openssl("x509", "-in", str(crt), "-noout", "-text", cwd=self.tmp).decode()
+        for part in ("CA:FALSE", "TLS Web Client Authentication"):
+            self.assertIn(part, text)
+        for part in ("CA:TRUE", "TLS Web Server Authentication", "worker-2"):
+            self.assertNotIn(part, text)
+        not_before, not_after = hubsetup.cert_validity(cloud_hub.ssl.PEM_cert_to_DER_cert(issued["cert_pem"]))
+        self.assertEqual((not_after - not_before, issued["not_after"]), (90 * 86400, float(not_after)))
+        for days in (0, 91, 365, True, "90", 1.0):
+            with self.subTest(days=days), self.assertRaises(ValueError):
+                cloud_hub.issue_worker_cert(worker_ca, csr, "worker-1", days=days)
+        for name in ("hub", "owner", "door", "Worker-1", "worker_1", "w", "1-worker", "worker-1\n", "a/CN=b", "", None,
+                     "w" * 32):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                cloud_hub.issue_worker_cert(worker_ca, csr, name)
+        with self.assertRaises(ValueError):
+            cloud_hub.issue_worker_cert(worker_ca, _tamper_csr_signature(csr), "worker-1")
+
+    def test_a_worker_certificate_needs_the_worker_ca_that_root_made(self):
+        """Bug: the hub makes a worker CA of its own, which the gate never gets; or it signs a server's certificate
+        with the owner devices' CA when it is given that folder."""
+        _, csr = _make_p256_csr(self.tmp, "early")
+        owner_ca, missing, half = self.tmp / "ca", self.tmp / "missing", self.worker_ca()
+        cloud_hub.init_ca(owner_ca)
+        (half / "worker-ca.crt").unlink()
+        for folder in (owner_ca, missing, half):
+            before = sorted(p.name for p in folder.iterdir()) if folder.exists() else None
+            with self.subTest(folder=folder.name), self.assertRaisesRegex(ValueError, "not complete"):
+                cloud_hub.issue_worker_cert(folder, csr, "worker-1")
+            self.assertEqual(sorted(p.name for p in folder.iterdir()) if folder.exists() else None, before)
 
     def test_atomic_revocation_writer_keeps_24h_skew_grace_and_socket_refuses_unsafe_modes(self):
         rev_path = self.tmp / "revoked.txt"

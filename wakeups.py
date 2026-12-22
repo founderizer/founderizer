@@ -1006,7 +1006,7 @@ INPUT_WORDS = (" With code, \"inputs\": [\"reports\"] adds args.reports.rows: ty
 
 TOOL_SPECS = (
     ("see_triggers",
-     "See the wake-up rules (triggers) that you may see: those that wake you, those that you set, and all of them "
+     "See your wake-up rules (triggers): those that wake you, those that you set, and all of them "
      "when you are the manager. With trigger_id: one rule with its newest "
      "runs, its change history and its saved check code.",
      obj({"trigger_id": TRIGGER_ID, "task_id": TASK_ID})),

@@ -54,7 +54,7 @@ MEMORY_CLOSE_KEY = "memory_close:"  # kv, per agent: pairs of its lessons that t
 # is always this sentence, so the agent writes one field and not two.
 MEMORY_TRIED = "What did not work: "
 DEAD_END_PREVENTS = "paying for this dead end a second time"
-TRIED_FIELD = ("What you tried that did NOT work, if anything: the wall, why, and how to check cheaply whether it "
+TRIED_FIELD = ("What you tried that did NOT work: the wall, why, and how to check cheaply whether it "
                "still stands — one call or one command, and what the wrong answer looks like. It is kept as a lesson "
                "of yours. Leave it out when nothing was a dead end.")
 # The tag of what learned and tried keep (memory_work_tag when it is left out). A topic finds the lesson again where a

@@ -5053,6 +5053,11 @@ CLOUD_BETA = CLOUD_ETC + "/reclaim-beta"
 CLOUD_GATE_FAILED = CLOUD_ETC + "/gate-failed.sha256"   # the gate program and unit that did not stay up, root's 644
 CLOUD_STATE = "/var/lib/founderizer-cloud"              # <hub user>:founderizer-gate 750: the hub writes revoked.txt
 CLOUD_CA = CLOUD_STATE + "/ca"                          # cloud_hub's CA folder: the hub's user alone, 700
+# The second CA (B-48): it signs the certificates of the fleet's servers alone (cloud_hub.issue_worker_cert), and
+# CLOUD_CA those of the owner's devices and the gate. Each has its own folder, file names, key and CN, so no step that
+# is given the wrong folder signs with the other CA. The gate does not read its certificate yet.
+CLOUD_WORKER_CA = CLOUD_STATE + "/worker-ca"            # worker-ca.key and worker-ca.crt: the hub's user alone, 700
+CLOUD_GATE_WORKER_CA = CLOUD_ETC + "/worker-ca.crt"     # its public certificate for the gate, root's 644
 CLOUD_REVOKED = CLOUD_STATE + "/revoked.txt"            # the revoked certificates' digests, ending with `# end`
 CLOUD_REVOKED_LOCK = CLOUD_STATE + "/revoked.lock"      # each writer of revoked.txt holds its flock: <hub user> 660
 # Signed recovery statements that the hub hands on (one JSON file each, {statement, signatures}): the hub's user writes
@@ -5091,6 +5096,7 @@ CLOUD_HUB_PORT = 8765               # the hub's own port, on the private network
 CLOUD_SOCKET_MODE = 0o660           # the hub's socket: its user and the gate's group; an integer, as hub.py takes it
 CLOUD_CA_NAME = "founderizer-hub-ca"    # cloud_hub.init_ca's CN and life
 CLOUD_CA_DAYS = 3650
+CLOUD_WORKER_CA_NAME = "founderizer-worker-ca"      # never the Hub CA's CN: OpenSSL finds an issuer by its name
 CLOUD_OWNER_CN = "owner-1"          # the first owner device's certificate
 CLOUD_OWNER_DAYS = 90               # cloud_hub.issue_device_cert's own default life
 CLOUD_SERVER_DAYS = 365
@@ -5894,7 +5900,7 @@ def cloud_root_kit(kit, root_kit=ROOT_KIT, *, git=None, own=None, alone=None):
     return "made"
 
 
-def cloud_ca(ca_dir, owner=None, openssl=None):
+def cloud_ca(ca_dir, owner=None, openssl=None, *, stem="hub-ca", cn=CLOUD_CA_NAME):
     """The fleet's Hub CA in ca_dir, made once as cloud_hub.init_ca makes it: a P-256 key, CN founderizer-hub-ca,
     CA:TRUE with pathlen:0 and keyCertSign and cRLSign, 3650 days; hub-ca.key 600 and hub-ca.crt 644 in a folder of
     700, under init_ca's own lock. Then all of it is the hub's user's (owner: (uid, gid)), whose hub issues each
@@ -5904,17 +5910,20 @@ def cloud_ca(ca_dir, owner=None, openssl=None):
     The folder is the hub's user's, in a folder of that user, so each step in it goes through the folder's own
     descriptor (N6): the lock is opened, the files are found, made and renamed, and each owner and the folder's mode
     are set on the file's or the folder's own descriptor, never by a path that this user could move between two
-    steps; a CA file that is no plain file of one name stops the step."""
-    key, crt = "hub-ca.key", "hub-ca.crt"
+    steps; a CA file that is no plain file of one name stops the step.
+
+    `stem` and `cn`: the names of the two files and the CA's CN, for the worker CA (cloud_worker_ca), which is made by
+    the same steps."""
+    key, crt = f"{stem}.key", f"{stem}.crt"
     folder = _folder_fd(ca_dir, 0o700)
     try:
         try:
             lock = os.open(".ca-init.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600,
                            dir_fd=folder)
         except OSError as e:
-            raise Stop(f"the Hub CA's lock in {ca_dir} cannot be opened ({e.strerror}), so no CA is made.") from None
+            raise Stop(f"the CA's lock in {ca_dir} cannot be opened ({e.strerror}), so no CA is made.") from None
         try:
-            return _cloud_ca_locked(ca_dir, folder, lock, key, crt, owner, openssl)
+            return _cloud_ca_locked(ca_dir, folder, lock, key, crt, owner, openssl, cn)
         finally:
             os.close(lock)
     finally:
@@ -5936,20 +5945,20 @@ def _cloud_own(name, folder, owner):
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
     except OSError as e:
-        raise Stop(f"the Hub CA's {name} cannot be opened ({e.strerror}).") from None
+        raise Stop(f"the CA's {name} cannot be opened ({e.strerror}).") from None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise Stop(f"the Hub CA's {name} is not a plain file of its own, so it gets no owner.")
+            raise Stop(f"the CA's {name} is not a plain file of its own, so it gets no owner.")
         os.fchown(fd, owner[0], owner[1])
     finally:
         os.close(fd)
 
 
-def _cloud_ca_locked(ca_dir, folder, lock, key, crt, owner, openssl):
+def _cloud_ca_locked(ca_dir, folder, lock, key, crt, owner, openssl, cn):
     """cloud_ca with the CA folder's descriptor `folder` and its lock's open descriptor `lock`."""
     if not stat.S_ISREG(os.fstat(lock).st_mode) or os.fstat(lock).st_nlink != 1:
-        raise Stop(f"the Hub CA's lock in {ca_dir} is not a plain file of its own, so no CA is made.")
+        raise Stop(f"the CA's lock in {ca_dir} is not a plain file of its own, so no CA is made.")
     end = time.monotonic() + CLOUD_LOCK_WAIT     # the hub's user can hold it for ever (C2a LOW 10)
     while True:
         try:
@@ -5957,22 +5966,22 @@ def _cloud_ca_locked(ca_dir, folder, lock, key, crt, owner, openssl):
             break
         except BlockingIOError:
             if time.monotonic() >= end:
-                raise Stop(f"another process holds the Hub CA's lock in {ca_dir} for more than "
+                raise Stop(f"another process holds the CA's lock in {ca_dir} for more than "
                            f"{CLOUD_LOCK_WAIT} seconds. Run this again.") from None
             time.sleep(0.5)
     has_key, has_crt = _cloud_there(key, folder), _cloud_there(crt, folder)
     if has_key != has_crt:
-        raise Stop(f"the Hub CA's folder {ca_dir} holds only one of hub-ca.key and hub-ca.crt, so no CA is made "
-                   f"again: a new CA would leave every certificate of the fleet without its CA.")
+        raise Stop(f"the CA's folder {ca_dir} holds only one of {key} and {crt}, so no CA is made again: a new CA "
+                   f"would leave every certificate of the one before without its CA.")
     state = "there" if has_key else "made"
     if state == "made":
         openssl = openssl or cloud_openssl()
         # made in a folder of root's own, and only then written into the hub's user's folder (cloud_put)
         with tempfile.TemporaryDirectory(prefix="founderizer-cloud-ca-") as work:
-            conf, new_key, new_crt = (os.path.join(work, n) for n in ("ca.cnf", "hub-ca.key", "hub-ca.crt"))
+            conf, new_key, new_crt = (os.path.join(work, n) for n in ("ca.cnf", key, crt))
             with open(conf, "w", encoding="ascii") as f:
                 f.write(f"[req]\nprompt = no\ndistinguished_name = dn\nx509_extensions = ext\n"
-                        f"[dn]\nCN = {CLOUD_CA_NAME}\n"
+                        f"[dn]\nCN = {cn}\n"
                         f"[ext]\nbasicConstraints = critical,CA:TRUE,pathlen:0\n"
                         f"keyUsage = critical,keyCertSign,cRLSign\n")
             _ssl(openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", new_key)
@@ -5987,6 +5996,25 @@ def _cloud_ca_locked(ca_dir, folder, lock, key, crt, owner, openssl):
             _cloud_own(one, folder, owner)
         os.fchown(folder, owner[0], owner[1])
     os.fchmod(folder, 0o700)
+    return state
+
+
+def cloud_worker_ca(root, owner=None, root_owner=None, openssl=None):
+    """The fleet's worker CA (CLOUD_WORKER_CA), made once by cloud_ca's own steps, and its public certificate for the
+    gate (CLOUD_GATE_WORKER_CA). Root alone makes it: the hub signs with it and never makes one
+    (cloud_hub.issue_worker_cert). Stop, with nothing given to the gate, when its certificate cannot be read or has the
+    Hub CA's key: each of the two CAs would then vouch for the other's certificates. Returns "made" or "there"."""
+    state = cloud_ca(root + CLOUD_WORKER_CA, owner, openssl, stem="worker-ca", cn=CLOUD_WORKER_CA_NAME)
+    try:
+        ours, hubs = (_pem(cloud_read(root + path).decode("ascii"), "CERTIFICATE")
+                      for path in (CLOUD_WORKER_CA + "/worker-ca.crt", CLOUD_GATE_CA))
+        same = _tbs_parts(ours)[1] == _tbs_parts(hubs)[1]
+    except (OSError, ValueError, UnicodeError) as e:
+        raise Stop(f"the worker CA's certificate or the Hub CA's cannot be read: {e}") from None
+    if same:
+        raise Stop(f"the worker CA in {CLOUD_WORKER_CA} has the Hub CA's key, so a server's certificate would be an "
+                   f"owner device's too: the gate does not get it.")
+    _put_if_other(root + CLOUD_GATE_WORKER_CA, _pem_text(ours, "CERTIFICATE"), 0o644, root_owner)
     return state
 
 
@@ -6707,8 +6735,8 @@ def cloud_first_boot(payload=CLOUD_FIRST_BOOT, *, hub_user="fleet", root="", run
        the first hour's restart hold (cloud_reboot_hold).
     3. The firewall: 443 and the hub's port from the private range, no SSH (cloud_firewall); no sshd and root's
        password locked (cloud_no_login); root's own clone (cloud_root_kit).
-    4. The Hub CA (cloud_ca), its public certificate for the gate, the server certificate (issue_server_cert) where
-       the one there does not hold, and revoked.txt with `# end`.
+    4. The Hub CA (cloud_ca), its public certificate for the gate, the worker CA and its own (cloud_worker_ca), the
+       server certificate (issue_server_cert) where the one there does not hold, and revoked.txt with `# end`.
     5. The owner, only while it is the first boot's own (C2a-M1): the first owner certificate (cloud_first_owner),
        bootstrap-owner.json, root's own record beside it, and the owner's P-256 key in the central vault
        (central_install). A first-boot.json with no token (the platform took the certificates: the owner is the
@@ -6778,6 +6806,8 @@ def cloud_first_boot(payload=CLOUD_FIRST_BOOT, *, hub_user="fleet", root="", run
             raise Stop(f"the Hub CA's certificate cannot be read: {e}") from None
         _put_if_other(root + CLOUD_GATE_CA, ca_pem, 0o644, root_ids)
         say(f"the Hub CA: {done['ca']}")
+        done["worker_ca"] = cloud_worker_ca(root, hub_ids, root_ids, openssl)
+        say(f"the worker CA: {done['worker_ca']}")
         if cloud_server_holds(root, p["hub_hostname"], openssl, now_ts=now()):
             done["server"] = "there"
         else:

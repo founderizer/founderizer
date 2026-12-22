@@ -789,7 +789,7 @@ CHAT_FILE_REF = re.compile(r"(?i)\s*A-?([1-9][0-9]{0,17})\s*")
 CHAT_FILE_TOOLS = ("message_owner", "tell_owner", "reply", "message_contact")     # the tools that take `files`
 CHAT_FILE_UPLOADS = {}                      # token -> one right to send one file up, one time (attach_file)
 CHAT_FILES_FIELD = {"type": "array", "items": {"type": "string"}, "maxItems": CHAT_FILES_PER_MESSAGE,
-                    "description": "Files that go with this message, by the ids of attach_file, for example "
+                    "description": "Files for this message, by their attach_file ids, for example "
                                    "[\"A-41\"]: at most 4, each sent up within the hour and in no other message. "
                                    "They go to the same chat."}
 

@@ -4,6 +4,8 @@ Pairs directly with `cloud_gate.py` (Track B · B0):
 - Issues per-fleet P-256 Hub CA certificates (`CA:TRUE,pathlen:0`, locked `init_ca` that refuses partial/corrupted CA
   directories) and device client certificates (`CA:FALSE`, `keyUsage=digitalSignature`, `extendedKeyUsage=clientAuth`),
   ignoring any extensions/subjects inside incoming CSRs.
+- Issues server certificates from the fleet's second CA, the worker CA (`issue_worker_cert`, B-48), which root makes
+  (`hubsetup.cloud_worker_ca`). No route issues or takes one yet.
 - Verifies incoming CSRs cryptographically: pure-Python ASN.1 DER parsing of `SubjectPublicKeyInfo` requiring exact
   OIDs `id-ecPublicKey` (1.2.840.10045.2.1) + `prime256v1` (1.2.840.10045.3.1.7) (never scanning subject text), plus
   version-proof proof-of-possession signature verification (`openssl req -verify -noout` requiring `verify OK` on
@@ -51,6 +53,9 @@ import time
 GATE_VERSIONS = frozenset({"1"})
 HEX64 = re.compile(r"[0-9a-f]{64}")
 DEVICE_CN = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+WORKER_ID = re.compile(r"[a-z][a-z0-9-]{1,30}")     # a server's name on the hub (hub/servers.py SERVER_NAME)
+WORKER_ID_RESERVED = frozenset(("hub", "owner", "door"))    # as hub/servers.py cloud_join_input
+WORKER_CERT_DAYS = 90       # the most days of a server's certificate: one that was away for longer enrolls again
 HEALTH_PATH = "/health"
 UI_PATH = re.compile(r"^/ui/[A-Za-z0-9._/-]{1,240}$")
 CLOUD_METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE")
@@ -305,21 +310,10 @@ def init_ca(ca_dir, cn="founderizer-hub-ca", days=3650, log=None):
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
-def issue_device_cert(ca_dir, csr_pem, cn, days=90, log=None):
-    """Sign a device's P-256 CSR with the fleet Hub CA under strict `CA:FALSE` + `clientAuth` extensions.
-
-    Ignores every requested subject/extension in the CSR so a device can never obtain `CA:TRUE`, `serverAuth`,
-    or another device's CN. Returns {cert_pem, ca_pem, tbs_sha256, cn, not_after}.
-    """
-    if not isinstance(cn, str) or not DEVICE_CN.fullmatch(cn):
-        raise ValueError("invalid device certificate CN")
-    if isinstance(days, bool) or not isinstance(days, int) or not (1 <= days <= 365):
-        raise ValueError("days must be between 1 and 365")
-    csr_der = csr_pem_to_der(csr_pem)
-    verify_csr_p256_spki(csr_der)
-
-    ca = init_ca(ca_dir, log=log)
-    key_path, crt_path = ca["key_path"], ca["cert_path"]
+def _sign_client_cert(ca_dir, key_path, crt_path, csr_pem, cn, days):
+    """A client certificate for this CSR by the CA of these two files: the CN given, `CA:FALSE`, `digitalSignature` and
+    `clientAuth`, and nothing that the CSR asked for, after the CSR's proof of possession. The caller checked the CN,
+    the days and the CSR's key. Returns {cert_pem, ca_pem, tbs_sha256, cn, not_after}."""
     with tempfile.TemporaryDirectory(dir=str(ca_dir), prefix=".cert-sign-") as td:
         tmp = Path(td)
         csr_file = tmp / "device.csr"
@@ -336,23 +330,55 @@ def issue_device_cert(ca_dir, csr_pem, cn, days=90, log=None):
         serial = "0x" + secrets.token_hex(16)
         _openssl(
             "x509", "-req", "-in", str(csr_file),
-            "-CA", crt_path, "-CAkey", key_path, "-set_serial", serial,
+            "-CA", str(crt_path), "-CAkey", str(key_path), "-set_serial", serial,
             "-copy_extensions", "none",
             "-subj", f"/CN={cn}", "-days", str(days), "-sha256",
             "-extfile", str(ext_file), "-out", str(out_file),
             require_openssl3=True,
         )
         cert_pem = out_file.read_text(encoding="ascii")
-    digest = tbs_sha256_pem(cert_pem)
-    not_after = cert_not_after(cert_pem)
-    ca_pem = Path(crt_path).read_text(encoding="ascii")
     return {
         "cert_pem": cert_pem,
-        "ca_pem": ca_pem,
-        "tbs_sha256": digest,
+        "ca_pem": Path(crt_path).read_text(encoding="ascii"),
+        "tbs_sha256": tbs_sha256_pem(cert_pem),
         "cn": cn,
-        "not_after": not_after,
+        "not_after": cert_not_after(cert_pem),
     }
+
+
+def issue_device_cert(ca_dir, csr_pem, cn, days=90, log=None):
+    """Sign a device's P-256 CSR with the fleet Hub CA under strict `CA:FALSE` + `clientAuth` extensions.
+
+    Ignores every requested subject/extension in the CSR so a device can never obtain `CA:TRUE`, `serverAuth`,
+    or another device's CN. Returns {cert_pem, ca_pem, tbs_sha256, cn, not_after}.
+    """
+    if not isinstance(cn, str) or not DEVICE_CN.fullmatch(cn):
+        raise ValueError("invalid device certificate CN")
+    if isinstance(days, bool) or not isinstance(days, int) or not (1 <= days <= 365):
+        raise ValueError("days must be between 1 and 365")
+    verify_csr_p256_spki(csr_pem_to_der(csr_pem))
+    ca = init_ca(ca_dir, log=log)
+    return _sign_client_cert(ca_dir, ca["key_path"], ca["cert_path"], csr_pem, cn, days)
+
+
+def issue_worker_cert(ca_dir, csr_pem, server_id, days=WORKER_CERT_DAYS):
+    """Sign a server's P-256 CSR with the fleet's worker CA (`worker-ca.key` and `worker-ca.crt` in `ca_dir`), for
+    WORKER_CERT_DAYS at most. The CN is `server_id`, which the caller takes from what it verified and never from the
+    CSR, whose subject and extensions are ignored.
+
+    Root alone makes this CA (hubsetup.cloud_worker_ca), because root gives its certificate to the gate: a folder
+    without both files is refused and gets no CA. Who may ask, the record of each certificate and its revocation are the
+    caller's. Returns {cert_pem, ca_pem, tbs_sha256, cn, not_after}.
+    """
+    if not isinstance(server_id, str) or not WORKER_ID.fullmatch(server_id) or server_id in WORKER_ID_RESERVED:
+        raise ValueError("invalid server id for a worker certificate")
+    if isinstance(days, bool) or not isinstance(days, int) or not (1 <= days <= WORKER_CERT_DAYS):
+        raise ValueError(f"days must be between 1 and {WORKER_CERT_DAYS}")
+    verify_csr_p256_spki(csr_pem_to_der(csr_pem))
+    key_path, crt_path = Path(ca_dir) / "worker-ca.key", Path(ca_dir) / "worker-ca.crt"
+    if not (key_path.is_file() and crt_path.is_file()):
+        raise ValueError("the worker CA is not complete on this hub; root makes it (hubsetup.cloud_worker_ca)")
+    return _sign_client_cert(ca_dir, key_path, crt_path, csr_pem, server_id, days)
 
 
 def read_revocation_list(path):
