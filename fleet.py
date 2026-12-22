@@ -232,7 +232,8 @@ HUB = (os.environ.get("FLEET_HUB") or hub_url(TEAM)).rstrip("/")
 
 
 def agent_conf(agent):
-    return TEAM["agents"].get(agent) or die(f"no agent '{agent}' in team.json. Agents: {', '.join(TEAM['agents'])}")
+    return TEAM["agents"].get(agent) or die((f"There’s no agent named “{agent}” on your team. Available agents: "
+                                             f"{', '.join(TEAM['agents'])}."))
 
 
 def key_file(agent):
@@ -307,7 +308,8 @@ def owner_computer_key():
 
 def http(method, path, data=None, timeout=40):
     if not HUB:
-        die("no hub address yet. On the hub's machine run: python3 fleet.py addresses ...")
+        die(("Founderizer doesn’t have a connection address yet. Set up the address on the computer that runs "
+             "Founderizer."))
     if not AGENT:           # no agent's helper: a command of the owner's own computer, or of a machine with no key
         key, numbered = owner_computer_call()
         code, answer = http_once(method, path, data, timeout, key, numbered)
@@ -794,9 +796,9 @@ def swap_variables(conf, swap, held):
             with open(os.path.join(folder, host + ".pem"), encoding="ascii") as f:
                 certificates[host] = f.read(65536)
         except (OSError, ValueError):
-            raise Refused(f"the vault's proxy did not answer for {host}") from None
+            raise Refused(f"Founderizer couldn't access the saved key for {host}.") from None
         if not answer.startswith(b"HTTP/1.1 200") or "-----BEGIN CERTIFICATE-----" not in certificates[host]:
-            raise Refused(f"the vault's proxy did not open {host} as a key's site")
+            raise Refused(f"Founderizer couldn't open {host} with the saved key.")
     try:
         with open(SWAP_CA_LIST, encoding="utf-8") as f:
             system = f.read()
@@ -4583,8 +4585,8 @@ def checked_start(conf):
     start = conf.get("start") or (runtime_fact(runtime, "acp_command") if runtime_fact(runtime, "driver") == "acp"
                                   else None)
     if not start_form(runtime, start):
-        raise Refused(f"this agent's start in team.json is not one of Fleet's own forms for "
-                      f"{runtime_fact(runtime, 'label', runtime)}, so no session starts with it")
+        raise Refused(("This agent can't start a session. Founderizer doesn't support its current startup settings "
+                       f"for {runtime_fact(runtime, 'label', runtime)}."))
     return start
 
 
@@ -4711,7 +4713,7 @@ def acp_start(agent, conf, values, what, home, system_of, form=None, chat_tools=
     if account and account["secret"]:
         key = values.get(account["env"]) if account["env"] else None
         if not key:
-            raise Refused("the vault gave no key for this agent's account")
+            raise Refused("Founderizer couldn't get the access key for this agent's account.")
     own = tuple(fact("own_env") or ())
     dropped = sorted(name for name in values if own and name.startswith(own))
     for name in dropped:
@@ -6167,7 +6169,7 @@ def chat_command(agent, conf, generation, token=None, marker=None, resume=None, 
         system = None if resume else stable_text(agent, "system", rules if isinstance(rules, list) else [],
                                                  head=chat_head(agent, conf), skills=False)
         if system is None and not resume:
-            raise Refused("this checkout has not the rules or the profile of the chat's start text")
+            raise Refused("This work folder is missing the rules or profile needed to start the chat.")
         return acp_standing_command(agent, conf, "owner-chat", f"{HUB}/mcp/{agent}/{generation}/owner-chat/1",
                                     generation, session, system and system + ("\n" + recap if recap else ""),
                                     dict(env or {}, FLEET_SESSION_TOKEN=token), "chat", "chat", resume=resume,
@@ -6857,8 +6859,7 @@ def locked_codex_home(agent, window):
     own = lifecycle.codex_home_dir()
     auth = os.path.join(own, "auth.json")
     if not os.path.isfile(auth):
-        raise Refused("Codex keeps no sign-in file on this machine (auth.json), so a locked Codex session has no "
-                      "account here: sign Codex in on this machine")
+        raise Refused("ChatGPT has no saved sign-in on this computer. Sign in to ChatGPT here to continue.")
     os.makedirs(SESSIONS, mode=0o700, exist_ok=True)
     home = os.path.join(SESSIONS, f"{agent}.{window}.{secrets.token_hex(8)}.codex")
     os.mkdir(home, 0o700)
@@ -7843,11 +7844,11 @@ def cmd_chat_session(args):
         except ValueError:
             meta = {}
         if os.path.realpath(str(meta.get("cwd"))) != os.path.realpath(KIT):
-            die("that conversation did not run in this checkout")
+            die("This conversation took place in a different copy of the project.")
     else:                       # a Claude conversation file lives in the project folder of the checkout where it ran
         path = claude_chat_file(args.session)
         if not path:
-            die(f"this checkout has no Claude conversation {args.session}")
+            die(f"Couldn't find the Claude conversation {args.session} in this work folder.")
         with open(path, "rb") as stream:
             first, head = b"", stream.read(256 * 1024)
     if f"You are {agent}, speaking directly with the owner in this agent's chat".encode() not in first + head:
@@ -9246,7 +9247,8 @@ def session_credential(agent, kind, generation, task=None, attempt=None):
         return None                 # a hub from before owner API 1.12
     token = data.get("token") if code == 200 else None
     if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{20,128}", token):
-        raise Refused(f"the hub gave no session credential ({code}): {str(data.get('error') or '')[:160]}")
+        raise Refused((f"Founderizer couldn’t provide access to this session ({code}). Details: "
+                       f"{str(data.get('error') or '')[:160]}"))
     return token
 
 
@@ -9890,8 +9892,8 @@ def adopt_manager(agent, conf, session):
         raise Refused("the manager session that runs has no session id (@fleet_session), so its conversation cannot "
                       "be recorded. Nothing changed")
     if not claude_chat_file(running):
-        raise Refused(f"the conversation {running} of the manager session that runs is not found in this checkout's "
-                      f"Claude project folder. Nothing was recorded or changed")
+        raise Refused((f"Founderizer couldn’t find the manager’s active conversation {running} in this Claude project. "
+                       "Nothing was saved or changed."))
     began = standing_text(agent, None, MANAGER_START)
     if record and record["generation"] == generation:
         if record.get("text") is None:      # a record from before the helper kept it: the owner names it now
@@ -9915,7 +9917,7 @@ def claim_checkout(agent):
     with open(path, encoding="utf-8") as f:
         owner = f.read().strip()
     if owner != agent:
-        die(f"this checkout belongs to {owner}; each agent runs from its own checkout")
+        die(f"This work folder belongs to {owner}. Each agent needs its own folder.")
 
 
 def register_key(agent):
@@ -10526,7 +10528,8 @@ def send_blob(agent, full, sha, size, timeout=120):
     to a hub that ended the connection); a file of collect_outputs (OutputFile): opened as it was read there, or not at
     all (open_output). The code is None when no answer came, or when the file did not open."""
     if not HUB:
-        die("no hub address yet. On the hub's machine run: python3 fleet.py addresses ...")
+        die(("Founderizer doesn’t have a connection address yet. Set up the address on the computer that runs "
+             "Founderizer."))
     headers = {"Accept": "application/json", "Content-Type": "application/octet-stream",
                "Content-Length": str(size)}
     key = load_agent_key(agent)
@@ -13378,7 +13381,7 @@ class Helper:
                 self.say("the hub has no key for this agent any more; it enrolls again when it can, or waits for the "
                          "key that its server service or the owner registers")
             if code != 200:
-                raise Refused(f"hub answered {code}")
+                raise Refused(f"Founderizer responded with {code}.")
             if isinstance(data.get("now"), (int, float)) and not isinstance(data.get("now"), bool):
                 self.hub_offset = data["now"] - time.time()     # owner feature chat_stop: a press's time is the hub's
             events = data.get("events", [])
@@ -14321,7 +14324,8 @@ class Helper:
                 if code != 200:
                     if hold:
                         self.jobs_held.pop(job, None)
-                    raise Refused("the hub did not take the ack of a job, so it does not run; the next poll tries again")
+                    raise Refused(("The task didn’t start because Founderizer couldn’t confirm it. Founderizer will "
+                                   "try again at the next check."))
                 if already:
                     return
                 if kind == "request":
@@ -14421,7 +14425,7 @@ class Helper:
                        dict({"probe": probe, "found": bool(found), "path": found}, **({"error": error} if error else {})),
                        timeout=10)
         if code != 200:
-            raise Refused(f"the hub did not take the answer about {command} ({code})")
+            raise Refused(f"Founderizer couldn’t accept the response about {command} ({code}).")
 
     def send_outputs(self, extra):
         """The agent delivered a task, or sends its folder before (report_progress outputs), and the hub asks for the
@@ -14436,7 +14440,8 @@ class Helper:
         code, data, files, skipped = Helper.outputs_post(self, ref, f"/helper/outputs/{self.agent}",
                                                          {"outputs": token, "task": ref})
         if code >= 500:         # before, a 503 acknowledged the event, and the task's files were lost
-            raise Refused(f"{ref}: the hub could not take the output files now ({code}); the next poll sends them")
+            raise Refused((f"{ref}: Founderizer couldn't receive the files this time ({code}). They'll be sent again "
+                           "at the next check-in."))
         if code != 200:
             self.say(f"{ref}: the hub refused the output files ({code}): {str(data.get('error') or '')[:200]}")
         elif not data.get("taken"):
@@ -14512,8 +14517,8 @@ class Helper:
                 skipped.append({"path": one["path"], "why": "it changed while it was sent"})
                 continue
             if code != 200:
-                raise Refused(f"{one['path']}: the hub did not take the file ({code}): "
-                              f"{str((data or {}).get('error') or '')[:200]}")
+                raise Refused((f"{one['path']}: Founderizer couldn't accept the file ({code}). "
+                               f"{str((data or {}).get('error') or '')[:200]}"))
             sent.append({"path": one["path"], "sha256": one["sha256"]})
         return sent, skipped
 
@@ -14530,9 +14535,10 @@ class Helper:
             code, data = self.login_call(lid, "POST", f"/helper/login/{self.agent}/{lid}",
                                          dict({"state": state}, **fields), until=time.monotonic() + LOGIN_LIFE)
             if code is None:
-                raise Refused(f"the hub did not answer for {LOGIN_LIFE // 60} minutes ({data.get('error')})")
+                raise Refused(f"Founderizer hasn’t responded for {LOGIN_LIFE // 60} minutes ({data.get('error')}).")
             if code != 200:
-                raise Refused(f"the hub did not take the sign-in report ({code}): {data.get('error', '')}")
+                raise Refused((f"Founderizer couldn’t record the sign-in result ({code}). Details: "
+                               f"{data.get('error', '')}"))
 
         self.say(f"sign-in L-{lid}: {runtime}")
         try:
@@ -16759,7 +16765,7 @@ class Helper:
             confirmed = True
         flushed = self.tailer.flush(task)       # every record before the result, while the window still exists
         if flushed is None:
-            raise Refused("the session records could not be sent to the hub")
+            raise Refused("Couldn't send the session history to Founderizer.")
         ended = 0
         # A stopped turn is not enough: a command that it started can still run (Codex background sessions). A stop
         # with no confirmed interrupt ends them with the session, after the close.
@@ -16797,7 +16803,7 @@ class Helper:
                           {"hold": extra.get("hold"), "confirmed": confirmed, "detail": detail, "flushed": flushed,
                            "ran": ran, "ended": ended})
         if code not in (200, 409):          # 409: the hold was released or settled meanwhile
-            raise Refused(f"the hub did not take the {extra.get('action')} result ({code})")
+            raise Refused(f"Founderizer couldn’t record the result for {extra.get('action')} ({code}).")
         self.say(f"{task}: {extra.get('action')} {'confirmed' if confirmed else 'NOT confirmed'}: {detail}")
 
     def chat_stop(self, extra):
@@ -16843,7 +16849,7 @@ class Helper:
                 self.say(f"{window}: the answer of the press of Stop is not kept ({type(e).__name__}); it goes now")
         code, _ = http("POST", f"/helper/chat-stop/{self.agent}", dict(answer, now=time.time()))
         if code not in (200, 409):
-            raise Refused(f"the hub did not take the answer of the press of Stop ({code})")
+            raise Refused(f"Founderizer couldn’t confirm what happened when you selected Stop ({code}).")
         with contextlib.suppress(OSError):
             save_chat_stop_answers(self.agent, {})
         self.say(f"{window}: Stop {'confirmed' if answer['confirmed'] else 'NOT confirmed'}: {answer['detail']}")
@@ -17054,7 +17060,7 @@ class Helper:
             ok, text = False, f"the helper hit an error ({type(e).__name__})"
         code, _ = http("POST", f"/helper/deposit/{self.agent}/{number}", {"ok": ok, "text": text})
         if code != 200:
-            raise Refused(f"the hub did not take the outcome of delivery {number}")
+            raise Refused(f"Founderizer couldn’t record the result of delivery {number}.")
         self.say(f"delivery {number}: {'saved' if ok else 'refused: ' + text[:120]}")
 
     def withdraw(self, extra):
@@ -17076,7 +17082,7 @@ class Helper:
             ok, text = False, f"the helper hit an error ({type(e).__name__})"
         code, _ = http("POST", f"/helper/withdraw/{self.agent}/{number}", {"ok": ok, "text": text})
         if code != 200:
-            raise Refused(f"the hub did not take the outcome of withdrawal {number}")
+            raise Refused(f"Founderizer couldn’t record the result of withdrawal {number}.")
         self.say(f"withdrawal {number}: {'removed' if ok else 'refused: ' + text[:120]}")
 
     def swap_ungrant(self, extra):
@@ -20227,7 +20233,7 @@ def cmd_vnc_run(args):
             with broker.makefile("rb") as stream:
                 reply = stream.readline(4096)
             if not reply.endswith(b"\n") or json.loads(reply).get("ok") is not True:
-                raise Refused("the vault could not prepare a private take-over")
+                raise Refused("Founderizer couldn't prepare a secure transfer of your saved logins.")
         os.set_inheritable(lock.fileno(), True)
         os.execv(X11VNC, vnc_arguments(display, os.path.join(run, "screen-key"), port, secret))
 
@@ -20357,8 +20363,7 @@ def served_repositories():
         if os.path.isdir(os.path.join(home, OLD_REPOSITORY)):
             origin = os.path.join(home, OLD_REPOSITORY)
         else:
-            die(f"the checkout {KIT} has no origin in a folder of this machine, so fleet-git has no repository to "
-                f"serve")
+            die(f"Founderizer can’t share the project {KIT} because its source folder isn’t on this computer.")
     origin, real = os.path.abspath(origin), os.path.realpath(origin)
     names = [origin]
     for entry in sorted(os.listdir(home)):
@@ -20435,7 +20440,7 @@ def cmd_start(args):
                 try:
                     print(adopt_manager(agent, conf, session))
                 except (urllib.error.URLError, TimeoutError) as e:
-                    die(f"the hub cannot be reached ({e}), so nothing was recorded")
+                    die(f"Couldn’t connect to Founderizer ({e}). Nothing was saved.")
                 return
             left = load_closing(agent)
             if left:        # after them its helper starts the session only when no start by hand came between
@@ -20508,7 +20513,8 @@ CONNECT_LIMIT = ("The hub takes this server's calls only while {agent} has no ag
 def cmd_connect(args):
     agent, conf = args.agent, agent_conf(args.agent)
     if not HUB:
-        die("no hub address yet. On the hub's machine run: python3 fleet.py addresses ...")
+        die(("Founderizer doesn’t have a connection address yet. Set up the address on the computer that runs "
+             "Founderizer."))
     url = f"{HUB}/mcp/{agent}"
     if conf.get("runtime") == "claude":
         if not shutil.which("claude"):
@@ -20782,7 +20788,7 @@ def cmd_logs(args):
 def cmd_watch(args):
     code, data = http("GET", "/events/owner?after=-1")
     if code != 200:
-        die(f"the hub will not take this machine as yours: {data.get('error', code)}")
+        die(f"Founderizer couldn’t verify that this computer is yours. Details: {data.get('error', code)}")
     cursor, db = data.get("last", 0), data.get("db")
     print("watching for Needs-you items. Ctrl-C to stop.", flush=True)
     while True:
@@ -20823,7 +20829,8 @@ def cmd_board(args):
 
 def cmd_hub(args):
     if not HUB:
-        die("no hub address yet. On the hub's machine run: python3 fleet.py addresses ...")
+        die(("Founderizer doesn’t have a connection address yet. Set up the address on the computer that runs "
+             "Founderizer."))
     print(HUB)
 
 
@@ -21386,7 +21393,7 @@ def runtime_login_command(runtime, exe):
         raise Refused(why)
     flow = runtime_fact(runtime, "sign_in")
     if not flow:
-        raise Refused(f"Fleet drives no sign-in for {runtime}")
+        raise Refused(f"Founderizer can't sign you in to {runtime}.")
     return "exec " + shlex.join([exe, *flow["args"]])
 
 
@@ -21396,7 +21403,7 @@ def runtime_logout_command(runtime, exe):
     owner who wants a different account of the same provider needs this half first."""
     flow = runtime_fact(runtime, "sign_out")
     if not flow:
-        raise Refused(f"Fleet drives no sign-out for {runtime}")
+        raise Refused(f"Founderizer can't sign you out of {runtime}.")
     return "exec " + shlex.join([exe, *flow["args"]])
 
 
@@ -22271,7 +22278,7 @@ def main():
     except BrokenPipeError:         # the reader of our output went away, as in `fleet.py board | head`
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
-        die(f"cannot reach the hub at {HUB}: {getattr(e, 'reason', e)}")
+        die(f"Couldn’t connect to Founderizer at {HUB}. {getattr(e, 'reason', e)}")
 
 
 if __name__ == "__main__":

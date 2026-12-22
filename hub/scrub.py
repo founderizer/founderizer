@@ -619,7 +619,7 @@ def login_search_program():
         exec(compile(program, "<the login search>", "exec"), made)        # noqa: S102 -- this file's own functions
         if any(code_text(inspect.unwrap(made[name]).__code__) != code_text(inspect.unwrap(globals()[name]).__code__)
                for name in LOGIN_SEARCH_PARTS):
-            raise ValueError("the hub's code on the disk is not the code that runs")
+            raise ValueError("The installed version of Founderizer differs from the version currently running.")
         # and every name that the parts read is in the program: a value or a function that the search began to read
         # and that LOGIN_SEARCH_VALUES or LOGIN_SEARCH_PARTS do not name would fail each child with a NameError
         unknown = {name for part in LOGIN_SEARCH_PARTS

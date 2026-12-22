@@ -2597,7 +2597,7 @@ class ConfigRef(OwnerAPI):
         with self.assertRaises(hub.Refusal) as caught:
             self.write_team(can=["shell", "web"])
         self.assertEqual(caught.exception.status, 409)
-        self.assertIn("on no branch", str(caught.exception))
+        self.assertIn("can’t determine which version of the settings", str(caught.exception))
 
     # ---- a write whose push landed and whose fast-forward did not (7 November 2026)
 

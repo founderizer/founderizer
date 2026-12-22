@@ -674,6 +674,62 @@ class Spent(Remove):
         self.assertIsNone(hub.q1("SELECT 1 FROM session_tokens WHERE agent='vps'"))
         self.assertEqual(self.period(7, 0), now)
 
+    def test_its_readiness_reads_go_and_a_new_agent_of_its_name_has_none(self):
+        """G-19: an agent's read of a readiness row is its own (readiness_agent_reads). The delete takes it, so that a
+        new agent of the name gets no earlier read, and the other agent's read of the same row stays."""
+        P, repo, job = "Demo shop", "demo/shop", "build/CI health"
+        hub.readiness_open(P, "create", repo=repo, agents=["scout", "vps"])
+        for name in ("scout", "vps"):
+            hub.readiness_set_row(P, repo, job, "ready", evidence="gh run list: success", responsible="scout",
+                                  backup="vps", access=f"scout and vps via {repo}", checked_at=hub.now() - 3600,
+                                  checked_by=name)
+        reads = lambda: sorted(a for a, _env, _job, _at in hub.readiness_reads(P))
+        self.assertEqual(reads(), ["scout", "vps"])
+        for name in ("scout", "vps"):           # a newer read of each: the replaced one goes to the read history
+            hub.readiness_set_row(P, repo, job, "ready", evidence="gh run list: success again", responsible="scout",
+                                  backup="vps", access=f"scout and vps via {repo}", checked_at=hub.now() - 1800,
+                                  checked_by=name)
+        history = lambda: sorted(h["agent"] for h in hub.readiness_read_history(P))
+        self.assertEqual(history(), ["scout", "vps"])
+        status, receipt = self.remove()
+        self.assertEqual(status, 200, receipt)
+        self.assertEqual(reads(), ["vps"])
+        self.assertEqual(history(), ["vps"])    # its replaced reads go with it, as its reads do; the other agent's stay
+        self.assertEqual(hub.q1("SELECT checked_by FROM readiness_rows WHERE project=? AND job=?", (P, job))[
+            "checked_by"], "vps")             # who wrote the row stays as words
+        self.job("box", receipt["job"], "done", "user")
+        self.assertIsNone(hub.q1("SELECT 1 FROM agents WHERE name='scout'"))           # its name is free
+        status, answer = self.add_agent("box", "scout", "codex")
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(reads(), ["vps"])      # the row still names scout: the new scout holds no read of it
+        self.assertEqual(history(), ["vps"])    # nor an earlier read of the name
+
+    def test_its_kept_readiness_denials_keep_their_numbers_and_lose_its_name(self):
+        """T-14404 finding 2: GitHub's numbered denials of a project's reads (readiness_denials:<project>) keep the
+        agent whose read was denied. The removal clears that agent in each project and keeps each numbered denial:
+        deleting one would leave a gap, which holds every pending read of the project (readiness_denied_since). So a
+        new agent of the name has no denial, a similarly named agent keeps its own, and another agent's pending read
+        of an unrelated workflow is not held."""
+        deny = lambda seq, agent, repo="demo/shop": {"seq": seq, "agent": agent, "repo": repo, "what": "workflow",
+                                                     "workflow": "build.yml", "ids": [41], "at": 1.0}
+        hub.kv_set("readiness_denials:Demo shop", json.dumps(
+            {"seq": 7, "kept": [deny(5, "scout"), deny(6, "scouts"), deny(7, "vps")]}, sort_keys=True))
+        hub.kv_set("readiness_denials:Other", json.dumps(
+            {"seq": 2, "kept": [deny(1, "scout", "other/site"), deny(2, "vps", "other/site")]}, sort_keys=True))
+        status, receipt = self.remove()
+        self.assertEqual(status, 200, receipt)
+        self.assertEqual(hub.readiness_denials("Demo shop"),
+                         {"seq": 7, "kept": [deny(5, ""), deny(6, "scouts"), deny(7, "vps")]})
+        self.assertEqual(hub.readiness_denials("Other"),
+                         {"seq": 2, "kept": [deny(1, "", "other/site"), deny(2, "vps", "other/site")]})
+        build, flow, other = hub.READINESS_BUILD_JOB, {"workflow": "build.yml", "workflow_id": 41}, \
+            {"workflow": "deploy.yml", "workflow_id": 42}
+        self.assertFalse(hub.readiness_denied_since("Demo shop", 4, "vps", "demo/shop", build, other))
+        self.assertFalse(hub.readiness_denied_since("Other", 0, "vps", "other/site", build, other))
+        self.assertFalse(hub.readiness_denied_since("Demo shop", 4, "scout", "demo/shop", build, flow))
+        self.assertFalse(hub.readiness_denied_since("Other", 0, "scout", "other/site", build, flow))
+        self.assertTrue(hub.readiness_denied_since("Demo shop", 4, "scouts", "demo/shop", build, flow))
+
     def test_a_name_stays_with_the_history_that_the_tick_has_not_taken_in_yet(self):
         """vps's delete gives no server a job, so its name goes free inside the delete itself, before the tick takes in
         the records of vps's last seconds. A Needs-you item that vps raised a moment before is such history, and the

@@ -321,6 +321,7 @@ AGENT_COLUMNS = (
     ("sealed", "sender"), ("sealed", "recipient"), ("jobs", "agent"), ("log", "agent"), ("agents", "name"),
     ("signin_records", "agent"),        # plan 04, S5: the sign-ins of the vault in the agent's own browser
     ("review_verdicts", "agent"), ("review_tasks", "lead"),     # review plan R1: a reviewer, and the build task's lead
+    ("readiness_rows", "checked_by"), ("readiness_agent_reads", "agent"),   # G-19: the agent of a readiness read
     ("review_tasks", "builder"),        # review plan R1: the build task's owner, who wrote the change
     ("agent_usage", "name"), ("calls", "agent"), ("ui_requests", "recipient"), ("owner_reports", "agent"),
     ("holds", "by"), ("holds", "released_by"), ("outcomes", "by"), ("outcomes", "checker"), ("agent_limits", "agent"),
@@ -396,6 +397,7 @@ AGENT_KV = ("account_refused:",     # account_refused, 23 November 2026
             "default_desktop:", "checks_brief:", "chat_team:", "duty_review:", "presence:", "turn_ended:",
             "turn_cut:", "turn_cut_reads:", "turn_normal:", "turn_normal_cut:", "turn_started:",
             "people_told:",        # the people that a standing session was told of (people_once)
+            "project_hidden:",     # the work that a diagnostics-only maintainer may not read (T-13534)
             "first_message:", "settings_finding:", "chat_undelivered:", "read_missing:", "read_told:",
             "service_user:", "caller_user:",       # one OS user for each agent: SERVICE_USER and CALLER_USER
             # the pairs of its lessons that its work wrote close (MEMORY_CLOSE_KEY), a lead's task for its team's
@@ -502,6 +504,8 @@ def rename_rows(old, new, t0, key_moves=False):
         moved = {k: new for k in ("code_by", "run_on") if spec.get(k) == old}
         if moved:
             DB.execute("UPDATE triggers SET check_spec=? WHERE id=?", (json.dumps(dict(spec, **moved)), t["id"]))
+    project_rename(old, new)        # the agents that a project case's attempts name
+    readiness_history_agents(old, new)      # G-19: the agent of each replaced readiness read, as readiness_agent_reads
     for prefix in AGENT_KV:
         DB.execute("DELETE FROM kv WHERE k=?", (prefix + new,))
         DB.execute("UPDATE kv SET k=? WHERE k=?", (prefix + new, prefix + old))
@@ -1272,7 +1276,10 @@ AGENT_REMOVAL = {
     # Living Company canvas: remove persisted node coordinates when an agent is removed
     ("company_layout", "agent"): "delete",
     # Wave 2B: removing an anchor agent deletes its knowledge-inheritance share rows (never widening access)
-    ("owner_knowledge_shares", "anchor"): "delete"}
+    ("owner_knowledge_shares", "anchor"): "delete",
+    # G-19: a readiness read is its agent's own (readiness_reads): it goes with it, so that a new agent of the name
+    # never holds an earlier agent's read, and another agent's read of the row stays; who wrote a row stays as words
+    ("readiness_agent_reads", "agent"): "delete", ("readiness_rows", "checked_by"): "stays"}
 REMOVAL_WHERE = {
     ("triggers", "agent"): "state='deleted'",       # remove_rows has put each of its rules in that state
     # an item that a conversation raised is that conversation's, and a conversation with no message is no history
@@ -1400,6 +1407,7 @@ def remove_rows(agent, t0, machine=None, above=None):
     backlog_move_keeper(agent, above or (agents().get(agent) or {}).get("reports_to"), t0)
     for table, column in REMOVED_OWN:
         DB.execute(f"DELETE FROM {table} WHERE {column}=?", (agent,))
+    readiness_history_agents(agent)         # G-19: its replaced readiness reads go with its reads (REMOVED_OWN)
     history_streams_back()
     keys = [prefix + agent for prefix in AGENT_KV]
     DB.execute(f"DELETE FROM kv WHERE k IN ({','.join('?' * len(keys))})", keys)

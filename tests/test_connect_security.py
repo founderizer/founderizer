@@ -315,7 +315,7 @@ class GrantBypass(Connected):
                 if isinstance(tools, list):
                     self.assertNotIn({"agent": "dev", "level": "use"}, hub.resource_holders("tool", "crm", team))
         if old:
-            with self.assertRaisesRegex(ValueError, "max must be one of use"):
+            with self.assertRaisesRegex(ValueError, "choose one of these maximum access levels: use"):
                 hub.validate_team(dict(json.loads(json.dumps(hub.TEAM)), resources={"tool:crm": {"max": "read"}}))
 
     def test_a_session_without_the_grant_gets_no_token_whatever_its_helper_claims(self):

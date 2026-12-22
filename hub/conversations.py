@@ -4177,12 +4177,12 @@ def t_message_contact(agent, a):
             raise ToolError(APART_UNREACHED)
         if w1_run_task(t) and waits and draft_id is None:
             raise ToolError(W1_NO_WAIT)
-        command, old = apart_write(agent, "message_contact", a, label, reached, person["id"],
-                                   {"person": person["id"], "text": text, **({"waits": True} if waits else {}),
-                                    **({"files": list(ids)} if ids else {}),
-                                    **({"options": options, "recommended": recommended} if options else {}),
-                                    **({"draft": draft_id} if draft_id is not None else {}),
-                                    **({"mail_choice": mail_question} if mail_question is not None else {})})
+        fields = {"person": person["id"], "text": text, **({"waits": True} if waits else {}),
+                  **({"files": list(ids)} if ids else {}),
+                  **({"options": options, "recommended": recommended} if options else {}),
+                  **({"draft": draft_id} if draft_id is not None else {}),
+                  **({"mail_choice": mail_question} if mail_question is not None else {})}
+        command, old = apart_write(agent, "message_contact", a, label, reached, person["id"], fields)
         if old:
             return old["text"]
         if waits and other:
@@ -4265,6 +4265,7 @@ def t_message_contact(agent, a):
                     keep_refusal(command, said, now())
                 conversation_head(conv["id"])
                 raise ToolError(said)
+        effect = project_effect(agent, t["id"], "message_contact", command[1], fields)     # one effect for a case
         t0 = now()
         rows = chat_files_rows(agent, ids, chat_apps()[account]["app"], t0)
         with transaction():
@@ -4336,6 +4337,7 @@ def t_message_contact(agent, a):
             # the label of a person's session, for its own exact repeat alone (labelled_repeat)
             keep_command(command, dict({"text": answer}, **({"label": f"P-{label}"} if label not in (None, NO_PERSON)
                                                             else {})), t0)       # NO_PERSON is many sessions' label
+            project_effect_row(None if failure else effect)
         conversation_head(conv["id"])           # the words to them, and their name, in this call's record
     return answer
 
@@ -4714,13 +4716,16 @@ def t_post_to_chat(agent, a):
         raise ToolError("text must be 1 to 4,000 characters.")
     text = text.strip()
     guard(agent, text)
-    command, old = agent_write(agent, "post_to_chat", a, {"chat": str(a.get("chat") or "").strip(), "text": text})
+    fields = {"chat": str(a.get("chat") or "").strip(), "text": text}
+    command, old = agent_write(agent, "post_to_chat", a, fields)
     if old:
         return old["text"]
     if chat_paused():
         raise ToolError("Refused: the owner turned on Pause all for chat apps. Nothing was sent.")
     with LOCK:
         place = telegram_place(agent, a.get("chat"))
+        effect = project_effect(agent, call_bound_task(agent, a), "post_to_chat", command[1],
+                                {"chat": f"{place['account']} {place['chat']}", "text": text})     # one for a case
         t0 = now()
         with transaction():
             item = chat_queue("message", place["account"], t0, chat=place["chat"], text=text, reply_to=None)
@@ -4729,6 +4734,7 @@ def t_post_to_chat(agent, a):
                                    f"item {item}"))
             answer = f"Queued for {telegram_place_words(place)} as outbound item {item}: the bridge sends it now."
             keep_command(command, {"text": answer}, t0)
+            project_effect_row(effect)
     return answer
 
 

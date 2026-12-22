@@ -214,12 +214,12 @@ class ServerKind(Access):
             self.assertIn("and to no other agent, the manager neither", hub.grant_check("lead", "server:db-9", "read"))
         status, answer = self.owner("/ui/resources/take", resource="server:web-1", agent="vps")
         self.assertEqual(status, 409)
-        self.assertIn("A server goes with its business: the owner's app gives each server to the DevOps agent of "
-                      "the business whose Tailscale tag it carries", answer["error"])
+        self.assertIn("Founderizer gives server access only to the DevOps agent for the business identified by the "
+                      "server’s private network tag", answer["error"])
         status, answer = self.owner("/ui/resources", resource="server:web-1", policy={"max": "read"},
                                     base_sha256=self.team_sha())
         self.assertEqual(status, 400, answer)
-        self.assertIn("the owner's alone to give", answer["error"])
+        self.assertIn("Only the owner can grant access to server 'server:web-1'", answer["error"])
 
     def test_an_ask_for_a_server_names_the_agent_that_holds_it(self):
         """The door-modes proposal, step 1: server:<name> is a name of needs_access, and the hub's route names the
@@ -1337,21 +1337,23 @@ class DoorTokens(Access):
         def line(n, ts, **more):
             return dict({"n": n, "ts": ts, "caller": "vps", "target": "web-1", "action": "restart", "kind": "rule",
                          "outcome": "done", "why": "a rule call"}, **more)
+        def last_record():     # a made line starts the github-reach thread, whose call can come last
+            return [c for c in StubDoor.calls if c[1].startswith("/record")][-1][1]
         made = {"target": "github:acme", "action": "repo-new", "why": "a new private repository"}
         StubDoor.answers["/record"] = (200, {"entries": [line(1, 1.0), line(2, 2.0)], "last": 2})
         hub.DOOR.update(read_at=0.0, error=None, misses=0)
         self.assertEqual(hub.door_sweep(t0=100.0), 2)
         StubDoor.answers["/record"] = (200, {"entries": [], "last": 1})        # built again, after its first call
         self.assertEqual(hub.door_sweep(t0=200.0), 0)
-        self.assertEqual((StubDoor.calls[-1][1], hub.kv_get("door_record_base")), ("/record?after=1", "2"))
+        self.assertEqual((last_record(), hub.kv_get("door_record_base")), ("/record?after=1", "2"))
         StubDoor.answers["/record"] = (200, {"entries": [line(1, 300.0, made="acme/newapp", **made)], "last": 1})
         self.assertEqual(hub.door_sweep(t0=300.0), 1)
-        self.assertEqual(StubDoor.calls[-1][1], "/record?after=0")
+        self.assertEqual(last_record(), "/record?after=0")
         self.assertTrue(hub.door_made("acme/newapp"))
         # Built again once more, and its count passed the hub's before the hub could read it: its line 1 is another.
         StubDoor.answers["/record"] = (200, {"entries": [line(1, 350.0), line(2, 351.0)], "last": 3})
         self.assertEqual(hub.door_sweep(t0=400.0), 0)
-        self.assertEqual((StubDoor.calls[-1][1], hub.kv_get("door_record_base")), ("/record?after=0", "3"))
+        self.assertEqual((last_record(), hub.kv_get("door_record_base")), ("/record?after=0", "3"))
         StubDoor.answers["/record"] = (200, {"entries": [line(1, 350.0), line(2, 351.0),
                                                          line(3, 352.0, made="acme/second", **made)], "last": 3})
         self.assertEqual(hub.door_sweep(t0=500.0), 3)
@@ -1360,7 +1362,7 @@ class DoorTokens(Access):
         self.assertTrue(hub.door_made("acme/second"))
         StubDoor.answers["/record"] = (200, {"entries": [line(3, 352.0, made="acme/second", **made)], "last": 3})
         self.assertEqual(hub.door_sweep(t0=600.0), 1)                       # the same record: nothing new
-        self.assertEqual((StubDoor.calls[-1][1], hub.kv_get("door_record_base")), ("/record?after=2", "3"))
+        self.assertEqual((last_record(), hub.kv_get("door_record_base")), ("/record?after=2", "3"))
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM door_record")["n"], 6)
 
     def test_a_refusal_in_the_read_that_brings_full_access_is_told(self):

@@ -4796,8 +4796,8 @@ GOOGLE_SECRET_FILE = "This file holds a registered secret. It was not uploaded."
 # and how many revokes of each account (a Disconnect's, or a new try of one that Google did not confirm:
 # google_revoke_again) started and ended (revokes and revoked: {email: count}), which a finish and a refresh of the same
 # account compare. A restart ends them all.
-GOOGLE = {"tokens": {}, "problems": {}, "problem_for": {}, "pending": None, "links": {}, "secrets": {}, "read_at": {},
-          "site": {}, "revokes": {}, "revoked": {}}
+GOOGLE = {"tokens": {}, "problems": {}, "problem_for": {}, "pending": None, "links": {}, "taken": set(), "secrets": {},
+          "read_at": {}, "site": {}, "revokes": {}, "revoked": {}}
 # Seconds: after Google refused Founderizer's secret, the hub reads founderizer.com again at most once a minute, so a
 # site that gives a refused secret costs one small read a minute and not one at each tool call of each agent.
 GOOGLE_READ_AGAIN = 60

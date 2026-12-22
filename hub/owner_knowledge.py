@@ -1695,7 +1695,7 @@ def attachment_knowledge(row, title):
                            f"that search_knowledge reads. Send its text as {{title, text, source}}")
     data = attachment_bytes(row)
     if data is None:
-        raise Refusal(410, f"A-{row['id']} is no longer on the hub")
+        raise Refusal(410, f"A-{row['id']} is no longer available in Founderizer.")
     text = data.decode("utf-8")
     _, dot, ending = row["name"].rpartition(".")
     if row["mime"] == "text/plain" and dot and ending.lower() not in ("txt", "text", "md", "markdown"):
@@ -1938,7 +1938,7 @@ def knowledge_delete(path):
         raise Refusal(503, code="revision_unreadable")
     if git_blob(rev, path) is None:
         owner_file_unread(path)
-        raise Refusal(404, f"{path} is not in the repository")
+        raise Refusal(404, f"Couldn't find {path} in the project.")
     users = []
     for name in agents():                   # a profile that git does not give now may list the file
         try:
@@ -1985,7 +1985,7 @@ def knowledge_replace(path, text):
     before = git_blob(rev, path)
     if before is None:
         owner_file_unread(path)
-        raise Refusal(404, f"{path} is not in the repository")
+        raise Refusal(404, f"Couldn't find {path} in the project.")
     content = knowledge_replaced(path, before, text)
     commit = commit_kit_file(path, content, f"Owner changed {path}")
     log("owner", f"changed {path} in {commit[:12]}")
@@ -2023,7 +2023,7 @@ def refresh_page(entry):
         before = git_blob(rev, entry["path"]) if rev else None
         if before is None:
             owner_file_unread(entry["path"])
-            raise Refusal(404, f"{entry['path']} is not in the repository")     # the owner deleted it meanwhile
+            raise Refusal(404, f"Couldn't find {entry['path']} in the project.")     # the owner deleted it meanwhile
         in_all = KNOWLEDGE_LIMITS["owner"][2]
         if sum(k["bytes"] for k in owner_catalog()) - len(before) + len(content) > in_all:
             raise Refusal(413, f"the owner's knowledge has room for {in_all // MIB} MiB")
@@ -2501,7 +2501,7 @@ def config_ref():
     push the owner's change to the branch that the developers hold. Call it after a fetch."""
     branch = config_branch()
     if not branch:
-        raise Refusal(409, "the hub checkout is on no branch, so it has no configuration ref")
+        raise Refusal(409, "Founderizer can’t determine which version of the settings to use.")
     if branch == CODE_BRANCH and git_kit("rev-parse", "--verify", "--quiet",
                                          f"refs/remotes/origin/{CONFIG_BRANCH}")[0] == 0:
         raise Refusal(409, f"the hub checkout is on {CODE_BRANCH}, which the developers push, while origin has "
@@ -3195,7 +3195,7 @@ def validate_status(data):
         raise ValueError("status must be an object")
     rev = data.get("revision")
     if rev is not None and not (isinstance(rev, str) and REVISION.match(rev)):
-        raise ValueError("revision must be a commit id")
+        raise ValueError("Choose a valid saved version.")
     sec, rt, system, up, ways = (data.get(k) or {} for k in ("security", "runtime", "os", "update", "access"))
     if not all(isinstance(x, dict) for x in (sec, rt, system, up, ways)):
         raise ValueError("security, runtime, os, update and access must be objects")

@@ -195,7 +195,9 @@ class RepoRefs(OwnerAPI):
         code, receipt = self.request("/ui/messages", body)
         self.assertEqual(code, 200, receipt)
         kept = hub.q1("SELECT repo_ref FROM ui_requests WHERE request_id=?", (body["request_id"],))["repo_ref"]
-        self.assertEqual(json.loads(kept), {"repo": "acme/web", "branch": "fix/cart", "sha": SHA})
+        # and what the check of its commit found: this hub has no GitHub App (test_repo_handoff has each state)
+        self.assertEqual({k: v for k, v in json.loads(kept).items() if k != "check"},
+                         {"repo": "acme/web", "branch": "fix/cart", "sha": SHA})
         # a replay with another ref gets the stored answer and writes no second ref, as a replay with another
         # `about` does
         again = dict(body, repo_ref={"repo": "acme/web", "branch": "other"})

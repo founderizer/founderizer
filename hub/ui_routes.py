@@ -700,7 +700,7 @@ class UiRoutes:
             chat_file_check(data, link["mime"])
         except Refusal as e:
             log(agent, f"attach_file: refused a {CHAT_FILE_KINDS[link['mime']]} of {len(data)} bytes ({e.status})")
-            return self.send(e.status, f"Not taken: {e}. Nothing is on the hub. Call attach_file for a new line.\n",
+            return self.send(e.status, f"Not taken: {str(e).rstrip('.')}. Nothing is on the hub. Call attach_file for a new line.\n",
                              plain)
         digest, t0 = attachment_write(data, link["mime"]), now()
         with transaction():
@@ -930,7 +930,7 @@ class UiRoutes:
             # after it is not in this answer, and it moves the token past this answer's (live_changes). What this app
             # gets of artifacts is of the same moment: a word that it or the computer says during the read is either
             # in this answer and its `seq`, or after both, so the next delta resets for it (app_draws' watch).
-            pages = pages_for(app)
+            pages, pictured = pages_for(app), pictures_for(app)
             result = {"schema_version": 1, "db": kv_get("db_id"), "time": at, "token": token,
                       "manager_flag": manager_flag_shown(),
                       "manager_warning": manager_warning(),
@@ -1043,7 +1043,7 @@ class UiRoutes:
             task["from_conversation"] = conversation_opened(task["id"], lambda i: task_rows.get(i) or above.get(i))
         # The needs, the messages, the reports and the duties from the rows read in the lock, after it too: with the
         # rows that they were given, these views read nothing themselves (11 November 2026).
-        result["needs"] = [need_view(r, needs_read) for r in needs]
+        result["needs"] = [need_view(r, needs_read, pictured=pictured) for r in needs]
         result["responsibilities"] = [duty_view(r, reads=duties_read) for r in duties]
         if rest:                                # owner API 1.258: no reader of the window reads a case's steps
             for duty in result["responsibilities"]:
@@ -1058,7 +1058,8 @@ class UiRoutes:
         result["reports"] = report_views(reports, report_files, outbound, report_grants(reports, grant_records, grant_team), report_pages)
         if rest:
             result["older_rows"] = {name: rows_head(name, befores[name], counted[name],
-                                                    rows_team(name, team_reads[name], conf, grant_team, pages))
+                                                    rows_team(name, team_reads[name], conf, grant_team, pages,
+                                                              pictured))
                                     for name in ROW_LISTS}
         catalog = knowledge_shown()             # a read that fails lists the catalog that the hub read last
         if catalog is not None:
@@ -2642,9 +2643,16 @@ class UiRoutes:
         session = (self.headers.get("X-Fleet-Session") or "").strip() or None
         # the device that ui_allowed found by the address and the key, read when act runs, after that check: a reading
         # of the address here came before it, and a device removed in between named the steer's place
-        return self.ui_command(f"tasks/{task_id}/steer", lambda data: task_steer_read(task_id, data),
+        found = {}
+
+        def read(data):
+            body = task_steer_read(task_id, data)
+            found["check"] = steer_handoff_ahead(task_id, body, data.get("db"), client, session,     # before LOCK
+                                                 self.ui_device)
+            return body
+        return self.ui_command(f"tasks/{task_id}/steer", read,
                                lambda body: task_steer_act(task_id, body, client, session=session,
-                                                           device=self.ui_device))
+                                                           device=self.ui_device, check=found["check"]))
 
     def ui_chat_stop(self, agent):
         """POST /ui/chats/<agent>/stop (owner feature chat_stop): the owner's press of Stop in the chat box while the

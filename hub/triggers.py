@@ -24,7 +24,7 @@ def time_zones():
 
 def whole(value, low, high, what):
     if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
-        raise ValueError(f"{what} must be a whole number from {low} to {high}")
+        raise ValueError(f"{what} must be a whole number from {low} to {high}.")
     return value
 
 
@@ -91,7 +91,7 @@ def trigger_fields(data, create):
         body["check"] = None if data.get("check") is None else trigger_check_spec(data["check"])
     if create or "agent" in data:
         if not isinstance(data.get("agent"), str) or not AGENT_NAME.match(data["agent"]):
-            raise ValueError("agent must be an agent name")
+            raise ValueError("Enter an agent’s name.")
         body["agent"] = data["agent"]
     if create or "schedule" in data:
         body["schedule"] = trigger_schedule(data.get("schedule"))
@@ -498,7 +498,7 @@ def owner_read_number(query, key, low, high):
     """The whole number of query parameter `key`, from `low` to `high`, checked before SQLite binds it (3.A4.5)."""
     value = query[key]
     if not re.fullmatch(r"[0-9]{1,19}", value) or not low <= int(value) <= high:
-        raise Refusal(400, f"{key} must be a whole number from {low} to {high}")
+        raise Refusal(400, f"{key} must be a whole number from {low} to {high}.")
     return int(value)
 
 
@@ -626,7 +626,7 @@ def triggers_read(query, generation):
     compact = owner_read_flag(query, "compact_reasons") or (summary and clean)
     agent, state = query.get("agent"), query.get("state")
     if agent is not None and not AGENT_NAME.match(agent):
-        raise Refusal(400, "agent must be an agent's name")
+        raise Refusal(400, "Enter an agent’s name.")
     if state is not None and state not in TRIGGER_READ_STATES:
         raise Refusal(400, "state must be active, paused or done")
     packed = summary and clean
@@ -2780,15 +2780,15 @@ def verify_merge(agent, items, status):
     except KitUnread:                       # not a profile that lists no file: a check that waits for a read
         listed, logins = [], set(secret_grants(agent))
         out.append({"kind": "knowledge", "ref": f"profiles/{agent}.md", "state": "not_verified",
-                    "detail": "The hub cannot read the agent's profile now."})
+                    "detail": "Founderizer can't load the agent's profile right now."})
     for path in listed:
         if isinstance(entries, UnreadCatalog):          # not a file that failed: a check that waits for a read
             out.append({"kind": "knowledge", "ref": path, "state": "not_verified",
-                        "detail": "The hub cannot read its knowledge catalog now."})
+                        "detail": "Founderizer can't load the knowledge library right now."})
             continue
         out.append({"kind": "knowledge", "ref": path, "state": "ok" if path in catalog else "failed",
                     "detail": (f"In the catalog at {rev[:7]}." if path in catalog else
-                               f"Not in the hub's knowledge catalog at {rev[:7]}.")})
+                               f"Founderizer couldn't find this in the knowledge library at {rev[:7]}.")})
     probed = {i["ref"] for i in items if i["kind"] == "login"}
     for login in sorted(logins - probed):
         out.append({"kind": "login", "ref": login, "state": "not_verified", "detail": "not probed"})
@@ -2806,10 +2806,13 @@ def verify_merge(agent, items, status):
             i.update({"detail": lifecycle.NOT_OFFERED.format(**names), "names": names} if names else {})
     out.append({"kind": "access", "ref": "sandbox", "state": "ok", "detail": start_sandbox(agents().get(agent) or {})})
     out.append({"kind": "access", "ref": "vault", "state": "ok" if vault.get("mode") else "not_verified",
-                "detail": ("The vault token is kept apart from the agent's user." if vault.get("isolated") else
-                           "The agent's user can read the vault token (file mode)." if vault.get("mode") == "file" else
-                           "The vault broker does not keep the token apart." if vault.get("mode") else
-                           "The vault mode is unknown.")})
+                "detail": ("The key that protects saved logins is stored separately from the agent's account."
+                           if vault.get("isolated") else
+                           "The agent's account can read the key that protects saved logins."
+                           if vault.get("mode") == "file" else
+                           "The key that protects saved logins isn't stored separately from the agent's account."
+                           if vault.get("mode") else
+                           "Founderizer can't determine how saved logins are protected.")})
     return out
 
 

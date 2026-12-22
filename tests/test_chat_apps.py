@@ -3077,8 +3077,8 @@ class AgentFiles(ChatApps):
         self.assertGreater(steps, 100)
         with patch.object(hub, "CHAT_FILE_UNPACK", 1 << 20), patch.object(hub, "CHAT_FILE_WORK", steps * 3 // 2):
             pictures = archive({f"p{n}.png": png_ztxt(900 << 10) for n in range(3)})     # 0.9 MiB each, 2 MiB in all
-            for name, data, words in (("PNGs", pictures, "the file unpacks to more than 2 MB, more than the hub's "
-                                                         "check for saved keys reads"),
+            for name, data, words in (("PNGs", pictures, "The file exceeds 2 MB when opened. Founderizer can’t "
+                                                         "check a file this large for saved keys."),
                                       ("PDFs", archive({"a.pdf": pdf, "b.pdf": pdf}), hub.PDF_TOO_MUCH)):
                 with self.assertRaises(hub.ReaderBound, msg=name) as refused:
                     hub.inbound_bytes_checked(data)
@@ -3182,7 +3182,7 @@ class AgentFiles(ChatApps):
             ("a.pdf", pdf(extra=b"2 0 obj << /S /J#61vaScript >> endobj\n"), 415, "a PDF that runs a script"),
             ("a.pdf", pdf((b"/Type /ObjStm /N 1 /First 4", b"5 0 << /Type /Filespec /EF << /F 6 0 R >> /EmbeddedFile 7 "
                                                          b"0 R >>")), 415, "carries a file"),
-            ("a.pdf", pdf(extra=b"trailer << /Encrypt 9 0 R >>\n"), 415, "the hub cannot read an encrypted PDF"),
+            ("a.pdf", pdf(extra=b"trailer << /Encrypt 9 0 R >>\n"), 415, "can’t check a password-protected PDF. Send a copy without a password. Nothing"),
             ("a.pdf", pdf((b"", b"BT (key " + secret + b") Tj ET")), 422, "the file holds a registered secret"),
             ("a.pdf", pdf(extra=b"2 0 obj << /Author (" + secret + b") >> endobj\n"), 422, "registered secret"),
             ("a.xlsx", b"PK\x03\x04 nothing", 415, "these bytes are not a spreadsheet"),
@@ -3212,7 +3212,7 @@ class AgentFiles(ChatApps):
             ("a.png", png((b"zTXt", b"Comment\0\0" + zlib.compress(secret))), 422, "registered secret"),
             ("a.png", png((b"iTXt", b"Comment\0\x01\0en\0\0" + zlib.compress(secret))), 422, "registered secret"),
             ("a.jpg", jpeg(b"key " + secret), 422, "registered secret"),
-            ("a.pdf", b"", 400, "the file is empty"),
+            ("a.pdf", b"", 400, "Not taken: The file is empty. Nothing"),
             # the first review, 15 November 2026: a stream with no filter, a dictionary that holds <<, an object stream
             # whose first object is binary, an embedded file with no /Type, and a key written the way a CSV, an XML
             # part or a hidden character writes it
@@ -3303,7 +3303,7 @@ class AgentFiles(ChatApps):
         with patch.object(hub, "CHAT_FILE_HASHES", 1000):
             code, said = self.put(self.line(name="a.txt")[0], ("y" * 5000 + "\n").encode())
             self.assertEqual(code, 413, said)
-            self.assertIn("too much text without spaces for the hub's check for saved keys", said)
+            self.assertIn("too much text without spaces for Founderizer to check for saved keys. Send a smaller file. Nothing", said)
         with patch.object(hub, "CHAT_FILE_MAX", 1000):
             code, said = self.put(self.line()[0], PDF_FILE + b" " * 1000)
             self.assertEqual((code, said), (413, "Not taken: a file is at most 0 MB.\n"))
@@ -3615,11 +3615,11 @@ class AgentFiles(ChatApps):
         page = chrome_pdf(b"BT /F1 12 Tf 72 712 Td " + glyphs("Invoice") + b" Tj ET")
         with patch.object(hub, "CHAT_FILE_GLYPHS", 20):              # CHROME_MAP holds 31 entries
             code, said = self.put(self.line(name="a.pdf")[0], page)
-            self.assertEqual((code, "the fonts of the PDF map more codes than the hub's check reads" in said),
+            self.assertEqual((code, "The fonts in this PDF are too complex to check" in said),
                              (413, True), said)
         with patch.object(hub, "CHAT_FILE_OBJECTS", 5):              # the page has 7 objects
             code, said = self.put(self.line(name="a.pdf")[0], page)
-            self.assertEqual((code, "the PDF holds more objects than the hub's check reads" in said), (413, True), said)
+            self.assertEqual((code, "This PDF is too complex to check" in said), (413, True), said)
         # each kind of a map's entry counts against CHAT_FILE_GLYPHS: 40 code ranges, 40 codes, 40 ranges of codes
         for entries in (b"40 begincodespacerange " + b" ".join(b"<%02X> <%02X>" % (i, i) for i in range(40)) +
                         b" endcodespacerange",
@@ -3629,13 +3629,13 @@ class AgentFiles(ChatApps):
             with self.subTest(entries=entries[:20]), patch.object(hub, "CHAT_FILE_GLYPHS", 30):
                 code, said = self.put(self.line(name="a.pdf")[0], chrome_pdf(b"BT /F1 9 Tf <0024> Tj ET", more={
                     6: (b"", entries)}))
-                self.assertEqual((code, "the fonts of the PDF map more codes than the hub's check reads" in said),
+                self.assertEqual((code, "The fonts in this PDF are too complex to check" in said),
                                  (413, True), said)
         # the objects of an object stream count against CHAT_FILE_OBJECTS
         head = b" ".join(b"%d %d" % (100 + i, 2 * i) for i in range(10)) + b" "
         packed = pdf_of({1: b"<< /Type /Catalog >>", 2: (b"/Type /ObjStm /N 10 /First %d" % len(head),
                                                        head + b"1 " * 10)})
-        with patch.object(hub, "CHAT_FILE_OBJECTS", 8), self.assertRaisesRegex(hub.Refusal, "more objects than"):
+        with patch.object(hub, "CHAT_FILE_OBJECTS", 8), self.assertRaisesRegex(hub.Refusal, "This PDF is too complex"):
             list(hub.pdf_drawn_texts(packed))
         self.assertEqual(list(hub.pdf_drawn_texts(packed)), [])
         # bytes whose first two are no zlib header give nothing, as in readers of PDFs, though raw deflate data with

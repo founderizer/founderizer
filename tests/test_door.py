@@ -3108,6 +3108,13 @@ class HubRights(Served):
         self.assertIn(("12345", "value-of-" + ref(6)[-4:]), signed)
         self.assertEqual({p for a, p in signed if a == "992"}, {""})      # signed from its file, never from memory
         self.assertEqual(self.door.repo_apps_reached(), ["one-org/shop"])
+        # whether a token reads its runs is told of its own App's installation, and never of the account's (T-14283)
+        for held, known in (({"actions": "read"}, True), ({"actions": "none"}, False), (None, False)):
+            actions = {}
+            with patch.object(self.door, "installation", lambda jwt, names: {
+                    "id": 88, "repository_selection": "selected", "account": {"login": "One-Org"}, "permissions": held}):
+                self.door.repo_apps_reached(actions=actions)
+            self.assertEqual(actions, {"one-org/shop": known})
         # an installation of that App on more than its one repository gives no token and reaches nothing
         for selection, repos in (("all", ["One-Org/Shop"]), ("selected", ["One-Org/Shop", "One-Org/Ops"])):
             door.Door.SELECTED.clear()
@@ -3116,7 +3123,8 @@ class HubRights(Served):
                                     self.secrets["token"])
             self.assertEqual(got["tokens"], [], (selection, got))
             self.assertIn("installed on more than one-org/shop", got["errors"][0]["error"])
-            self.assertEqual(self.door.repo_apps_reached(), [])
+            actions = {}
+            self.assertEqual((self.door.repo_apps_reached(actions=actions), actions), ([], {"one-org/shop": False}))
         door.Door.SELECTED.clear()
         scope.update(selection="selected", repos=["One-Org/Shop"])
         # the door's own App acts on no such repository, by any of its tokens
@@ -3293,7 +3301,7 @@ class HubRights(Served):
                                          "held": "https://github.com/settings/installations/79"},
                                "all": ["solo"], "repos": ["one-org/ops", "one-org/shop"],
                                "install": "https://github.com/apps/fleet-app/installations/new",
-                               "owners": ["one-org"], "own": []})
+                               "owners": ["one-org"], "own": [], "actions": [], "actions_own": {}})
         self.assertIn(("GET", "https://api.github.com/installation/repositories?per_page=100&page=1",
                        "Bearer ghs_" + "x" * 36), self.github)
         # A page that GitHub does not give is an error of the whole reading, never a short list: else the hub marks
@@ -3311,6 +3319,71 @@ class HubRights(Served):
         self.door.http = http
         self.assertEqual(self.get("/github/reach", self.secrets["record"])[0], 403)
         self.assertEqual(self.get("/github/reach", self.secrets["token"], source=ONE)[0], 403)
+
+    def test_the_reading_names_the_accounts_whose_installation_holds_actions(self):
+        """T-14283, limit 2: the hub knows whose GitHub Actions runs a token reads only when the door says it. Bugs:
+        a suspended installation counts, or one of an App that makes no token of that account, or a list that
+        mixes the repositories of two Apps; a list that the door
+        did not read whole counts; a permission in another form counts; an unreadable record of the repositories'
+        own Apps counts, though the door then makes no token at all."""
+        stubbed, installs = self.door.http, []
+
+        def http(method, url, headers, data, **more):
+            if url == "https://api.github.com/app":
+                return 200, {"slug": "fleet-app", "owner": {"login": "One-Org"}}
+            if url.startswith("https://api.github.com/app/installations?"):
+                return 200, installs
+            if url.startswith("https://api.github.com/installation/repositories"):
+                return 200, {"repositories": [{"full_name": "One-Org/Shop"}] * size[0]}
+            return stubbed(method, url, headers, data)
+        self.door.http, size = http, [1]
+
+        def said(selection="selected", login="One-Org", **more):
+            installs[:] = [dict({"id": 77, "account": {"login": login}, "repository_selection": selection}, **more)]
+            status, got = self.get("/github/reach", self.secrets["token"])
+            self.assertEqual(status, 200, got)
+            self.assertEqual(got["actions_own"], {})
+            return got["actions"]
+        for selection in ("selected", "all"):
+            for held in ("read", "write"):
+                self.assertEqual(said(selection, permissions={"actions": held}), ["one-org"])
+            for permissions in ({}, None, ["actions"], {"actions": "none"}, {"actions": True}, {"contents": "write"}):
+                self.assertEqual(said(selection, permissions=permissions), [], permissions)
+            self.assertEqual(said(selection, permissions={"actions": "read"}, suspended_at="2026-12-01"), [])
+        # the App of the door's one line makes the tokens of an account with no line of its own (sole_app)
+        self.assertEqual(said("all", "newer", permissions={"actions": "read"}), ["newer"])
+        size[0] = 100       # each page is full: more repositories than the door reads
+        self.assertEqual(said(permissions={"actions": "read"}), [])
+        size[0] = 1
+        # with two Apps, an account's own line decides: the other App's installation there makes no token
+        data = json.loads(json.dumps(ACCESS))
+        data["credentials"]["github:two-org"] = {"secret": data["credentials"]["github:one-org"]["secret"],
+                                                 "app_id": "999"}
+        self.write_access(data)
+        jwt = door.door_providers.app_jwt
+        with patch.object(door.door_providers, "app_jwt", lambda app_id, key: f"app-{app_id}"):
+            one, both, chosen = http, {"app-12345": "read", "app-999": None}, ["all"]
+
+            def two(method, url, headers, data, **more):
+                if url.startswith("https://api.github.com/app/installations?"):
+                    held = both[headers["Authorization"][7:]]
+                    return 200, [{"id": 77, "account": {"login": "One-Org"}, "repository_selection": chosen[0],
+                                  "permissions": {"actions": held}}]
+                return one(method, url, headers, data, **more)
+            self.door.http = two
+            self.assertEqual(self.get("/github/reach", self.secrets["token"])[1]["actions"], ["one-org"])
+            # with lists, `repos` holds those of both Apps, and does not say which one the token reads
+            chosen[0] = "selected"
+            self.assertEqual(self.get("/github/reach", self.secrets["token"])[1]["actions"], [])
+            chosen[0] = "all"
+            both.update({"app-12345": None, "app-999": "read"})
+            self.assertEqual(self.get("/github/reach", self.secrets["token"])[1]["actions"], [])
+        self.assertIs(door.door_providers.app_jwt, jwt)
+        self.door.http = http
+        self.write_access(ACCESS)
+        with open(self.root + door.REPO_APPS_FILE, "w") as f:
+            f.write("[]")
+        self.assertEqual(said("all", permissions={"actions": "read"}), [])
 
     def test_every_repository_that_the_apps_reach_is_listed_for_the_hub(self):
         """9 November 2026, the app's list that gives an agent its repositories: unlike /github/reach it lists an

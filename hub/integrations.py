@@ -1318,6 +1318,15 @@ def google_link_alive(agent, rid):
                    for v in GOOGLE["links"].values())
 
 
+def google_link_unused(agent, rid):
+    """True when the upload link of this write ended and no upload took it: nothing was written, and nothing will be.
+    An upload that runs took its link before its receipt says so."""
+    if google_link_alive(agent, rid):
+        return False
+    with GOOGLE_LOCK:
+        return (agent, rid) not in GOOGLE["taken"]
+
+
 def google_begin(agent, tool, a, fields, receipt=None, before=None):
     """(command, receipt of a repeat): a write's receipt, {"state": "started"} by default, stored before the hub calls
     Google. Under LOCK, so that only one call of a request_id writes. before(): a last check, such as a daily limit."""
@@ -1332,8 +1341,10 @@ def google_begin(agent, tool, a, fields, receipt=None, before=None):
                 gate(agent, tid, tool, a)
             if before:
                 before()
+            effect = project_effect(agent, tid, tool, command[1], fields)      # routed work: one effect for a case
             with transaction():
                 keep_command(command, receipt or {"state": "started"}, now())
+                project_effect_row(effect)
     return command, old
 
 
@@ -2463,7 +2474,8 @@ def duty_person(tid):
         if len(seen) >= TASK_WALK:
             return NO_PERSON
         seen.add(at)
-        row = read_row("SELECT t.parent, t.follows, COALESCE(t.responsibility, c.responsibility, g.responsibility) "
+        row = read_row(f"SELECT t.parent, {project_before_sql()} follows, "
+                       "COALESCE(t.responsibility, c.responsibility, g.responsibility) "
                        "duty FROM tasks t LEFT JOIN duty_cases c ON c.id=t.duty_case LEFT JOIN triggers g ON "
                        "g.id=t.trigger_id WHERE t.id=?", (at,))
         if row is None:

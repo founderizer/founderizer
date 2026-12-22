@@ -52,7 +52,7 @@ PDF = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R
 def load_tests(loader, _tests, _pattern):
     """Only this file's checks: the harness comes from test_mobile, whose own tests stay in their own file."""
     suite = unittest.TestSuite()
-    for cls in (Draws, Questions, Items, StepsGuard):
+    for cls in (Draws, Questions, Items, EachApp, StepsGuard):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -136,6 +136,37 @@ class Draws(DrawsCase):
             self.read(PHONE, phone, path=path)                  # an app of before: no header
             self.assertEqual(hub.app_not_drawing(NAME), "device/iphone", path)
         self.assertEqual(self.said(), {"computer": [NAME]})
+
+    def test_a_read_of_the_owner_tools_on_a_device_says_nothing_of_its_app(self):
+        """The believable bugs: a local AI's program on a PC or a second Mac shares the key of the app there, so its
+        read, which has no X-Fleet-Draws, turns the app's features off until the app reads again; or its own header
+        speaks for that app; or an app of before counts as such a program."""
+        phone = self.enrolled()
+        app, tool = "founderizer-windows/1/test", "founderizer-mcp/1/test"
+        reads = ("/ui/state?head=1", "/ui/state", "/ui/mobile", f"/ui/stream?since=0&db={hub.kv_get('db_id')}")
+
+        def read(path, **headers):
+            """One read by the device's key. HEAD, so that the stream ends after its head."""
+            request = urllib.request.Request(self.base + path, method="HEAD", headers=dict(
+                {"X-Test-Source": PHONE, "Authorization": "Bearer " + phone},
+                **{name.replace("_", "-"): value for name, value in headers.items()}))
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=30) as answer:
+                self.assertEqual(answer.status, 200)
+
+        for path in reads:
+            for who in ({"X_Fleet_Client": tool}, {"X_Fleet_Client": app, "X_Fleet_Session": "claude-code/one"},
+                        {"User_Agent": "founderizer-owner/1"}, {"User_Agent": "founderizer-cli/1"}):
+                with self.subTest(path=path, who=who):
+                    read(path, X_Fleet_Client=app, X_Fleet_Draws=NAME)
+                    self.assertEqual(self.said(), {"device/iphone": [NAME]})
+                    read(path, **who)
+                    self.assertEqual(self.said(), {"device/iphone": [NAME]})
+                    read(path, X_Fleet_Draws="", **who)
+                    self.assertEqual(self.said(), {"device/iphone": [NAME]})
+                    read(path, X_Fleet_Client=app)                  # the app itself, of a build of before
+                    self.assertEqual(self.said(), {})
+                    read(path, X_Fleet_Draws=NAME, **who)
+                    self.assertEqual(self.said(), {})
 
     def test_a_new_key_a_new_enrollment_and_another_generation_each_end_the_word(self):
         """The believable bug: a restored hub, a computer with a new key or a new phone with an old name takes the
@@ -407,15 +438,18 @@ class Questions(PicturesCase):
                                                "pictures": [f"A-{mine}"]})
         self.assertEqual(str(refused.exception), "Refused: a narrowed conversation sends no file. Nothing was asked.")
         self.assertEqual(self.count("questions"), 0)
-        # a session that can send a file up has the field, and reads where a picture goes; the manager reads no such
-        # word, because no tool of its own takes pictures
+        # a session that can send a file up has the field, and reads where a picture goes; the manager reads the words
+        # of its own tool, whatever the owner's apps draw (no app of this test said anything)
         tools = fields("wes", self.work)
         self.assertIn("pictures", tools["ask_my_requester"]["inputSchema"]["properties"])
         self.assertTrue(tools["ask_my_requester"]["description"].endswith(
             " When the answer is a choice between things that must be seen (ads, designs), send them in pictures."))
         self.assertTrue(tools["attach_file"]["description"].endswith(
             " A PNG or JPEG picture can also go in pictures of ask_my_requester."))
-        self.assertEqual(told(fields("manager", None)), [])
+        own = fields("manager", None)
+        self.assertEqual(sorted(told(own)), ["attach_file", "raise_needs_you"])
+        self.assertTrue(own["attach_file"]["description"].endswith(
+            " A PNG or JPEG picture can also go in pictures of raise_needs_you."))
         # the picture of a question that is with a lead: not in a session that a person outside the fleet drives, and
         # not once the lead's Shell box is off
         self.assertFalse(self.ask([f"A-{mine}"])[1])
@@ -430,16 +464,11 @@ class Questions(PicturesCase):
 
 
 OPTIONS = ["Dark, the bottle", "Orange, big words", "Blue, the morning"]
-NOT_DRAWN = ("The owner's apps do not show pictures on a card yet. Nothing was raised. Raise the item again with no "
-             "pictures, with options whose words say what each choice is. If the owner must see the pictures to "
-             "choose, send your own files to them first with message_owner (files). Say nothing of this to the "
-             "owner: it needs nothing from them.")
 SEAL_KEY = bytes(range(32))                         # a phone's own key for the sealed part of a ping
 
 
 class Items(PicturesCase):
-    """H-C: the manager puts one picture on each option of a Needs-you item, while each app of the owner's draws
-    pictures. The Mac app of these tests said so (setUp); the iPhone of this fleet has no key until a test gives it
+    """H-C: the manager puts one picture on each option of a Needs-you item. The Mac app of these tests said so (setUp); the iPhone of this fleet has no key until a test gives it
     one."""
 
     def setUp(self):
@@ -511,36 +540,6 @@ class Items(PicturesCase):
         self.assertIn(f"Answer to Needs-you N-{nid} (Which ad goes out?): Dark, the bottle Their choice has the "
                       f"picture A-{dark} (dark.png).", self.told())
         self.assertEqual(self.item(nid)["answer"], "Dark, the bottle")      # the stored answer is the option's words
-
-    def test_while_an_app_does_not_draw_pictures_no_item_takes_one_and_no_tool_names_them(self):
-        """The believable bug: an item is raised whose pictures no app shows, so the owner chooses blind; or the
-        manager of a fleet whose apps draw none reads of pictures in its tools."""
-        tools = lambda: {t["name"]: t for t in hub.tools_for("manager")}
-        fields = lambda: tools()["raise_needs_you"]["inputSchema"]["properties"]
-        pictures = self.three()
-        self.assertIn("pictures", fields())                     # the Mac draws them, and no device has a key
-        self.assertTrue(tools()["attach_file"]["description"].endswith(
-            " A PNG or JPEG picture can also go in pictures of raise_needs_you."))
-        open_contract = hub.tool_contract("manager")
-        phone = self.enrolled()                                 # a phone takes its key, and its app says nothing
-        hub.save_push_token("iphone", "ab" * 32, "production")  # it rings for each item that is raised
-        self.assertNotIn("pictures", fields())
-        self.assertNotIn("pictures", json.dumps(tools()))       # no word of them in any tool of the manager
-        self.assertNotEqual(hub.tool_contract("manager"), open_contract)
-        self.nothing_was_raised(NOT_DRAWN, pictures)
-        self.nothing_was_raised(NOT_DRAWN, ["not an id"], options=None, needs_agent="wes")  # first of all its checks
-        self.assertIn("raise_needs_you: pictures refused, the owner device iphone does not draw them",
-                      [r["what"] for r in hub.q("SELECT what FROM log WHERE agent='manager'")])
-        self.assertFalse(self.raise_item()[1])                  # the item of before is raised as before,
-        self.assertEqual(self.count("pings"), 1)                # and the phone rings for it
-        self.read(PHONE, phone, draws=NAME, path="/ui/mobile")
-        self.assertEqual(hub.tool_contract("manager"), open_contract)
-        nid, _ = self.raised(pictures)
-        self.assertEqual(len(self.item(nid)["pictures"]), 3)
-        self.read(present=True)                                 # a Mac app of before, in front
-        self.nothing_was_raised(NOT_DRAWN, self.three())
-        self.assertIn("raise_needs_you: pictures refused, the owner's computer does not draw them",
-                      [r["what"] for r in hub.q("SELECT what FROM log WHERE agent='manager'")])
 
     def test_an_app_of_before_answers_an_item_with_pictures_as_it_answers_each_item(self):
         """The believable bug: the new field changes what an app of before reads or what its answer does: options
@@ -672,7 +671,8 @@ class Items(PicturesCase):
         loose = self.sent_up("manager", "loose.png", png(1500))
         nid, _ = self.raised(pictures)
         read = lambda aid: self.raw(f"/ui/attachments/{aid}?db=test-generation", source=PHONE, token=phone)
-        self.assertEqual([p["id"] for p in self.item(nid, "/ui/mobile", source=PHONE, token=phone)["pictures"]],
+        self.assertEqual([p["id"] for p in self.item(nid, "/ui/mobile", source=PHONE, token=phone,
+                                                     headers={"X-Fleet-Draws": NAME})["pictures"]],
                          pictures)
         status, headers, body = read(pictures[1])
         self.assertEqual((status, headers["Content-Type"], body), (200, "image/png", png(1201)))
@@ -780,6 +780,172 @@ class Items(PicturesCase):
         self.assertFalse(self.raise_item(None, ["Plan B of the two", "Version A, as agreed in March"])[1])
         self.assertFalse(self.raise_item([a, b], ["Ad with 3 bottles", "A dark one"])[1])
         self.assertFalse(self.raise_item(self.three()[:2], ["Anuncio con 3 botellas", "Versión de marzo"])[1])
+
+
+class EachApp(Items):
+    """Owner API 1.285 as of 22 December 2026: the hub takes a card's pictures whatever the owner's apps draw, and each
+    app gets them by its own word. While one app does not draw them, their files stand in the chat too, before the
+    card. The Mac of these tests draws them (setUp)."""
+
+    def old_phone(self):
+        """An iPhone with a key, whose app says nothing of what it draws."""
+        return self.enrolled()
+
+    def in_chat(self):
+        """The messages of the manager to the owner that carry files: (text, the ids of the files, in order)."""
+        return [(r["text"], [f["id"] for f in hub.q("SELECT id FROM attachments WHERE report=? ORDER BY id",
+                                                    (r["id"],))])
+                for r in hub.q("SELECT id, text FROM owner_reports WHERE agent='manager' AND id IN "
+                               "(SELECT report FROM attachments) ORDER BY id")]
+
+    def on_phone(self, nid, phone, path="/ui/mobile", draws=None):
+        code, state = self.call(path, source=PHONE, token=phone,
+                                headers={"X-Fleet-Draws": draws} if draws is not None else {})
+        self.assertEqual(code, 200, state)
+        return next(n for n in state["needs"] + state.get("answered_needs", []) if n["id"] == nid)
+
+    def test_the_mac_draws_the_pictures_and_an_old_iphone_has_words_and_the_files_in_the_chat_once(self):
+        """The believable bugs: one old phone takes the pictures from every card; that phone gets tiles that it does
+        not draw; or the files come to the chat after the card, twice, or with a ring of their own."""
+        phone, pictures = self.old_phone(), self.three()
+        hub.save_push_token("iphone", "ab" * 32, "production")
+        nid, text = self.raised(pictures)
+        for path in ("/ui/state", "/ui/mobile"):
+            self.assertEqual([p["id"] for p in self.item(nid, path, headers={"X-Fleet-Draws": NAME})["pictures"]],
+                             pictures, path)
+            old = self.on_phone(nid, phone, path)
+            self.assertEqual((old["pictures"], old["options"], old["title"]), (None, OPTIONS, "Which ad goes out?"))
+        self.assertEqual(self.in_chat(), [("Which ad goes out?", pictures)])
+        said = hub.q1("SELECT created FROM owner_reports WHERE agent='manager'")["created"]
+        self.assertLess(said, hub.q1("SELECT raised FROM needs WHERE id=?", (nid,))["raised"])
+        self.assertEqual(self.count("pings"), 1)                # the card rings, and the message does not
+        self.assertIn("so the hub also put " + ", ".join(f"A-{i}" for i in pictures) + " in your chat with the "
+                      "owner, just before the card, under its title. Do not send them again.", text)
+        # the old phone reads the files of the message, and its answer is the answer of each item
+        self.assertEqual(self.raw(f"/ui/attachments/{pictures[1]}?db=test-generation", source=PHONE, token=phone)[0],
+                         200)
+        self.assertEqual(self.answer(nid, choice=0)[0], 200)
+        self.assertIn(f"Their choice has the picture A-{pictures[0]} (dark.png).", self.told())
+        self.assertIsNone(self.on_phone(nid, phone)["pictures"])        # the answered card, the same way
+
+    def test_while_each_app_draws_them_nothing_goes_to_the_chat(self):
+        """The believable bug: the owner of new apps alone has each picture two times."""
+        phone = self.old_phone()
+        self.read(PHONE, phone, draws=NAME, path="/ui/mobile")
+        nid, text = self.raised(self.three())
+        self.assertEqual(len(self.on_phone(nid, phone, draws=NAME)["pictures"]), 3)
+        self.assertEqual((self.in_chat(), self.count("owner_reports")), ([], 0))
+        self.assertNotIn("chat", text.split(" The card shows each picture", 1)[1])
+
+    def test_while_no_app_draws_them_the_card_is_raised_in_words(self):
+        """The believable bug: a fleet with old apps alone still gets the refusal, and the manager's tool hides the
+        field."""
+        self.read(present=True)                                 # a Mac app of before, in front
+        phone, pictures = self.old_phone(), self.three()
+        fields = next(t for t in hub.tools_for("manager") if t["name"] == "raise_needs_you")["inputSchema"]
+        self.assertIn("pictures", fields["properties"])
+        nid, _ = self.raised(pictures)
+        self.assertIsNone(self.item(nid)["pictures"])
+        self.assertIsNone(self.on_phone(nid, phone)["pictures"])
+        self.assertEqual(self.in_chat(), [("Which ad goes out?", pictures)])
+        self.assertEqual(self.item(nid)["options"], OPTIONS)
+        # a connected app is no app of the owner's that draws a card: it reads what the item holds, as before
+        with hub.state_moment():
+            self.assertTrue(hub.pictures_for(None))
+            self.assertFalse(hub.pictures_for("computer"))
+
+    def test_a_card_that_takes_the_place_of_another_sends_only_its_new_files(self):
+        """The believable bugs: each new wording of a card puts the same pictures in the chat again, or the card is
+        refused because its pictures "went with a message"."""
+        self.old_phone()
+        a, b, c = self.three()
+        first, _ = self.raised([a, b], OPTIONS[:2])
+        second, text = self.raised([b, a], ["Orange, larger words", "Dark, the bottle"], replaces=f"N-{first}")
+        self.assertEqual(self.in_chat(), [("Which ad goes out?", [a, b])])
+        self.assertNotIn("so the hub also put", text)
+        third, text = self.raised([a, c], ["Dark, the bottle", "Blue, the morning"], replaces=f"N-{second}",
+                                  title="Dark or blue?")
+        self.assertEqual(self.in_chat(), [("Which ad goes out?", [a, b]), ("Dark or blue?", [c])])
+        self.assertIn(f"so the hub also put A-{c} in your chat", text)
+        # an item that has its answer holds its pictures no more, also when the chat has them
+        self.assertEqual(self.answer(third, answer="Show me the dark one alone")[0], 200)
+        fourth, _ = self.raised([a], ["Use the dark one"])
+        self.assertEqual([p["id"] for p in self.item(fourth)["pictures"]], [a])
+        self.assertEqual(len(self.in_chat()), 2)
+        # a file that went with a message of the manager's own stays refused, as before
+        went = self.sent_up("manager", "went.png", png(1700))
+        hub.q("UPDATE attachments SET report=7, carried=? WHERE id=?", (hub.now(), went))
+        self.nothing_was_raised(f"A-{went} went with a message already: send it up again with attach_file. Nothing "
+                                f"was raised.", [went], ["Use this one"])
+
+    def test_a_card_that_does_not_come_leaves_nothing_in_the_chat(self):
+        """The believable bug: the message and the card are two writes, so a card that fails leaves its pictures in
+        the chat with no card, and the manager's next try puts them there again."""
+        self.old_phone()
+        pictures = self.three()
+        self.nothing_was_raised("pictures has one picture for each option, in the same order: you gave 2 pictures for "
+                                "3 options. Nothing was raised.", pictures[:2])
+        with patch.object(hub, "need_takes_pictures", side_effect=hub.ToolError("Stopped here.")):
+            self.assertTrue(self.raise_item(pictures)[1])
+        self.assertEqual((self.count("needs"), self.count("owner_reports"), self.in_chat()), (0, 0, []))
+        self.raised(pictures)
+        self.assertEqual(self.in_chat(), [("Which ad goes out?", pictures)])
+
+    def test_a_mac_that_updates_gets_the_pictures_of_an_older_card(self):
+        """The believable bug: a Mac keeps the block of rows that it read in words, because the mark of the block is
+        the same for each app, so after its update the card still has no pictures; or the marks of an app that draws
+        them change, so that each app reads all its rows again."""
+        nid, _ = self.raised(self.three())
+        self.assertEqual(self.answer(nid, choice=0)[0], 200)
+        for _ in range(3 * hub.ROWS_BLOCK["needs"] + hub.ROWS_KEEP["needs"]):       # the card is an older row
+            hub.ins("INSERT INTO needs(title,why,todo,raised,by,answer,answered) VALUES('t','w','d',1,'manager','y',2)")
+
+        def older(draws):
+            self.read(draws=draws, present=True)                # what the Mac app in front says that it draws
+            head = self.read(path="/ui/older?db=test-generation&list=needs")
+            block = self.read(path="/ui/older?db=test-generation&list=needs&from=0")
+            pictures = next(n for n in block["needs"] if n["id"] == nid)["pictures"]
+            self.assertEqual(head["blocks"][0]["mark"], block["mark"])
+            return head["mark"], block["mark"], pictures and [p["name"] for p in pictures]
+        drawn, words = older(NAME), older(None)
+        self.assertEqual((words[2], drawn[2]), (None, ["dark.png", "orange.png", "blue.png"]))
+        self.assertTrue(words[0] != drawn[0] and words[1] != drawn[1], (words, drawn))
+        self.assertEqual((drawn[0].count("."), drawn[1].count(".")), (2, 1), drawn)         # the marks of before
+        self.assertEqual((older(NAME), older(None)), (drawn, words))                        # the new build, and back
+
+    def test_a_delta_gives_each_app_the_card_as_its_whole_read_does(self):
+        """The believable bug: the whole state follows the app's word and the change after it does not, so an old phone
+        gets tiles, or a new one loses them, at the next change of the card."""
+        phone = self.old_phone()
+        for draws in (None, NAME):
+            with self.subTest(draws=draws):
+                said = {"X-Fleet-Draws": draws} if draws else {}
+                call = lambda path: self.call(path, source=PHONE, token=phone, headers=said)[1]
+                seq = call("/ui/state")["seq"]
+                nid, _ = self.raised(self.three())
+                full = self.on_phone(nid, phone, "/ui/state", draws)
+                changed = call(f"/ui/state?since={seq}&db=test-generation")
+                self.assertFalse(changed["reset"], changed)
+                value = next(c["value"] for c in changed["changes"] if (c["kind"], str(c["key"])) == ("needs", str(nid)))
+                self.assertEqual(value["pictures"], full["pictures"])
+                self.assertEqual(value["pictures"] is None, draws is None)
+                # the same card wherever the phone's own delta holds it
+                cards = []
+
+                def walk(v):
+                    if isinstance(v, dict) and v.get("id") == nid and "todo" in v:
+                        cards.append(v["pictures"])
+                    for each in v.values() if isinstance(v, dict) else v if isinstance(v, list) else ():
+                        walk(each)
+                walk(call(f"/ui/state?since={seq}&db=test-generation&view=mobile"))
+                self.assertTrue(cards)
+                self.assertEqual(cards, [full["pictures"]] * len(cards))
+                at = call(f"/ui/state?since={seq}&db=test-generation&view=mobile")["seq"]
+                self.assertEqual(self.answer(nid, choice=0)[0], 200)
+                cards.clear()                                   # the phone's list of answered cards
+                walk(call(f"/ui/state?since={at}&db=test-generation&view=mobile"))
+                self.assertTrue(cards)
+                self.assertEqual(cards, [full["pictures"]] * len(cards))
 
 
 class StepsGuard(PicturesCase):

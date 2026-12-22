@@ -1048,12 +1048,12 @@ class Resources(OwnerAPI):
                 hub.validate_team(dict(json.loads(json.dumps(TEAM)), resources=pool))
             return str(got.exception)
         self.assertIn("with a kind of", bad({"vpn:acme": {"max": "use"}}))
-        self.assertIn("is no secret that this team has", bad({"secret:bws://" + "0" * 8 + "-0000-0000-0000-" +
+        self.assertIn("listed as a secret", bad({"secret:bws://" + "0" * 8 + "-0000-0000-0000-" +
                                                               "0" * 12: {"max": "use"}}))
-        self.assertIn("is no MCP server that this team has", bad({"tool:nope": {"max": "use"}}))
+        self.assertIn("listed as a MCP server", bad({"tool:nope": {"max": "use"}}))
         self.assertIn("in lower case", bad({"REPO:Acme/Web": {"max": "read"}}))
-        self.assertIn("is no email address", bad({"gmail:not-an-email": {"max": "read"}}))
-        self.assertIn("max must be one of", bad({"repo:acme/web": {"max": "admin"}}))
+        self.assertIn("enter a valid email address", bad({"gmail:not-an-email": {"max": "read"}}))
+        self.assertIn("choose one of these maximum access levels", bad({"repo:acme/web": {"max": "admin"}}))
         self.assertIn('to is "workers"', bad({"repo:acme/web": {"max": "read", "to": "nosuch"}}))
         self.assertIn("needs max", bad({"repo:acme/web": {}}))
         self.assertIn("needs max", bad({"repo:acme/web": {"max": "read", "extra": 1}}))

@@ -2423,6 +2423,8 @@ TASK_CASE_COLUMNS = {
     "needs.door_task_id": "no: an owner's card about one task",
     "needs.takeover_task": "no: an owner's card about one task",
     "jobs.task": "no: a vault job of one task",
+    "readiness_rows.job": "no: a job of a project's readiness record (backup, DNS/domain), not a task (G-19 step 5)",
+    "readiness_agent_reads.job": "no: the job of an agent's own read of a readiness row, not a task (G-19 step 9)",
     "parent_holds.parent": "no: the owner's hold of a task's subtasks, which tasks.parent holds",
     "capp_tokens.parent": "no: a connected app's token, not a task",
     "conversation_messages.task": "no: a person's conversation's message about one task",

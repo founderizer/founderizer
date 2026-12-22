@@ -334,12 +334,12 @@ def notes_restore(agent, revision, t0):
     cur = notes_row(agent)
     old = q1("SELECT * FROM agent_notes WHERE agent=? AND revision=? AND person IS NULL", (agent, revision))
     if not old:
-        raise Refusal(404, f"{agent}'s notes have no revision {revision}" +
-                      (f": they have revisions 1 to {cur['revision']}" if cur else ": it has written no notes"))
+        raise Refusal(404, f"The notes for {agent} don't include version {revision}" +
+                      (f": they have revisions 1 to {cur['revision']}" if cur else ": it has written no notes") + ".")
     text = mask_secrets(old["text"])
     if text == mask_secrets(cur["text"]):
-        raise Refusal(409, f"revision {revision} has the words of {agent}'s notes as they stand now (revision "
-                           f"{cur['revision']}): nothing changes")
+        raise Refusal(409, (f"Version {revision} matches the current notes for {agent} (version {cur['revision']}). No "
+                            "changes were made."))
     with transaction():
         rid = notes_save(agent, text, f"Restored version {revision}", "owner", t0)    # the app shows it as written
         new = DB.execute("SELECT revision FROM agent_notes WHERE id=?", (rid,)).fetchone()["revision"]
@@ -540,7 +540,7 @@ def duty_fields(data, create):
     body = {}
     if create or "agent" in data:
         if not isinstance(data.get("agent"), str) or not AGENT_NAME.match(data["agent"]):
-            raise ValueError("agent must be an agent name")
+            raise ValueError("Enter an agent’s name.")
         body["agent"] = data["agent"]
     if create or "text" in data:
         body["text"] = goal_text(data.get("text"), "text", DUTY_WORDS_MAX)
@@ -557,7 +557,7 @@ def duty_fields(data, create):
         names, catalog = data["servers"], tool_catalog(TEAM)
         if not isinstance(names, list) or len(names) > 8 or len(set(names)) != len(names) or \
                 not all(isinstance(n, str) and n in catalog for n in names):
-            raise ValueError("servers must be a list of at most 8 different MCP servers of team.json")
+            raise ValueError("Choose up to 8 different tools connected to your team.")
         body["servers"] = list(names)
     if "lists" in data:         # support plan F4, K2: the owner's file whose lists give its sessions' typed values
         path = data["lists"] or None
@@ -1188,7 +1188,7 @@ def w1_locked_refusal(agent):
     if w1_runtime_held(agent):
         return W1_RUNTIME_WAITS     # no runtime words on his screen: the manager's line has them (w1_runtime_line)
     if not {SHELL_BOX, STABLE_START, W1_LOCKED} <= set(start_features(agent)) or locked_form_refusal(agent):
-        return f"{agent_name(agent)} runs no work for one person yet: Fleet on its computer needs an update."
+        return f"{agent_name(agent)} can't run tasks for a specific person yet. Update Founderizer on its computer."
     return None
 
 
@@ -2140,7 +2140,7 @@ def duty_state_change(r, action, by, note="", command=None, receipt=None):
     if action not in DUTY_ACTIONS:
         raise Refusal(400, "action must be pause, resume, retire or reopen")
     if r["state"] not in DUTY_ACTIONS[action]:
-        raise Refusal(409, f"{rref(r['id'])} is {r['state']}; {action} does not apply")
+        raise Refusal(409, f"{rref(r['id'])} is {r['state']}. The following doesn't apply: {action}.")
     with transaction():
         return duty_state_change_rows(r, action, by, t0, note, command, receipt)
 
@@ -2153,7 +2153,7 @@ def duty_state_change_rows(r, action, by, t0, note="", command=None, receipt=Non
     if action not in DUTY_ACTIONS:
         raise Refusal(400, "action must be pause, resume, retire or reopen")
     if r["state"] not in DUTY_ACTIONS[action]:
-        raise Refusal(409, f"{rref(r['id'])} is {r['state']}; {action} does not apply")
+        raise Refusal(409, f"{rref(r['id'])} is {r['state']}. The following doesn't apply: {action}.")
     open_cases = duty_state_rows(r, action, by, note, t0)
     cases = ", ".join(f"C-{c}" for c in open_cases) or "none"
     say = {"pause": f"paused. Its watches are paused. Its open cases stay: {cases}.",
@@ -5661,7 +5661,7 @@ class DutyPage:
         if text is None:
             value = default
         elif not re.fullmatch("[0-9]{1,19}", text) or not low <= (value := int(text)) <= high:
-            raise Refusal(400, f"{key} must be a whole number from {low} to {high}")
+            raise Refusal(400, f"{key} must be a whole number from {low} to {high}.")
         self.args[key] = value
         return value
 

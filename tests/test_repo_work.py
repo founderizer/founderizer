@@ -131,9 +131,9 @@ class RepoWork(OwnerAPI):
         self.assertEqual([e["task"] for e in self.work("Acme/WEB")["open"]], [tid])
         self.assertEqual(self.work("Acme/WEB")["repo"], REPO)
         for bad in ("acme", "acme/web/x", "", "acme%20web/x", "/web"):
-            self.assertEqual(self.work(bad, status=400)["error"], "repo must be owner/name", bad)
+            self.assertEqual(self.work(bad, status=400)["error"], "Enter the GitHub project in the format owner/project.", bad)
         code, answer = self.request(f"/ui/repo-work?db={DB}")
-        self.assertEqual((code, answer["error"]), (400, "repo must be owner/name"))
+        self.assertEqual((code, answer["error"]), (400, "Enter the GitHub project in the format owner/project."))
 
     def test_another_generation_is_refused(self):
         code, _ = self.request(f"/ui/repo-work?repo={REPO}&db=other-generation")

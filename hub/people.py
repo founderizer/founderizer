@@ -689,7 +689,8 @@ def task_person(tid, reads=False):
             if len(seen) >= TASK_WALK:
                 return NO_PERSON
             seen.add(at)
-            row = read_row("SELECT t.id, t.owner, t.parent, t.follows, t.scope_person, t.source_conversation, "
+            row = read_row(f"SELECT t.id, t.owner, t.parent, {project_before_sql()} follows, t.scope_person, "
+                           "t.source_conversation, "
                            f"l.label, substr(t.details, 1, {HISTORY_CHAT_TASK_HEAD}) head FROM tasks t LEFT JOIN "
                            f"task_labels l ON l.task=t.id WHERE t.id=?", (at,))
             if row is None:

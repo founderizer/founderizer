@@ -1050,13 +1050,35 @@ CREATE TABLE IF NOT EXISTS backlog_notices(item_id INTEGER NOT NULL, kind TEXT N
 CREATE TABLE IF NOT EXISTS backlog_events(id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, at REAL NOT NULL,
   by TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_backlog_events_item ON backlog_events(item_id, id DESC);
+-- A project's readiness record (hub/readiness.py, G-19 step 5): one row for each (project, environment, job), in the
+-- columns of the DevOps teams' readiness.csv in their order. state is "ready", "blocked: <next step>" or
+-- "n/a: <reason>" (project_routing.form_problem refuses any other), and the evidence of a ready row carries a UTC
+-- time. The agents' names are words of the CSV, as a DevOps team wrote them: no rename follows them. checked_by is
+-- the agent whose write brought the row ("hub" for the hub's own check), and source the sha256 of the team's file
+-- that it came from, kept whole in kv (readiness_file:...).
+CREATE TABLE IF NOT EXISTS readiness_rows(project TEXT NOT NULL, environment TEXT NOT NULL, job TEXT NOT NULL,
+  responsible TEXT NOT NULL DEFAULT '', backup TEXT NOT NULL DEFAULT '', access TEXT NOT NULL DEFAULT '',
+  evidence TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, owner_only TEXT NOT NULL DEFAULT '',
+  checked_by TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', updated REAL NOT NULL,
+  PRIMARY KEY(project, environment, job)) WITHOUT ROWID;
+-- Each agent's own read of a readiness row (hub/readiness.py readiness_reads): one per project, environment, job, agent
+-- and repository (repo: the one that the hub read; '' for a read of no repository's, which is the row's environment's
+-- when that is a repository), so the primary's and the backup's reads are two records and neither write replaces the
+-- other, and a scope that maps several repositories has a read of each (readiness_row_repos). A build read
+-- keeps its target: the workflow that the row named, its id, the commit and the run that it read, and the number of the
+-- hub's reading of the repository that it was made with (readiness_target_problem).
+CREATE TABLE IF NOT EXISTS readiness_agent_reads(project TEXT NOT NULL, environment TEXT NOT NULL, job TEXT NOT NULL,
+  agent TEXT NOT NULL, repo TEXT NOT NULL DEFAULT '', at REAL NOT NULL, updated REAL NOT NULL,
+  evidence TEXT NOT NULL DEFAULT '', workflow TEXT NOT NULL DEFAULT '', workflow_id INTEGER, sha TEXT NOT NULL DEFAULT '',
+  run INTEGER, reading INTEGER,
+  PRIMARY KEY(project, environment, job, agent, repo)) WITHOUT ROWID;
 -- Review verdicts (step R1 of the review plan of 20 December 2026, hub/tasks.py "review verdicts"): each review task,
 -- the PR and the exact head that it reads (review_task_open; R2's rota opens them); each verdict of one (review_verdict,
 -- one for each task and each agent of a head), with whether it counts and why; and the trial: for each PR and head, what each rule of
 -- reviews.required would give now, which the owner's cards read.
 CREATE TABLE IF NOT EXISTS review_tasks(task INTEGER PRIMARY KEY, repo TEXT NOT NULL, pr INTEGER NOT NULL,
   head TEXT NOT NULL, branch TEXT NOT NULL, lines INTEGER NOT NULL, files TEXT NOT NULL, protected INTEGER NOT NULL,
-  build_task INTEGER, lead TEXT, builder TEXT, created REAL NOT NULL);
+  build_task INTEGER, lead TEXT, builder TEXT, created REAL NOT NULL, commits TEXT, pushers TEXT);
 CREATE INDEX IF NOT EXISTS review_task_head ON review_tasks(repo, pr, head);
 CREATE TABLE IF NOT EXISTS review_verdicts(id INTEGER PRIMARY KEY, task INTEGER NOT NULL UNIQUE, repo TEXT NOT NULL,
   pr INTEGER NOT NULL, head TEXT NOT NULL, agent TEXT NOT NULL, verdict TEXT NOT NULL, findings TEXT NOT NULL,
@@ -2467,7 +2489,7 @@ def save_secret_note(ref, note, by):
     catalog = dict(team.get("logins") or {})
     entry = catalog.get(ref)
     if entry is None:
-        raise Refusal(404, "no such secret")
+        raise Refusal(404, "Couldn’t find this secret.")
     name = entry.get("env") or entry["title"]
     who = "owner" if by == "owner" else "agent"
     if (entry.get("note") or "") == note and (not note or entry.get("note_by") == who):

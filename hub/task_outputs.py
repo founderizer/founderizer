@@ -1297,11 +1297,13 @@ def blob_key():
             try:
                 sealed_write(path, BLOB_KEY_NAME, {"key": atrest.new_key().hex()}, part=False, prefix=".blobs-key.")
             except OSError as e:
-                raise BlobFault(503, f"the hub could not make the key of its stored files: {e.strerror or e}") from None
+                raise BlobFault(503, ("Founderizer couldn’t create a key to protect saved files. Details: "
+                                      f"{e.strerror or e}")) from None
             data, problem, _form = sealed_read(path, BLOB_KEY_NAME)
         text = data.get("key") if isinstance(data, dict) else None
         if problem or not (isinstance(text, str) and re.fullmatch(r"[0-9a-f]{64}", text)):
-            raise BlobFault(503, f"the key of the hub's stored files cannot be read now: {problem or 'no key in it'}")
+            raise BlobFault(503, ("Founderizer can’t read the key that protects saved files right now. Details: "
+                                  f"{problem or 'no key in it'}"))
         BLOB_KEY.update(key=bytes.fromhex(text), dir=folder)
         return BLOB_KEY["key"]
 
@@ -1453,13 +1455,13 @@ def blob_pieces(sha):
     try:
         f = open(blob_path(sha), "rb")
     except FileNotFoundError:
-        raise BlobFault(404, "the hub holds no such file") from None
+        raise BlobFault(404, "Founderizer can’t find this file.") from None
     except OSError as e:
-        raise BlobFault(503, f"the hub cannot read the file now: {e.strerror or e}") from None
+        raise BlobFault(503, f"Founderizer can’t read the file right now. Details: {e.strerror or e}") from None
     with f:
         head = f.read(BLOB_HEAD)
         if len(head) != BLOB_HEAD or not head.startswith(BLOB_MAGIC):
-            raise BlobFault(500, "a stored file has no header of the hub's store")
+            raise BlobFault(500, "Founderizer doesn't recognize the format of this saved file.")
         if head[len(BLOB_MAGIC):len(BLOB_MAGIC) + 16] != atrest.key_id(key).encode("ascii"):
             raise BlobFault(500, "a stored file was sealed with another key than the store's")
         size = struct.unpack(">Q", head[-8:])[0]
@@ -1522,7 +1524,7 @@ def blob_room(agent, size, t0):
     disk would keep less than COPY_RESERVE free. Else it counts the blob."""
     free = disk_room(blob_dir())
     if free is not None and free < size + COPY_RESERVE:
-        raise BlobFault(507, "the hub's disk has no room for this file now")
+        raise BlobFault(507, "The Founderizer server doesn’t have enough space for this file.")
     with BLOB_LOCK:
         sent = BLOB_SENT.setdefault(agent, collections.deque())
         while sent and sent[0][0] < t0 - BLOB_SWEEP_AFTER:
@@ -1999,12 +2001,13 @@ def commit_outputs(agent, t, files, early=False, facts=None):
     with blob_pinned(sums[path][0] for path in changed):
         try:
             if blob_touched(stored):
-                raise BlobFault(503, "a file's bytes left the hub's store before its send named them")
+                raise BlobFault(503, "The file was no longer available in Founderizer when the transfer started.")
             for data in changed.values():
                 if not isinstance(data, dict):
                     blob_put(data)
         except BlobFault as e:
-            raise KitFault(e.status if e.status >= 500 else 503, f"the hub could not keep the files: {e}") from None
+            raise KitFault(e.status if e.status >= 500 else 503,
+                           f"Founderizer couldn’t save the files. Details: {e}") from None
         t0 = now()
         with transaction():
             if left:

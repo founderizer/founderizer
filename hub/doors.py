@@ -1699,7 +1699,64 @@ def door_renew(t0=None):
     return state
 
 
+DOOR_OPENINGS = "door_openings"     # kv: [{"repo", "caller", "error"}] of each repository that the door made and
+                                    # whose readiness record is not open yet, the oldest first
+
+
+def door_openings():
+    try:
+        kept = json.loads(kv_get(DOOR_OPENINGS) or "[]")
+    except ValueError:
+        return []
+    return [k for k in kept if isinstance(k, dict) and k.get("repo")] if isinstance(kept, list) else []
+
+
+def door_openings_put(kept):
+    """Inside the caller's transaction: the openings that wait now."""
+    kv_set_rows(DOOR_OPENINGS, json.dumps(kept) if kept else None)
+
+
+def door_openings_agents(old, new=None):
+    """Inside rename_rows' or remove_rows' transaction (readiness_history_agents): the caller of each waiting opening
+    takes its new name; a removal leaves the opening with no caller."""
+    in_transaction("door_openings_agents")
+    kept = door_openings()
+    if any(k.get("caller") == old for k in kept):
+        door_openings_put([dict(k, caller=new or "") if k.get("caller") == old else k for k in kept])
+
+
+def door_open_waiting(t0):
+    """Route "create" of a project's readiness record (G-19 step 5) for each repository that waits (door_openings). The
+    wait is written with the door's line, in one transaction, and ends only after the record is open, so a stop of the
+    hub between the two loses none; the open is idempotent (readiness_open), so one more changes nothing. One that
+    fails waits for the next sweep, holds up no other, and is logged once for each reason."""
+    for k in door_openings():
+        error = None
+        try:
+            readiness_door_made(k["repo"], k.get("caller") or "", t0)
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"[:300]
+            if error != k.get("error"):
+                print_fault()
+        if error is None or error != k.get("error"):
+            with LOCK, transaction():           # read again: a rename can have moved a caller meanwhile
+                door_openings_put([dict(x, error=error) if x["repo"] == k["repo"] else x for x in door_openings()
+                                   if error is not None or x["repo"] != k["repo"]])
+
+
 def door_sweep(t0=None):
+    """door_record_read, then the readiness records of the repositories that it made: also the ones of an earlier sweep,
+    whether the door answers now or not."""
+    t0 = t0 or now()
+    if t0 - DOOR["read_at"] < DOOR_READ_EVERY:
+        return None
+    try:
+        return door_record_read(t0)
+    finally:
+        door_open_waiting(t0)
+
+
+def door_record_read(t0):
     """The door's record since the hub's last line, each minute. A door that does not answer is said to the manager,
     which raises Needs-you, and said again while nobody acts on it (door_down_told); the next answer says it is back.
 
@@ -1707,10 +1764,7 @@ def door_sweep(t0=None):
     that was built again numbers its record from 1: its newest line ("last") is below the hub's last one, or its line
     of that number is another call (another time). Then its lines come after the hub's own, as base + n, read from
     its first one at the next read, so none of them is skipped, whatever its count had come to meanwhile."""
-    t0 = t0 or now()
     conf = door_conf()
-    if t0 - DOOR["read_at"] < DOOR_READ_EVERY:
-        return None
     if conf is None:
         if not (TEAM.get("door") or {}).get("address"):
             DOOR.update(read_at=t0, error=None, misses=0)
@@ -1742,6 +1796,7 @@ def door_sweep(t0=None):
         log("hub", f"the door's record is not the one that the hub read up to line {last}: a door that was built "
                    f"again. The hub reads it from its first line, after its own {top['n']}.")
         return 0
+    opened = []         # the repositories that the door made, read now for the first time: door_openings
     with transaction():
         for e in rows[:DOOR_PAGE]:
             made = e.get("made") if isinstance(e.get("made"), str) and GITHUB_FULL_NAME.fullmatch(
@@ -1752,11 +1807,17 @@ def door_sweep(t0=None):
             if call:            # a line that the hub read before it kept hashes, and reads again (its last one)
                 DB.execute("UPDATE door_record SET call=? WHERE n=? AND call IS NULL AND abs(ts-?)<0.001",
                            (call, base + e["n"], float(e.get("ts") or t0)))
-            DB.execute("INSERT OR IGNORE INTO door_record(n,ts,caller,target,action,kind,outcome,why,made,call,task) "
-                       "VALUES(?,?,?,?,?,?,?,?,?,?,?)", (base + e["n"], float(e.get("ts") or t0), str(e.get("caller"))[:64],
-                                                         str(e.get("target"))[:120], str(e.get("action"))[:40],
-                                                         str(e.get("kind"))[:16], str(e.get("outcome"))[:16],
-                                                         str(e.get("why") or "")[:300], made, call, task))
+            added = DB.execute("INSERT OR IGNORE INTO door_record(n,ts,caller,target,action,kind,outcome,why,made,call,"
+                               "task) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                               (base + e["n"], float(e.get("ts") or t0), str(e.get("caller"))[:64],
+                                str(e.get("target"))[:120], str(e.get("action"))[:40], str(e.get("kind"))[:16],
+                                str(e.get("outcome"))[:16], str(e.get("why") or "")[:300], made, call, task)).rowcount
+            if added and made and str(e.get("outcome"))[:16] == "done":     # door_made's own rule
+                opened.append({"repo": made.lower(), "caller": str(e.get("caller"))[:64]})
+        if opened:          # with their lines, all or none: door_open_waiting opens their records after this commit
+            names = {k["repo"] for k in opened}
+            door_openings_put([k for k in door_openings() if k["repo"] not in names] +
+                              list({k["repo"]: k for k in opened}.values()))
     # the door's word of its modes after the lines of the same read: a refusal that came just before the door took
     # Full access is then in the record that door_mode_news reads (door_full_waiting). A full page can have more
     # lines after it (the door gives RECORD_PAGE, as many as DOOR_PAGE), so the word waits for a read with fewer

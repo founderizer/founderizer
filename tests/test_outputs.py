@@ -726,7 +726,7 @@ class Delivery(Outputs):
             text, error = self.deliver()
             self.assertTrue(error, text)
             self.assertIn(f"{self.ref} is not delivered yet: the hub could not keep the files of outputs/{self.ref}/ "
-                          f"(the hub could not keep the files: the disk is full). They stay in your folder.", text)
+                          f"(Founderizer couldn’t save the files. Details: the disk is full). They stay in your folder.", text)
             self.assertEqual(hub.q1("SELECT state FROM tasks WHERE id=?", (self.task,))["state"], "working")
             self.assertEqual(self.stored(), {})
             hub.q("DELETE FROM events WHERE kind='outputs'")     # the next helper takes the next request alone
@@ -747,8 +747,8 @@ class Delivery(Outputs):
             self.helper()
             text, error = self.deliver()
         self.assertFalse(error, text)
-        self.assertIn(f"The files of outputs/{self.ref}/ did not reach the hub: the hub could not keep the files: no "
-                      f"room.", text)
+        self.assertIn(f"The files of outputs/{self.ref}/ did not reach the hub: Founderizer couldn’t save the files. "
+                      f"Details: no room.", text)
         self.assertEqual(hub.q1("SELECT state FROM tasks WHERE id=?", (self.task,))["state"], "completed")
 
     def test_a_refused_delivery_asks_the_helper_for_nothing(self):

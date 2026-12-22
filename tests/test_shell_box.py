@@ -1750,6 +1750,7 @@ class Tools(Fleet):
             # agent gives, and auto_packs turns the pack on for no agent whose Shell box is off
             **{name: "its list is fixed: a capability pack would widen it" for name in ("backlog_get",
                                                                                          "backlog_list")},
+            readiness="its list is fixed, and a readiness read is made with a repository grant, which it does not hold",
             # Agent artifacts stage 1 (piece 1, dormant): held from Shell-off sessions (write_page needs a shell
             # checkout; row/read/share/end stay off Shell-off until typed-only artifact access is designed)
             **{name: "agent artifacts stage 1: held from Shell-off sessions" for name in (

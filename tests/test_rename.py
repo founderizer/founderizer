@@ -282,6 +282,67 @@ class Rename(Servers):
                                 "talk_guard:ann:otto"})
         self.assertEqual(hub.question_passers(hub.q1("SELECT * FROM questions")), ["nova", "lead"])
 
+    def test_a_rename_moves_the_agent_of_each_replaced_readiness_read(self):
+        """G-19: a replaced read keeps its agent inside the value of readiness_read_history:<project>, a key of a
+        project that the kv scan places as no agent's. The agent follows readiness_agent_reads: under the old name, the
+        renamed agent's earlier reads were nobody's, and a new agent of the old name had them. Another agent's read, a
+        name that only starts the same, the words of the evidence and a value the hub did not write stay as they
+        were."""
+        base = self.team_sha()
+        read = {"at": 1.0, "updated": 1.0, "evidence": "scout read run 7001", "workflow": "build.yml",
+                "workflow_id": 7, "sha": "a" * 40, "run": 7001, "reading": 1, "environment": "demo/shop",
+                "job": "build/CI health", "replaced": 2.0}
+        kept = [dict(read, agent="scout"), dict(read, agent="scouts"), dict(read, agent="vps"), "not a read",
+                dict(read, agent="scout", job="deploy")]
+        hub.kv_set("readiness_read_history:Demo shop", json.dumps(kept, sort_keys=True))
+        hub.kv_set("readiness_read_history:Other", json.dumps({"agent": "scout"}))      # not a list the hub wrote
+        status, receipt = self.rename(base=base)
+        self.assertEqual(status, 200, receipt)
+        self.assertEqual(hub.readiness_read_history("Demo shop"),
+                         [dict(read, agent="nova"), dict(read, agent="scouts"), dict(read, agent="vps"),
+                          dict(read, agent="nova", job="deploy")])
+        self.assertEqual(json.loads(hub.kv_get("readiness_read_history:Demo shop"))[3], "not a read")
+        self.assertEqual(hub.kv_get("readiness_read_history:Other"), json.dumps({"agent": "scout"}))
+        # what the kv scan cannot see: no read in any project's history is left under the old name
+        stale = [(r["k"], k) for r in hub.q("SELECT k, v FROM kv WHERE k LIKE 'readiness_read_history:%'")
+                 for k in json.loads(r["v"]) if isinstance(json.loads(r["v"]), list) and isinstance(k, dict)
+                 and k.get("agent") == "scout"]
+        self.assertEqual(stale, [])
+
+    def test_a_rename_moves_the_agent_of_each_kept_readiness_denial(self):
+        """T-14404 finding 2: GitHub's numbered denials of a project's reads (readiness_denials:<project>) keep the
+        agent whose read was denied, and a pending read matches it by that agent. The agent follows
+        readiness_agent_reads in each project: no denial stays under the old name, the numbers and the other agents'
+        denials stay, so the renamed agent's pending read is still held and another agent's is not."""
+        base = self.team_sha()
+        deny = lambda seq, agent, repo="demo/shop": {"seq": seq, "agent": agent, "repo": repo, "what": "workflow",
+                                                     "workflow": "build.yml", "ids": [41], "at": 1.0}
+        hub.kv_set("readiness_denials:Demo shop", json.dumps(
+            {"seq": 7, "kept": [deny(5, "scout"), deny(6, "scouts"), "not a denial", deny(7, "vps")]}, sort_keys=True))
+        hub.kv_set("readiness_denials:Other", json.dumps(
+            {"seq": 2, "kept": [deny(1, "vps", "other/site"), deny(2, "scout", "other/site")]}, sort_keys=True))
+        hub.kv_set("readiness_denials:Odd", json.dumps(["scout"]))                   # not a value the hub wrote
+        status, receipt = self.rename(base=base)
+        self.assertEqual(status, 200, receipt)
+        self.assertEqual(hub.readiness_denials("Demo shop"),
+                         {"seq": 7, "kept": [deny(5, "nova"), deny(6, "scouts"), deny(7, "vps")]})
+        self.assertEqual(json.loads(hub.kv_get("readiness_denials:Demo shop"))["kept"][2], "not a denial")
+        self.assertEqual(hub.readiness_denials("Other"),
+                         {"seq": 2, "kept": [deny(1, "vps", "other/site"), deny(2, "nova", "other/site")]})
+        self.assertEqual(hub.kv_get("readiness_denials:Odd"), json.dumps(["scout"]))
+        stale = [r["k"] for r in hub.q("SELECT k, v FROM kv WHERE k LIKE 'readiness_denials:%'")
+                 if isinstance(json.loads(r["v"]), dict) and any(isinstance(k, dict) and k.get("agent") == "scout"
+                                                                 for k in json.loads(r["v"])["kept"])]
+        self.assertEqual(stale, [])
+        build, flow = hub.READINESS_BUILD_JOB, {"workflow": "build.yml", "workflow_id": 41}
+        held = lambda project, agent, repo, target: hub.readiness_denied_since(project, 4 if project == "Demo shop"
+                                                                               else 0, agent, repo, build, target)
+        self.assertTrue(held("Demo shop", "nova", "demo/shop", flow))      # the renamed agent's denial is still its own
+        self.assertTrue(held("Other", "nova", "other/site", flow))
+        self.assertFalse(held("Demo shop", "scout", "demo/shop", flow))    # a new agent of the old name has none
+        self.assertFalse(held("Other", "vps", "other/site", {"workflow": "deploy.yml", "workflow_id": 42}))
+        self.assertFalse(held("Demo shop", "vps", "demo/shop", {"workflow": "deploy.yml", "workflow_id": 42}))
+
     def test_a_rename_keeps_the_agents_saved_checks_its_own(self):
         """Live, 3 November 2026: a DevOps agent became otto, and the hub paused otto's watch, because its saved
         check still named the old name as the agent that answers for its code (wakeups.code_grant). A check from
@@ -544,7 +605,7 @@ class Rename(Servers):
                 continue
             with self.assertRaisesRegex(ValueError, "invalid ssh_user", msg=user):
                 hub.validate_team(team)
-        for good, bad, said in (({"revision": "a" * 40}, {"revision": "a" * 40 + "\n"}, "revision must be a commit id"),
+        for good, bad, said in (({"revision": "a" * 40}, {"revision": "a" * 40 + "\n"}, "Choose a valid saved version"),
                                 ({"access": {"user": "root"}}, {"access": {"user": "root\n"}}, "access.user must be"),
                                 ({"agents": {"scout": {"user": "fleet-scout"}}},
                                  {"agents": {"scout": {"user": "fleet-scout\n"}}}, "agents")):
@@ -616,6 +677,20 @@ class Columns(unittest.TestCase):
              "checker"}                                 # the agent that checks an unknown outcome (owner API 1.324)
     NOT_AGENT_KV = {
         "answer_task:": "an answer task: its question's id (hub.ANSWER_KEY, B5's way up)",
+        "project_case:": "a routed request's key: its case, with each routing attempt (hub.PROJECT_CASE)",
+        "project_before:": "a task: the earlier task that a redacted handoff takes over (hub.PROJECT_BEFORE)",
+        "project_task:": "a task: the routed request key that it carries (hub.PROJECT_TASK)",
+        "readiness:": "a project's name: its readiness record's environments and repositories (hub.readiness_meta)",
+        "readiness_denials:": "a project's name: GitHub's numbered denials of its readiness reads, newest 500, which a "
+                              "pending read checks before it is saved (hub.readiness_denials); the agent inside each "
+                              "follows readiness_agent_reads, so a rename moves it and a removal clears it "
+                              "(hub.readiness_history_agents)",
+        "readiness_changes:": "a project's name: the service, holder and grant changes of its readiness record",
+        "readiness_target:": "a repository: the hub's newest reading of its build target, its default branch's head and "
+                             "each workflow's id and newest run, with their history (hub.readiness_target)",
+        "readiness_read_history:": "a project's name: the reads that a newer read of the same agent replaced; the "
+                                   "agent inside each follows readiness_agent_reads, so a rename moves it and a "
+                                   "removal deletes it (hub.readiness_history_agents)",
         "answer_raised:": "an answer task: the time of the raise of its card (hub.ANSWER_RAISED)",
         "browser_step:": "a task: the mark of a browser step (hub.STEP_KEY, B5 piece 4)",
         "mail_taint:": "a task: external email participants seen during the task (hub.MAIL_TAINT_KEY, Wave 5A)",

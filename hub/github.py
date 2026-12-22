@@ -322,7 +322,7 @@ def github_reach_read():
     installs = github_call("GET", "/app/installations?per_page=100", jwt)
     if not isinstance(installs, list):
         raise GitHubError("GitHub gave no list of the App's installations")
-    reach = {"pages": {}, "all": set(), "repos": set(), "many": set(),
+    reach = {"pages": {}, "all": set(), "repos": set(), "many": set(), "actions": set(),
              "install": f"https://github.com/apps/{slug}/installations/new"
              if isinstance(slug, str) and GITHUB_SLUG.fullmatch(slug) else None}
     for one in installs:
@@ -336,6 +336,9 @@ def github_reach_read():
                                          f"https://github.com/settings/installations/{iid}")
         if one.get("suspended_at"):
             continue        # it reaches nothing until the owner lets it work again, on that same page
+        held = one.get("permissions") if isinstance(one.get("permissions"), dict) else {}
+        if held.get("actions") in ("read", "write"):
+            reach["actions"].add(login.lower())     # its tokens read the runs (github_permissions, readiness_actions)
         if one.get("repository_selection") == "all":
             reach["all"].add(login.lower())
             continue
@@ -414,6 +417,13 @@ def door_reach_read(conf=None):
             GITHUB_REPO_IDS.update(ids)
     if own_ids:
         out["own_ids"] = own_ids
+    if isinstance(answer.get("actions"), list):
+        # the accounts whose installation holds Actions, where the door says (readiness_actions)
+        out["actions"] = {a.lower() for a in answer["actions"] if isinstance(a, str) and GITHUB_LOGIN.fullmatch(a)}
+        # and each repository with a GitHub App of its own on the door: whether that App's installation holds Actions
+        own = answer.get("actions_own")
+        out["actions_own"] = {r.lower(): v is True for r, v in (own if isinstance(own, dict) else {}).items()
+                              if isinstance(r, str) and GITHUB_FULL_NAME.fullmatch(r.lower())}
     return out
 
 

@@ -1777,13 +1777,13 @@ def chat_file_in_check(data, mime):
         attachment_check(data, mime)
     else:
         if not data:            # a fault of the file, which the bridge says as refused
-            raise Refusal(415, "the file is empty")
+            raise Refusal(415, "The file is empty.")
         if len(data) > ATTACH_MAX:
-            raise Refusal(413, f"an attachment is at most {ATTACH_MAX // (1024 * 1024)} MiB")
+            raise Refusal(413, f"Each attachment can be up to {ATTACH_MAX // (1024 * 1024)} MiB.")
         if mime in ATTACH_TYPES and not utf8_bytes(data):     # a text type of the owner's uploads keeps its checks
-            raise Refusal(415, "a text attachment must be UTF-8")
+            raise Refusal(415, "Save the file as plain text before you attach it.")
         if mime in ATTACH_TYPES and b"\0" in data:
-            raise Refusal(415, "a text attachment must hold no NUL byte")
+            raise Refusal(415, "The text file contains an unsupported character. Remove it before attaching the file.")
     # every file is searched, whatever its type says, and by its first bytes before its code: a .env or a key file
     # comes as application/octet-stream, a PDF in plain ASCII as text/plain, and a session with a shell would read its
     # login from the download line (until 21 November 2026 UTF-8 bytes were searched as text alone, and other bytes
@@ -1971,8 +1971,8 @@ class FileBudget:
         self.unpack[0] -= size
         self.spent(size)
         if self.unpack[0] < 0 or self.shared is not None and self.shared[0] < 0:
-            raise ReaderBound(413, f"the file unpacks to more than {2 * CHAT_FILE_UNPACK >> 20} MB, more than the "
-                                   f"hub's check for saved keys reads")
+            raise ReaderBound(413, (f"The file exceeds {2 * CHAT_FILE_UNPACK >> 20} MB when opened. Founderizer can’t "
+                                    "check a file this large for saved keys."))
 
 
 def zip_local_start(data, info):
@@ -4646,6 +4646,7 @@ def end_waits(task_id):
                                                f"without it, or {wait_next(m['sender'])}.")
     q("UPDATE agent_messages SET wait_end=? WHERE sender_task=? AND waits=1 AND wait_end IS NULL",
       (f"{tref(task_id)} ended", task_id))
+    review_task_ended(task_id)          # a withdrawn review task's agree counts no more: its trial row follows
     # P1 T1 (p1-today.md section 4, rule 9): each open act that this task waits on ends with it, so that no answer and
     # no press reaches a task that is over. An `undo` act names its finished task, and stays (T3). So does each draft
     # of a run of a duty with a person (W1 4): the run never waits, and the person's Send comes after it

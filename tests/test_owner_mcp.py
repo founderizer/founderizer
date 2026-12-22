@@ -1201,7 +1201,7 @@ class Refusals(WithServer):
                 ("control_task", {"task": 999, "action": "pause"}, "Couldn't find this task."),
                 ("answer_needs_you", {"need": 999, "answer": "x"}, "Couldn't find this request."),
                 ("clarify_needs_you", {"need": 999, "text": "x"}, "Couldn't find this request."),
-                ("restore_notes", {"agent": "vps", "revision": 999}, "vps's notes have no revision 999"),
+                ("restore_notes", {"agent": "vps", "revision": 999}, "The notes for vps don't include version 999"),
                 ("forget_lesson", {"agent": "vps", "lesson": 999, "why": "x"}, "vps has no lesson M-999")):
             with self.assertRaises(Refused) as caught:
                 client.call(name, **args)
@@ -5327,10 +5327,10 @@ class ShareStanding(SecretGive):
     def test_a_secret_that_the_catalog_does_not_have_and_a_max_that_does_not_fit_get_the_hubs_own_words(self):
         self.central()
         client = self.started()
-        for ref, most, words in ((self.ABSENT, "use", "is no secret that this team has"),
-                                 (self.REF, "write", "max must be one of use, read"),
-                                 (self.REF, 7, "max must be one of use, read"),
-                                 (self.REF, "", "max must be one of use, read")):
+        for ref, most, words in ((self.ABSENT, "use", "listed as a secret"),
+                                 (self.REF, "write", "choose one of these maximum access levels: use, read"),
+                                 (self.REF, 7, "choose one of these maximum access levels: use, read"),
+                                 (self.REF, "", "choose one of these maximum access levels: use, read")):
             self.routes.clear()
             with self.assertRaises(Refused) as caught:
                 self.share(client, ref=ref, most=most)

@@ -704,13 +704,14 @@ def need_question_quotes(row):
     return out or None
 
 
-def need_view(row, reads=None, *, talk_ids=False):
+def need_view(row, reads=None, *, talk_ids=False, pictured=True):
     """One Needs-you item for the owner: its row, with the agent's options as a list and the option that the owner
     pressed as its index. chosen is null for an answer that the owner typed. secret is what a secret request asks
     for, which the app answers with its secure form, and null on every other item. door_call is the hash of the door
     call that his yes lets through once, which the app signs (door_call_statement); his signed yes stays out.
     reads: need_reads(), so that a view of many items reads their discussions once and reads nothing itself; without
-    it, the item reads its own."""
+    it, the item reads its own. pictured: pictures_for of the app that reads it; an app that does not draw pictures
+    gets the item in words."""
     view = dict(row, options=need_options(row), secret=need_secret(row))
     view.pop("approval", None)
     view.pop("person", None)        # a join item's person (D72 a): the hub's own key of its removal, in no read
@@ -768,7 +769,8 @@ def need_view(row, reads=None, *, talk_ids=False):
             and row["answer"].endswith(": " + said["text"]):
         view["answer"] = row["answer"][:-len(": " + said["text"])]
     # owner API 1.285: one picture for each option, in the order of `options`, or null: never the row's own text
-    view["pictures"] = need_pictures_view(row, None if reads is None else reads[3].get(row["id"], []))
+    view["pictures"] = need_pictures_view(row, None if reads is None else reads[3].get(row["id"], [])) \
+        if pictured else None
     # owner API 1.404: the card's steps, each {label, question, options, recommended, ends}, and the indexes that the
     # owner pressed, or null: never the row's own step_list and step_chose
     view["steps"], view["steps_chosen"] = need_steps(row), need_steps_chosen(row)
@@ -818,7 +820,7 @@ def need_read_params(path_id, query):
     """Check each mode before binding a number to SQLite. Only the two slice modes take a digest."""
     def number(key, value, low=1, high=NEED_READ_MAX):
         if not re.fullmatch(r"[0-9]{1,19}", value) or not low <= int(value) <= high:
-            raise Refusal(400, f"{key} must be a whole number from {low} to {high}")
+            raise Refusal(400, f"{key} must be a whole number from {low} to {high}.")
         return int(value)
 
     params = dict(query)
@@ -829,7 +831,7 @@ def need_read_params(path_id, query):
         if query.get("state", "open") not in NEED_READ_STATES:
             raise Refusal(400, "state must be open, deferred, all_open, answered or all")
         if "agent" in query and not AGENT_NAME.fullmatch(query["agent"]):
-            raise Refusal(400, "agent must be an agent name")
+            raise Refusal(400, "Enter an agent’s name.")
     else:
         params["id"] = number("id", path_id)
         allowed.add("raw_escaped")
@@ -2373,7 +2375,7 @@ def mobile_agent(name, config, stops=None, waiting=None, open_count=None):
             if last else None}
 
 
-def mobile_state(generation, at=None, pages=False):
+def mobile_state(generation, at=None, pages=False, pictured=True):
     """GET /ui/mobile: the heads that the phone's pages need at once. A task's details, a conversation and a task's
     notes come one at a time from the two routes below, because together they are too much for a phone. `at` is the
     time of the answer: Handler.ui_mobile gives the time of the moment that the rows are of (state_moment), and
@@ -2400,11 +2402,12 @@ def mobile_state(generation, at=None, pages=False):
     asked = ask_names(tasks + recent)
     # the discussions and the earlier versions of all the items, read once (owner API 1.316: versions)
     needs_read = need_reads()
-    needs = [need_view(r, needs_read) for r in q("SELECT * FROM needs WHERE answer IS NULL ORDER BY id")]
+    needs = [need_view(r, needs_read, pictured=pictured)
+             for r in q("SELECT * FROM needs WHERE answer IS NULL ORDER BY id")]
     # D-7 item 2: an answered request card stays in its chat, folded to two lines, so the phone reads the newest
     # answered items too, oldest first. `needs` stays the open ones, which every phone already reads.
-    answered = [need_view(r, needs_read) for r in q("SELECT * FROM needs WHERE answer IS NOT NULL ORDER BY id DESC "
-                                                    "LIMIT ?", (MOBILE_ANSWERED,))]
+    answered = [need_view(r, needs_read, pictured=pictured) for r in q(
+        "SELECT * FROM needs WHERE answer IS NOT NULL ORDER BY id DESC LIMIT ?", (MOBILE_ANSWERED,))]
     stops = chat_stops_newest()             # owner feature chat_stop: one read for all the agents
     waiting = chat_read_waiting(n for n, c in agents().items() if owner_chat(c, n) and agent_active(n))
     return {"schema_version": 1, "db": generation, "time": now() if at is None else at,
@@ -3037,7 +3040,7 @@ def older_read(query):
     if query.get("db") != generation:               # a read of a generation that the client holds (its marks)
         return 409, refusal_words.answer("hub_changed"), None
     if not OLDER["on"]:
-        return 404, {"error": "this hub keeps no blocks of older tasks"}, None
+        return 404, {"error": "Founderizer has no older tasks to show."}, None
     start = query.get("from")
     if start is None:
         with state_moment():
@@ -3403,7 +3406,7 @@ def rows_team_reads(name):
     return []
 
 
-def rows_team(name, resources, conf, team, pages=False):
+def rows_team(name, resources, conf, team, pages=False, pictured=True):
     """One digest of every value of team.json that a row of this list can show, or None for a list that shows none:
     the label of each chat app account (a message's origin), and the kind and title of each resource that a grant
     line can name (report_grants, grant_names). conf and team are chat_apps() and team_read() of the moment of the
@@ -3412,13 +3415,14 @@ def rows_team(name, resources, conf, team, pages=False):
     reports change when its word, the computer's word, the owner key or the wall changes it: the Mac keeps a block until
     its mark changes, and kept, with the old answer, its blocks showed no artifact after its build said "pages", or
     entries that open to a refusal after the wall shut (reader A's S2 and reader B's 8, 3 December 2026). A reader that
-    gets none has the marks of before."""
+    gets none has the marks of before. pictured: for the items, whether that app gets their pictures (pictures_for), in
+    the same way: the app that gets them has the marks of before."""
     if name == "messages":
         return rows_digest(sorted([str(account), (value or {}).get("label", account)] for account, value in conf.items()))
     if name == "reports":
         named = sorted([rid, list(named)] for rid, named in grant_names(resources, team).items())
         return rows_digest(named + [["pages"]] if pages else named)
-    return None
+    return None if pictured else rows_digest([["no_pictures"]])
 
 
 def row_block_mark(name, rev, team):
@@ -3530,17 +3534,18 @@ def rows_read(query, app=None):
     if name not in ROW_LISTS:
         return 400, {"error": "list is needs, reports or messages"}, None
     if not ROWS["on"]:
-        return 404, {"error": "this hub keeps no blocks of older rows"}, None
+        return 404, {"error": "Founderizer has no older entries to show."}, None
     size, start = ROWS_BLOCK[name], query.get("from")
     if start is None:
         with state_moment():
             pages = pages_for(app) if name == "reports" else False
+            pictured = pictures_for(app) if name == "needs" else True
             before = rows_before(name)
             counted, resources = rows_counted(name, before), rows_team_reads(name)
             counts = {r["block"]: r for r in q("SELECT block, rev, rows FROM row_blocks WHERE list = ? AND block >= 0 "
                                                "AND block < ?", (name, before // size))}
             conf, team = chat_apps(), team_read()
-        shown = rows_team(name, resources, conf, team, pages)
+        shown = rows_team(name, resources, conf, team, pages, pictured)
         nothing = {"rev": 0, "rows": 0}         # a block that never held a row
         return 200, dict(rows_head(name, before, counted, shown), db=generation, list=name,
                          blocks=[{"from": block * size, "mark": row_block_mark(name, counts.get(block, nothing)["rev"], shown),
@@ -3552,6 +3557,7 @@ def rows_read(query, app=None):
     end = start + size
     with state_moment():
         pages = pages_for(app) if name == "reports" else False
+        pictured = pictures_for(app) if name == "needs" else True
         if start >= rows_before(name):
             return 404, {"error": "no such block of older rows"}, None
         counted = q1("SELECT rev FROM row_blocks WHERE list = ? AND block = ?", (name, start // size))
@@ -3573,7 +3579,7 @@ def rows_read(query, app=None):
         conf, team = chat_apps(), team_read()       # a grant line's title and a message's label are of the moment
     # The views from the rows read in the moment, after it, as Handler.ui_state makes its views: they read nothing.
     if name == "needs":
-        views = [need_view(r, reads) for r in rows]
+        views = [need_view(r, reads, pictured=pictured) for r in rows]
     elif name == "reports":
         views = report_views(rows, files, outbound, report_grants(rows, records, team), report_pages)
     else:
@@ -3583,7 +3589,7 @@ def rows_read(query, app=None):
         views = message_views(rows, attached, conf, named)
     answer = {"db": generation, "list": name, "from": start,
               "mark": row_block_mark(name, counted["rev"] if counted else 0,
-                                     rows_team(name, resources, conf, team, pages)),
+                                     rows_team(name, resources, conf, team, pages, pictured)),
               name: views}
     return 200, scrub(answer), {"Cache-Control": "no-store"}
 
@@ -3775,7 +3781,7 @@ def ended_read(query, generation):
         return 200, {"db": generation, "mark": mark, "tasks": ended_heads(rows), "older": older}, \
             {"Cache-Control": "no-store"}
     if not OLDER["on"]:
-        return 404, {"error": "this hub keeps no blocks of ended tasks"}, None
+        return 404, {"error": "Founderizer has no saved history of completed tasks."}, None
     shape = ended_shape()
     if block is None:
         with state_moment():

@@ -1048,16 +1048,6 @@ def t_raise_needs_you(agent, a):
     if not hub_kind and not str(a.get("sign_in") or "").strip() and \
             str(a.get("reason") or "").strip().lower() == "github_review":
         raise ToolError(GITHUB_REVIEW_REFUSAL)
-    # owner API 1.285, before each other check: an item takes pictures only while each of the owner's apps draws
-    # them (apps_draw). The tool list has no `pictures` then, but this session can hold the list of a time when they
-    # did. The words name no app and no device; the log does.
-    if a.get("pictures") not in (None, []):
-        blind = app_not_drawing(NEED_PICTURES)
-        if blind:
-            log(agent, "raise_needs_you: pictures refused, " + ("the owner's computer" if blind == DRAWS_COMPUTER else
-                                                               f"the owner device {blind.split('/', 1)[1]}") +
-                " does not draw them")
-            raise ToolError(PICTURES_NOT_DRAWN)
     # owner API 1.432 (need_proposal): manager's own proposal (when no asker question already carries one)
     prop_arg = a.get("proposal")
     mgr_proposal = None
@@ -1563,25 +1553,29 @@ def t_raise_needs_you(agent, a):
         door_task = door_task_words(asking["title"]) if asking and door_host else None
         if door_host:           # one job on one server is one card, and a second open card of it needs replaces
             door_card_open(door_call, door_host, asking, old)
-        nid = ins("INSERT INTO needs(id,title,why,todo,raised,by,options,question,door_call,door_host,github_app,"
-                  "add_device,github_key,details,multi,door_script,door_task,door_task_id,key_swap_server,give_agent,"
-                  "give_level,give_repos,give_resource,recommended,pictures,sign_in_agent,sign_in_runtime,"
-                  "sign_in_server,questions,step_list,question_quotes,proposal,door_auto) "
-                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                  (unused_id("needs"), title, why, todo, t0, agent, options, qu["id"] if qu else None, door_call,
-                   door_host, github_app, 1 if add_device else None, github_key, details or None,
-                   1 if multi else None, door_script, door_task, asking["id"] if asking else None, key_swap_server,
-                   give["agent"] if give else None, give["level"] if give else None,
-                   json.dumps(give["repos"]) if give else None,
-                   give["resources"][0] if give and give["resources"] else None, recommended,
-                   json.dumps([row["id"] for row in picture_files]) if picture_files else None,
-                   sign_in["agent"] if sign_in else None, sign_in["runtime"] if sign_in else None,
-                   sign_in["server"] if sign_in else None,
-                   json.dumps([each["id"] for each in qus]) if len(qus) > 1 else None,
-                   need_step_list(steps) if steps else None,
-                   json.dumps(question_quotes, ensure_ascii=False) if question_quotes else None,
-                   proposal_json, door_auto))
-        need_takes_pictures(nid, picture_files, t0, old)
+        # one write: an app that does not draw the pictures shows the card in words, so its files stand in the chat
+        # before it, and neither the message nor the card is ever there without the other
+        with transaction():
+            sent = card_files_to_chat(agent, title, picture_files, t0) if app_not_drawing(NEED_PICTURES) else []
+            nid = ins("INSERT INTO needs(id,title,why,todo,raised,by,options,question,door_call,door_host,github_app,"
+                      "add_device,github_key,details,multi,door_script,door_task,door_task_id,key_swap_server,give_agent,"
+                      "give_level,give_repos,give_resource,recommended,pictures,sign_in_agent,sign_in_runtime,"
+                      "sign_in_server,questions,step_list,question_quotes,proposal,door_auto) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (unused_id("needs"), title, why, todo, t0, agent, options, qu["id"] if qu else None, door_call,
+                       door_host, github_app, 1 if add_device else None, github_key, details or None,
+                       1 if multi else None, door_script, door_task, asking["id"] if asking else None, key_swap_server,
+                       give["agent"] if give else None, give["level"] if give else None,
+                       json.dumps(give["repos"]) if give else None,
+                       give["resources"][0] if give and give["resources"] else None, recommended,
+                       json.dumps([row["id"] for row in picture_files]) if picture_files else None,
+                       sign_in["agent"] if sign_in else None, sign_in["runtime"] if sign_in else None,
+                       sign_in["server"] if sign_in else None,
+                       json.dumps([each["id"] for each in qus]) if len(qus) > 1 else None,
+                       need_step_list(steps) if steps else None,
+                       json.dumps(question_quotes, ensure_ascii=False) if question_quotes else None,
+                       proposal_json, door_auto))
+            need_takes_pictures(nid, picture_files, t0, old)
         # owner feature asks: the ask that the agent named, else the ask of the item that this one replaces, else the
         # ask of the task whose question it carries to the owner
         if not ask and old:
@@ -1626,6 +1620,10 @@ def t_raise_needs_you(agent, a):
     if picture_files:           # owner API 1.285: which picture stands over which option
         picks += " The card shows each picture over its option: " + ", ".join(
             f"A-{row['id']} over \"{option}\"" for row, option in zip(picture_files, json.loads(options))) + "."
+        if sent:
+            picks += (" One of the owner's apps shows this card in words alone, so the hub also put " + ", ".join(
+                f"A-{i}" for i in sent) + " in your chat with the owner, just before the card, under its title. Do "
+                "not send them again.")
     linked = (f" It is for Q-{qu['id']}: the owner's answer goes to {qu['asker']} as the answer of Q-{qu['id']} by "
               f"itself, and if Q-{qu['id']} is answered another way or {tref(qu['task'])} ends first, N-{nid} "
               f"closes by itself. If an agent does the work first, answer Q-{qu['id']} yourself with what was done, "
@@ -2736,7 +2734,8 @@ def need_later_set(body, hand=None):
     t0 = now()
     until = body["until"]
     if until is not None and not (t0 < until <= t0 + NEED_LATER_MAX):
-        raise Refusal(400, "until must be a future time within 30 days, or null to bring the item back now")
+        raise Refusal(400, ("Choose a future time within the next 30 days, or clear the time to bring the item back "
+                            "now."))
     with transaction():
         if until is not None:
             DB.execute("UPDATE needs SET later_until=?, later_by=? WHERE id=? AND answer IS NULL",

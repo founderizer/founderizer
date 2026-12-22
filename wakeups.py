@@ -981,7 +981,7 @@ def obj(props, required=()):
     return {"type": "object", "properties": props, "required": list(required)}
 
 
-TASK_ID = {"type": "string", "description": "In a task session: your task, for example T-7. You can leave it out."}
+TASK_ID = {"type": "string", "description": "Your task, for example T-7; optional."}
 TRIGGER_ID = {"type": "integer", "description": "The trigger number, for example 7."}
 BASE = {"type": "integer", "description": "The revision of the trigger that see_triggers shows. A trigger that "
                                           "changed meanwhile is refused: read it again."}

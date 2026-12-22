@@ -2,7 +2,7 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds jobs; B5: one
 # question up (the answer task).
 
-import contextlib, functools, hashlib, json, lifecycle, math, re, sqlite3, unicodedata, uuid, wakeups
+import contextlib, functools, hashlib, json, lifecycle, math, re, sqlite3, threading, time, unicodedata, uuid, wakeups
 
 
 # ---------------------------------------------------------------- jobs (owner feature jobs)
@@ -452,7 +452,7 @@ def repo_work_read(query):
     repo = query.get("repo")
     repo = repo.lower() if isinstance(repo, str) else ""
     if not REPO_REF_NAME.fullmatch(repo):
-        return 400, {"db": generation, "error": "repo must be owner/name"}, None
+        return 400, {"db": generation, "error": "Enter the GitHub project in the format owner/project."}, None
     holders = sorted(n for n in agents() if agent_active(n) and
                      repo in {str(r).lower() for r in (agents().get(n, {}).get("repos") or {})})
     answer = {"db": generation, "repo": repo, "agents": holders, "open": [], "delivered": [], "other_open": [],
@@ -503,9 +503,118 @@ def repo_ref_words(ref):
 
 
 def handoff_line(value, agent):
-    """repo_ref_words of a kept ref that passes for the reader `agent` now (the manager: any active agent's), or ""."""
+    """repo_ref_words of a kept ref that passes for the reader `agent` now (the manager: any active agent's), with
+    what the check of its commit found when it was handed over (handoff_check), or ""."""
     ref = held_repo_ref(value, agent, own=False)
-    return repo_ref_words(ref) if ref else ""
+    if not ref:
+        return ""
+    check = handoff_kept(value)
+    if not ref["sha"] or not check:
+        return repo_ref_words(ref)
+    return repo_ref_words(ref) + "; " + HANDOFF_STATES[check["state"]][0].format(
+        sha=ref["sha"][:7], branch=ref["branch"], at=time.strftime("%H:%M", time.gmtime(check["at"])))
+
+
+# The check of a handed-off commit (owner feature repo_handoff): POST /ui/messages and POST /ui/tasks/<id>/steer read
+# GitHub before LOCK, keep what they found with the ref ("check": {"state", "at"}), and answer it as "handoff". Each
+# state: its words in the agent's Handoff (data) line, and in the answer to the sender. The first never ask the agent
+# to push for the person; the second, where the commit is not there to be fetched, end with whom to ask first.
+HANDOFF_ASK = ": ask the person before you push it."
+HANDOFF_STATES = {
+    "in_branch": ("commit {sha} is in this branch on GitHub (checked {at} UTC)",
+                  "Commit {sha} is in the branch {branch} on GitHub."),
+    "not_in_branch": ("commit {sha} is on GitHub but not in this branch (checked {at} UTC): it was not pushed to this "
+                      "branch yet, or the branch was force-pushed",
+                      "Commit {sha} is on GitHub but not in the branch {branch}" + HANDOFF_ASK),
+    "not_on_github": ("commit {sha} is not on GitHub (checked {at} UTC): it was not pushed yet",
+                      "Commit {sha} is not on GitHub, so the agent cannot read it" + HANDOFF_ASK),
+    "branch_missing": ("this branch is not on GitHub (checked {at} UTC): it was not pushed yet, or it was deleted",
+                       "The branch {branch} is not on GitHub, so the agent cannot read it" + HANDOFF_ASK),
+    "not_checked": ("the hub could not check on GitHub whether commit {sha} is in this branch (tried {at} UTC)",
+                    "The hub could not check commit {sha} on GitHub, and what you sent went out all the same.")}
+HANDOFF_NO_SHA = "No commit was named, so the hub checked nothing on GitHub."
+HANDOFF_WAIT = 5        # seconds that a send waits for the check, outside LOCK: the app waits 10 for its answer
+
+
+def handoff_kept(value):
+    """The {"state", "at"} that a kept ref (a dict, or the JSON of a ui_requests row) has of its check, or None."""
+    try:
+        check = (json.loads(value) if isinstance(value, str) else value).get("check")
+        return {"state": check["state"], "at": float(check["at"])} if check["state"] in HANDOFF_STATES else None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def handoff_answer(value):
+    """The "handoff" of the route's answer for a kept ref: {"state", "words"}, the same at each repeat."""
+    ref = json.loads(value) if isinstance(value, str) else value
+    if not ref.get("sha"):
+        return {"state": "not_checked", "words": HANDOFF_NO_SHA}
+    state = (handoff_kept(ref) or {"state": "not_checked"})["state"]
+    return {"state": state, "words": HANDOFF_STATES[state][1].format(sha=ref["sha"][:7], branch=ref["branch"])}
+
+
+def handoff_check(ref, agent):
+    """{"state", "at"} of a ref that repo_ref_validate passed for `agent`: where its commit is on GitHub now. Never
+    under LOCK or in a transaction. The read runs in a thread of its own, which this waits for at most HANDOFF_WAIT
+    seconds, once: no answer by then, a refusal and any other fault are not_checked, and stop no send."""
+    found = {}
+
+    def read():
+        try:
+            found["state"] = handoff_read(ref, agent)
+        except Exception as e:      # noqa: BLE001 -- the sender and the agent read not_checked, never GitHub's words
+            print(f"the check of a handed-off commit failed: {type(e).__name__} {getattr(e, 'status', None) or ''}",
+                  flush=True)
+
+    with contextlib.suppress(RuntimeError):         # no thread to be had: not checked
+        reader = threading.Thread(target=read, name="handoff-check", daemon=True)
+        reader.start()
+        reader.join(HANDOFF_WAIT)
+    return {"state": found.get("state", "not_checked"), "at": now()}
+
+
+def handoff_read(ref, agent):
+    """The state of handoff_check, read with the App's read token for this one repository, as an agent that holds it
+    (ci_token). GitHubError when GitHub does not say."""
+    repo, sha = ref["repo"], ref["sha"]
+    # the manager takes a branch of any active agent's repository: the token is then for one that holds it
+    holder, name = next((n, r) for n in [agent, *(agents() if agent == manager_name() else ())] if agent_active(n)
+                        for r in agents()[n].get("repos") or {} if str(r).lower() == repo)
+    token = ci_token(holder, name)
+
+    def get(path):      # GitHub's answer, or None when it has no such thing
+        try:
+            return github_call("GET", f"/repos/{repo}{path}", token)
+        except GitHubError as e:
+            if e.status in (401, 403):          # a token that lost its access is not kept for the next read
+                with CI_TOKENS_LOCK:
+                    CI_TOKENS.pop((holder, name), None)
+            if e.status != 404:
+                raise
+            return None
+
+    branch = get(f"/git/ref/heads/{ref['branch']}")
+    if branch is None:
+        if get("") is None:             # a repository out of the token's reach answers 404 to everything
+            with CI_TOKENS_LOCK:
+                CI_TOKENS.pop((holder, name), None)
+            raise GitHubError("out of reach", 404)
+        return "branch_missing"
+    head = branch["object"]["sha"]
+    if head == sha:
+        return "in_branch"
+    # from the commit to the branch's head: "ahead" says that the head has the commit in its history. Page 2 has no
+    # list of files, which can be megabytes
+    compared = get(f"/compare/{sha}...{head}?per_page=1&page=2")
+    if compared is not None:
+        if compared["status"] in ("ahead", "identical"):
+            return "in_branch"
+        if compared["status"] in ("behind", "diverged"):
+            return "not_in_branch"
+        raise GitHubError("GitHub gave no comparison")
+    # 404: GitHub has no such commit, or the two have no history in common
+    return "not_on_github" if get(f"/git/commits/{sha}") is None else "not_in_branch"
 
 
 REPO_OUT_MAX = 16       # section 3.5: the entries of "repos" that one send of a task's files carries
@@ -634,6 +743,8 @@ def admit_task(requester, f, trigger_id=None, trigger_run=None):
     answer = f.get("answer_question")
     if answer is not None:          # B5's way up: an answer task, marked before its start event (answer_start_text)
         answer_mark_rows(tid, answer, t0)
+    if f.get("project_before"):     # a redacted handoff's earlier task (project_sealed), before its start event
+        kv_set_rows(PROJECT_BEFORE + str(tid), f["project_before"])
     if f.get("question_record"):    # a colleague's question about one record, marked before its start event
         DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                    (f"question_record:{tid}", json.dumps({"record": f["question_record"],
@@ -669,13 +780,37 @@ def t_create_task(agent, a):
     wrong = title_words(str(a.get("title") or "").strip())
     if wrong:
         raise ToolError(wrong)
+    # G-19 step 9 (T-13534): project work, and a handoff of routed work, goes to the agent that the project's
+    # readiness record and project_routing name; anything else goes as it went. A held request raises here.
+    follows = parse_task(a["follows"]) if a.get("follows") not in (None, "", 0, "0") else None
+    route = route_project_task(agent, a, follows, str(a.get("needs") or "none").strip().lower())
+    named = str(a.get("owner") or "").strip()
+    if route:
+        a = dict(a, owner=route["owner"])
+        a = project_redacted(route, a, follows)
+        handed = handoff_task(agent, follows) if follows and kv_get(PROJECT_TASK + str(follows)) else None
+        a["details"] = str(a.get("details") or "") + project_key_line(route)
+        if handed:
+            a["details"] += project_handoff_line(follows, route["owner"], bool(route["redacted"]))
     f = check_task(agent, a, by_goal=True)
     held = first_task_refusal(agent, f, a.get("details"))   # P5 3.4: the first agent's task with the owner's files
     if held:
         raise ToolError(held)
     f["repo_refs"], ref_note = create_task_repo_refs(agent, a, f)     # Local Work Bridge, section 3.1
-    with transaction():             # the task, its first attempt and its start event: all three or none
-        tid = admit_task(agent, f)
+    # the task, its first attempt and its start event, and for project work the stop of the task that it takes over
+    # and its routing's attempt and links (gap 3 of T-14283): all or none
+    with transaction():
+        if route and follows and kv_get(PROJECT_TASK + str(follows)):   # as it is now, in the write's own transaction
+            project_latest(route["request"]["key"], follows)
+            before, handed = handed, handoff_task(agent, follows)
+            if bool(before) != bool(handed):        # its line above says whether the hub stops it
+                raise ToolError(f"{tref(follows)} ended while its handoff was made. Nothing was created: give the "
+                                f"handoff again.")
+        tid = admit_task(agent, project_sealed(route, f))
+        if route and handed:
+            handoff_stop(handed, route["owner"], tid)
+        admitted = project_admitted(route, tid)
+    ref_note += admitted + (f" You named {named}." if route and named and named != route["owner"] else "")
     owner = f["owner"]
     if f["peer"]:
         peer_told(agent, owner, tid, f["title"])
@@ -2480,7 +2615,8 @@ def kept_reading(key, prior):
     refresh of the runtime's account."""
     if key == "limits" and prior.get("error") in IDENTITY_ERRORS:
         return prior
-    return dict(prior, error="Token records could not be read." if key == "tokens" else "Account limits could not be refreshed.")
+    return dict(prior, error="Founderizer couldn't load the saved access details." if key == "tokens" else
+                "Account limits could not be refreshed.")
 
 
 def signed_out_name(prior, reading):

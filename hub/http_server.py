@@ -747,8 +747,13 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         (draws_heard, owner API 1.285). The app is the one of the address that ui_allowed checked, and the key is the
         one that the read came with, which ui_allowed checked too. Both routes count for both kinds of app: the Mac
         app reads GET /ui/state, a phone GET /ui/mobile, and the PC app GET /ui/mobile alone, also as the owner's
-        computer."""
+        computer. A read of the owner tools on a device says nothing of its app, whose key they share: by its
+        session or label (request_hand), or, as their reads send neither, by its User-Agent (OWNER_TOOL_AGENTS)."""
         device = self.request_device()
+        label, session = ((self.headers.get(h) or "").strip() for h in ("X-Fleet-Client", "X-Fleet-Session"))
+        if device is not None and (request_hand(label, device, session=session) == "tool" or not label
+                                   and self.headers.get("User-Agent", "").startswith(OWNER_TOOL_AGENTS)):
+            return
         token = self.bearer()
         draws_heard(DRAWS_COMPUTER if device is None else device_app(device),
                     hashlib.sha256(token.encode()).hexdigest() if token else "", self.headers.get(DRAWS_HEADER),

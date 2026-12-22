@@ -1094,11 +1094,13 @@ def t_call_api(agent, a):
             raise ToolError(f"{tref(tid)} is already {t['state']}.")
         gate(agent, tid, "call_api", a)
         job = q1("SELECT * FROM jobs WHERE agent=? AND request_id=?", (agent, request))
+        outgoing = project_request_headers(tid, login, method, path, body, headers, auth, stored=bool(job))    # routed
+        #                                                                                       work: the case's key
         if job:
-            bound = (job["kind"], job["task"], job["login"], job["method"], job["path"], job["body"], job["auth"],
-                     job["headers"] or "{}")
+            bound = (job["kind"], job["task"], job["login"], job["method"], job["path"], job["body"], job["auth"])
             if action_job_row(job) or \
-                    bound != ("request", tid, login, method, path, body, auth, json.dumps(headers, sort_keys=True)):
+                    bound != ("request", tid, login, method, path, body, auth) or (job["headers"] or "{}") not in (
+                        json.dumps(headers, sort_keys=True), json.dumps(outgoing, sort_keys=True)):
                 # (D143: a customer action's job is never call_api's, even with the same request: its answer is the
                 # action's check, and the hub's own request_id is in no session)
                 raise ToolError(REQUEST_TAKEN)
@@ -1118,11 +1120,13 @@ def t_call_api(agent, a):
             missing = create_missing(agent, kind="request")
             if missing:
                 raise ToolError(f"This machine's vault cannot call an API now ({', '.join(missing)}). Ask your requester.")
+            project_effect(agent, tid, "call_api", request, {"login": login, "method": method, "path": path,
+                                                             "body": body, "headers": headers})   # one effect a case
             jid, again = ins(
                 "INSERT INTO jobs(agent,task,kind,login,target,created,request_id,attempt,method,path,body,auth,"
                 "headers,timeout) VALUES(?,?,'request',?,'',?,?,?,?,?,?,?,?,?)",
                 (agent, tid, login, now(), request, t["attempt"], method, path, body, auth,
-                 json.dumps(headers, sort_keys=True), limit)), False
+                 json.dumps(outgoing, sort_keys=True), limit)), False
     activity(tid, "call_api")
     if not again:               # one event for one request: the vault is asked once
         emit(agent, "request", f"call an API with {login}", task=tid,

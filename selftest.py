@@ -240,7 +240,9 @@ EVERY_AGENT = ["read_messages", "search_knowledge", "read_knowledge", "write_kno
                # R20: the capability packs, in every session whose list starts lean
                "enable_capabilities", "call_capability",
                # spec A-204: the backlog pack
-               "backlog_list", "backlog_get", "backlog_save"]
+               "backlog_list", "backlog_get", "backlog_save",
+               # G-19: a project's readiness record, and an agent's own read of its row
+               "readiness"]
 MANAGER_TOOLS = EVERY_AGENT + ["create_task", "cancel_task", "restart_task", "answer", "check_result",
                                "decide_permission", "see_team", "see_capacity", "see_goals",
                                "update_goal", "record_spend", "raise_needs_you", "withdraw_need", "request_secret",

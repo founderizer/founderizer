@@ -789,9 +789,9 @@ CHAT_FILE_REF = re.compile(r"(?i)\s*A-?([1-9][0-9]{0,17})\s*")
 CHAT_FILE_TOOLS = ("message_owner", "tell_owner", "reply", "message_contact")     # the tools that take `files`
 CHAT_FILE_UPLOADS = {}                      # token -> one right to send one file up, one time (attach_file)
 CHAT_FILES_FIELD = {"type": "array", "items": {"type": "string"}, "maxItems": CHAT_FILES_PER_MESSAGE,
-                    "description": "Files that go with this message, as attach_file's upload named them, for example "
-                                   "[\"A-41\"]: at most 4, each a file that you sent up within the hour and that no other "
-                                   "message took. They go to the same chat as the words."}
+                    "description": "Files that go with this message, by the ids of attach_file, for example "
+                                   "[\"A-41\"]: at most 4, each sent up within the hour and in no other message. "
+                                   "They go to the same chat."}
 
 
 def chat_file_size(size):
@@ -1099,7 +1099,7 @@ def pdf_texts(data, inbound=False, budget=None, risks=True):
                     raise TooCostly(422, ZIP_UNREAD)
                 if inbound:
                     continue                        # nothing in it that the search can read
-                raise Refusal(415, "the hub cannot read an object stream of this PDF, so it cannot check it")
+                raise Refusal(415, "Founderizer can’t read part of this PDF, so it can’t check the file.")
             pieces = space_pieces(source)
         else:
             continue                                # a picture's pixels or a font's program
@@ -1115,7 +1115,7 @@ def pdf_texts(data, inbound=False, budget=None, risks=True):
     if encrypted and strict:
         raise TooCostly(422, ZIP_UNREAD)
     if encrypted and not inbound:
-        raise Refusal(415, "the hub cannot read an encrypted PDF, so it cannot check it: send it without a password")
+        raise Refusal(415, "Founderizer can’t check a password-protected PDF. Send a copy without a password.")
     if (risky or PDF_RISKS.search(syntax)) and not inbound and risks:
         raise Refusal(415, "a PDF that runs a script, carries a file or launches a program cannot go to a chat")
     for piece in () if inbound else space_pieces(syntax):     # a person's PDF: its bytes are read (inbound_reader)
@@ -1318,7 +1318,7 @@ def pdf_kept(glyphs, count):
     entries that it may still keep, of fonts' maps and of the letters of codes that it has read."""
     glyphs[0] -= count
     if glyphs[0] < 0:
-        raise ReaderBound(413, "the fonts of the PDF map more codes than the hub's check reads: send a smaller file")
+        raise ReaderBound(413, "The fonts in this PDF are too complex to check. Send a smaller file.")
 
 
 def pdf_steps(work, count):
@@ -1809,7 +1809,7 @@ class PdfFile:
 
     def count(self):
         if len(self.where) > CHAT_FILE_OBJECTS:
-            raise ReaderBound(413, "the PDF holds more objects than the hub's check reads: send a smaller file")
+            raise ReaderBound(413, "This PDF is too complex to check. Send a smaller file.")
 
     def unpack(self, num):
         """Take in the objects of the object stream `num`, unless the file has a later object of the same number."""
@@ -2487,7 +2487,7 @@ def chat_file_check(data, mime):
     would cost more than CHAT_FILE_HASHES in all is refused, never searched in part. A Refusal says why; bytes that do
     not parse as their type are a refusal too, never a fault of the hub."""
     if not data:
-        raise Refusal(400, "the file is empty")
+        raise Refusal(400, "The file is empty.")
     if len(data) > CHAT_FILE_MAX:
         raise Refusal(413, f"a file is at most {CHAT_FILE_MAX >> 20} MB")
     with CHAT_FILE_CHECKS:
@@ -2507,8 +2507,8 @@ def chat_file_check(data, mime):
                         with contextlib.suppress(TooCostly), scan_bound(CHAT_FILE_HASHES - cost):
                             held = find_secret_spans(form, key)
                     if held is None:
-                        raise Refusal(413, "the file holds too much text without spaces for the hub's check for saved "
-                                           "keys: send a smaller file")
+                        raise Refusal(413, ("This file has too much text without spaces for Founderizer to check for "
+                                            "saved keys. Send a smaller file."))
                     if held:
                         raise Refusal(422, "the file holds a registered secret")
                     cost += scan_hashes() - hashed
@@ -2697,12 +2697,6 @@ PICTURE_GENERAL_WORDS = ("option", "version", "variant", "design", "ad", "pictur
                          "elección", "eleccion")
 PICTURE_OPTION_BARE = re.compile(r"(?i)\s*(?:(?:" + "|".join(PICTURE_GENERAL_WORDS) + r")\b\s*)?"
                                  r"[#.:(]?\s*(?:[0-9]+|[^\W\d_])\s*[.:)]?\s*")      # digits, or one letter
-# What raise_needs_you says of pictures while an app of the owner's does not draw them (apps_draw). It names no app
-# and no device: the hub's log does.
-PICTURES_NOT_DRAWN = ("The owner's apps do not show pictures on a card yet. Nothing was raised. Raise the item again "
-                      "with no pictures, with options whose words say what each choice is. If the owner must see the "
-                      "pictures to choose, send your own files to them first with message_owner (files). Say nothing "
-                      "of this to the owner: it needs nothing from them.")
 
 
 def picture_ids(raw, nothing):
@@ -3670,9 +3664,34 @@ def need_step_answer(need, steps, stepped=None, choice=None, words=None, phone=F
 
 # ---- pictures on a Needs-you item (owner API 1.285): the manager puts one picture on each option, in the order of
 # the options. The options stay plain words, and a press of an option's words is the answer, so an app of before draws
-# the card of today and sends the answer of today. The hub takes pictures only while each of the owner's apps said
-# that it draws them (apps_draw).
+# the card of today and sends the answer of today. Each app gets an item's pictures by its own word (pictures_for);
+# while one of the owner's apps does not draw them, the files stand in the chat too (card_files_to_chat). Until 22
+# December 2026 one such app, an iPhone with an old build, took the pictures from every card.
 NEED_PICTURES = "need_pictures"         # the name in APP_DRAWS and in UI_FEATURES
+
+
+def pictures_for(app):
+    """Whether an item that `app` reads has its `pictures`: only when this app itself said that it draws them
+    (app_said). app: DRAWS_COMPUTER, device/<name>, or None for a caller that is no app of the owner's (a connected
+    app), which draws no card and reads what the item holds. A read of the state asks it once, inside its
+    state_moment(), as pages_for."""
+    return app is None or app_said(app, NEED_PICTURES)
+
+
+def card_files_to_chat(agent, title, rows, t0):
+    """Inside the item's own transaction: the files of a card that one of the owner's apps does not draw go into
+    `agent`'s chat with the owner as one message, just before the card, under the card's own title. Every app draws all
+    the files of a message, so they are one message, also above ATTACH_PER_MESSAGE, which is the limit of what a sender
+    names. It is not pushed: the card rings. A file that a message has already stays there, so a card that takes the
+    place of another sends only its new files. The ids that went."""
+    in_transaction("card_files_to_chat")
+    new = [row for row in rows if row["report"] is None and row["cm"] is None]
+    if new:
+        # one millisecond before the card, so that a chat in the order of time has the files first
+        rid = DB.execute("INSERT INTO owner_reports(text,about,created,agent,in_reply_to) VALUES(?,'',?,?,NULL)",
+                         (title, t0 - 0.001, agent)).lastrowid
+        chat_files_carry(new, t0, report=rid)
+    return [row["id"] for row in new]
 
 
 def card_picture(agent, t0, old=None):
@@ -3702,6 +3721,8 @@ def card_picture(agent, t0, old=None):
             return (f"A-{aid} is not a picture that you can put on a card: give one that you sent up with "
                     f"attach_file in the last hour, or a picture of a question that is with you.")
         took = picture_taken(row)
+        if row["need"] is not None and row["report"] is not None:
+            took = "an item"            # its card's own message in the chat has it too (card_files_to_chat)
         if took and (took != "an item" or on):
             return f"A-{aid} went with {took} already: send it up again with attach_file."
         if row["need"] is None and t0 - row["created"] > ATTACH_WAIT:

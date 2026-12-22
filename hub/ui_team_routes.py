@@ -1172,6 +1172,8 @@ class UiTeamRoutes:
             link = GOOGLE["links"].get(token)
             if link and link["kind"] == kind:
                 del GOOGLE["links"][token]          # one use
+                if kind == "upload":
+                    GOOGLE["taken"].add(tuple(link["command"][:2]))      # google_link_unused
             else:
                 link = None
         t = q1("SELECT state, attempt FROM tasks WHERE id=?", (link["task"],)) if link else None

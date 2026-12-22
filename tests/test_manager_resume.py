@@ -329,7 +329,7 @@ for line in sys.stdin:
         with patch.object(fleet, "tmux", side_effect=tmux), patch.object(fleet, "manager_generation", return_value="g1"):
             with self.assertRaises(fleet.Refused) as refused:           # no conversation file: nothing is recorded
                 adopt()
-            self.assertIn(f"the conversation {SESSION} of the manager session that runs is not found", str(refused.exception))
+            self.assertIn(f"couldn’t find the manager’s active conversation {SESSION}", str(refused.exception))
             self.assertFalse(self.record.exists())
             self.conversation()
             self.assertEqual(adopt(), f"recorded its conversation {SESSION} in {self.record}: the next start continues it")

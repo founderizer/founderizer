@@ -692,7 +692,7 @@ def cursor_task(row, mobile, limits=None):
     return task
 
 
-def cursor_value(kind, key, task_before, befores, mobile, limits=None, pages=False):
+def cursor_value(kind, key, task_before, befores, mobile, limits=None, pages=False, pictured=True):
     """The row as it belongs to this snapshot shape. None removes a deleted or out-of-window row. limits: a function
     that gives limit_reads' answer of this delta, read at its first call (cursor_delta). pages: pages_for of the app
     that reads it: a report carries its artifacts only then."""
@@ -731,7 +731,7 @@ def cursor_value(kind, key, task_before, befores, mobile, limits=None, pages=Fal
     if kind == "needs":
         if row["answer"] is not None and (mobile or 0 <= row["id"] < befores.get(kind, 0)):
             return None
-        return need_view(row)
+        return need_view(row, pictured=pictured)
     if kind == "responsibilities":
         duty = duty_view(row)
         if befores:
@@ -751,7 +751,7 @@ def cursor_value(kind, key, task_before, befores, mobile, limits=None, pages=Fal
     return dict(row)
 
 
-def cursor_mobile_fields(keys, names, at):
+def cursor_mobile_fields(keys, names, at, pictured=True):
     kinds = {kind for kind, _ in keys}
     heads = []
     for name in sorted(names & agents().keys()):
@@ -795,7 +795,8 @@ def cursor_mobile_fields(keys, names, at):
         answered.update(r[0] for r in read_rows(
             f"SELECT id FROM needs WHERE id IN ({','.join('?' * len(ids))}) AND answer IS NOT NULL", sorted(ids)))
         if answered:
-            patch = page_patch("needs", "answer IS NOT NULL", MOBILE_ANSWERED, answered, need_view)
+            patch = page_patch("needs", "answer IS NOT NULL", MOBILE_ANSWERED, answered,
+                               lambda r: need_view(r, pictured=pictured))
             if patch is not None:
                 fields["answered_patch"] = patch
     return fields
@@ -813,7 +814,7 @@ def cursor_delta(query, app=None):
     with state_moment() as (token, at):
         if getattr(SNAP, "external_pending", False):
             return None
-        pages = pages_for(app)
+        pages, pictured = pages_for(app), pictures_for(app)
         db, seq = kv_get("db_id"), cursor_seq()
         floor_row = read_row("SELECT min_kept_seq FROM state_cursor_meta WHERE id=1")
         floor = floor_row[0] if floor_row else None
@@ -870,11 +871,11 @@ def cursor_delta(query, app=None):
             changes.append(dict(kind="header", key="older_tasks", value=older_head(before)))
         if not mobile and befores and kinds.intersection(ROW_LISTS):
             head = {n: rows_head(n, b, rows_counted(n, b),
-                                 rows_team(n, rows_team_reads(n), chat_apps(), team_read(), pages))
+                                 rows_team(n, rows_team_reads(n), chat_apps(), team_read(), pages, pictured))
                     for n, b in befores.items()}
             changes.append(dict(kind="header", key="older_rows", value=head))
         if mobile:
-            answer.update(cursor_mobile_fields(keys, names, at))
+            answer.update(cursor_mobile_fields(keys, names, at, pictured))
         elif "asks" in kinds:
             changes.append(dict(kind="header", key="owner_asks", value=owner_asks_rows(at)))
         # Machines have their own owner-only route. Only the public agent row belongs in this response.
@@ -888,7 +889,7 @@ def cursor_delta(query, app=None):
         for kind, key in sorted(keys):
             if mobile and kind in ("agents", "goals", "responsibilities", "permissions", "steers", "notes"):
                 continue
-            value = cursor_value(kind, key, before, befores, mobile, limits, pages)
+            value = cursor_value(kind, key, before, befores, mobile, limits, pages, pictured)
             item = dict(kind=kind, key=key)
             if value is None:
                 answer["tombstones"].append(item)
@@ -1753,7 +1754,7 @@ def phone_mobile(query, app=None):
         # LOCK is held for that moment only. A write after it is not in this answer, and it moves the token past
         # this answer's (live_changes). Until 11 November 2026 the build held LOCK for all its statements: 138 on a
         # copy of the first fleet's records, and 148 on one with 2.3 times its rows.
-        result = dict(mobile_state(generation, at, pages), token=token, owner_computer=None, seq=cursor_seq())
+        result = dict(mobile_state(generation, at, pages, pictures_for(app)), token=token, owner_computer=None, seq=cursor_seq())
         result["asks"] = owner_asks_rows(at)     # owner feature ask_follow_ups: the phone's "Asked by me"
         if cloud_mode():
             result["cloud_reclaim"] = cloud_reclaim_view()   # B-50: the countdown on the phone too (cloud_mtls)
@@ -3338,7 +3339,58 @@ STEER_WHO = {OWNER_TOOL_VIA: "'s AI session", OWNER_PROGRAM_VIA: "'s program"}  
 STEER_THROUGH = {OWNER_TOOL_VIA: " through their AI session", OWNER_PROGRAM_VIA: " through a program"}
 
 
-def task_steer_act(task_id, body, client, via=None, connection=None, session=None, *, device):
+def steer_opener(t, hand, connection, session, device):
+    """A Refusal of a steer into task t by a connected app or an AI session (hand: request_hand) that did not open it.
+    Called before LOCK too, ahead of the read of GitHub."""
+    if hand not in ("connected", "tool"):
+        return
+    # Only the receipt for this task identifies its opening message. A follow-up can inherit tasks.ask.
+    source = start_task_source(t)
+    opening = source and read_row("SELECT hand, connection, session, device FROM ui_requests "
+                                  "WHERE request_id=? AND kind='message'", (source,))
+    # A connected app has a hub-issued connection. Owner tools supply the full session label outside
+    # the tool arguments. A holder of the raw owner key can still claim any label.
+    if hand == "connected":
+        own = opening and opening["hand"] == hand and opening["connection"] == connection
+    else:
+        own = (opening and opening["hand"] == hand and opening["connection"] is None and session
+               and opening["session"] == session and opening["device"] == owner_place(device))
+    if not own:
+        raise Refusal(409, "Send this request to the manager. This session didn’t open the task.")
+
+
+def steer_ref(t, value):
+    """The checked ref of a steer into task t (repo_ref_validate, for the task's own agent), or a Refusal: also one
+    of a repository that a narrowed person whose words drive the task does not reach."""
+    try:
+        checked = repo_ref_validate(value, t["owner"], own=True)
+    except ToolError as e:
+        raise Refusal(400, f"repo_ref: {e}")
+    scope = task_scope(t)
+    if scope is not None and checked["repo"] not in {
+            r.lower() for r in scope_effective(t["owner"], scope["grants"])["repos"]}:
+        raise Refusal(400, f"repo_ref: the person whose words drive this task does not reach {checked['repo']}.")
+    return checked
+
+
+def steer_handoff_ahead(task_id, body, db, client, session, device):
+    """Before LOCK: handoff_check of the commit that a steer hands over, or None for a steer with no commit, one that
+    task_steer_act refuses, which then says why, and a repeat, whose stored answer has it."""
+    if body.get("repo_ref") is None or db != kv_get("db_id") or \
+            read_row("SELECT 1 FROM ui_controls WHERE request_id=?", (body["request_id"],)):
+        return None
+    t = read_row("SELECT * FROM tasks WHERE id=?", (task_id,))
+    if not t or t["state"] in TERMINAL or active_hold(task_id) or body["expected_attempt"] not in (None, t["attempt"]):
+        return None
+    try:
+        steer_opener(t, request_hand(client, device, session=session), None, session, device)
+        ref = steer_ref(t, body["repo_ref"])
+    except Refusal:
+        return None
+    return handoff_check(ref, t["owner"]) if ref["sha"] else None
+
+
+def task_steer_act(task_id, body, client, via=None, connection=None, session=None, *, device, check=None):
     """POST /ui/tasks/<id>/steer, under LOCK (command_run): an inbox message to the task's session, with a copy to its
     requester. client: the X-Fleet-Client of the command; via: the shown name of the connected app that sent it
     (capp_act), which both messages say: [owner via app:<name>] and "through the app <name>"; connection: that app's
@@ -3346,26 +3398,13 @@ def task_steer_act(task_id, body, client, via=None, connection=None, session=Non
     session: its X-Fleet-Session; the row keeps it with the hand (request_hand), and an AI session's steer says so in
     both messages: [owner via ai-session] and "through their AI session". device: the enrolled owner device that it
     came from (owner_device_at), for its hand and for its files (owner_upload_rows), None for the owner's computer and
-    a connected app; each caller names it (the review of 24 November 2026, round 4)."""
+    a connected app; each caller names it (the review of 24 November 2026, round 4). check: steer_handoff_ahead's."""
     hand = request_hand(client, device, connection, None, session)
     tool = request_via(hand) if not via else None
     t = q1("SELECT * FROM tasks WHERE id=?", (task_id,))
     if not t:
         raise Refusal(404, code="no_such_task")
-    if hand in ("connected", "tool"):
-        # Only the receipt for this task identifies its opening message. A follow-up can inherit tasks.ask.
-        source = start_task_source(t)
-        opening = source and q1("SELECT hand, connection, session, device FROM ui_requests "
-                                "WHERE request_id=? AND kind='message'", (source,))
-        # A connected app has a hub-issued connection. Owner tools supply the full session label outside
-        # the tool arguments. A holder of the raw owner key can still claim any label.
-        if hand == "connected":
-            own = opening and opening["hand"] == hand and opening["connection"] == connection
-        else:
-            own = (opening and opening["hand"] == hand and opening["connection"] is None and session
-                   and opening["session"] == session and opening["device"] == owner_place(device))
-        if not own:
-            raise Refusal(409, "Send this request to the manager. This session didn’t open the task.")
+    steer_opener(t, hand, connection, session, device)
     if t["state"] in TERMINAL:
         raise Refusal(409, f"{tref(task_id)} is {t['state']}")
     if active_hold(task_id):
@@ -3387,16 +3426,9 @@ def task_steer_act(task_id, body, client, via=None, connection=None, session=Non
     # Local Work Bridge (section 3.1, R3-S9): a steer's handed-off branch is its Handoff (data) line alone, which the
     # read of its event gives (message_handoffs): no steers column and no task_repo_refs row. Owner API 1.437: the
     # route refuses a ref that the task's agent does not hold itself, or that a narrowed person's list does not reach
-    if body.get("repo_ref") is not None:
-        try:
-            checked = repo_ref_validate(body["repo_ref"], t["owner"], own=True)
-        except ToolError as e:
-            raise Refusal(400, f"repo_ref: {e}")
-        scope = task_scope(t)
-        if scope is not None and checked["repo"] not in {
-                r.lower() for r in scope_effective(t["owner"], scope["grants"])["repos"]}:
-            raise Refusal(400, f"repo_ref: the person whose words drive this task does not reach {checked['repo']}.")
-    handed = held_repo_ref(body.get("repo_ref"), t["owner"])
+    handed = steer_ref(t, body["repo_ref"]) if body.get("repo_ref") is not None else None
+    if handed and check:
+        handed["check"] = check
     # The two messages, the steer and the link of its files in one write: a session is never told of a file that no
     # steer links (read_attachment), and no steer stands without its messages. emit's rows, as event_rows writes them.
     with transaction():
@@ -3419,8 +3451,9 @@ def task_steer_act(task_id, body, client, via=None, connection=None, session=Non
         for f in files:
             DB.execute("UPDATE attachments SET message=? WHERE id=?", (body["request_id"], f["id"]))
     log("owner", f"steered {tref(task_id)}")
-    return {"steer": steer_view(q1("SELECT s.*, e.read_at FROM steers s JOIN events e ON e.id=s.event_id "
-                                   "WHERE s.id=?", (sid,)))}
+    answer = {"steer": steer_view(q1("SELECT s.*, e.read_at FROM steers s JOIN events e ON e.id=s.event_id "
+                                     "WHERE s.id=?", (sid,)))}
+    return dict(answer, handoff=handoff_answer(handed)) if handed else answer
 
 
 def need_talk_read(need_id, data):
@@ -3856,6 +3889,10 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
                                         device)
         if refused:
             return refused
+    # a handed-off commit is looked for on GitHub, before LOCK; a repeat answers what the first one found
+    if repo_ref is not None and repo_ref["sha"] and data.get("db") == kv_get("db_id") and \
+            not read_row("SELECT 1 FROM ui_requests WHERE request_id=?", (request_id,)):
+        repo_ref = dict(repo_ref, check=handoff_check(repo_ref, recipient))
     with LOCK:
         if data.get("db") != kv_get("db_id"):
             return (409, refusal_words.answer("hub_changed_sending"))
@@ -4008,7 +4045,8 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
        message_request_id=request_id,
        recipient=recipient, replaces_request_id=replaces,
        attachments=[f for f in had if f not in skill_gives(stored)],
-       chosen=need["chosen"] if need is not None else None, mentions=mentions_read(old["mentions"]), skills=stored))
+       chosen=need["chosen"] if need is not None else None, mentions=mentions_read(old["mentions"]), skills=stored,
+       **({"handoff": handoff_answer(old["repo_ref"])} if old["repo_ref"] else {})))
         # owner API 1.223: a request id is a message's or a steer's, never both (owner_file_refused), and the replay
         # of this same message got its stored answer above
         if DB.execute("SELECT 1 FROM steers WHERE request_id=?", (request_id,)).fetchone():
@@ -4184,7 +4222,8 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
    created=created, read_at=None, replayed=False, client=client, edited=edited,
    message_request_id=previous["request_id"] if edited else request_id,
    recipient=recipient, replaces_request_id=replaces, attachments=[r["id"] for r in rows],
-   chosen=stepped[0] if stepped else choice, mentions=mentions, skills=skills))
+   chosen=stepped[0] if stepped else choice, mentions=mentions, skills=skills,
+   **({"handoff": handoff_answer(repo_ref)} if repo_ref else {})))
     if need is not None and not edited and need["key_swap_server"]:
         key_swap_answered()     # the owner's press of a server's key swap item: after LOCK, in the turn (kit_lock)
     if isinstance(pressed, dict):

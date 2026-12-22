@@ -3252,7 +3252,14 @@ class Door:
         never taken from GitHub's answer; the accounts whose installation has all their repositories; the repositories
         of the others; the page that installs the App on another account; and the accounts that own the Apps. Every
         name in lower case. When GitHub returns repository ids, `ids` maps owner/name to its GitHub id and `own_ids`
-        lists the ids of repositories with a GitHub App of their own (so a rename never leaks them into the pool)."""
+        lists the ids of repositories with a GitHub App of their own (so a rename never leaks them into the pool).
+        `actions`: the accounts whose installation holds Actions, of the App that makes this account's tokens
+        (github_tokens) and read whole, so that the hub knows whose runs a token reads (readiness_actions). An account
+        with a list of repositories and a second App's installation gives none: `repos` does not say whose each is.
+        `actions_own`: {owner/name: whether its installation holds Actions} for each repository with a GitHub App of
+        its own, whose tokens never come from its account's installation. An App or a record that the door cannot read
+        gives no Actions."""
+        access, actions, actions_own, listed_by, others = self.access(), set(), {}, set(), set()
         apps = sorted({(str(c["app_id"]), str(c["secret"]).lower())
                        for k, c in (self.access().get("credentials") or {}).items()
                        if k.lower().startswith("github:") and isinstance(c, dict) and c.get("app_id") and c.get("secret")})
@@ -3281,34 +3288,52 @@ class Door:
                                         f"https://github.com/settings/installations/{iid}")
                 if one.get("suspended_at"):
                     continue        # it reaches nothing until the owner lets it work again, on that same page
+                mints = github_app(access, login) or sole_app(access) or {}
+                minted = str(mints.get("app_id")) == app_id
+                reads = minted and actions_held(one)
+                if not minted:
+                    others.add(login.lower())
                 if one.get("repository_selection") == "all":
                     every.add(login.lower())
+                    if reads:
+                        actions.add(login.lower())
                     continue
                 listed = self.installation_repos(headers["Authorization"][7:], iid, login, ids=ids)
                 if listed is None:
                     every.add(login.lower())    # more than the door reads: the hub marks none of this account's
                 else:
                     repos.update(listed)
-        for app in (repo_apps() or {}).values():
+                    if reads:       # a list that the door read whole: it proves which repositories are in it
+                        actions.add(login.lower())
+                        listed_by.add(login.lower())
+        actions -= listed_by & others
+        records = repo_apps()
+        for app in (records or {}).values():
             if github_id(app.get("repo_id")):
                 own_ids.add(app["repo_id"])
-        own = self.repo_apps_reached(ids=ids, own_ids=own_ids)  # M2/M5: kept the owner's to give (resource_kept)
+        # M2/M5: kept the owner's to give (resource_kept)
+        own = self.repo_apps_reached(ids=ids, own_ids=own_ids, actions=actions_own)
         repos.update(own)
         out = {"pages": pages, "all": sorted(every), "repos": sorted(repos), "install": install,
-               "owners": sorted(owners), "own": own}
+               "owners": sorted(owners), "own": own,
+               "actions": sorted(actions) if records is not None else [], "actions_own": actions_own}
         if ids:
             out["ids"] = ids
         if own_ids:
             out["own_ids"] = sorted(own_ids)
         return out
 
-    def repo_apps_reached(self, ids=None, own_ids=None):
+    def repo_apps_reached(self, ids=None, own_ids=None, actions=None):
         """The repositories whose own App's installation holds them now, and only them (M2): each App counts for its
         one repository only, never for its account's others, and gives no installation page and no owner, which stay
         the door's own App's. An App that the door cannot read, or whose installation holds more than its repository
-        (repo_app_installation_fault), reaches nothing (the hub then marks its repository unreached: the safe side)."""
+        (repo_app_installation_fault), reaches nothing (the hub then marks its repository unreached: the safe side).
+        actions: optional dict populated with {owner/name: whether its installation holds Actions}, False for an App
+        that reaches nothing."""
         reached = []
         for repo, app in sorted((repo_apps() or {}).items()):
+            if actions is not None:
+                actions[repo] = False
             try:
                 jwt = repo_app_jwt(app["app_id"])
                 inst = self.installation(jwt, [repo])
@@ -3319,6 +3344,8 @@ class Door:
                 continue
             if repo_app_installation_fault(inst, listed, repo) is None:     # its one repository, and no other
                 reached.append(repo)
+                if actions is not None:
+                    actions[repo] = actions_held(inst)
                 rid = (self.SELECTED_IDS.get(inst["id"]) or {}).get(repo) if inst["id"] in self.SELECTED else None
                 if not github_id(rid) and github_id(app.get("repo_id")):
                     rid = app["repo_id"]
@@ -4158,6 +4185,12 @@ def sole_app(access):
             for k, c in (access.get("credentials") or {}).items()
             if k.lower().startswith("github:") and isinstance(c, dict) and c.get("app_id")}
     return next(iter(apps.values())) if len(apps) == 1 else None
+
+
+def actions_held(inst):
+    """Whether this installation holds Actions, so that a token from it reads the runs (token_permissions)."""
+    held = inst.get("permissions")
+    return isinstance(held, dict) and held.get("actions") in ("read", "write")
 
 
 def token_permissions(level, held):

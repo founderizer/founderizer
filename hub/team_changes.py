@@ -111,11 +111,11 @@ def microsoft_refusal(agent, account, level):
     """Why `agent` may not hold microsoft:<account> at `level` now, or None when it may. While the wall is shut, every
     grant; then a well-formed account (MICROSOFT_ACCOUNT, never an email) and a level of MICROSOFT_LEVELS."""
     if not microsoft_open():
-        return "This hub does not serve Microsoft 365 yet."
+        return "Microsoft 365 isn’t available in Founderizer yet."
     if not isinstance(account, str) or not MICROSOFT_ACCOUNT.fullmatch(account):
-        return "A Microsoft 365 account is <tenant id>.<object id>, two GUIDs in lower case."
+        return "Enter the Microsoft 365 organization ID and user ID in lowercase, separated by a period."
     if level not in MICROSOFT_LEVELS:
-        return f"level must be one of {', '.join(MICROSOFT_LEVELS)} for a Microsoft 365 account."
+        return f"Choose one of these access levels for the Microsoft 365 account: {', '.join(MICROSOFT_LEVELS)}."
     return None
 
 
@@ -652,22 +652,23 @@ def resource_entry(rid, entry, team, carried=()):
                          f"{', '.join(sorted(RESOURCE_LEVELS))}")
     account = kind == "repo" and bool(REPO_ACCOUNT.fullmatch(what))     # an owner's row only, never a card's need
     if not account and not resource_known(kind, what, team, carried):
-        raise ValueError(f"resource {rid!r}: {what!r} is no email address" if kind in ("drive", "gmail") else
-                         f"resource {rid!r}: {what!r} is no {RESOURCE_WORDS[kind]} that this team has")
+        raise ValueError(f"For {rid!r}, enter a valid email address. Check the address you entered: {what!r}."
+                         if kind in ("drive", "gmail") else
+                         f"For {rid!r}, your team doesn’t have {what!r} listed as a {RESOURCE_WORDS[kind]}.")
     if kind == "server":
-        raise ValueError(f"resource {rid!r}: a server is the owner's alone to give: their app gives each server to the "
-                         f"DevOps agent of the business whose Tailscale tag it carries, and to no other agent, and no "
-                         f"pool holds it")
+        raise ValueError((f"Only the owner can grant access to server {rid!r}. Founderizer assigns it exclusively to "
+                          "the DevOps agent for the business identified by its private network tag. The server can’t "
+                          "be shared with a group of agents."))
     if entry == {"owner": True} and kind == "repo" and REPO_ACCOUNT.fullmatch(what):
-        raise ValueError(f"resource {rid!r}: an account takes a level for all of its repositories; \"Only you\" "
-                         f"goes on one repository's own row")
+        raise ValueError((f"For {rid!r}, choose one access level for all projects in the account. To select “Only "
+                          "you”, open the individual project’s settings."))
     if entry == {"owner": True}:
         return {"owner": True}      # only the owner gives it (pool_default: their narrowing of the default)
     if not isinstance(entry, dict) or not entry or set(entry) - {"max", "to"}:
         raise ValueError(f'resource {rid!r} needs max, with an optional to, or is {{"owner": true}}')
     levels = RESOURCE_LEVELS[kind]
     if entry.get("max") not in levels:
-        raise ValueError(f"resource {rid!r}: max must be one of {', '.join(levels)}")
+        raise ValueError(f"For {rid!r}, choose one of these maximum access levels: {', '.join(levels)}.")
     if entry.get("to", RESOURCE_AUDIENCE) != RESOURCE_AUDIENCE:
         raise ValueError(f'resource {rid!r}: to is "{RESOURCE_AUDIENCE}" (any worker or lead)')
     return {"max": entry["max"], "to": RESOURCE_AUDIENCE}
@@ -920,9 +921,10 @@ def resources_read_form(query):
     kinds = [k.strip() for k in query["kind"].split(",")] if "kind" in query else None
     after_id, after_account = owner_b_text(query, "after_id"), owner_b_text(query, "after_account")
     if agent is not None and not AGENT_NAME.match(agent):
-        raise Refusal(400, "agent must be an agent's name")
+        raise Refusal(400, "Enter an agent’s name.")
     if kinds is not None and (not kinds or any(k not in RESOURCE_LEVELS for k in kinds)):
-        raise Refusal(400, f"kind is one of {', '.join(RESOURCE_LEVELS)}, or several of them with commas")
+        raise Refusal(400, (f"Choose one or more of these types: {', '.join(RESOURCE_LEVELS)}. Separate multiple types "
+                            "with commas."))
     if section not in (None, "resources", "repo_accounts"):
         raise Refusal(400, "section must be resources or repo_accounts")
     if after_id is not None and after_account is not None:
@@ -1056,13 +1058,14 @@ def take_resource(body):
     if agent not in agents():
         raise Refusal(404, code="no_such_agent")
     servers = TEAM.get("mcp") if isinstance(TEAM.get("mcp"), dict) else {}
-    if not resource_known(kind, what, TEAM, servers):      # a take-back is always safe, also of a server that a
-        raise Refusal(404, f"the fleet does not hold {rid}")    # rule which came later leaves out of the catalog
+    # a take-back is always safe, also of a server that a rule which came later leaves out of the catalog
+    if not resource_known(kind, what, TEAM, servers):
+        raise Refusal(404, f"Your team doesn’t have access to {rid}.")
     if kind == "server":        # DevOps plan C4 and "Yes, by business": the app gives a server and takes it back
-        raise Refusal(409, "A server goes with its business: the owner's app gives each server to the DevOps agent of "
-                           "the business whose Tailscale tag it carries (the agent that runs alone on a server of its "
-                           "own with that business's operator tag), and to no other agent, and takes it back when the "
-                           "tag goes. A fleet with no door gives no such server.")
+        raise Refusal(409, ("Founderizer gives server access only to the DevOps agent for the business identified by "
+                            "the server’s private network tag. That agent must have its own server with the "
+                            "business’s operator tag. Founderizer removes access when you remove the tag. This "
+                            "requires a connection to external servers."))
     phrase = resource_phrase(kind, what)
     held = next((h["level"] for h in resource_holders(kind, what) if h["agent"] == agent), None)
     result = grant_resource("owner", rid, agent, None, phrase)
@@ -1310,14 +1313,14 @@ def resource_hold_set(a, kind, what, level):
         # "use" or none: any other level is refused, so that no level that a later piece names (TOOL_READ_LEVEL) is
         # ever taken for a use here; a read hold is the agent's "tool_reads", which its own piece writes
         if level not in (None, "use"):
-            raise ValueError(f"level must be use or none for an MCP server, not {level!r}")
+            raise ValueError(f"Connected tools don’t support the {level!r} access level. Allow use or remove access.")
         tools = set(a.get("tools") or [])
         if (what in tools) == bool(level):
             return False
         put("tools", sorted((tools | {what}) if level else (tools - {what})))
         return True
     if kind not in ("drive", "gmail"):      # microsoft:<account> and every kind to come: never into "google"
-        raise ValueError(f"no hold of the kind {kind!r} here")
+        raise ValueError(f"No access of type {kind!r} is available here.")
     levels = dict(a.get("google") or {})
     want = {"account": what, "level": level} if level else None
     if levels.get(kind) == want or (want is None and (levels.get(kind) or {}).get("account") != what):

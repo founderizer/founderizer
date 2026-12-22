@@ -2,12 +2,17 @@
 `Handoff (data): <repo> @ <branch> [<sha7>]` line in the read of an owner's message, of a steer, of a person's
 message (cm_context, joined with its other marks) and in a task's start; open_work's ref, from the person's messages
 after the conversation's last opened work only; a removal that clears the refs of the tasks whose words it clears and
-keeps those of open work; and a task of the manager that takes only the repositories that the manager holds. In-
-process, against the hubs of test_repo_refs (the owner API's) and test_contacts_v2 (a person's conversations)."""
+keeps those of open work; and a task of the manager that takes only the repositories that the manager holds. And the
+check of a handed-off commit on GitHub at POST /ui/messages and POST /ui/tasks/<id>/steer, against a GitHub stand-in on
+a local address. In-process, against the hubs of test_repo_refs (the owner API's) and test_contacts_v2 (a person's
+conversations)."""
 import json
 import re
+import threading
 import unittest
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 import hub
 import test_contacts_v2
@@ -93,6 +98,225 @@ class OwnerReads(RepoRefs):
         self.assertEqual(refs, [{"repo": "acme/web", "branch": "fix/cart", "sha": None}])
 
 
+HEAD = "89abcdef0123456789abcdef0123456789abcdef"
+BRANCH = "/repos/acme/web/git/ref/heads/fix/cart"
+COMPARE = f"/repos/acme/web/compare/{SHA}...{HEAD}?per_page=1&page=2"
+COMMIT = f"/repos/acme/web/git/commits/{SHA}"
+AT_HEAD = {BRANCH: (200, {"object": {"sha": HEAD}})}
+GITHUB_WORDS = "GitHub's own words"
+# each case: GitHub's answers by path (any other path: 404), the state, and the agent's words around the time
+CASES = {
+    "the branch's last commit": ({BRANCH: (200, {"object": {"sha": SHA}})}, "in_branch",
+                                 "commit 0123456 is in this branch on GitHub (checked ", " UTC)"),
+    "an older commit of the branch": ({**AT_HEAD, COMPARE: (200, {"status": "ahead"})}, "in_branch",
+                                      "commit 0123456 is in this branch on GitHub (checked ", " UTC)"),
+    "not on GitHub": (AT_HEAD, "not_on_github",
+                      "commit 0123456 is not on GitHub (checked ", " UTC): it was not pushed yet"),
+    "the branch is behind the commit": ({**AT_HEAD, COMPARE: (200, {"status": "behind"}), COMMIT: (200, {})},
+                                        "not_in_branch", "commit 0123456 is on GitHub but not in this branch (checked ",
+                                        " UTC): it was not pushed to this branch yet, or the branch was force-pushed"),
+    "a commit of another branch": ({**AT_HEAD, COMPARE: (200, {"status": "diverged"}), COMMIT: (200, {})},
+                                   "not_in_branch", "commit 0123456 is on GitHub but not in this branch (checked ",
+                                   " UTC): it was not pushed to this branch yet, or the branch was force-pushed"),
+    "a commit with no history in common": ({**AT_HEAD, COMMIT: (200, {})}, "not_in_branch",
+                                           "commit 0123456 is on GitHub but not in this branch (checked ",
+                                           " UTC): it was not pushed to this branch yet, or the branch was "
+                                           "force-pushed"),
+    "no such branch": ({"/repos/acme/web": (200, {}), COMMIT: (200, {})}, "branch_missing",
+                       "this branch is not on GitHub (checked ", " UTC): it was not pushed yet, or it was deleted"),
+}
+NOT_CHECKED = ("the hub could not check on GitHub whether commit 0123456 is in this branch (tried ", " UTC)")
+FAULTS = {"a repository out of reach": {}, "GitHub is down": {BRANCH: (503, {"message": GITHUB_WORDS})},
+          "GitHub refuses": {BRANCH: (403, {"message": GITHUB_WORDS})},
+          "a comparison that fails": {**AT_HEAD, COMPARE: (500, {"message": GITHUB_WORDS})},
+          "an answer of another shape": {BRANCH: (200, [])}}
+
+
+class StandIn(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        free = hub.LOCK.lock.acquire(blocking=False)        # no GitHub read holds the hub's lock
+        if free:
+            hub.LOCK.lock.release()
+        self.server.seen.append((self.path, self.headers.get("Authorization"), free))
+        self.server.go.wait(20)
+        status, body = self.server.answers.get(self.path, (404, {"message": GITHUB_WORDS}))
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class HandoffCheck(RepoRefs):
+    """A handed-off commit is looked for on GitHub, and the sender and the agent read the same state."""
+
+    def setUp(self):
+        super().setUp()
+        self.github = ThreadingHTTPServer(("127.0.0.1", 0), StandIn)
+        self.github.answers, self.github.seen, self.github.go = {}, [], threading.Event()
+        self.github.go.set()
+        threading.Thread(target=self.github.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(self.github.server_close)
+        self.addCleanup(self.github.shutdown)
+        self.addCleanup(self.github.go.set)
+        self.tokens = []
+        for p in (patch.dict(hub.CFG, {"github_api": f"http://127.0.0.1:{self.github.server_address[1]}"}),
+                  patch.object(hub, "github_tokens", side_effect=self.give_token),
+                  patch.dict(hub.CI_TOKENS, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.task, _ = self.create()
+        self.ok("solo", "read_messages", {"task_id": hub.tref(self.task["id"])}, context=self.context(self.task["id"]))
+
+    def give_token(self, repos, agent=None):
+        self.tokens.append((dict(repos), agent))
+        return [{"token": "ghs_standin", "expires_at": None, "access": "read", "repos": list(repos)}], []
+
+    def sends(self, route, **more):
+        """(the body, the answer) of one hand-over that goes out by "message" or "steer"."""
+        body = self.command(text="Use the cart branch.",
+                            **dict({"repo_ref": {"repo": "acme/web", "branch": "fix/cart", "sha": SHA}}, **more))
+        if route == "message":
+            body.setdefault("recipient", "solo")
+        code, answer = self.request(self.url(route), body)
+        self.assertEqual(code, 200, answer)
+        return body, answer
+
+    def url(self, route):
+        return "/ui/messages" if route == "message" else f"/ui/tasks/{self.task['id']}/steer"
+
+    def line(self, route, agent="solo"):
+        """The Handoff (data) line of the newest message that the agent reads, or None; the words are there."""
+        if route == "message":
+            read = self.ok(agent, "read_messages", {}, context=None if agent == "manager" else CHAT)
+        else:
+            read = self.ok(agent, "read_messages", {"task_id": hub.tref(self.task["id"])},
+                           context=self.context(self.task["id"]))
+        self.assertNotIn(GITHUB_WORDS, read)
+        newest = "Message M-" + read.rpartition("Message M-")[2]
+        self.assertEqual(newest.count("Use the cart branch."), 1, read)
+        return next((x for x in newest.splitlines() if x.startswith("Handoff (data)")), None)
+
+    def check(self, route, state, before, after):
+        _, answer = self.sends(route)
+        self.assertEqual(answer.get("handoff", {}).get("state"), state)
+        words = answer["handoff"]["words"]
+        self.assertNotIn(GITHUB_WORDS, json.dumps(answer))
+        self.assertEqual(words.endswith("ask the person before you push it."),
+                         state in ("not_in_branch", "not_on_github", "branch_missing"), words)
+        line = self.line(route)
+        self.assertRegex(line, "^" + re.escape("Handoff (data): acme/web @ fix/cart 0123456; " + before) +
+                         "[0-9]{2}:[0-9]{2}" + re.escape(after) + "$")
+
+    def test_each_state_goes_out_and_reaches_the_agent_and_the_sender(self):
+        """Bug: nobody is told that a handed-off commit is not where the agent looks for it, or a commit of another
+        branch counts as one of this branch because GitHub knows it."""
+        for route in ("message", "steer"):
+            for case, (answers, state, before, after) in CASES.items():
+                with self.subTest(route=route, case=case):
+                    self.github.answers, self.github.seen = answers, []
+                    self.check(route, state, before, after)
+                    self.assertTrue(self.github.seen)
+                    self.assertEqual({(auth, free) for _, auth, free in self.github.seen},
+                                     {("Bearer ghs_standin", True)})        # the hub's lock was free at each read
+        self.assertEqual(self.tokens, [({"acme/web": "read"}, "solo")])     # that one repository, to read
+
+    def test_a_fault_of_github_stops_no_send_and_says_not_checked(self):
+        """Bug: GitHub down or refusing loses the message, counts as a missing branch, or puts its text in it."""
+        for route in ("message", "steer"):
+            for case, answers in FAULTS.items():
+                with self.subTest(route=route, case=case):
+                    self.github.answers = answers
+                    self.check(route, "not_checked", *NOT_CHECKED)
+            with self.subTest(route=route, case="no token"):
+                hub.CI_TOKENS.clear()
+                with patch.object(hub, "github_tokens", side_effect=hub.GitHubError(GITHUB_WORDS)):
+                    self.check(route, "not_checked", *NOT_CHECKED)
+
+    def test_a_slow_github_holds_a_send_for_the_short_limit_only(self):
+        """Bug: the send waits as long as GitHub does. The stand-in answers only after both sends came back."""
+        self.github.answers = CASES["the branch's last commit"][0]
+        self.github.go.clear()
+        with patch.object(hub, "HANDOFF_WAIT", 0.2, create=True):
+            for route in ("message", "steer"):
+                with self.subTest(route=route):
+                    self.check(route, "not_checked", *NOT_CHECKED)
+        self.assertEqual([path for path, _, _ in self.github.seen], [BRANCH, BRANCH])       # no second try
+        self.assertFalse(self.github.go.is_set())
+
+    def test_a_repeat_gives_the_first_answer_and_reads_nothing(self):
+        """Bug: a repeat looks again and says another state than the agent reads, or sends a second message."""
+        for route in ("message", "steer"):
+            with self.subTest(route=route):
+                self.github.answers = AT_HEAD
+                body, first = self.sends(route)
+                self.assertEqual(first.get("handoff", {}).get("state"), "not_on_github")
+                self.github.answers, self.github.seen = CASES["the branch's last commit"][0], []
+                events = hub.q1("SELECT COUNT(*) AS n FROM events")["n"]
+                code, again = self.request(self.url(route), body)
+                self.assertEqual((code, again["replayed"], again["handoff"]), (200, True, first["handoff"]))
+                self.assertEqual((self.github.seen, hub.q1("SELECT COUNT(*) AS n FROM events")["n"]), ([], events))
+                self.assertIn("is not on GitHub", self.line(route))
+
+    def test_with_no_commit_or_no_ref_nothing_is_read(self):
+        """Bug: each message of the owner's waits for GitHub."""
+        for route in ("message", "steer"):
+            with self.subTest(route=route):
+                _, answer = self.sends(route, repo_ref={"repo": "acme/web", "branch": "fix/cart"})
+                self.assertEqual(answer.get("handoff", {}).get("state"), "not_checked")
+                self.assertEqual(self.line(route), "Handoff (data): acme/web @ fix/cart")
+                _, answer = self.sends(route, repo_ref=None)
+                self.assertNotIn("handoff", answer)
+                self.assertIsNone(self.line(route))
+        self.assertEqual((self.github.seen, self.tokens), ([], []))
+
+    def test_a_refused_hand_over_reads_nothing(self):
+        """Bug: the answer tells whether a commit of a repository out of the recipient's reach is on GitHub."""
+        ref = {"repo": "acme/api", "branch": "fix/cart", "sha": SHA}
+        for route in ("message", "steer"):
+            code, answer = self.request(self.url(route), self.command(text="And api.", recipient="solo", repo_ref=ref))
+            self.assertEqual((code, answer), (400, {"error": "repo_ref: solo does not hold acme/api."}))
+        with patch.object(hub, "task_scope", lambda t: {"person": 1, "grants": {}}):
+            code, answer = self.request(self.url("steer"), self.command(text="And web.", repo_ref=dict(
+                ref, repo="acme/web")))
+        self.assertEqual((code, set(answer)), (400, {"error"}))
+        self.assertEqual((self.github.seen, self.tokens), ([], []))
+        # the same two routes do read for a repository that the recipient holds
+        self.github.answers = AT_HEAD
+        self.assertEqual(self.sends("steer")[1].get("handoff", {}).get("state"), "not_on_github")
+
+    def test_a_steer_of_a_session_that_did_not_open_the_task_reads_nothing(self):
+        """Bug: any AI session has the hub look for a commit on GitHub, with a steer that is then refused."""
+        def heads(session):
+            return {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/test",
+                    "X-Fleet-Session": f"claude-code/{session}"}
+        source = self.command(text="Start the cart.", recipient="solo")
+        self.assertEqual(self.request("/ui/messages", source, headers=heads("first"))[0], 200)
+        # start_task's receipt, which names the message that opened the task
+        hub.q("INSERT INTO tool_commands(agent,request_id,tool,digest,receipt,created) "
+              "VALUES('solo',?,'start_task','d',?,?)",
+              (source["request_id"], json.dumps({"task": self.task["id"]}), hub.now()))
+        self.github.answers = AT_HEAD
+        ref = {"repo": "acme/web", "branch": "fix/cart", "sha": SHA}
+        code, answer = self.request(self.url("steer"), self.command(repo_ref=ref), headers=heads("second"))
+        self.assertEqual((code, "handoff" in answer, self.github.seen, self.tokens), (409, False, [], []))
+        code, answer = self.request(self.url("steer"), self.command(repo_ref=ref), headers=heads("first"))
+        self.assertEqual((code, answer.get("handoff", {}).get("state")), (200, "not_on_github"), answer)
+        self.assertTrue(self.github.seen)
+
+    def test_the_manager_reads_the_state_through_an_agent_that_holds_the_repository(self):
+        """Bug: the manager, which holds no repository itself, never learns that the commit is missing."""
+        self.github.answers = {"/repos/acme/ops/git/ref/heads/fix/cart": (200, {"object": {"sha": HEAD}})}
+        _, answer = self.sends("message", recipient="manager",
+                               repo_ref={"repo": "acme/ops", "branch": "fix/cart", "sha": SHA})
+        self.assertEqual(answer.get("handoff", {}).get("state"), "not_on_github")
+        self.assertIn("commit 0123456 is not on GitHub (checked ", self.line("message", "manager"))
+        self.assertEqual(self.tokens, [({"acme/ops": "read"}, "lead")])
+
+
 class PersonWork(test_contacts_v2.Base):
     """A person's side: their message's line, open_work's ref, and their removal."""
 
@@ -168,7 +392,7 @@ class PersonWork(test_contacts_v2.Base):
 def load_tests(_loader, _tests, _pattern):
     """Only this file's cases: the fixtures that it borrows carry their own."""
     suite = unittest.TestSuite()
-    for cls in (OwnerReads, PersonWork):
+    for cls in (OwnerReads, HandoffCheck, PersonWork):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 

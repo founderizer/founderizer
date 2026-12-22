@@ -722,6 +722,9 @@ def migrate(schema_stepped=False):
         # the maker of the reviewer's runtime when it gave the verdict (hub/tasks.py review_maker); NULL for a verdict
         # of before it, which is no second model family
         "review_verdicts": {"maker": "TEXT"},
+        # the author evidence of a review task's head (hub/tasks.py review_evidence): the commits of the range and who
+        # pushed, as JSON; NULL for a row of before it or with none handed over, which gives no pass
+        "review_tasks": {"commits": "TEXT", "pushers": "TEXT"},
     }.items():
         try:
             have = {r["name"] for r in q(f"PRAGMA table_info({table})")}

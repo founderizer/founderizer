@@ -56,8 +56,7 @@ MEMORY_TRIED = "What did not work: "
 DEAD_END_PREVENTS = "paying for this dead end a second time"
 TRIED_FIELD = ("What you tried that did NOT work, if anything: the wall, why, and how to check cheaply whether it "
                "still stands — one call or one command, and what the wrong answer looks like. It is kept as a lesson "
-               "of yours, so that your next session does not pay for it twice. Leave it out when nothing was a dead "
-               "end.")
+               "of yours. Leave it out when nothing was a dead end.")
 # The tag of what learned and tried keep (memory_work_tag when it is left out). A topic finds the lesson again where a
 # task title never does: a later task names its product or its tool, not this task's title.
 ABOUT_FIELD = (f"With learned or tried: what the lesson is about, in one to three words of your own: the product, "
@@ -2763,12 +2762,14 @@ def history_scope_sql(agent, scope):
         return "", ()
     if scope is None:
         rows, args = narrowed_rows_sql("m", None)
+        # G-19 step 9 (T-13534): a diagnostics-only maintainer reads none of the work that its fault came from
+        hidden, hidden_args = project_hidden_sql(agent) if agent else ("1", ())
         # a call record with a mark (calls.scope_person) is a narrowed session's, also of a task that a widening gave
         # back (person-scope-call-mark.md)
         return ("(h.task IS NULL OR h.task NOT IN (SELECT id FROM tasks WHERE scope_person IS NOT NULL)) AND "
                 f"(h.src<>'conversation' OR NOT EXISTS (SELECT 1 FROM conversation_messages m WHERE m.id=h.src_id AND "
                 f"NOT ({rows}))) AND (h.src<>'call' OR NOT EXISTS (SELECT 1 FROM calls k WHERE k.id=h.src_id AND "
-                f"k.scope_person IS NOT NULL))", args)
+                f"k.scope_person IS NOT NULL)) AND {hidden}", (*args, *hidden_args))
     # and of the call records of the time rule, only those of its own person's mark: a wide window's call that ended
     # after the list began has none
     return ("h.task IN (SELECT t.id FROM tasks t JOIN conversations c ON c.id=t.source_conversation WHERE "
@@ -2866,7 +2867,7 @@ def history_row_visible(agent, task_id, scope, at=None):
     t = read_row("SELECT owner, scope_person, source_conversation, source_message FROM tasks WHERE id=?",
                  (task_id,)) if task_id is not None else None
     if scope is None:
-        return not (t and t["scope_person"] is not None)
+        return not (t and t["scope_person"] is not None) and not (agent and project_task_hidden(agent, task_id))
     c = read_row("SELECT person, agent FROM conversations WHERE id=?", (t["source_conversation"],)) \
         if t and t["source_message"] is not None and t["source_conversation"] is not None else None
     began = read_row("SELECT updated FROM person_scopes WHERE person=? AND agent=?", (scope["person"], agent))
@@ -3209,7 +3210,8 @@ def task_files_readable(agent, t):
     rule): a task that exists, of no narrowed pair, whose owner's Shell box is on now. The routes of the agent's helper
     read by it (GET /helper/outputs, GET /helper/blobs), which carry no session."""
     return t is not None and not narrowed_from(t, None, agent) and not shell_off(t["owner"]) and \
-        not review_files_hidden(agent, t["id"])     # review plan R1: a pair's files stay apart until both are in
+        not review_files_hidden(agent, t["id"]) and \
+        not project_task_hidden(agent, t["id"])     # review plan R1, and a redacted fault's maintainer (T-13534)
 
 
 def blob_readable(agent, sha):
@@ -3344,7 +3346,8 @@ def t_read_output(agent, a):
     # for every session: a task that exists, of no narrowed pair, whose owner's Shell box is on now; one set of words
     readable = t is not None and not narrowed_from(t, None, agent) and not shell_off(t["owner"]) and \
         not w1_sealed(t, agent) and \
-        not review_files_hidden(agent, tid)     # review plan R1: a pair's files stay apart until both are in
+        not review_files_hidden(agent, tid) and \
+        not project_task_hidden(agent, tid)     # review plan R1, and a redacted fault's maintainer (T-13534)
     if readable and driven:
         readable = contact_family(context_task(getattr(CALL, "context", None)), tid) and \
             bool(history_session_records(agent, ref, limit=1))
@@ -3616,7 +3619,7 @@ def history_read_form(query):
                 any(not isinstance(t, str) or len(t) > HISTORY_TERM_CHARS for t in terms) or \
                 not isinstance(ids, list) or not 0 < len(ids) <= HISTORY_CURSOR_IDS or \
                 any(owner_token_number(i) is None for i in ids):
-            raise Refusal(400, "cursor is not a cursor that this hub gave")
+            raise Refusal(400, "Founderizer couldn’t find your place in the list. Refresh the list and try again.")
         form.update(read="cursor", token=(db, mode, terms, ids))
     elif "refs" in query:
         refs = [r.strip() for r in query["refs"].split(",") if r.strip()]
@@ -4658,7 +4661,7 @@ def skill_gift_read(data):
         package = zipfile.ZipFile(io.BytesIO(data))
         entries = package.infolist()
     except (zipfile.BadZipFile, zipfile.LargeZipFile, ValueError, OSError, EOFError, NotImplementedError):
-        raise Refusal(422, "These bytes are not a ZIP that the hub can read.") from None
+        raise Refusal(422, "Founderizer can't open this file as a ZIP file.") from None
     if len(entries) > SKILL_GIFT_ENTRIES:
         raise Refusal(422, f"The ZIP holds more than {SKILL_GIFT_ENTRIES:,} entries, more than a skill can hold.")
     kept = []
@@ -4687,8 +4690,7 @@ def skill_gift_read(data):
         if kind not in (0, stat.S_IFREG):
             raise Refusal(422, f"{shown} is not a plain file. A skill holds plain files only.")
         if info.compress_type not in SKILL_GIFT_PACKING:
-            raise Refusal(422, f"{shown} is packed in a way that the hub does not read: make the ZIP again with the "
-                               f"usual packing.")
+            raise Refusal(422, f"Founderizer can't open {shown}. Create the ZIP file again with standard compression.")
         kept.append((parts, info))
     if kept and len({parts[0] for parts, _ in kept}) == 1 and all(len(parts) > 1 for parts, _ in kept):
         kept = [(parts[1:], info) for parts, info in kept]
@@ -4749,8 +4751,8 @@ def skill_gift_read(data):
             with package.open(info) as part:
                 body = part.read(min(most, left) + 1)
         except Exception:       # noqa: BLE001 -- a file that does not unpack: the bytes' fault, never the hub's
-            raise Refusal(422, f"{p} does not unpack: the ZIP is damaged, or packed in a way that the hub does not "
-                               f"read.") from None
+            raise Refusal(422, (f"Founderizer couldn't open {p}. The ZIP file may be damaged or use an unsupported "
+                                "format.")) from None
         if len(body) > most:
             raise too_large(p)
         if len(body) > left:
@@ -4763,15 +4765,15 @@ def skill_gift_read(data):
         if not body.startswith(b"PK\x03\x04"):
             continue
         if body.count(b"PK\x01\x02") > SKILL_GIFT_ENTRIES:
-            raise Refusal(422, f"{p} is a ZIP of more than {SKILL_GIFT_ENTRIES:,} entries, more than the hub reads in "
-                               f"a skill.")
+            raise Refusal(422, (f"The ZIP file {p} contains more than {SKILL_GIFT_ENTRIES:,} items. That's the limit "
+                                "for a skill."))
         try:
             inner = zipfile.ZipFile(io.BytesIO(body)).infolist()
         except (zipfile.BadZipFile, zipfile.LargeZipFile, ValueError, OSError, EOFError, NotImplementedError):
             continue                    # bytes that no reader opens as a ZIP: the search reads them as bytes
         if any(info.compress_type not in SKILL_GIFT_PACKING for info in inner):
-            raise Refusal(422, f"{p} is a ZIP with a file packed in a way that the hub does not read: make it again "
-                               f"with the usual packing.")
+            raise Refusal(422, (f"The ZIP file {p} contains a file that Founderizer can't open. Create the ZIP file "
+                                "again with standard compression."))
     try:
         text = files["SKILL.md"].decode("utf-8")
     except UnicodeDecodeError:
@@ -4896,8 +4898,8 @@ def skill_gift_logins(files):
     if not secret_key():
         return
     if not CHAT_FILE_CHECKS.acquire(timeout=SKILL_GIFT_WAIT):
-        raise Refusal(503, "The hub is checking another file for registered logins now. Give the skill again in a "
-                           "moment.")
+        raise Refusal(503, ("Founderizer is checking another file for saved logins. Try adding the skill again in a "
+                            "moment."))
     try:
         inbound_texts_searched(skill_gift_pieces(files), take_costly=True)
     except TooCostly:
@@ -4922,9 +4924,8 @@ def skill_folder(rev, agent, name):
     path = f"{SKILLS}/{agent}/{name}"
 
     def not_plain(where):
-        return Refusal(409, f"The skill {name} of {shown_role(agent)} holds something that is not a plain file "
-                            f"({where}), so the hub gives no skill over it. Ask it to retire that skill, then give "
-                            f"this one again.")
+        return Refusal(409, (f"The skill {name} for {shown_role(agent)} contains an item that Founderizer can't "
+                             f"replace ({where}). Ask the agent to remove the old skill, then add this one again."))
     code, out, _ = git_kit("ls-tree", "-z", rev, "--", SKILLS, f"{SKILLS}/{agent}")
     if code != 0:
         raise Refusal(503, code="revision_unreadable")
@@ -4932,8 +4933,8 @@ def skill_folder(rev, agent, name):
         meta, _, where = item.partition("\t")
         if where in (SKILLS, f"{SKILLS}/{agent}") and meta.split()[:2] != ["040000", "tree"]:
             # no skill of the agent's is there, so no retire helps
-            raise Refusal(409, f"The folder of {shown_role(agent)}'s skills is not a plain folder ({where}), so the "
-                               f"hub gives it no skill.")
+            raise Refusal(409, (f"Founderizer can't add a skill because the skills folder for {shown_role(agent)} "
+                                f"isn't a standard folder ({where})."))
     code, out, _ = git_kit("ls-tree", "-r", "-t", "-z", rev, "--", path)
     if code != 0:
         raise Refusal(503, code="revision_unreadable")
@@ -5087,11 +5088,11 @@ def skill_give(agent, data):
                     continue
                 marked = skill_is_given(agent, name, commit)
                 if marked is None:          # git failed or passed its time limit: the gift is there, its mark unread
-                    raise Refusal(503, f"The hub wrote the skill {name} of {shown_role(agent)}, but cannot read now "
-                                       f"whether it is yours. Give it again.")
+                    raise Refusal(503, (f"Founderizer saved the skill {name} for {shown_role(agent)} but can't confirm "
+                                        "that it belongs to you. Try adding it again."))
                 if not marked:
-                    raise KitFault(500, f"The hub wrote the skill {name} of {shown_role(agent)}, but it does not read "
-                                        f"as yours. Give it again.")
+                    raise KitFault(500, (f"Founderizer saved the skill {name} for {shown_role(agent)}, but it appears "
+                                         "to belong to someone else. Try adding it again."))
                 log("owner", f"gave the skill {name} to {agent} in {commit[:12]}")
                 break
             except SkillGiftMoved:
