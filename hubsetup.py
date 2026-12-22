@@ -54,7 +54,10 @@ Standard library only, and it reads no credential of a model provider.
     python3 /usr/local/lib/founderizer-kit/hubsetup.py cloud-reclaim --csr-pem FILE --owner-p256-pub FILE
             --owner-key-sha256 HEX [--revoke-tbs HEX,...]
                                                     as root on a cloud hub, by its operator: a new owner, with the
-                                                    hub stopped for it, and every certificate before it revoked
+                                                    hub stopped for it, and every certificate before it revoked, as
+                                                    the fleet's reclaim_policy allows (delayed_7d: pending 7 days)
+    python3 /usr/local/lib/founderizer-kit/hubsetup.py cloud-recovery --statement FILE --signature B64 [...]
+                                                    as root on a cloud hub: a signed recovery statement of the owner
     python3 /usr/local/lib/founderizer-kit/hubsetup.py cloud-renew-cert
                                                     as root on a cloud hub (its daily timer): the gate's server
                                                     certificate, renewed at two thirds of its life
@@ -173,6 +176,7 @@ if _running is not None and vars(_running) is globals():
 if __name__ == "__main__" and os.path.dirname(os.path.abspath(__file__)) not in sys.path:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import cloud_recovery  # noqa: E402
 import hub  # noqa: E402
 import lifecycle  # noqa: E402
 import onboard  # noqa: E402
@@ -251,6 +255,16 @@ CENTRAL_SERVICE = "fleet-vault-central"
 CENTRAL_LIB = "/usr/local/lib/fleet-vault-central"  # its program, root-owned 644, outside every checkout
 CENTRAL_CONF_DIR = "/etc/fleet-vault-central"
 CENTRAL_CONF = CENTRAL_CONF_DIR + "/vault.json"     # root with mode 644, and no secret in it
+# The central vault's copy of the PUBLIC half of the owner's offline recovery key (cloud_recovery Level 2), root's 644:
+# {"v": 1, "fleet", "recovery_sign_p256_pub"}. A file of its own, so a vault.py that takes only its own keys in
+# vault.json (vault.CENTRAL_KEYS) starts as before. Never a private key or a passphrase.
+CENTRAL_RECOVERY_SIGN = CENTRAL_CONF_DIR + "/recovery-sign.json"
+# The anchor of root's recovery record (cloud_recovery.anchored), root's 644 in the central vault's folder, apart from
+# the record: the SHA-256 of the record's text and of its text before, so a lost, edited or restored record stops
+CENTRAL_RECOVERY_ANCHOR = CENTRAL_CONF_DIR + "/recovery-anchor.json"
+# The record's text that a write in progress puts in place (cloud_recovery_write), root's 600 beside the anchor, until
+# the anchor names it as committed: a write that stops half way is finished from it (cloud_recovery.unfinished).
+CENTRAL_RECOVERY_STAGED = CENTRAL_CONF_DIR + "/recovery-staged.json"
 CENTRAL_STATE = "/var/lib/fleet-vault-central"      # its key, the store's key, the store and the pins: its user alone
 CENTRAL_UNIT = "/etc/systemd/system/fleet-vault-central.service"
 # root's: one run of central-vault at a time, from its read of the configuration to its write (vault.configure_lock)
@@ -4227,7 +4241,7 @@ def hub_fleet(db):
     return row[0]
 
 
-def central_config(hub_uid, fleet, owner_key, current=None, add=None, remove=None):
+def central_config(hub_uid, fleet, owner_key, current=None, add=None, remove=None, exact=None):
     """The central vault's configuration (vault.py, central mode), which holds no secret: the one uid it answers, the
     fleet each signed statement must name, the owner's public keys, and where its files are.
 
@@ -4245,12 +4259,22 @@ def central_config(hub_uid, fleet, owner_key, current=None, add=None, remove=Non
     alone and so take the keys of the other Macs away. A key that is in the list already, or a key that is not in
     it, changes no key, and the run still starts the vault again (central_install).
 
+    The exact form (`exact`, root's recovery: cloud_recovery) makes the list exactly `exact`, in one write, whatever
+    the list of now holds: its first key is this run's key. A list of vault.OWNER_KEYS keys is changed whole, never
+    by an add before a remove.
+
     Stop when the list is not one that the vault starts with: no key, more than vault.OWNER_KEYS, or a key that is
     not a point of the curve. central_install asks this before it writes anything and puts nothing back after it,
     so a list that the vault refuses would leave the vault down, with every secret behind it."""
     had = current.get("owner_keys") if isinstance(current, dict) else None
     kept = isinstance(had, list) and owner_key in had
-    if (add or remove) and not kept:
+    if exact is not None:
+        if add or remove or not isinstance(exact, list) or not exact or exact[0] != owner_key or \
+                len(set(exact)) != len(exact):
+            raise Stop("the exact form names the whole owner key list, with this run's key first and no key twice, "
+                       "and no other form: nothing was changed.")
+        had, kept = list(exact), True
+    elif (add or remove) and not kept:
         raise Stop("--add-owner-key and --remove-owner-key change only the owner keys of a central vault that holds "
                    "this run's key (--owner-key), and this vault does not hold it: nothing was changed.")
     keys = list(had) if kept else [owner_key]
@@ -4381,12 +4405,46 @@ def central_status(run, hub_user, fleet):
     return {"recipient": own[0], "store_recipient": own[1], "fleet": fleet}
 
 
+# The descriptor of CENTRAL_LOCK while a recovery step of this process holds it (central_lock): central_install takes
+# no second flock of its own then (lock=None), because a flock is the open file's and a second open would find it held.
+_CENTRAL_HELD = None
+
+
+@contextlib.contextmanager
+def central_lock(root=""):
+    """The central vault's lock (CENTRAL_LOCK, vault.configure_lock), held by a recovery step from its read of the
+    owner keys and the recovery key that authorize it to its last write (Hugo 4): no central-vault run of a Mac adds
+    or removes a key between the check and the install. A step that finds it held changes nothing."""
+    global _CENTRAL_HELD
+    if _CENTRAL_HELD is not None:
+        yield _CENTRAL_HELD
+        return
+    path = root + CENTRAL_LOCK
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        fd = vault.configure_lock(path)
+    except vault.ConfigureStop:
+        raise Stop("the central vault's keys are being changed by another step now, so no recovery step ran. It runs "
+                   "again at the next maintenance.") from None
+    _CENTRAL_HELD = fd
+    try:
+        yield fd
+    finally:
+        _CENTRAL_HELD = None
+        os.close(fd)
+
+
+def central_lock_arg():
+    """central_install's `lock` for a run inside a recovery step: none of its own while central_lock is held."""
+    return None if _CENTRAL_HELD is not None else CENTRAL_LOCK
+
+
 class OtherOwner(Stop):
     """central-vault --keep-owner on a machine whose central vault holds another owner key: nothing was changed."""
 
 
 def central_install(owner_key, hub_user="fleet", fleet=None, kit=None, run=None, read=None, account=None, db=None,
-                    keep_owner=False, add=None, remove=None, lock=CENTRAL_LOCK):
+                    keep_owner=False, add=None, remove=None, lock=CENTRAL_LOCK, exact=None):
     """The central vault on the hub's machine, as root (HUB-INSTALL.md, "The central vault"): age, its own user, the
     kit's vault.py as a root-owned program, its configuration, its own key, the store's key and the empty store, its
     service, and then its public keys, which root reads from their files and its status asked as the hub's user must
@@ -4423,13 +4481,13 @@ def central_install(owner_key, hub_user="fleet", fleet=None, kit=None, run=None,
         raise Stop(str(e)) from None
     try:
         return central_install_locked(run, read, kit, key, add, remove or None, hub_user, fleet, account, db,
-                                      keep_owner)
+                                      keep_owner, exact)
     finally:
         if held is not None:
             os.close(held)
 
 
-def central_install_locked(run, read, kit, key, add, remove, hub_user, fleet, account, db, keep_owner):
+def central_install_locked(run, read, kit, key, add, remove, hub_user, fleet, account, db, keep_owner, exact=None):
     """central_install from its first read to its answer, while it holds the lock."""
     who = (account or hub_account)(hub_user)
     fleet = fleet or hub_fleet(db or os.path.join(who["home"], ".fleet", "pilot.db"))
@@ -4449,14 +4507,14 @@ def central_install_locked(run, read, kit, key, add, remove, hub_user, fleet, ac
         current = False                 # there, and not readable: another owner's, for keep_owner
     if keep_owner and current is not None and not (isinstance(current, dict) and key in (current.get("owner_keys") or [])):
         raise OtherOwner("the central vault on this machine holds another owner key")
-    conf = central_config(who["uid"], fleet, key, current, add, remove)     # before anything is written
+    conf = central_config(who["uid"], fleet, key, current, add, remove, exact)     # before anything is written
     try:
         unit_now = read(CENTRAL_UNIT)
     except OSError:
         unit_now = None
     # A form is never "there": a run that a lost connection cut after its write and before its start leaves the
     # running vault on the keys of before, with the new list in the file, so the same form again starts it again.
-    if not (add or remove) and \
+    if not (add or remove or exact) and \
             all(before.get(k) == "yes" for k in ("user", "age", "keygen", "age.key", "store.key", "store.age")) and \
             before.get("program") == program and current == conf and before.get("active") == "active" and \
             unit_now and central_unit_text(run, who["group"]) == unit_now:
@@ -4987,11 +5045,19 @@ CLOUD_OWNER_CERT = CLOUD_ETC + "/owner.crt"             # the newest owner certi
 CLOUD_OWNER = CLOUD_ETC + "/owner.json"                 # root's own record of that owner, root's 600
 CLOUD_BOOTSTRAP = CLOUD_ETC + "/bootstrap-owner.json"   # the owner that the hub takes at its start, root:<hub user> 640
 CLOUD_RECLAIMED = CLOUD_ETC + "/reclaimed"              # cloud-reclaim's mark (its revoke_before), root's 644
+# The owner's recovery and the reclaim policy (cloud_recovery, B-50): root's record, which the hub reads for its state,
+# root:<hub user> 640, and the mark of a hub of the beta, whose owner may choose reclaim_policy immediate: a plain file
+# of root's that the platform writes, never the hub's user
+CLOUD_RECOVERY = CLOUD_ETC + "/recovery.json"
+CLOUD_BETA = CLOUD_ETC + "/reclaim-beta"
 CLOUD_GATE_FAILED = CLOUD_ETC + "/gate-failed.sha256"   # the gate program and unit that did not stay up, root's 644
 CLOUD_STATE = "/var/lib/founderizer-cloud"              # <hub user>:founderizer-gate 750: the hub writes revoked.txt
 CLOUD_CA = CLOUD_STATE + "/ca"                          # cloud_hub's CA folder: the hub's user alone, 700
 CLOUD_REVOKED = CLOUD_STATE + "/revoked.txt"            # the revoked certificates' digests, ending with `# end`
 CLOUD_REVOKED_LOCK = CLOUD_STATE + "/revoked.lock"      # each writer of revoked.txt holds its flock: <hub user> 660
+# Signed recovery statements that the hub hands on (one JSON file each, {statement, signatures}): the hub's user writes
+# them, root's maintenance takes each one (cloud_recovery_inbox) and deletes it. They authenticate themselves.
+CLOUD_RECOVERY_INBOX = CLOUD_STATE + "/recovery-inbox"
 CLOUD_RUN = "/run/founderizer-cloud"                    # the hub socket's folder: <hub user>:founderizer-gate 2750
 CLOUD_SOCKET = CLOUD_RUN + "/hub.sock"
 CLOUD_ROOT_RUN = "/run/founderizer-cloud-root"          # root's alone, 700: nothing of the hub's user is in it
@@ -5473,6 +5539,21 @@ def cloud_put(path, text, mode, owner=None, dir_fd=None):
         with contextlib.suppress(OSError):
             os.unlink(temp, dir_fd=dir_fd)
         raise
+    cloud_fsync_dir(os.path.dirname(path) or "." if dir_fd is None else None, dir_fd)
+
+
+def cloud_fsync_dir(folder=None, dir_fd=None):
+    """The folder's own entries on disk (fsync of the folder), after a rename in it: a rename that is not on disk can
+    be lost by a crash after its caller said that it was done, and an old file is back (Hugo 2). With dir_fd, that
+    folder's descriptor; else the folder, opened with no link followed."""
+    if dir_fd is not None:
+        os.fsync(dir_fd)
+        return
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 # The descriptor of CLOUD_SETUP_LOCK while this process holds it (cloud_setup_lock), for root's maintenance to give to
@@ -6772,34 +6853,40 @@ def cloud_revoke(path, digests, *, lock, owner=None, lock_owner=None):
     not in that form stops the step: the gate refuses each device while it is broken, and a guess here could let a
     revoked one in."""
     with cloud_revoked_lock(lock, lock_owner):
-        try:
-            text = cloud_read(path, 4 << 20).decode("ascii")
-        except FileNotFoundError:
-            text = CLOUD_REVOKED_END + "\n"
-        except (OSError, UnicodeError) as e:
-            raise Stop(f"{path} cannot be read: {e}") from None
-        kept, ended = set(), False
-        for line in text.splitlines():
-            line = line.strip()
-            if ended and line:
-                raise Stop(f"{path} has lines after its `# end`: nothing was revoked.")
-            if line == CLOUD_REVOKED_END:
-                ended = True
-                continue
-            digest = line.split("#", 1)[0].strip().lower()
-            if digest and not CLOUD_HEX64.fullmatch(digest):
-                raise Stop(f"{path} has a line that is no digest: nothing was revoked.")
-            if digest:
-                kept.add(digest)
-        if not ended:
-            raise Stop(f"{path} has no `# end`: it may be cut short, so nothing was revoked.")
-        cloud_put(path, "".join(f"{d}\n" for d in sorted(kept | set(digests))) + CLOUD_REVOKED_END + "\n", 0o644,
-                  owner)
-    return sorted(set(digests) - kept)
+        return cloud_revoke_locked(path, digests, owner)[0]
+
+
+def cloud_revoke_locked(path, digests, owner=None):
+    """cloud_revoke's read and write, while its caller holds revoked.txt's lock. Returns (the digests that this added,
+    every digest that the file holds now)."""
+    try:
+        text = cloud_read(path, 4 << 20).decode("ascii")
+    except FileNotFoundError:
+        text = CLOUD_REVOKED_END + "\n"
+    except (OSError, UnicodeError) as e:
+        raise Stop(f"{path} cannot be read: {e}") from None
+    kept, ended = set(), False
+    for line in text.splitlines():
+        line = line.strip()
+        if ended and line:
+            raise Stop(f"{path} has lines after its `# end`: nothing was revoked.")
+        if line == CLOUD_REVOKED_END:
+            ended = True
+            continue
+        digest = line.split("#", 1)[0].strip().lower()
+        if digest and not CLOUD_HEX64.fullmatch(digest):
+            raise Stop(f"{path} has a line that is no digest: nothing was revoked.")
+        if digest:
+            kept.add(digest)
+    if not ended:
+        raise Stop(f"{path} has no `# end`: it may be cut short, so nothing was revoked.")
+    cloud_put(path, "".join(f"{d}\n" for d in sorted(kept | set(digests))) + CLOUD_REVOKED_END + "\n", 0o644, owner)
+    return sorted(set(digests) - kept), kept | set(digests)
 
 
 def cloud_reclaim(csr_pem, *, owner_key=None, owner_key_sha256=None, revoke=(), hub_user="fleet", root="", run=None,
-                  account=None, openssl=None, now=time.time, central=None, kit=KIT, root_kit=ROOT_KIT, alone=None):
+                  account=None, openssl=None, now=time.time, central=None, kit=KIT, root_kit=ROOT_KIT, alone=None,
+                  lock_fd=None, cert=None, issued=None):
     """`cloud-reclaim`, the operator's Level 3 recovery (C-M10), as root on a cloud hub through the provider's
     console, on the first boot's code: the owner lost every device. The new owner's P-256 key and the SHA-256 of
     their new bearer key are both required (C2a-M2): no key of the lost owner stays. The CSR is checked first; then,
@@ -6810,11 +6897,22 @@ def cloud_reclaim(csr_pem, *, owner_key=None, owner_key_sha256=None, revoke=(), 
     the hub revokes every owner and device certificate that it issued before it, the phones' and the lost device's
     renewals too, before it opens its socket; and the central vault's owner key (central_config writes this key alone,
     so the lost owner's key goes). Then the hub starts again, also when a step stopped. Returns {fleet_id, hub_ca_pem,
-    owner_cert_pem, owner_cert_tbs_sha256}: public values only, for the operator to give to the owner."""
+    owner_cert_pem, owner_cert_tbs_sha256}: public values only, for the operator to give to the owner.
+
+    This runs the reclaim. The operator's command asks cloud_reclaim_request first, which runs it only as the fleet's
+    reclaim_policy allows (cloud_recovery). lock_fd: the root steps' lock that the caller holds already (root's
+    maintenance, when a delayed reclaim is due).
+
+    Level 3 takes a new key alone (Hugo 9): a key that the central vault holds already stops a reclaim that issued no
+    certificate yet (cloud_reclaim_fresh), and the central vault is installed with this key exactly (central_install's
+    exact form), so no key of the lost owner signs after it. cert: the certificate that a run of the record's journal
+    issued already, used again so that a retry issues no second one; issued(cert): called once the new certificate is
+    issued, before anything else, so the journal keeps it (cloud_recovery_commit)."""
     run, account = run or _shell, account or cloud_account
     cloud_own_tree(kit, alone)
-    central = central or (lambda key, user, fleet: central_install(key, hub_user=user, fleet=fleet, kit=root_kit))
-    with cloud_setup_lock(root, account("root"), "the reclaim"):
+    central = central or (lambda key, user, fleet: central_install(key, hub_user=user, fleet=fleet, kit=root_kit,
+                                                                   exact=[key], lock=central_lock_arg()))
+    with cloud_setup_lock(root, account("root"), "the reclaim", fd=lock_fd):
         conf = cloud_hub_settings(root)
         if conf is None:
             raise Stop(f"this server is no cloud hub ({CLOUD_HUB} is not there), so nothing was reclaimed.")
@@ -6829,6 +6927,8 @@ def cloud_reclaim(csr_pem, *, owner_key=None, owner_key_sha256=None, revoke=(), 
             raise Stop("--revoke-tbs names certificates by their tbsCertificate SHA-256, in hex, with commas.")
         openssl = openssl or cloud_openssl()
         cloud_csr(csr_pem, openssl)             # the new device's CSR, before anything stops
+        if cert is None:
+            cloud_reclaim_fresh(root, conf["fleet_id"], owner_key)
         try:
             before = cloud_tbs_sha256(_pem(cloud_read(root + CLOUD_OWNER_CERT).decode("ascii"), "CERTIFICATE"))
         except FileNotFoundError:
@@ -6843,7 +6943,11 @@ def cloud_reclaim(csr_pem, *, owner_key=None, owner_key_sha256=None, revoke=(), 
         revoke_before = int(now())
         stopped = cloud_hub_stop(hub_user, run, account)
         try:
-            cert = cloud_owner_cert(root + CLOUD_CA, csr_pem, f"owner-reclaim-{revoke_before}", openssl=openssl)
+            if cert is None:
+                cert = cloud_owner_cert(root + CLOUD_CA, csr_pem, f"owner-reclaim-{revoke_before}", openssl=openssl)
+                cert = {k: cert[k] for k in ("cert_pem", "tbs_sha256", "cn", "not_after")}
+                if issued is not None:
+                    issued(cert)
             digests = {*revoke, *([before] if before else [])} - {cert["tbs_sha256"]}
             revoked = cloud_revoke(root + CLOUD_REVOKED, digests, lock=root + CLOUD_REVOKED_LOCK,
                                    owner=(hub_ids[0], gate_ids[1]), lock_owner=hub_ids)
@@ -6864,6 +6968,721 @@ def cloud_reclaim(csr_pem, *, owner_key=None, owner_key_sha256=None, revoke=(), 
                     f"{hub_user} -- systemctl --user start {HUB_SERVICE}`")
     return {"fleet_id": conf["fleet_id"], "hub_ca_pem": ca_pem, "owner_cert_pem": cert["cert_pem"],
             "owner_cert_tbs_sha256": cert["tbs_sha256"]}
+
+
+# ---------------------------------------------------------------- the owner's recovery and the reclaim policy (B-50)
+#
+# cloud_recovery holds the rules; these steps read and write its record (CLOUD_RECOVERY) as root, under the root steps'
+# lock, and carry out what it decides: a reclaim (cloud_reclaim), a new owner key set or a new recovery key in the
+# central vault. The countdown moves at each run of root's maintenance (every 15 minutes), by the boot's id and its
+# monotonic clock, and is on disk after each run, so a restart keeps what was counted and the time off counts nothing.
+
+def cloud_boot_id(root=""):
+    """This boot's id (the kernel's random boot_id), which tells cloud_recovery.tick that the machine started again."""
+    try:
+        return cloud_read(root + "/proc/sys/kernel/random/boot_id", 64).decode("ascii").strip()
+    except (OSError, UnicodeError):
+        raise Stop("this machine's boot id cannot be read, so no countdown of a recovery moves.") from None
+
+
+def cloud_beta(root=""):
+    """True when the platform marked this hub as one of the beta (CLOUD_BETA, a plain file of root's alone)."""
+    try:
+        info = os.lstat(root + CLOUD_BETA)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+
+
+def cloud_recovery_texts(root):
+    """(record text, anchor text, staged text) as they are on disk, None for one that is not there; Stop when one
+    cannot be read."""
+    found = []
+    for path in (CLOUD_RECOVERY, CENTRAL_RECOVERY_ANCHOR, CENTRAL_RECOVERY_STAGED):
+        try:
+            found.append(cloud_read(root + path).decode("utf-8"))
+        except FileNotFoundError:
+            found.append(None)
+        except (OSError, UnicodeError) as e:
+            raise Stop(f"{path} cannot be read: {e}") from None
+    return found
+
+
+def cloud_recovery_read(root, fleet, account=None, hub_user="fleet"):
+    """The recovery record (cloud_recovery.parse_state), checked against its anchor (cloud_recovery.anchored): the
+    defaults on a first start, when neither is there; Stop when the record is broken, lost or not the anchor's, so
+    that no step goes on from a record that it cannot trust (fail closed). With `account` (root's steps under their
+    lock), a write that stopped before its commit is finished first from its staged copy (cloud_recovery.unfinished):
+    the anchor named that text as the next one before the record changed, so it is the write that root began."""
+    text, anchor, staged = cloud_recovery_texts(root)
+    try:
+        if account is not None:
+            forward = cloud_recovery.unfinished(text, anchor, staged, fleet)
+            if forward is not None:
+                cloud_recovery.parse_state(forward, fleet)
+                cloud_recovery_commit_text(root, fleet, forward, account, hub_user)
+                text, anchor, staged = cloud_recovery_texts(root)
+        cloud_recovery.anchored(text, anchor, fleet)
+        return cloud_recovery.parse_state(text, fleet)
+    except cloud_recovery.Refused as e:
+        raise Stop(f"the recovery record {CLOUD_RECOVERY}: {e}. No recovery step runs until root puts it right.") \
+            from None
+
+
+def cloud_recovery_commit_text(root, fleet, text, account, hub_user):
+    """The last three steps of a write whose staged copy is `text` and whose anchor names it as next: the record, the
+    anchor that names it alone (committed), and the staged copy gone. Each file is written whole, fsynced, and its
+    folder fsynced (cloud_put), in this order, so no crash leaves a state that names two texts once it is committed."""
+    cloud_put(root + CLOUD_RECOVERY, text, 0o640, (account("root")[0], account(hub_user)[1]))
+    cloud_put(root + CENTRAL_RECOVERY_ANCHOR, cloud_recovery.anchor_text(fleet, text), 0o644, account("root"))
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(root + CENTRAL_RECOVERY_STAGED)
+    cloud_fsync_dir(os.path.dirname(root + CENTRAL_RECOVERY_STAGED))
+
+
+def cloud_recovery_write(root, state, account, hub_user):
+    """The record, under a commit of its own (Hugo 2): the new text staged (CENTRAL_RECOVERY_STAGED); the anchor names
+    the committed text and the new one as next; the record; the anchor names the new text alone; the staged copy
+    gone. Only then is the write done. A write that stops before the anchor's commit is finished by root's next step
+    from the staged copy (cloud_recovery_read), and while it is not, every reader refuses the record: no old text
+    passes again, also not the record of before a cancel."""
+    try:
+        text = cloud_recovery.state_text(state)
+    except cloud_recovery.Refused as e:
+        raise Stop(str(e)) from None
+    before, anchor, _ = cloud_recovery_texts(root)
+    try:
+        cloud_recovery.anchored(before, anchor, state["fleet"])
+    except cloud_recovery.Refused as e:
+        raise Stop(f"the recovery record {CLOUD_RECOVERY}: {e}. It was not written.") from None
+    cloud_put(root + CENTRAL_RECOVERY_STAGED, text, 0o600, account("root"))
+    cloud_put(root + CENTRAL_RECOVERY_ANCHOR, cloud_recovery.anchor_text(state["fleet"], before, text), 0o644,
+              account("root"))
+    cloud_recovery_commit_text(root, state["fleet"], text, account, hub_user)
+
+
+def central_owner_keys_now(root="", fleet=None):
+    """The central vault's owner keys of now, from its configuration: the owner key set that signs. With `fleet`, the
+    configuration must name exactly this hub's fleet: a configuration of another fleet verifies nothing."""
+    try:
+        conf = json.loads(cloud_read(root + CENTRAL_CONF).decode("utf-8"))
+        keys = cloud_recovery.owner_key_set(conf["owner_keys"])
+        named = conf["fleet"]
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError, RecursionError) as e:
+        raise Stop(f"the central vault's owner keys ({CENTRAL_CONF}) cannot be read: {e}") from None
+    if fleet is not None and named != fleet:
+        raise Stop(f"the central vault's configuration ({CENTRAL_CONF}) names another fleet than this hub's, so no "
+                   f"recovery statement is checked against it")
+    return keys
+
+
+def central_recovery_pub(root, fleet):
+    """The central vault's copy of recovery_sign_p256_pub, or None when it has none. A copy of another fleet, or one
+    that is not a key, is none."""
+    try:
+        said = json.loads(cloud_read(root + CENTRAL_RECOVERY_SIGN).decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, ValueError, RecursionError) as e:
+        raise Stop(f"the central vault's recovery key copy ({CENTRAL_RECOVERY_SIGN}) cannot be read: {e}") from None
+    if not isinstance(said, dict) or set(said) != {"v", "fleet", "recovery_sign_p256_pub"} or said["v"] != 1 or \
+            said["fleet"] != fleet:
+        return None
+    return said["recovery_sign_p256_pub"]
+
+
+def central_recovery_put(root, fleet, pub, account):
+    if pub is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(root + CENTRAL_RECOVERY_SIGN)
+        return
+    cloud_put(root + CENTRAL_RECOVERY_SIGN, json.dumps({"v": 1, "fleet": fleet, "recovery_sign_p256_pub": pub},
+                                                       sort_keys=True) + "\n", 0o644, account("root"))
+
+
+def central_owner_keys_set(keys, hub_user, fleet, kit=ROOT_KIT, install=None):
+    """The central vault's owner keys made exactly `keys`, in one run of central_install's exact form: one write and
+    one start of the vault, so no removed key signs after it and no list of 8 keys stops half way. Inside a recovery
+    step, which holds the central vault's lock already (central_lock), the run takes none of its own. A run that is
+    cut short is run again whole from the record's journal (cloud_recovery_resume)."""
+    (install or central_install)(keys[0], hub_user=hub_user, fleet=fleet, kit=kit, exact=list(keys),
+                                 lock=central_lock_arg())
+
+
+def cloud_owner_inventory(root, hub_user):
+    """Each owner certificate that the hub issued and has not revoked, from its own records (cloud_device_certs), read
+    only: {tbsCertificate SHA-256: {"renewed_from", "not_after", "owner_key_sha256"}}: owner_key_sha256 is the hash of
+    the owner key that the certificate is bound to (B4), or None for one bound to none. The hub's home is the hub user's own
+    (hub_account), never the ownership callback of the root steps, which gives (uid, gid) (cloud_account). Stop when
+    they cannot be read: a recovery revokes what it does not know of, so it does not go on without them."""
+    home = hub_account(hub_user)["home"]
+    try:
+        db = os.path.join(root + home, ".fleet", "pilot.db")
+        if not os.path.exists(db):
+            raise OSError(errno.ENOENT, "no records", db)
+        con = sqlite3.connect(pathlib.Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+        try:
+            columns = {r[1] for r in con.execute("PRAGMA table_info(cloud_device_certs)").fetchall()}
+            parent = "renewed_from" if "renewed_from" in columns else "NULL"
+            bound = "owner_key_sha256" if "owner_key_sha256" in columns else "NULL"
+            rows = con.execute(f"SELECT tbs_sha256, {parent}, not_after, {bound} FROM cloud_device_certs WHERE "
+                               "role='owner' AND revoked_at IS NULL").fetchall()
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError, KeyError, TypeError) as e:
+        raise Stop(f"the hub's owner certificates cannot be read, so no recovery revokes and none is done: {e}") \
+            from None
+    found = {}
+    for tbs, renewed_from, not_after, key in rows:
+        tbs = str(tbs).lower()
+        if not CLOUD_HEX64.fullmatch(tbs) or renewed_from is not None and not CLOUD_HEX64.fullmatch(str(renewed_from)) \
+                or not isinstance(not_after, (int, float)):
+            raise Stop("the hub's records name an owner certificate that is no SHA-256, so no recovery is done")
+        found[tbs] = {"renewed_from": None if renewed_from is None else str(renewed_from).lower(),
+                      "not_after": float(not_after),
+                      # a value that is no SHA-256 binds the certificate to no key, so it is never kept
+                      "owner_key_sha256": key if isinstance(key, str) and CLOUD_HEX64.fullmatch(key) else None}
+    return found
+
+
+def cloud_revoked_read(path):
+    """The digests of revoked.txt, as the gate reads them (cloud_hub.read_revocation_list), each request; Stop when it
+    is there and broken."""
+    try:
+        return hub.cloud_hub.read_revocation_list(path)
+    except (OSError, ValueError) as e:
+        raise Stop(f"{path} cannot be read: {e}") from None
+
+
+def cloud_owner_live(inventory, revoked, at):
+    """The owner certificates of `inventory` that the gate lets in at `at`: not ended, and not in revoked.txt, also
+    when the hub's records have not taken that revocation yet."""
+    return {d for d, row in inventory.items() if row["not_after"] > at and d not in revoked}
+
+
+def cloud_kept(keep, inventory, live, keys=None):
+    """What a recovery keeps (Hugo 7): each certificate of keep_tbs that is live, and each live certificate that one of
+    those renewed into, and so on. A device renews before its certificate ends, so the device that the statement kept
+    keeps its renewals, and every other owner certificate goes. keys (the hashes of the new owner key set, B4): only a
+    certificate bound to one of them is kept (inventory's owner_key_sha256), so a journal decided before the binding
+    existed never keeps the lost device's certificate, nor one bound to no key."""
+    live = {d for d in live if keys is None or inventory[d].get("owner_key_sha256") in keys}
+    kept = set(keep) & live
+    while True:
+        more = {d for d in live - kept if inventory[d]["renewed_from"] in kept}
+        if not more:
+            return kept
+        kept |= more
+
+
+def cloud_recovery_revoke(keep, *, root, hub_user, account, owner_certs, now, put_kept, keys=None, signer=None):
+    """Every owner certificate that the hub issued, but those that it keeps (cloud_kept), revoked in revoked.txt, which
+    the gate reads at each request (Hugo 7). Under revoked.txt's lock from the read of the hub's records to the check
+    after the write: a renewal registers under that lock too (ui_cloud_cert_renew), so none comes in between that this
+    does not see. The record names what it kept first (put_kept: the record's kept), so the hub's cascade from a
+    revoked parent spares those (auth.cloud_cert_descendants_revoked). Superseded, with nothing more revoked, before
+    any renewal is counted, unless every certificate of keep_tbs is live now and bound to a key of the new owner key
+    set (keys, B4), and one of them to the Level 1 signer's key (signer), as at the take and the completion
+    (cloud_recovery.live_keep): a certificate that ended during an interruption never lets the change run without
+    it, and above all not without the signer's device. After the write, revoked.txt is read again as the gate reads
+    it: no kept certificate in it, and every other one."""
+    hub_ids, gate_ids = account(hub_user), account(CLOUD_GATE_USER)
+    path = root + CLOUD_REVOKED
+    with cloud_revoked_lock(root + CLOUD_REVOKED_LOCK, hub_ids):
+        inventory = owner_certs()
+        live = cloud_owner_live(inventory, cloud_revoked_read(path), now())
+        lost = [d for d in keep if d not in live or
+                keys is not None and inventory[d].get("owner_key_sha256") not in keys]
+        if lost:
+            raise Superseded(f"{len(lost)} certificate(s) that the recovery keeps (keep_tbs) are no longer live owner "
+                             f"certificates bound to a key of the new owner key set: it is not carried out without "
+                             f"them, and nothing more was revoked. An owner device signs a new recovery, or the "
+                             f"operator's reclaim (Level 3) is the way back.")
+        if signer is not None and not any(inventory[d].get("owner_key_sha256") == signer for d in keep):
+            raise Superseded("no certificate that the recovery keeps is of the owner device that signed it: nothing "
+                             "more was revoked. An owner device signs a new recovery.")
+        kept = cloud_kept(keep, inventory, live, keys)
+        if not kept:
+            raise Superseded("no certificate that the recovery keeps (keep_tbs) is a live owner certificate bound to a "
+                             "key of the new owner key set now, so it would leave the owner with no device: nothing "
+                             "more was revoked. An owner device signs a new recovery, or the operator's reclaim "
+                             "(Level 3) is the way back.")
+        if len(kept) > cloud_recovery.KEPT_MOST:
+            raise Superseded(f"the recovery would keep {len(kept)} certificates, more than {cloud_recovery.KEPT_MOST}: "
+                       f"nothing was revoked.")
+        put_kept(sorted(kept))
+        gone = sorted(set(inventory) - kept)
+        cloud_revoke_locked(path, gone, (hub_ids[0], gate_ids[1]))
+        listed = cloud_revoked_read(path)
+        if listed & kept or not set(gone) <= listed:
+            raise Stop("revoked.txt does not hold what the recovery wrote: it is run again from the journal.")
+    return gone
+
+
+class Superseded(Stop):
+    """An effect of the record's journal that can never pass any more (Vera NEW-3): the central vault's owner keys
+    are neither the ones that it was decided on nor the ones that it installs, a certificate of its keep_tbs is no
+    longer live and bound to a key of the new set, none is the Level 1 signer's, or it does not name its signer.
+    cloud_recovery_commit ends the journal then as recovery_superseded (state: the record that it wrote), and a
+    statement that led to it is not taken again."""
+    state = None
+
+
+def cloud_recovery_effect(effect, *, root, fleet, hub_user, account, central_keys, reclaim, lock_fd, owner_certs,
+                          now, put_kept, issued, put_revoked, **_):
+    """Carry out what the record decided. Each form is safe to carry out again: the record's journal (applying) does
+    so after a step that stopped half way. An owner key change checks first that the central vault holds the key set
+    that it was decided on, or the one that it puts in place (a run that stopped after the install): a key set that a
+    Mac changed since then is no source of this change (Hugo 4). A recovery's journal of an older hub, which does not
+    name its signer (by), ends as superseded: its Level 1 signer cannot be checked again. A recovery whose journal
+    says that its revocation was read back (revoked, F5-1) and whose new key set is installed already revoked everything
+    before the install, so only the install runs again: the change took effect, and a kept certificate that ended since
+    then does not undo it. A key set that is the new one without that mark (a Mac or an operator put it in place after
+    the journal was written, before the revocation) is no sign of a revocation: the whole check and revocation run."""
+    if effect is None:
+        return
+    if "owner_keys" in effect:
+        found = cloud_recovery.key_set_sha256(central_owner_keys_now(root, fleet))
+        new = cloud_recovery.key_set_sha256(effect["owner_keys"])
+        if found not in {effect["basis"], new}:
+            raise Superseded("the central vault's owner keys changed since the recovery was decided, so it is not "
+                             "carried out: an owner device signs it again")
+        if effect.get("revoked") is not True or found != new:
+            if "by" not in effect:
+                raise Superseded("the journal is of an older hub and does not name the owner device that signed the "
+                                 "recovery, so it is not carried out: nothing more was revoked. An owner device signs "
+                                 "it again.")
+            cloud_recovery_revoke(effect["keep_tbs"], root=root, hub_user=hub_user, account=account,
+                                  owner_certs=owner_certs, now=now, put_kept=put_kept,  # before the keys: done = revoked
+                                  keys={cloud_recovery.key_hash(k) for k in effect["owner_keys"]}, signer=effect["by"])
+            put_revoked()           # revoked.txt was read back: only now may a run again skip the revocation
+        central_keys(effect["owner_keys"], hub_user, fleet)
+    elif "policy" in effect:
+        central_recovery_put(root, fleet, effect["recovery_sign_p256_pub"], account)
+    elif "reclaim" in effect:
+        p = effect["reclaim"]
+        reclaim(p["csr_pem"], owner_key=p["owner_key"], owner_key_sha256=p["owner_key_sha256"], revoke=p["revoke"],
+                hub_user=hub_user, root=root, lock_fd=lock_fd, cert=effect["cert"], issued=issued)
+        central_recovery_put(root, fleet, None, account)        # N6: the owner before's recovery key goes too
+
+
+def cloud_recovery_commit(state, effect, *, after=None, **steps):
+    """Keep `state` with `effect` carried out: the record with the effect in its journal (applying) first, then the
+    effect, then the record without it (after(state) when given: the immediate reclaim's record of after). A step that
+    stops after the first write leaves the journal, and the next run carries it out again before anything else
+    (cloud_recovery_resume). What the effect learns on the way goes into the journal at once: the certificates that a
+    recovery kept (kept), and the certificate that a reclaim issued (cert), so a second run issues none. An effect
+    that can never pass (Superseded) ends the journal as recovery_superseded, with the record and its anchor written
+    whole, and the Stop goes on to the caller."""
+    root, account, hub_user = steps["root"], steps["account"], steps["hub_user"]
+    if effect is not None:
+        held = {"state": dict(state, applying=effect)}
+        cloud_recovery_write(root, held["state"], account, hub_user)
+
+        def put_kept(kept):
+            held["state"] = dict(held["state"], kept=kept)
+            cloud_recovery_write(root, held["state"], account, hub_user)
+
+        def put_revoked():
+            held["state"] = dict(held["state"], applying=dict(held["state"]["applying"], revoked=True))
+            cloud_recovery_write(root, held["state"], account, hub_user)
+
+        def issued(cert):
+            held["state"] = dict(held["state"], applying=dict(held["state"]["applying"], cert=cert))
+            cloud_recovery_write(root, held["state"], account, hub_user)
+        try:
+            cloud_recovery_effect(held["state"]["applying"], put_kept=put_kept, issued=issued, put_revoked=put_revoked,
+                                  **steps)
+        except Superseded as e:     # it can never pass: the journal ends, and what it revoked already stays
+            e.state = cloud_recovery.abandoned(dict(held["state"], applying=None), now=int(steps["now"]()),
+                                               reason=str(e))
+            cloud_recovery_write(root, e.state, account, hub_user)
+            raise
+        state = dict(held["state"], applying=None)
+    if after is not None:
+        state = after(state)
+    cloud_recovery_write(root, state, account, hub_user)
+    return state
+
+
+def cloud_recovery_resume(state, **steps):
+    """The record with an effect that a step left in its journal carried out and the journal ended. An immediate
+    reclaim that issued no certificate yet is asked again first (Hugo 7): a hub that left the beta, or whose policy is
+    no longer immediate, runs none, and the record says so (cloud_recovery.withdrawn). An effect that can never pass
+    any more (Superseded: the owner keys moved, a kept certificate is no longer live and bound, the Level 1 signer's
+    is not among them, or the journal does not name its signer) ends as recovery_superseded, and the step goes on with
+    that record, so a tick, a new statement and Level 3 still run (Vera NEW-3)."""
+    e = state["applying"]
+    if e is None:
+        return state
+    at = int(steps["now"]())
+    if "reclaim" in e and e["immediate"]:
+        if e["cert"] is None:
+            try:
+                cloud_recovery.reclaim_decision(state["reclaim_policy"], steps["beta"])
+            except cloud_recovery.Refused as why:
+                state = cloud_recovery.withdrawn(dict(state, applying=None), now=at, reason=str(why))
+                cloud_recovery_write(steps["root"], state, steps["account"], steps["hub_user"])
+                return state
+        return cloud_recovery_commit(dict(state, applying=None), e,
+                                     after=lambda s: cloud_recovery.reclaimed(s, now=at), **steps)
+    try:
+        return cloud_recovery_commit(dict(state, applying=None), e, **steps)
+    except Superseded as why:
+        say(f"the recovery that the journal held ended as superseded: {why}")
+        return why.state
+
+
+def cloud_recovery_steps(root, fleet, hub_user, account, *, central_keys, reclaim, owner_certs, now, beta):
+    """What the record's journal needs to carry an effect out, for cloud_recovery_commit and cloud_recovery_resume."""
+    return dict(root=root, fleet=fleet, hub_user=hub_user, account=account,
+                central_keys=central_keys or central_owner_keys_set, reclaim=reclaim or cloud_reclaim,
+                lock_fd=_CLOUD_SETUP_HELD, now=now, beta=beta,
+                owner_certs=owner_certs or (lambda: cloud_owner_inventory(root, hub_user)))
+
+
+def cloud_live_certs(steps):
+    """The live owner certificates of now (cloud_owner_live), each with the hash of the owner key that it is bound to
+    or None ({tbs: owner_key_sha256}, B4), for the checks of a take and a completion: a function that reads them when
+    it is called, so that only a recovery's checks read the hub's records (cloud_recovery.live_keep), and a cancel, a
+    policy change or a reclaim never needs them."""
+    def read():
+        inventory = steps["owner_certs"]()
+        live = cloud_owner_live(inventory, cloud_revoked_read(steps["root"] + CLOUD_REVOKED), steps["now"]())
+        return {d: inventory[d].get("owner_key_sha256") for d in live}
+    return read
+
+
+def cloud_reclaim_request(csr_pem, *, owner_key=None, owner_key_sha256=None, revoke=(), hub_user="fleet", root="",
+                          account=None, openssl=None, now=time.time, monotonic=time.monotonic, beta=None,
+                          reclaim=None, owner_certs=None):
+    """`cloud-reclaim` as the fleet's reclaim_policy allows it (cloud_recovery.reclaim_decision): "immediate" on a hub
+    of the beta runs the reclaim now (cloud_reclaim); "delayed_7d" checks what it can and keeps the reclaim pending for
+    7 days of counted time, which root's maintenance runs when no owner device cancelled it and the policy still
+    allows it; "disabled", and "immediate" elsewhere, Stop with nothing changed. The CSR and the new owner key's
+    freshness are checked under every policy before the record changes (Hugo 7). Returns cloud_reclaim's answer, or
+    {"pending": {id, required_seconds}}."""
+    account = account or cloud_account
+    conf = cloud_hub_settings(root)
+    if conf is None:
+        raise Stop(f"this server is no cloud hub ({CLOUD_HUB} is not there), so nothing was reclaimed.")
+    if owner_key is None or owner_key_sha256 is None:
+        raise Stop("a reclaim names the new owner's own keys, --owner-p256-pub and --owner-key-sha256: no key of "
+                   "the lost owner stays. Nothing was reclaimed.")
+    owner_public_key(owner_key, "--owner-p256-pub")
+    if not isinstance(owner_key_sha256, str) or not CLOUD_HEX64.fullmatch(owner_key_sha256):
+        raise Stop("--owner-key-sha256 is the SHA-256 of the owner's bearer key, in lowercase hex.")
+    revoke = sorted({d.strip().lower() for d in revoke if d.strip()})
+    if not all(CLOUD_HEX64.fullmatch(d) for d in revoke):
+        raise Stop("--revoke-tbs names certificates by their tbsCertificate SHA-256, in hex, with commas.")
+    beta = cloud_beta(root) if beta is None else beta
+    fleet = conf["fleet_id"]
+    with cloud_setup_lock(root, account("root"), "the reclaim's request"), central_lock(root):
+        steps = cloud_recovery_steps(root, fleet, hub_user, account, central_keys=None, reclaim=reclaim,
+                                     owner_certs=owner_certs, now=now, beta=beta)
+        state = cloud_recovery_resume(cloud_recovery_read(root, fleet, account, hub_user), **steps)
+        payload = {"csr_pem": csr_pem, "owner_key": owner_key, "owner_key_sha256": owner_key_sha256,
+                   "revoke": revoke}
+        try:
+            cloud_recovery.reclaim_decision(state["reclaim_policy"], beta)
+            cloud_recovery.reclaim_payload(payload)
+        except cloud_recovery.Refused as e:
+            raise Stop(f"{e}. Nothing was reclaimed.") from None
+        cloud_csr(csr_pem, openssl or cloud_openssl())          # a CSR that would fail later fails now, also at once
+        cloud_reclaim_fresh(root, fleet, owner_key)
+        try:
+            decision, state = cloud_recovery.request_reclaim(state, payload, beta=beta, now=int(now()),
+                                                             boot=cloud_boot_id(root), mono=monotonic())
+        except cloud_recovery.Refused as e:
+            raise Stop(f"{e}. Nothing was reclaimed.") from None
+        if decision == "now":
+            answer = {}
+
+            def run_now(*args, **kwargs):
+                answer.update(steps["reclaim"](*args, **kwargs))
+            at = int(now())
+            cloud_recovery_commit(state, {"reclaim": payload, "immediate": True, "cert": None},
+                                  after=lambda s: cloud_recovery.reclaimed(s, now=at), **dict(steps, reclaim=run_now))
+            return answer
+        cloud_recovery_write(root, state, account, hub_user)
+        p = state["pending"]
+        say(f"the reclaim is pending ({p['id']}): it runs after {p['required'] // 86400} days of counted time, unless "
+            f"an owner device cancels it; every owner device sees its countdown")
+        return {"pending": {"id": p["id"], "required_seconds": p["required"]}}
+
+
+def cloud_reclaim_fresh(root, fleet, owner_key):
+    """Stop when the reclaim's new owner key is an owner key of the central vault already (Hugo 9): a reclaim installs
+    one key alone, and a key that the lost owner enrolled is no new owner. No central configuration is no key."""
+    try:
+        keys = central_owner_keys_now(root, fleet) if os.path.lexists(root + CENTRAL_CONF) else []
+    except Stop:
+        raise Stop("the central vault's owner keys cannot be read, so the reclaim's key is not known to be new: "
+                   "nothing was reclaimed.") from None
+    if cloud_recovery.key_hash(owner_key) in {cloud_recovery.key_hash(k) for k in keys}:
+        raise Stop("--owner-p256-pub is an owner key of this hub already: a reclaim takes a new key that no device "
+                   "of the lost owner holds. Nothing was reclaimed.")
+
+
+def cloud_recovery_take(text, signatures, *, root="", hub_user="fleet", account=None, now=time.time,
+                        monotonic=time.monotonic, beta=None, central_keys=None, reclaim=None, lock_fd=None,
+                        owner_certs=None):
+    """One signed statement (cloud_recovery.take): a cancel, a Level 1 or 2 recovery, or a policy or recovery-key
+    change. The owner keys are the central vault's of now, whose configuration must name this hub's fleet, and the
+    recovery key the central vault's copy, never the statement's, read under the central vault's lock, which this
+    step holds until the change is installed (central_lock, Hugo 4). What it decides is carried out under the record's
+    journal (cloud_recovery_commit). Returns {"outcome", "pending"}."""
+    account = account or cloud_account
+    conf = cloud_hub_settings(root)
+    if conf is None:
+        raise Stop(f"this server is no cloud hub ({CLOUD_HUB} is not there): it takes no recovery statement.")
+    fleet = conf["fleet_id"]
+    beta = cloud_beta(root) if beta is None else beta
+    with cloud_setup_lock(root, account("root"), "the recovery statement", fd=lock_fd), central_lock(root):
+        steps = cloud_recovery_steps(root, fleet, hub_user, account, central_keys=central_keys, reclaim=reclaim,
+                                     owner_certs=owner_certs, now=now, beta=beta)
+        state = cloud_recovery_resume(cloud_recovery_read(root, fleet, account, hub_user), **steps)
+        try:
+            outcome, state, effect = cloud_recovery.take(
+                state, text, signatures, owner_keys=central_owner_keys_now(root, fleet),
+                recovery_pub=central_recovery_pub(root, fleet), beta=beta, now=int(now()),
+                boot=cloud_boot_id(root), mono=monotonic(), owner_certs=cloud_live_certs(steps))
+        except cloud_recovery.Refused as e:
+            raise Stop(f"the recovery statement was not taken: {e}") from e
+        state = cloud_recovery_commit(state, effect, **steps)
+        return {"outcome": outcome, "pending": (state["pending"] or {}).get("id")}
+
+
+def cloud_recovery_tick(*, root="", hub_user="fleet", account=None, now=time.time, monotonic=time.monotonic,
+                        beta=None, central_keys=None, reclaim=None, lock_fd=None, owner_certs=None):
+    """Root's maintenance's step of the recovery, under the root steps' lock and the central vault's lock from its
+    first read to its last write: an effect that a step left in the journal carried out; then the moment of this run
+    fixed, before the inbox is read (Hugo 3); then every statement that the hub handed on before it
+    (cloud_recovery_inbox), so that a cancel that came in time wins over the countdown; then the countdown moved on to
+    that moment and kept on disk, and a pending change whose counted time is over carried out after the checks of
+    this moment (cloud_recovery.complete), never in a run that kept a statement of the inbox for later. Returns its
+    words."""
+    account = account or cloud_account
+    conf = cloud_hub_settings(root)
+    if conf is None:
+        return None
+    fleet = conf["fleet_id"]
+    beta = cloud_beta(root) if beta is None else beta
+    with cloud_setup_lock(root, account("root"), "the recovery's countdown", fd=lock_fd), central_lock(root):
+        held = _CLOUD_SETUP_HELD
+        steps = cloud_recovery_steps(root, fleet, hub_user, account, central_keys=central_keys, reclaim=reclaim,
+                                     owner_certs=owner_certs, now=now, beta=beta)
+        cloud_recovery_resume(cloud_recovery_read(root, fleet, account, hub_user), **steps)
+        said, hold, at, mono = cloud_recovery_inbox(
+            root=root, hub_user=hub_user, account=account, now=now, monotonic=monotonic, beta=beta,
+            central_keys=central_keys, reclaim=reclaim, lock_fd=held, owner_certs=owner_certs)
+        state = cloud_recovery_read(root, fleet, account, hub_user)
+        if state["pending"] is None:
+            return "; ".join(said) or None
+        state = cloud_recovery.tick(state, now=at, boot=cloud_boot_id(root), mono=mono)
+        effect = None
+        if cloud_recovery.due(state) is not None:
+            if hold:
+                said.append("the pending change is due, and waits for the statements that the inbox still holds")
+            else:
+                kind = state["pending"]["kind"]
+                try:
+                    state, effect = cloud_recovery.complete(
+                        state, now=at, owner_keys=central_owner_keys_now(root, fleet), beta=beta,
+                        owner_certs=cloud_live_certs(steps))
+                except cloud_recovery.Refused as e:
+                    raise Stop(f"the pending {kind} cannot be decided: {e}") from None
+                said.append(f"the pending {kind} was due, and is {'done' if effect else 'superseded'}")
+        cloud_recovery_commit(state, effect, **steps)
+        return "; ".join(said) or None
+
+
+INBOX_MOST = 64             # statements that one run of root's maintenance reads from the inbox
+# The inbox's intake lock, in CLOUD_STATE beside the inbox: a writer of the hub's user holds it shared while it puts a
+# statement in (no hub code writes the inbox in this version: the route that adds one provisions the folder and this
+# lock for the hub's user), root holds it exclusive while it fixes the moment of its run, lists the folder and moves
+# out what is no statement, so each statement is in the list of that moment or came in after it, and never half of one.
+CLOUD_RECOVERY_INTAKE = CLOUD_STATE + "/recovery-inbox.lock"
+# Root's own folder beside the inbox, mode 0700: each inbox entry that is no plain file of a statement (a folder, a
+# link, a device, a hidden name that no writer holds open) is renamed into it under the intake lock (Hugo 5, Vera
+# NEW-5), so it leaves the inbox whatever it is, and each run reads new names. Root then removes what it can there.
+CLOUD_RECOVERY_QUARANTINE = CLOUD_STATE + "/recovery-quarantine"
+INBOX_LOCK_WAIT = 30
+# What an entry that cannot be read at all says (Hugo 3): a link, a loop of links, a device, a folder. It is no
+# statement and never will be one, so it goes, and holds nothing.
+INBOX_FOR_GOOD = {errno.ELOOP, errno.ENXIO, errno.EISDIR, errno.ENOTDIR, errno.EINVAL, errno.ENODEV,
+                  errno.EOPNOTSUPP}
+
+
+def cloud_recovery_intake(root, wait=INBOX_LOCK_WAIT, clock=time.monotonic, sleep=time.sleep):
+    """The intake lock's descriptor, taken exclusive: no statement is half written into the inbox while root fixes
+    the moment of its run and lists it. Stop when it cannot be opened or stays held: the run holds every due change."""
+    path = root + CLOUD_RECOVERY_INTAKE
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o660)
+    except OSError as e:
+        raise Stop(f"the inbox's lock ({path}) cannot be opened: {e}") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Stop(f"{path} is not a plain file")
+        end = clock() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if clock() >= end:
+                    raise Stop(f"the hub's user holds the inbox's lock ({path}) for more than {wait} seconds") \
+                        from None
+                sleep(0.2)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def cloud_recovery_quarantine(root, folder, names, owner, at):
+    """Each of `names` in the inbox (the descriptor `folder`) renamed into root's quarantine folder, under the intake
+    lock that the caller holds, then removed there where it can be (a file, a link, an empty folder): None when all
+    left the inbox, else the words of what did not, which hold the run. The quarantine folder must be root's own
+    (`owner`), mode 0700, opened with no link followed."""
+    path = root + CLOUD_RECOVERY_QUARANTINE
+    try:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(path, 0o700)
+        box = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as e:
+        return f"{CLOUD_RECOVERY_QUARANTINE} cannot be opened ({e.strerror}), so {len(names)} inbox entries stay"
+    try:
+        info = os.fstat(box)
+        if info.st_uid != owner or info.st_mode & 0o077:
+            return f"{CLOUD_RECOVERY_QUARANTINE} is not root's own folder, so {len(names)} inbox entries stay"
+        stuck = []
+        for name in names:
+            new = f"{at}-{secrets.token_hex(8)}"
+            try:
+                os.rename(name, new, src_dir_fd=folder, dst_dir_fd=box)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                stuck.append(name)
+                continue
+            with contextlib.suppress(OSError):
+                if stat.S_ISDIR(os.lstat(new, dir_fd=box).st_mode):
+                    os.rmdir(new, dir_fd=box)       # a folder with files in it stays there, out of the inbox
+                else:
+                    os.unlink(new, dir_fd=box)
+        return f"{len(stuck)} inbox entries that are no statement could not be moved out" if stuck else None
+    finally:
+        os.close(box)
+
+
+def cloud_recovery_inbox(*, root="", hub_user="fleet", account=None, lock_fd=None, now=time.time,
+                         monotonic=time.monotonic, **given):
+    """Each statement that the hub's user put in CLOUD_RECOVERY_INBOX before this run's moment, taken
+    (cloud_recovery_take), with the root steps' lock that the caller holds. Returns (its words, hold, now, mono):
+    the moment of this run, fixed under the inbox's intake lock before the folder is listed (Hugo 3), for the
+    countdown and its checks; and hold True when no due change may run in this run, so that none runs before every
+    statement that came in time was decided:
+
+    - the folder cannot be opened or listed for any reason but its absence (fail closed): hold;
+    - it holds more than INBOX_MOST entries, of any name (hidden ones count): at most INBOX_MOST + 1 names are read
+      (os.scandir, never the whole list), the plain files of them taken now, by name, and hold;
+    - an entry that is no plain file (a link, a device, a folder) or has a hidden name is moved out under the intake
+      lock (cloud_recovery_quarantine), so the next run reads new names; one that cannot be moved holds;
+    - a file that cannot be opened for good (INBOX_FOR_GOOD) is deleted and holds nothing; one that cannot be read
+      now (another error) is kept and holds;
+    - a statement that the record refused (cloud_recovery.Refused), or a file that is no statement at all (too long,
+      too deep, not {statement, signatures}), is deleted; one that may pass later (OpenSSL not asked, a file or the
+      lock not read, an effect that stopped) is kept and holds."""
+    path = root + CLOUD_RECOVERY_INBOX
+    said = []
+    try:
+        intake = cloud_recovery_intake(root)
+    except Stop as e:
+        return [f"no recovery statement was taken: {e}"], True, int(now()), monotonic()
+    try:
+        at, mono = int(now()), monotonic()
+        try:    # the hub's user owns CLOUD_STATE: the folder is taken by its descriptor, never through a link
+            folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return [], False, at, mono
+        except OSError as e:
+            return [f"{CLOUD_RECOVERY_INBOX} cannot be opened as a folder ({e.strerror}), so no recovery statement was "
+                    f"taken from it and no due change runs"], True, at, mono
+        try:
+            listed = []
+            with os.scandir(folder) as entries:
+                for entry in entries:           # every name counts, hidden ones too: at most INBOX_MOST + 1
+                    listed.append(entry.name)
+                    if len(listed) > INBOX_MOST:
+                        break
+        except OSError as e:
+            os.close(folder)
+            return [f"{CLOUD_RECOVERY_INBOX} cannot be listed ({e.strerror}), so no recovery statement was taken from "
+                    f"it and no due change runs"], True, at, mono
+        names, odd = [], []
+        for name in listed:
+            try:
+                info = os.lstat(name, dir_fd=folder)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                odd.append(name)
+                continue
+            (names if stat.S_ISREG(info.st_mode) and not name.startswith(".") else odd).append(name)
+        moved = cloud_recovery_quarantine(root, folder, odd, (account or cloud_account)("root")[0], at) if odd else None
+    finally:
+        os.close(intake)
+    if moved:
+        said.append(moved)
+    hold = len(listed) > INBOX_MOST or bool(moved)
+    if len(listed) > INBOX_MOST:
+        said.append(f"the inbox holds more than {INBOX_MOST} entries: {INBOX_MOST + 1} are read in this run, the rest "
+                    f"in the next")
+    try:
+        for name in sorted(names)[:INBOX_MOST]:
+            drop = True
+            try:
+                info = os.lstat(name, dir_fd=folder)
+                if not stat.S_ISREG(info.st_mode):
+                    continue                        # it changed since the list: the next run moves it out
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise ValueError("no plain file")
+                    data = os.read(fd, 16385)
+                finally:
+                    os.close(fd)
+                if len(data) > 16384:
+                    raise ValueError("too long")
+                data = cloud_recovery.loads(data.decode("utf-8"), "the inbox file")
+                text, sigs = data["statement"], data["signatures"]
+                answer = cloud_recovery_take(text, sigs, root=root, hub_user=hub_user, account=account,
+                                             lock_fd=lock_fd, now=lambda: at, monotonic=lambda: mono, **given)
+                said.append(f"a recovery statement was taken: {answer['outcome']}")
+            except Stop as e:
+                if not isinstance(e, Superseded) and (not isinstance(e.__cause__, cloud_recovery.Refused) or
+                                                      isinstance(e.__cause__, cloud_recovery.Unchecked)):
+                    drop, hold = False, True        # it may pass at the next run: kept, and nothing due runs now
+                said.append(str(e))
+            except (UnicodeError, ValueError, KeyError, TypeError, IndexError):
+                said.append(f"the inbox file {name} is not a recovery statement")
+            except FileNotFoundError:
+                drop = False                        # gone since the list: nothing to take
+            except OSError as e:
+                if e.errno not in INBOX_FOR_GOOD:
+                    drop, hold = False, True
+                said.append(f"the inbox file {name} cannot be read{'' if drop else ' now'}: {e.strerror}")
+            if drop:
+                try:
+                    os.unlink(name, dir_fd=folder)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    said.append(f"the inbox file {name} cannot be deleted: {e.strerror}")
+    finally:
+        os.close(folder)
+    return said, hold, at, mono
 
 
 def renew_server_cert_if_due(*, root="", run=None, account=None, openssl=None, now_ts=None):
@@ -8243,8 +9062,21 @@ def cmd_cloud_reclaim(args):
     except (OSError, UnicodeError) as e:
         raise Stop(f"a file of the reclaim cannot be read: {e}") from None
     with contextlib.redirect_stdout(sys.stderr):
-        answer = cloud_reclaim(csr, owner_key=key, owner_key_sha256=args.owner_key_sha256,
-                               revoke=args.revoke_tbs.split(","), hub_user=args.hub_user)
+        answer = cloud_reclaim_request(csr, owner_key=key, owner_key_sha256=args.owner_key_sha256,
+                                       revoke=args.revoke_tbs.split(","), hub_user=args.hub_user)
+    print(json.dumps(answer, indent=2, sort_keys=True))
+
+
+def cmd_cloud_recovery(args):
+    """A signed recovery statement that the operator relays from the owner's mailbox (cloud_recovery_take)."""
+    as_root("cloud-recovery")
+    cloud_own_tree(KIT)
+    try:
+        text = pathlib.Path(args.statement).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as e:
+        raise Stop(f"the statement's file cannot be read: {e}") from None
+    with contextlib.redirect_stdout(sys.stderr):
+        answer = cloud_recovery_take(text, args.signature, hub_user=args.hub_user)
     print(json.dumps(answer, indent=2, sort_keys=True))
 
 
@@ -8255,6 +9087,14 @@ def cmd_cloud_maintain(args):
     cloud_own_tree(KIT)
     with cloud_setup_lock("", cloud_account("root"), "root's maintenance"):
         maintain_machine(hub=True)
+        try:
+            said = cloud_recovery_tick(lock_fd=_CLOUD_SETUP_HELD)
+        except Stop as e:
+            said = f"the recovery step stopped: {e}"
+        except Exception as e:      # noqa: BLE001 -- the step's fault stops neither the maintenance nor its words
+            said = f"the recovery step failed: {type(e).__name__}: {e}"
+        if said:
+            say(said)
 
 
 def cmd_cloud_ssh_off(args):
@@ -9146,6 +9986,13 @@ def main(argv=None):
                                                      "with commas")
     cr.add_argument("--hub-user", default="fleet", help="the user the hub runs as")
     cr.set_defaults(fn=cmd_cloud_reclaim)
+    cv = sub.add_parser("cloud-recovery", help="as root on a cloud hub: a signed recovery statement of the owner (a "
+                                               "cancel, a Level 1 or 2 recovery, a reclaim policy change)")
+    cv.add_argument("--statement", required=True, help="the file of the statement's canonical JSON")
+    cv.add_argument("--signature", required=True, action="append", help="a signature, the base64 of its DER form; "
+                                                                         "twice for a second owner device")
+    cv.add_argument("--hub-user", default="fleet", help="the user the hub runs as")
+    cv.set_defaults(fn=cmd_cloud_recovery)
     rc = sub.add_parser("cloud-renew-cert", help="as root on a cloud hub (its daily timer): a new server certificate "
                                                  "for the gate at two thirds of its life")
     rc.set_defaults(fn=cmd_cloud_renew_cert)

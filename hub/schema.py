@@ -627,8 +627,10 @@ def migrate(schema_stepped=False):
         # the first agent of a Mac (mac_setups), and whether its sitting has ChatGPT: null is an app from before the choice
         "join_codes": {"agent": "TEXT", "runtime": "TEXT", "chatgpt": "INTEGER",
                        "cloud": "INTEGER"},     # 1: a cloud code for one name and one private address (C-M3)
-        # C2b-S6: the certificate that renewed into this one (POST /ui/cloud/certs/renew), so a revoke ends the chain
-        "cloud_device_certs": {"renewed_from": "TEXT"},
+        # C2b-S6: the certificate that renewed into this one (POST /ui/cloud/certs/renew), so a revoke ends the chain;
+        # B4: the SHA-256 of the owner key that an owner certificate is bound to (enroll's signed binding, a renewal's
+        # parent, bootstrap-owner.json's owner_p256_pub), NULL for one bound to none, which no recovery keeps
+        "cloud_device_certs": {"renewed_from": "TEXT", "owner_key_sha256": "TEXT"},
         "mac_setups": {"chatgpt": "INTEGER"},
         # ready: owner feature chat_warm, when its owner chat listed its tools; listed and stopped (T-12922): a
         # conversation's, when a window list first showed its window and when its conversation was first found not

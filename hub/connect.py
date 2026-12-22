@@ -855,7 +855,8 @@ def cursor_delta(query, app=None):
                   "chat_apps": lambda: {"paused": chat_paused(), **({} if mobile else {"problems": chat_problems()})},
                   "door_grant_waits": door_grant_waits, "ui_features": lambda: app_features(pages),
                   "teams": lambda: teams_state().get("teams"),
-                  "owner_work": lambda: owner_work(team_read())}    # R22: of this moment's team (owner_work_changes)
+                  "owner_work": lambda: owner_work(team_read()),    # R22: of this moment's team (owner_work_changes)
+                  "cloud_reclaim": cloud_reclaim_view}              # B-50: a cloud hub's pending reclaim (cloud_mtls)
         for field in sorted(key for kind, key in keys if kind == "header"):
             if mobile and field in ("door_grant_waits", "teams", "owner_work"):
                 continue
@@ -1754,6 +1755,8 @@ def phone_mobile(query, app=None):
         # copy of the first fleet's records, and 148 on one with 2.3 times its rows.
         result = dict(mobile_state(generation, at, pages), token=token, owner_computer=None, seq=cursor_seq())
         result["asks"] = owner_asks_rows(at)     # owner feature ask_follow_ups: the phone's "Asked by me"
+        if cloud_mode():
+            result["cloud_reclaim"] = cloud_reclaim_view()   # B-50: the countdown on the phone too (cloud_mtls)
     # Owner API 1.273: after the moment, so a change of the key's file that this answer does not hold moves the token
     # past this answer's (keep_owner_computer, then changed()), and the phone's GET /ui/wait wakes for it.
     result["owner_computer"] = owner_computer()

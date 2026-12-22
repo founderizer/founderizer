@@ -180,7 +180,8 @@ def csr_pem_to_der(csr_pem):
 
 
 def verify_csr_p256_spki(csr_der):
-    """Verify via strict ASN.1 DER parsing that a PKCS#10 CSR's SubjectPublicKeyInfo is ECDSA P-256 (prime256v1)."""
+    """Verify via strict ASN.1 DER parsing that a PKCS#10 CSR's SubjectPublicKeyInfo is ECDSA P-256 (prime256v1).
+    Returns that SubjectPublicKeyInfo's DER bytes."""
     _, outer_val, outer_end = _der_read_tlv(csr_der, 0, expected_tag=0x30)
     if outer_end != len(csr_der):
         raise ValueError("trailing bytes after CSR")
@@ -200,6 +201,13 @@ def verify_csr_p256_spki(csr_der):
     _, _, pub_end = _der_read_tlv(csr_der, alg_end, expected_tag=0x03)        # subjectPublicKey BIT STRING
     if pub_end != spki_end:
         raise ValueError("malformed CSR SubjectPublicKeyInfo")
+    return csr_der[subj_end:spki_end]
+
+
+def csr_spki_sha256(csr_pem):
+    """The SHA-256 (lowercase hex) of the SubjectPublicKeyInfo DER of a P-256 CSR in PEM, which an owner certificate's
+    binding names (cloud_recovery.owner_cert_binding, B4); ValueError for a CSR that verify_csr_p256_spki refuses."""
+    return hashlib.sha256(verify_csr_p256_spki(csr_pem_to_der(csr_pem))).hexdigest()
 
 
 def _openssl(*args, stdin_bytes=None, cwd=None, require_openssl3=False, timeout=15):

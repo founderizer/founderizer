@@ -1074,6 +1074,10 @@ def cloud_take_bootstrap(path=None):
     one there. The mark goes last, so a hub that stops in the middle takes it all again at its next start, which
     changes nothing that is done. cloud_start then writes revoked.txt, under its shared lock, before it binds.
 
+    The owner's certificate is bound to the owner's signing key (owner_p256_pub, B4: owner_key_sha256), and so, at each
+    start, is that certificate's row and each owner renewal of it that a hub of before the binding left bound to no key
+    (cloud_cert_bound_backfill): root issued it for that key, so a recovery may keep it.
+
     "none" (no file), "same" (taken before) or "taken". A file that is there and cannot be taken raises (OSError,
     ValueError), and the socket stays shut: a reclaim that the hub cannot read must not let a lost device in."""
     path = path or CFG.get("cloud_bootstrap_owner")
@@ -1085,11 +1089,15 @@ def cloud_take_bootstrap(path=None):
         return "none"
     said = cloud_hub.bootstrap_owner(raw, CFG.get("cloud_fleet_id"))
     mark = cloud_hub.bootstrap_mark(said)       # C2b-S8: a key that a later release reads makes no new mark
+    bound = cloud_bootstrap_bound(raw)
     if owner_key_path() is None:
         raise OSError("this hub keeps no file of the owner's key, so it cannot take bootstrap-owner.json")
     tbs = said["owner_cert_tbs_sha256"]
     with LOCK:
         if kv_get(CLOUD_BOOTSTRAP_TAKEN) == mark:
+            if bound is not None:
+                with transaction():
+                    cloud_cert_bound_backfill(tbs, bound)
             return "same"
         ts = now()
         with transaction():
@@ -1103,8 +1111,10 @@ def cloud_take_bootstrap(path=None):
                 revoked = 0
             revoked += cloud_cert_descendants_revoked(ts, keep=tbs)
             DB.execute("INSERT OR IGNORE INTO cloud_device_certs(tbs_sha256, device, role, cn, not_after, created, "
-                       "revoked_at) VALUES(?, 'owner', 'owner', ?, ?, ?, NULL)",
-                       (tbs, said["owner_cert_cn"], float(said["owner_cert_not_after"]), ts))
+                       "revoked_at, owner_key_sha256) VALUES(?, 'owner', 'owner', ?, ?, ?, NULL, ?)",
+                       (tbs, said["owner_cert_cn"], float(said["owner_cert_not_after"]), ts, bound))
+            if bound is not None:
+                cloud_cert_bound_backfill(tbs, bound)
             row = DB.execute("SELECT role, revoked_at FROM cloud_device_certs WHERE tbs_sha256=?", (tbs,)).fetchone()
         if row["role"] != "owner" or row["revoked_at"] is not None:
             log("hub", f"the owner certificate {tbs[:12]} of bootstrap-owner.json is revoked or no owner's in this "
@@ -1118,15 +1128,52 @@ def cloud_take_bootstrap(path=None):
     return "taken"
 
 
-def cloud_cert_register(tbs_sha256, device, role, cn, not_after, created=None, renewed_from=None):
+def cloud_bootstrap_bound(raw):
+    """The hash of the owner's signing key that bootstrap-owner.json names (owner_p256_pub, which hubsetup's
+    cloud_owner_text writes), or None for a file of before it, or one whose value is no P-256 point: the certificate is
+    then bound to no key, so no recovery keeps it, and the hub's start goes on as before the binding (root checks the
+    key before it writes the file)."""
+    key = raw.get("owner_p256_pub") if isinstance(raw, dict) else None
+    if key is None:
+        return None
+    try:
+        vault_owner_key(key)
+    except (ValueError, TypeError):
+        log("hub", "bootstrap-owner.json's owner_p256_pub is no P-256 public key, so its owner certificate is bound "
+                   "to no owner key")
+        return None
+    return hashlib.sha256(base64.b64decode(key)).hexdigest()
+
+
+def cloud_cert_bound_backfill(tbs, key):
+    """Inside a transaction (B4): the owner certificate `tbs` of bootstrap-owner.json bound to the owner key `key`, and
+    each live or revoked owner certificate that renewed from a certificate bound to `key`, where the row is bound to no
+    key yet (a hub of before the binding). A renewal is the same device's key, so it has its parent's binding
+    (cloud_cert_row). A row bound to a key already is never changed. The rows that it bound."""
+    in_transaction("cloud_cert_bound_backfill")
+    total = DB.execute("UPDATE cloud_device_certs SET owner_key_sha256=? WHERE tbs_sha256=? AND role='owner' AND "
+                       "owner_key_sha256 IS NULL", (key, tbs)).rowcount
+    while True:
+        done = DB.execute("UPDATE cloud_device_certs SET owner_key_sha256=? WHERE role='owner' AND owner_key_sha256 IS "
+                          "NULL AND renewed_from IN (SELECT tbs_sha256 FROM cloud_device_certs WHERE role='owner' AND "
+                          "owner_key_sha256=?)", (key, key)).rowcount
+        if done <= 0:
+            return total
+        total += done
+
+
+def cloud_cert_register(tbs_sha256, device, role, cn, not_after, created=None, renewed_from=None,
+                        owner_key_sha256=None):
     """Persist an issued cloud mTLS device certificate in SQLite (`role` is 'owner' or 'device')."""
     with transaction():
-        cloud_cert_row(tbs_sha256, device, role, cn, not_after, created, renewed_from)
+        cloud_cert_row(tbs_sha256, device, role, cn, not_after, created, renewed_from, owner_key_sha256)
 
 
-def cloud_cert_row(tbs_sha256, device, role, cn, not_after, created=None, renewed_from=None):
+def cloud_cert_row(tbs_sha256, device, role, cn, not_after, created=None, renewed_from=None, owner_key_sha256=None):
     """cloud_cert_register's row, inside the caller's transaction (cloud_pair_device writes it with the device's key,
-    ui_cloud_cert_renew with the certificate that renewed into it: renewed_from, C2b-S6)."""
+    ui_cloud_cert_renew with the certificate that renewed into it: renewed_from, C2b-S6). owner_key_sha256 (B4): the
+    hash of the owner key that an owner certificate is bound to (enroll's signed binding), or None. A renewal takes its
+    parent's, whatever the caller gave: the same device's key, bound to the same owner key."""
     in_transaction("cloud_cert_row")
     if role not in ("owner", "device"):
         raise ValueError("cloud cert role must be owner or device")
@@ -1136,11 +1183,18 @@ def cloud_cert_row(tbs_sha256, device, role, cn, not_after, created=None, renewe
         raise ValueError("invalid cn")
     if renewed_from is not None and not cloud_hub.HEX64.fullmatch(renewed_from):
         raise ValueError("invalid renewed_from")
+    if renewed_from is not None:
+        parent = DB.execute("SELECT owner_key_sha256 FROM cloud_device_certs WHERE tbs_sha256=?",
+                            (renewed_from,)).fetchone()
+        owner_key_sha256 = parent["owner_key_sha256"] if parent is not None else None
+    if owner_key_sha256 is not None and (role != "owner" or not isinstance(owner_key_sha256, str)
+                                         or not cloud_hub.HEX64.fullmatch(owner_key_sha256)):
+        raise ValueError("invalid owner_key_sha256")
     ts = now() if created is None else float(created)
     DB.execute(
-        "INSERT INTO cloud_device_certs(tbs_sha256, device, role, cn, not_after, created, revoked_at, renewed_from) "
-        "VALUES(?, ?, ?, ?, ?, ?, NULL, ?)",
-        (tbs_sha256.lower(), device, role, cn, float(not_after), ts, renewed_from),
+        "INSERT INTO cloud_device_certs(tbs_sha256, device, role, cn, not_after, created, revoked_at, renewed_from, "
+        "owner_key_sha256) VALUES(?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+        (tbs_sha256.lower(), device, role, cn, float(not_after), ts, renewed_from, owner_key_sha256),
     )
 
 
@@ -1150,18 +1204,62 @@ def cloud_cert_descendants_revoked(ts, keep=None):
     renewed it into. A renewal keeps the certificate that renewed (a lost answer costs nothing), so the two cannot be
     told apart: the chain goes as a whole. `keep`: the one certificate that stays (the owner's of a bootstrap). The
     number that this revoked. Records with no renewed_from (a copy of before the column that no migration reached
-    yet) hold no renewal, so they have no chain to end, and a write of revoked.txt still goes."""
+    yet) hold no renewal, so they have no chain to end, and a write of revoked.txt still goes.
+
+    A certificate that root's last recovery kept (the record's kept, vault_sync.cloud_recovery_kept, Hugo 7) is no
+    renewal of the parent that the recovery revoked, which it may be: the device that the owner's statement kept
+    stays, while that parent and the parent's other renewals go. A kept certificate whose parent is kept too is still
+    revoked with it. When the record cannot be read or trusted, the cascade spares nothing (Vera NEW-4): revoking
+    less is the unsafe side, so the owner's revoke of a lost device still ends its whole chain; a kept device revoked
+    so enrolls again, and the last live owner certificate stays guarded by its own check (cloud_owner_live)."""
     in_transaction("cloud_cert_descendants_revoked")
     if not any(r[1] == "renewed_from" for r in DB.execute("PRAGMA table_info(cloud_device_certs)").fetchall()):
         return 0
+    kept = cloud_recovery_kept()
+    if kept is None:
+        log("hub", "the recovery record cannot be read, so the revocation cascade spares no kept certificate")
+        kept = set()
+    spared = sorted(kept)
+    marks = ",".join("?" * len(spared))
+    exempt = f" AND NOT (tbs_sha256 IN ({marks}) AND renewed_from NOT IN ({marks}))" if spared else ""
     total = 0
     while True:
         done = DB.execute("UPDATE cloud_device_certs SET revoked_at=? WHERE revoked_at IS NULL AND tbs_sha256<>? AND "
-                          "renewed_from IN (SELECT tbs_sha256 FROM cloud_device_certs WHERE revoked_at IS NOT NULL)",
-                          (ts, keep or "")).rowcount
+                          "renewed_from IN (SELECT tbs_sha256 FROM cloud_device_certs WHERE revoked_at IS NOT NULL)"
+                          + exempt, (ts, keep or "", *spared, *spared)).rowcount
         if done <= 0:
             return total
         total += done
+
+
+def cloud_renew_registered(cert, issued, device, role):
+    """From outside LOCK (ui_cloud_cert_renew): the renewal's checks asked again and its new row, or the refusal
+    (status, body). On a hub with revoked.txt, this holds revoked.txt's shared lock from the check to the row, and
+    refuses a certificate that revoked.txt holds already, also when the hub's records have not taken that revocation
+    yet (Hugo 7): root's recovery holds the same lock from its read of the records to its write, so a renewal registers
+    before that read, and is revoked with its parent, or after the write, and is refused.
+
+    The order is that of cloud_sync_revocations: the file's lock (cloud_revoked_flock), then LOCK, then
+    CLOUD_REVOKE_LOCK, so no request waits while root holds the file's lock. It takes no KIT there: it writes rows and
+    no file of the hub, and a turn that holds KIT without LOCK (kit_turn) waits for the file's lock when its apply_team
+    prunes, so a wait for KIT under the file's lock would be the opposite order. OSError when the file's lock is not
+    taken. A hub with no revoked.txt registers under kit_lock."""
+    target = CFG.get("cloud_revoked_path")
+    with contextlib.ExitStack() as held:
+        if target:
+            held.enter_context(cloud_revoked_flock(target))
+            held.enter_context(LOCK)
+            held.enter_context(CLOUD_REVOKE_LOCK)
+            if cert["tbs_sha256"].lower() in cloud_hub.read_revocation_list(target):
+                return 403, {"error": "this certificate was revoked, ended or lost its device",
+                             "auth": "cloud_cert_revoked"}
+        else:
+            held.enter_context(kit_lock())
+        refused = cloud_renew_refusal(cert)
+        if refused is None:
+            cloud_cert_register(issued["tbs_sha256"], device, role, issued["cn"], issued["not_after"],
+                                renewed_from=cert["tbs_sha256"])
+        return refused
 
 
 def cloud_owner_live(t0=None):

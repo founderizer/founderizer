@@ -3,7 +3,8 @@
 # manager saves an MCP server; a task that waits on the owner's secret; a key into each machine's own vault; the central
 # vault.
 
-import base64, contextlib, hashlib, json, lifecycle, math, mcp, os, re, secrets, socket, stat, threading, time
+import base64, cloud_hub, cloud_recovery, contextlib, hashlib, json, lifecycle, math, mcp, os, re, secrets, socket
+import stat, threading, time
 import urllib.error, urllib.parse, urllib.request, uuid, wakeups
 
 
@@ -3666,6 +3667,10 @@ def central_timer():
         except Exception:
             print_fault()
         try:
+            cloud_reclaim_sweep()       # B-50: the pending reclaim's countdown and the signed audit checkpoint
+        except Exception:
+            print_fault()
+        try:
             key_table_count()
         except Exception:
             print_fault()
@@ -4106,6 +4111,150 @@ def cloud_launch_pins_due(machines=None):
             if thread is not None:
                 started.append(thread)
     return started
+
+
+# B-50 (cloud_recovery): root's recovery record, which root's maintenance writes (hubsetup.CLOUD_RECOVERY), and the
+# central vault's configuration, whose owner_keys are the owner key set (hubsetup.CENTRAL_CONF). Tests change them.
+CLOUD_RECLAIM_FILES = {"recovery": "/etc/founderizer/cloud/recovery.json",
+                       "anchor": "/etc/fleet-vault-central/recovery-anchor.json",
+                       "central": "/etc/fleet-vault-central/vault.json"}
+# The Hub-Owner CA's SPKI SHA-256, by its certificate's (inode, mtime, size): OpenSSL runs again only when it changed.
+CLOUD_CA_SPKI = {"stat": None, "spki": None}
+# The last look of cloud_reclaim_sweep: its mark, the view it made and the CA's signed checkpoint. cloud_reclaim_view
+# reads only this, under LOCK or not: OpenSSL runs in the sweep, outside LOCK.
+CLOUD_RECLAIM_SEEN = {"mark": None, "view": None}
+
+
+def cloud_reclaim_spki(crt):
+    """The SHA-256 of the CA certificate's SubjectPublicKeyInfo, from the cache while the file is the same one."""
+    st = os.stat(crt)
+    seen = (st.st_ino, st.st_mtime_ns, st.st_size)
+    if CLOUD_CA_SPKI["stat"] != seen:
+        der = cloud_hub._openssl("x509", "-in", crt, "-noout", "-pubkey")
+        spki = cloud_hub._openssl("pkey", "-pubin", "-outform", "DER", stdin_bytes=der)
+        CLOUD_CA_SPKI.update(stat=seen, spki=hashlib.sha256(spki).hexdigest())
+    return CLOUD_CA_SPKI["spki"]
+
+
+def _cloud_reclaim_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read(1 << 20)
+    except FileNotFoundError:
+        return None
+
+
+def cloud_reclaim_read():
+    """(state, owner_keys, ca_spki_sha256, ca_key_path) of this moment, or None where one of them cannot be read or
+    cannot be trusted: the record (cloud_recovery.parse_state; none is the defaults), checked against root's anchor
+    (cloud_recovery.anchored: one committed text, no write in progress), the central vault's owner keys, whose
+    configuration must name exactly this hub's fleet (fleet_id), and the SHA-256 of the Hub-Owner CA's
+    SubjectPublicKeyInfo. None signs no view.
+
+    One committed snapshot (Hugo 8): a record whose journal holds an effect (applying) is a change that root carries
+    out now, whose keys are half in place, so it signs no view; the owner keys are read after the record, and the
+    record and its anchor are read again after them and must be the same texts, so keys that root changed in between
+    are never signed beside the record of before."""
+    ca_dir = CFG.get("cloud_ca_dir")
+    if not ca_dir:
+        return None
+    try:
+        text = _cloud_reclaim_text(CLOUD_RECLAIM_FILES["recovery"])
+        anchor = _cloud_reclaim_text(CLOUD_RECLAIM_FILES["anchor"])
+        fleet = fleet_id()
+        cloud_recovery.anchored(text, anchor, fleet)
+        state = cloud_recovery.parse_state(text, fleet)
+        if state["applying"] is not None:
+            return None
+        central = cloud_recovery.loads(_cloud_reclaim_text(CLOUD_RECLAIM_FILES["central"]), "the central vault's file")
+        if not isinstance(central["fleet"], str) or central["fleet"] != fleet:
+            return None
+        keys = cloud_recovery.owner_key_set(central["owner_keys"])
+        if _cloud_reclaim_text(CLOUD_RECLAIM_FILES["recovery"]) != text or \
+                _cloud_reclaim_text(CLOUD_RECLAIM_FILES["anchor"]) != anchor:
+            return None
+        spki = cloud_reclaim_spki(os.path.join(ca_dir, "hub-ca.crt"))
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+    return state, keys, spki, os.path.join(ca_dir, "hub-ca.key")
+
+
+def cloud_central_owner_keys():
+    """The central vault's owner keys of now (CLOUD_RECLAIM_FILES' central, the owner key set), whose configuration
+    must name exactly this hub's fleet, for the check of an owner certificate's binding (B4); None when they cannot be
+    read or trusted."""
+    try:
+        central = cloud_recovery.loads(_cloud_reclaim_text(CLOUD_RECLAIM_FILES["central"]), "the central vault's file")
+        if not isinstance(central, dict) or not isinstance(central.get("fleet"), str) or central["fleet"] != fleet_id():
+            return None
+        return cloud_recovery.owner_key_set(central["owner_keys"])
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
+def cloud_recovery_kept():
+    """The owner certificates that root's last recovery kept (the record's kept), which the hub's cascade from a revoked
+    parent spares (auth.cloud_cert_descendants_revoked, Hugo 7): an empty set on a hub that is no cloud hub or has no
+    record; None when the record cannot be read or trusted, and the cascade then spares nothing: it revokes every
+    renewal of the revoked parent, kept or not, so the owner can always revoke a lost device. A write that root has in
+    progress passes with either of its texts (anchored's settling): root writes kept before it revokes, so both texts
+    name what the revocation spares."""
+    if not cloud_mode():
+        return set()
+    try:
+        text = _cloud_reclaim_text(CLOUD_RECLAIM_FILES["recovery"])
+        anchor = _cloud_reclaim_text(CLOUD_RECLAIM_FILES["anchor"])
+        if text is None and anchor is None:
+            return set()
+        fleet = fleet_id()
+        cloud_recovery.anchored(text, anchor, fleet, settling=True)
+        return set(cloud_recovery.parse_state(text, fleet)["kept"])
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
+def cloud_reclaim_sweep(t0=None):
+    """From the central vault's timer: the pending-reclaim view of root's record, again when the record, the owner
+    keys or the CA changed, or each CHECKPOINT_EVERY seconds, with an audit checkpoint that the Hub-Owner CA signs
+    (ECDSA P-256, SHA-256, DER, base64). A new view marks the state's header field cloud_reclaim, so that GET
+    /ui/stream gives it to an open stream at once and GET /ui/state holds it. Nothing on a hub that is no cloud hub."""
+    if not cloud_mode():
+        return None
+    t0 = int(t0 or now())
+    read = cloud_reclaim_read()
+    if read is None:
+        mark = None
+    else:
+        state, keys, spki, _ = read
+        mark = hashlib.sha256(cloud_recovery.canonical(
+            [state, keys, spki, t0 // cloud_recovery.CHECKPOINT_EVERY]).encode()).hexdigest()
+    if mark == CLOUD_RECLAIM_SEEN["mark"] and mark is not None:
+        return CLOUD_RECLAIM_SEEN["view"]
+    view = None
+    if read is not None:
+        state, keys, spki, ca_key = read
+        text = cloud_recovery.checkpoint(state, owner_keys=keys, ca_spki_sha256=spki, issued=t0)
+        try:
+            der = cloud_hub._openssl("dgst", "-sha256", "-sign", ca_key, stdin_bytes=text.encode("utf-8"))
+            sig = base64.b64encode(der).decode("ascii")
+        except (OSError, ValueError):
+            text, sig = None, None
+        view = cloud_recovery.view(state, owner_keys=keys, ca_spki_sha256=spki, now=t0, checkpoint_text=text,
+                                   checkpoint_sig=sig)
+    with LOCK:
+        moved = view != CLOUD_RECLAIM_SEEN["view"]
+        CLOUD_RECLAIM_SEEN.update(mark=mark, view=view)
+        if moved:
+            cursor_mark({("header", "cloud_reclaim")})
+            changed(external=False)     # wakes GET /ui/wait and each open GET /ui/stream, which gives the field's delta
+    return view
+
+
+def cloud_reclaim_view():
+    """The state's field cloud_reclaim on a cloud hub (feature cloud_mtls): reclaim_policy, the pending change with its
+    counted and remaining seconds, an open dispute, the pins and the signed audit checkpoint (cloud_recovery.view), as
+    the last sweep saw them; None until it has, or where root's record cannot be read."""
+    return CLOUD_RECLAIM_SEEN["view"]
 
 
 def cloud_launch_pin_sweep(t0=None):

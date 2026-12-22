@@ -2,7 +2,7 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds the owner's apps'
 # routes of Handler (UiRoutes, a base of Handler).
 
-import base64, canvas_assistant, cloud_hub, contextlib, diagnostics, hashlib, hmac, json, lifecycle, math, oauth_server
+import base64, canvas_assistant, cloud_hub, cloud_recovery, contextlib, diagnostics, hashlib, hmac, json, lifecycle, math, oauth_server
 import os, push, re, refusal_words, releases, shutil, sqlite3, threading, time, uuid
 
 
@@ -1076,6 +1076,8 @@ class UiRoutes:
         result["owner_asks"] = owner_asks
         # R22: after them, the marks on which the owner's Mac starts its work with the owner key (owner_work)
         result["owner_work"] = work
+        if cloud_mode():                # B-50 (feature cloud_mtls): the pending reclaim's countdown, pins and checkpoint
+            result["cloud_reclaim"] = cloud_reclaim_view()
         result["seq"] = sequence        # feature ui_state_stream: the cursor
         # What scrub masks now, read once: for the answer, for its base (state_kept), and for `mask`, the mark of these
         # logins (cursor_mask), which goes after the scrub and is no text of the state.
@@ -3738,7 +3740,12 @@ class UiRoutes:
     def ui_cloud_cert_enroll(self):
         """POST /ui/cloud/certs/enroll (owner computer only): sign a P-256 device CSR and register it. A certificate
         links a device to the owner, so only the owner's own hand makes one (owners_own_hand, C2b-M4): never an AI
-        session with the owner tools, nor a program."""
+        session with the owner tools, nor a program.
+
+        B4: role=owner takes an optional `owner_binding` {statement, signature}: the owner key's signed binding of the
+        CSR's key (cloud_recovery.owner_cert_binding), checked against the central vault's owner keys of now, before
+        anything is signed. The certificate is then bound to that key (owner_key_sha256), so root's recovery may keep
+        it for that key; with no binding it is bound to none, as before, and no recovery keeps it."""
         if not self.ui_allowed():
             return
         try:
@@ -3768,6 +3775,28 @@ class UiRoutes:
                 return self.json(400, {"error": "device must be an enrolled owner device"})
         else:
             return self.json(400, {"error": "role must be owner or device"})
+        binding, bound = data.get("owner_binding"), None
+        if binding is not None:
+            if role != "owner":
+                return self.json(400, {"error": "owner_binding is for an owner certificate (role=owner) only",
+                                       "code": "owner_binding_refused"})
+            if not isinstance(binding, dict) or set(binding) != {"statement", "signature"}:
+                return self.json(400, {"error": "owner_binding is {statement, signature}", "code": "owner_binding_refused"})
+            try:
+                spki = cloud_hub.csr_spki_sha256(csr_pem)
+            except ValueError as e:
+                return self.json(400, refusal_words.refusal_body(e))
+            keys = cloud_central_owner_keys()
+            if keys is None:
+                return self.json(503, {"error": "the owner keys cannot be read now, so the binding is not checked: "
+                                                "send it again", "code": "owner_keys_unread"})
+            try:
+                bound = cloud_recovery.owner_cert_binding(binding["statement"], binding["signature"], fleet=fleet_id(),
+                                                          spki_sha256=spki, owner_keys=keys, now=int(now()))
+            except cloud_recovery.Unchecked as e:
+                return self.json(503, dict(refusal_words.refusal_body(e), code="signature_unchecked"))
+            except cloud_recovery.Refused as e:
+                return self.json(400, dict(refusal_words.refusal_body(e), code="owner_binding_refused"))
         before_key_sha = None
         if role == "device":
             before_key = owner_device_key(device)
@@ -3788,10 +3817,12 @@ class UiRoutes:
                     or after_key["sha256"] != before_key_sha
                 ):
                     return self.json(409, {"error": "device was removed or re-keyed while enrolling its cloud certificate"})
-                cloud_cert_register(issued["tbs_sha256"], device, role, issued["cn"], issued["not_after"])
+                cloud_cert_register(issued["tbs_sha256"], device, role, issued["cn"], issued["not_after"],
+                                    owner_key_sha256=bound)
         except ValueError as e:
             return self.json(400, refusal_words.refusal_body(e))
-        log("owner", f"enrolled cloud mTLS cert {issued['tbs_sha256'][:12]} for {role}:{device} (cn={issued['cn']})")
+        log("owner", f"enrolled cloud mTLS cert {issued['tbs_sha256'][:12]} for {role}:{device} (cn={issued['cn']})"
+                     + (f", bound to the owner key {bound[:12]}" if bound else ""))
         return self.json(200, issued, {"Cache-Control": "no-store"})
 
     def ui_cloud_cert_revoke(self):
@@ -3886,11 +3917,10 @@ class UiRoutes:
                                                  days=CLOUD_CERT_DAYS, log=lambda msg: log("hub", msg))
         except ValueError as e:
             return self.json(400, refusal_body(e))
-        with kit_lock():
-            refused = cloud_renew_refusal(cert)
-            if refused is None:
-                cloud_cert_register(issued["tbs_sha256"], device, role, issued["cn"], issued["not_after"],
-                                    renewed_from=cert["tbs_sha256"])
+        try:            # it takes revoked.txt's lock and then LOCK itself: nothing here may hold LOCK or KIT
+            refused = cloud_renew_registered(cert, issued, device, role)
+        except (OSError, ValueError):
+            refused = 503, {"error": "revoked.txt cannot be read now: renew again later"}
         if refused:
             return self.json(*refused)
         log("owner" if role == "owner" else "hub",
