@@ -2568,7 +2568,8 @@ class RealHub(test_ui_api.OwnerAPI):
                                      headers={"X-Test-Source": "127.0.0.1"})
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10) as r:
             aid = int(re.match(r"A-(\d+) ", r.read().decode()).group(1))
-        text, error = fleet_hub.call_tool("manager", "message_owner", {"request_id": str(uuid.uuid4()),
+        text, error = fleet_hub.call_tool("manager", "message_owner", {"news": "answer",
+                                                                       "request_id": str(uuid.uuid4()),
                                                                        "text": "Here is the invoice.",
                                                                        "files": [f"A-{aid}"]}, None)
         self.assertFalse(error, text)

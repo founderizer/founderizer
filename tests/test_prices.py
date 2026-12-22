@@ -99,6 +99,18 @@ class Prices(unittest.TestCase):
         self.assertEqual(lifecycle.token_price(claude, "claude-fable-5-2"), claude["fable"])
         self.assertEqual(lifecycle.token_price(claude, "claude-next"), claude["default"])
 
+    def test_each_claude_version_has_the_price_of_anthropic_s_page(self):
+        """Anthropic's price page of 22 December 2026: input, cache read, one-hour cache write, output. Fable 5.2 cost
+        less than 5.1 from its first day, and a session of 5.1 keeps the price of 5.1."""
+        claude = lifecycle.RUNTIMES["claude"]["token_weights"]
+        for model, want in (("claude-fable-5-2", (8, 0.2, 16, 40)), ("claude-fable-5-1", (10, 0.25, 20, 50)),
+                            ("claude-opus-5-6", (4, 0.2, 8, 20)), ("claude-opus-5-5[1m]", (4, 0.2, 8, 20)),
+                            ("claude-opus-4-8", (5, 0.5, 10, 25)),
+                            ("claude-sonnet-5-6", (2, 0.1, 4, 10)), ("claude-sonnet-5-5", (2, 0.1, 4, 10)),
+                            ("claude-haiku-5-5", (0.1, 0.01, 0.2, 0.5))):
+            price = lifecycle.token_price(claude, model)
+            self.assertEqual(tuple(price[k] for k in lifecycle.TOKEN_KINDS), want, model)
+
     def test_a_price_that_a_provider_announced_holds_from_its_day_by_itself(self):
         """Google's price of Gemini 4 Carbon doubles on 1 December 2026, and no run of prices.py comes that day: the
         file holds it now under "later", and token_price takes it from that day in UTC, for that model alone."""

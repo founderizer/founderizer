@@ -944,7 +944,7 @@ TOOLS = [
                        "or sign_in, leave it out: the hub writes it." + STEPS_TODO_CLAUSE},
         "reason": {"type": "string", "enum": list(CARD_REASONS), "description": "Why only the owner can do it, for "
                    "every item but the door's, an App's, a phone's, an App key's and a key swap's: money, access "
-                   "(with needs_access), decision (with owner_words) or person."},
+                   "(with needs_access), decision (with owner_words) or person. github_review stays in GitHub."},
         "needs_access": {"type": "string", "description": "With reason access: the thing that the fleet does not "
                          "hold, as grant_access names it (repo:acme/web, secret:bws://<uuid>, gmail:a@b.com, "
                          "drive:a@b.com, tool:<MCP server>, server:<name>), or a few plain words when the fleet's "
@@ -3173,6 +3173,11 @@ def described(agent, name, desc):
     """A tool's description with what this session's agent needs inside it: the Google account that a Google tool
     uses. No description changes at run time (AUTONOMY.md P9.1): the team directory is in the start of every session
     (team_start_text): a task's block, the manager's brief, and an owner chat's first read (chat_team_once)."""
+    if name == "message_owner" and role_of(agent) == "manager":
+        desc = ("Give news: alert for risk or failure, answer when the owner asked, update with task for a task "
+                "result or report. Updates stay on the task thread without files unless the owner requested the "
+                "task, it failed, was rejected or canceled, or it has an undecided risk, capacity or proposal "
+                "report or one delivered as now. " + desc)
     return google_described(agent, name, desc)
 
 
@@ -3241,6 +3246,11 @@ def tool_schema(name, schema, agent=None):
     `own_work` only where work for one person can be (own_work_on, and for an agent own_work_for: B5's locked form
     ready for it; W1 piece 2, UI-API.md 1.414), so that elsewhere no session reads of it, and a call with it is refused
     as a field that reply does not take."""
+    if name == "message_owner" and agent and role_of(agent) == "manager":
+        news = {"type": "string", "enum": list(OWNER_NEWS)}
+        task = {"type": "string", "description": "Required only for update: an existing task, for example T-7."}
+        return dict(schema, properties=dict(schema["properties"], news=news, task=task),
+                    required=[*schema["required"], "news"])
     if name == "message_contact" and not send_held():
         return dict(schema, properties={k: v for k, v in schema["properties"].items() if k != "draft"})
     if name == "reply" and not (own_work_on() if agent is None else own_work_for(agent)):

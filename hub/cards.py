@@ -1036,6 +1036,12 @@ def door_auto_given(a):
 
 
 def t_raise_needs_you(agent, a):
+    # The hub's own kinds keep their checks and routes. Refuse reviews before reading any card words.
+    hub_kind = any(a.get(k) is not None for k in ("door_call", "door_host", "door_auto", "github_app",
+                                                  "add_device", "github_key", "key_swap_server"))
+    if not hub_kind and not str(a.get("sign_in") or "").strip() and \
+            str(a.get("reason") or "").strip().lower() == "github_review":
+        raise ToolError(GITHUB_REVIEW_REFUSAL)
     # owner API 1.285, before each other check: an item takes pictures only while each of the owner's apps draws
     # them (apps_draw). The tool list has no `pictures` then, but this session can hold the list of a time when they
     # did. The words name no app and no device; the log does.
@@ -1347,8 +1353,7 @@ def t_raise_needs_you(agent, a):
     about_access = str(a.get("reason") or "").strip().lower() == "access" or a.get("needs_access") not in (None, "")
     # A card is the manager's last step: the hub's own kinds (the door's, an App's, a phone's, an App key's and a key
     # swap's) carry their reason, and every other item names its own, which the hub checks.
-    fixed = any(x is not None for x in (door_call, door_host, door_auto, github_app, add_device, github_key,
-                                        key_swap_server))
+    fixed = hub_kind
     # What needs_access names, card_access checks at the item's own level and for its own agent (card_reason), so a
     # look at the words only would refuse a level above the owner's, or a card that names the thing as Give asks
     # (the Needs-you area, pool_default: a Give of deploy where the owner allows write was refused as the manager's)

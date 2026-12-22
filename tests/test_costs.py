@@ -407,7 +407,7 @@ class Weights(Base):
         self.assertEqual(book["claude"], lifecycle.RUNTIMES["claude"]["token_weights"])
         row = dict(runtime="claude", model="claude-sonnet-5-5", input=1_000_000, cache_read=1_000_000,
                    cache_write=1_000_000, output=1_000_000)
-        self.assertAlmostEqual(hub.session_cost(row, book), 2.0 + 0.2 + 4.0 + 10.0)
+        self.assertAlmostEqual(hub.session_cost(row, book), 2.0 + 0.1 + 4.0 + 10.0)
         self.assertAlmostEqual(hub.session_cost(dict(row, model="claude-opus-5-5[1m]"), book), 4.0 + 0.2 + 8.0 + 20.0)
         self.assertAlmostEqual(hub.session_cost(dict(row, model="claude-unknown-9"), book), 32.2)     # the default
         self.assertAlmostEqual(hub.session_cost(dict(row, runtime="codex", model="gpt-6.1-sol"), book), 14.1)

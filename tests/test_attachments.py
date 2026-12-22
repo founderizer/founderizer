@@ -730,6 +730,21 @@ class Attachments(test_ui_api.OwnerAPI):
         os.remove(os.path.join(self.files.name, one["sha256"] + ".png"))
         self.assertEqual(self.call("GET", f"/ui/attachments/{one['id']}?db=test-generation")[0], 410)
 
+    def test_only_thread_updates_refuse_files(self):
+        tid, _ = self.task()
+        file = self.agent_file("notes.md", b"Notes")
+        fields = dict(text="Notes", news="update", task=hub.tref(tid), files=[f"A-{file}"])
+        said, error = hub.call_tool("manager", "message_owner", dict(fields, request_id=str(uuid.uuid4())))
+        self.assertTrue(error)
+        self.assertIn("thread", said)
+        self.assertEqual(self.count("notes"), 0)
+        self.assertEqual(self.count("owner_reports"), 0)
+        hub.q("UPDATE tasks SET requester='owner' WHERE id=?", (tid,))
+        said, error = hub.call_tool("manager", "message_owner", dict(fields, request_id=str(uuid.uuid4())))
+        self.assertFalse(error, said)
+        self.assertEqual(json.loads(said)["files"], fields["files"])
+        self.assertEqual(self.count("owner_reports"), 1)
+
     def test_an_agent_s_file_is_kept_under_a_name_that_runs_nothing(self):
         """Owner API 1.361: an agent's text file never becomes a program, a script, a page or an Office document on the
         owner's Mac, PC or iPhone. His apps save and open a file under its `name`, and a hub release reaches them before
@@ -741,7 +756,8 @@ class Attachments(test_ui_api.OwnerAPI):
         page = self.agent_file("x.html", b"<script>fetch('/')</script>\n")    # a browser runs it as a file:// page
         # an RTF file under a Word name: Word opens it and fetches its template from another computer
         rtf = self.agent_file("Invoice.doc", b"{\\rtf1{\\*\\template \\\\host\\s\\t.dotm}}\n")
-        text, error = hub.call_tool("manager", "message_owner", {"request_id": str(uuid.uuid4()), "text": "Files.",
+        text, error = hub.call_tool("manager", "message_owner", {"news": "answer",
+                                                                 "request_id": str(uuid.uuid4()), "text": "Files.",
                                                                  "files": [f"A-{bat}", f"A-{notes}", f"A-{page}",
                                                                            f"A-{rtf}"]}, None)
         self.assertFalse(error, text)

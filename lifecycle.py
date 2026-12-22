@@ -1164,11 +1164,16 @@ RUNTIMES = {
         "manager_denied": ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"],
         "task_opening": "read",
         "starts_idle": True,            # its task text is its appended system prompt (fleet.session_command)
-        # Anthropic's list prices of 6 October 2026. Its sessions write one-hour caches, which cost twice the input.
+        # Anthropic's list prices, read on 22 December 2026 (platform.claude.com/docs/en/about-claude/pricing). Fable
+        # 5.2 has cost less than 5.1 since its first day, 9 November 2026, so 5.1 keeps its own entry; Sonnet 5.5's
+        # cache reads halved on 7 October 2026. A few calls still run on Opus 4.8, so it has its own entry. Its
+        # sessions write one-hour caches, which cost twice the input.
         "token_weights": {"default": {"input": 4.0, "cache_read": 0.2, "cache_write": 8.0, "output": 20.0},
-                          "fable": {"input": 10.0, "cache_read": 0.25, "cache_write": 20.0, "output": 50.0},
+                          "fable": {"input": 8.0, "cache_read": 0.2, "cache_write": 16.0, "output": 40.0},
+                          "fable-5-1": {"input": 10.0, "cache_read": 0.25, "cache_write": 20.0, "output": 50.0},
                           "opus": {"input": 4.0, "cache_read": 0.2, "cache_write": 8.0, "output": 20.0},
-                          "sonnet": {"input": 2.0, "cache_read": 0.2, "cache_write": 4.0, "output": 10.0},
+                          "opus-4-8": {"input": 5.0, "cache_read": 0.5, "cache_write": 10.0, "output": 25.0},
+                          "sonnet": {"input": 2.0, "cache_read": 0.1, "cache_write": 4.0, "output": 10.0},
                           "haiku": {"input": 0.1, "cache_read": 0.01, "cache_write": 0.2, "output": 0.5}},
         # Claude Code's auto memory, in every session's settings (fleet.CLAUDE_NO_MEMORY).
         "memory_off": {"settings": {"autoMemoryEnabled": False}},

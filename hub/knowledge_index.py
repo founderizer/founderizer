@@ -1998,7 +1998,11 @@ def need_asks_secret(*texts, steps=(), answer_only=()):
 # The manager's rules say the rest (rules/manager.md), and these refusals say it again at the moment that it applies.
 # The hub reads words, so a check of words has limits both ways: it catches the usual shapes of fleet work for the
 # owner's hands, and lets each of the owner's own steps through; a money or a person item rests on the manager's word.
-CARD_REASONS = ("money", "access", "decision", "person")
+# Answer sessions keep their own reasons (ANSWER_CARD_REASONS in jobs.py).
+CARD_REASONS = ("money", "access", "decision", "person", "github_review")
+GITHUB_REVIEW_REFUSAL = (
+    "Not raised: github_review stays in GitHub. Handle the review there and answer any linked question yourself. "
+    "For a choice that policy reserves for the owner, use decision with owner_words.")
 CARD_WORDS_MIN = 15         # characters of the owner's own words that an item for a decision quotes, at least
 CARD_CODE = re.compile(r"(?m)^[ \t]*```")                 # a code block: a command for the owner to run
 CARD_DETAILS = re.compile(r"(?i)\bdetails\b")             # what_to_do that sends the owner to the item's details
@@ -2077,7 +2081,8 @@ CARD_REASON_REFUSAL = (
     "Not raised: give the item its reason. A card is your last step, because it rings the owner's phone. First decide "
     "yourself where a policy or a standing rule of the owner's lets you, check the claim of the agent that asks in the "
     "record, and give the work to the agent that holds the access, or grant what the pool holds. Then reason is one "
-    "of: money, for new money; access, for access that the fleet does not hold or that stays the owner's, named in "
+    "of: github_review for pull request review or approval (stays in GitHub, no card); money, for new money; "
+    "access, for access that the fleet does not hold or that stays the owner's, named in "
     "needs_access; decision, for "
     "a decision that the owner's own words keep for them, quoted in owner_words; or person, for a step that only a "
     "person can do: the owner's sign-in to an AI provider's own account or to an MCP server in their app, their phone, "

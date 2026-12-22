@@ -3824,6 +3824,40 @@ def owner_wrote_last_in_app(agent):
     return bool(row) and not row["origin"]
 
 
+OWNER_NEWS = ("update", "alert", "answer")
+
+
+def update_thread(ref):
+    """Task for a thread note, or None for owner delivery. Only the hub's records decide."""
+    task = q1("SELECT id, owner, state, ask, requester FROM tasks WHERE id=?", (int(ref[2:]),)) \
+        if isinstance(ref, str) and re.fullmatch(r"T-[1-9][0-9]{0,17}", ref) else None
+    if not task:
+        raise ToolError("For news update give task as an existing task id, for example T-7.")
+    tid = task["id"]
+    if task["ask"] or task["requester"] == "owner" or task["state"] in ("failed", "rejected", "canceled"):
+        return None
+    if q1(START_TASK_RECEIPT, (task["owner"], tid)):
+        return None
+    # Urgency is what the hub delivered, even when it differed from what the reporter requested.
+    if q1("SELECT 1 FROM reports WHERE from_task=? AND decided IS NULL AND "
+          "(kind IN ('risk','capacity','proposal') OR delivered='now') LIMIT 1", (tid,)):
+        return None
+    return tid
+
+
+def keep_thread_update(agent, tid, text, command, t0):
+    owner = owner_name_now() or "the owner"
+    answer = {"ok": True, "message": f"Kept on the task's thread; {owner} was not told. "
+              f"If {owner} must know or act, send it again as `alert`."}
+    with transaction():
+        last = DB.execute("SELECT text FROM notes WHERE task=? AND agent=? ORDER BY id DESC LIMIT 1",
+                          (tid, agent)).fetchone()
+        if not last or last["text"] != text:
+            DB.execute("INSERT INTO notes(task,agent,ts,text) VALUES(?,?,?,?)", (tid, agent, t0, text))
+        keep_command(command, answer, t0)
+    return json.dumps(answer)
+
+
 def t_message_owner(agent, a):
     """16.1: the agent writes to the owner first: one owner report (pushed), and one message item when a route
     exists."""
@@ -3834,14 +3868,31 @@ def t_message_owner(agent, a):
     guard(agent, text)
     ids, page_ids = chat_files_and_pages(a.get("files"))        # CHAT-APPS.md 20 + artifacts H2: A-<id> and PG-<id>
     chat_files_check_session(agent, ids or page_ids)
-    command, old = agent_write(agent, "message_owner", a,
-                               dict({"text": text}, **({"files": list(ids)} if ids else {}),
-                                    **({"pages": list(page_ids)} if page_ids else {})))
+    fields = {"text": text}
+    if ids:
+        fields["files"] = list(ids)
+    if page_ids:
+        fields["pages"] = list(page_ids)
+    if role_of(agent) == "manager":
+        if a.get("news") not in OWNER_NEWS:
+            raise ToolError("Give news as update, alert or answer.")
+        fields["news"] = a["news"]
+        if a["news"] == "update":
+            fields["task"] = a.get("task")
+        elif "task" in a:
+            raise ToolError("Give task only with news update. Leave it out for alert or answer.")
+    command, old = agent_write(agent, "message_owner", a, fields)
     if old:
         return json.dumps(old)
     if chat_paused():
         raise ToolError("Refused: the owner turned on Pause all for chat apps. Nothing was sent.")
     t0 = now()
+    if fields.get("news") == "update":
+        tid = update_thread(fields["task"])
+        if tid is not None:
+            if ids or page_ids:
+                raise ToolError("A task thread cannot hold files. Send the update without files.")
+            return keep_thread_update(agent, tid, text, command, t0)
     told = result_to_tell(agent) if chat_context(agent) else None
     if told:        # it tells a task's result: it answers the owner's message that opened that task, where it came from
         route = message_route(agent, told[1])

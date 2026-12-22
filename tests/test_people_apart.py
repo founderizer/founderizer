@@ -4226,7 +4226,7 @@ class ShellOffQuestion(Apart):
         a decision that is the owner's alone dies with no card, or his message, his answer or the card reaches a
         session that knows all."""
         self.assertEqual(tuple(hub.ANSWER_FORM[1]["properties"]["reason"]["enum"]),
-                         tuple(r for r in hub.CARD_REASONS if r != "decision"))
+                         ("money", "access", "person"))
         self.assertNotIn("owner_words", hub.ANSWER_FORM[1]["properties"])
         tid, _ = self.asking()
         _, here = self.ask(tid)

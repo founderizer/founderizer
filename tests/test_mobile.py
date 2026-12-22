@@ -488,7 +488,8 @@ class Devices(test_ui_api.OwnerAPI):
             aid = int(re.match(r"A-(\d+) ", r.read().decode()).group(1))
         path = f"/ui/attachments/{aid}?db=test-generation"
         self.assertEqual(self.raw(path, source=PHONE, token=key)[0], 404)
-        text, error = hub.call_tool("manager", "message_owner", {"request_id": str(uuid.uuid4()), "text": "The report.",
+        text, error = hub.call_tool("manager", "message_owner", {"news": "answer",
+                                                                 "request_id": str(uuid.uuid4()), "text": "The report.",
                                                                  "files": [f"A-{aid}"]}, None)
         self.assertFalse(error, text)
         status, chat = self.call("/ui/mobile/chat/manager", source=PHONE, token=key)

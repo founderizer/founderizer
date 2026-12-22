@@ -2806,7 +2806,8 @@ class AgentFiles(ChatApps):
         return ("test-generation", hub.tref(tid), "1")
 
     def owner_message(self, files, request_id=None, text="Here is the October invoice."):
-        return hub.call_tool("manager", "message_owner", {"request_id": request_id or str(uuid.uuid4()), "text": text,
+        return hub.call_tool("manager", "message_owner", {"news": "answer",
+                                                          "request_id": request_id or str(uuid.uuid4()), "text": text,
                                                           "files": files}, None)
 
     # ---- the upload
@@ -4054,7 +4055,9 @@ class AgentFiles(ChatApps):
         sent. Only a poll with files=1 gets an item with files; a text item goes to every poll as before."""
         self.own("whatsapp", OWNER_WA)
         self.assertFalse(self.owner_message([f"A-{self.attach()}"])[1])
-        self.assertFalse(hub.call_tool("manager", "message_owner", {"request_id": str(uuid.uuid4()), "text": "No file."},
+        self.assertFalse(hub.call_tool("manager", "message_owner", {"news": "answer",
+                                                                    "request_id": str(uuid.uuid4()),
+                                                                    "text": "No file."},
                                        None)[1])
         old = self.out(files=False)
         self.assertEqual([(i["text"], "files" in i) for i in old], [("No file.", False)])
@@ -4112,7 +4115,8 @@ class AgentFiles(ChatApps):
         unknown when the first of them does, never one after another."""
         self.own("whatsapp", OWNER_WA)
         self.assertFalse(self.owner_message([f"A-{self.attach()}"])[1])
-        self.assertFalse(hub.call_tool("manager", "message_owner", {"request_id": str(uuid.uuid4()), "text": "Behind."},
+        self.assertFalse(hub.call_tool("manager", "message_owner", {"news": "answer",
+                                                                    "request_id": str(uuid.uuid4()), "text": "Behind."},
                                        None)[1])
         first, second = [i["id"] for i in self.messages()]
         given = hub.q1("SELECT given FROM chat_out WHERE id=?", (second,))["given"]
@@ -4137,7 +4141,8 @@ class AgentFiles(ChatApps):
         self.report(second, parts=1, platform_ids=["ps"])
         # three texts that a stopped bridge lost: all unknown in one sweep
         for n in range(3):
-            self.assertFalse(hub.call_tool("manager", "message_owner", {"request_id": str(uuid.uuid4()),
+            self.assertFalse(hub.call_tool("manager", "message_owner", {"news": "answer",
+                                                                        "request_id": str(uuid.uuid4()),
                                                                         "text": f"Lost {n}."}, None)[1])
         lost = [i["id"] for i in self.messages()]
         given = max(hub.q1("SELECT given FROM chat_out WHERE id=?", (i,))["given"] for i in lost)
@@ -4158,7 +4163,8 @@ class AgentFiles(ChatApps):
             built_in = [hub.chat_queue("message", hub.BUILT_IN_ACCOUNT, hub.now(), chat="link-1/manager",
                                        text="For the app."),
                         hub.chat_queue("typing", hub.BUILT_IN_ACCOUNT, hub.now(), chat="link-1/manager", seconds=8)]
-        self.assertFalse(hub.call_tool("manager", "message_owner", {"request_id": str(uuid.uuid4()), "text": "Text."},
+        self.assertFalse(hub.call_tool("manager", "message_owner", {"news": "answer",
+                                                                    "request_id": str(uuid.uuid4()), "text": "Text."},
                                        None)[1])
         given = hub.chat_give(hub.now(), limit=2, files=False)
         self.assertEqual([i["text"] for i in given], ["Text."])
