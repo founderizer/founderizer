@@ -2311,8 +2311,9 @@ host.
    owner's Set up makes this Mac's own key in its place: no automatic round of the vault, and no Try again, replaces an
    owner key. The first old item stays aside as "Founderizer · owner key of another Mac", so its form is not lost
    (`Sources/FleetCore/OwnerKey.swift`, `Sources/Founderizer/CentralVaultSection.swift`). A token daemon that does not
-   answer keeps the key, and the Vault's steps stop with "The keychain refused the key (-25291)."; only a damaged item
-   stops them with -26275, and only then take "Founderizer · owner key" away in Keychain Access, then Set up. A virtual
+   answer keeps the key, and the Vault's steps stop with "The keychain refused the key." and write -25291 to the log
+   (subsystem `com.founderizer.app`, category `keychain`; no screen shows the number); only a damaged item
+   stops them with -26275 there, and only then take "Founderizer · owner key" away in Keychain Access, then Set up. A virtual
    machine has no enclave of its own, so an owner key that a copy of a Mac brings into one stops them with -25291 for
    good: there, take the item away too, and Set up makes a software key. A run of the root step from a Mac whose key is
    one of them keeps all of them. The recovery key does not change: each backup stays sealed to the key of the lost

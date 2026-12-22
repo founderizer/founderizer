@@ -615,8 +615,8 @@ class LinuxPlaces(OwnerAPI):
         with self.assertRaises(ValueError) as caught:
             hub.validate_team(team)
         self.assertEqual((str(caught.exception), caught.exception.extra),
-                         ("Ivy cannot have a browser on a Linux server while its Shell box is off: turn its Shell box "
-                          "on, or its Browser box off", {"code": "browser_shell_off", "names": {"agent": "Ivy"}}))
+                         ("Ivy needs computer access to use a web browser on a Linux server. Turn on Computer "
+                          "access or turn off Web browser.", {"code": "browser_shell_off", "names": {"agent": "Ivy"}}))
         team["addresses"]["mini"] = "127.0.0.4"
         team["servers"]["mini"] = {"kind": "mac", "user": "dana"}
         team["agents"]["ivy"]["machine"] = "mini"       # a Mac: its browser is the Mac's own, not this rule's
@@ -626,7 +626,7 @@ class LinuxPlaces(OwnerAPI):
         team["agents"]["kai"]["title"] = "Research"
         hub.validate_team(team)                         # the owner's other writes go on
         team["agents"]["kai"]["can"] = ["web", "browser"]
-        with self.assertRaisesRegex(ValueError, "^Kai cannot have a browser"):
+        with self.assertRaisesRegex(ValueError, "^Kai needs computer access to use a web browser"):
             hub.validate_team(team)
         hub.browser_place_sweep(hub.now())
         hub.browser_place_sweep(hub.now())

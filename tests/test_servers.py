@@ -1201,7 +1201,7 @@ class Servers(OwnerAPI):
         self.assertEqual(self.join(answer["code"])[0], 200)
         status, refused = self.add_agent()
         self.assertEqual(status, 409, refused)                              # no reading yet
-        self.assertIn("no reading", refused["error"])
+        self.assertIn("hasn't checked in", refused["error"])
         self.reading()
         self.assertEqual(self.add_agent(agent="studio")[0], 409)            # the name exists
         self.assertEqual(self.add_agent(reports_to="vps")[0], 400)          # a worker leads nobody
@@ -1459,7 +1459,7 @@ class Servers(OwnerAPI):
         self.assertEqual(self.prepare("nowhere")[0], 404)
         self.assertEqual(self.prepare("vps", agent="vps", runtime="claude")[0], 409)    # no server service
         self.installed()
-        for server, agent, runtime, status, words in (("mini", "nobody", "codex", 404, "no such agent"),
+        for server, agent, runtime, status, words in (("mini", "nobody", "codex", 404, "Couldn't find this agent."),
                                                       ("mini", "vps", "claude", 409, "Vps is not on mini."),
                                                       ("mini", "scout", "claude", 409, "Scout runs Claude Code already.")):
             code, refused = self.prepare(server, agent, runtime)
@@ -1476,7 +1476,7 @@ class Servers(OwnerAPI):
         hub.q("UPDATE server_status SET reported=reported-601")
         status, refused = self.prepare()
         self.assertEqual(status, 409, refused)
-        self.assertIn("no reading", refused["error"])
+        self.assertIn("hasn't checked in", refused["error"])
         self.reading()
         self.assertEqual(self.prepare()[0], 200)
         for status, refused in (self.prepare(), self.add_agent(agent="second")):

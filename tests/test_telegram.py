@@ -1085,7 +1085,7 @@ class RealHub(test_ui_api.OwnerAPI):
         ana = person("Ana Ruiz")
         code, data = invite(ana)
         self.assertEqual((code, data["error"]),
-                         (409, "the bot has not said its name yet: try again when the bot is connected"))
+                         (409, "The bot's name isn't available yet. Try again once the bot is connected."))
         self.assertEqual(data["code"], "bot_name_unknown")                 # COORDINATION.md rule 8
         self.start()
         self.link_owner()
@@ -1123,7 +1123,7 @@ class RealHub(test_ui_api.OwnerAPI):
         self.assertEqual(code, 400)
         self.assertIn("a Telegram handle is the user's number", data["error"])
         code, data = self.owner_post("/ui/people/codes", purpose="invite", app="telegram", person=pid, agent="manager")
-        self.assertEqual((code, data["error"]), (409, "Manager has no Telegram bot"))
+        self.assertEqual((code, data["error"]), (409, "Manager doesn't have a Telegram bot."))
         self.assertEqual((data["code"], data["names"]), ("agent_no_telegram_bot", {"agent": "Manager"}))
         code, data = self.owner_post("/ui/people/codes", purpose="invite", app="whatsapp", person=pid, agent="sales")
         self.assertEqual(code, 400)

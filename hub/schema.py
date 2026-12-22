@@ -545,7 +545,10 @@ def migrate(schema_stepped=False):
                   # set this open card aside (later_until) and which hand set it (later_by; hub-only, popped in view)
                   "later_until": "REAL", "later_by": "TEXT",
                   # owner API 1.432 (need_proposal): proposal JSON (draft email or change diff) and hub send receipt
-                  "proposal": "TEXT", "proposal_exec": "TEXT"},
+                  "proposal": "TEXT", "proposal_exec": "TEXT",
+                  # T-13860: what a plain card asks for, as JSON {"reason", "access", "level"}, which a repeat must
+                  # match to fold into it (need_twin); hub-only, popped in need_view
+                  "fold_scope": "TEXT"},
         # owner API 1.316: the hand of a message of the owner's under a card that the owner did not type (an AI
         # session's or a program's, request_hand), else null: the hub's ask and its second look say that such words are
         # not the owner's, as the line that told them did (NEED_TALK_NOT_HIS). The row keeps it when the talk moves to

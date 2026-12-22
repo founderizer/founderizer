@@ -187,7 +187,7 @@ class CreateLogin(Capacity):
                 ("seo", {"vault_create": "yes"}, 400, "vault_create must be true or false"),
                 ("seo", {"vault_create": True, "model": None}, 400, "vault_create is set in a command of its own"),
                 ("seo", {"vault_create": True, "vault": "broker"}, 400, "vault_create is set in a command of its own"),
-                ("nobody", {"vault_create": True}, 404, "no such agent"),
+                ("nobody", {"vault_create": True}, 404, "Couldn't find this agent."),
                 ("manager", {"vault_create": True}, 400, "only a worker or a lead can make logins"),
                 ("big", {"vault_create": True}, 409, "Big cannot create logins yet."),
                 ("deva", {"vault_create": True}, 409, "Deva cannot create logins yet.")):

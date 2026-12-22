@@ -206,7 +206,8 @@ class SendRules(test_chat_apps.ChatApps):
                                                                  "base_revision": row["revision"], "action": "resume"},
                                     task)
         self.assertTrue(error, said)
-        self.assertIn("This time has passed", said)
+        self.assertIn("That time has already passed. Choose a later time.", said)
+        self.assertNotIn("..", said)        # the tool's wrapper adds no second full stop to a sentence that has one
         self.assertEqual(hub.q1("SELECT state FROM triggers WHERE id=?", (gone,))["state"], "paused")
 
     def test_what_a_rule_that_sends_refuses(self):

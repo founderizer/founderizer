@@ -745,9 +745,9 @@ class Turns(test_releases.HubUpdates):
             with hub.copy_going("a copy goes to the owner's computer"):
                 with hub.LOCK, self.assertRaises(hub.Refusal) as pressed:
                     hub.start_release_work(True)
-                self.assertEqual(str(pressed.exception), "A copy of this fleet is on its way (a copy goes to the "
-                                                         "owner's computer), and an update waits until it ends. When "
-                                                         "it is done, press Update again.")
+                self.assertEqual(str(pressed.exception), "Founderizer is backing up your team (a copy goes to the "
+                                                         "owner's computer). Wait for the backup to finish, then "
+                                                         "select Update again.")
                 hub.release_sweep(hub.now())
                 self.finish()
                 self.assertEqual(self.newest()["state"], "verified")       # offered, not taken: it waits

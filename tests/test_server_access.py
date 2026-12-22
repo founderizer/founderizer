@@ -3065,7 +3065,7 @@ class DoorCalls(Access):
                          "Full access on web-1 for today only, then Auto")
         # a card that is answered says so, also to the words of a signed answer
         status, answer = self.owner(f"/ui/needs/{nid}", answer="Run it once")
-        self.assertEqual((status, answer["error"]), (409, "owner request is already answered"))
+        self.assertEqual((status, answer["error"]), (409, "This request has already been answered."))
         # No needs no signature: its word closes the card, as its button does, on the board too
         no = int(hub.t_raise_needs_you("manager", run_card(script="id\n")).split("N-")[1].split(".")[0])
         self.assertEqual(self.owner(f"/ui/needs/{no}", answer="no")[0], 200)

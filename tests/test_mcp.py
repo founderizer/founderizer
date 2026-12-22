@@ -783,7 +783,7 @@ class HubSide(OwnerAPI):
     def test_a_server_without_oauth_metadata_or_registration_says_what_is_missing(self):
         self.crm()
         code, data = self.post("/ui/mcp/connect", name="crm", redirect_uri="http://127.0.0.1:53111/")
-        self.assertEqual((code, "gave no OAuth endpoints" in data["error"]), (502, True), data)
+        self.assertEqual((code, "didn't provide the information needed to sign in" in data["error"]), (502, True), data)
         self.oauth(register=False)
         code, data = self.post("/ui/mcp/connect", name="crm", redirect_uri="http://127.0.0.1:53111/")
         self.assertEqual((code, "registers no client itself" in data["error"]), (409, True), data)
@@ -915,7 +915,7 @@ class HubSide(OwnerAPI):
         for secret in (REFRESH, SECRET):
             code, data = self.save("/ui/team/mcp", name="notes",
                                    server={"title": secret, "command": "notes-mcp"})
-            self.assertEqual((code, data["error"]), (422, "a registered login cannot be sent as text"))
+            self.assertEqual((code, data["error"]), (422, "You can't send saved sign-in details as text."))
 
     def test_a_server_without_a_refresh_token_is_kept_by_its_access_token(self):
         self.crm_no_refresh()
@@ -1823,8 +1823,8 @@ class ProgramRoutes(HubSide):
             self.assertEqual(seen, ["https://registry.npmjs.org/@acme%2Ffiles-mcp"])
             code, data = self.post("/ui/mcp/package", registry="npm", name="@acme/files-mcp", version="2.2.0")
             self.assertEqual(code, 400, data)
-            self.assertIn("2.2.0 was published on 2026-11-12, less than 7 days ago; the newest version that is older "
-                          "is 2.1.0", data["error"])
+            self.assertIn("2.2.0 was released on 2026-11-12, less than 7 days ago. The latest version that meets the "
+                          "waiting period is 2.1.0.", data["error"])
             self.assertEqual((data.get("code"), data.get("names")),     # rule 8: the form's refusal has its code
                              ("package_too_new_older", {"name": "@acme/files-mcp", "version": "2.2.0",
                                                         "day": "2026-11-12", "days": 7, "newest": "2.1.0"}))
@@ -1845,7 +1845,7 @@ class ProgramRoutes(HubSide):
 
         def gone(request, timeout=None):
             raise urllib_error().HTTPError(request.full_url, 404, "Not Found", {}, None)
-        with self.assertRaisesRegex(ValueError, "pypi has no package nothing-here") as caught:
+        with self.assertRaisesRegex(ValueError, "pypi doesn't offer nothing-here\\.") as caught:
             hub.mcp_package_lookup("pypi", "nothing-here", fetch=gone)
         self.assertEqual(caught.exception.extra, {"code": "package_unknown",
                                                   "names": {"registry": "pypi", "name": "nothing-here"}})
@@ -1854,7 +1854,7 @@ class ProgramRoutes(HubSide):
         with patch.object(hub, "mcp_lookup_open", away):
             code, data = self.post("/ui/mcp/package", registry="pypi", name="mcp-server-odoo")
         self.assertEqual((code, data.get("error"), data.get("code"), data.get("names")),
-                         (502, "pypi cannot be reached now", "package_registry_away", {"registry": "pypi"}), data)
+                         (502, "Can't connect to pypi right now.", "package_registry_away", {"registry": "pypi"}), data)
 
     def test_a_package_server_is_checked_on_the_machine_that_installs_it(self):
         """A machine whose install of the package failed says why, and then the check does not say that its next task
@@ -1970,7 +1970,7 @@ class ProgramRoutes(HubSide):
         with patch.object(hub, "mcp_lookup_open", away):
             code, data = self.post("/ui/mcp/find", words="odoo")
         self.assertEqual((code, data.get("error"), data.get("code"), data.get("names")),
-                         (502, "the MCP Registry cannot be reached now", "mcp_registry_away", None), data)
+                         (502, "Can't connect to the tool directory right now.", "mcp_registry_away", None), data)
 
     def test_the_manager_hears_once_when_an_access_ends_or_will_end_soon(self):
         code, _ = self.crm()

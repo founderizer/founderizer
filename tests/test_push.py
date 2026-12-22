@@ -478,16 +478,16 @@ class Sender(PushCase):
         ping; a proxy's 502 or 504 after the ping went to Apple sends it twice; a development build's ping is held
         and sent again each minute for a day, and holds its phone or every phone."""
         self.give(self.enrolled())
-        for answer, state in (((200, {"status": 500, "reason": "InternalServerError"}), "queued"),
+        for n, (answer, state) in enumerate((((200, {"status": 500, "reason": "InternalServerError"}), "queued"),
                               ((200, {"status": 503, "reason": "ServiceUnavailable"}), "queued"),
                               ((200, {"status": 403, "reason": "ExpiredProviderToken"}), "queued"),
                               ((502, {"error": "unreachable"}), "queued"),
                               ((502, {"error": "bad_gateway"}), "queued"),
-                              ((504, {"error": "gateway"}), "unknown")):
+                              ((504, {"error": "gateway"}), "unknown"))):
             with self.subTest(answer=answer):
                 hub.q("DELETE FROM pings")
                 hub._ping_hold["until"] = 0.0
-                self.raise_item(title=f"Item {answer[0]}")
+                self.raise_item(title=f"Item {n}")      # each its own card: the same words again fold
                 self.side.answer = answer
                 ping = self.sent()
                 self.assertEqual(ping["state"], state)

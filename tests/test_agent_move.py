@@ -206,7 +206,8 @@ class Move(Servers):
         self.assertEqual(self.move("nobody")[0], 404)
         self.assertEqual(self.move(server="nowhere")[0], 404)
         status, answer = self.move(server="vps")
-        self.assertEqual((status, answer["error"]), (409, "vps has no server service: it did not join with a join code"))
+        self.assertEqual((status, answer["error"]), (409, "Founderizer can't manage vps because this server was "
+                                                          "connected without a connection code."))
         status, answer = self.move(server="box")            # box has scout already
         self.assertEqual((status, answer["error"]), (409, "Scout runs on box already."))
         status, answer = self.move("vps", server="box")
@@ -217,8 +218,8 @@ class Move(Servers):
         # A move between kinds is allowed since 10 November 2026 (one OS user for each agent): test_os_users.Moves
         with patch.object(hub, "running_turns", lambda owner=None, t0=None: [7] if owner == "scout" else []):
             status, answer = self.move()
-        self.assertEqual((status, answer["error"]), (409, "Scout is in the middle of a turn. Move it when the turn "
-                                                          "ends."))
+        self.assertEqual((status, answer["error"]), (409, "Scout is working right now. Move the agent when it "
+                                                          "finishes."))
         with patch.object(hub, "open_login", lambda agent: {"runtime": "codex"} if agent == "scout" else None):
             self.assertEqual(self.move()[0], 409)
         status, answer = self.move(base="0" * 64)
@@ -228,8 +229,7 @@ class Move(Servers):
         self.assertEqual(self.move(name="x")[0], 400)
         hub.q("UPDATE server_status SET reported=0 WHERE server='spare'")
         status, answer = self.move()
-        self.assertEqual((status, answer["error"]), (409, "spare sent no reading in the last 10 minutes: check that "
-                                                          "it is on"))
+        self.assertEqual((status, answer["error"]), (409, "spare hasn't checked in for 10 minutes. Make sure it's on."))
         self.assertEqual(self.origin_team()["agents"]["scout"]["machine"], "box")
         self.assertIsNone(hub.kv_get("moved_from:scout"))
 

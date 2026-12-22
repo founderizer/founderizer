@@ -21,16 +21,19 @@ def load_tests(loader, _tests, _pattern):
 class DoorName(Names):
     def test_the_name_is_the_doors_own_in_the_central_vault(self):
         self.assertEqual(hub.DOOR_PIN, "door")
-        self.assertEqual(refusal_words.WORDS["server_name_kept"], "This server is called {name} in Tailscale, and "
-                         "Fleet keeps that name for itself. Rename this server in Tailscale, then run the line again.")
+        self.assertEqual(refusal_words.WORDS["server_name_kept"], "This server is named {name} in Tailscale. "
+                                                                  "Founderizer reserves that name for its own use. "
+                                                                  "Open Tailscale, rename the server, then repeat "
+                                                                  "the connection step.")
 
     def test_a_join_refuses_the_doors_name_with_its_code(self):
         self.tailnet[OTHER] = "door"
         status, answer = self.join(self.code("door", "linux")["code"], source=OTHER, kind="linux", user="fleet")
         self.assertEqual(status, 409, answer)
         self.assertEqual((answer.get("code"), answer.get("names")), ("server_name_kept", {"name": "door"}))
-        self.assertEqual(answer["error"], "This server is called door in Tailscale, and Fleet keeps that name for "
-                                          "itself. Rename this server in Tailscale, then run the line again.")
+        self.assertEqual(answer["error"], "This server is named door in Tailscale. Founderizer reserves that name "
+                                          "for its own use. Open Tailscale, rename the server, then repeat the "
+                                          "connection step.")
         self.assertNotIn("door", self.origin_team()["addresses"])
         self.tailnet[OTHER] = "owner"                                   # the name of before: its refusal as it was
         status, answer = self.join(self.code("owner", "linux")["code"], source=OTHER, kind="linux", user="fleet")

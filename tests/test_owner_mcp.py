@@ -695,8 +695,8 @@ class FromNothing(WithServer):
         for page, words in missing.items():                 # a route that answered, about a thing that is not there
             # but the WhatsApp QR, whose read the hub refuses to the owner tools, which send no label on a read: by
             # their User-Agent (UI-API.md 1.395)
-            self.assertRegex(words, r"\(409\): A WhatsApp number is linked" if page == "chat_link" else
-                             r"\((400|404)\)", f"{page}: {words}")
+            self.assertRegex(words, r"\(409\): Only the owner can connect or disconnect a WhatsApp number"
+                             if page == "chat_link" else r"\((400|404)\)", f"{page}: {words}")
         # Only a page about one named thing may be missing on this fleet, and every list must come back.
         self.assertLessEqual(set(missing), {"trigger", "conversation", "events", "artifacts", "knowledge",
                                             "chat_link", "chat_stop", "task_detail"}, missing)
@@ -940,7 +940,7 @@ class FromNothing(WithServer):
         self.assertIn("Not given: Not this one", hub.t_read_messages("manager", {}))
         with self.assertRaises(Refused) as again:
             client.call("decline_secret_request", need=need)
-        self.assertIn("already answered", str(again.exception))
+        self.assertIn("already been answered", str(again.exception))
 
     def test_it_takes_a_backup_to_this_mac_and_tells_the_hub_it_is_saved(self):
         """The copy goes into a file on this Mac as it arrives, in parts, and that file has the hub's own SHA-256 before
@@ -1144,11 +1144,34 @@ class Refusals(WithServer):
             client.call("send_message", text="x", request_id="not-a-uuid")
         self.assertIn("must be a UUID", str(caught.exception))
 
+    def test_a_moved_generation_is_read_by_the_refusals_code_and_by_the_word_of_an_older_hub(self):
+        """Break-first: the plain refusals of 21 December 2026 took the word "generation" out of hub_changed, by which
+        alone stale() knew it, so no read again followed. The code decides now; the word stays for a hub with none."""
+        def answer(status, **data):
+            return owner_mcp.Answer(status, data, b"", {})
+        for code in ("hub_changed", "hub_changed_sending"):
+            self.assertTrue(owner_mcp.stale(answer(409, error=hub.refusal_words.WORDS[code], code=code)), code)
+        self.assertTrue(owner_mcp.stale(answer(409, error="hub generation changed; refresh state")))
+        self.assertFalse(owner_mcp.stale(answer(409, error=hub.refusal_words.WORDS["team_changed"],
+                                                code="team_changed")))
+        self.assertFalse(owner_mcp.stale(answer(400, error=hub.refusal_words.WORDS["hub_changed"], code="hub_changed")))
+        self.assertFalse(owner_mcp.stale(owner_mcp.Answer(409, None, b"", {})))
+
+    def test_the_hubs_words_end_with_one_full_stop_before_the_tools_own_sentence(self):
+        """The hub's plain words end with a full stop and the older ones did not: neither gives two before MOVED."""
+        self.assertEqual([owner_mcp.one_stop(words) for words in ("Refresh to see the latest settings.",
+                                                                  "team.json changed", None)],
+                         ["Refresh to see the latest settings", "team.json changed", "None"])
+        with patch.object(owner_mcp, "team", return_value={"sha256": "0" * 64}):
+            with self.assertRaises(Refused) as caught:
+                self.direct("activate_agent", agent="vps", active=False)
+        self.assertIn("Refresh to see the latest settings. " + owner_mcp.MOVED, str(caught.exception))
+
     def test_a_team_json_that_moved_under_a_command_is_the_hubs_own_conflict(self):
         with patch.object(owner_mcp, "team", return_value={"sha256": "0" * 64}):
             with self.assertRaises(Refused) as caught:
                 self.direct("activate_agent", agent="vps", active=False)
-        self.assertIn("team.json changed meanwhile; reload it", str(caught.exception))
+        self.assertIn("Your team settings have changed. Refresh to see the latest settings.", str(caught.exception))
         self.assertIn(owner_mcp.MOVED, str(caught.exception))
         self.assertNotIn("active", self.origin_team()["agents"]["vps"])
 
@@ -1161,9 +1184,9 @@ class Refusals(WithServer):
                 ("grant_access", {"resource": "repo:acme/web", "agent": "nobody", "level": "read"},
                  "no such agent"),
                 ("sign_in_machine", {"agent": "vps", "runtime": "grok"}, "Grok needs no sign-in"),
-                ("control_task", {"task": 999, "action": "pause"}, "no such task"),
-                ("answer_needs_you", {"need": 999, "answer": "x"}, "does not exist"),
-                ("clarify_needs_you", {"need": 999, "text": "x"}, "does not exist"),
+                ("control_task", {"task": 999, "action": "pause"}, "Couldn't find this task."),
+                ("answer_needs_you", {"need": 999, "answer": "x"}, "Couldn't find this request."),
+                ("clarify_needs_you", {"need": 999, "text": "x"}, "Couldn't find this request."),
                 ("restore_notes", {"agent": "vps", "revision": 999}, "vps's notes have no revision 999"),
                 ("forget_lesson", {"agent": "vps", "lesson": 999, "why": "x"}, "vps has no lesson M-999")):
             with self.assertRaises(Refused) as caught:
@@ -1240,7 +1263,7 @@ class NoSecret(WithServer):
                 (salt, hashlib.sha256((salt + password).encode()).hexdigest(), len(password)))
         with self.assertRaises(Refused) as caught:
             client.call("send_message", text=password)
-        self.assertIn("registered login", str(caught.exception))
+        self.assertIn("saved sign-in details", str(caught.exception))
         self.assertEqual(self.count("ui_requests"), 0)
         self.assertEqual(hub.leak_scan(), [])
 
@@ -4565,7 +4588,7 @@ class McpServers(WithServer):
         with self.assertRaises(Refused) as caught:
             client.call("save_mcp_server", name="crm", server=dict(self.URL, title="Made from the older read"),
                         base_sha256=read)
-        self.assertIn("changed meanwhile", str(caught.exception))
+        self.assertIn("Your team settings have changed", str(caught.exception))
         self.assertEqual(self.saved()["crm"]["title"], "The CRM, renamed")
 
 
@@ -4636,7 +4659,7 @@ class Admin(WithServer):
         # hub's own 409 says so; a null left out would be its 400 for an account that is no object
         with self.assertRaises(Refused) as caught:
             client.call("save_chat_account", id="discord-vps", account=None)
-        self.assertIn("(409): A chat account is removed, or moved to another chat app, only in Founderizer",
+        self.assertIn("(409): Only the owner can remove a chat account or move it to another chat app.",
                       str(caught.exception))
         self.assertIn("discord-vps", self.team_file().get("chat_apps") or {})
         client.call("agent_settings", agent="vps", title="Night shift")
@@ -4647,7 +4670,7 @@ class Admin(WithServer):
         # and so refuses it with teams_off; a null left out would be a write of nothing, refused with other words
         with self.assertRaises(Refused) as caught:
             client.call("save_role", name="peer", access=None)
-        self.assertIn("This needs Founderizer Business, which this fleet does not have.", str(caught.exception))
+        self.assertIn("Your team needs Founderizer Business to use this feature.", str(caught.exception))
 
     def test_a_whole_value_made_from_an_older_read_of_the_team_is_the_hubs_refusal_and_the_change_stays(self):
         """with_base's `whole` (the review of 20 November 2026): the reporting lines and an agent's lists go with the
@@ -4659,7 +4682,7 @@ class Admin(WithServer):
         client.call("agent_settings", agent="vps", expertise=["sales"], base_sha256=team["sha256"])
         with self.assertRaises(Refused) as caught:
             client.call("agent_settings", agent="vps", expertise=["support"], base_sha256=team["sha256"])
-        self.assertIn("team.json changed meanwhile; reload it", str(caught.exception))
+        self.assertIn("Your team settings have changed. Refresh to see the latest settings.", str(caught.exception))
         self.assertEqual(self.team_file()["agents"]["vps"]["expertise"], ["sales"])
 
         newer = client.call("fleet_read", page="team")
@@ -4668,7 +4691,7 @@ class Admin(WithServer):
         client.call("set_reporting_lines", lines=lines, base_sha256=newer["sha256"])
         with self.assertRaises(Refused) as caught:
             client.call("set_reporting_lines", lines=older, base_sha256=newer["sha256"])
-        self.assertIn("team.json changed meanwhile; reload the reporting lines", str(caught.exception))
+        self.assertIn("Your team settings have changed. Refresh to see who reports to whom.", str(caught.exception))
         self.assertEqual(self.team_file()["agents"]["vps"]["reports_to"], "lead")
 
     def test_an_account_with_a_kind_and_an_agent_on_it_go_through_the_two_tools(self):
@@ -4729,7 +4752,7 @@ class Admin(WithServer):
         pid = made["person"]["id"]
         with self.assertRaises(Refused) as caught:
             client.call("person_handle", person=pid, app="whatsapp", handle="34600111222", name="Ana")
-        self.assertIn("(409): A person's chat handle is given only in Founderizer", str(caught.exception))
+        self.assertIn("(409): Only the owner can add a person's chat username in Founderizer", str(caught.exception))
         people = client.call("fleet_read", page="people")
         person = next(p for p in people["people"] if p["id"] == pid)
         self.assertEqual((person["name"], person["role"]), ("Ana Ruiz", "customer"))
@@ -5139,7 +5162,7 @@ class SecretGive(WithServer):
     def test_a_give_to_an_agent_that_the_list_does_not_have_gets_the_hubs_own_answer(self):
         self.central()
         client = self.started()
-        for agent, words in (("ghost", "no such agent"), ("door", "this fleet has no door")):
+        for agent, words in (("ghost", "Couldn't find this agent."), ("door", "this fleet has no door")):
             self.routes.clear()
             with self.assertRaises(Refused) as caught:
                 self.give(client, agent=agent)

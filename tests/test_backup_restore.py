@@ -416,7 +416,7 @@ class Copy(Fixture):
         self.bundle(data)
         for limit, value, words in (
                 ("COPY_FORMAT_MAX", package.getinfo("fleet.sqlite3").file_size - 1,
-                 r"^This fleet's records are larger than 2 GB\. Founderizer cannot put them into one copy yet\.$"),
+                 r"^Your team's data exceeds 2 GB\. Founderizer can't save that much data in a single backup yet\.$"),
                 ("RESTORE_UNPACK", files // 2, r"^the copy holds [\d,]+ MiB of files, and a restore unpacks at most "
                                                r"[\d,]+ MiB$"),
                 ("BACKUP_ENTRIES_MAX", len(package.infolist()) - 1,
@@ -658,8 +658,8 @@ class Copy(Fixture):
         self.assertEqual(json.loads(body), {
             "code": "copy_no_room",
             "names": {"free": hub.size_words(need - 1, "down"), "need": hub.size_words(need, "up")},
-            "error": f"The hub's server has {hub.size_words(need - 1, 'down')} free. A copy needs "
-                     f"{hub.size_words(need, 'up')} there while the hub makes it."})
+            "error": f"Your server has {hub.size_words(need - 1, 'down')} of free space. Founderizer needs "
+                     f"{hub.size_words(need, 'up')} to create a backup."})
         self.assertLess(need, 300 << 20)                # some 256 MB for these small records, never 2 GB and more
         self.assertEqual(asked, [os.path.dirname(self.path)])
         self.assertEqual(self.copy_files(), [])
@@ -2202,8 +2202,8 @@ class Restore(Fixture):
         with self.room(need - 1):
             code, answer = self.send_file(path)
         self.assertEqual((code, answer["code"]), (507, "restore_no_room"), answer)
-        self.assertEqual(answer["error"], f"The hub's server has {hub.size_words(need - 1, 'down')} free. "
-                                          f"This copy needs at least {hub.size_words(need, 'up')} there.")
+        self.assertEqual(answer["error"], f"Your server has {hub.size_words(need - 1, 'down')} of free space. "
+                                          f"You need at least {hub.size_words(need, 'up')} to restore this backup.")
         bound = int(1.13 * (1 << 30))                   # a restore that needs some 1.1 GB, and 1 MiB less free
         with self.room(bound - (1 << 20)), self.assertRaises(hub.Refusal) as near:
             hub.restore_room(os.path.dirname(self.path), bound - (256 << 20))

@@ -743,7 +743,8 @@ class Needs(Chain):
         second = hub.q1("SELECT * FROM needs ORDER BY id DESC LIMIT 1")
         call = f"raise_needs_you(replaces=\"N-{first['id']}\", question_id=\"Q-{qid}\")"
         self.assertIn(call, hub.need_again(first))
-        self.ok("manager", "raise_needs_you", dict(self.CARD, replaces=f"N-{first['id']}", question_id=f"Q-{qid}"))
+        self.ok("manager", "raise_needs_you", dict(self.CARD, replaces=f"N-{first['id']}", question_id=f"Q-{qid}",
+                                                   why="Only he chose the brand, and the shop opens soon"))
         again = hub.q1("SELECT * FROM needs ORDER BY id DESC LIMIT 1")
         logo = self.ask("mid", self.t2, question="Which logo?")
         self.pass_up("top", logo, self.t1)

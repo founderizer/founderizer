@@ -531,7 +531,7 @@ class GoogleHub(OwnerAPI):
         os.chmod(self.file, 0o644)
         view = self.request("/ui/team?db=test-generation")[1]["google"]
         self.assertEqual((view["client"], [a["email"] for a in view["accounts"]]), (True, [EMAIL2]))
-        self.assertIn("mode 600", view["problem"])
+        self.assertIn("private file for your Google account details", view["problem"])
 
     def test_the_owner_gives_and_removes_the_levels_of_a_service_of_an_account(self):
         data = self.levels(service="drive", access={"dev": "write", "boss": "read"})
@@ -655,7 +655,7 @@ class GoogleHub(OwnerAPI):
         calls = len(self.fake.calls)
         code, data = self.begin()
         self.assertEqual((code, data.get("code")), (409, "google_file_mode"), data)
-        self.assertIn("mode 600", data["error"])
+        self.assertIn("private file for your Google account details", data["error"])
         self.assertEqual(len(self.fake.calls), calls)               # no consent address was made
         os.chmod(self.file, 0o600)
         good = self.file.read_bytes()
@@ -795,19 +795,20 @@ class GoogleHub(OwnerAPI):
         self.fake.fail["exchange"] = Err("Google answered 400", 400, "invalid_grant")
         code, data = self.finish(start["state"])
         self.assertEqual((code, data), (502, {"code": "google_refused", "names": {"reason": "invalid_grant"},
-                                              "error": "Google refused: invalid_grant. Start Connect again."}))
+                                              "error": "Google declined the connection (invalid_grant). Select Connect again."}))
         self.assertEqual(self.file.read_bytes(), before)            # nothing is written
         code, start = self.begin()
         self.fake.fail["account_email"] = Err("Google cannot be reached", None, None)
         code, data = self.finish(start["state"])
-        self.assertEqual((code, data["error"], data["names"]), (502, "Google refused: Google cannot be reached. Start "
-                                                               "Connect again.", {"reason": "Google cannot be reached"}))
+        self.assertEqual((code, data["error"], data["names"]), (502, "Google declined the connection (Google cannot "
+                                                               "be reached). Select Connect again.",
+                                                               {"reason": "Google cannot be reached"}))
         self.assertEqual(self.file.read_bytes(), before)
         code, start = self.begin()
         os.chmod(self.file, 0o644)                                  # a file that the hub cannot read is not replaced
         code, data = self.finish(start["state"])
         self.assertEqual((code, data.get("code")), (409, "google_file_mode"), data)
-        self.assertIn("mode 600", data["error"])
+        self.assertIn("private file for your Google account details", data["error"])
         self.assertEqual(self.file.read_bytes(), before)
         for fields in ({"state": "s", "code": CODE, "x": 1}, {"state": "s"}, {"state": "a b", "code": CODE},
                        {"state": 7, "code": CODE}):
@@ -1784,7 +1785,7 @@ class GoogleHub(OwnerAPI):
         code, start = self.begin()
         self.fake.fail["exchange"] = refused
         code, data = self.finish(start["state"])
-        self.assertEqual((code, data.get("error")), (502, "Google refused: invalid_client. Start Connect again."))
+        self.assertEqual((code, data.get("error")), (502, "Google declined the connection (invalid_client). Select Connect again."))
         self.assertEqual(self.file.read_bytes(), before)
         # A new secret whose exchange Google then refuses only for the code (invalid_grant): Google took the client,
         # so the hub keeps that secret, and writes no account.
@@ -1798,7 +1799,7 @@ class GoogleHub(OwnerAPI):
         code, data = self.finish(start["state"])
         del self.fake.during["exchange"]
         self.fake.fail.pop("exchange", None)
-        self.assertEqual((code, data.get("error")), (502, "Google refused: invalid_grant. Start Connect again."))
+        self.assertEqual((code, data.get("error")), (502, "Google declined the connection (invalid_grant). Select Connect again."))
         saved = self.opened()
         self.assertEqual((saved["clients"], hub.GOOGLE["secrets"][APP_ID]), ({APP_ID: newest}, newest))
         self.assertEqual(saved["accounts"], self.opened(before)["accounts"])
@@ -1810,7 +1811,7 @@ class GoogleHub(OwnerAPI):
         self.fake.fail.update(exchange=refused, account_email=Err("Google cannot be reached now"))
         code, data = self.finish(start["state"])
         self.assertEqual((code, data.get("error")),
-                         (502, "Google refused: Google cannot be reached now. Start Connect again."))
+                         (502, "Google declined the connection (Google cannot be reached now). Select Connect again."))
         saved = self.opened()
         self.assertEqual((saved["clients"], hub.GOOGLE["secrets"][APP_ID]), ({APP_ID: latest}, latest))
         self.assertEqual(saved["accounts"], self.opened(before)["accounts"])
@@ -1821,7 +1822,7 @@ class GoogleHub(OwnerAPI):
         code, start = self.begin()
         self.fake.fail["exchange"] = refused
         code, data = self.finish(start["state"])
-        self.assertEqual((code, data.get("error")), (502, "Google refused: invalid_client. Start Connect again."))
+        self.assertEqual((code, data.get("error")), (502, "Google declined the connection (invalid_client). Select Connect again."))
         self.assertEqual(reads(), before)
         # At a refresh, a new secret that Google refuses only for the grant: the hub keeps the secret, and the
         # account gets its problem.

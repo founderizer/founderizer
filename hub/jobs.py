@@ -3174,8 +3174,9 @@ def wake_refused(fn):
             return fn(agent, a)
         except wakeups.Refused as e:
             raise ToolError(str(e)) from None
-        except Refusal as e:
-            raise ToolError(str(e)[0].upper() + str(e)[1:] + ".") from None
+        except Refusal as e:     # a plain refusal already ends its sentence (21 December 2026); an older one did not
+            words = str(e)[0].upper() + str(e)[1:]
+            raise ToolError(words if words.endswith((".", "!", "?")) else words + ".") from None
         except ValueError as e:
             raise ToolError(f"Refused: {e}.") from None
     return wrapper

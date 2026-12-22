@@ -1748,9 +1748,19 @@ def query_value(value):
     return ("1" if value else "0") if isinstance(value, bool) else value
 
 
+def one_stop(words):
+    """The hub's words without their last full stop, for a sentence that goes on after them: the plain refusals of
+    21 December 2026 end with one, the older ones did not."""
+    words = str(words)
+    return words[:-1] if words.endswith(".") else words
+
+
 def stale(answer):
-    """True when this answer is the hub saying that the generation moved: then one read again is the whole fix."""
-    return answer.status == 409 and "generation" in (answer.error or "")
+    """True when this answer is the hub saying that the generation moved: then one read again is the whole fix. By
+    the refusal's code, as the app's own `stale` reads it; by the word of an older hub, which sent no code."""
+    code = answer.data.get("code") if isinstance(answer.data, dict) else None
+    return answer.status == 409 and ("generation" in (answer.error or "") or
+                                     code in ("hub_changed", "hub_changed_sending"))
 
 
 def answered(route, transfer=None, into=None, headers=None, **query):
@@ -1814,7 +1824,7 @@ def command(route, body, what, request_id=None, timeout=TIMEOUT, client=None):
         if answer.status == 409 and isinstance(answer.data, dict) and answer.data.get("sha256"):
             # The base moved: what the command replaces is made again from a new read, never sent again as it was
             # with the digest of this answer, which would go over the change that moved it.
-            raise Refused(f"The hub refused {what}: {answer.error}. {MOVED}")
+            raise Refused(f"The hub refused {what}: {one_stop(answer.error)}. {MOVED}")
         raise refusal(answer, what)
     return answer.data
 

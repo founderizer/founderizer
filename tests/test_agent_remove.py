@@ -390,7 +390,7 @@ class Remove(Servers):
         self.assertEqual(tuple(closed), ("Closed: Scout was deleted.", "Fleet"))
         self.assertIsNone(hub.q1("SELECT answer FROM needs WHERE id=?", (other,))["answer"])
         status, answer = self.owner(f"/ui/needs/{mine}", answer="The blue one.")
-        self.assertEqual((status, answer["error"]), (409, "owner request is already answered"))
+        self.assertEqual((status, answer["error"]), (409, "This request has already been answered."))
         self.assertEqual((self.count("scout")["ui_requests"], self.count("scout")["events"]), (0, 0))
 
     def test_the_ids_that_a_delete_frees_bring_no_old_delivery_and_reach_the_history(self):

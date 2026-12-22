@@ -4,6 +4,7 @@ see is not the owner's to do: fleet work through the owner's Mac, access that an
 grant, a decision that no words of the owner keep for them, and a sign-in to a website, which an agent makes with the
 vault's login. An in-process hub with the owner API's harness; no fleet, no network and no AI call."""
 import json
+import re
 import unittest
 import uuid
 from unittest.mock import patch
@@ -35,9 +36,10 @@ class Reasons(OwnerAPI):
 
     def card(self, **fields):
         """The manager's tool with a plain choice that `fields` change: the new item's id, or the refusal's words."""
+        self.cards = getattr(self, "cards", 0) + 1     # each its own decision: the same words again fold (plan A-604)
         said, error = hub.call_tool("manager", "raise_needs_you", dict(
-            {"title": "Pick the release day", "why": "Two days fit.", "what_to_do": "Press one",
-             "options": ["Monday", "Friday"]}, **fields))
+            {"title": "Pick the release day", "why": f"Two days fit, by count {self.cards}.",
+             "what_to_do": "Press one", "options": ["Monday", "Friday"]}, **fields))
         return said if error else int(said.split("N-")[1].split(".")[0])
 
     def refused(self, words, **fields):
@@ -622,6 +624,63 @@ class Reasons(OwnerAPI):
             self.assertIn("an item with sign_in", self.refused(
                 "an agent's sign-in to its runtime", reason="person", options=["Done", "Not now"],
                 title="Sign Customer Support in", what_to_do="Press Sign in on its row."))
+
+    def test_a_plain_access_card_for_another_thing_or_level_is_a_second_card(self):
+        """Hugo's read of #326 (T-13858, B3): with the same words, a card for the East account and one for the West
+        account, or for read and for write, are two decisions, both ways; an exact retry still folds and keeps its
+        Later, and an open card that an older hub raised, with no scope kept, is never folded into."""
+        same = dict(reason="access", title="Allow cloud access?", why="The deploy needs it.", what_to_do="Press one",
+                    options=["Monday", "Friday"])
+
+        def card(**fields):         # the card's id, also of the open card that a repeat folds into
+            said, error = hub.call_tool("manager", "raise_needs_you", fields)
+            self.assertFalse(error, said)
+            return int(re.search(r"N-(\d+)", said).group(1))
+        east = card(needs_access="a deploy role in the East cloud account", **same)
+        west = card(needs_access="a deploy role in the West cloud account", **same)
+        back = card(needs_access="a deploy role in the East cloud account", **same)
+        self.assertEqual(back, east)
+        self.assertNotEqual(east, west)
+        until = hub.now() + 3600
+        hub.q("UPDATE needs SET later_until=? WHERE id=?", (until, west))
+        self.assertEqual(card(needs_access="a deploy role in the West cloud account", **same), west)
+        self.assertAlmostEqual(hub.q1("SELECT later_until FROM needs WHERE id=?", (west,))["later_until"], until,
+                               places=2)
+        level = dict(reason="access", needs_access="repo:acme/web", title="Let Dev into acme/web",
+                     options=["Yes", "No"], why="No GitHub App of the fleet reaches acme/web.",
+                     what_to_do="Add acme/web to the GitHub App.")
+        with patch.object(hub, "team_repo_owner_step", lambda what: what == "acme/web"):
+            read = card(needs_level="read", **level)
+            write = card(needs_level="write", **level)
+            self.assertNotEqual(read, write)
+            self.assertEqual(card(needs_level="read", **level), read)
+            hub.q("UPDATE needs SET fold_scope=NULL WHERE id=?", (write,))        # raised before the hub kept it
+            again = card(needs_level="write", **level)
+            self.assertNotIn(again, (read, write))
+
+    def test_an_access_name_keeps_its_letter_case_in_the_fold_both_ways(self):
+        """Hugo 3 and Vera M3 of the third reads: two accounts whose names differ only in letter case are two things,
+        either way round, with the same words; each exact retry folds into its own card and keeps its Later."""
+        same = dict(reason="access", title="Allow cloud access?", why="The deploy needs it.", what_to_do="Press one",
+                    options=["Monday", "Friday"])
+
+        def card(**fields):
+            said, error = hub.call_tool("manager", "raise_needs_you", fields)
+            self.assertFalse(error, said)
+            return int(re.search(r"N-(\d+)", said).group(1))
+        for first, second in (("Ax9", "ax9"), ("drive:Shared/project-a", "drive:Shared/Project-A")):
+            with self.subTest(first=first, second=second):
+                hub.q("DELETE FROM needs")
+                one = card(needs_access=f"a deploy role in cloud account {first}", **same)
+                two = card(needs_access=f"a deploy role in cloud account {second}", **same)
+                self.assertNotEqual(one, two)
+                until = hub.now() + 3600
+                hub.q("UPDATE needs SET later_until=? WHERE id=?", (until, one))
+                self.assertEqual(card(needs_access=f"a deploy role in cloud account {first}", **same), one)
+                self.assertEqual(card(needs_access=f"a deploy role in cloud account {second} ", **same), two)
+                self.assertEqual(self.count("needs"), 2)
+                self.assertAlmostEqual(hub.q1("SELECT later_until FROM needs WHERE id=?", (one,))["later_until"],
+                                       until, places=2)
 
     def test_a_card_for_a_held_repository_that_no_github_app_reaches_goes_to_the_owner(self):
         """The coordinator's validator on the pool default, 25 November 2026: the default makes each held repository the

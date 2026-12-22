@@ -1317,6 +1317,22 @@ def t_raise_needs_you(agent, a):
     notice = need_is_notice(title, why, todo, *step_texts, *offered())
     if notice:
         raise ToolError(notice)
+    # plan A-604: an option is what the press decides, never a report. On a plain card about a pull request only the
+    # few neutral words of NEED_PULL_OPTIONS are the agent's (Felix, 21 December 2026, after the third reads of #326):
+    # the owner's review and merge are GitHub's. That check follows card_route's, whose refusal says more. A card of a
+    # draft email keeps the hub's own Send it, which the check after need_question reads again with the card's
+    # questions, once it knows whether one carries a draft
+    plain = give is None and not sign_in and all(x is None for x in (
+        door_call, door_host, door_auto, github_app, add_device, github_key, key_swap_server))
+
+    def pull_only(draft):
+        """The options that a plain card about a pull request may offer, or None on a card of the hub's own kinds."""
+        return (*NEED_PULL_OPTIONS, *((NEED_DRAFT_OPTION,) if draft else ())) if plain else None
+    may_draft = prop_arg is not None or a.get("question_id") not in (None, "") or \
+        a.get("question_ids") not in (None, [])
+    done = need_says_done(*offered(), about=(title, why, todo, details, *step_texts))
+    if done:
+        raise ToolError(done)
     # the details as the manager wrote them, which the card shows behind Details, as steps, and the options, for the
     # answer only; a later step's question is a text, so "Send the Stripe API key" there is refused
     secret = need_asks_secret(title, why, todo, *step_texts, steps=(str(a.get("details") or ""),),
@@ -1367,6 +1383,9 @@ def t_raise_needs_you(agent, a):
             card_route("" if sign_in else title, why, "" if sign_in else todo, details, listed) or
             any(card_route(text, "", "", "", ()) for text in step_texts)):
         raise ToolError(CARD_ROUTE_REFUSAL)     # the door's card shows the call that the owner's yes lets through
+    done = need_says_done(*offered(), about=(title, why, todo, details, *step_texts), only=pull_only(may_draft))
+    if done:
+        raise ToolError(done)
     # a runtime's sign-in is a person's step, in the hub's own words, which card_reason would read as the manager's
     reason = "person" if sign_in else None if fixed else card_reason(a, title, why, todo, list(listed) + step_texts)
     # after card_reason's own access check (card_access), whose words come first: an agent that holds it does that
@@ -1383,7 +1402,8 @@ def t_raise_needs_you(agent, a):
                                                                          give=give is not None)
     if recommended and not listed:          # the free words get every check that an option gets
         wrong = need_words("", "", "", (recommended,)) or need_is_notice(recommended) or \
-            need_asks_secret(recommended)
+            need_asks_secret(recommended) or need_says_done(recommended, about=(title, why, todo, details, *step_texts),
+                                                            only=pull_only(may_draft))
         if wrong:
             raise ToolError(wrong)
         if card_route("", "", "", "", (recommended,)):
@@ -1398,8 +1418,42 @@ def t_raise_needs_you(agent, a):
             raise ToolError(f"Not raised: {NEED_GIVE_OPEN} items with Give wait for the owner already. Raise this one "
                             f"once the owner answered one of them or you withdrew one that is not needed "
                             f"(withdraw_need), or in the place of one, with replaces.")
+        # plan A-604, section 2: a repeat of an open card that holds no new decision (same asker, job, questions,
+        # words and choices) is no new card: the open one stays, with its time, its Later and its talk. Before
+        # need_question, which refuses a question that an open card already takes (it is this card's own)
+        # what a plain card for access asks for (T-13860): its reason, the thing and the level, so that East and West,
+        # or read and write, are two decisions; a card of an older hub, which kept none, never folds
+        # (the third reads of #326): the thing in its own letter case, as two accounts "Ax9" and "ax9" are two, and
+        # the manager's also, so that a second card of one job folds only into the one with the same also
+        scope = json.dumps({"reason": reason or None, "access": asked or None,
+                            "level": str(a.get("needs_level") or "").strip().lower() or None, "also": also or None},
+                           sort_keys=True)
+        # each question is checked before the fold (Hugo's read of #326, point 4: a marked question gets its refusal,
+        # not the twin's number), all but the open card that takes it already, which can be the twin itself
+        for x in asked_ids:
+            need_question(agent, f"Q-{x}", ignore=old["id"] if old else None, reason=reason, taken=False)
+        twin = need_twin(agent, old, title, why, todo, details, options, recommended, multi, asked_ids, ask, scope) \
+            if give is None and not fixed and not sign_in and not steps and not pictures and prop_arg is None \
+            else None
+        if twin is not None:
+            log(agent, f"raise_needs_you: folded into N-{twin['id']}, which asks the same")
+            return (f"Not raised again: N-{twin['id']} is open and asks the owner exactly this, so it stays as it is, "
+                    f"with its time and anything the owner did on it. The owner's answer comes to you as the answer "
+                    f"to N-{twin['id']}. To change what it asks, raise it with replaces and the new words.")
         qus = [need_question(agent, f"Q-{x}", ignore=old["id"] if old else None, reason=reason) for x in asked_ids]
         qu = qus[0] if qus else None
+        # the text of each question that the card carries is the card's too, which the hub adds as the asker's own
+        # words after this: a GitHub review that only the question names makes a "Done" a claim there as well
+        # (T-13860; the manager's route of answer_owner_card comes here with its question_id)
+        q_texts = tuple(str(each["text"] or "") for each in qus if "text" in each.keys())
+        drafts = (mgr_proposal is not None and isinstance(mgr_proposal, dict) and mgr_proposal.get("kind") == "draft"
+                  and bool(mgr_proposal.get("hub_exec"))) or \
+            any("proposal" in each.keys() and each["proposal"] and need_proposal_draft(each) for each in qus)
+        done = need_says_done(*listed, *((recommended,) if recommended and not listed else ()),
+                              about=(title, why, todo, details, *step_texts, *q_texts), only=pull_only(drafts)) \
+            if q_texts or (plain and may_draft and not drafts) else None
+        if done:
+            raise ToolError(done)
         # owner API 1.432 (need_proposal): immutable proposal pulled straight from the asking agent's question
         q_props = [(each, each["proposal"]) for each in qus if "proposal" in each.keys() and each["proposal"]]
         if len(q_props) > 1:
@@ -1527,6 +1581,7 @@ def t_raise_needs_you(agent, a):
                 ask = asking_task["ask"] if asking_task else None
         if ask:
             q("UPDATE needs SET ask=? WHERE id=?", (ask, nid))
+        q("UPDATE needs SET fold_scope=? WHERE id=?", (scope, nid))
         if old:                 # the old item leaves Needs you, and the record of an earlier discussion moves along
             q("UPDATE needs SET answer=?, answered=?, answered_by=?, replaced_by=? WHERE id=? AND answer IS NULL",
               (f"Replaced by {shown_role(agent)} with a new item: {title}", now(), agent, nid, old["id"]))
@@ -1674,6 +1729,51 @@ def need_replaced(agent, nid, door_host=None):
     return need
 
 
+def need_twin(agent, old, title, why, todo, details, options, recommended, multi, asked_ids, ask, scope):
+    """The open plain card of `agent` that a raise with these words would only repeat, or None (plan A-604, section 2,
+    "keep one current version per decision"). `old`: the card that the raise replaces, which is then the only one that
+    it can repeat. A repeat is the same asker, the same questions (none, or the very same ones: two questions are never
+    joined on one card), the same ask as the new card would get (the one named, else the replaced card's, else its
+    questions' tasks': none is an ask of its own, never any), and the same title, why, what to do, details, options,
+    recommended and multi, character for character but for the spaces around them: "Use ACME" is another decision
+    than "Use Acme". A card of the hub's own kinds, with a grant, steps, pictures, a proposal or a conversation is
+    never a twin. scope: the reason, needs_access in its own letter case, needs_level and the trimmed also as JSON, the
+    same as the card's fold_scope: a second card of one job (also) folds only into one with the same also, and a card
+    with none, or with a scope of an earlier form (raised before the hub kept it whole), is never a twin, as its scope
+    is not known."""
+    def same(x, y):
+        return str(x or "").strip() == str(y or "").strip()
+    if not ask and old:         # as the insert of raise_needs_you inherits it
+        ask = old["ask"]
+    for qid in asked_ids:
+        if not ask:
+            asking_task = q1("SELECT t.ask FROM questions qq JOIN tasks t ON t.id=qq.task WHERE qq.id=?", (qid,))
+            ask = asking_task["ask"] if asking_task else None
+    rows = [old] if old else q("SELECT * FROM needs WHERE by=? AND answer IS NULL ORDER BY id", (agent,))
+    for row in rows:
+        keys = row.keys()
+        if any(k in keys and row[k] for k in ("door_call", "door_host", "door_auto", "github_app", "add_device",
+                                                "github_key", "key_swap_server", "give_agent", "sign_in_agent",
+                                                "pictures", "step_list", "proposal", "conversation", "team_plan",
+                                                "takeover_task", "run_command", "person", "replaced_by")) or \
+                ("kind" in keys and row["kind"]):
+            continue
+        if need_question_ids(row) != list(asked_ids) or (row["ask"] or None) != (ask or None):
+            continue
+        if "fold_scope" not in keys or row["fold_scope"] is None or row["fold_scope"] != scope:
+            continue
+        if not all(same(x, y) for x, y in ((row["title"], title), (row["why"], why), (row["todo"], todo),
+                                           (row["recommended"], recommended), (row["details"], details))):
+            continue
+        if bool(row["multi"]) != bool(multi):
+            continue
+        mine = [str(o).strip() for o in json.loads(row["options"])] if row["options"] else []
+        if mine != ([str(o).strip() for o in json.loads(options)] if options else []):
+            continue
+        return row
+    return None
+
+
 def door_call_caller(call):
     """The agent that sent the call of this hash to the door, by the newest line of the door's record, or None."""
     row = q1("SELECT caller FROM door_record WHERE call=? ORDER BY n DESC LIMIT 1", (call,))
@@ -1714,7 +1814,7 @@ def door_card_open(call, host, asking, old):
                         f"parts of a script as several cards.{question}")
 
 
-def need_question(agent, ref, ignore=None, reason=None):
+def need_question(agent, ref, ignore=None, reason=None, taken=True):
     """The question that a Needs-you item takes to the owner (raise_needs_you question_id), checked, or None without
     one. The manager's last step for a question that came up its line (the owner, 28 October 2026: "Agent -> Lead ->
     Manager -> Me"): only one that it holds, or holds for a lead that cannot act on it, that has no answer, and that no
@@ -1724,7 +1824,8 @@ def need_question(agent, ref, ignore=None, reason=None):
     ended first (need_kept_words), also when the task ended before the raise. 24 November 2026: a lead asked the manager with a default that only waited for
     the owner's decision ("Leave the older listings as they are, and send nothing, until" the owner decides); the hub
     refused its card, and the manager sent the decision with its options to the owner chat, with no card and no
-    buttons."""
+    buttons. taken=False leaves out the last check, of an open item that takes the question already: raise_needs_you
+    checks the rest before its fold (need_twin), and that one after it."""
     if ref in (None, ""):
         return None
     qid = parse_id(ref, "question")
@@ -1750,6 +1851,8 @@ def need_question(agent, ref, ignore=None, reason=None):
     # within 9 minutes): the card then takes the late-answer path to its raiser (need_kept_words)
     if not t or (t["state"] in TERMINAL and qu["assumed"] is None):
         raise ToolError(f"{tref(qu['task'])} has ended, so nothing waits for Q-{qid} any more.")
+    if not taken:
+        return qu
     other = q1(f"SELECT id FROM needs WHERE answer IS NULL AND id IS NOT ? AND (question=? OR EXISTS (SELECT 1 FROM "
                f"json_each({need_qs('needs')}) j WHERE j.value=?))", (ignore, qid, qid))
     if other:

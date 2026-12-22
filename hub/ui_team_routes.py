@@ -1432,7 +1432,8 @@ class UiTeamRoutes:
             for n, e in enumerate(entries):
                 if "error" not in e and (secret_hit(e["title"], e["env"] or "") or holds_value(e["title"], own)
                                          or holds_value(e["env"], own)):
-                    entries[n] = {"login": e["login"], "error": "a registered login cannot be sent as text", "status": 422}
+                    entries[n] = {"login": e["login"], "error": "You can't send saved sign-in details as text.",
+                                  "status": 422}
             return {"secrets": entries}
         return self.ui_command("secrets/import", read, save_secrets, limit=SECRETS_IMPORT_MAX * 2048, unlocked=True)
 

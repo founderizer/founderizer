@@ -307,7 +307,7 @@ class OwnerCommands(Dying, Base):
         allow()
         code, data = self.pause()                                          # the app's retry, same request_id
         self.assertEqual(code, 409, data)
-        self.assertIn("does not know what came of it", data["error"])
+        self.assertIn("couldn't confirm whether it worked", data["error"])
         self.assertEqual(hub.duty_row(self.r["id"])["state"], "paused")     # and it is not applied twice
 
     def test_a_command_that_failed_in_the_action_is_not_run_again_either(self):

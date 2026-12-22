@@ -43,7 +43,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def load_tests(loader, _tests, _pattern):
     """Only this file's checks: the harness comes from OwnerAPI, its own tests stay in its own file."""
     suite = unittest.TestSuite()
-    for cls in (Options, Choice, Board, Talk, Steps, Later, Proposal, DraftEmail):
+    for cls in (Options, Choice, Board, Talk, Steps, Later, Proposal, DraftEmail, DoneWords, Repeats):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -109,7 +109,7 @@ class Options(NeedsCase):
 
     def test_none_and_the_empty_list_both_mean_no_options(self):
         self.raise_item(options=None)
-        self.raise_item(options=[])
+        self.raise_item(options=[], title="Which other name?")      # the same words again would be a repeat
         self.assertIsNone(self.row(1)["options"])
         self.assertIsNone(self.row(2)["options"])
 
@@ -672,12 +672,14 @@ class Talk(NeedsCase):
         # /ui/messages): bug, request_via gives the hand "job" no mark, and its answer reads "[owner]", his own words
         for label, card in (("curl/8.7.1", 7), (release, 9)):
             program = {"Content-Type": "application/json", "X-Fleet-Client": label}
-            self.raise_item(title="Window again?", options=["Go to 80", "Stay at 70"])     # N-7, N-9
+            # each its own decision (its own why): the same words again fold into the open card (plan A-604)
+            self.raise_item(title="Window again?", why=f"Asked by {label}",
+                            options=["Go to 80", "Stay at 70"])                     # N-7, N-9
             code, refused = self.request(f"/ui/needs/{card}", self.command(answer="Go ahead, Leo decides."),
                                          headers=program)
             self.assertEqual((code, refused.get("code"), self.row(card)["answer"]),
                              (409, "card_words_from_tool", None), label)
-            self.raise_item(title="Disk?")                          # N-8, N-10
+            self.raise_item(title="Disk?", why=f"Asked by {label}")               # N-8, N-10
             self.assertEqual(self.request(f"/ui/needs/{card + 1}", self.command(answer="Add one."),
                                           headers=program)[0], 200, label)
             said = hub.t_read_messages("manager", {})
@@ -1697,6 +1699,16 @@ class DraftEmail(Proposal):
         self.raise_item(**dict({"question_id": f"Q-{qid}", "options": self.SEND, "recommended": "Send it"}, **more))
         return draft, qid, hub.q1("SELECT MAX(id) m FROM needs")["m"]
 
+    def test_a_draft_email_about_a_pull_request_keeps_send_it(self):
+        """Felix's answer of 21 December 2026: on a card about a pull request a draft email keeps the hub's own Send
+        it; with no draft it is no word of such a card."""
+        _draft, _qid, nid = self.card(title="Tell Ana that her pull request is in review")
+        self.assertEqual(json.loads(hub.q1("SELECT options FROM needs WHERE id=?", (nid,))["options"]), self.SEND)
+        with self.assertRaises(hub.ToolError) as e:
+            self.raise_item(title="Tell Ana that her pull request is in review", options=self.SEND,
+                            also="Without a draft")
+        self.assertIn("Later, Not now, No", str(e.exception))
+
     def press(self, nid, rid=None, headers=None, **fields):
         """The owner's press of "Send it" in an app (or another answer, by `fields`): (status, answer)."""
         return self.request(f"/ui/needs/{nid}", dict({"request_id": rid or str(uuid.uuid4()), "db": hub.kv_get("db_id")},
@@ -1889,7 +1901,7 @@ class DraftEmail(Proposal):
         no("its question waits no more")
         hub.q("UPDATE tasks SET state='working' WHERE id=?", (self.task,))
         self.register("sk-secret-token-99999")
-        no("login", status=422, proposal_text="The key is sk-secret-token-99999")
+        no("saved sign-in details", status=422, proposal_text="The key is sk-secret-token-99999")
         with mock.patch.object(hub, "NEED_PROPOSAL_SENDS", False):
             no("does not send a draft email from a card now")
         form = self.row(nid)["proposal"]        # a card of before 4 December 2026: the email's fields, and no draft
@@ -2219,3 +2231,389 @@ class DraftEmail(Proposal):
                     self.refused(lambda: self.ask(draft), "does not send a draft email from a card now")
                     self.refused(lambda: self.raise_item(question_id=f"Q-{qid}", options=self.SEND),
                                  f"Q-{qid} carries a draft email from scout")
+
+
+class DoneWords(NeedsCase):
+    """Plan A-604, sections 1 and 2: an option is what the press decides, never a report that something happened. N-602
+    recommended "Approved on GitHub", and a press of a card does nothing on GitHub, in a mailbox or on a server."""
+
+    def test_an_option_that_says_it_was_done_is_refused(self):
+        for options in (["Approved on GitHub", "Not yet"], ["Yes", "Already merged"], ["Sent", "Hold it"],
+                        ["I approved it", "No"], ["Done, merged", "No"], ["It's deployed", "Roll back"],
+                        ["Reviewed on GitHub", "Not now"], ["I just approved it", "No"], ["The PR was merged", "No"],
+                        ["PR #326 has been merged", "No"], ["Email sent", "Hold it"], ["We've now released it", "No"],
+                        ["Already approved", "No"], ["The change is already deployed", "Roll back"]):
+            with self.subTest(options=options):
+                with self.assertRaises(hub.ToolError) as e:
+                    # an approval claims GitHub's record on a card about it; a person's own "Approved" passes
+                    # elsewhere (T-13860)
+                    self.raise_item(options=options, **({"title": "Which way for the pull request?"}
+                                                        if "approved" in options[0] else {}))
+                self.assertIn("already done", str(e.exception))
+        self.assertEqual(self.count("needs"), 0)
+
+    def test_a_recommended_answer_that_says_it_was_done_is_refused(self):
+        with self.assertRaises(hub.ToolError) as e:
+            self.raise_item(recommended="Approved on GitHub")
+        self.assertIn("already done", str(e.exception))
+        self.assertEqual(self.count("needs"), 0)
+
+    def test_a_bare_done_is_refused_on_a_card_about_a_review_and_passes_on_a_persons_step(self):
+        """Felix's read of 21 December 2026: a standalone "Done" claims the review that GitHub records. On a step that
+        only the owner does at his Mac (the person's card that the hub's own words name) it stays his own report."""
+        for n, (title, todo) in enumerate((("Review the pull request", "Open it and press one"),
+                                           ("Which name?", "Approve the merge of #326 on GitHub")), 1):
+            with self.subTest(title=title):
+                with self.assertRaises(hub.ToolError) as e:
+                    self.raise_item(title=title, what_to_do=todo, options=["Done", "Not now"])
+                self.assertIn("already done", str(e.exception))
+        self.assertEqual(self.count("needs"), 0)
+        # a person's step at the Mac, and the sign-in that the owner approves on the phone, which names no GitHub
+        self.raise_item(title="Allow Terminal on your Mac", what_to_do="On your Mac, open System Settings, Privacy, "
+                        "Full Disk Access, and switch on Terminal.", options=["Done", "Not now"])
+        self.raise_item(title="Approve the sign-in to Google on your phone", options=["Done", "Not now"])
+        self.raise_item(title="Open the pull request", what_to_do="Press one", options=["Later", "Not now"])
+        self.raise_item(title="Which order?", options=["Wait until it is merged", "Merge when approved"])
+        self.assertEqual(self.count("needs"), 4)
+
+    def test_a_card_for_a_tasks_question_is_refused_the_same_way(self):
+        """The card for a task's question (question_id) gets the same check, before the question is taken: N-602's
+        "Approved on GitHub" came back on such a card on 21 December 2026, and the question stays open."""
+        task = hub.ins("INSERT INTO tasks(title, owner, requester, state, created) VALUES(?,?,?,?,?)",
+                       ("Fix the card", "dev", "manager", "input-required", hub.now()))
+        qid = hub.ins("INSERT INTO questions(task, asker, requester, text, asked) VALUES(?,?,?,?,?)",
+                      (task, "dev", "manager", "Can PR #334 merge?", hub.now()))
+        for extra in ({"options": ["Approved on GitHub", "Not yet"]}, {"recommended": "Approved on GitHub"},
+                      {"title": "Review PR #334", "options": ["Done", "Not now"]}):
+            with self.subTest(extra=extra):
+                with self.assertRaises(hub.ToolError) as e:
+                    self.raise_item(question_id=f"Q-{qid}", **extra)
+                self.assertIn("already done", str(e.exception))
+        self.assertEqual(self.count("needs"), 0)
+        self.assertIsNone(hub.q1("SELECT answer FROM questions WHERE id=?", (qid,))["answer"])
+
+    def test_a_done_word_in_another_form_is_refused(self):
+        """Hugo's read of 21 December 2026: the same report in another tense, case or punctuation, a plural, or a noun
+        ("Review done") says that it happened just as much."""
+        # an approval is a claim where GitHub keeps its record (T-13860: a person's own "Approved" passes elsewhere)
+        approvals = ("approved.", "✅ Approved", '"Approved"', "Approved ✅", "I’ve approved it", "Approval given")
+        for n, option in enumerate(("APPROVED ON GITHUB", "Merged!!", "Done — merged", "Done – merged", "(Merged)",
+                                    "It got merged", "PRs merged", "Emails sent", "Already-merged", "Review done",
+                                    "The merge is complete", "Has been released", *approvals), 1):
+            title = f"Which step {n} of the pull request?" if option in approvals else f"Which step {n}?"
+            with self.subTest(option=option):
+                with self.assertRaises(hub.ToolError) as e:
+                    self.raise_item(title=title, options=[option, "Not now"])
+                self.assertIn("already done", str(e.exception))
+                with self.assertRaises(hub.ToolError) as e:
+                    self.raise_item(title=title, recommended=option)     # the free words
+                self.assertIn("already done", str(e.exception))
+        with self.assertRaises(hub.ToolError) as e:                 # a bare Done, wrapped, on a pull request's card
+            self.raise_item(title="Review the pull request", options=["(Done)", "Not now"])
+        self.assertIn("already done", str(e.exception))
+        self.assertEqual(self.count("needs"), 0)
+
+    def test_any_claim_of_a_done_step_is_refused_on_a_github_card(self):
+        """Both blind reads of #326 (T-13857 B1, T-13858): on a card about a pull request, a done or approved claim in
+        any form or place is refused as an option and as the free words; words that claim nothing pass."""
+        for n, option in enumerate(("Done and merged", "Ok, done", "Yes — done", "Done on GitHub", "It's done",
+                                    "I've done the review", "I did the review", "I already did that on GitHub",
+                                    "Looks good, approved", "We're good, merged", "Finished it", "LGTM, signed off",
+                                    "Review complete"), 1):
+            with self.subTest(option=option):
+                with self.assertRaises(hub.ToolError) as e:
+                    self.raise_item(title=f"Approve PR #{n} on GitHub", options=[option, "Not now"])
+                self.assertIn("already done", str(e.exception))
+                with self.assertRaises(hub.ToolError) as e:
+                    self.raise_item(title=f"Approve PR #{n} on GitHub", recommended=option)
+                self.assertIn("already done", str(e.exception))
+        self.assertEqual(self.count("needs"), 0)
+        # Felix, 21 December 2026, after the third reads: on a pull request's card the agent's words are refused
+        # whatever they say, and only Later, Not now and No are offered
+        for n, options in enumerate((["Approve", "Request changes"], ["Merge it", "Not now"],
+                                     ["Merge it once the checks are done", "Not merged yet"],
+                                     ["Approve and merge", "I haven't reviewed it"], ["Looks good", "Wait"]), 1):
+            with self.subTest(options=options):
+                with self.assertRaises(hub.ToolError) as e:
+                    self.raise_item(title=f"Review pull request {n} on GitHub", options=options)
+                self.assertIn("Later, Not now, No", str(e.exception))
+        self.assertEqual(self.count("needs"), 0)
+
+    def test_a_github_ask_only_in_the_linked_question_is_read_on_both_routes(self):
+        """Hugo's read of #326 (T-13858, B2): the hub quotes the task's question after the checks, so a GitHub review
+        that only the question names made "Done" pass, on the manager's raise and on the answer session's route
+        (answer_owner_card). Both are refused; the same card for a person's own step passes."""
+        task = hub.ins("INSERT INTO tasks(title, owner, requester, state, created) VALUES(?,?,?,?,?)",
+                       ("Fix the card", "dev", "manager", "input-required", hub.now()))
+        ask = lambda text: hub.ins("INSERT INTO questions(task, asker, requester, text, asked) VALUES(?,?,?,?,?)",
+                                   (task, "dev", "manager", text, hub.now()))
+        card = {"title": "Review the change", "why": "Dev asks", "what_to_do": "Press one", "reason": "person"}
+        for extra in ({"options": ["Done", "Not now"]}, {"recommended": "Done"}):
+            with self.subTest(route="raise", extra=extra):
+                qid = ask("Can you approve this pull request on GitHub?")
+                with self.assertRaises(hub.ToolError) as e:
+                    self.raise_item(question_id=f"Q-{qid}", **dict(card, **extra))
+                self.assertIn("already done", str(e.exception))
+        qid = ask("Can you approve this pull request on GitHub?")
+        with self.assertRaises(hub.ToolError) as e:
+            hub.answer_owner_card("manager", dict(card, options=["Done", "Not now"]), qid)
+        self.assertIn("already done", str(e.exception))
+        self.assertEqual(self.count("needs"), 0)
+        self.raise_item(question_id=f"Q-{ask('Can you approve the sign-in on your phone?')}",
+                        **dict(card, options=["Done", "Not now"]))
+        self.assertEqual(self.count("needs"), 1)
+
+    def test_a_number_or_a_merge_alone_is_no_github_card(self):
+        """Both reads' minor points (T-13857 M1, M2; T-13858): an invoice number, a support ticket, merger papers, a
+        merge window or a PR team name no GitHub, so a person's plain "Done" passes there, and so does their own
+        "Approved" on their phone sign-in card."""
+        for n, (title, details, option) in enumerate((
+                ("Pay invoice #4411 by Friday", None, "Done"), ("Step #2 of the move", None, "Done"),
+                ("Sign the merger papers", None, "Done"), ("Merge window for the shop", None, "Done"),
+                ("PR team: approve the press release", None, "Done"), ("Set the PR budget", None, "Done"),
+                ("Approve the PR budget for the launch", None, "Approved"),
+                ("Approve the sign-in on your phone", "For support ticket #418", "Done"),
+                ("Approve the sign-in on your phone", None, "Approved"),
+                ("Approve the sign-in to the bank on your phone", None, "I approved it")), 1):
+            with self.subTest(title=title, option=option):
+                self.raise_item(title=title, details=details, options=[option, "Not now"])
+                self.assertEqual(self.count("needs"), n)
+
+    def test_a_pull_request_card_offers_only_the_neutral_words(self):
+        """The third blind reads of #326 (Hugo 1, Vera B1 and M1): every list of claim words missed another wording,
+        so on a plain card about a pull request every option and recommendation of the agent's is refused but Later,
+        Not now and No, which the owner's apps show already. A card with no options and no recommendation passes."""
+        title = "Review PR #310 on GitHub"
+        for option in ("After checking I approved it", "After lunch I merged it", "Confirmed on GitHub", "Confirmed",
+                       "Yes, it's in the merge queue", "Okayed", "Handled on GitHub", "Green-lit", "Ticked on GitHub",
+                       "No doubt approved", "No problem approved", "Once again approved", "Before lunch I approved it",
+                       "Approve", "Merge it", "Review on GitHub", "Yes", "later", "Not now."):
+            with self.subTest(option=option):
+                with self.assertRaises(hub.ToolError) as e:
+                    self.raise_item(title=title, options=[option, "Not now"])
+                self.assertIn("already done", str(e.exception))
+                with self.assertRaises(hub.ToolError) as e:
+                    self.raise_item(title=title, recommended=option)
+                self.assertIn("Later, Not now, No", str(e.exception))
+        self.assertEqual(self.count("needs"), 0)
+        self.raise_item(title=title, options=["Later", "Not now"], recommended="Later")
+        self.raise_item(title=title, why="Its review on GitHub waits for you.", options=["Not now", "No", "Later"])
+        self.raise_item(title=title, details="https://github.com/acme/web/pull/310", recommended="Not now")
+        self.raise_item(title=title, what_to_do="Open the link and review it on GitHub.")
+        self.assertEqual(self.count("needs"), 4)
+
+    def test_a_card_that_only_names_github_keeps_its_options_and_the_done_check(self):
+        """Felix's answer of 21 December 2026: a card that names GitHub but no pull request, review or merge keeps
+        its options, Yes included, and the check of done words stays on it, now with the windows that the third reads
+        found too wide ("After checking I approved it", "No doubt approved", "Once again approved")."""
+        title = "Connect the GitHub MCP server?"
+        self.raise_item(title=title, options=["Yes", "No"], recommended="Yes")
+        self.raise_item(title=title, why="Its token stops tonight.", options=["Connect it", "Not now"])
+        self.raise_item(title=title, why="Only you can.", options=["Connect it once the token is renewed", "No"])
+        self.assertEqual(self.count("needs"), 3)
+        for option in ("After checking I approved it", "After lunch I merged it", "Before lunch I approved it",
+                       "No doubt approved", "No problem approved", "Once again approved", "Done on GitHub"):
+            with self.subTest(option=option):
+                with self.assertRaises(hub.ToolError) as e:
+                    self.raise_item(title=title, options=[option, "Not now"])
+                self.assertIn("already done", str(e.exception))
+        self.assertEqual(self.count("needs"), 3)
+
+    def test_a_pull_request_in_other_words_is_read(self):
+        """Hugo 2 and Vera M2: "pull-request" and "code-review" with a hyphen, the merge queue, and a #number next to
+        a review or a merge are a pull request's card, on the raise and in a linked question on both routes; a PR
+        budget of public relations, a number alone, a merge alone and GitHub alone are not."""
+        for n, title in enumerate(("Review the pull-request", "Finish the code-review", "Add change 310 to the "
+                                   "merge queue?", "Review and merge #310?", "#310: merge it?", "The merge-queue is "
+                                   "stuck", "Is the PR green?", "The PR's checks failed"), 1):
+            with self.subTest(title=title):
+                with self.assertRaises(hub.ToolError):
+                    self.raise_item(title=title, options=["Done", "Not now"])
+        self.assertEqual(self.count("needs"), 0)
+        task = hub.ins("INSERT INTO tasks(title, owner, requester, state, created) VALUES(?,?,?,?,?)",
+                       ("Fix the card", "dev", "manager", "input-required", hub.now()))
+        ask = lambda text: hub.ins("INSERT INTO questions(task, asker, requester, text, asked) VALUES(?,?,?,?,?)",
+                                   (task, "dev", "manager", text, hub.now()))
+        card = {"title": "Look at the change", "why": "Dev asks", "what_to_do": "Press one", "reason": "person",
+                "options": ["Approve", "Not now"]}
+        with self.assertRaises(hub.ToolError):
+            self.raise_item(question_id=f"Q-{ask('Can you review the pull-request?')}", **card)
+        with self.assertRaises(hub.ToolError):
+            hub.answer_owner_card("manager", card, ask("Can you add #310 to the merge queue?"))
+        self.assertEqual(self.count("needs"), 0)
+        for n, title in enumerate(("Set the PR budget", "Pay invoice #4411", "Merge window for the shop",
+                                   "Connect GitHub to the shop"), 1):
+            with self.subTest(title=title):
+                self.raise_item(title=title, options=["Yes", "Not now"])
+                self.assertEqual(self.count("needs"), n)
+
+    def test_an_option_that_decides_an_action_passes(self):
+        for n, options in enumerate((["Approve", "Not now"], ["Send it", "Hold it"], ["Merge it", "Wait"],
+                                     ["Release on Monday", "Keep it"], ["Yes, deploy", "No"]), 1):
+            with self.subTest(options=options):
+                self.raise_item(title=f"Which choice {n}?", options=options)
+        self.assertEqual(self.count("needs"), 5)
+
+
+class Repeats(NeedsCase):
+    """Plan A-604, section 2: "keep one current version per decision". A card raised again with no new decision (the
+    same asker, job, questions, words and choices) folds into the open one, which keeps its time, Later and talk."""
+
+    def test_a_second_card_of_one_job_folds_only_with_the_same_also(self):
+        """Hugo 5 of the third reads: the manager's also is kept in the card's scope. The exact retry of a second card
+        of one job (the same also) folds into it and keeps its Later; the same words without that also, or with
+        another, are no repeat of it."""
+        with mock.patch.object(hub, "need_ask", lambda agent, ref: f"req-{ref}" if ref else None):
+            self.raise_item(title="Which colour?", options=["Blue", "Green"], ask="T-1")                 # N-1
+            second = dict(title="Which font?", options=["Serif", "Sans"], ask="T-1")
+            self.raise_item(also="Separate billing choice", **second)                                   # N-2
+            until = hub.now() + 3600
+            hub.q("UPDATE needs SET later_until=? WHERE id=2", (until,))
+            self.assertIn("N-2", self.raise_item(also=" Separate billing choice ", **second))
+            self.assertEqual(self.count("needs"), 2)
+            self.assertAlmostEqual(self.row(2)["later_until"], until, places=2)
+            with self.assertRaises(hub.ToolError) as e:         # no also: the job's open cards, and no fold
+                self.raise_item(**second)
+            self.assertNotIn("Not raised again", str(e.exception))
+            self.raise_item(also="Another choice of the fonts", **second)                               # N-3
+            self.assertEqual(self.count("needs"), 3)
+            hub.q("UPDATE needs SET fold_scope=? WHERE id=3", (json.dumps(
+                {"access": None, "level": None, "reason": "person"}, sort_keys=True),))   # a scope of an older form
+            self.raise_item(also="Another choice of the fonts", **second)
+            self.assertEqual(self.count("needs"), 4)
+
+    def test_a_marked_question_is_refused_before_a_fold(self):
+        """Hugo 4 of the third reads: the card of a marked question (B5's way up) comes only from its answer session.
+        The same words and question again from another session get that refusal, and not the open card's number."""
+        task = hub.ins("INSERT INTO tasks(title, owner, requester, state, created) VALUES(?,?,?,?,?)",
+                       ("Fix the card", "dev", "manager", "input-required", hub.now()))
+        qid = hub.ins("INSERT INTO questions(task, asker, requester, text, asked, answer_task) VALUES(?,?,?,?,?,0)",
+                      (task, "dev", "manager", "Which name?", hub.now()))
+        card = dict(question_id=f"Q-{qid}", options=["Yes", "No"])
+        hub.CALL.answer_raise = qid
+        try:
+            self.raise_item(**card)
+        finally:
+            hub.CALL.answer_raise = None
+        self.assertEqual(self.count("needs"), 1)
+        with self.assertRaises(hub.ToolError) as e:
+            self.raise_item(**card)
+        self.assertEqual(str(e.exception), hub.ANSWER_OTHER.format(qid=qid, task="the hub"))
+        self.assertEqual(self.count("needs"), 1)
+
+    def test_the_same_card_again_is_no_second_card(self):
+        self.raise_item(options=["Yes", "No"], recommended="Yes")
+        said = self.raise_item(options=[" Yes", "No "], recommended="Yes ")
+        self.assertIn("N-1", said)
+        self.assertEqual(self.count("needs"), 1)
+        self.assertIsNone(self.row(1)["answer"])
+
+    def test_a_replace_with_the_same_words_keeps_the_open_card_and_its_later(self):
+        self.raise_item(options=["Yes", "No"])
+        until = hub.now() + 3600
+        hub.q("UPDATE needs SET later_until=? WHERE id=1", (until,))
+        said = self.raise_item(options=["Yes", "No"], replaces="N-1")
+        self.assertIn("N-1", said)
+        self.assertEqual(self.count("needs"), 1)
+        row = self.row(1)
+        self.assertIsNone(row["answer"])
+        self.assertIsNone(row["replaced_by"])
+        self.assertAlmostEqual(row["later_until"], until, places=2)
+
+    def test_a_replace_that_only_changes_case_is_a_new_decision(self):
+        """Hugo's read of 21 December 2026: "Use Acme" and "Use ACME" are two decisions, so a replace that changes
+        only the case of an option, the title or the recommendation is a real replace."""
+        self.raise_item(options=["Use Acme", "Use Zeta"], recommended="Use Acme")
+        self.raise_item(options=["Use ACME", "Use Zeta"], recommended="Use ACME", replaces="N-1")
+        self.assertEqual((self.count("needs"), self.row(1)["replaced_by"]), (2, 2))
+        self.raise_item(title="WHICH NAME?", options=["Use ACME", "Use Zeta"], recommended="Use ACME", replaces="N-2")
+        self.assertEqual((self.count("needs"), self.row(2)["replaced_by"]), (3, 3))
+
+    def test_a_raise_that_only_changes_case_is_a_second_card(self):
+        """The same with no replace: lowercasing hides no new decision, on an option, the title, the why or the
+        recommendation in free words, and words that differ only by the spaces around them still fold. A recommended
+        option in another case is that option in its own words (need_recommended), so it is the same decision."""
+        self.raise_item(options=["Use Acme", "Use Zeta"], recommended="Use Acme")
+        for n, extra in enumerate(({"options": ["Use ACME", "Use Zeta"]}, {"title": "WHICH NAME?"},
+                                   {"why": "THE OWNER NAMES IT"}), 2):
+            with self.subTest(extra=extra):
+                said = self.raise_item(**{"options": ["Use Acme", "Use Zeta"], "recommended": "Use Acme", **extra})
+                self.assertIn(f"N-{n}", said)
+                self.assertEqual(self.count("needs"), n)
+        self.assertIn("N-1", self.raise_item(options=[" Use Acme", "Use Zeta "], recommended=" Use Acme"))
+        self.assertIn("N-1", self.raise_item(options=["Use Acme", "Use Zeta"], recommended="use acme"))
+        self.assertEqual(self.count("needs"), 4)
+        self.raise_item(title="What do we call it?", recommended="Use Acme")      # free words: the case is the words
+        self.assertIn("N-6", self.raise_item(title="What do we call it?", recommended="use acme"))
+        self.assertIn("N-5", self.raise_item(title="What do we call it?", recommended=" Use Acme "))
+        self.assertEqual(self.count("needs"), 6)
+
+    def test_a_destination_or_a_reference_that_differs_only_in_case_is_a_second_card_both_ways(self):
+        """The steer of 21 December 2026: "Use example.org/Project-A" and "Use example.org/project-a" can be two
+        destinations, and a customer's reference two customers. Each way round, the second raise is its own card, and
+        the exact retry of either one folds into it and keeps its Later."""
+        for n, (first, second) in enumerate((("Use example.org/Project-A", "Use example.org/project-a"),
+                                             ("Use example.org/project-a", "Use example.org/Project-A"),
+                                             ("Answer customer AB-12x", "Answer customer ab-12X"),
+                                             ("Answer customer ab-12X", "Answer customer AB-12x"))):
+            with self.subTest(first=first, second=second):
+                hub.q("DELETE FROM needs")
+                said = [self.raise_item(title=f"Which way {n}?", options=[x, "Not now"], recommended=x)
+                        for x in (first, second)]
+                self.assertEqual(self.count("needs"), 2, said)
+                ids = [r["id"] for r in hub.q("SELECT id FROM needs ORDER BY id")]
+                until = hub.now() + 3600
+                hub.q("UPDATE needs SET later_until=? WHERE id=?", (until, ids[0]))
+                for nid, x in zip(ids, (first, second)):
+                    self.assertIn(f"N-{nid}", self.raise_item(title=f"Which way {n}?", options=[x, "Not now"],
+                                                              recommended=x))
+                self.assertEqual(self.count("needs"), 2)
+                self.assertAlmostEqual(self.row(ids[0])["later_until"], until, places=2)
+
+    def test_the_ask_is_compared_as_the_card_would_get_it_both_ways(self):
+        """Hugo's read: a raise with no ask is no wildcard. A card of the owner's work (an ask) and the same words of
+        work that no owner's message asked for are two cards, either way round; the same ask again folds, and so does a
+        replace with no ask, which inherits the replaced card's ask."""
+        with mock.patch.object(hub, "need_ask", lambda agent, ref: f"req-{ref}" if ref else None):
+            self.raise_item(options=["Yes", "No"])                                  # N-1: no ask
+            self.raise_item(options=["Yes", "No"], ask="T-1")                       # an ask: another card, N-2
+            self.raise_item(title="Which day?", options=["Monday", "Friday"], ask="T-2")    # N-3
+            self.raise_item(title="Which day?", options=["Monday", "Friday"])       # no ask is no wildcard: N-4
+            self.assertEqual([self.row(n)["ask"] for n in (1, 2, 3, 4)], [None, "req-T-1", "req-T-2", None])
+            self.assertIn("N-2", self.raise_item(options=["Yes", "No"], ask="T-1"))       # the same ask: a repeat
+            self.assertIn("N-2", self.raise_item(options=["Yes", "No"], replaces="N-2"))  # it inherits N-2's ask
+            self.assertIn("N-4", self.raise_item(title="Which day?", options=["Monday", "Friday"]))
+            self.assertEqual(self.count("needs"), 4)
+            self.assertEqual([self.row(n)["answer"] for n in (1, 2, 3, 4)], [None] * 4)
+
+    def test_a_new_decision_is_a_new_card(self):
+        self.raise_item(options=["Yes", "No"])
+        for n, extra in enumerate(({"options": ["Yes", "No", "Later"]}, {"options": ["Yes", "No"], "why": "Other"},
+                                   {"options": ["Yes", "No"], "details": "One more fact"},
+                                   {"options": ["Yes", "No"], "recommended": "No"}), 2):
+            with self.subTest(extra=extra):
+                self.raise_item(**extra)
+                self.assertEqual(self.count("needs"), n)
+
+
+    def test_a_repeat_or_a_notice_adds_no_count_and_no_push_and_a_new_decision_does(self):
+        """The owner's ask of 21 December 2026, by Felix: a folded or replaced repeat and a status notice add nothing
+        to the phone's count (owner_count) and send no push; a real decision still counts and pushes."""
+        t0 = hub.now()
+        with mock.patch.dict(hub.TEAM, {"owner_devices": {"phone-1": {"label": "Phone", "address": "100.64.0.9"}}}):
+            hub.q("INSERT INTO owner_device_push(device, token, environment, seal, updated) "
+                  "VALUES('phone-1', ?, 'production', ?, ?)", ("a" * 64, base64.b64encode(SEAL_KEY).decode(), t0))
+
+            def pings():
+                return hub.q1("SELECT COUNT(*) n FROM pings WHERE kind IN ('needs','talk')")["n"]
+            self.raise_item(options=["Merge it", "Not now"], recommended="Merge it")
+            self.assertEqual((hub.owner_count(), pings()), (1, 1))
+            self.raise_item(options=["Merge it", "Not now"], recommended="Merge it")
+            self.raise_item(options=["Merge it", "Not now"], recommended="Merge it", replaces="N-1")
+            with self.assertRaises(hub.ToolError):      # a status, which is no decision
+                self.raise_item(title="Build finished", why="FYI: the Mac build is done.")
+            with self.assertRaises(hub.ToolError):      # N-602 and N-606's shape: a press that claims GitHub's review
+                self.raise_item(options=["Approved on GitHub", "Not yet"], recommended="Approved on GitHub")
+            self.assertEqual((hub.owner_count(), pings()), (1, 1))
+            self.raise_item(title="Which day?", options=["Monday", "Friday"])     # a real decision of its own
+            self.assertEqual((hub.owner_count(), pings()), (2, 2))

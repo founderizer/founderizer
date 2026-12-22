@@ -1095,7 +1095,7 @@ class Resources(OwnerAPI):
         def repos(**fields):
             return self.request("/ui/team/repos", dict({"request_id": str(uuid.uuid4()), "db": "test-generation",
                                                         "base_sha256": self.pool()["sha256"]}, **fields))
-        words = "The door refuses acme/web in every fleet, so no grant of it works: leave it out."
+        words = "Founderizer blocks access to acme/web for all teams. Leave it out of the list."
         plain = {"title": "Let Dev read acme/web", "why": "Its work reads acme/web.", "reason": "access",
                  "needs_access": "repo:acme/web", "what_to_do": "Give Dev read access to acme/web."}
         # before acme/web is one of them: a Give card for it, lead holds it beside shopper, and the pool may give it

@@ -1663,7 +1663,7 @@ class VaultAccess(OwnerAPI):
                 ("manager", "none", {}, 400, "the fleet manager's vault is set at installation"),
                 ("beta", "file", {}, 400, "vault must be broker or none"),
                 ("beta", "broker", {"model": None}, 400, "vault is set in a command of its own"),
-                ("nobody", "none", {}, 404, "no such agent")):
+                ("nobody", "none", {}, 404, "Couldn't find this agent.")):
             status, answer = self.vault(agent, value, **extra)
             self.assertEqual((status, answer.get("error")), (code, error), agent)
         self.assertEqual(self.committed(), GRANT_TEAM)

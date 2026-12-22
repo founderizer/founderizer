@@ -424,7 +424,7 @@ class Rename(Servers):
             code, answer = self.rename(*args, **kwargs)
             self.assertEqual(code, status, answer)
             self.assertIn(words, answer["error"])
-        refused(404, "no such agent", "nobody")
+        refused(404, "Couldn't find this agent.", "nobody")
         refused(409, "The manager keeps its name.", "manager", "boss")
         refused(409, "Scout has this name already.", name="scout")
         refused(409, "An agent named Studio exists.", name="studio")
@@ -442,11 +442,11 @@ class Rename(Servers):
         refused(409, "Scout has open tasks.")
         hub.q("UPDATE tasks SET state='completed' WHERE id=?", (task,))
         hub.q("UPDATE server_status SET reported=reported-601 WHERE server='box'")
-        refused(409, "box sent no reading in the last 10 minutes")
+        refused(409, "box hasn't checked in for 10 minutes")
         self.reading("box", source=OTHER, os_name="Ubuntu 24.04.1 LTS")
         login = hub.ins("INSERT INTO signin_jobs(agent,runtime,state,created,updated) VALUES('scout','codex','starting',?,?)",
                         (hub.now(), hub.now()))
-        refused(409, "Scout has an open sign-in.")
+        refused(409, "Sign-in is already in progress for Scout.")
         hub.q("UPDATE signin_jobs SET state='canceled' WHERE id=?", (login,))
         work = self.kit / "work"
         git("clone", "-q", str(self.root / "origin.git"), str(work))

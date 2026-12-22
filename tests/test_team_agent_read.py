@@ -221,9 +221,9 @@ class TeamAgent(OwnerAPI):
             self.assertEqual(code, 409, (fields, stale, data))
             # before the check of the base, whose team_changed answer would carry a sha256
             self.assertEqual(data, {"code": "masked_settings_protected", "names": {"fields": "title"},
-                                    "error": "Registered login text is in this agent's saved title: the owner tools "
-                                             "do not show it and do not change it. The owner changes it in Founderizer "
-                                             "on the owner's computer."}, (fields, stale))
+                                    "error": "These saved settings for this agent contain sign-in details: title. "
+                                             "Only the owner can view or change those details in Founderizer on their "
+                                             "computer."}, (fields, stale))
             self.assertIsNone(hub.q1("SELECT 1 FROM ui_controls WHERE request_id=?", (rid,)))
         self.assertEqual(self.team_base(), base)
         self.assertEqual(json.loads((self.kit / "team.json").read_text())["agents"]["vps"]["title"], "Vps " + SECRET)

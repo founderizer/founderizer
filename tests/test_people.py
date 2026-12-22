@@ -629,9 +629,10 @@ class People(test_chat_apps.ChatApps):
                  "another person's handle": {"handles": [{"app": "whatsapp", "handle": ANA}]},
                  "the owner's own handle": {"handles": [{"app": "whatsapp", "handle": "34600111000@s.whatsapp.net"}]}}
         coded = {"another person's handle": {"code": "handle_taken", "names": {"app": "WhatsApp"},
-                                             "error": "another person already has that WhatsApp handle"},
+                                             "error": "Someone else already uses this WhatsApp username."},
                  "the owner's own handle": {"code": "handle_owner",
-                                            "error": "that handle is one of your own, so no person can have it"}}
+                                            "error": "This username belongs to you. You can't assign it to another "
+                                                     "person."}}
         for why, changes in cases.items():
             route, rows = both(**changes)
             self.assertEqual(rows, route, why)
@@ -639,7 +640,7 @@ class People(test_chat_apps.ChatApps):
             self.assertEqual(route[1] if why in coded else route[1].get("code"), coded.get(why), why)
         with patch.object(hub, "PEOPLE_MAX", 1):        # Ana is this fleet's one person
             self.assertEqual(both(), ((409, {"code": "people_most", "names": {"most": 1},
-                                             "error": "this fleet already has 1 people"}),) * 2)
+                                             "error": "Your team has reached the limit of 1 people."}),) * 2)
         self.assertEqual(counts(), before)
         # the let-in's call: the person, the owner's log line, and the three lists of person_scope_done
         with hub.transaction():

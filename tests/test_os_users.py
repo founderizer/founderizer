@@ -346,8 +346,9 @@ class Moves(Servers):
         status, answer = self.move("desk", "box")           # box has sent no room yet: not the words of a full server
         self.assertEqual((status, answer.get("code"), answer.get("names")),
                          (409, "browser_room_unknown", {"server": "box", "agent": "Desk"}), answer)
-        self.assertEqual(answer["error"], "box has not said how much memory it has for browsers: turn the Browser "
-                                          "box of Desk off first, or move it to another server")
+        self.assertEqual(answer["error"], "Founderizer couldn't check how much memory box has available for web "
+                                          "browsers. Turn off Web browser for Desk first, or move the agent to "
+                                          "another server.")
         # the manager's box stays on Linux and runs no browser task, so its move asks for no room: no place counts
         # a manager, and its move would be refused on a server of any size
         managed = json.loads(json.dumps(hub.TEAM))
@@ -357,8 +358,9 @@ class Moves(Servers):
         status, answer = self.move("desk", "box")
         self.assertEqual((status, answer.get("code"), answer.get("names")),
                          (409, "browser_no_place", {"server": "box", "agent": "Desk"}), answer)
-        self.assertEqual(answer["error"], "box has no room for the browser of Desk: turn its Browser box off first, "
-                                          "or move it to a server with more memory")
+        self.assertEqual(answer["error"], "box doesn't have enough memory for the web browser for Desk. Turn off "
+                                          "Web browser for this agent first, or move the agent to a server with "
+                                          "more memory.")
         self.assertEqual(hub.browser_move_refusal(hub.TEAM, "desk", "box").extra["code"], "browser_no_place")
         self.assertIsNone(hub.browser_move_refusal(managed, "desk", "box"))
         self.write_can("desk", ["web", "browser"])          # a closed agent hears its true reason first (D2), also

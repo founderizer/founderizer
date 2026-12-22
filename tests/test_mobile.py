@@ -333,7 +333,7 @@ class Devices(test_ui_api.OwnerAPI):
         status, made = self.code()
         status, body = self.enroll(made["code"], source=OTHER)          # an address that is not a device
         self.assertEqual(status, 403)
-        self.assertIn("owner_devices", body["error"])
+        self.assertIn("isn't registered as an owner's device", body["error"])
         self.assertIsNone(hub.q1("SELECT 1 FROM owner_devices"))
 
     def test_a_browser_origin_never_enrolls(self):

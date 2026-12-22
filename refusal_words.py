@@ -33,257 +33,266 @@ HOLE = re.compile(r"[a-z][a-z0-9_]*")           # the letters of a hole's name
 
 WORDS = {
     # the app's state is of an older generation of the hub's database than the hub's own (a restore, a new hub)
-    "hub_changed": "hub generation changed; refresh state",
-    "hub_changed_sending": "hub generation changed; refresh state before sending",
-    "duty_changed": "the responsibility changed; read it again before continuing",
-    "task_changed": "The task field changed. Read the task again.",
-    "item_changed": "The task item changed. Read the list again.",
+    "hub_changed": "Something changed in Founderizer. Refresh and try again.",
+    "hub_changed_sending": "Something changed in Founderizer. Refresh before sending.",
+    "duty_changed": "This responsibility has changed. Review it again before you continue.",
+    "task_changed": "A detail in this task has changed. Review the task again.",
+    "item_changed": "This task item has changed. Check the list again.",
     # another change to team.json came first
-    "team_changed": "team.json changed meanwhile; reload it",
-    "team_changed_lines": "team.json changed meanwhile; reload the reporting lines",
+    "team_changed": "Your team settings have changed. Refresh to see the latest settings.",
+    "team_changed_lines": "Your team settings have changed. Refresh to see who reports to whom.",
     # a command of the owner tools (an AI session's hand) that sets a value of an agent whose saved text holds a login
     # registered later: the tool read it masked (SPEC-V34 3.A1.3, hub.masked_settings_guard)
-    "masked_settings_protected": "Registered login text is in this agent's saved {fields}: the owner tools do not show "
-                                 "it and do not change it. The owner changes it in Founderizer on the owner's "
-                                 "computer.",
+    "masked_settings_protected": "These saved settings for this agent contain sign-in details: {fields}. Only the "
+                                 "owner can view or change those details in Founderizer on their computer.",
     # a name that the hub does not hold
-    "no_such_agent": "no such agent",
-    "no_such_chat_stop": "no such chat stop",
-    "chat_stop_tool_unavailable": "the hub cannot identify chat stops until its database is repaired",
-    "no_such_server": "no such server",
-    "no_such_task": "no such task",
+    "no_such_agent": "Couldn't find this agent.",
+    "no_such_chat_stop": "Founderizer couldn't find this chat restriction.",
+    "chat_stop_tool_unavailable": "Founderizer can't check which chats are blocked until the stored data is repaired.",
+    "no_such_server": "Couldn't find this server.",
+    "no_such_task": "Couldn't find this task.",
     # a registered login in words, in a file, or on its way to a page
-    "login_as_text": "a registered login cannot be sent as text",
-    "login_as_file": "a registered login cannot be sent as a file",
-    "login_not_shown": "registered login text cannot be displayed",
+    "login_as_text": "You can't send saved sign-in details as text.",
+    "login_as_file": "You can't send saved sign-in details as a file.",
+    "login_not_shown": "You can't view saved sign-in details as text.",
     # a request_id that came back with another command, message, file or content
-    "command_reused": "request_id was already used for a different command",
-    "command_reused_message": "request_id was already used for an owner message; send the answer with a new one",
-    "command_reused_file": "request_id was already used for another file",
-    "command_reused_content": "request_id was already used for different content or recipient",
+    "command_reused": "Founderizer already used this reference for a different action.",
+    "command_reused_message": "Founderizer already used this reference for a message from the owner. Send the reply "
+                              "with a new reference.",
+    "command_reused_file": "Founderizer already used this reference for another file.",
+    "command_reused_content": "Founderizer already used this reference for different content or a different recipient.",
     # a command that the hub claimed and did not finish
-    "command_interrupted": "this command was interrupted and the hub does not know what came of it. Read the thing it "
-                           "was about, and send the command again with a new request_id if it did not take effect",
+    "command_interrupted": "This action was interrupted. Founderizer couldn't confirm whether it worked. Check the "
+                           "result first. If the action didn't take effect, start a new request to try again.",
     # the hub's own checkout
-    "revision_unreadable": "the hub cannot read its own revision",
-    "knowledge_unread": "the knowledge files cannot be read now; try again in a moment",
-    "knowledge_key": "This holds what looks like a key. Agents read knowledge files, so save the key with Add secret "
-                     "and leave it out of the file. If it is no key, keep it when the app asks; an AI session asks "
-                     "the owner to save the text from the app.",
-    "profile_unread": "{agent}'s profile cannot be read now; try again in a moment",
+    "revision_unreadable": "Founderizer can't check which version it's running.",
+    "knowledge_unread": "Founderizer can't open the knowledge files right now. Try again in a moment.",
+    "knowledge_key": "This text looks like it contains an access key. Agents can read knowledge files. Use Add secret "
+                     "to save the key and remove it from the file.\n\nIf it isn't a key, choose to keep the text when "
+                     "Founderizer asks. If you're using AI, ask the owner to save the text in Founderizer.",
+    "profile_unread": "Founderizer can't open the profile for {agent} right now. Try again in a moment.",
     # an AI session's or a program's write of a profile that the hub reads masked (SPEC-V34 3.A1.3): it holds a
     # registered login, so the answer gives no sha256 and the owner changes it in the app
-    "masked_profile_protected": "This profile holds a registered login, so the hub masks it, and an AI session or a "
-                                "program cannot replace it. The owner changes it in the app.",
+    "masked_profile_protected": "Founderizer hides this profile because it contains saved sign-in details. AI and "
+                                "other programs can't replace it. The owner can change it in Founderizer.",
     # a slice of a trigger run's reason whose reason_sha256 names a reason that is no longer the run's (SPEC-V34 3.A4.4)
-    "run_changed": "This run's reason changed. Read the trigger again before you get more of it.",
+    "run_changed": "The reason this automation started has changed. Open the automation again to see the latest "
+                   "details.",
     # a slice of one item of a Release B read whose digest names an item that is no longer there as it was (SPEC-V34
     # B3.4, B3.5, B4.2): a task's thread record, a message or report of the owner's chat, a record of the history
-    "event_changed": "This record of the task changed. Read the task's records again before you get more of it.",
-    "message_changed": "This message changed. Read the chat again before you get more of it.",
-    "history_changed": "This history record changed. Search the history again before you get more of it.",
-    "signature_unchecked": "the hub could not check the signature of this yes now; answer it again",
+    "event_changed": "This entry in the task history has changed. Open the task history again to see the latest "
+                     "details.",
+    "message_changed": "This message has changed. Open the chat again to see the latest version.",
+    "history_changed": "This history entry has changed. Search the history again to see the latest details.",
+    "signature_unchecked": "Founderizer couldn't verify your approval. Please approve the request again.",
     # a server and its service
-    "server_silent": "{server} sent no reading in the last 10 minutes: check that it is on",
-    "server_no_service": "{server} has no server service: it did not join with a join code",
+    "server_silent": "{server} hasn't checked in for 10 minutes. Make sure it's on.",
+    "server_no_service": "Founderizer can't manage {server} because this server was connected without a connection "
+                         "code.",
     # an owner request (a Needs-you item)
-    "request_answered": "owner request is already answered",
-    "no_such_need": "No such Needs-you card.",
-    "card_changed": "This card changed. Read it again before you get more of it.",
+    "request_answered": "This request has already been answered.",
+    "no_such_need": "Founderizer couldn't find this card in Needs you.",
+    "card_changed": "This card has changed. Open it again to see the latest details.",
     # an AI session's words to a card that has its own answers (hub.request_hand "tool")
-    "card_words_from_tool": "This card has its own answers: an AI session or a program answers it only with one of "
-                            "them, the one that the owner chose. Send other words to the agent as a message; the card "
-                            "stays open for the owner.",
+    "card_words_from_tool": "AI and other programs can only submit the answer the owner selected on this card. Send "
+                            "any other comments to the agent in a message. The card will stay open for the owner to "
+                            "answer.",
     # the press of an app that shows no steps, of an option that goes on to the next question of a card with steps
     # (hub.need_step_answer, UI-API.md 1.404): an older app of the owner's. A connected app and an AI session get
     # other words, as their Founderizer is the newest
-    "steps_newest_app": "This card has more questions: answer it in the newest Founderizer.",
+    "steps_newest_app": "This card has more questions. Use the latest version of Founderizer to answer them.",
     # a bind of an outside identity to the owner or to a person, from a hand that is not the owner's own (an AI
     # session or a program: the Door's ruling of 28 November 2026, UI-API.md 1.395). Each one names the place of the
     # Founderizer app where the owner does it
-    "handle_from_tool": "A person's chat handle is given only in Founderizer on the owner's computer (People: Add on "
-                        "a sender that wrote and was not answered), never by an AI session or a program.",
-    "invite_from_tool": "An AI session or a program makes a Telegram invite only for a person who has a closed role "
-                        "and never had a chat handle. The owner gives a wider role later, on the person's page in "
-                        "Founderizer on the owner's computer.",
-    "role_from_tool": "A role with the agent's tools goes to a person who has, or had, a chat handle or an open invite "
-                      "only in Founderizer on the owner's computer (the person's page, or the role's page), never by "
-                      "an AI session or a program.",
-    "unblock_from_tool": "A blocked person is unblocked only in Founderizer on the owner's computer (the person's "
-                         "page), never by an AI session or a program.",
-    "chat_account_from_tool": "A chat account is removed, or moved to another chat app, only in Founderizer on the "
-                              "owner's computer (Remove bot or Remove number on its card), never by an AI session or a "
-                              "program.",
-    "token_from_tool": "An AI session or a program saves only the first token of a new bot. This bot's token is "
-                       "replaced or removed only in Founderizer on the owner's computer (Change token or Remove bot on "
-                       "the bot's card).",
+    "handle_from_tool": "Only the owner can add a person's chat username in Founderizer on their computer. Open "
+                        "People, find someone who sent a message and hasn't received a reply, then select Add.",
+    "invite_from_tool": "AI and other programs can only create a Telegram invitation for someone whose role has no "
+                        "access and who has never had a chat username. The owner can give them more access later by "
+                        "opening their profile in Founderizer on the owner's computer.",
+    "role_from_tool": "If someone has or previously had a chat username or a pending invitation, only the owner can "
+                      "give them a role that includes access to the agent's tools. In Founderizer on the owner's "
+                      "computer, open the person's profile or the role's page.",
+    "unblock_from_tool": "Only the owner can unblock this person. Open the person's profile in Founderizer on the "
+                         "owner's computer.",
+    "chat_account_from_tool": "Only the owner can remove a chat account or move it to another chat app. In Founderizer "
+                              "on the owner's computer, open the account's card and select Remove bot or Remove "
+                              "number.",
+    "token_from_tool": "AI and other programs can only save the first key for a new bot. Only the owner can replace or "
+                       "remove this bot's key. In Founderizer on the owner's computer, open the bot's card and select "
+                       "Change key or Remove bot.",
     # a bot whose token an AI session or a program saved: no owner code and no invite goes to it (UI-API.md 1.395)
-    "bot_not_confirmed": "No bot here takes this code or invite yet: its token came from a save that was not the "
-                         "owner's own Save in the updated app. The bot works for its agent, and nothing is broken. The "
-                         "owner resets the token in their own account (Discord: Developer Portal, the app, Bot, Reset "
-                         "Token; Telegram: @BotFather, /revoke for the bot, then its new token), then updates "
-                         "Founderizer, opens the bot's card in it, presses Change token, pastes the new token and "
-                         "presses Save. The old token stops working.",
+    "bot_not_confirmed": "No bot can accept this code or invitation yet. The owner needs to save a new bot key in the "
+                         "latest version of Founderizer. The bot still works for its agent.\n\nFirst, the owner needs "
+                         "to reset the key in their own account.\n\nDiscord: Open the Developer Portal, select the "
+                         "app, then select Bot and Reset Token.\n\nTelegram: Open @BotFather, send /revoke and select "
+                         "the bot to get a new key.\n\nThe old key will stop working. Update Founderizer, open the "
+                         "bot's card, select Change key, paste the new key and select Save.",
     # the owner's Save of a token that a save which confirmed nothing brought (UI-API.md 1.395): a tool's, or his own
     # in an older app
-    "token_seen": "This token was saved once without the Save of the updated Founderizer, so a paste of it proves "
-                  "nothing. Reset it and paste the new token here, then press Save. Discord: Developer Portal, the "
-                  "app, Bot, Reset Token. Telegram: @BotFather, /revoke for the bot, then its new token. The old "
-                  "token stops working.",
-    "whatsapp_from_tool": "A WhatsApp number is linked or unlinked, and its QR read, only in Founderizer on the "
-                          "owner's computer (the WhatsApp card of the agent's People page), never by an AI session or "
-                          "a program.",
-    "request_unknown": "owner request does not exist",
-    "request_unknown_ended": "owner request does not exist: a request whose task ended is gone with it",
+    "token_seen": "This bot key was previously saved outside the latest version of Founderizer. Pasting it again won't "
+                  "confirm ownership. Reset the key in your account.\n\nDiscord: Open the Developer Portal, select the "
+                  "app, then select Bot and Reset Token.\n\nTelegram: Open @BotFather, send /revoke and select the bot "
+                  "to get a new key.\n\nThe old key will stop working. Paste the new key here and select Save.",
+    "whatsapp_from_tool": "Only the owner can connect or disconnect a WhatsApp number or scan its QR code. In "
+                          "Founderizer on the owner's computer, open the agent's People page and select the WhatsApp "
+                          "card.",
+    "request_unknown": "Couldn't find this request.",
+    "request_unknown_ended": "Couldn't find this request. Founderizer removes requests when their tasks end.",
     # a phone that calls from an address that no owner device has
-    "not_owner_device": '{address} is not an owner device. See "owner_devices" in team.json.',
-    "not_owner_device_no_code": "{address} is not an owner device, and that is not a code for a new one",
+    "not_owner_device": "{address} isn't registered as an owner's device. Check the list of devices authorized for the "
+                        "owner.",
+    "not_owner_device_no_code": "{address} isn't registered as an owner's device. This code can't be used to add one.",
     # an agent that is busy
-    "agent_mid_turn": "{agent} is in the middle of a turn. Move it when the turn ends.",
-    "agent_open_signin": "{agent} has an open sign-in. Finish it or let it run out, then try again.",
+    "agent_mid_turn": "{agent} is working right now. Move the agent when it finishes.",
+    "agent_open_signin": "Sign-in is already in progress for {agent}. Finish signing in or wait for the request to "
+                         "expire. Then try again.",
     # a one-time rule of "On a schedule" whose time has passed: its Resume (WAKEUPS-INTERFACE.md 8)
-    "time_passed": "this time has passed; change the time first",
+    "time_passed": "That time has already passed. Choose a later time.",
     # Google's Connect and Disconnect (UI-API.md 1.185)
-    "google_file_mode": "the Google file of the hub must be a regular file of the hub user with mode 600",
-    "google_file_unreadable": "the Google file of the hub cannot be read: it is not a JSON object with accounts",
+    "google_file_mode": "Founderizer needs a private file for your Google account details. Only Founderizer should be "
+                        "able to read or change it.",
+    "google_file_unreadable": "Founderizer can't read your saved Google account details because they're in an "
+                              "unexpected format.",
     # the sealed Google file (since owner API 1.202): its key file cannot be read now, or its key no longer opens it
-    "google_file_key": "the hub cannot read the key of its Google file now",
-    "google_file_lost": "the Google file of the hub does not open with its key: connect each Google account again",
-    "google_no_client": "This hub's release has no Google client. Update the hub, then connect again.",
-    "google_no_secret": "Founderizer's Google app cannot be read from founderizer.com now, so nothing was started. Try "
-                        "again in a few minutes.",
-    "connect_stale": "This Connect expired, or another one took its place. Start Connect again.",
-    "google_refused": "Google refused: {reason}. Start Connect again.",
-    "google_revoked_during": "A Disconnect of this account came during this Connect, so nothing was connected. Start "
+    "google_file_key": "Founderizer can't access the key that protects your Google account details right now.",
+    "google_file_lost": "Founderizer can't open your saved Google account details. Reconnect each Google account.",
+    "google_no_client": "This version of Founderizer doesn't support Google connections. Update Founderizer, then "
+                        "connect again.",
+    "google_no_secret": "Founderizer couldn't start the Google connection because it couldn't get the information it "
+                        "needs from founderizer.com. Try again in a few minutes.",
+    "connect_stale": "This connection request expired or was replaced by a newer one. Select Connect again.",
+    "google_refused": "Google declined the connection ({reason}). Select Connect again.",
+    "google_revoked_during": "The account was disconnected before setup finished, so it isn't connected. Select "
                              "Connect again.",
     # a Drive folder of one account for some agents (POST /ui/team/google with folder)
-    "drive_folder_link": "That is not the link of a Drive folder.",
-    "drive_folder_account": "{account} is not connected for Google Drive now. Connect it again.",
-    "drive_folder_unseen": "{account} cannot open this folder. Share it with {account}, or connect the account that "
-                           "has it.",
-    "drive_folder_file": "That is the link of a file, not of a folder.",
-    "drive_folder_google": "Google did not answer about this folder: {reason}. Try again.",
+    "drive_folder_link": "Enter a link to a Google Drive folder.",
+    "drive_folder_account": "{account} is disconnected from Google Drive. Reconnect this account.",
+    "drive_folder_unseen": "{account} can't open this folder. Share it with {account} or connect the account that owns "
+                           "it.",
+    "drive_folder_file": "This link opens a file. Enter a folder link instead.",
+    "drive_folder_google": "Couldn't get the folder details from Google ({reason}). Try again.",
     # a grant of one of the product's own repositories, which the door refuses in every fleet (POST /ui/team/repos,
     # POST /ui/resources, and the same words for the manager's grant_access and the Give card of a Needs-you item)
-    "repo_vendor": "The door refuses {repo} in every fleet, so no grant of it works: leave it out.",
+    "repo_vendor": "Founderizer blocks access to {repo} for all teams. Leave it out of the list.",
     # the package of a program server, as its registry gives it (POST /ui/mcp/package, UI-API.md 1.187)
-    "package_unknown": "{registry} has no package {name}",
-    "package_unread": "{registry} did not give the record of {name} ({http_status})",
-    "package_registry_away": "{registry} cannot be reached now",
-    "package_record_large": "the record of {name} at {registry} is larger than {megabytes} MB",
-    "package_no_record": "{registry} gave no record of {name}",
-    "package_no_version": "{registry} has no version {version} of {name}",
-    "package_too_new": "{name} {version} was published on {day}, less than {days} days ago",
-    "package_too_new_older": "{name} {version} was published on {day}, less than {days} days ago; the newest version "
-                             "that is older is {newest}",
-    "package_none_old": "{name} has no release that is at least {days} days old",
+    "package_unknown": "{registry} doesn't offer {name}.",
+    "package_unread": "Couldn't get details from {registry} about {name} ({http_status}).",
+    "package_registry_away": "Can't connect to {registry} right now.",
+    "package_record_large": "The details for {name} on {registry} exceed the {megabytes} MB limit.",
+    "package_no_record": "{registry} didn't provide any details about {name}.",
+    "package_no_version": "{registry} doesn't offer version {version} of {name}.",
+    "package_too_new": "{name} {version} was released on {day}, less than {days} days ago.",
+    "package_too_new_older": "{name} {version} was released on {day}, less than {days} days ago. The latest version "
+                             "that meets the waiting period is {newest}.",
+    "package_none_old": "No version of {name} is at least {days} days old yet.",
     # the official MCP Registry (POST /ui/mcp/find)
-    "mcp_registry_away": "the MCP Registry cannot be reached now",
-    "mcp_registry_no_list": "the MCP Registry gave no list of servers",
+    "mcp_registry_away": "Can't connect to the tool directory right now.",
+    "mcp_registry_no_list": "The tool directory didn't return a list of tools.",
     # an MCP server's Connect (POST /ui/mcp/connect)
-    "mcp_no_endpoints": "the MCP server {server} gave no OAuth endpoints: {reason}",
+    "mcp_no_endpoints": "The connected tool {server} didn't provide the information needed to sign in ({reason}).",
     # a server whose url a session would replace (lifecycle.MCP_EXPANDS), and a token of such a text (mcp._tokens)
-    "mcp_url_replaced": "the MCP server {server} has text in its url that a session would replace with one of its own "
-                        "values, so no session loads it and it takes no sign-in. Change or remove the server with the "
-                        "save_mcp_server tool of an AI session that has the Founderizer tools",
-    "mcp_token_refused": "Fleet did not keep the sign-in of the MCP server {server}: the server gave an access token "
-                         "that a session could fill with one of its own values, or that no header takes. A new sign-in "
-                         "gets the same kind of token, so the server's maker must change it",
-    "server_name_kept": "This server is called {name} in Tailscale, and Fleet keeps that name for itself. Rename this "
-                        "server in Tailscale, then run the line again.",
+    "mcp_url_replaced": "Founderizer can't open {server} or let you sign in because part of the tool's address can "
+                        "change automatically. Ask an agent with access to Founderizer tools to correct the address or "
+                        "remove the tool.",
+    "mcp_token_refused": "Founderizer couldn't save your sign-in for {server} because the tool provided an unusable "
+                         "access key. Signing in again won't help. The tool provider needs to fix this.",
+    "server_name_kept": "This server is named {name} in Tailscale. Founderizer reserves that name for its own use. "
+                        "Open Tailscale, rename the server, then repeat the connection step.",
     # an agent's browser on a Linux server (build plan 04, S3; UI-API.md 1.218): its Shell box (D2), a server that runs
     # none (D8), and a server with no room for it (D6)
-    "browser_shell_off": "{agent} cannot have a browser on a Linux server while its Shell box is off: turn its Shell "
-                         "box on, or its Browser box off",
-    "browser_server": "{server} runs no browser for an agent: in this version only a Linux server with x86 Ubuntu "
-                      "24.04 or 26.04 that is not the hub's own server runs one",
-    "browser_no_room": "{server} has no room for the browser of {agent} beside its other agents: turn its Browser box "
-                       "off first, or move it to a server with more memory",
+    "browser_shell_off": "{agent} needs computer access to use a web browser on a Linux server. Turn on Computer "
+                         "access or turn off Web browser.",
+    "browser_server": "{server} can't run a web browser for an agent. This version requires a compatible Linux server "
+                      "separate from the server that runs Founderizer.",
+    "browser_no_room": "{server} doesn't have enough memory for the other agents and the web browser for {agent}. Turn "
+                       "off Web browser for this agent first, or move the agent to a server with more memory.",
     # the move's two cases of D6, each with its own words: a server whose room is full with the agent counted there,
     # and one whose reading does not say its room (browser_no_room stays for the apps that know it)
-    "browser_no_place": "{server} has no room for the browser of {agent}: turn its Browser box off first, or move it "
-                        "to a server with more memory",
-    "browser_room_unknown": "{server} has not said how much memory it has for browsers: turn the Browser box of "
-                            "{agent} off first, or move it to another server",
+    "browser_no_place": "{server} doesn't have enough memory for the web browser for {agent}. Turn off Web browser for "
+                        "this agent first, or move the agent to a server with more memory.",
+    "browser_room_unknown": "Founderizer couldn't check how much memory {server} has available for web browsers. Turn "
+                            "off Web browser for {agent} first, or move the agent to another server.",
     # a person and their handles: the people routes, and a person's Telegram invite (CHAT-APPS.md 19.4)
-    "no_such_person": "no such person",
-    "person_blocked": "you blocked this person",
-    "person_handles_most": "a person has at most {most} handles",
+    "no_such_person": "Couldn't find this person.",
+    "person_blocked": "You blocked this person.",
+    "person_handles_most": "You can add up to {most} usernames per person.",
     # a new person at the fleet's most people (hub.person_add_rows: POST /ui/people, and the let-in of a role's code of
     # the join wire), and a handle that the owner or another person has (hub.person_handle_free), with the English of
     # before, so that a let-in reads the code and never the words
-    "people_most": "this fleet already has {most} people",
-    "handle_owner": "that handle is one of your own, so no person can have it",
-    "handle_taken": "another person already has that {app} handle",
-    "agent_no_telegram_bot": "{agent} has no Telegram bot",
-    "bot_name_unknown": "the bot has not said its name yet: try again when the bot is connected",
+    "people_most": "Your team has reached the limit of {most} people.",
+    "handle_owner": "This username belongs to you. You can't assign it to another person.",
+    "handle_taken": "Someone else already uses this {app} username.",
+    "agent_no_telegram_bot": "{agent} doesn't have a Telegram bot.",
+    "bot_name_unknown": "The bot's name isn't available yet. Try again once the bot is connected.",
     # a bot's token (POST /ui/chat-apps/<account>/token)
-    "token_bot_account": "a token is for a Discord or Telegram account",
+    "token_bot_account": "You can only use a bot key with a Discord or Telegram account.",
     # Take over for an agent on a Linux server (build plan 04, S6; UI-API.md 1.225): the item, the agent's screen, and
     # what its server said
-    "takeover_closed": "This step is answered or no longer open",
-    "takeover_no_screen": "{agent}'s screen cannot be opened now: its server or its Founderizer is not ready for it",
-    "takeover_late": "{agent}'s server did not open its screen in time: press Take over again",
-    "takeover_no_browser": "{agent}'s browser does not run now, so there is no screen to take over",
-    "takeover_provider": "{agent}'s browser shows an AI provider's site, which is never taken over",
-    "takeover_screen_failed": "{agent}'s server could not share its screen: press Take over again",
+    "takeover_closed": "This request has already been answered or closed.",
+    "takeover_no_screen": "Can't show the screen for {agent} right now. The server or Founderizer isn't ready yet.",
+    "takeover_late": "The server for {agent} took too long to share its screen. Select Take over again.",
+    "takeover_no_browser": "The web browser for {agent} isn't running. You can take control when it opens.",
+    "takeover_provider": "The web browser for {agent} is on an AI provider's website. You can't take control on these "
+                         "sites.",
+    "takeover_screen_failed": "The server for {agent} couldn't share its screen. Select Take over again.",
     # a message about a task or a job (POST /ui/messages `about`, UI-API.md 1.279) to an agent whose chat cannot read
     # that task: neither its agent nor its requester, or a task of a narrowed pair
-    "about_unreadable": "{agent} cannot read this work in its chat, so it cannot get a message about it",
+    "about_unreadable": "{agent} can't see this work in the chat, so you can't send the agent a message about it.",
     # a Teams part (hub.need_teams, the one place that raises both): the fleet has no Founderizer for Teams, or it
     # has it and the hub has not loaded the part. The words are the design's proposal (teams-design-1, E3 and E4):
     # no route raises them before the seam that loads a part, and their words wait for the owner's yes to them.
-    "teams_off": "This needs Founderizer Business, which this fleet does not have.",
-    "teams_part_missing": "This fleet has Founderizer Business, but its hub has not loaded this part of it.",
+    "teams_off": "Your team needs Founderizer Business to use this feature.",
+    "teams_part_missing": "Your team has Founderizer Business, but Founderizer couldn't load this feature.",
     # an answer of a request for a new value of a key that the fleet holds with another key, or with that key before
     # the owner replaced its value (POST /ui/needs/<id>/secret, UI-API.md 1.295)
-    "secret_value_asked": "This request asks for a new value of {name}: type it in the request's form.",
+    "secret_value_asked": "Enter the new value for {name} in the request form.",
     # a new value of a door key of one setting of an app on a host (POST /ui/secrets/add, UI-API.md 1.295)
-    "secret_app_setting": "{name} is a setting of an app on a host: its new value changes on that host, not here.",
+    "secret_app_setting": "{name} is an app setting. Change it on the computer where the app is installed.",
     # the Teams part role_sets, a role's set of access (teams-design-3, 3.7): its own two refusals, which only its
     # Teams file raises (a part's other refusals are its own, teams-design-1, 3.8). The words are the design's proposal
-    "role_sets_contacts_off": "A role's access needs the setting contacts.v2, which is off.",
-    "role_no_set": "The role {role} has no access of its own.",
+    "role_sets_contacts_off": "You need to enable Contacts before you can set permissions for a role.",
+    "role_no_set": "The role {role} doesn't grant any permissions on its own.",
     # the Teams part person_links, a member's Founderizer app (teams-design-4, 4.4): the join item's answer (a typed
     # code that no ask has or that two asks have, a file with it), and the owner's invite (a person with no agent, a row
     # whose device joined, a fleet on another release channel). The words are the design's; they wait for the owner's
     # yes to them and to their Spanish. link_file is the area Vault, keys and access's (decision D10): the key file of
     # the links does not open, and the hub never makes a new key in its place
-    "join_no_code": "No device shows this code.",
-    "join_two": "Two devices show this code. Send a new invite.",
-    "join_file": "An answer to this item carries no file.",
-    "link_no_agent": "This person can talk to no agent yet.",
-    "link_active": "A device already joined. Remove the row to share again.",
-    "link_channel": "This fleet's release channel is not Founderizer's own, so it makes no invite.",
-    "link_file": "The hub cannot open the key file of the Founderizer app's links.",
+    "join_no_code": "No device is displaying this code.",
+    "join_two": "Two devices are displaying the same code. Send a new invitation.",
+    "join_file": "You can't attach a file to this answer.",
+    "link_no_agent": "This person can't chat with any agents yet.",
+    "link_active": "A device is already connected. Remove it from the list before sharing again.",
+    "link_channel": "Your team isn't using an official version of Founderizer, so you can't create an invitation.",
+    "link_file": "Founderizer can't open the file it needs to connect devices.",
     # the key of a new key file cannot be read now (decision D72 b: the file that its key no longer opens waits)
-    "link_key": "The hub cannot read the key of the Founderizer app's links now. Try again in a minute.",
+    "link_key": "Founderizer can't access the key it needs to connect devices. Try again in a minute.",
     # the bound of the rows with an invite or a device (decision D72 e: the mailbox's boxes for one licence)
-    "link_most": "This fleet has {most} Founderizer rows with an invite or a device, the most that it can have. "
-                 "Remove one first.",
+    "link_most": "Your team has reached the limit of {most} invitations and connected devices combined. Remove one "
+                 "before adding another.",
     # an invite asked by an AI session or a program (teams-design-4, section 6; decision D68 e): its line never reaches
     # a transcript
-    "link_from_tool": "An invite is made in Founderizer on the Mac, never by an AI session or a program.",
+    "link_from_tool": "You can only create an invitation in Founderizer on your Mac. AI and other programs can't "
+                      "create one for you.",
     # an owner link code asked by an AI session or a program (UI-API.md 1.400): whoever sends that code becomes the
     # owner in that chat app
-    "owner_code_from_tool": "The code that links the owner's own chat account is made in Founderizer on the owner's "
-                            "computer, never by an AI session or a program.",
+    "owner_code_from_tool": "Only the owner can create a code to connect their chat account. They need to do this in "
+                            "Founderizer on their computer.",
     # a copy of the fleet (GET /ui/backup): the hub's disk has no room for its passing files now, or its records need
     # the fields of Zip64, which the Mac app does not read yet (the analysis of F14, 22 November 2026). The sizes are
     # written as the Mac app writes a size ("1.2 GB")
-    "copy_no_room": "The hub's server has {free} free. A copy needs {need} there while the hub makes it.",
-    "copy_over_format": "This fleet's records are larger than 2 GB. Founderizer cannot put them into one copy yet.",
+    "copy_no_room": "Your server has {free} of free space. Founderizer needs {need} to create a backup.",
+    "copy_over_format": "Your team's data exceeds 2 GB. Founderizer can't save that much data in a single backup yet.",
     # a copy that comes back (POST /ui/restore): the hub's disk has no room for its body or for the files that it states.
     # "at least": at the head the hub knows the body's length and not the records that the copy will unpack beside it
     # (the hub-side second reader's note 2, 22 November 2026)
-    "restore_no_room": "The hub's server has {free} free. This copy needs at least {need} there.",
+    "restore_no_room": "Your server has {free} of free space. You need at least {need} to restore this backup.",
     # the owner's Update press while a copy of the fleet is on its way (start_release_work): the update waits for it,
     # and a fleet whose automatic updates are off takes it at his next press (the first validator, 22 November 2026)
-    "update_waits_for_copy": "A copy of this fleet is on its way ({copy}), and an update waits until it ends. When "
-                             "it is done, press Update again.",
+    "update_waits_for_copy": "Founderizer is backing up your team ({copy}). Wait for the backup to finish, then select "
+                             "Update again.",
     # a request that finds each place of its kind taken (hub.BUSY_SAID, api/changes/http_connection_bounds.md): the
     # connections of a full hub, its long waits, or the bodies of files that still come. A 503 with Retry-After: 2
-    "hub_busy": "the hub is busy; ask again shortly",
+    "hub_busy": "Founderizer is busy. Try again in a moment.",
 }
 
 

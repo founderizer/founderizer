@@ -149,13 +149,13 @@ class MachineAccess(OwnerAPI):
                                           machine="mac-studio", base_sha256=self.team_sha(), ssh_user="dana"),
                                      source=OWNER)
         self.assertEqual(code, 409, refused)
-        self.assertIn("hub generation changed", refused["error"])
+        self.assertIn("Something changed in Founderizer", refused["error"])
         self.assertNotIn("mac-studio", self.origin_team().get("access", {}))
 
     def test_an_old_version_of_team_json_is_refused_with_the_current_one(self):
         code, refused = self.record(ssh_user="dana", base="0" * 64)
         self.assertEqual(code, 409, refused)
-        self.assertIn("team.json changed meanwhile", refused["error"])
+        self.assertIn("Your team settings have changed", refused["error"])
         self.assertEqual(refused["sha256"], self.team_sha())
         self.assertNotIn("mac-studio", self.origin_team().get("access", {}))
         self.assertEqual(self.count("ui_controls"), 0)      # a refused command leaves no record

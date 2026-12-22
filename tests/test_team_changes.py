@@ -2235,7 +2235,7 @@ class TeamChanges(Remove):
         for rid in ("secret:bws://11111111-2222-4333-8444-55555555555b", "server:box"):
             self.assertIn("Give a login with grant_access once the agent is there",
                           refused_access([{"resource": rid, "level": "use"}]))
-        self.assertIn("The door refuses", refused_access([{"resource": f"repo:{door_targets.VENDOR_REPOS[0]}",
+        self.assertIn("Founderizer blocks access to", refused_access([{"resource": f"repo:{door_targets.VENDOR_REPOS[0]}",
                                                            "level": "read"}]))
         self.assertIn("The fleet has no GitHub App, so no agent can use acme/web",
                       refused_access([{"resource": "repo:acme/web", "level": "read"}]))

@@ -5,6 +5,7 @@ owner's apps show for it (ui_requests.asked), a follow-up and a subtask take the
 item names the ask whose work waits for it (needs.ask). In-process, against the hub of test_ui_api."""
 import hashlib
 import json
+import re
 import unittest
 import uuid
 
@@ -313,9 +314,9 @@ class Asks(OwnerAPI):
         item = {"title": "Which colour?", "why": "Only he chose the brand", "what_to_do": "Say blue or green",
                 "reason": "person", "also": "Another choice of that work."}
 
-        def raised(**more):
-            self.ok("manager", "raise_needs_you", dict(item, **more))
-            return hub.q1("SELECT * FROM needs ORDER BY id DESC LIMIT 1")
+        def raised(**more):         # the card that the hub names: a repeat folds into the open one (plan A-604)
+            said = self.ok("manager", "raise_needs_you", dict(item, **more))
+            return hub.q1("SELECT * FROM needs WHERE id=?", (int(re.search(r"N-(\d+)", said).group(1)),))
 
         self.assertEqual(raised(ask=hub.tref(task["id"]))["ask"], message["request_id"])     # a task of that work
         self.assertEqual(raised(ask=ref)["ask"], message["request_id"])                      # or the message itself
@@ -327,7 +328,7 @@ class Asks(OwnerAPI):
                       self.refused("manager", "raise_needs_you", dict(item, ask=f"M-{unnamed['event_id']}")))
         # the item that takes the place of another keeps its ask
         old = raised(ask=ref)
-        new = raised(replaces=f"N-{old['id']}")
+        new = raised(replaces=f"N-{old['id']}", what_to_do="Say blue, green or red")     # a new decision
         self.assertEqual((new["ask"], hub.q1("SELECT answer FROM needs WHERE id=?", (old["id"],))["answer"] is None),
                          (message["request_id"], False))
         # the item that carries a task's question to the owner has that task's ask
