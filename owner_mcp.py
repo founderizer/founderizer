@@ -5661,7 +5661,8 @@ def copy_fault(path):
                 mode, offset = struct.unpack("<II", directory[at + 38:at + 46])
                 odd = (mode >> 16) & 0o170000 not in (0, 0o100000) or mode & 0xFFFF
                 name = directory[at + 46:at + 46 + size_name]
-                if flags & 9 or extra or note or disk_start or odd or offset != local or at + 46 + size_name > length:
+                # 0x8 is a data descriptor, which no hub writes; a restore refuses 0x1, 0x20 and 0x40 (ZIP_FLAGS_UNREAD)
+                if flags & 0x69 or extra or note or disk_start or odd or offset != local or at + 46 + size_name > length:
                     return COPY_NOT_HUBS
                 f.seek(offset)                  # the local head: the same member, where the directory says
                 head = f.read(30 + size_name)

@@ -22,6 +22,7 @@ import json
 import os
 import re
 import select
+import shutil
 import socket
 import sqlite3
 import struct
@@ -57,6 +58,14 @@ KEPT_Y = "bws://b1111111-2222-4333-8444-55555555555b"
 KEPT_Z = "bws://c1111111-2222-4333-8444-55555555555b"
 PROFILE = "# Profile: vps\n\n**Character.** Careful.\n"
 BRAND = "# Brand\n\nBlue, and the owner's own.\n"
+
+# A copy of records over 2 GiB with a small task file, as this hub serves it (its zeros pack to 2 MB, and git packs those
+# to some 60 KB). The Mac's two form checks read the same bytes (Zip64CopyTests.swift). Written again with
+# `python3 test_backup_restore.py --zip64-fixture`, from the copy of the test of records over 2 GiB.
+ZIP64_FIXTURE = os.path.join(ROOT, "app", "Tests", "FleetOwnerAPITests", "Fixtures", "hub-zip64-copy.zip")
+ZIP64_FIXTURE_WRITE = "--zip64-fixture"
+LARGE_RECORDS = (1 << 31) + (64 << 20)
+TASK_FILE = ("outputs/T-4/report.md", b"# October report\n\nTen orders, and no complaint.\n")
 
 
 # What a used hub holds in `~/.fleet`, and what no copy of it may ever carry. Every one of these is the shape of
@@ -2469,11 +2478,15 @@ class Restore(Fixture):
         fleet that the restore stages is the one that was saved. The records' file of the copy is the hub's records and
         a sparse tail of zeros that SQLite does not read (the header says the size of the database), so the copy costs
         the disk nothing but the zip of a few MiB; the restore unpacks the 2 GiB and 64 MiB for real, and the test's
-        folder goes at its end. The bugs that it catches: a copy refused over 2 GiB (copy_over_format, or the 413 of
-        RESTORE_UNPACK), the records packed without Zip64, a restore that refuses them."""
+        folder goes at its end. A small task file goes with them, after the records in the zip. The bugs that it
+        catches: a copy refused over 2 GiB (copy_over_format, or the 413 of RESTORE_UNPACK), the records packed without
+        Zip64, a restore that refuses them."""
         self.work()
         fleet = hub.fleet_id()
-        real, size = hub.records_file, (1 << 31) + (64 << 20)
+        name, text = TASK_FILE
+        hub.q("INSERT INTO task_output_files(task, path, sha256, size, updated_at) VALUES(4,?,?,?,?)",
+              (name, hub.blob_put(text), len(text), hub.now()))
+        real, size = hub.records_file, LARGE_RECORDS
 
         def grown(source, folder):
             path = real(source, folder)
@@ -2485,6 +2498,10 @@ class Restore(Fixture):
         self.assertLess(taken, 64 << 20)
         info = self.zip64_records(path, end=False)     # the zip of a few MiB: its directory is far inside the bound
         self.assertEqual(info.file_size, size)
+        with zipfile.ZipFile(path) as zf:
+            self.assertEqual(zf.read(name), text)
+        if sys.argv[1:] == [ZIP64_FIXTURE_WRITE]:
+            shutil.copyfile(path, ZIP64_FIXTURE)
         self.new_machine()
         with self.room(1 << 40):
             code, answer = self.send_file(path)
@@ -2497,6 +2514,24 @@ class Restore(Fixture):
         os.remove(staged)
         os.remove(path)
         self.assertEqual(self.copy_files(), [])
+
+    @unittest.skipUnless(os.path.isdir(os.path.join(ROOT, "app")),
+                         "the apps' folder app/ is not in this tree (the published repository has none)")
+    def test_a_restore_takes_the_large_copy_that_the_mac_checks_read(self):
+        """The copy of the Mac's tests over 2 GiB (ZIP64_FIXTURE, Zip64CopyTests.swift) is one that a hub makes and that
+        a restore takes: records with Zip64, and one task file inside the hub's limit for a file. The pages of several
+        GiB in those tests are only a layout: no hub makes one. The bug that it catches: a restore that refuses a large
+        copy that the Mac kept and confirmed."""
+        self.assertEqual(self.zip64_records(ZIP64_FIXTURE, end=False).file_size, LARGE_RECORDS)
+        name, text = TASK_FILE
+        sha = hashlib.sha256(text).hexdigest()
+        self.assertFalse(hub.blob_there(sha))
+        with self.room(1 << 40):
+            bundle = hub.read_bundle(ZIP64_FIXTURE, os.path.join(self.tmp.name, "large.records"))
+        self.assertEqual(bundle["records_bytes"], LARGE_RECORDS)
+        self.assertEqual([n for n in bundle["manifest"]["files"] if n.startswith("outputs/")], [name])
+        self.assertTrue(hub.blob_there(sha), "the restore put the task file in its store")
+        self.assertLess(len(text), hub.PAGE_FILE_MAX)
 
     def test_no_copy_is_served_whose_files_a_restore_cannot_hold_in_memory(self):
         """A restore holds the owner's files (config/) and the vault's member in memory, at most RESTORE_MEMORY. A copy
@@ -3119,4 +3154,6 @@ class RecordsFile(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == [ZIP64_FIXTURE_WRITE]:
+        unittest.main(argv=[sys.argv[0], "Restore.test_records_of_more_than_2_gib_go_into_a_copy_and_come_back"])
     unittest.main()

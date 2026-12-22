@@ -5780,6 +5780,9 @@ PARITY_NOT_HUBS.update({
                                        link="config/skills/ab/cd/owner-access.key"),
     # each rule of a member, alone
     "a data descriptor in both heads": honest_raw(flags=8),
+    # flags that the hub's restore never reads (hub.ZIP_FLAGS_UNREAD), the same in both heads, so only the mask refuses
+    "a member marked as patched data": honest_raw(flags=0x20),
+    "a member marked as strongly encrypted": honest_raw(flags=0x40),
     "a stored member": honest_raw(stored=True),
     "an extra field in the local head alone": honest_raw(local_extra=b"up\x05\x00\x01abcd"),
     "a local CRC that is not its directory's": local_field(honest_raw(), 14, b"\0\0\0\0"),
@@ -5803,6 +5806,8 @@ PARITY_NOT_HUBS.update({
     "a member that states 4 GiB": honest_raw(whole=0xFFFFFFFF)})
 PARITY_KEPT_RAW = honest_raw()
 PARITY_KEPT = {"each member that a hub writes": _HUB, "the copy made byte by byte": PARITY_KEPT_RAW,
+               # a flag that a restore reads (a name in UTF-8): the mask refuses no more than it must
+               "a member marked as named in UTF-8": honest_raw(flags=0x800),
                # records whose free pages at their end are zeros: a long run that the decoder holds back (Vault's reader)
                "records that end in 16 MiB of zeros": junk_after(0, records=b"records" + b"\0" * (16 << 20)),
                "8 MiB of zeros and nothing after them": junk_after(0, records=b"\0" * (8 << 20)),
