@@ -26,6 +26,10 @@ NEED_WHY_CHARS = 240
 ADVICE_WHY_CHARS = 140
 ADVICE_OPTION_CHARS = 50
 ADVICE_DETAILS_CHARS = 1200
+# The three answers that the apps give a card with no options, in the apps' own words (NeedRequestCard.quickReplies).
+# An agent's recommended answer that is one of them in another case is kept as the app's word: N-635 of 21 December
+# 2026 recommended "done", and the apps drew it as one more row above their own "Done".
+NEED_QUICK_ANSWERS = ("Done", "Skip", "Tell me more")
 # Where the refusal of a long why sends the rest: a field that the card takes, so that no two refusals send the agent
 # back and forth (P7 piece 2's readers: the door's card, a sign-in's and a key swap's refuse details, and change_team
 # has words). The door's card shows its whole script, so its why names the changes by kind and number.
@@ -1384,6 +1388,9 @@ def need_recommended(given, options, give=False):
         if found is None:
             raise ToolError("recommended is one of options, word for word: " + "; ".join(options) + ".")
         return found
+    quick = next((a for a in NEED_QUICK_ANSWERS if a.casefold() == words.casefold()), None)
+    if quick is not None:                       # one of the apps' own three answers, in the app's word
+        return quick
     if len(words) > ADVICE_OPTION_CHARS:        # the agent's own words, as its option's (P7 section 5)
         raise ToolError(f"The card draws recommended as one row, so it is at most {ADVICE_OPTION_CHARS} characters: "
                         f"say the answer in fewer words, and the reasons in why or details.")

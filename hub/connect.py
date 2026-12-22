@@ -3466,7 +3466,8 @@ def need_words_note(need, choice, ticked, value=None, hand=None, pressed=False):
     if need is None or choice is not None or ticked is not None or pressed or need["conversation"] or \
             need["by"] != manager_name():
         return ""
-    if "recommended" in need.keys() and need["recommended"] and value == need["recommended"]:
+    if "recommended" in need.keys() and need["recommended"] and isinstance(value, str) and \
+            value.casefold() == need["recommended"].casefold():       # in any case: the app's "Done" for a kept "done"
         return " The owner pressed the answer that you recommended."    # your words, not theirs (CARD_TYPED)
     gives = (" Words give nothing on a card with Give: the access was not given. If their words ask for it, raise a "
              "new card with needs_agent, and they press Give.") if need_give_view(need) is not None else ""

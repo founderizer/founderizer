@@ -2071,7 +2071,8 @@ CARD_LINK = re.compile(r"\[([^\]\n]*)\]\([^)\n]*\)")
 CARD_TYPED = ("u.connection IS NULL AND (u.hand IS NULL OR u.hand IN ('app', 'device', 'chat')) AND "
               "(u.need_id IS NULL OR (n.chosen IS NULL AND n.chose IS NULL AND n.step_list IS NULL AND "
               "COALESCE(n.kind, '') != 'secret' AND n.run_command IS NULL AND (n.recommended IS NULL OR "
-              "u.text IS NOT n.recommended)))")      # the press of an agent's recommended words is its words
+              "lower(u.text) IS NOT lower(n.recommended))))")    # the press of an agent's recommended words, in any
+#                                                                  case (N-635: "Done" for a kept "done"), is its words
 CARD_REASON_REFUSAL = (
     "Not raised: give the item its reason. A card is your last step, because it rings the owner's phone. First decide "
     "yourself where a policy or a standing rule of the owner's lets you, check the claim of the agent that asks in the "

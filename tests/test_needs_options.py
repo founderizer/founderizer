@@ -210,6 +210,30 @@ class Options(NeedsCase):
                          " The owner pressed the answer that you recommended.")
         self.assertIn("in their own words", hub.need_words_note(row, None, None, "Refund it all", "app"))
 
+    def test_a_recommended_quick_answer_takes_the_apps_own_word(self):
+        """Card N-635 of 21 December 2026 had no options and recommended "done": the apps drew "done" as a Recommended
+        row above their own "Done". With no options, the three answers that the apps give such a card are kept in the
+        apps' own words, and a press of the recommended answer is that press in any case."""
+        def nid(said):
+            return int(said.split("N-")[1].split(".")[0])
+        for said, kept in (("done", "Done"), (" SKIP ", "Skip"), ("tell me MORE", "Tell me more")):
+            with self.subTest(said=said):
+                item = nid(self.raise_item(title=f"Is the step for {kept.lower()} over?", recommended=said))
+                self.assertEqual(self.item(item)["recommended"], kept)
+                for options in (None, []):
+                    self.assertEqual(hub.need_recommended(said, options), kept)
+        # every other answer keeps the agent's own words, and an option keeps its own
+        self.assertEqual(hub.need_recommended("done today", None), "done today")
+        self.assertEqual(hub.need_recommended("DONE", ["done", "Later"]), "done")
+        # a row of before the fix holds "done": the app's "Done" is the press of it, and so is any other case
+        old = nid(self.raise_item(title="Is the old step over?", recommended="No refund, a store credit"))
+        hub.q("UPDATE needs SET recommended='done' WHERE id=?", (old,))
+        for pressed in ("Done", "done", "DONE"):
+            with self.subTest(pressed=pressed):
+                self.assertEqual(hub.need_words_note(self.row(old), None, None, pressed, "app"),
+                                 " The owner pressed the answer that you recommended.")
+        self.assertIn("in their own words", hub.need_words_note(self.row(old), None, None, "Done, and more", "app"))
+
 
 class Choice(NeedsCase):
     """The owner's press, on the route that answers every Needs-you item."""

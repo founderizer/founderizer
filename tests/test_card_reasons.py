@@ -921,7 +921,16 @@ class Reasons(OwnerAPI):
         code, receipt = self.request(f"/ui/needs/{pressed}",
                                      self.command(answer="The release weekday stays mine to choose"))
         self.assertEqual(code, 200, receipt)
+        # and the press in another case than the stored words (N-635 held "done", and the app sent "Done")
+        cased = self.card(reason="money", options=None, recommended="The launch month stays mine to choose")
+        hub.q("UPDATE needs SET recommended='the launch month stays mine to choose' WHERE id=?", (cased,))
+        code, receipt = self.request(f"/ui/needs/{cased}", self.command(answer="The Launch Month stays mine to choose"))
+        self.assertEqual(code, 200, receipt)
+        typed = "SELECT count(*) FROM ui_requests u LEFT JOIN needs n ON n.id=u.need_id WHERE u.need_id=? AND "
+        self.assertEqual(hub.q1(typed + hub.CARD_TYPED, (cased,))[0], 0)
+        self.assertEqual(hub.q1(typed + hub.CARD_TYPED, (pressed,))[0], 0)
         for words in ("The owner keeps every release day for himself.",     # an agent's words about the owner
+                      "the launch month stays mine to choose",              # recommended words pressed in another case
                       "the release day stays my choice",                    # the manager's option, which he pressed
                       "The release weekday stays mine to choose",           # its recommended words, which he pressed
                       "Every release needs the owner's yes first.",         # nobody's
