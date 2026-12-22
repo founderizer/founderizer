@@ -363,7 +363,7 @@ class Turns(test_releases.HubUpdates):
         self.assertEqual(hub.fleet_idle(), (False, []))
         code, answer = self.press("update")
         self.assertEqual(code, 409, answer)
-        self.assertIn("waits until no turn runs: a check runs now", answer["error"])
+        self.assertIn("finishes its current work. A check is already in progress.", answer["error"])
         hub.q("UPDATE agents SET last_seen=? WHERE name='vps'", (hub.now() - 3600,))
         self.assertEqual(hub.fleet_idle(), (True, []))          # an offline helper's run reaches nothing here
 
@@ -384,7 +384,7 @@ class Turns(test_releases.HubUpdates):
             run = self.sent_check(state="sent")         # a helper's check runs: the switch cannot take the run
             code, answer = self.press("update")
             self.assertEqual(code, 409, answer)
-            self.assertIn("waits until no turn runs", answer["error"])
+            self.assertIn("finishes its current work", answer["error"])
             hub.q("UPDATE trigger_runs SET state='done' WHERE id=?", (run,))
 
     def test_a_conversation_whose_signal_the_hub_holds_runs_no_turn(self):

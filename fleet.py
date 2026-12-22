@@ -14593,6 +14593,8 @@ class Helper:
             tmux("kill-session", "-t", f"={session}:")          # a sign-in that was given up leaves no window behind
             ensure_session(session)
             start_window(session, "login", command)
+            # the code goes only into this program (login_pane_ready); Codex takes none, so its window is never asked
+            pane = login_pane_pid(session) if runtime in LOGIN_WANTS_CODE else None
             url = shown = None
             asked, answered, seen = LOGIN_SETUP_CURSOR.get(runtime), [], None
             deadline = time.monotonic() + LOGIN_URL_WAIT
@@ -14640,6 +14642,13 @@ class Helper:
                 if answered:
                     detail += f" Founderizer answered {len(answered)} of its own first-run questions first."
                 return report("failed", detail=detail + " Try again.")
+            # **Only a link on the provider's own hosts goes to the owner** (sign_in_link_ok): the app opens it, copies
+            # it and can open it by itself, so a provider that moved its sign-in elsewhere is a plain failure here.
+            if not sign_in_link_ok(runtime, url):
+                detail = (f"{label} showed its sign-in link on a site that Founderizer does not know, so it was not "
+                          f"passed on. Try again later.")
+                self.say(f"sign-in L-{lid}: {detail}")
+                return report("failed", detail=detail, timed_out=False)
             wants = runtime in LOGIN_WANTS_CODE
             link = {"url": url, "shows_code": shown, "wants_code": wants}     # sent again to a hub that lost it
             report("needs_owner", **link)
@@ -14647,7 +14656,7 @@ class Helper:
             # sign-in that failed now, not a wait to the end of the hub's quarter of an hour: the owner can start
             # again at once. The runtime is asked first, in case the sign-in was made all the same.
             try:
-                typed = self.await_login_code(lid, session, link) if wants else True
+                typed = self.await_login_code(lid, session, link, runtime, pane) if wants else True
             except Refused as e:
                 if not (extra.get("replace") or extra.get("another")):
                     reading = self.signed_in_reading(runtime)
@@ -14686,14 +14695,14 @@ class Helper:
                 if wants and kept is False:
                     failed_detail = (f"{label}'s sign-in stopped before finishing. Try again."
                                      if login_window_gone(session)
-                                     else login_screen_error(label, login_screen(session)))
+                                     else login_screen_error(label, login_screen(session, typed=True)))
                     if failed_detail:
                         time.sleep(1)
                         rechecked = self.signed_in_reading(runtime)
                         if rechecked is True and not self.sign_in_ended(runtime):
                             return done()
                         if rechecked is False:
-                            still = (login_screen_error(label, login_screen(session)) or
+                            still = (login_screen_error(label, login_screen(session, typed=True)) or
                                      (f"{label}'s sign-in stopped before finishing. Try again."
                                       if login_window_gone(session) else None))
                             if still:
@@ -15080,11 +15089,12 @@ class Helper:
         self.manager_due = True
         self.say("manager: signed in, so its session starts again")
 
-    def await_login_code(self, lid, session, link=None):
-        """Wait for the one code the owner pasted in the app, then type it into the sign-in window. True when it was
-        typed, False when the hub ended the sign-in, None when no code came in time. The code lives in this call and
-        nowhere else. It looks every second, so his code reaches the machine as he sends it. A hub that is away is
-        waited for, and one that restarted gets its link again (login_look)."""
+    def await_login_code(self, lid, session, link=None, runtime=None, pid=None):
+        """Wait for the one code the owner pasted in the app, then type it into the sign-in window of `runtime`, whose
+        program had `pid` at its start (type_login_code). True when it was typed, False when the hub ended the
+        sign-in, None when no code came in time. The code lives in this call and nowhere else. It looks every second,
+        so his code reaches the machine as he sends it. A hub that is away is waited for, and one that restarted gets
+        its link again (login_look)."""
         deadline = time.monotonic() + LOGIN_CODE_WAIT
         while time.monotonic() < deadline:
             status, data = self.login_look(lid, link, deadline)
@@ -15096,7 +15106,7 @@ class Helper:
             code = data.get("code")
             if code:
                 try:
-                    type_login_code(session, code)
+                    type_login_code(session, code, runtime, pid)
                 finally:
                     del code
                 return True
@@ -21234,10 +21244,17 @@ LOGIN_WANTS_CODE = tuple(name for name, e in RUNTIMES.items() if (e["sign_in"] o
 # How each runtime's own first-run question shows that it waits on a choice; absent for one that asks none.
 LOGIN_SETUP_CURSOR = {name: e["sign_in"]["setup_cursor"] for name, e in RUNTIMES.items()
                       if e["sign_in"] and e["sign_in"]["setup_cursor"]}
-# What may be typed into a sign-in window, and nothing else: letters, digits, dashes, and the `#` and the
-# second half that Claude's own code carries (`<code>#<state>`, about 94 characters). No space, no control
-# character and no shell or tmux metacharacter, because this text reaches a terminal as keys.
-LOGIN_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._#-]{3,200}")
+# **The hosts on which a provider's sign-in link may open, whole names only** (sign_in_link_ok): no subdomain, no
+# wildcard, no port and no user part. Claude Code 2.1.332 shows claude.ai, prints claude.com for its full link and
+# signs a console account in on platform.claude.com, and console.anthropic.com is in no build from 2.1.308 to 2.1.332
+# (T-13005 PROBES.md, and the vendor's own 2.1.308 build read on 20 December 2026). Codex signs in on auth.openai.com.
+SIGN_IN_HOSTS = {"claude": ("claude.ai", "claude.com", "platform.claude.com"), "codex": ("auth.openai.com",)}
+# A web address in what the owner pasted, where only a code may be (sign_in_code_ok): a scheme, `//`, `www.`, a host
+# name of one or more names with a port or not and then a path, or an address of digits and a port. A link can hold
+# a `#`, so the `#` alone never says that the text is a code. A code part with a `/` after its first name is refused
+# with it: the real code of T-13005 PROBES.md has none.
+CODE_WEB_ADDRESS = re.compile(
+    r"(?i)^(?:[a-z][a-z0-9+.-]*:|www\.|[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::\d+)?/|[0-9][0-9.]*:\d)|//")
 LOGIN_LABELS = {name: e["label"] for name, e in RUNTIMES.items() if e["sign_in"]}
 
 
@@ -21422,11 +21439,101 @@ def whole_link(screen, pattern):
     return None
 
 
-def login_screen(session):
+def login_screen(session, typed=False):
     """What the sign-in window shows now, as its lines. `capture-pane -p` gives the text without escapes; -J joins
-    a link that the terminal wrapped over two lines."""
+    a link that the terminal wrapped over two lines. typed: the owner's code went into this window, and its input
+    line can still show it, so every word that could be the code or a link is hidden (scrub_login_text)."""
     r = tmux("capture-pane", "-p", "-J", "-t", f"={session}:=login")
-    return SCREEN_CONTROL.sub(" ", r.stdout) if r.returncode == 0 else ""
+    screen = SCREEN_CONTROL.sub(" ", r.stdout) if r.returncode == 0 else ""
+    return scrub_login_text(screen) if typed else screen
+
+
+# A word that could be the owner's code (it holds a `#`), a link, or anything long enough to be either.
+LOGIN_TYPED_WORD = re.compile(r"\S*#\S*|https?://\S+|[A-Za-z0-9][A-Za-z0-9_.#-]{15,}")
+
+
+def scrub_login_text(text):
+    """The text of a sign-in window after the owner's code went into it, with each word that could be that code or a
+    link replaced by "[hidden]": a reading of the window after the code never holds it."""
+    return LOGIN_TYPED_WORD.sub("[hidden]", text or "")
+
+
+def sign_in_link_ok(runtime, url):
+    """True only for a link on one of that provider's own sign-in hosts (SIGN_IN_HOSTS): https, the whole host name
+    in lower case, no user part, no port, and no space, control character or backslash anywhere. A link that a
+    machine reads from the provider's window goes to the owner only when this holds."""
+    text = url if isinstance(url, str) else ""
+    if not text.startswith("https://") or "\\" in text or \
+            any(c.isspace() or unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in text):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return False
+    return port is None and parts.netloc == parts.hostname and parts.hostname in SIGN_IN_HOSTS.get(runtime, ())
+
+
+def sign_in_code_ok(runtime, text):
+    """True only for what that provider's sign-in takes back from the owner, as a whole. Claude: `<code>#<state>`, with
+    exactly one `#` and text on both sides of it, no space or control character anywhere, and no web address. So a
+    password from the clipboard, which has no `#`, is never typed into the window. No length and no alphabet is
+    asked of either part: the code part is known only from a real sign-in, and Claude Code itself never compares
+    the state part with anything (T-13005 PROBES.md). Codex takes no code back (it shows its own), so nothing is
+    ever typed for it. The hub's own check of the owner's code (hub/releases_sync.py USER_CODE) does not keep this
+    rule yet: it follows it in T-13014. The runtimes that take a code back are the table's (LOGIN_WANTS_CODE): one
+    more that takes a code of another shape changes this check."""
+    if runtime not in LOGIN_WANTS_CODE or not isinstance(text, str):
+        return False
+    if any(c.isspace() or unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in text) or CODE_WEB_ADDRESS.search(text):
+        return False
+    code, _, state = text.partition("#")
+    return bool(code) and bool(state) and "#" not in state
+
+
+def login_pane(session):
+    """The sign-in window's one pane as tmux lists it, (pane_dead, pane_pid) as text, or None when tmux lists no
+    such window or not exactly one pane. Asked with list-panes and never with display-message: for a window that is
+    gone, display-message exits 0 with another pane's values, and list-panes fails (T-13017 MAC-PANE-PID.md). A dead
+    pane's PID can be empty (macOS tmux 3.8), and an empty PID matches no PID."""
+    r = tmux("list-panes", "-t", f"={session}:=login", "-F", "#{pane_dead}\t#{pane_pid}")
+    if r.returncode != 0:
+        return None
+    lines = [line for line in (getattr(r, "stdout", "") or "").splitlines() if line.strip()]
+    if len(lines) != 1:
+        return None
+    dead, _, pid = lines[0].strip().partition("\t")
+    return dead, pid
+
+
+def login_pane_pid(session):
+    """The PID of the program in the sign-in window, as tmux lists it right after the window started: the login
+    program itself, which `exec` put in the place of the shell (runtime_login_command). None when the window is
+    gone, its pane is dead, or tmux gives no PID."""
+    pane = login_pane(session)
+    pid = pane[1] if pane and pane[0] == "0" else ""
+    return int(pid) if pid.isdigit() and int(pid) > 0 else None
+
+
+def process_alive(pid):
+    """True when a process of this user has that PID now (kill -0). One that is gone, or that belongs to another
+    user, is not the sign-in that this machine started."""
+    try:
+        os.kill(pid, 0)
+    except (OSError, OverflowError, TypeError):
+        return False
+    return True
+
+
+def login_pane_ready(session, pid):
+    """True only when the sign-in window still runs the program that it started with: its pane is alive
+    (pane_dead 0), its pane PID is the one recorded at the start, and that process exists. Each of the three is
+    needed: a pane kept after its program ended keeps the old PID, and a respawned pane is alive with a new one
+    (T-13005 probe c). The window's program name is never compared: it can be a version number. A tmux that does
+    not answer, a window that is gone and an empty PID fail it (login_pane)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    return login_pane(session) == ("0", str(pid)) and process_alive(pid)
 
 
 # **A sign-in that ended after the owner's code, while its window still stands.** Claude Code 2.1.339's `/login`
@@ -21490,19 +21597,27 @@ def login_screen_error(label, screen):
     return None
 
 
-def type_login_code(session, code):
-    """The one code the provider gave the owner, into the window that is waiting for it. Letters, digits and dashes
-    only: anything else would act as keys in that terminal. The code is never printed or kept."""
-    if not LOGIN_CODE.fullmatch(code or ""):
+def type_login_code(session, code, runtime, pid):
+    """The one code the provider gave the owner, into the window that is waiting for it, only when it is that
+    provider's code (sign_in_code_ok) and only while the window runs the program it started with, the PID recorded
+    at its start (login_pane_ready, asked again right before each key). It goes as literal text (`send-keys -l`),
+    and then the window's scrollback is cleared. The code is never printed or kept, also not in a refusal.
+
+    One race is left: `send-keys` names the window (`=<session>:=login`), not the pane that the check read, so any
+    new window or pane of that name between the check and the key gets it, and so does a process that is given the
+    same PID in the same pane. Only this helper makes that window, and it ends the session before it makes one, so
+    that is a narrow window, but the check cannot close it."""
+    if not sign_in_code_ok(runtime, code):
         raise Refused("that is not a sign-in code")
-    if login_window_gone(session):
-        raise Refused("the sign-in window did not take the code")
     target = f"={session}:=login"
     for keys in (("-l", "--", code), ("Enter",)):
         if keys == ("Enter",):
             time.sleep(0.6)             # let the window take the text in before the Enter
+        if not login_pane_ready(session, pid):
+            raise Refused("the sign-in window did not take the code")
         if tmux("send-keys", "-t", target, *keys).returncode != 0:
             raise Refused("the sign-in window did not take the code")
+    tmux("clear-history", "-t", target)
 
 
 def do_signin(name, agent, task="", job=None):

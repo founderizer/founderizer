@@ -71,7 +71,8 @@ BEFORE = {
         "mcp_servers": True, "app_server": False, "switch": True, "session_settings": True, "token_in_env": False,
         "local_model": None,
         "model_flags": {"model": ["--model", "{}"], "effort": ["--effort", "{}"]},
-        "sign_in_url": r"https://(?:claude\.ai|claude\.com|console\.anthropic\.com)/[A-Za-z0-9/_?=&.%#+-]{0,2000}",
+        # platform.claude.com in the place of console.anthropic.com since T-13012 (T-13005 PROBES.md)
+        "sign_in_url": r"https://(?:claude\.ai|claude\.com|platform\.claude\.com)/[A-Za-z0-9/_?=&.%#+-]{0,2000}",
         "shows_code": None,
         "wants_code": True,
         "no_sign_in": None,

@@ -313,7 +313,7 @@ class ScreenFailure(unittest.TestCase):
             (hold,) = self.holds(tid)
             self.assertEqual((hold["state"], hold["released_by"], hold["resume_mode"]), ("released", "hub", "resume"), end)
             self.assertEqual(hub.q1("SELECT attempt FROM tasks WHERE id=?", (tid,))["attempt"], 2, end)
-            self.assertIn("A sign-in of Codex ended on its server", self.said("manager")[-1], end)
+            self.assertIn("Codex was signed out on its server", self.said("manager")[-1], end)
 
     def test_a_sign_in_of_one_agent_resumes_the_task_of_the_agent_beside_it_of_the_same_os_user(self):
         """The agents of one OS user keep one sign-in of each provider, and the owner can start it from the row of

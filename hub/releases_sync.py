@@ -582,7 +582,7 @@ def start_machine_login(agent, runtime, replace=False):
     if why:
         raise Refusal(409, why)
     if runtime not in LOGIN_RUNTIMES:
-        raise Refusal(400, "runtime must be claude or codex")
+        raise Refusal(400, "Choose Claude or ChatGPT.")
     open_one = open_login(agent)
     if open_one:
         return {"agent": agent, "login": login_view(open_one, live=False), "changed": False}
@@ -591,13 +591,13 @@ def start_machine_login(agent, runtime, replace=False):
     # its provider refuses the account that the machine holds (account_refused): its sign-in signs that one out first
     replace = replace or account_refused(agent, runtime) is not None
     if signed_in and not replace:
-        raise Refusal(409, f"{runtime_label(runtime)} is signed in on this server. Use another account signs it "
-                           f"out first.")
+        raise Refusal(409, (f"{runtime_label(runtime)} is signed in on this server. Switching accounts will sign out "
+                            "the current account first."))
     if signed_in and runtime not in LOGIN_OUT_RUNTIMES:
-        raise Refusal(409, f"Founderizer drives no {runtime_label(runtime)} sign-out, so it cannot change the "
-                           f"account on this server. Sign out there yourself, then sign in.")
+        raise Refusal(409, (f"Founderizer can't sign you out of {runtime_label(runtime)} on this server. To switch "
+                            "accounts, sign out on the server, then sign in with the other account."))
     if not q1("SELECT last_seen FROM agents WHERE name=? AND last_seen>?", (agent, now() - MACHINE_STALE)):
-        raise Refusal(409, f"{shown_role(agent)} is not answering. Check that its server is on.")
+        raise Refusal(409, f"{shown_role(agent)} isn't responding. Check that its server is on.")
     # **A sign-out stops every agent that keeps this sign-in**, not only the one whose row the owner pressed: the agents
     # of one OS user keep one sign-in of each provider (sign_in_agents), so a switch from one agent's row signed the
     # others out in the middle of a running turn. And a replace while no recent reading says (None) can meet a
@@ -605,11 +605,12 @@ def start_machine_login(agent, runtime, replace=False):
     for name in ([agent] + sign_in_shared(agent).get(runtime, []) if signed_in or (replace and said is None) else []):
         busy = sign_out_busy(name)
         if busy and name == agent:
-            raise Refusal(409, f"{shown_role(agent)} has {busy_words(busy)}. A sign-out stops it, so finish or stop "
-                               f"that first.")
+            raise Refusal(409, (f"{shown_role(agent)} has {busy_words(busy)}. Signing out will stop it. "
+                                "Finish or stop it first."))
         if busy:
-            raise Refusal(409, f"{shown_role(name)} uses the same {runtime_label(runtime)} sign-in on this server and "
-                               f"has {busy_words(busy)}. A sign-out stops it too, so finish or stop that first.")
+            raise Refusal(409, (f"{shown_role(name)} uses the same {runtime_label(runtime)} account on this server and "
+                                f"has {busy_words(busy)}. Signing out will stop that work too. Finish or "
+                                "stop it first."))
     t0, state = now(), "signing_out" if signed_in else "starting"
     lid = ins("INSERT INTO signin_jobs(agent,runtime,state,created,updated) VALUES(?,?,?,?,?)",
               (agent, runtime, state, t0, t0))
@@ -629,16 +630,17 @@ def give_login_code(agent, code):
     It is held in memory for one reader and is never written down."""
     row = open_login(agent)
     if row is None:
-        raise Refusal(409, "this server has no sign-in waiting. Start one in the app.")
+        raise Refusal(409, "There's no sign-in in progress on this server. Start one in the app.")
     live = LIVE_LOGINS.get(row["id"]) or {}
     # A hub that restarted has no live part until the machine sends its link again (send_link): a code the owner
     # sends in those seconds is taken all the same when the runtime is one that waits for a code back.
     wants = live.get("wants_code") if live.get("url") else \
         ((RUNTIMES.get(row["runtime"]) or {}).get("sign_in") or {}).get("wants_code")
     if row["state"] != "needs_owner" or not wants:
-        raise Refusal(409, f"this sign-in is {row['state']} and is not waiting for a code.")
+        raise Refusal(409, f"Sign-in status: {row['state']}. No code is needed right now.")
     if not USER_CODE.fullmatch(code or ""):
-        raise Refusal(400, "the code is 4 to 41 characters of letters, digits and dashes, as the provider gave it.")
+        raise Refusal(400, ("Enter the code from your provider. Use 4 to 41 characters, with letters, numbers and "
+                            "hyphens only."))
     live["code"], live["code_at"] = code, now()
     LIVE_LOGINS[row["id"]] = live
     q("UPDATE signin_jobs SET state='signing_in', detail=?, updated=? WHERE id=?",
@@ -850,8 +852,8 @@ def sign_in_resumes(agent, runtime):
                 release_hold(t["id"], "check", "hub",
                              note=f"The hub resumed it because a sign-in of {label} ended on your server after your "
                                   f"session ended with an error.",
-                             why=f"A sign-in of {label} ended on its server, and no turn of {label} had ended there "
-                                 f"by itself since its session ended with an error.")
+                             why=(f"{label} was signed out on its server. Since the last error, {label} hasn't "
+                                  "finished a task on its own there."))
             except ToolError as e:
                 why_not = str(e)
         if why_not:
@@ -1073,7 +1075,7 @@ def fleet_id():
             raise ValueError(cloud_fleet_mismatch(found, fleet))
         if not found:
             if not fleet:
-                raise ValueError("this Founderizer Cloud hub takes its fleet id from hub.json, which it could not take")
+                raise ValueError("Founderizer Cloud couldn't find your team ID in the workspace settings.")
             kv_set("fleet_id", fleet)
             found = fleet
         return found
@@ -1357,12 +1359,11 @@ def store_entitlement(token, renews=None):
     claims = releases.read_entitlement(token, entitlement_keys())
     held = kv_get("fleet_id")
     if held and claims["fleet"] != held:
-        raise Refusal(409, f"this entitlement is for fleet {claims['fleet']}, and this fleet is {held}")
+        raise Refusal(409, f"This license is for team {claims['fleet']}. Your team ID is {held}.")
     with LOCK:
         kept = q1("SELECT verified FROM entitlement WHERE id=1")
         if not claims["verified"] and kept and kept["verified"]:
-            raise Refusal(409, "this fleet keeps an entitlement that our entitlement key signed, and our entitlement "
-                               "key did not sign this one")
+            raise Refusal(409, "Founderizer couldn't verify the new license. Your team will keep its current license.")
         if not held:
             kv_set("fleet_id", claims["fleet"])
         q("INSERT INTO entitlement(id,fleet,token,plan,until,machines,agents,verified,stored,ended,ended_word,renews) "
@@ -1670,7 +1671,8 @@ def licence_users(team=None, strict=False):
                 except Exception:
                     print_fault()
                     if strict:
-                        raise Refusal(503, "The licences cannot be counted now. Try again in a minute.",
+                        raise Refusal(503, ("Founderizer can't check the number of licenses right now. Try again in a "
+                                            "minute."),
                                       extra={"code": "licence_count_failed"}) from None
                     links = None
             if any(person_reaches(effective, agent) is None for agent in agents_reached):
@@ -2481,12 +2483,13 @@ def start_release_work(applying, automatic=False, fetch=None, take=False, look=F
     because `selftest.py` and `fleet.py verify` run on the released code before anything is published."""
     with _release_lock:
         if release_running():
-            raise Refusal(409, "this fleet is already checking or updating; wait for that to finish")
+            raise Refusal(409, "Founderizer is already checking for updates or installing one. Wait for it to finish.")
         if applying and not automatic:      # the automatic sweep polls first: a release it finds may wait (plan P0)
             idle, busy = fleet_idle()
             if not idle and not release_switches():     # it waits for a gap, as the sweep (reader B, 4)
-                raise Refusal(409, "this fleet is working, and an update waits until no turn runs: "
-                                   + (", ".join(tref(t) for t in busy[:6]) if busy else "a check runs now"))
+                raise Refusal(409, "The update will start when your team finishes its current work. "     # no task code: the owner reads it
+                                   + ("%d task%s still running." % (len(busy), " is" if len(busy) == 1 else "s are")
+                                      if busy else "A check is already in progress."))
             going = copies_going()
             if going:
                 raise Refusal(409, code="update_waits_for_copy", names={"copy": ", ".join(going)})
@@ -2634,8 +2637,9 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
             except sqlite3.Error as e:
                 # No copy, no schema check, and the one thing worse than an unchecked release is an unchecked
                 # release on a hub that cannot even read its own records. The fleet keeps what it runs.
-                release_ends(row["id"], {"state": releases.KEPT, "step": "schema", "says": f"this fleet's records "
-                             f"could not be copied for the schema check, so no release is taken: {e}",
+                release_ends(row["id"], {"state": releases.KEPT, "step": "schema", "says": (
+                             "Founderizer couldn't copy your team's data to check whether the update is compatible. "
+                             f"The update wasn't installed. {e}"),
                              "cause": releases.room_cause(None, str(e))}, automatic, pushed=False)
                 return
             # W2: the checks run at the lowest priority and, where systemd gives it, in a scope with a memory limit

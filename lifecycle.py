@@ -1123,7 +1123,9 @@ RUNTIMES = {
         # "Select login method". `ready_runtime_config` answers those in the runtime's own file; this is what the
         # helper watches for when a question stands there anyway (a new one, or a version that asks it again).
         "sign_in": {"args": ["/login"],
-                    "url": re.compile(r"https://(?:claude\.ai|claude\.com|console\.anthropic\.com)/[A-Za-z0-9/_?=&.%#+-]{0,2000}"),
+                    # The hosts of fleet.SIGN_IN_HOSTS: no build from 2.1.308 to 2.1.332 names console.anthropic.com,
+                    # and a console account signs in on platform.claude.com (T-13005 PROBES.md).
+                    "url": re.compile(r"https://(?:claude\.ai|claude\.com|platform\.claude\.com)/[A-Za-z0-9/_?=&.%#+-]{0,2000}"),
                     "shows_code": None, "wants_code": True,
                     "setup_cursor": re.compile(r"(?m)^[^\S\n]*[\u276f\u203a>]\s+\S")},
         "sign_out": {"args": ["/logout"]},

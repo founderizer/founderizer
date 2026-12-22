@@ -20,6 +20,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -42,7 +43,9 @@ from leftovers import ROOT, hub_source, removed_when_gone, scratch_home, when_go
 
 CLAUDE_URL = "https://claude.ai/oauth/authorize?code=1&state=abc"
 CODEX_URL = "https://auth.openai.com/activate?user_code=WXYZ-1234"
-CODE = "AbCd-1234-EfGh"             # what the provider gives the owner, and the one thing that must leave no trace
+# What the provider gives the owner, and the one thing that must leave no trace. Claude's is `<code>#<state>`, and only
+# such a text is ever typed into its window (fleet.sign_in_code_ok).
+CODE = "AbCd-1234-EfGh#St4te-Xy_9"
 KIT = Path(ROOT)
 REAL_SLEEP = time.sleep             # the test's own waits, while a helper under test sleeps a stand-in
 FAKE_TOKEN = "fake-token-" + "Q7x" * 14      # a credential's shape on a screen: it reaches no row, line or word
@@ -95,13 +98,18 @@ class Window:
     """fleet.tmux's stand-in for the sign-in's own window: the screens before the owner's code, then `after` from the
     Enter that follows the code, one at each read and the last one staying. A screen of None is a window whose program
     ended: tmux has no such window any more. panes: what list-panes answers while the window runs, as (returncode,
-    stdout, stderr). It keeps which commands were asked, and no key that was sent."""
+    stdout, stderr); a list-panes for the pane's PID takes only whether it is dead from it, so a tmux that cannot
+    say whether the window is gone after the code does not stop the code from going in. It keeps which commands were
+    asked, and no key that was sent."""
 
     GONE = (1, "", "can't find window: login")
 
-    def __init__(self, before=(LINK_SCREEN,), after=(None,), panes=(0, "0\n", "")):
+    def __init__(self, before=(LINK_SCREEN,), after=(None,), panes=(0, "0\n", ""), pids=None):
         self.before, self.after, self.panes = list(before), list(after), panes
         self.entered, self.asked = False, []
+        # pids: the pane's PID at each list-panes that asks for it, the last one staying. This test's own process by
+        # default, so that the helper's `kill -0` finds it alive (fleet.login_pane_ready).
+        self.pids = list(pids or (os.getpid(),))
 
     def shown(self, read):
         screens = self.after if self.entered else self.before
@@ -113,8 +121,19 @@ class Window:
         if args[0] == "capture-pane":
             screen = self.shown(read=True)
             answer = self.GONE if screen is None else (0, screen, "")
+        elif args[0] == "list-panes" and "#{pane_pid}" in args[-1]:
+            pid = self.pids.pop(0) if len(self.pids) > 1 else self.pids[0]
+            dead = "1" if self.panes[0] == 0 and self.panes[1].split("\n")[0] == "1" else "0"
+            if self.shown(read=False) is None:
+                answer = self.GONE
+            else:
+                answer = (0, f"{dead}\t{pid}\n" if "#{pane_dead}" in args[-1] else f"{pid}\n", "")
         elif args[0] == "list-panes":
             answer = self.GONE if self.shown(read=False) is None else self.panes
+        elif args[0] == "display-message":
+            # tmux answers a display-message for a window that is gone with exit 0 and ANOTHER pane's values (T-13017
+            # MAC-PANE-PID.md): here, a live pane with the PID recorded at the start, so a check that asks it is fooled.
+            answer = (0, f"0\t{self.pids[0]}\n" if "#{pane_dead}" in args[-1] else f"{self.pids[0]}\n", "")
         elif args[0] == "send-keys" and args[-1] == "Enter":
             self.entered = True
         return subprocess.CompletedProcess(["tmux", *args], *answer)
@@ -255,7 +274,7 @@ class Signin(Machines):
         self.reports("solo", seen=hub.MACHINE_STALE + 60)
         code, answer = self.start()
         self.assertEqual(code, 409, answer)
-        self.assertEqual("Solo is not answering. Check that its server is on.", answer["error"])
+        self.assertEqual("Solo isn't responding. Check that its server is on.", answer["error"])
 
     def test_a_sign_in_reading_from_an_hour_ago_does_not_refuse_the_sign_in(self):
         """A machine whose last reading said "signed in" and whose credential has gone since must not be refused
@@ -287,7 +306,7 @@ class Signin(Machines):
         self.assertEqual((seen["url"], seen["shows_code"], seen["wants_code"]), (CODEX_URL, "WXYZ-1234", False))
         code, answer = self.send_code()
         self.assertEqual(code, 409, answer)
-        self.assertIn("not waiting for a code", answer["error"])
+        self.assertIn("No code is needed right now", answer["error"])
 
     def test_the_code_goes_to_the_machine_once(self):
         lid = self.open_one()
@@ -304,7 +323,7 @@ class Signin(Machines):
         self.start()                        # starting, not needs_owner yet
         code, answer = self.send_code()
         self.assertEqual(code, 409, answer)
-        self.assertIn("not waiting for a code", answer["error"])
+        self.assertIn("No code is needed right now", answer["error"])
 
     def test_the_shape_of_a_code_is_checked(self):
         self.open_one()
@@ -657,7 +676,7 @@ class AnotherAccount(Machines):
         self.signed_in()
         code, answer = self.start()
         self.assertEqual(code, 409, answer)
-        self.assertIn("Use another account signs it out first", answer["error"])
+        self.assertIn("Switching accounts will sign out the current account first", answer["error"])
         self.assertEqual(self.count("signin_jobs"), 0)
 
     def test_another_account_signs_out_first_in_the_same_job(self):
@@ -752,11 +771,11 @@ class AnotherAccount(Machines):
         self.assertEqual(code, 409, answer)
         self.assertIn("has 1 task running", answer["error"])
         self.assertNotIn("T-7", answer["error"])
-        self.assertIn("stops it", answer["error"])
+        self.assertIn("has 1 task running. Signing out will stop it.", answer["error"])
         self.working("ivy")
         code, answer = self.start(replace=True)
         self.assertEqual(code, 409, answer)
-        self.assertIn("uses the same Claude Code sign-in", answer["error"])
+        self.assertIn("uses the same Claude Code account on this server", answer["error"])
         self.assertIn(hub.shown_role("ivy"), answer["error"])
         self.assertEqual(self.count("signin_jobs"), 0)
         rows = self.request("/ui/machines?db=test-generation")[1]["machines"]
@@ -833,7 +852,7 @@ class AnotherAccount(Machines):
         with patch.object(hub, "LOGIN_OUT_RUNTIMES", ()):
             code, answer = self.start(runtime="codex", replace=True)
         self.assertEqual(code, 409, answer)
-        self.assertIn("sign out there yourself", answer["error"].lower())
+        self.assertIn("sign out on the server", answer["error"])
 
     def test_replace_is_part_of_the_command_body(self):
         """So a repeat of one request_id is the same request, and a change of mind is a new one."""
@@ -976,7 +995,7 @@ class HubRestart(Machines):
                                                   "report_soon": lambda _self: None})()
         helper.signed_in = lambda _runtime: bool(typed)             # the runtime signs in with the owner's code
 
-        def type_code(_session, code):
+        def type_code(_session, code, *_runtime_and_pid):
             typed.append(code)
             steps.append("typed")
 
@@ -998,6 +1017,7 @@ class HubRestart(Machines):
                    patch.object(fleet, "login_screen",
                                 lambda *a, **k: f"Use the url below to sign in:\n  {CLAUDE_URL}\n"),
                    patch.object(fleet, "type_login_code", type_code),
+                   patch.object(fleet, "login_pane_pid", lambda *_: 4242),    # its window's program at the start
                    patch.object(fleet.time, "sleep", lambda seconds: REAL_SLEEP(min(seconds, 0.02)))]
         for one in patches:
             one.start()
@@ -1127,15 +1147,18 @@ class HelperSide(unittest.TestCase):
         self.assertEqual(fleet.LOGIN_SHOWN_CODE["codex"].search("your code is WXYZ-1234 ok").group(0), "WXYZ-1234")
 
     def test_only_a_code_is_ever_typed_into_the_window(self):
-        """A terminal takes control characters as keys, so anything but letters, digits and dashes is refused before
+        """A terminal takes control characters as keys, so anything that is not the provider's code is refused before
         it reaches send-keys."""
-        typed = []
-        with patch.object(fleet, "tmux", lambda *a, **k: typed.append(a) or type("R", (), {"returncode": 0})()):
-            fleet.type_login_code("fleet-login-solo", CODE)
-        self.assertIn(("send-keys", "-t", "=fleet-login-solo:=login", "-l", "--", CODE), typed)
+        window = Window(before=["  Paste code here if prompted >"])
+        with patch.object(fleet, "tmux", window), patch.object(fleet, "time", FleetClock()):
+            fleet.type_login_code("fleet-login-solo", CODE, "claude", os.getpid())
+        self.assertEqual(window.asked.count("send-keys"), 2)
         for bad in ("a b", "code\nEnter", "C-c", "x;id", "", "a" * 260, "..", "$(id)"):
-            with self.assertRaises(fleet.Refused, msg=bad):
-                fleet.type_login_code("fleet-login-solo", bad)
+            asked = []
+            with patch.object(fleet, "tmux", lambda *a, **k: asked.append(a)), \
+                    self.assertRaises(fleet.Refused, msg=bad):
+                fleet.type_login_code("fleet-login-solo", bad, "claude", os.getpid())
+            self.assertEqual(asked, [], bad)
 
     def test_the_helper_takes_a_sign_in_to_the_owner_without_hitting_an_error(self):
         """The whole helper half, driven once with stand-ins: it finds the runtime, starts the provider's flow and
@@ -1641,11 +1664,15 @@ class HelperSide(unittest.TestCase):
         self.assertEqual(fleet.login_prompt_line(""), "")
 
     def test_the_link_is_taken_on_every_host_that_provider_signs_in_on(self):
-        """Its own `/login` printed `claude.com` on 20 October 2026, and the pattern did not know that host."""
-        for host in ("claude.ai", "claude.com", "console.anthropic.com"):
+        """Its own `/login` printed `claude.com` on 20 October 2026, and the pattern did not know that host. A console
+        account signs in on platform.claude.com, and no build from 2.1.308 to 2.1.332 names console.anthropic.com
+        (T-13005 PROBES.md), so that host is no longer read."""
+        for host in ("claude.ai", "claude.com", "platform.claude.com"):
             link = f"https://{host}/cai/oauth/authorize?code=1&state=abc"
             self.assertEqual(fleet.LOGIN_URLS["claude"].search(f"  {link}\n").group(0), link, host)
+            self.assertTrue(fleet.sign_in_link_ok("claude", link), host)
         self.assertIsNone(fleet.LOGIN_URLS["claude"].search("https://claude.ai.example.com/login"))
+        self.assertIsNone(fleet.LOGIN_URLS["claude"].search("https://console.anthropic.com/oauth/authorize?code=1"))
 
     def test_a_runtime_that_asks_nothing_is_never_pressed(self):
         """Codex prints its link and its code straight away. Nothing may send a key into that window."""
@@ -1727,9 +1754,10 @@ class HelperSide(unittest.TestCase):
         """What Claude gives the owner is `<code>#<state>`, about 94 characters. The guard used to allow 41 and no
         `#`, so the one code the owner pasted was refused as "not a sign-in code" (18 October 2026)."""
         real = "VxtFT9Oo890dA8gBxf4CHfcyon3vHUOiMrTMEFWEbqWUhbgT#vq7vbuuIdwu-85gAv8YPcnITodu8Lr734NARYouexJg"
-        typed = []
-        with patch.object(fleet, "tmux", lambda *a, **k: typed.append(a) or type("R", (), {"returncode": 0})()):
-            fleet.type_login_code("fleet-login-solo", real)
+        typed, window = [], Window(before=["  Paste code here if prompted >"])
+        with patch.object(fleet, "tmux", lambda *a, **k: typed.append(a) or window(*a)), \
+                patch.object(fleet, "time", FleetClock()):
+            fleet.type_login_code("fleet-login-solo", real, "claude", os.getpid())
         self.assertIn(("send-keys", "-t", "=fleet-login-solo:=login", "-l", "--", real), typed)
 
     def test_the_runtimes_own_first_screen_is_answered_before_anybody_waits_at_it(self):
@@ -1862,7 +1890,7 @@ class HelperSide(unittest.TestCase):
             if clock is not None:
                 clock[0] += seconds
 
-        def type_code(_session, code):
+        def type_code(_session, code, *_runtime_and_pid):
             typed.append(code)
             steps.append(("typed", None))
 
@@ -1875,6 +1903,7 @@ class HelperSide(unittest.TestCase):
                    patch.object(fleet, "start_window", lambda *a, **k: steps.append(("window", None))),
                    patch.object(fleet, "login_screen", lambda *a, **k: screen),
                    patch.object(fleet, "type_login_code", type_code),
+                   patch.object(fleet, "login_pane_pid", lambda *_: 4242),    # its window's program at the start
                    patch.object(fleet.time, "sleep", sleep)]
         if clock is not None:
             patches.append(patch.object(fleet.time, "monotonic", lambda: clock[0]))
@@ -2188,30 +2217,37 @@ class HelperSide(unittest.TestCase):
         self.assertNotIn("list-panes", window.asked)
 
     def test_a_window_that_cannot_take_the_code_is_never_typed_into(self):
-        """type_login_code asks tmux first: a window that is gone, or whose pane is dead (a tmux configuration that
-        keeps exited panes), gets no key. A window that runs, or one that tmux cannot say anything of, gets the code."""
-        for answer, refused in (((0, "1\n", ""), True), ((1, "", "can't find window: login"), True),
+        """type_login_code asks tmux first: a window that is gone, whose pane is dead (a tmux configuration that
+        keeps exited panes), that runs another program than the one recorded at its start, or that tmux cannot say
+        anything of, gets no key. Only a live pane with the recorded PID gets the code (brief invariant 3: until 20
+        December 2026 a tmux that did not answer got the code all the same). Only list-panes is asked: display-message
+        answers for a gone window with another pane's values, here a live one with the recorded PID. A dead pane on
+        macOS tmux 3.8 has an empty PID, and a window with two panes is not the one that was started."""
+        me = os.getpid()
+        for answer, refused in (((0, f"1\t{me}\n", ""), True), ((1, "", "can't find window: login"), True),
                                 ((1, "", "can't find pane: %3"), True),
                                 ((1, "", "can't find session: fleet-login-solo"), True),
                                 ((1, "", "no server running on /tmp/tmux-501/default"), True),
-                                ((0, "0\n", ""), False), ((0, "1\n0\n", ""), False), ((0, "", ""), False),
-                                ((124, "", "timed out"), False),
-                                ((1, "", "protocol version mismatch (client 8, server 7)"), False)):
+                                ((0, "", ""), True), ((124, "", "timed out"), True),
+                                ((1, "", "protocol version mismatch (client 8, server 7)"), True),
+                                ((0, f"0\t{me + 1}\n", ""), True), ((0, "1\t\n", ""), True), ((0, "0\t\n", ""), True),
+                                ((0, f"0\t{me}\n0\t{me}\n", ""), True), ((0, f"0\t{me}\n", ""), False)):
             with self.subTest(answer=answer):
                 asked = []
 
                 def tmux(*args, answer=answer, **_):
                     asked.append(args[0])
-                    return subprocess.CompletedProcess(["tmux", *args],
-                                                       *(answer if args[0] == "list-panes" else (0, "", "")))
+                    lie = (0, f"0\t{me}\n", "") if args[0] == "display-message" else (0, "", "")
+                    return subprocess.CompletedProcess(["tmux", *args], *(answer if args[0] == "list-panes" else lie))
                 with patch.object(fleet, "tmux", tmux), patch.object(fleet, "time", FleetClock()):
                     if refused:
                         with self.assertRaises(fleet.Refused):
-                            fleet.type_login_code("fleet-login-solo", CODE)
+                            fleet.type_login_code("fleet-login-solo", CODE, "claude", me)
                         self.assertEqual(asked, ["list-panes"])
                     else:
-                        fleet.type_login_code("fleet-login-solo", CODE)
-                        self.assertEqual(asked, ["list-panes", "send-keys", "send-keys"])
+                        fleet.type_login_code("fleet-login-solo", CODE, "claude", me)
+                        self.assertEqual(asked, ["list-panes", "send-keys", "list-panes", "send-keys",
+                                                 "clear-history"])
 
     def test_a_window_that_did_not_take_the_code_fails_the_sign_in_at_once(self):
         """The machine's status first, then the failure, in seconds and not at the hub's limit, and done where the
@@ -2257,6 +2293,175 @@ class HelperSide(unittest.TestCase):
                 order = self.machine_signs_in(Window(before=[None]), readings, extra=extra)[0]
                 self.assertEqual(order, ["status", "failed"])
                 self.assertEqual(readings, [True, True], "nothing was asked after the window ended")
+
+    # ---- the hardened code entry and link check (setup and relink brief, invariant 3; T-13005 PROBES.md)
+
+    def test_only_claudes_code_and_state_pass_the_code_check(self):
+        """One `#` with text on both sides, nothing that a terminal takes as a key, and no web address. Neither part
+        has a length or an alphabet rule: the code part is known only from a real sign-in."""
+        real = "VxtFT9Oo890dA8gBxf4CHfcyon3vHUOiMrTMEFWEbqWUhbgT#vq7vbuuIdwu-85gAv8YPcnITodu8Lr734NARYouexJg"
+        for good in (CODE, "x#y", real, "a" * 300 + "#" + "b" * 300, "c\u00f6de~1#st.ate=2"):
+            self.assertTrue(fleet.sign_in_code_ok("claude", good), good)
+        for bad in ("", "#", "code#", "#state", "a#b#c", "code##state", "co de#state", "code#sta te", "code#state\n",
+                    "\ncode#state", "code\t#state", "code#state\r", "code\x1b[A#state", "code#\x03", "code\u200b#state",
+                    "code\u2028#state", "https://claude.ai/oauth/x#state", "http://127.0.0.1:54545/callback?code=1#s",
+                    "//claude.ai/x#y", "claude.ai/oauth/code#state", "www.example.com#top", "javascript:alert(1)#x",
+                    "data:text/html,x#y", "123456", "1234-5678",
+                    # no scheme: an address and port, then a path, and a host of one name with a path (T-13090 F2)
+                    "127.0.0.1:54545/callback?code=1#s", "10.0.0.5:80/x#y", "localhost/cb#s", "127.0.0.1:54545#s"):
+            self.assertFalse(fleet.sign_in_code_ok("claude", bad), repr(bad))
+        for runtime in ("codex", "grok", "", None):         # Codex shows its own code and takes none back
+            self.assertFalse(fleet.sign_in_code_ok(runtime, CODE), runtime)
+        for not_text in (None, 7, b"code#state", ["code#state"]):
+            self.assertFalse(fleet.sign_in_code_ok("claude", not_text), not_text)
+
+    def test_a_password_from_the_clipboard_is_never_typed(self):
+        """What a person may have on the clipboard instead of the code: a password, with or without symbols. None of
+        it has the `#` of Claude's code, so no key reaches the window and the refusal does not repeat it."""
+        for password in ("correct-Horse9!battery", "hunter2", "P@ssw0rd$2026", "Tr0ub4dor&3 staple", "s3cr3t\n"):
+            asked = []
+            with patch.object(fleet, "tmux", lambda *a, **k: asked.append(a)), \
+                    self.assertRaises(fleet.Refused) as refused:
+                fleet.type_login_code("fleet-login-solo", password, "claude", os.getpid())
+            self.assertEqual(asked, [], "tmux was not even asked")
+            self.assertNotIn(password.strip(), str(refused.exception))
+        # The whole sign-in: the hub hands such a text on, and the machine fails it in its own words.
+        window = Window(after=[FINISHING_SCREEN])
+        order, posts, said, _clock = self.machine_signs_in(
+            window, [False, False, False], look=lambda *_: (200, {"stop": False, "code": "correct-Horse9!battery"}))
+        self.assertEqual(order, ["needs_owner", "status", "failed"])
+        self.assertNotIn("send-keys", window.asked)
+        self.assertNotIn("correct-Horse9!battery", json.dumps(posts) + "\n".join(said))
+
+    def test_the_link_check_takes_only_the_providers_whole_hosts(self):
+        for runtime, good in (("claude", "https://claude.ai/oauth/authorize?Xabc"),
+                              ("claude", "https://claude.com/cai/oauth/authorize?code=true&state=abc"),
+                              ("claude", "https://platform.claude.com/oauth/authorize?code=true#frag"),
+                              ("codex", CODEX_URL), ("codex", "https://auth.openai.com/codex/device")):
+            self.assertTrue(fleet.sign_in_link_ok(runtime, good), good)
+        for runtime, bad in (("claude", "https://claude.ai.example.com/login"), ("claude", "https://evilclaude.ai/x"),
+                             ("claude", "https://claude.ai@evil.example/x"), ("claude", "https://user:pw@claude.ai/x"),
+                             ("claude", "https://@claude.ai/x"), ("claude", "https://claude.ai:8443/x"),
+                             ("claude", "https://claude.ai:443/x"), ("claude", "http://claude.ai/x"),
+                             ("claude", "HTTPS://claude.ai/x"), ("claude", "https://CLAUDE.AI/x"),
+                             ("claude", "https://claude.ai./x"), ("claude", "https://www.claude.ai/x"),
+                             ("claude", "https://console.anthropic.com/oauth/authorize"),
+                             ("claude", "https://cla\u0430ude.ai/x"), ("claude", "https://xn--claude-2ya.ai/x"),
+                             ("claude", "https://claude.ai\\@evil.example/x"), ("claude", "https://claude.ai/x y"),
+                             ("claude", "https://claude.ai/x\n"), ("claude", "https://claude.ai/\u202ex"),
+                             ("claude", "https://[::1]/x"), ("claude", "https://claude.ai:bad/x"),
+                             ("claude", "javascript:alert(1)"), ("claude", ""), ("claude", None),
+                             ("claude", "https://auth.openai.com/activate"), ("codex", "https://claude.ai/x"),
+                             ("codex", "https://auth.openai.com.evil.example/x"), ("grok", "https://claude.ai/x")):
+            self.assertFalse(fleet.sign_in_link_ok(runtime, bad), (runtime, bad))
+
+    def test_a_link_on_a_host_the_provider_moved_to_is_not_passed_on(self):
+        """Should a provider print its sign-in link on another site, the owner gets a plain failure and no link."""
+        screen = "  Browser didn't open? Use the url below to sign in:\n  https://claude.ai.example.com/oauth/x\n"
+        with patch.dict(fleet.LOGIN_URLS, {"claude": re.compile(r"https://\S+")}):
+            order, posts, said, _clock = self.machine_signs_in(Window(before=[screen]), [False])
+        self.assertEqual([p["state"] for p in posts], ["failed"])
+        self.assertEqual((posts[0]["detail"], posts[0]["timed_out"]),
+                         ("Claude Code showed its sign-in link on a site that Founderizer does not know, so it was not "
+                          "passed on. Try again later.", False))
+        self.assertNotIn("example.com", json.dumps(posts) + "\n".join(said))
+
+    def test_the_code_goes_only_into_the_program_recorded_at_the_start(self):
+        """The pane is alive, its PID is the one recorded at the start, and that process exists, asked right before
+        each key. A respawned pane (a new PID), a pane kept after its program ended (the old PID, dead), a process
+        that is gone, and no PID recorded all get no key."""
+        me = os.getpid()
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        for what, pid, answers, sent in (
+                ("the same live program", me, [f"0\t{me}"], 2),
+                ("a respawned pane", me, [f"0\t{me + 1}"], 0),
+                ("a dead pane that keeps its PID", me, [f"1\t{me}"], 0),
+                ("a process that is gone", gone.pid, [f"0\t{gone.pid}"], 0),
+                ("no PID recorded at the start", None, [f"0\t{me}"], 0),
+                ("a dead pane with an empty PID (macOS tmux 3.8)", me, ["1\t"], 0),
+                ("a live pane with an empty PID", me, ["0\t"], 0),
+                ("ended between the text and its Enter", me, [f"0\t{me}", f"1\t{me}"], 1)):
+            with self.subTest(what):
+                calls, left = [], list(answers)
+
+                def tmux(*args, **_):
+                    calls.append(args)
+                    if args[0] == "list-panes":
+                        out = left.pop(0) if len(left) > 1 else left[0]
+                        return subprocess.CompletedProcess(["tmux", *args], 0, out + "\n", "")
+                    return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
+                with patch.object(fleet, "tmux", tmux), patch.object(fleet, "time", FleetClock()):
+                    if sent == 2:
+                        fleet.type_login_code("fleet-login-solo", CODE, "claude", pid)
+                    else:
+                        with self.assertRaises(fleet.Refused):
+                            fleet.type_login_code("fleet-login-solo", CODE, "claude", pid)
+                keys = [c for c in calls if c[0] == "send-keys"]
+                self.assertEqual(len(keys), sent)
+                for i, call in enumerate(calls):
+                    if call[0] == "send-keys":
+                        self.assertEqual(calls[i - 1][0], "list-panes", "asked right before each key")
+                for call in calls:
+                    self.assertNotIn("pane_current_command", " ".join(call), "the program's name is never compared")
+                self.assertEqual(bool(calls) and calls[-1][0] == "clear-history", sent == 2,
+                                 "scrollback cleared after the code")
+
+    def test_the_pid_of_the_window_is_recorded_at_its_start(self):
+        """A whole sign-in whose window is respawned after its link: the code goes nowhere and the sign-in fails at
+        once in Fleet's own words."""
+        window = Window(after=[FINISHING_SCREEN], pids=[os.getpid(), os.getpid() + 1])
+        order, posts, said, _clock = self.machine_signs_in(window, [False, False, False])
+        self.assertEqual(order, ["needs_owner", "status", "failed"])
+        self.assertEqual(posts[-1]["detail"], "Claude Code's sign-in window did not take the code. Try again.")
+        self.assertNotIn("send-keys", window.asked)
+        self.assertLess(window.asked.index("list-panes"), window.asked.index("capture-pane"),
+                        "the PID is read at the start, before the screen")
+
+    def test_a_window_that_is_gone_is_never_read_as_alive(self):
+        """tmux answers a display-message for a window that is gone with exit 0 and another pane's values, a live pane
+        and its PID (T-13017 MAC-PANE-PID.md), and list-panes fails with "can't find window". So the PID at the start
+        and the check before each key ask list-panes only, and a window that is gone gives no PID and gets no key.
+        An empty PID, a dead pane's on macOS tmux 3.8, is no PID either."""
+        me, asked = os.getpid(), []
+
+        def tmux(*args, **_):
+            asked.append(args[0])
+            if args[0] == "display-message":
+                return subprocess.CompletedProcess(["tmux", *args], 0, f"0\t{me}\n", "")
+            if args[0] == "list-panes":
+                return subprocess.CompletedProcess(["tmux", *args], 1, "", "can't find window: login")
+            return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
+        with patch.object(fleet, "tmux", tmux), patch.object(fleet, "time", FleetClock()):
+            self.assertIsNone(fleet.login_pane_pid("fleet-login-solo"))
+            self.assertFalse(fleet.login_pane_ready("fleet-login-solo", me))
+            with self.assertRaises(fleet.Refused):
+                fleet.type_login_code("fleet-login-solo", CODE, "claude", me)
+        self.assertNotIn("display-message", asked)
+        self.assertNotIn("send-keys", asked)
+        for out in ("1\t\n", "0\t\n", "\n", f"0\t{me}\n0\t{me + 1}\n", f"1\t{me}\n"):
+            with self.subTest(out=out), patch.object(
+                    fleet, "tmux", lambda *a, out=out, **_: subprocess.CompletedProcess(a, 0, out, "")):
+                self.assertIsNone(fleet.login_pane_pid("fleet-login-solo"))
+                self.assertFalse(fleet.login_pane_ready("fleet-login-solo", me))
+        with patch.object(fleet, "tmux", lambda *a, **_: subprocess.CompletedProcess(a, 0, f"0\t{me}\n", "")):
+            self.assertEqual(fleet.login_pane_pid("fleet-login-solo"), me)
+
+    def test_a_reading_of_the_window_after_the_code_hides_it(self):
+        """The window's input line can still show the code after it went in. A reading of it after the code (the
+        error check), and every report and line of the helper, hold neither the code nor a part of it."""
+        shown = f"  Paste code here if prompted > {CODE}\n  open https://claude.ai/oauth/x again\n  ab#cd\n"
+        with patch.object(fleet, "tmux", lambda *a, **k: subprocess.CompletedProcess(a, 0, shown, "")):
+            read = fleet.login_screen("fleet-login-solo", typed=True)
+            self.assertIn(CODE, fleet.login_screen("fleet-login-solo"), "the link wait reads the window as it is")
+        for part in (CODE, CODE.split("#")[0], CODE.split("#")[1], "claude.ai", "ab#cd"):
+            self.assertNotIn(part, read)
+        self.assertIn("Paste code here if prompted >", read)
+        self.assertEqual(fleet.scrub_login_text("That code wasn't accepted."), "That code wasn't accepted.")
+        for window in (Window(after=[REFUSED_SCREEN]), Window(after=[RESET_SCREEN]), Window(after=[None])):
+            order, posts, said, _clock = self.machine_signs_in(window, [False, False, False])
+            for part in CODE.split("#"):
+                self.assertNotIn(part, json.dumps(posts) + "\n".join(said))
 
     @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
     def test_a_real_window_that_ends_or_shows_an_error_after_the_code_fails_at_once(self):

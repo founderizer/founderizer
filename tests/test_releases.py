@@ -4521,7 +4521,8 @@ class HubUpdates(Repositories, HubRoutes):
         with self.channel(manifest(released)):
             code, answer = self.press("update")
         self.assertEqual(code, 409, answer)
-        self.assertIn("waits until no turn runs: T-1", answer["error"])
+        self.assertIn("finishes its current work. 1 task is still running.", answer["error"])
+        self.assertNotIn("T-1", answer["error"])         # the owner reads words, never a task code
         self.assertEqual(hub.q1("SELECT count(*) n FROM releases")["n"], 0)
         self.assertEqual(self.head(), self.pinned)
 
