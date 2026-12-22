@@ -538,16 +538,14 @@ class Hook(unittest.TestCase):
         done = subprocess.run(["/bin/sh", "-c", command], input=data, capture_output=True, timeout=30)
         return done.returncode, done.stdout, done.stderr
 
-    def test_a_task_session_has_the_clean_hook_beside_the_activity_hook_and_it_is_synchronous(self):
+    def test_a_task_session_has_the_clean_hook_and_it_is_synchronous(self):
         with tempfile.TemporaryDirectory(prefix="fleet-hidden-") as tmp, \
                 patch.object(fleet, "CLAUDE_USER_SETTINGS", os.path.join(tmp, "settings.json")):
             words = shlex.split(fleet.settings_arg("dev", WORKER, "T-7"))
         hooks = json.loads(words[words.index("--settings") + 1])["hooks"]["PostToolUse"]
-        self.assertEqual(len(hooks), 2)
-        self.assertIs(hooks[0]["hooks"][0]["async"], True)                       # the activity hook stays as it was
-        self.assertEqual(hooks[1], fleet.clean_hook())
-        self.assertNotIn("async", hooks[1]["hooks"][0])
-        self.assertIn("hook_clean.py", hooks[1]["hooks"][0]["command"])
+        self.assertEqual(hooks, [fleet.clean_hook()])       # no program for the activity: its runner sends it
+        self.assertNotIn("async", hooks[0]["hooks"][0])
+        self.assertIn("hook_clean.py", hooks[0]["hooks"][0]["command"])
         self.assertIn("hook_clean.py", fleet.PROTECTED)
         self.assertIn("hidden.py", fleet.PROTECTED)
 
@@ -650,8 +648,7 @@ class ClosedHook(test_shell_box.Helper):
     def test_a_closed_task_session_has_the_clean_hook_too(self):
         _, _, option = self.parts(self.build())
         hooks = self.private(option("--settings"))["hooks"]["PostToolUse"]
-        self.assertEqual(hooks[1], fleet.clean_hook())
-        self.assertEqual(len(hooks), 2)
+        self.assertEqual(hooks, [fleet.clean_hook()])
 
 
 if __name__ == "__main__":

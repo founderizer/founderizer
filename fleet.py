@@ -1749,9 +1749,9 @@ def session_settings(agent, conf, task, tools=(), needs="none", browser=False, w
             # Its Node timers turn a number above 2,147,483 s into 1 ms, so this stays below that.
             "PermissionRequest": [{"hooks": [{"type": "command", "timeout": HOOK_TIMEOUT,
                                               "command": f"{hook} permission {agent} {task}"}]}],
-            "PostToolUse": [{"hooks": [{"type": "command", "async": True, "timeout": 10,
-                                        "command": f"{hook} activity {agent} {task}"}]},
-                            clean_hook()],      # hidden characters out of what a tool read (hook_clean.py)
+            # Hidden characters out of what a tool read (hook_clean.py). The activity of each call comes from the
+            # session's runner (claude_runner.Activity): a hook of its own was one more program for each call.
+            "PostToolUse": [clean_hook()],
             # The runtime cannot replace a failed call. A tainted error stops the turn.
             "PostToolUseFailure": [clean_hook()],
             **compaction_hooks(),           # the owner, 19 November 2026: a long task session compacts at 200K
@@ -5208,7 +5208,7 @@ CLOSED_BUILT_INS = {"web": ("WebSearch",)}
 # their names in the allow list, which names them as it names each built-in tool of the start but the page fetch.
 # Of each entry only its subject and its state reach the hub, as a plan record (threads.claude_task), which the hub
 # gives to the owner's apps and to the owner's own AI client, as each record of the session, and to no agent of the
-# fleet; the activity hook sends the name of the tool, as for each call.
+# fleet; the session's runner sends the name of the tool, as for each call.
 CLOSED_PLAN_TOOLS = CLAUDE_TASK_TOOLS
 # The hub names its WebFetch grant in the start. Only fleet_web receives that
 # grant. Its own fetch checks each network destination. The pre-hook checks the
@@ -5342,14 +5342,11 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     elif needs == "browser":
         allow.append(CHROME_TOOLS)
         deny += CLOSED_CHROME_DENY
-    hook = f"{shlex.quote(sys.executable)} {shlex.quote(os.path.join(KIT, 'fleet.py'))} hook"
     settings = dict({**CLAUDE_NO_MEMORY, **NO_PEER_MESSAGES, **NO_REMOTE_CONTROL, "prefersReducedMotion": False,
                      # its mode here too: no question of the program about the user's own mode (CLOSED_MODE)
                      "permissions": {"allow": allow, "deny": deny, "defaultMode": CLOSED_MODE},
-                     # the activity of its tool calls for the hub's views, as every task session sends it (C7)
-                     "hooks": {"PostToolUse": [{"hooks": [{"type": "command", "async": True, "timeout": 10,
-                                                           "command": f"{hook} activity {agent} {task}"}]},
-                                               clean_hook()],      # and hidden characters out (hook_clean.py)
+                     # hidden characters out (hook_clean.py); its runner sends the activity (claude_runner.Activity)
+                     "hooks": {"PostToolUse": [clean_hook()],
                                "PostToolUseFailure": [clean_hook()]}},
                     **{k: v for k, v in kept_user_settings().items() if k != "env"})   # the pinned version's updater
     if paged:
@@ -7579,7 +7576,7 @@ CLOSED_NO_UPDATES = "DISABLE_AUTOUPDATER=1"     # Claude Code's own updater, off
 # in the program. The start's own --settings closes both:
 # - An `env` map in ~/.claude.json. The program puts it into the session's environment after the words of the start.
 #   So each value there wins over a word of the start, for example NO_TEAMS, OWN_TASK_LIST, MOTION, CLOSED_NO_UPDATES
-#   or FLEET_HUB, to which the permission and activity hooks of a task session send the agent's key.
+#   or FLEET_HUB, to which the permission hook and the runner of a task session send the agent's key.
 #   CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG does not stop it. After that map, the program puts in the env of each
 #   setting source, the --settings file's too. So the start gives its words a second time, as the env of its own
 #   settings (start_env).
@@ -8187,7 +8184,7 @@ def cmd_hook(args):
             if number and f"T-{int(number.group(0))}" == args.task and os.environ.get("FLEET_HELPER_TOKEN"):
                 request_preupload(args.task, agent=args.agent, timeout=STAGE_HOOK_TIMEOUT - 10)
             return
-        if args.kind == "activity":
+        if args.kind == "activity":     # only a session from before December 2026 has this hook (claude_runner.Activity)
             http("POST", f"/hook/activity/{args.agent}/{args.task}", dict(context, tool_name=payload.get("tool_name")), timeout=8)
             return
         data = ask_permission(f"/hook/permission/{args.agent}/{args.task}",

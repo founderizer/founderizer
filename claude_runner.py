@@ -56,10 +56,12 @@ import re
 import select
 import selectors
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 import runner_io
 
@@ -70,6 +72,9 @@ CANCEL_WAIT = 10            # seconds per cancel step: interrupt -> SIGINT -> SI
 STATUS_AGAIN = 0.25         # seconds between two questions for the status of a fleet server that is pending
 END_WAIT = 5                # seconds of each wait for the program's end: then SIGTERM, then SIGKILL
 PIPE_STEP = 1 << 16         # bytes of one write to the program's stdin
+ACTIVITY_LIMIT = 8          # seconds of one activity request in all, its connection and its answer (Activity)
+ACTIVITY_WAITING = 500      # names of tool calls that wait for the hub at most; one more is counted as lost
+ACTIVITY_END = 2            # seconds that the last activity request has at the session's end
 CONNECTED = "connected"
 # the statuses of an MCP server that say it will not come: "pending" is none of them
 NOT_LISTED = ("failed", "needs-auth", "disabled")
@@ -138,12 +143,135 @@ def same(a, b):
     return " ".join(str(a).split()) == " ".join(str(b).split())
 
 
+class Activity:
+    """The session's tool calls for the hub's views: each finished call goes to /hook/activity from one thread of the
+    runner. Until December 2026 a PostToolUse hook started a program for each call (fleet.py, 72 MiB), and Claude Code
+    ends no async hook at its timeout, so a burst of calls or a slow hub filled a server's memory.
+
+    One request runs at a time, and all that waits goes in the next one. A request has `limit` seconds in all, whatever
+    the hub does, and never goes again. At most `most` names wait. Of the calls whose result the runner read, what the
+    hub did not take is counted as lost, and the runner's loop writes that down (Runner.tell_activity). A result that
+    the program wrote and the runner had not read when a stop ended its loop is neither sent nor counted. The thread writes no file: it only puts (names sent,
+    names lost, why) into `told`."""
+
+    def __init__(self, hub, agent, task, context, limit=ACTIVITY_LIMIT, most=ACTIVITY_WAITING):
+        self.hub, self.path = hub or "", f"/hook/activity/{agent}/{task}"
+        self.key_file = os.path.join(runner_io.fleet_home(), f"agent-{agent}.key")
+        self.context, self.limit, self.most = dict(context), limit, most
+        self.names, self.cond = [], threading.Condition()
+        self.going, self.over, self.thread = 0, False, None
+        self.told = queue.Queue()
+
+    def add(self, name):
+        with self.cond:
+            if self.over or len(self.names) >= self.most:
+                self.told.put((0, 1, "the session ended" if self.over else "too many calls wait"))
+                return
+            self.names.append(str(name or "tool")[:40])
+            if self.thread is None:
+                thread = threading.Thread(target=self.work, daemon=True, name="activity")
+                try:
+                    thread.start()
+                except RuntimeError:        # the system can make no more threads: the session goes on without it,
+                    self.told.put((0, len(self.names), "no thread could start"))    # and the next call tries again
+                    self.names = []
+                    return
+                self.thread = thread
+            self.cond.notify_all()
+
+    def work(self):
+        while True:
+            with self.cond:
+                self.cond.wait_for(lambda: self.names or self.over)
+                if self.over:
+                    return
+                names, self.names = self.names, []
+                self.going = len(names)
+            try:
+                code = self.post(names)
+            except Exception as e:      # its kind only: a message can hold what was sent
+                code = type(e).__name__
+            with self.cond:
+                if self.going:          # finish has not counted them yet
+                    self.told.put((len(names), 0, None) if code == 200 else (0, len(names), str(code)))
+                self.going = 0
+                self.cond.notify_all()
+
+    def finish(self, wait):
+        """The end of the session: what waits has `wait` seconds to go, and what did not go by then is lost."""
+        with self.cond:
+            self.cond.wait_for(lambda: not self.names and not self.going, timeout=wait)
+            left, self.names, self.going, self.over = len(self.names) + self.going, [], 0, True
+            if left:
+                self.told.put((0, left, "the session ended"))
+            self.cond.notify_all()
+
+    def post(self, names):
+        """The status of one request, whose newest call is its tool_name. The agent's key goes only in this request's
+        header, to the hub's own address: no proxy and no redirect, as fleet.OPENER. A socket and not http.client,
+        whose timeout is for each read: a hub that sends a byte at a time would hold it."""
+        end = time.monotonic() + self.limit
+        hub = urllib.parse.urlsplit(self.hub)
+        if hub.scheme not in ("http", "https") or not hub.hostname:
+            raise ValueError("no hub address")
+        try:
+            with open(self.key_file, encoding="utf-8") as f:
+                key = f.read().strip()      # read for each request, as fleet.load_agent_key: a new key is used at once
+        except OSError:
+            key = ""
+        if key and not re.fullmatch(r"[\x21-\x7e]+", key):
+            raise ValueError("the key file holds no key")
+        body = json.dumps(dict(self.context, tool_name=names[-1], tool_names=names)).encode("utf-8")
+        head = [f"POST {hub.path.rstrip('/')}{self.path} HTTP/1.1", f"Host: {hub.netloc}", "Accept: application/json",
+                "Content-Type: application/json", f"Content-Length: {len(body)}", "Connection: close"]
+        if key:
+            head.append(f"Authorization: Bearer {key}")
+
+        def left():
+            seconds = end - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError
+            return seconds
+        port = hub.port or (443 if hub.scheme == "https" else 80)
+        sock = None
+        for family, kind, proto, _, address in socket.getaddrinfo(hub.hostname, port, type=socket.SOCK_STREAM):
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(left())
+                sock.connect(address)
+                break
+            except OSError as e:
+                sock.close()
+                sock, failed = None, e
+        if sock is None:
+            raise failed
+        try:
+            if hub.scheme == "https":
+                import ssl              # only for a hub that needs it: the runner stays small
+                sock.settimeout(left())
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=hub.hostname)
+            sock.settimeout(left())
+            sock.sendall("\r\n".join(head).encode("ascii") + b"\r\n\r\n" + body)
+            answer = b""
+            while b"\n" not in answer and len(answer) < 1000:
+                sock.settimeout(left())
+                part = sock.recv(1000)
+                if not part:
+                    break
+                answer += part
+        finally:
+            sock.close()
+        status = re.match(rb"HTTP/1\.[01] (\d{3})[ \r\n]", answer)
+        return int(status.group(1)) if status else "no HTTP answer"
+
+
 class Runner:
     def __init__(self, argv, prompt=None, folder=None, log=None, agent="", task="", context=None, permission=None,
-                 env=None, own=()):
+                 env=None, own=(), hub=None):
         """argv: Claude Code's command, without the headless flags. prompt: the first turn, or None. folder: the
         window's control folder (runner_io). log: its RingLog. task: the window, for a permission request (T-<id> or
-        C-<id>; another window asks nobody). permission(tool, input) -> bool, or None for the hub's route."""
+        C-<id>; another window asks nobody). permission(tool, input) -> bool, or None for the hub's route. hub: the
+        address that takes the activity of a task's session (Activity)."""
         self.argv, self.first = list(argv), prompt
         self.flag, self.session = session_of(self.argv)
         self.folder = folder
@@ -152,6 +280,8 @@ class Runner:
         self.log = log or runner_io.RingLog(None)
         self.agent, self.task, self.context = agent, task, dict(context or {})
         self.permission = permission
+        self.activity = Activity(hub, agent, task, self.context) if agent and task else None
+        self.calls = {}             # {id: name} of the tool calls that have no result yet
         self.env = child_env(os.environ if env is None else env, own)
         self.child = None
         self.buffer = b""
@@ -473,6 +603,10 @@ class Runner:
                         print(runner_io.pane(block["text"]), flush=True)
                 elif block.get("type") == "tool_use":
                     self.log.write("tool", name=block.get("name"), id=block.get("id"))
+                    if self.activity:
+                        self.calls[block.get("id")] = block.get("name")
+                        while len(self.calls) > ACTIVITY_WAITING:       # calls that got no result: the oldest goes
+                            del self.calls[next(iter(self.calls))]
         elif kind == "user":
             self.user_event(event)
         elif kind == "result":
@@ -521,6 +655,9 @@ class Runner:
                 self.log.write("tool_done", id=block.get("tool_use_id"), error=bool(block.get("is_error")) or None,
                                text=text_of(block.get("content")) if not isinstance(block.get("content"), str)
                                else block.get("content"))
+                name = self.calls.pop(block.get("tool_use_id"), None)
+                if self.activity and not block.get("is_error"):     # as PostToolUse, which a failed call does not run
+                    self.activity.add(name)
             return
         text = text_of(content)
         if not event.get("parent_tool_use_id"):
@@ -685,6 +822,7 @@ class Runner:
                         return self.ended_with
                 self.take()         # a line after a cancel's end starts the program again (send)
                 self.cancel_step()
+                self.tell_activity()
                 if self.steer_wait is not None and self.cancel is None and \
                         time.monotonic() - self.steer_wait >= self.steer_timeout:
                     # Dropped mid-turn steer never replayed after result: release turn so session does not wedge.
@@ -704,6 +842,17 @@ class Runner:
         finally:
             selector.close()
             self.close()
+
+    def tell_activity(self):
+        """What became of the activity records (Activity): the counts in the state, and a log line for each loss."""
+        while self.activity and not self.activity.told.empty():
+            sent, lost, why = self.activity.told.get_nowait()
+            # the count of the sent ones goes with the state's next write, not with one of its own for each call
+            self.state.data["activity_sent"] = self.state.data.get("activity_sent", 0) + sent
+            if lost:
+                total = self.state.data.get("activity_lost", 0) + lost
+                self.state.set(activity_lost=total)
+                self.log.write("activity", lost=lost, total=total, why=why)
 
     def close(self):
         """The end of the session: the turn ends, the program's stdin closes, and its process group ends. Each wait
@@ -733,6 +882,9 @@ class Runner:
                 os.killpg(self.child.pid, signal.SIGTERM)       # what it started and left behind
             except (ProcessLookupError, PermissionError):
                 pass
+        if self.activity:
+            self.activity.finish(ACTIVITY_END)
+            self.tell_activity()
         self.state.set(state="ended")
         self.log.write("ended", code=self.ended_with)
 
@@ -784,7 +936,8 @@ def main(argv=None):
         own = ()
     context = {"attempt": os.environ.get("FLEET_ATTEMPT"), "generation": os.environ.get("FLEET_GENERATION")}
     log = runner_io.RingLog(runner_io.log_path(agent, window) if agent else None, session=session_of(program)[1])
-    runner = Runner(program, prompt, folder, log, agent=agent, task=task, context=context, own=own)
+    runner = Runner(program, prompt, folder, log, agent=agent, task=task, context=context, own=own,
+                    hub=os.environ.get("FLEET_HUB"))
     signal.signal(signal.SIGINT, runner.interrupt)
     for one in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(one, runner.stop)

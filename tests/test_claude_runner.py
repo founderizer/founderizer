@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -126,6 +127,15 @@ while True:
         emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "permission " + behavior}]}})
     if word == "COMPACT":
         emit({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "auto", "pre_tokens": 200000}})
+    if word == "CALLS":        # CALLS <n>: n tool calls at once, a subagent's and a failed one after them
+        for n in range(int(text.split()[1])):
+            emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"c{n}", "name": f"Tool{n}"}]}})
+        for ident, name in (("sub", "SubTool"), ("bad", "BadTool")):
+            emit({"type": "assistant", "parent_tool_use_id": "c0", "message": {"content": [
+                {"type": "tool_use", "id": ident, "name": name}]}})
+        for ident in [f"c{n}" for n in range(int(text.split()[1]))] + ["sub", "bad"]:
+            emit({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": ident, "is_error": ident == "bad", "content": "x"}]}})
     if word == "STEER":
         time.sleep(0.3)        # a long turn, while a steer comes
     if word == "WAIT":
@@ -566,6 +576,220 @@ class Listing(RunnerTest):
         self.thread.join(15)
         self.assertEqual(self.result.get("code"), 1)
         self.assertEqual(self.stand.prompts(), [])
+
+
+KEY = "stand-in-agent-key-0123456789abcdefghij"
+
+
+class StandHub:
+    """A hub that keeps each request to it. mode: "fast" answers at once, "silent" never, "trickle" sends one byte of
+    a status line that never ends every 0.05 s, "refuse" answers 409 and "redirect" names another address."""
+
+    def __init__(self, test, mode="fast"):
+        self.mode, self.requests, self.spans = mode, [], []
+        self.server = socket.create_server(("127.0.0.1", 0), backlog=64)
+        self.url = f"http://127.0.0.1:{self.server.getsockname()[1]}"
+        test.addCleanup(self.server.close)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                sock, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.one, args=(sock,), daemon=True).start()
+
+    def one(self, sock):
+        began = time.monotonic()
+        try:
+            with sock, sock.makefile("rb") as f:
+                first, headers = f.readline().decode().strip(), {}
+                for line in iter(f.readline, b"\r\n"):
+                    name, _, value = line.decode().partition(":")
+                    headers[name.lower()] = value.strip()
+                self.requests.append((first, headers, json.loads(f.read(int(headers["content-length"])))))
+                if self.mode == "silent":
+                    f.read()                # until the runner closes
+                elif self.mode == "trickle":
+                    while True:
+                        sock.sendall(b"H")
+                        time.sleep(0.05)
+                else:
+                    sock.sendall({"fast": b"HTTP/1.1 200 OK\r\n", "refuse": b"HTTP/1.1 409 Conflict\r\n",
+                                  "redirect": b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /elsewhere\r\n"}
+                                 [self.mode] + b"Content-Length: 2\r\n\r\n{}")
+        except OSError:
+            pass
+        self.spans.append(time.monotonic() - began)
+
+    def names(self):
+        return [name for _, _, body in list(self.requests) for name in body["tool_names"]]
+
+
+class ActivityOfTheCalls(RunnerTest):
+    """The runner sends the activity of the tool calls itself: no program for each call, one request at a time, each
+    request with its own end, and each call that the runner read sent or counted as lost."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = tempfile.mkdtemp(prefix="runner-home-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        patcher = mock.patch.object(runner_io, "fleet_home", lambda: self.home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with open(os.path.join(self.home, "agent-scout.key"), "w") as f:
+            f.write(KEY + "\n")
+        self.now, self.peak, self.lock, post = 0, 0, threading.Lock(), claude_runner.Activity.post
+
+        def counted(activity, names):       # at the sender: a busy machine can end the hub's side of a request late
+            with self.lock:
+                self.now += 1
+                self.peak = max(self.peak, self.now)
+            try:
+                return post(activity, names)
+            finally:
+                with self.lock:
+                    self.now -= 1
+        patcher = mock.patch.object(claude_runner.Activity, "post", counted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def session(self, hub, calls, limit=None):
+        runner = self.runner(hub=hub.url)
+        if limit:
+            runner.activity.limit = limit
+        until(lambda: self.state().get("state") == "idle")
+        self.say(f"CALLS {calls}")
+        self.idle_after(1)
+        return runner
+
+    def say(self, line):
+        """As the helper does. Runner.send from the test's thread races with the runner's loop, which can read the end of
+        the turn before send has noted its start: the session then never reads as idle."""
+        runner_io.post(self.stand.folder, "line", line)
+
+    def told(self):
+        return self.state().get("activity_sent", 0), self.state().get("activity_lost", 0)
+
+    def end(self, runner):
+        runner.stop()
+        self.thread.join(15)
+        self.assertFalse(self.thread.is_alive())
+        return self.told()
+
+    def log_text(self):
+        with open(os.path.join(self.stand.dir, "T-7.log")) as f:
+            return f.read()
+
+    def test_each_finished_call_arrives_one_request_at_a_time(self):
+        hub = StandHub(self)
+        runner = self.session(hub, 40)
+        until(lambda: len(hub.names()) >= 41)
+        self.assertEqual(hub.names(), [f"Tool{n}" for n in range(40)] + ["SubTool"])     # not the failed call
+        self.assertEqual(self.peak, 1)
+        for first, headers, body in hub.requests:
+            self.assertEqual(first, "POST /hook/activity/scout/T-7 HTTP/1.1")
+            self.assertEqual(headers["authorization"], f"Bearer {KEY}")
+            self.assertEqual((body["attempt"], body["generation"]), ("1", "g"))
+            self.assertEqual(body["tool_name"], body["tool_names"][-1])
+        self.assertEqual(self.end(runner), (41, 0))
+
+    def test_a_burst_against_a_silent_hub_starts_no_program_and_loses_nothing_unseen(self):
+        hub = StandHub(self, "silent")
+        with mock.patch.object(claude_runner.subprocess, "Popen", side_effect=subprocess.Popen) as started:
+            runner = self.session(hub, 40, limit=0.5)
+            until(lambda: self.told()[1] >= 41)
+            self.assertEqual(started.call_count, 1)         # Claude Code's own, and nothing for a call
+        self.assertEqual(sum(t.name == "activity" for t in threading.enumerate()), 1)
+        self.assertLessEqual(len(hub.requests), 3)
+        self.assertEqual(self.peak, 1)
+        self.assertEqual(self.end(runner), (0, 41))
+        self.assertIn('"kind": "activity", ', self.log_text())
+        self.assertIn('"why": "TimeoutError"', self.log_text())
+
+    def test_a_request_ends_at_its_limit_while_the_hub_sends_a_byte_at_a_time(self):
+        hub = StandHub(self, "trickle")
+        self.session(hub, 1, limit=0.6)
+        until(lambda: self.told()[1] >= 2)
+        self.assertLess(max(until(lambda: list(hub.spans))), 1.5)
+
+    def test_a_refusal_and_a_redirect_are_losses_and_the_key_goes_nowhere_else(self):
+        for mode, why in (("refuse", "409"), ("redirect", "307")):
+            with self.subTest(mode):
+                hub = StandHub(self, mode)
+                runner = self.session(hub, 3)
+                until(lambda: self.told()[1] >= 4)
+                self.assertEqual(self.end(runner), (0, 4))
+                self.assertIn(f'"why": "{why}"', self.log_text())
+                self.assertEqual({r[0] for r in hub.requests}, {"POST /hook/activity/scout/T-7 HTTP/1.1"})
+
+    def test_the_key_is_in_no_file_of_the_session(self):
+        hub = StandHub(self, "refuse")
+        self.end(self.session(hub, 3))
+        for folder, _, files in os.walk(self.stand.dir):
+            for name in files:
+                with open(os.path.join(folder, name), errors="replace") as f:
+                    self.assertNotIn(KEY, f.read(), name)
+
+    def test_the_end_of_a_session_waits_a_moment_and_counts_what_did_not_go(self):
+        hub = StandHub(self, "silent")
+        with mock.patch.object(claude_runner, "ACTIVITY_END", 0.3):
+            runner = self.session(hub, 5)
+            began = time.monotonic()
+            self.assertEqual(self.end(runner), (0, 6))
+        self.assertLess(time.monotonic() - began, 4)
+        self.assertIn('"why": "the session ended"', self.log_text())
+
+    def test_the_names_that_wait_are_bounded_and_the_rest_is_counted(self):
+        activity = claude_runner.Activity(StandHub(self, "silent").url, "scout", "T-7", {}, limit=30, most=5)
+        activity.add("first")
+        until(lambda: activity.going)
+        for n in range(20):
+            activity.add("x" * 100)
+        self.assertEqual({len(name) for name in activity.names}, {40})
+        activity.finish(0)
+        told = [activity.told.get_nowait() for _ in range(activity.told.qsize())]
+        self.assertEqual(sum(lost for _, lost, _ in told), 21)
+
+    def test_a_thread_that_cannot_start_loses_its_calls_and_not_the_session(self):
+        """On a server that can make no more threads, Thread.start raises RuntimeError in the runner's own loop, where
+        it would end the session. The calls are counted as lost, the next turn runs, and a later call sends again."""
+        hub, start, short = StandHub(self), threading.Thread.start, [True]
+
+        def starts(thread):
+            if thread.name == "activity" and short[0]:
+                raise RuntimeError("can't start new thread")
+            return start(thread)
+        with mock.patch.object(threading.Thread, "start", starts):
+            runner = self.session(hub, 3)
+            until(lambda: self.told() == (0, 4))
+            self.say("the next turn")
+            self.idle_after(2)
+            self.assertEqual(hub.requests, [])
+            self.assertIn('"why": "no thread could start"', self.log_text())
+            short[0] = False
+            self.say("CALLS 2")
+            self.idle_after(3)
+            until(lambda: len(hub.names()) >= 3)
+        self.assertEqual(hub.names(), ["Tool0", "Tool1", "SubTool"])     # and none of the lost ones
+        self.assertEqual(self.end(runner), (3, 4))
+
+    def test_a_call_after_the_end_is_counted_and_starts_nothing(self):
+        activity = claude_runner.Activity("http://127.0.0.1:9", "scout", "T-7", {})
+        activity.finish(0)
+        activity.add("late")
+        self.assertEqual((activity.told.get_nowait(), activity.names, activity.thread),
+                         ((0, 1, "the session ended"), [], None))
+
+    def test_a_session_with_no_task_sends_nothing(self):
+        self.assertIsNone(claude_runner.Runner(["claude"], agent="scout", task="", hub="http://h").activity)
+
+    def test_the_settings_of_a_task_start_no_program_for_the_activity(self):
+        import fleet
+        conf = {"role": "worker", "runtime": "claude", "machine": "m", "can": []}
+        with mock.patch.object(fleet, "CLAUDE_USER_SETTINGS", os.path.join(self.home, "settings.json")):
+            self.assertNotIn(" activity ", fleet.settings_arg("scout", conf, "T-7"))
 
 
 class Compaction(RunnerTest):

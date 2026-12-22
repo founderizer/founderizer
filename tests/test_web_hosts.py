@@ -190,7 +190,7 @@ class Start(test_shell_box.Helper):
         self.assertEqual(server["args"][-3:], ["web-mcp", "--allow-hosts", ",".join(HOSTS)])
         self.assertNotIn("--public-web", server["args"])
         self.assertEqual(settings["hooks"]["PreToolUse"], [fleet.hosts_hook(HOSTS)])
-        self.assertEqual(len(settings["hooks"]["PostToolUse"]), 2)      # the activity hook and the clean hook, as before
+        self.assertEqual(settings["hooks"]["PostToolUse"], [fleet.clean_hook()])
 
     def test_page_hosts_do_not_apply_to_a_catalog_program_in_the_same_task(self):
         from http.server import ThreadingHTTPServer

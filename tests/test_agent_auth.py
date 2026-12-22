@@ -22,10 +22,12 @@ from unittest.mock import patch
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import claude_runner
 import fleet
 from leftovers import scratch_home
 import hub
 import lifecycle
+import runner_io
 import vault
 from test_setup import git
 from test_ui_api import OwnerAPI
@@ -115,6 +117,28 @@ class Routes(OwnerAPI):
                 self.assertEqual((code, data.get("auth")), (403, why), (path, kwargs))
         self.assertEqual(self.call("/helper/ack/solo", {"ids": []}, source=SOLO, token=KEYS["solo"])[0], 200)
         self.assertEqual(self.call("/helper/ack/solo", {"ids": []}, source=BOX, token=KEYS["solo"])[0], 403)
+
+    def test_the_activity_request_of_the_claude_runner_reaches_the_task(self):
+        """claude_runner.Activity's own request, byte for byte, against the hub's route: its newest call is the task's
+        last tool, and a wrong key or another attempt gets the hub's refusal."""
+        self.register("solo")
+        hub.TEAM["addresses"]["solo"] = "127.0.0.1"         # the address that the runner's request comes from here
+        tid = self.task("solo")
+        key = os.path.join(self.tmp.name, "agent-solo.key")
+        Path(key).write_text(KEYS["solo"] + "\n")
+
+        def post(attempt="1"):
+            with patch.object(runner_io, "fleet_home", lambda: self.tmp.name):
+                activity = claude_runner.Activity(self.base, "solo", f"T-{tid}",
+                                                  {"attempt": attempt, "generation": "test-generation"})
+            return activity.post(["Read", "Bash"])
+        self.assertEqual(post(), 200)
+        row = hub.q1("SELECT last_tool, last_activity FROM tasks WHERE id=?", (tid,))
+        self.assertEqual(row["last_tool"], "Bash")
+        self.assertAlmostEqual(row["last_activity"], hub.now(), delta=60)
+        self.assertEqual(post(attempt="2"), 409)
+        Path(key).write_text(KEYS["alpha"] + "\n")
+        self.assertEqual(post(), 403)
 
     def test_the_broker_routes_keep_the_address_rule_only_while_the_agent_is_alone(self):
         self.register("solo")
