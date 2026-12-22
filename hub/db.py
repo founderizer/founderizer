@@ -426,6 +426,9 @@ CREATE INDEX IF NOT EXISTS duty_case_key ON duty_cases(responsibility, key, stat
 CREATE INDEX IF NOT EXISTS duty_case_next ON duty_cases(responsibility, key, id);
 CREATE TABLE IF NOT EXISTS duty_joins(duty_case INTEGER NOT NULL, responsibility INTEGER NOT NULL, ts REAL NOT NULL,
   holder TEXT, PRIMARY KEY(duty_case, responsibility));
+-- Each task that joined a case for another duty (open_case): the case does not close while one is open (close_case).
+CREATE TABLE IF NOT EXISTS case_join_tasks(duty_case INTEGER NOT NULL, task INTEGER NOT NULL, ts REAL NOT NULL,
+  PRIMARY KEY(duty_case, task));
 CREATE TABLE IF NOT EXISTS duty_steps(id INTEGER PRIMARY KEY, duty_case INTEGER NOT NULL, key TEXT NOT NULL,
   text TEXT NOT NULL, task INTEGER, by TEXT NOT NULL, ts REAL NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS duty_step_key ON duty_steps(duty_case, key);

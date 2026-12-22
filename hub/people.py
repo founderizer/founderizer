@@ -3050,13 +3050,16 @@ def person_route(account, acc, person, m, t0, hit):
     # answer: a forward answers nothing, and a reply answers only what came at or after the message that it quotes
     # (conversation_waiting_rows, conversation_decided). A bridge that did not say (forwarded None) reads as before.
     forwarded = m.get("forwarded") is True
+    # Local Work Bridge, Wave 3 (R3-S6): the words of a member's AI session (teams_person_links.link_inbound) are no
+    # words of theirs either, so they answer no wait and decide no card, as a forward; the row keeps the hand
+    ai = m.get("hand") == MEMBER_AI_HAND
     quotes = conversation_quoted(conv, m.get("reply_to"), person["role"] == PERSON_DECIDES)
     # the mark of a narrowed pair's row (narrowed_mark), also in a pause, when the message gets no task
     cm = DB.execute("INSERT INTO conversation_messages(id,conversation,who,text,created,msg_id,kind,missed,"
-                    "scope_person,forwarded,quotes) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "scope_person,forwarded,quotes,hand,repo_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (unused_id("conversation_messages"), conv["id"], "person", m["text"].strip(), t0, m["id"], sent,
                      json.dumps(m["missed"]) if m["missed"] else None, narrowed_mark(conv), 1 if forwarded else None,
-                     quotes)).lastrowid
+                     quotes, MEMBER_AI_HAND if ai else None, m.get("repo_ref"))).lastrowid
     bind = quote_target(conv, person, quotes, cm)       # one wait or one item, or nothing, for both steps below
     # the files that the bridge sent up for it are this message's (CHAT-APPS.md 8.1): the conversation's window opens
     # them with read_attachment, and they stay as long as a carried file (ATTACH_GOING)
@@ -3071,7 +3074,7 @@ def person_route(account, acc, person, m, t0, hit):
     waited = conversation_waiting_rows(conv, person, cm, m["text"].strip(), t0, m.get("answers"),
                                        f"app:{m['sender']}" if account == BUILT_IN_ACCOUNT else f"chat:{account}",
                                        bind) \
-        if contacts_v2() and conv["state"] == "open" and m["text"].strip() and not forwarded else None
+        if contacts_v2() and conv["state"] == "open" and m["text"].strip() and not forwarded and not ai else None
     if conv["state"] == "open" and waited is None:   # a conversation that the owner paused keeps it and wakes nobody
         DB.execute("UPDATE conversation_messages SET event=? WHERE id=?",
                    (conversation_signal(agent, conv["id"], t0), cm))
@@ -3079,7 +3082,7 @@ def person_route(account, acc, person, m, t0, hit):
             conversation_task_rows(conv, person, cm, t0)
         # P1 T1: words that name an act answer that act or nothing (UI-API.md 1.366): never a deputy's open card; and a
         # forward answers nothing (P2 piece 7)
-        if m.get("answers") is None and not forwarded:
+        if m.get("answers") is None and not forwarded and not ai:
             conversation_decided(conv, person, m["text"].strip(), cm, t0, bind)
     DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)",
                (t0, agent, f"CM-{cm} from a {person['role']} in C-{conv['id']} through {account}"))
@@ -3243,20 +3246,28 @@ def quote_used(conv, quotes, cm):
     return DB.execute(QUOTE_USED, (conv["id"], quotes, cm, quotes)).fetchone() is not None
 
 
+# Local Work Bridge, Wave 3: conversation_messages.hand of a member's AI session's words, and RULES.md's mark of them
+MEMBER_AI_HAND = "ai-session"
+MEMBER_AI_MARK = "[member via ai-session] their AI session wrote it, not words that they typed"
+
+
 def cm_context(row):
     """What a person's message was besides their own words, in the words of the hub's lines about it (P2 piece 7), or
     None: a press of one of the agent's options (P1 T2, ACT_PRESS_MARK: so that no reader takes the agent's own label
     for typed words), a forward, or a reply to CM-<id> (conversation_quoted). A row of a read that names no such
     column has none. The quoted message's number is left out when a narrowed pair's mark keeps it from a session
     that reads this row (narrowed_rows_sql: a row with another mark than this one's, or a mark where this one has
-    none). Each part that holds is said, joined (Local Work Bridge, R3-S6): the mark of a press or a forward, the
-    Handoff (data) line of a branch that the message hands over (cm_handoff), and the reply."""
+    none). Each part that holds is said, joined (Local Work Bridge, R3-S6): the mark of a press, of a member's AI
+    session (MEMBER_AI_MARK) or of a forward, the Handoff (data) line of a branch that the message hands over
+    (cm_handoff), and the reply."""
     keys = row.keys()
     if row["who"] != "person":
         return None
     quotes = row["quotes"] if "quotes" in keys else None
-    parts = (ACT_PRESS_MARK if "hand" in keys and row["hand"] == "act" else     # P1 T2, rule 6: a press, whose text
-             "forwarded, so not their own words" if "forwarded" in keys and row["forwarded"] else "",  # is a label
+    hand = row["hand"] if "hand" in keys else None
+    parts = (ACT_PRESS_MARK if hand == "act" else       # P1 T2, rule 6: a press, whose text is a label
+             MEMBER_AI_MARK if hand == MEMBER_AI_HAND else
+             "forwarded, so not their own words" if "forwarded" in keys and row["forwarded"] else "",
              cm_handoff(row), cm_reply(row, quotes) if quotes is not None else "")
     return "; ".join(p for p in parts if p) or None
 

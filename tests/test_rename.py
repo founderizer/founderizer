@@ -624,6 +624,7 @@ class Columns(unittest.TestCase):
         "w1_manager_held:": "a duty with a person: the manager was told of its runtime's hold (hub.W1_MANAGER_HELD)",
         "w1_sent:": "an unknown outcome of a run of a duty with a person: the hub's looks in Sent for it",
         "task_gmail_threads:": "a waking Gmail read-check task's authorized threads (hub.TASK_GMAIL_THREADS)",
+        "task_gmail_shown:": "the mails of those threads that the task was shown (hub.TASK_GMAIL_SHOWN)",
         "check_fails:": "a wake-up rule",
         "wake_refused:": "a wake-up rule and the hash of the reason that its run could not wake (hub.WAKE_REFUSED)",
         "check_lost:": "a run of a check", "check_running:": "a machine check",

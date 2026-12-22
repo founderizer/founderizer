@@ -3515,6 +3515,13 @@ def t_open_case(agent, a):
     if other:
         holder = duty_row(other["responsibility"])
         with transaction():
+            if DB.execute("SELECT state FROM duty_cases WHERE id=?", (other["id"],)).fetchone()["state"] != "open":
+                raise ToolError(f"{cref(other)} closed just now. Call open_case again.")
+            # close_case waits for this task, but not for a lead's task for its team's results: that one stays open for
+            # weeks, and the work that it gives with case_id holds the case by itself
+            if tid is not None and not team_results_task(read_row("SELECT owner, title FROM tasks WHERE id=?", (tid,))):
+                DB.execute("INSERT OR IGNORE INTO case_join_tasks(duty_case,task,ts) VALUES(?,?,?)",
+                           (other["id"], tid, t0))
             if DB.execute("INSERT OR IGNORE INTO duty_joins(duty_case,responsibility,ts,holder) VALUES(?,?,?,?)",
                           (other["id"], r["id"], t0, r["agent"])).rowcount:
                 duty_history_row(r["id"], agent, "case_joined", f"{cref(other)}: {other['title']}", t0)
@@ -3685,13 +3692,19 @@ def t_close_case(agent, a):
     # The task of the session that closes it ends with its own delivery, so it is no open task in the way: a case
     # task is told to close its case, and was refused for its own task, so only "handled" could ever be recorded.
     own = parse_task(a["task_id"]) if a.get("task_id") not in (None, "") else None
-    left = [x for x in q(f"SELECT id, owner FROM tasks WHERE duty_case=? AND {OPEN_TASK} ORDER BY id", (c["id"],))
-            if not (x["id"] == own and x["owner"] == agent)]
-    if left:
-        raise ToolError(f"{cref(c)} still has open tasks: {', '.join(tref(t['id']) for t in left)}. Deliver or cancel "
-                        f"them first.")
+    # A task that joined the case for another duty holds it too (case_join_tasks), but not one above the closer's own
+    # task: a lead that joined and gave the fix to its worker waits for that worker.
     t0 = now()
     with transaction():
+        left = DB.execute(
+            "WITH RECURSIVE up(id) AS (SELECT id FROM tasks WHERE id=? AND owner=? UNION SELECT t.parent FROM tasks t "
+            f"JOIN up ON t.id=up.id WHERE t.parent IS NOT NULL) SELECT id, owner FROM tasks WHERE {OPEN_TASK} AND "
+            "(duty_case=? AND NOT (id IS ? AND owner=?) OR id IN (SELECT task FROM case_join_tasks WHERE duty_case=?) "
+            "AND id NOT IN (SELECT id FROM up)) ORDER BY id", (own, agent, c["id"], own, agent, c["id"])).fetchall()
+        if left:
+            raise ToolError(f"{cref(c)} still has open tasks: "
+                            f"{', '.join(tref(t['id']) + ' of ' + t['owner'] for t in left)}. Deliver or cancel them "
+                            f"first.")
         DB.execute("UPDATE duty_cases SET state='closed', closed=?, closed_by=?, outcome=?, note=? WHERE id=?",
                    (t0, agent, outcome, note, c["id"]))
         DB.execute("INSERT INTO duty_history(responsibility,ts,by,kind,detail) VALUES(?,?,?,'case_closed',?)",

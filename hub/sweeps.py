@@ -2406,6 +2406,27 @@ def fault_steps():
             print_fault()
 
 
+TRY_WAIT = 10       # seconds that a pass waits at most for the end of one try (pass_ends): over the 2 * SWITCH_MOST of
+#                     a try and the half second in which the server's loop ends
+
+
+def pass_ends():
+    """True when the hub stops, so that the timers' pass ends here. A try of a release's restart in place sets STOPPING
+    too, and serves on when a request stays open (after_serving): the pass waits for the end of such a try and goes on.
+    Until T-14779 each try ended the pass that ran, so on a busy hub no pass came to its last steps while the tries
+    went on, and the hub said that its timers had stopped. A SIGTERM, a restart that cuts and a try with no end in
+    TRY_WAIT seconds end the pass; the exec of the new code ends this thread. Never called under LOCK, which the try
+    needs."""
+    until = time.monotonic() + TRY_WAIT
+    while STOPPING.is_set():
+        if SERVING["exit"] or SERVING["cut"] or time.monotonic() >= until:
+            return True
+        if not SERVING["exec"]:         # a stop, or a try that ended since the line above (it clears STOPPING first)
+            return STOPPING.is_set()
+        time.sleep(SWITCH_STOP_LOOK)
+    return False
+
+
 def tick():
     """One pass of the timers. Each step runs on its own: a step that raises is printed to the journal and the pass
     goes on, so one bad row stops only the step that reads it. Before, the first eight steps had no guard, and one
@@ -2416,7 +2437,7 @@ def tick():
     pass gives way to the threads that wait for it (R13). Until then the pass held LOCK across all of its steps, and a
     tool call, a helper's poll or an owner command that came during a pass waited for the whole of it. A step reads the
     records again for itself, as it always did, so a write that comes between two steps is in the next one. A stop of
-    the hub (STOPPING) ends the pass at the next step, with no heartbeat."""
+    the hub ends the pass at the next step, with no heartbeat, and a restart that serves on does not (pass_ends)."""
     t0 = now()
     mgr = manager_name()
     held = []           # the steps that restart work and raised in this pass: they hold the heartbeat (tick_ok)
@@ -2424,7 +2445,7 @@ def tick():
     def step(fn, *args, restarts=False, when=None, free=False):
         """when: the step's own read of its rows and its values, which runs first with no LOCK (db_read): with no
         row, the step neither runs nor takes LOCK. free: the step takes LOCK for each of its own writes."""
-        if STOPPING.is_set():
+        if pass_ends():
             return
         try:
             if when is None or db_read_one(when[0] + " LIMIT 1", when[1]) is not None:
@@ -2525,7 +2546,7 @@ def tick():
     # rest. A step that raises elsewhere is in the journal, as the guarded half's were before. t0 and not now(),
     # because what the owner needs is when the last complete pass began: a pass that takes longer than TICK_WARN
     # to finish is also a pass to look at.
-    if not held and not STOPPING.is_set():
+    if not held and not pass_ends():
         kv_set("tick_ok", t0)
 
 

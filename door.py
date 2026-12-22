@@ -745,29 +745,48 @@ def own_server(own, host):
     return found or ("fleet" if host.get("kind") == "fleet" else None)
 
 
-def validate_calls(calls, hosts):
-    """The owner's fixed calls of an app (`calls`): only billing-ops, {host, unit, project, environment, port, notices,
-    callers: {action: [agent, ...]}}, each of its values checked as ops-root checks the call. No entry: no caller."""
+def validate_calls(calls):
+    """The owner's fixed calls of an app (`calls`): only billing-ops, one entry for each project, keyed by the
+    project's name: {project: {host, unit, environment, port, notices, callers: {action: [agent, ...]}}}, each value
+    checked as ops-root checks the call. The first release's one entry, with its own `project`, is that one project
+    (door_targets.billing_projects). No entry for a project: nobody calls it. An entry may name a host that the file
+    does not hold now (the owner's Mac takes a host out while it does not answer): the door refuses each call there,
+    and the entry stays for the host's return."""
     if calls is None:
         return
     if not isinstance(calls, dict) or set(calls) - {"billing-ops"}:
         raise ValueError("calls is {billing-ops: {...}}: no other call is known")
-    entry = calls.get("billing-ops")
-    keys = {"host", "unit", "project", "environment", "port", "notices", "callers"}
-    if not isinstance(entry, dict) or set(entry) != keys:
-        raise ValueError(f"calls.billing-ops is {{{', '.join(sorted(keys))}}}")
-    if entry["host"] not in hosts:
-        raise ValueError(f"calls.billing-ops names the host {entry['host']!r}, which is no host of this file")
-    try:
-        door_targets.OPS_ROOT.check_billing_call({k: entry[k] for k in ("unit", "project", "environment", "port")})
-    except door_targets.OPS_ROOT.Refused as e:
-        raise ValueError(f"calls.billing-ops: {e}") from None
-    callers = entry["callers"]
-    if not isinstance(entry["notices"], bool) or not isinstance(callers, dict) or \
-            any(a not in door_targets.OPS_ROOT.BILLING_ACTIONS or not isinstance(c, list) or
-                any(not isinstance(x, str) or not NAME.fullmatch(x) for x in c) for a, c in callers.items()):
-        raise ValueError("calls.billing-ops: notices is true or false, and callers lists agents for each action of "
-                         + ", ".join(door_targets.OPS_ROOT.BILLING_ACTIONS))
+    given = calls.get("billing-ops")
+    if not isinstance(given, dict):
+        raise ValueError("calls.billing-ops is {project: {...}}")
+    projects = door_targets.billing_projects(calls)
+    if len(projects) > door_targets.BILLING_PROJECTS_MAX:
+        raise ValueError(f"calls.billing-ops holds at most {door_targets.BILLING_PROJECTS_MAX} projects")
+    keys, seen = set(door_targets.BILLING_FIELDS), {}
+    for project, entry in projects.items():
+        where = f"calls.billing-ops.{project}"
+        if not isinstance(project, str) or not door_targets.OPS_ROOT.BILLING_WORD.fullmatch(project) or \
+                project in keys | {"project"}:
+            raise ValueError(f"calls.billing-ops: {project!r} is not a project's name")
+        if not isinstance(entry, dict) or set(entry) != keys:
+            raise ValueError(f"{where} is {{{', '.join(sorted(keys))}}}")
+        if not isinstance(entry["host"], str) or not HOST.fullmatch(entry["host"]):
+            raise ValueError(f"{where}: {entry['host']!r} is not a host name")
+        try:
+            call = door_targets.OPS_ROOT.check_billing_call(door_targets.billing_call(project, entry))
+        except door_targets.OPS_ROOT.Refused as e:
+            raise ValueError(f"{where}: {e}") from None
+        callers = entry["callers"]
+        if not isinstance(entry["notices"], bool) or not isinstance(callers, dict) or \
+                any(a not in door_targets.OPS_ROOT.BILLING_ACTIONS or not isinstance(c, list) or
+                    any(not isinstance(x, str) or not NAME.fullmatch(x) for x in c) for a, c in callers.items()):
+            raise ValueError(f"{where}: notices is true or false, and callers lists agents for each action of "
+                             + ", ".join(door_targets.OPS_ROOT.BILLING_ACTIONS))
+        # two projects on one host are two apps: each its own unit and its own port, so no call reaches another's
+        for mark in (("unit", call["unit"]), ("port", call["port"])):
+            other = seen.setdefault((entry["host"],) + mark, project)
+            if other != project:
+                raise ValueError(f"{where}: {other} has the same {mark[0]} on {entry['host']}")
 
 
 def validate_access(data):
@@ -798,7 +817,7 @@ def validate_access(data):
     if "fleet" in data and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", str(data["fleet"])):
         raise ValueError("fleet is the fleet's id, which the owner's signed statements name")
     hosts, own = data.get("hosts") or {}, own_servers(data)
-    validate_calls(data.get("calls"), hosts)
+    validate_calls(data.get("calls"))
     for name, h in hosts.items():
         if not HOST.fullmatch(name) or not isinstance(h, dict):
             raise ValueError(f"host {name!r} is not a host name")
@@ -1579,9 +1598,13 @@ class Door:
 
     # ---- the files
     def access(self):
+        return self.access_pair()[1]
+
+    def access_pair(self):
+        """(the owner's file, the door's working view made from that same reading of it)."""
         base = self.configured_access()
         if not self.manage_peers:
-            return base
+            return base, base
         # A new policy of the hub, a new access file and a restart take the last round's reading, so no business agent
         # waits for the next round to be known. With no reading, or an old one, each waits.
         read, policy = self.peer_read if time.monotonic() < self.peer_read[3] else NO_PEERS, self.peer_policy
@@ -1589,7 +1612,7 @@ class Door:
         if not all(a is b for a, b in zip(made_of, (base, policy, read))):
             view = peer_access(base, *read[:2], policy, read[2] == base)
             self.peer_view = (base, policy, read, view)
-        return view
+        return base, view
 
     def configured_access(self):
         try:
@@ -1979,26 +2002,31 @@ class Door:
             raise door_providers.Stop(f"the door holds no value of {key_id}") from None
 
     # ---- one call
-    def call(self, address, target, op, args, content=None, task=None):
+    def call(self, address, target, op, args, content=None, task=None, hub_agent=None):
         """{ok, kind, out, why, n}: what the agent at this address reads. task: the task that the caller says it works
         in (ops sends it), which the record keeps beside the call, as the caller's own word and nothing more: it
-        decides nothing."""
+        decides nothing. hub_agent: the agent that the hub authenticated and names, on the hub's billing route
+        (billing_by_hub), which comes with no address of the agent's own."""
         task = task if isinstance(task, str) and TASK.fullmatch(task) else None
-        noted = {"task": task} if task else {}
-        agent = self.caller(address)
+        noted = dict({"task": task} if task else {}, **({"via": "hub"} if hub_agent is not None else {}))
+        agent = hub_agent if hub_agent is not None else self.caller(address)
         if agent is None:
             n = self.record.add(caller=address, target=target, action=op, kind="refused", outcome="refused",
                                 why="not in the access file")
             return {"ok": False, "kind": "refused", "why": "this caller is not in the door's access file", "n": n,
                     "route": "holder"}
-        access = self.access()
+        configured, access = self.access_pair()
         listing = early = None  # DevOps plan X3: a sync with prune decides on what Argo CD wants to prune now
         if isinstance(target, str) and target.startswith("gitops:") and op == "sync" and args[1:] == ["prune"]:
             early = window_refusal(access, target, "deploy", self.clock())     # no listing run outside the window
             listing = None if early else self.prune_listing(access, agent, target, args[0])
         try:
-            d = door_targets.refused(early, target=target, route="window") if early else door_targets.decide(
-                access, agent, target, op, args, content, self.lookups(access, target, agent, listing))
+            if hub_agent is not None:   # the status form of billing-ops alone, on the host of the project's entry
+                d = door_targets.decide_billing_by_hub(access, agent, args, configured)
+                target = d.host or target   # the record names the host of this same snapshot's entry
+            else:
+                d = door_targets.refused(early, target=target, route="window") if early else door_targets.decide(
+                    access, agent, target, op, args, content, self.lookups(access, target, agent, listing))
         except (Refused, door_providers.Stop) as e:
             d = door_targets.refused(f"the door could not check this call: {e}", target=target, route="again")
         if d.kind != "refused" and d.write:
@@ -2082,6 +2110,18 @@ class Door:
                             **noted)
         # the failed steps' log lines go to the caller alone: the repository's text, never in the record (RunFailed)
         return {"ok": ok, "kind": d.kind, "out" if ok else "why": out, "n": n, **({"log": log} if log is not None else {})}
+
+    def billing_by_hub(self, agent, args, task=None):
+        """One billing-ops status call that the hub asks for an agent that it names (door_targets.decide_billing_by_hub):
+        the target is the host of the project's entry, and nothing that the hub sends chooses another form."""
+        if not isinstance(agent, str) or agent not in (self.access().get("agents") or {}):
+            n = self.record.add(caller=str(agent)[:60], target="billing-ops", action="billing-ops", kind="refused",
+                                outcome="refused", why="not in the access file", via="hub")
+            return {"ok": False, "kind": "refused", "why": "this caller is not in the door's access file", "n": n,
+                    "route": "none"}
+        # the target is the host that the decision takes from its one snapshot of the file (Door.call), never a read here
+        return self.call(None, "billing-ops", "billing-ops", args if isinstance(args, list) else [], None, task,
+                         hub_agent=agent)
 
     def run(self, agent, access, d, op, args, content):
         """What a decision runs: a host form through its second sshd, or a provider's plan. A write on one host waits
@@ -4386,6 +4426,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.answer(400, {"error": "content is base64"})
             result = self.door.call(self.source(), target, op, args, content, data.get("task"))
             return self.answer(200 if result["ok"] else 403 if result["kind"] == "refused" else 502, result)
+        if self.path == "/billing/status":
+            # an agent with no address of its own asks through the hub, which authenticated it in its own session
+            if not self.door.hub_allowed(self.source(), self.bearer(), "token_sha256"):
+                return self.answer(403, {"error": "the hub's billing route is the hub's to ask, with its token secret"})
+            result = self.door.billing_by_hub(data.get("agent"), data.get("args"), data.get("task"))
+            return self.answer(200 if result["ok"] else 403 if result["kind"] == "refused" else 502, result)
         if self.path == "/github/token":
             if not self.door.hub_allowed(self.source(), self.bearer(), "token_sha256"):
                 return self.answer(403, {"error": "a GitHub token is the hub's to ask for, with its own secret"})
@@ -5390,6 +5436,132 @@ def cmd_access(args):
     print(f"access file saved: {len(data.get('agents') or {})} agents, {len(data.get('hosts') or {})} hosts")
 
 
+def billing_entry_text(project, entry):
+    """One project's entry of calls.billing-ops as the read-back prints it: canonical JSON, and its SHA-256."""
+    text = json.dumps({project: entry}, sort_keys=True, separators=(",", ":"))
+    return text, hashlib.sha256(text.encode()).hexdigest()
+
+
+def cmd_billing_call(args):
+    """root: the owner's narrow route for one project's entry of calls.billing-ops in the access file, and nothing
+    else of it. The owner's session runs it over its own SSH (`sudo python3 -I /opt/fleet-door/current/door.py
+    billing-call ...`); no agent's call and no hub route reaches it.
+      show [project]    prints each entry (or one) and its SHA-256: the read-back
+      set <project>     takes the entry's JSON on stdin, {host, unit, environment, port, notices, callers}, checks the
+                        whole file with it, writes it under the lock of `access`, reads the file back and prints the
+                        entry as `show` does; exit 0 only when the read-back is the entry that it was given
+      check <project>   takes the intended entry on stdin: exit 0 when the file holds exactly that, 1 otherwise
+      remove <project>  takes the project's entry out: nobody calls it then
+    The owner's Mac keeps the field at each of its writes (DoorAccess.plan keeps every field that it does not make),
+    and its write with --was is refused when this changed the file after its read, so neither loses the other's."""
+    if os.geteuid() != 0 and not os.environ.get("FLEET_DOOR_ROOT"):
+        sys.exit("door.py billing-call runs as root")
+    project = args.project
+    if project is not None and (not door_targets.OPS_ROOT.BILLING_WORD.fullmatch(project) or
+                                project in door_targets.BILLING_FIELDS + ("project",)):
+        sys.exit(f"refused: {project!r} is not a project's name")
+
+    def held():
+        with open(P(ACCESS_FILE), encoding="utf-8") as f:
+            return validate_access(json.load(f))
+
+    def entries():
+        try:
+            data = held()
+        except (OSError, ValueError) as e:
+            sys.exit(f"refused: the access file cannot be read as the door reads it ({e.__class__.__name__}: {e})")
+        return door_targets.billing_projects(data.get("calls"))
+
+    def wanted():
+        raw = sys.stdin.buffer.read(16 * 1024 + 1)
+        if len(raw) > 16 * 1024:
+            sys.exit("refused: an entry is at most 16 KiB")
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            sys.exit("refused: stdin is no JSON")
+        if not isinstance(entry, dict) or set(entry) != set(door_targets.BILLING_FIELDS):
+            sys.exit(f"refused: the entry is {{{', '.join(door_targets.BILLING_FIELDS)}}}")
+        try:                # each value of the types that the file takes: notices 1 is no true, port 3100.0 no 3100
+            validate_calls({"billing-ops": {project: entry}})
+        except ValueError as e:
+            sys.exit(f"refused: {e}")
+        return entry
+
+    def same(found, entry):
+        """The file's entry is exactly the one given: the same canonical text, so the same digest."""
+        return found is not None and billing_entry_text(project, found)[0] == billing_entry_text(project, entry)[0]
+
+    if args.verb == "show":
+        found = entries()
+        names = [project] if project is not None else sorted(found)
+        if project is not None and project not in found:
+            sys.exit(f"no entry for {project}")
+        for name in names:
+            text, digest = billing_entry_text(name, found[name])
+            print(f"{text}\nbilling-call {name} sha256 {digest}")
+        if not names:
+            print("no billing-ops entry")
+        return
+    if project is None:
+        sys.exit(f"refused: billing-call {args.verb} names one project")
+    if args.verb == "check":
+        entry, found = wanted(), entries()
+        if same(found.get(project), entry):
+            print(f"billing-call {project} same sha256 {billing_entry_text(project, found[project])[1]}")
+            return
+        diff = sorted(k for k in door_targets.BILLING_FIELDS if json.dumps((found.get(project) or {}).get(k),
+                                                                           sort_keys=True) !=
+                      json.dumps(entry.get(k), sort_keys=True))
+        sys.exit(f"billing-call {project} differs: " + (", ".join(diff) if project in found else "no entry"))
+    entry = wanted() if args.verb == "set" else None
+    group = None
+    with contextlib.suppress(KeyError):
+        import grp
+        group = grp.getgrnam("door").gr_gid
+    os.makedirs(os.path.dirname(P(ACCESS_LOCK)), mode=0o700, exist_ok=True)
+    lock = os.open(P(ACCESS_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            data = held()
+        except (OSError, ValueError) as e:
+            sys.exit(f"refused: the access file cannot be read as the door reads it ({e.__class__.__name__}: {e})")
+        projects = dict(door_targets.billing_projects(data.get("calls")))     # the first release's shape moves
+        if entry is None:
+            if project not in projects:
+                sys.exit(f"no entry for {project}")
+            del projects[project]
+        else:
+            projects[project] = entry
+        calls = dict(data.get("calls") or {})
+        if projects:
+            calls["billing-ops"] = projects
+        else:
+            calls.pop("billing-ops", None)
+        if calls:
+            data["calls"] = calls
+        else:
+            data.pop("calls", None)
+        try:
+            validate_access(data)
+        except ValueError as e:
+            sys.exit(f"refused: {e}")
+        write_json(ACCESS_FILE, data, mode=0o640, group=group)
+        back = entries()        # read back under the same lock: no other set or remove comes between
+    finally:
+        os.close(lock)
+    if entry is None:
+        if project in back:
+            sys.exit(f"billing-call {project}: the read-back still holds it")
+        print(f"billing-call {project} removed")
+        return
+    if not same(back.get(project), entry):
+        sys.exit(f"billing-call {project}: the read-back differs from the entry given")
+    text, digest = billing_entry_text(project, back[project])
+    print(f"{text}\nbilling-call {project} sha256 {digest}")
+
+
 def cmd_hub_secrets(args):
     if os.geteuid() != 0 and not os.environ.get("FLEET_DOOR_ROOT"):
         sys.exit("door.py hub-secrets runs as root")
@@ -5847,6 +6019,10 @@ def main(argv=None):
     accessing = sub.add_parser("access")
     accessing.add_argument("--was")         # the owner's app greps this line (DoorAccess.wasProbe)
     accessing.set_defaults(fn=cmd_access)
+    billing = sub.add_parser("billing-call")     # the owner's route for one project's entry of calls.billing-ops
+    billing.add_argument("verb", choices=("show", "set", "check", "remove"))
+    billing.add_argument("project", nargs="?")
+    billing.set_defaults(fn=cmd_billing_call)
     sub.add_parser("update").set_defaults(fn=cmd_update)
     sub.add_parser("follow").set_defaults(fn=cmd_follow)
     sub.add_parser("hub-secrets").set_defaults(fn=cmd_hub_secrets)

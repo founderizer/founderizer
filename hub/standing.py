@@ -210,6 +210,9 @@ def standing_source(agent, source, words=None, whole=False, ending=False):
         if not said or said["agent"] != agent or said["who"] != "person" or not person or \
                 person["blocked"] is not None or not person_may(person["id"], agent):
             raise ToolError(f"CM-{n} is no message of a person's in your own conversation.")
+        if said["hand"] == MEMBER_AI_HAND:      # Local Work Bridge, Wave 3: nor are their AI session's words
+            raise ToolError(f"CM-{n} came through {person['name']}'s AI session, not words they typed: it is the "
+                            f"source of no standing item.")
         if said["hand"] is not None:    # P1 T2, rule 6 (and design 10's "page"): a press is no words of theirs
             raise ToolError(f"CM-{n} holds {person['name']}'s press, not words that they typed: it is the source of "
                             f"no standing item.")

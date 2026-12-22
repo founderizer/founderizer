@@ -2209,12 +2209,12 @@ _AUTO_SENDER_RE = re.compile(
 
 
 def _gmail_line_pairs(lines):
-    """Parse `<thread_id> <message_id> <ts>` lines from a gmail_label read check into {thread_id: [message_ids]}."""
+    """Parse `<thread_id> <message_id> <ts>` lines from a gmail_label read check into {thread_id: [message_ids]}, the
+    oldest mail first: by their second, and those of one second in reverse, because one read gives all its new mails
+    the same second in Gmail's order, the newest first."""
     out = {}
-    for line in lines or ():
-        key, _ = read_line_key(line)
-        if not key:
-            continue
+    keyed = [read_line_key(line) for line in lines or ()]
+    for key, _ in sorted(((k, at) for k, at in reversed(keyed) if k), key=lambda pair: pair[1]):
         parts = key.split()
         if len(parts) == 2 and GOOGLE_ID.fullmatch(parts[0]) and GOOGLE_ID.fullmatch(parts[1]):
             mids = out.setdefault(parts[0], [])
@@ -2225,28 +2225,33 @@ def _gmail_line_pairs(lines):
 
 def record_task_gmail_threads(task_id, lines):
     """Inside a check_result transaction: persist the authoritative waking Gmail (thread_id -> [message_ids]) on
-    task_id so Shell-off front-desk sessions remain strictly scoped to the waking thread(s) even after later runs."""
+    task_id so Shell-off front-desk sessions remain strictly scoped to the waking thread(s) even after later runs.
+    A list that starts here, or that held one mail, gets the mark TASK_GMAIL_IN_ORDER. A longer list without the mark
+    stays without it when new mails join: the order of its first mails is not known."""
     in_transaction("record_task_gmail_threads")
     pairs = _gmail_line_pairs(lines)
     if not pairs or not task_id:
         return
     k = f"{TASK_GMAIL_THREADS}{int(task_id)}"
     row = DB.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
-    merged = {}
+    merged, in_order = {}, {}
     if row and row["v"]:
         try:
             old = json.loads(row["v"])
             if isinstance(old, dict):
+                in_order = dict(old.get(TASK_GMAIL_IN_ORDER) or {})
                 merged = {str(th): list(ms) for th, ms in old.items() if isinstance(ms, list)}
         except ValueError:
             pass
     for th, mids in pairs.items():
         cur = merged.setdefault(th, [])
+        if len(cur) < 2:
+            in_order[th] = 1
         for mid in mids:
             if mid not in cur:
                 cur.append(mid)
     DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-               (k, json.dumps(merged, sort_keys=True)))
+               (k, json.dumps(dict(merged, **{TASK_GMAIL_IN_ORDER: in_order}), sort_keys=True)))
 
 
 def task_waking_gmail_threads(task_id):
@@ -2268,6 +2273,20 @@ def task_waking_gmail_threads(task_id):
         except ValueError:
             pass
     return out
+
+
+def task_gmail_in_order(task_id, thread_id, message_ids):
+    """True when the last of message_ids, a thread's list from task_waking_gmail_threads, is its newest mail: it is the
+    only one, or the list has the mark of record_task_gmail_threads. read_row only."""
+    if len(message_ids) < 2:
+        return True
+    stored = json.loads(kv_get(f"{TASK_GMAIL_THREADS}{int(task_id)}") or "{}")
+    return thread_id in (stored.get(TASK_GMAIL_IN_ORDER) or {})
+
+
+def task_shown_gmail(task_id):
+    """{thread_id: {"shown": [message_ids], "next": place}} of the mails that gmail_read_thread showed to task_id."""
+    return json.loads(kv_get(f"{TASK_GMAIL_SHOWN}{int(task_id)}") or "{}")
 
 
 def _frontdesk_message_automatic(msg):
@@ -2309,28 +2328,59 @@ def _frontdesk_thread_task(agent, a, tool_name, required_level):
 
 
 def t_gmail_read_thread(agent, a):
-    """Wave 5B: Shell-off front-desk read strictly scoped to the waking Gmail thread(s) of this task."""
+    """Wave 5B: Shell-off front-desk read strictly scoped to the waking Gmail thread(s) of this task. A thread of more
+    than GMAIL_THREAD_PAGE mails comes in pages, the oldest first: each call gives the next page, and after the last
+    mail the first page again. The hub keeps which mails it showed (TASK_GMAIL_SHOWN), for gmail_reply_in_thread. A
+    mail that is gone or of another thread is named as not shown, and is not kept as shown."""
     guard(agent, *google_texts(a))
     t, email_acct, thread_id, message_ids = _frontdesk_thread_task(agent, a, "gmail_read_thread", "read")
     access = google_access(email_acct, "gmail")
-    blocks = []
-    for mid in message_ids[:20]:
-        m = google_call(google.gmail_message, access, mid)
-        if m.get("thread") and m.get("thread") != thread_id:
+    total, start = len(message_ids), 0
+    if total > GMAIL_THREAD_PAGE:
+        start = task_shown_gmail(t["id"]).get(thread_id, {}).get("next", 0)
+        start = start if start < total else 0
+    end = min(start + GMAIL_THREAD_PAGE, total)
+    blocks, shown, missing = [], [], []
+    for mid in message_ids[start:end]:
+        try:
+            m = google.gmail_message(access, mid)
+        except google.GoogleError as e:
+            if e.status != 404:
+                raise ToolError(f"Not done: {google_why(e)}.") from None
+            m = None            # deleted since: it must not keep the rest of the thread from the reader
+        if m is None or (m.get("thread") and m.get("thread") != thread_id):
+            missing.append(mid)
             continue
+        shown.append(mid)
         lines = [f"Message: {g_line(mid)}", f"From: {g_line(m.get('from'))}", f"To: {g_line(m.get('to'))}",
                  f"Cc: {g_line(m.get('cc'))}", f"Date: {g_line(m.get('date'))}",
                  f"Subject: {g_line(m.get('subject'))}", f"Thread: {g_line(m.get('thread') or thread_id)}", "",
                  google_cut(m.get("text"))[0]]
         blocks.append("\n".join(lines))
-    if not blocks:
+    if not blocks and total <= GMAIL_THREAD_PAGE:
         raise ToolError(f"No readable waking message found in thread {thread_id}.")
-    return google_data("gmail", email_acct, "\n\n---\n\n".join(blocks))
+    with LOCK, transaction():
+        marks = task_shown_gmail(t["id"])
+        kept = marks.get(thread_id, {}).get("shown", [])
+        marks[thread_id] = {"shown": kept + [mid for mid in shown if mid not in kept], "next": end}
+        kv_set_rows(f"{TASK_GMAIL_SHOWN}{t['id']}", json.dumps(marks, sort_keys=True))
+    notes = []
+    if total > GMAIL_THREAD_PAGE:
+        order, rest = (", the oldest first", "newer") if task_gmail_in_order(t["id"], thread_id, message_ids) else \
+            ("", "more")
+        notes.append(f"[Mails {start + 1} to {end} of {total} in this thread{order}. " +
+                     (f"{total - end} {rest} not shown here: call gmail_read_thread again for the next ones.]"
+                      if end < total else "This is the end of the thread: the next call starts at the first mail.]"))
+    if missing:
+        notes.append(f"[Not shown, because it is gone or in another thread: {', '.join(missing)}.]")
+    return google_data("gmail", email_acct, "\n\n".join(notes + ["\n\n---\n\n".join(blocks)]))
 
 
 def t_gmail_reply_in_thread(agent, a):
     """Wave 5B: Shell-off front-desk reply strictly locked to the waking thread's sender (zero arbitrary recipient
-    injection, RFC 3834 loop brakes, Auto-Submitted: auto-replied, daily cap + idempotent on request_id)."""
+    injection, RFC 3834 loop brakes, Auto-Submitted: auto-replied, daily cap + idempotent on request_id). It answers the
+    newest mail of the thread, and only when gmail_read_thread showed that mail to this task. Where the hub does not
+    know which mail is the newest (task_gmail_in_order), it sends nothing. The receipt of a repeat comes first."""
     extra_keys = set(a) - {"task_id", "request_id", "thread_id", "body"}
     if extra_keys:
         raise ToolError("gmail_reply_in_thread takes only task_id, request_id, thread_id, and body (no custom recipients).")
@@ -2342,6 +2392,11 @@ def t_gmail_reply_in_thread(agent, a):
     command, old = agent_write(agent, "gmail_reply_in_thread", a, fields)
     if old:
         return google_receipt(agent, "gmail_reply_in_thread", a, old, t, title)
+    if not task_gmail_in_order(t["id"], thread_id, message_ids):
+        raise ToolError("Not sent: this task got the mails of this thread before an update of the hub, and the hub does "
+                        "not know which of them is the newest, so the reply could go to the wrong sender. Do not try "
+                        "again in this task. Tell your requester that a person must answer this thread in the mailbox, "
+                        "and give the text of your reply.")
     access = google_access(email_acct, "gmail")
     reply = google_call(google.gmail_message, access, message_ids[-1])
     if reply.get("thread") and reply.get("thread") != thread_id:
@@ -2358,6 +2413,12 @@ def t_gmail_reply_in_thread(agent, a):
         raise ToolError(str(e)) from None
 
     def limit():
+        # under LOCK, with the thread of now: a mail that joined the task since the read, or during this call, is newer
+        newest = task_waking_gmail_threads(t["id"])[thread_id][-1]
+        if newest != message_ids[-1] or newest not in task_shown_gmail(t["id"]).get(thread_id, {}).get("shown", []):
+            raise ToolError("Not sent: the newest mail of this thread was not shown to this task. Read the thread with "
+                            "gmail_read_thread, again while it says that newer mails are not shown, check your reply "
+                            "against them, and then send it.")
         why = mail_send_refusal(agent)      # P2 piece 2, as gmail_send's: again under LOCK
         if why:
             raise ToolError(why)

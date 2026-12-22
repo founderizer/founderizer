@@ -1227,6 +1227,116 @@ class Cases(Base):
         self.assertFalse(error, text)
         self.assertEqual((self.case(event["id"])["state"], self.case(event["id"])["outcome"]), ("closed", "handled"))
 
+    def a_finding_of_vps(self):
+        """A case that vps opened, and vps's task that found it, whose own duty_case is not that case."""
+        self.fire(self.watches(self.duty()["id"])[0]["id"])
+        found = self.first_case_task()
+        return self.opens("vps", 1, found["id"]) and self.case(), found
+
+    def opens(self, agent, duty, task):
+        text, error = self.tool(agent, "open_case", request_id=str(uuid.uuid4()), responsibility=f"R-{duty}",
+                                key="cve/CVE-2026-1/shop", title="zod 4.6.6 in shop", task_id=hub.tref(task))
+        self.assertFalse(error, text)
+        return text
+
+    def closes(self, agent, case, task):
+        return self.tool(agent, "close_case", request_id=str(uuid.uuid4()), case=hub.cref(case), outcome="handled",
+                         note="zod 4.6.7 is live in shop", task_id=hub.tref(task))
+
+    def test_a_finding_does_not_close_while_a_joined_duty_still_works_on_it(self):
+        """The joining task keeps its own case, so close_case did not see it, and the holder closed the finding over
+        work that was still open. The refusal names each task in the way and its agent."""
+        event, found = self.a_finding_of_vps()
+        self.fire(self.watches(self.duty(agent="studio", text="Fix the shop's packages.")["id"])[0]["id"])
+        work = self.first_case_task()
+        self.assertIn("One event is one case", self.opens("studio", 2, work["id"]))
+        self.assertNotEqual(work["duty_case"], event["id"])
+        text, error = self.closes("vps", event, found["id"])
+        self.assertTrue(error, text)
+        self.assertIn(f"{hub.cref(event)} still has open tasks: {hub.tref(work['id'])} of studio. Deliver", text)
+        self.assertEqual(self.case(event["id"])["state"], "open")
+        given = self.task_of_case(event, "vps")             # beside a task of the case itself: both, each with its agent
+        text, error = self.closes("vps", event, found["id"])
+        self.assertTrue(error, text)
+        self.assertIn(f"{hub.tref(work['id'])} of studio, {hub.tref(given)} of vps. Deliver", text)
+        hub.q("UPDATE tasks SET state='completed' WHERE id IN (?,?)", (work["id"], given))
+        text, error = self.closes("vps", event, found["id"])
+        self.assertFalse(error, text)
+
+    def task_of_case(self, case, owner):
+        return hub.ins("INSERT INTO tasks(title,details,done_when,needs,owner,requester,state,created,attempt,duty_case) "
+                       "VALUES('Move shop to zod 4.6.7','x','y','none',?,'manager','working',?,1,?)",
+                       (owner, hub.now(), case["id"]))
+
+    def test_a_joined_task_that_was_cancelled_or_failed_holds_no_case(self):
+        for state in ("canceled", "failed"):
+            self.assertIn(state, hub.TERMINAL)
+        event, found = self.a_finding_of_vps()
+        self.fire(self.watches(self.duty(agent="studio", text="Fix the shop's packages.")["id"])[0]["id"])
+        work = self.first_case_task()
+        self.opens("studio", 2, work["id"])
+        self.assertTrue(self.closes("vps", event, found["id"])[1])
+        text, error = self.tool("manager", "cancel_task", task_id=hub.tref(work["id"]), reason="Not needed now")
+        self.assertFalse(error, text)
+        self.assertIn(hub.get_task(work["id"])["state"], hub.TERMINAL)
+        text, error = self.closes("vps", event, found["id"])
+        self.assertFalse(error, text)
+
+    def test_a_joined_task_above_the_closer_s_own_holds_no_case_and_one_beside_it_does(self):
+        """A lead that joined and gave the fix to its worker waits for that worker: its task is no work in the way of
+        the worker's close. For a closer outside that tree it is."""
+        tid = self.with_a_lead()
+        event, found = self.a_finding_of_vps()
+        self.duty(agent="lead", text="Fix the advisories that touch the shop, through the team.")
+        self.opens("lead", 2, tid)
+        text, error = self.closes("vps", event, found["id"])
+        self.assertTrue(error, text)
+        self.assertIn(f"{hub.tref(tid)} of lead. Deliver", text)
+        fix = self.task_of_case(event, "vps")
+        hub.q("UPDATE tasks SET parent=? WHERE id=?", (tid, fix))
+        text, error = self.closes("vps", event, fix)
+        self.assertFalse(error, text)
+        self.assertNotIn(hub.get_task(tid)["state"], hub.TERMINAL)
+
+    def test_a_lead_s_task_for_its_team_s_results_joins_a_case_and_does_not_hold_it(self):
+        """That task stays open for weeks, so a case of another duty that it joined would never close. The work that it
+        gives with case_id still holds the case."""
+        self.with_a_lead()
+        event, found = self.a_finding_of_vps()
+        self.duty(agent="lead", text="Fix the advisories that touch the shop, through the team.")
+        with hub.LOCK, hub.transaction():
+            batch = hub.lead_batch_rows("lead", hub.now())
+        self.assertIn("One event is one case", self.opens("lead", 2, batch))
+        self.assertEqual([r["id"] for r in hub.case_joins(event["id"])], [2])               # it did join
+        # closed by a task outside that task's tree, so the rule for the tasks above the closer does not decide it
+        hub.q("UPDATE tasks SET parent=NULL WHERE id=?", (found["id"],))
+        fix = self.task_of_case(event, "vps")
+        text, error = self.closes("vps", event, found["id"])
+        self.assertTrue(error, text)
+        self.assertIn(f"still has open tasks: {hub.tref(fix)} of vps. Deliver", text)
+        hub.q("UPDATE tasks SET state='completed' WHERE id=?", (fix,))
+        text, error = self.closes("vps", event, found["id"])
+        self.assertFalse(error, text)
+        self.assertNotIn(hub.get_task(batch)["state"], hub.TERMINAL)
+
+    def test_a_case_that_closes_while_a_duty_joins_it_takes_no_join(self):
+        event, _ = self.a_finding_of_vps()
+        self.fire(self.watches(self.duty(agent="studio", text="Fix the shop's packages.")["id"])[0]["id"])
+        work = self.first_case_task()
+        read = hub.duty_row
+
+        def closed_meanwhile(rid):          # between the read of the open case and the join's transaction
+            if rid == event["responsibility"]:
+                hub.q("UPDATE duty_cases SET state='closed' WHERE id=?", (event["id"],))
+            return read(rid)
+        with patch.object(hub, "duty_row", closed_meanwhile):
+            text, error = self.tool("studio", "open_case", request_id=str(uuid.uuid4()), responsibility="R-2",
+                                    key="cve/CVE-2026-1/shop", title="zod in shop", task_id=hub.tref(work["id"]))
+        self.assertTrue(error, text)
+        self.assertIn("closed just now", text)
+        self.assertEqual(hub.q1("SELECT (SELECT COUNT(*) FROM duty_joins) + (SELECT COUNT(*) FROM case_join_tasks) n")
+                         ["n"], 0)
+
     def test_a_lead_cannot_move_a_duty_onto_or_off_an_agent_outside_its_team(self):
         """set_duty with another agent moves the duty. Checking only the new holder would let a lead take a duty off
         an agent it has no authority over, which is writing that agent's duty by another route."""
@@ -2259,6 +2369,8 @@ TASK_CASE_COLUMNS = {
         "report_joins.duty_case", "report_questions.task", "case_notices.duty_case", "case_notices.told_task",
         "case_reminders.duty_case", "case_reminders.task", "case_reminders.told_task", "agent_notes.duty_case",
         "agent_notes.task")},
+    **{c: "no: the task that a duty joined the case from, whose holder is a hand already (duty_joins)" for c in (
+        "case_join_tasks.duty_case", "case_join_tasks.task")},
     "reports.from_task": "read: a found task's report_up, with became_task (round 18)",
     **{c: "no: a review task's PR and head, and its verdict (review plan R1): the review is the task's own work, "
             "and the build task is read only to refuse its lead" for c in (

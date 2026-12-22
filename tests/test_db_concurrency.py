@@ -21,7 +21,7 @@ import time
 import unittest
 import urllib.request
 import uuid
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import hub
 import leftovers
@@ -876,6 +876,63 @@ class Pass(test_ui_api.OwnerAPI):
                 patch.object(hub, "tick_changes", lambda t0: ran.append("the last step")):
             hub.tick()
         self.assertEqual((ran, hub.kv_get("tick_ok")), (["the first step"], None))
+
+    def tried(self, at, during=lambda: None):
+        """A pass whose step `at` begins a release's restart in place while a request stays open (restart_in_place,
+        and after_serving in a thread, as main() runs it): (the steps that ran, the heartbeat, what after_serving
+        gave). `during` runs in that thread before after_serving."""
+        ran, back = [], []
+        server = Mock()
+
+        def stop():
+            during()
+            back.append(hub.after_serving(server))
+        serving = threading.Thread(target=stop, daemon=True)
+
+        def step(name):
+            def run(t0):
+                ran.append(name)
+                if name == at:
+                    self.assertTrue(hub.restart_in_place())
+                    serving.start()
+            return run
+
+        def put_back():
+            serving.join(30)
+            hub.STOPPING.clear()
+            hub.SWITCH_BACK.clear()
+            hub.SERVING.update(server=None, exec=False, exit=False, cut=False, held_at=None)
+        self.addCleanup(put_back)
+        hub.SERVING["server"] = server
+        hub.kv_set("tick_ok", None)
+        with patch.object(hub, "end_limits", step("the first step")), \
+                patch.object(hub, "tick_changes", step("the last step")), \
+                patch.object(hub, "owner_work_changes", lambda: None), patch.object(hub, "CALLS_OPEN", [1]):
+            hub.tick()
+            serving.join(30)
+        return ran, hub.kv_get("tick_ok"), back
+
+    def test_a_restart_that_serves_on_does_not_end_the_pass(self):
+        """T-14779: each try of a release's restart in place that found a request still open ended the pass that ran,
+        so on a busy hub no pass came to its end, its last steps did not run, and after TICK_WARN seconds the hub said
+        that its timers had stopped. The pass now waits for the end of the try and goes on, also in its last step."""
+        for at in ("the first step", "the last step"):
+            with self.subTest(at=at):
+                ran, beat, back = self.tried(at)
+                self.assertEqual((ran, back), (["the first step", "the last step"], [False]))
+                self.assertIsNotNone(beat)
+
+    def test_a_stop_or_a_cut_during_a_try_still_ends_the_pass(self):
+        """The pass waits only for a try that can serve on: a SIGTERM, a restart that cuts, and a try with no end in
+        TRY_WAIT seconds each end it at the next step, with no heartbeat."""
+        for name, state, most in (("a stop", {"exit": True}, 60), ("a cut", {"cut": True}, 60), ("no end", {}, 0.2)):
+            with self.subTest(name), patch.object(hub, "after_serving", return_value=None), \
+                    patch.object(hub, "TRY_WAIT", most, create=True):
+                begun = time.monotonic()
+                ran, beat, _ = self.tried("the first step", lambda: hub.SERVING.update(state))
+                self.assertEqual((ran, beat), (["the first step"], None))
+                self.assertLess(time.monotonic() - begun, 20)
+                hub.STOPPING.clear()
 
 
 # ---------------------------------------------------------------- an owner command's turn against the timers' pass

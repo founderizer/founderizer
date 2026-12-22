@@ -154,6 +154,7 @@ class TeamsHost:
     person_agent_view: "Callable[..., Any]"
     person_agents: "Callable[..., Any]"
     person_agents_rows: "Callable[..., Any]"
+    person_repo_ref: "Callable[..., Any]"       # Local Work Bridge, Wave 3: a member's handed-off branch, checked
     person_route: "Callable[..., Any]"
     person_scope: "Callable[..., Any]"
     person_scope_body: "Callable[..., Any]"
@@ -175,6 +176,7 @@ class TeamsHost:
     teams_data_dir: "Callable[..., Any]"
     teams_licence: "Callable[..., Any]"
     teams_part: "Callable[..., Any]"
+    tasks_repo_refs: "Callable[..., Any]"       # Local Work Bridge, Wave 3: a member's jobs' pushed commits (`work`)
     transaction: "Callable[..., Any]"
     unused_id: "Callable[..., Any]"
     # modules that the hub imports

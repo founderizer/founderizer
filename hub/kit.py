@@ -4709,7 +4709,15 @@ GOOGLE_TOOLS = {"drive_search": ("drive", "read"), "drive_read": ("drive", "read
                 "gmail_send": ("gmail", "send")}
 # Wave 5B: strictly thread-scoped Gmail tools offered ONLY to Shell-off tasks woken by a gmail_label read check.
 FRONT_DESK_GMAIL_TOOLS = {"gmail_read_thread": ("gmail", "read"), "gmail_reply_in_thread": ("gmail", "send")}
-TASK_GMAIL_THREADS = "task_gmail_threads:"   # kv keyed by integer task_id: {thread_id: [message_ids]}
+TASK_GMAIL_THREADS = "task_gmail_threads:"   # kv keyed by integer task_id: {thread_id: [message_ids]}, oldest first
+# The entry of that record that names the threads whose list was in this order from its first mail: {thread_id: 1}. A
+# list without it can be from an older hub, which kept the mails of one check with the newest first. No list,
+# so that such a hub drops it when it writes, and no thread id (GOOGLE_ID), so that no reader takes it for a thread.
+TASK_GMAIL_IN_ORDER = "in order"
+# kv keyed by integer task_id: {thread_id: {"shown": [message_ids that gmail_read_thread showed], "next": the place in
+# the thread's ids where its next page starts}}
+TASK_GMAIL_SHOWN = "task_gmail_shown:"
+GMAIL_THREAD_PAGE = 20          # mails in one answer of gmail_read_thread
 # The reads of the Google levels (GOOGLE_TOOLS). gmail_read_thread is no level's tool (FRONT_DESK_GMAIL_TOOLS): the
 # read-only lists of tools_for and RAW_READ_TOOLS name it themselves, and answer_tool_names never offers it.
 GOOGLE_READS = ("drive_search", "drive_read", "gmail_search", "gmail_read")

@@ -393,17 +393,38 @@ def rule_only_refusal(access, name, h, lookups, what, **more):
                    **dict(more, route="ask", needs=f"server:{name}"))
 
 
-def decide_billing(access, agent, me, host, h, args, content):
-    """One call of billing-ops (ops-root): only on the host of the owner's entry `calls.billing-ops` of the access
-    file, an action of the closed list with its schema-checked JSON for that entry's project and environment, by a
-    caller that the entry names for that action, and a notice action only while its `notices` is on. With no entry,
-    nobody calls it."""
-    entry = (access.get("calls") or {}).get("billing-ops")
+BILLING_FIELDS = ("host", "unit", "environment", "port", "notices", "callers")
+BILLING_PROJECTS_MAX = 32
+
+
+def billing_projects(calls):
+    """{project: its entry} of the owner's `calls.billing-ops` of the access file: one entry for each project, keyed
+    by the project's name. The first release's shape, one entry that names its own `project`, is that one project.
+    {} for none, which is no caller of any project."""
+    given = calls.get("billing-ops") if isinstance(calls, dict) else None
+    if not isinstance(given, dict):
+        return {}
+    if isinstance(given.get("project"), str):
+        return {given["project"]: {k: v for k, v in given.items() if k != "project"}}
+    return given
+
+
+def billing_call(project, entry):
+    """What the door sends ops-root as the request's call: the app of this project's entry."""
+    return {"unit": entry.get("unit"), "project": project, "environment": entry.get("environment"),
+            "port": entry.get("port")}
+
+
+def decide_billing(access, agent, me, host, h, args, content, by_hub=False):
+    """One call of billing-ops (ops-root): the entry of the project that the JSON names, of the owner's
+    `calls.billing-ops` in the access file, decides it alone. The call runs only on that entry's host, with an action
+    of the closed list and its schema-checked JSON for that entry's environment, by a caller that the entry names for
+    that action, and a notice action only while its `notices` is on. Another project's entry, on the same host or
+    another, gives nothing: each project's callers are its own. A project with no entry has no caller."""
+    projects = billing_projects(access.get("calls"))
     common = {"target": host, "host": host, "business": h.get("business")}
-    if not isinstance(entry, dict):
+    if not projects:
         return refused("billing-ops has no callers: the owner names them in the door's file", **common)
-    if host != entry["host"]:
-        return refused(f"billing-ops runs on {entry['host']} only", **common)
     if content:
         return refused("billing-ops takes no content: its JSON is its second argument", **common)
     try:
@@ -411,19 +432,72 @@ def decide_billing(access, agent, me, host, h, args, content):
     except OPS_ROOT.Refused as e:
         return refused(str(e), **common)
     action, body = checked[0], json.loads(checked[1])
-    if (body["project"], body["environment"]) != (entry["project"], entry["environment"]):
-        return refused(f"billing-ops serves project {entry['project']}, environment {entry['environment']}: the JSON "
-                       f"names another", **common)
+    # The app is told who asks by the door alone: a requestedBy of the caller's JSON is replaced by the agent that
+    # the door decided on, on both routes, so no label of the caller's reaches the app as if it were another's.
+    body["requestedBy"] = agent
+    try:
+        checked = OPS_ROOT.check_args("billing-ops", [action, json.dumps(body, separators=(",", ":"))])
+    except OPS_ROOT.Refused as e:
+        return refused(str(e), **common)
+    project = body["project"]
+    entry = projects.get(project)
+    if not isinstance(entry, dict):
+        return refused(f"billing-ops has no entry for project {project}: the owner names each project's callers in "
+                       f"the door's file", **common)
+    if host != entry["host"]:
+        return refused(f"billing-ops of {project} runs on {entry['host']} only", **common)
+    if body["environment"] != entry["environment"]:
+        return refused(f"billing-ops serves project {project}, environment {entry['environment']}: the JSON names "
+                       f"another", **common)
     notice = OPS_ROOT.BILLING_ACTIONS[action][1]
     if notice and not entry["notices"]:
         return refused(f"{action} is off at the door: notices wait for the owner's decision", **common)
     if agent not in (entry["callers"].get(action) or []):
-        return refused(f"{agent} is no caller of billing-ops {action}: the owner names its callers", **common)
-    if me.get("business") != h.get("business"):
+        return refused(f"{agent} is no caller of billing-ops {action} for {project}: the owner names its callers",
+                       **common)
+    # An agent with a business calls only its business's hosts. One with none and no address of its own is reached
+    # through the hub's billing route alone (decide_billing_by_hub), where the owner's own caller list of this
+    # project's entry is its whole grant: that agent gets nothing else of the host.
+    if (not by_hub or me.get("business") is not None) and me.get("business") != h.get("business"):
         return refused(f"{host} is a server of another business than {agent}'s", **common)
-    call = {k: entry[k] for k in ("unit", "project", "environment", "port")}
-    return Decision("rule" if notice else "read", f"the billing operation {action} of {entry['project']}",
-                    form="billing-ops", args=checked, write=notice, window=None, reboot=False, call=call, **common)
+    return Decision("rule" if notice else "read", f"the billing operation {action} of {project}",
+                    form="billing-ops", args=checked, write=notice, window=None, reboot=False,
+                    call=billing_call(project, entry), **common)
+
+
+def decide_billing_by_hub(access, agent, args, configured=None):
+    """One billing-ops status call that the hub asks for, for an agent that it authenticated in its own session and
+    names: the route of an agent with no address of its own on the private network (the door knows every other
+    caller by its address, Door.caller). It takes the status action only, and the host is the one of the project's
+    entry: then decide_billing decides it as it decides every call, by the owner's caller list of that project."""
+    me = (access.get("agents") or {}).get(agent) if isinstance(agent, str) else None
+    if not isinstance(me, dict):
+        return refused("this caller is not in the door's access file")
+    # `access` is the door's working view, which drops the address of an agent that moved, shares its address or
+    # whose box is not verified (door.peer_access); `configured` is the owner's file itself. Either one naming an
+    # address keeps the agent off this route: a dropped address is a denial, never a way in.
+    mine = ((configured or {}).get("agents") or {}).get(agent) if configured is not None else me
+    if me.get("address") or not isinstance(mine, dict) or mine.get("address"):
+        return refused(f"{agent} calls the door from its own address: the hub's billing route is for an agent with "
+                       f"none")
+    if not isinstance(args, list) or any(not isinstance(a, str) for a in args):
+        return refused("the arguments are text")
+    if args[:1] != ["status"]:
+        return refused("the hub's billing route takes the status action only")
+    try:
+        checked = OPS_ROOT.check_args("billing-ops", list(args))
+    except OPS_ROOT.Refused as e:
+        return refused(str(e))
+    project = json.loads(checked[1])["project"]
+    entry = billing_projects(access.get("calls")).get(project)
+    if not isinstance(entry, dict):
+        return refused(f"billing-ops has no entry for project {project}: the owner names each project's callers in "
+                       f"the door's file")
+    host = entry["host"]
+    h = (access.get("hosts") or {}).get(host)
+    if h is None or host in ((access.get("never") or {}).get("hosts") or []):
+        return refused(f"{host} is no host of the door" if h is None else f"{host} is never a target of the door")
+    return decide_billing(access, agent, me, host, h, list(args), None, by_hub=True)
 
 
 def decide_host(access, agent, me, host, op, args, never, content=None, lookups=None):
