@@ -86,12 +86,15 @@ class WriterStall(unittest.TestCase):
 
     def test_a_stopped_scene_names_both_threads(self):
         """The scene's own check: a child that cannot end writes the stack of its writer and of the other thread
-        (faulthandler), so that a failure of the check above says where each one waited."""
+        (faulthandler), so that a failure of the check above says where each one waited. Both stand still by then, as
+        in the deadlock: faulthandler reads a stack without the interpreter lock, and the stack of a writer that still
+        ran could end the child in the middle of the dump, before the writer's name."""
         global DUMP
         kept = DUMP
         DUMP = 1
         try:
-            ended, said = scene("a thread that never ends", "time.sleep(60)")
+            ended, said = scene("a thread that never ends, nor lets the writer's next write end",
+                                "hub.execute_committed = lambda *a: time.sleep(60); time.sleep(60)")
         finally:
             DUMP = kept
         self.assertFalse(ended)

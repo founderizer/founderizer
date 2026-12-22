@@ -2417,8 +2417,8 @@ def pass_ends():
     too, and serves on when a request stays open (after_serving): the pass waits for the end of such a try and goes on.
     Until T-14779 each try ended the pass that ran, so on a busy hub no pass came to its last steps while the tries
     went on, and the hub said that its timers had stopped. A SIGTERM, a restart that cuts and a try with no end in
-    TRY_WAIT seconds end the pass; the exec of the new code ends this thread. Never called under LOCK, which the try
-    needs."""
+    TRY_WAIT seconds (each call waits that long at most) end the pass, and tick() asks no more after the first True.
+    The exec of the new code ends this thread. Never called under LOCK, which the try needs."""
     until = time.monotonic() + TRY_WAIT
     while STOPPING.is_set():
         if SERVING["exit"] or SERVING["cut"] or time.monotonic() >= until:
@@ -2443,11 +2443,13 @@ def tick():
     t0 = now()
     mgr = manager_name()
     held = []           # the steps that restart work and raised in this pass: they hold the heartbeat (tick_ok)
+    ended = []          # pass_ends was true once: no later step runs and no heartbeat comes, also when a try ends then
 
     def step(fn, *args, restarts=False, when=None, free=False):
         """when: the step's own read of its rows and its values, which runs first with no LOCK (db_read): with no
         row, the step neither runs nor takes LOCK. free: the step takes LOCK for each of its own writes."""
-        if pass_ends():
+        if ended or pass_ends():
+            ended.append(fn)
             return
         try:
             if when is None or db_read_one(when[0] + " LIMIT 1", when[1]) is not None:
@@ -2548,7 +2550,7 @@ def tick():
     # rest. A step that raises elsewhere is in the journal, as the guarded half's were before. t0 and not now(),
     # because what the owner needs is when the last complete pass began: a pass that takes longer than TICK_WARN
     # to finish is also a pass to look at.
-    if not held and not pass_ends():
+    if not held and not ended and not pass_ends():
         kv_set("tick_ok", t0)
 
 

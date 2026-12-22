@@ -511,8 +511,8 @@ class Copy(Fixture):
         with open(os.path.join(ROOT, "app", "Sources", "FleetCore", "FleetRestore.swift"), encoding="utf-8") as f:
             source = f.read()
         found = {limit: re.findall(pattern, source) for limit, pattern in (
-            ("BACKUP_ENTRIES_MAX", r"size != 0xFFFF_FFFF, count <= ([\d_]+),"),
-            ("BACKUP_DIRECTORY_MAX", r"size <= (\d+ << \d+), offset \+ size <= total"),
+            ("BACKUP_ENTRIES_MAX", r"guard count <= ([\d_]+), size <= \d+ << \d+, offset <= total,"),
+            ("BACKUP_DIRECTORY_MAX", r"size <= (\d+ << \d+), offset <= total, size <= total - offset"),
             ("BACKUP_MANIFEST_MAX", r"FleetManifest\.manifestMember, in: file, limit: (\d+ << \d+)\)"))}
         for limit, values in found.items():
             self.assertEqual(len(values), 1, (limit, values))           # one place in the app's source says it

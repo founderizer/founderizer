@@ -924,15 +924,44 @@ class Pass(test_ui_api.OwnerAPI):
 
     def test_a_stop_or_a_cut_during_a_try_still_ends_the_pass(self):
         """The pass waits only for a try that can serve on: a SIGTERM, a restart that cuts, and a try with no end in
-        TRY_WAIT seconds each end it at the next step, with no heartbeat."""
+        TRY_WAIT seconds each end it at the first step that finds them, with no heartbeat. The try ends after 5
+        seconds in each case, so a pass that still waited then goes on, and the case fails."""
         for name, state, most in (("a stop", {"exit": True}, 60), ("a cut", {"cut": True}, 60), ("no end", {}, 0.2)):
             with self.subTest(name), patch.object(hub, "after_serving", return_value=None), \
-                    patch.object(hub, "TRY_WAIT", most, create=True):
-                begun = time.monotonic()
-                ran, beat, _ = self.tried("the first step", lambda: hub.SERVING.update(state))
+                    patch.object(hub, "TRY_WAIT", most):
+                late = threading.Timer(5, hub.STOPPING.clear)
+                late.start()
+                try:
+                    ran, beat, _ = self.tried("the first step", lambda: hub.SERVING.update(state))
+                finally:
+                    late.cancel()
+                    late.join()
+                    hub.STOPPING.clear()
+                    hub.SERVING.update(server=None, exec=False, exit=False, cut=False, held_at=None)
                 self.assertEqual((ran, beat), (["the first step"], None))
-                self.assertLess(time.monotonic() - begun, 20)
-                hub.STOPPING.clear()
+
+    def test_a_pass_that_skipped_a_step_runs_no_later_one_and_gives_no_heartbeat(self):
+        """T-14779 (Hugo's P1 on #388): the wait for a try ended after TRY_WAIT seconds and skipped one step, and the
+        next step waited again: when the try ended then, the steps after it ran and the heartbeat said that the pass
+        was whole."""
+        ran = []
+
+        def first(t0):
+            hub.SERVING["exec"] = True
+            hub.STOPPING.set()
+
+        def ends():                     # the first wait ends with no end of the try, which ends just after it
+            given = real()
+            hub.STOPPING.clear()
+            return given
+        real = hub.pass_ends
+        self.addCleanup(hub.SERVING.update, exec=False)
+        hub.kv_set("tick_ok", None)
+        with patch.object(hub, "end_limits", first), patch.object(hub, "TRY_WAIT", 0.2), \
+                patch.object(hub, "pass_ends", ends), patch.object(hub, "liveness", lambda t0: ran.append("liveness")), \
+                patch.object(hub, "tick_changes", lambda t0: ran.append("the last step")):
+            hub.tick()
+        self.assertEqual((ran, hub.kv_get("tick_ok")), ([], None))
 
 
 # ---------------------------------------------------------------- an owner command's turn against the timers' pass

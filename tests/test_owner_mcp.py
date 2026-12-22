@@ -8177,7 +8177,9 @@ class CopyWithAccessKey(unittest.TestCase):
         self.assertIn("static let needed = [" + ", ".join(f'"{n}"' for n in owner_mcp.COPY_NEEDED) + "]", swift)
         self.assertIn(f"static let entriesMost = {owner_mcp.COPY_ENTRIES_MAX:_}", swift)
         self.assertIn(f"static let directoryMost = 4 * 1024 * 1024", swift)
-        self.assertIn("static let unpackMost = 2048 * 1024 * 1024 + 2 * 1024 * 1024", swift)
+        # the app's program asks for Zip64 copies and reads them, so its bound is not COPY_UNPACK_MAX: this program
+        # reads no Zip64 (test_take_backup_refuses_a_zip64_copy)
+        self.assertIn("static let unpackMost = 64 * 1024 * 1024 * 1024", swift)
         # Apple's decoder takes in bytes after a stream's end that come in the same call: 64 bytes one at a time find
         # each such end (the Vault area's reader of 1e27407be); 1, 2 or 8 do not
         self.assertIn("static let tailBytes = 64\n", swift)

@@ -1368,7 +1368,11 @@ the newest copy of an owner command, and its copy warnings count only a copy tha
 confirms (UI-API.md 1.346). A copy from the hub that holds a member of the key's name would put a key
 of the hub's own where an older way back by hand reads the fleet's. Both programs keep
 only a copy in the one form that a hub writes (a zip with its end record at its very end, no comment,
-no ZIP64, no extra field, no link and no folder, nothing before it or between its parts, each local
+no ZIP64 and no extra field (the app's program, which asks for a Zip64 copy with `X-Fleet-Zip64: 1`,
+also takes the Zip64 field and end record that zipfile writes where a size or an offset passes
+2,147,483,647 bytes; this server never asks, so its copy of records over that bound gets 413
+`copy_over_format`, and `copy_fault` refuses a Zip64 copy that a hub sends it all the same), no
+link and no folder, nothing before it or between its parts, each local
 member where its directory says and as it says, deflated and inflating to its size and CRC with no
 byte after its stream, one after the other up to the directory, each member once, fleet.json,
 RESTORE.md and fleet.sqlite3 among them, each name of visible ASCII with no backslash or colon, not
