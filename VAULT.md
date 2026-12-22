@@ -1383,7 +1383,12 @@ host.
     items have `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` instead, so the app can read them while the screen is
     locked too, from the first unlock after a start: the owner key, the list of retired owner access keys, and the
     claim key of the website's button. One that an earlier build wrote changes class in place. The app
-    atomically migrates and deletes any earlier `login.keychain-db` items once recorded in `keychain-move.ledger`.
+    copies any earlier `login.keychain-db` item over, reads it back and records it in `keychain-move.ledger`. The earlier
+    copy stays in `login.keychain-db`, with the limits of the next sentence, until the owner forgets the item: a delete
+    there may take the new copy too. Before a newer value goes in, the ledger marks the earlier copy as old, and no read
+    uses it from then on. While the ledger is there and cannot be read, no read uses an earlier copy and no new value goes
+    in; the copies stay as they are. Where the ledger is missing, the app cannot tell an earlier copy from one that was
+    never moved: it takes the copy, also when that copy is old and the new keychain has lost the item.
     While the app build carries no provisioning profile (`!dataProtectionEntitled`, or `-34018` before any item has
     moved on that Mac), `FleetKeychainItem` falls back to the file-based login keychain (`login.keychain-db`), where
     "this device only" is not enforced and Time Machine backups carry those items under the Mac's login password (for a

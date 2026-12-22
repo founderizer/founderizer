@@ -537,6 +537,85 @@ class Stalls(unittest.TestCase):
         self.assertIsNone(diagnostics.thread_cpu([77], tasks=os.path.join(tasks, "gone")))
 
 
+    def held_by_a(self, gate, inside):
+        """Thread A: holds the hub's LOCK inside a helper of this file until `gate` is set."""
+        def helper(secret):
+            with hub.LOCK:
+                inside.set()
+                gate.wait(10)       # the line where A stands while it holds the lock
+            return secret
+        thread = threading.Thread(target=helper, args=(canary(),), daemon=True)
+        thread.start()
+        self.assertTrue(inside.wait(5))
+        return thread, (HERE, inspect.getsourcelines(helper)[1] + 3)
+
+    def test_a_thread_that_waits_for_the_hub_lock_names_the_code_that_holds_it(self):
+        """W1-5: thread A holds the hub's LOCK inside a helper, thread B blocks in LOCK.acquire(). The busy stall
+        that names B keeps A's places in the code tree behind one ("lib", 0), and no value of either thread."""
+        gate, inside = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+        a, line = self.held_by_a(gate, inside)
+        b = threading.Thread(target=lambda: hub.LOCK.acquire() and hub.LOCK.release(), daemon=True)
+        b.start()
+        for _ in range(500):
+            if b.ident in hub.LOCK.held_by()[1]:
+                break
+            time.sleep(0.01)
+        self.assertEqual(hub.LOCK.held_by(), (a.ident, frozenset({b.ident})))
+        self.cpu[b.native_id] = 0.0
+        w = self.watch()
+        self.go(w, 12, {b: 0.9})
+        gate.set()
+        a.join(5)
+        b.join(5)
+        (row,) = [r for r in diagnostics.pending() if r["name"] == "busy"]
+        frames = [tuple(f) for f in row["frames"]]
+        self.assertEqual(frames[0], ("lib", 0))
+        self.assertEqual(frames[-1], line)                  # A's innermost place, not B's
+        self.assertLessEqual(len(frames), diagnostics.MAX_FRAMES)
+        for f in frames:
+            self.assertTrue(f == ("lib", 0) or f[0] in (HERE, HUB_FILE) or f[0].startswith("hub/"), f)
+            self.assertIsInstance(f[1], int)
+        self.assertNotIn("CANARY", json.dumps(row))
+        self.assertIn("where the thread that holds the hub's lock stands", self.journal.getvalue())
+        self.assertEqual(hub.LOCK.held_by(), (None, frozenset()))
+
+    def test_a_busy_thread_in_its_own_code_keeps_its_own_places_while_another_holds_the_lock(self):
+        """Only a thread in no file of the code tree, or one that waits for the lock, gets the holder's places."""
+        gate, inside = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+        a, line = self.held_by_a(gate, inside)
+        thread = self.spinner()
+        w = self.watch()
+        self.go(w, 12, {thread: 0.9})
+        gate.set()
+        a.join(5)
+        (row,) = [r for r in diagnostics.pending() if r["name"] == "busy"]
+        self.assertEqual(self.code(row["frames"])[0], (HERE, inspect.getsourcelines(spin)[1] + 1))
+        self.assertNotIn(list(line), row["frames"])
+
+    def test_a_busy_stall_that_names_no_thread_names_the_holder_and_an_unheld_lock_names_nobody(self):
+        """Many threads that each ran a little: no thread of its own, so the holder's places when the lock is held,
+        and the one ("lib", 0) when it is free. An uncontended take and release leave no holder behind."""
+        with hub.LOCK:
+            with hub.LOCK:
+                self.assertEqual(hub.LOCK.held_by(), (threading.get_ident(), frozenset()))
+            self.assertEqual(hub.LOCK.held_by()[0], threading.get_ident())
+        self.assertEqual(hub.LOCK.held_by(), (None, frozenset()))
+        w = self.watch(cpu=False)
+        self.go(w, 12, {}, process=0.9)
+        (row,) = diagnostics.pending()
+        self.assertEqual(row["frames"], [["lib", 0]])
+        gate, inside = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+        a, line = self.held_by_a(gate, inside)
+        w = self.watch(cpu=False)
+        self.go(w, 12, {}, process=0.9)
+        gate.set()
+        a.join(5)
+        (row,) = diagnostics.pending()
+        self.assertEqual((tuple(row["frames"][0]), tuple(row["frames"][-1])), (("lib", 0), line))
+
 class OnTheHub(OwnerAPI):
     def setUp(self):
         super().setUp()

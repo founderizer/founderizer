@@ -136,6 +136,9 @@ class TeamLock:
         self.waiting = 0                    # the threads that wait for the lock now (give_way)
         self.count_lock = threading.Lock()  # held only while `waiting` changes
         self.freed = 0.0                    # the monotonic time of the last release that freed it (WatchdogPinger)
+        self.depth = 0                      # this hold's takes through this object, changed only by its holder
+        self.holder = None                  # the Thread that holds it from outside now, for a stall's record
+        self.waiters = set()                # the idents of the threads that wait for it now, under count_lock
 
     def acquire(self, blocking=True, timeout=-1):
         agent = CALL.agent
@@ -144,23 +147,43 @@ class TeamLock:
         if not self.take(blocking, timeout):
             return False
         if agent not in agents():
-            self.lock.release()
+            self.release()
             raise Left(agent)
         return True
 
     def take(self, blocking, timeout):
         """The take of the lock itself, counted in `waiting` while it waits: a free lock is taken at once."""
         if self.lock.acquire(False):
-            return True
+            return self.taken()
         if not blocking:
             return False
+        me = threading.get_ident()
         with self.count_lock:
             self.waiting += 1
+            self.waiters.add(me)
         try:
-            return self.lock.acquire(True, timeout)
+            return self.lock.acquire(True, timeout) and self.taken()
         finally:
             with self.count_lock:
                 self.waiting -= 1
+                self.waiters.discard(me)
+
+    def taken(self):
+        """After a take: the outer take names its thread as the holder (held_by). A take from inside only counts, so
+        an uncontended take makes no object of its own and asks no thread's name."""
+        self.depth += 1
+        if self.depth == 1:
+            self.holder = threading.current_thread()
+        return True
+
+    def held_by(self):
+        """For the stall watch (diagnostics.Watch): the ident of the thread that holds the lock through this object
+        now, or None, and the idents of the threads that wait for it. A take of LOCK.lock itself (kit.py, doors.py)
+        names no holder. Read without a lock: a holder that just let go can still be named."""
+        holder = self.holder
+        with self.count_lock:
+            waiters = frozenset(self.waiters)
+        return (holder.ident if holder is not None else None), waiters
 
     def give_way(self, most):
         """For a thread that holds no lock and takes it again soon, such as the timers' pass between two of its steps
@@ -174,6 +197,10 @@ class TeamLock:
                 time.sleep(0.0002)
 
     def release(self):
+        if self.depth > 0 and self.lock._is_owned():    # its holder clears its name before another can take it
+            self.depth -= 1
+            if self.depth == 0:
+                self.holder = None
         self.lock.release()
         if not self.lock._is_owned():       # a release from inside frees nothing: no progress
             self.freed = time.monotonic()
@@ -181,9 +208,7 @@ class TeamLock:
     __enter__ = acquire
 
     def __exit__(self, *exc):
-        self.lock.release()
-        if not self.lock._is_owned():
-            self.freed = time.monotonic()
+        self.release()
 
     def _is_owned(self):
         return self.lock._is_owned()
@@ -207,6 +232,7 @@ class Call(threading.local):
 
 CALL = Call()
 LOCK = TeamLock()
+diagnostics.lock_reader(LOCK.held_by)    # a busy stall names the code that held LOCK (Hub core, W1-5)
 TX = threading.local()          # transactions this thread has open, for in_transaction's guard
 DB = None
 TEAM = {}

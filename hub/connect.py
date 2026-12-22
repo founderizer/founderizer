@@ -3351,6 +3351,20 @@ def task_steer_act(task_id, body, client, via=None, connection=None, session=Non
     t = q1("SELECT * FROM tasks WHERE id=?", (task_id,))
     if not t:
         raise Refusal(404, code="no_such_task")
+    if hand in ("connected", "tool"):
+        # Only the receipt for this task identifies its opening message. A follow-up can inherit tasks.ask.
+        source = start_task_source(t)
+        opening = source and q1("SELECT hand, connection, session, device FROM ui_requests "
+                                "WHERE request_id=? AND kind='message'", (source,))
+        # A connected app has a hub-issued connection. Owner tools supply the full session label outside
+        # the tool arguments. A holder of the raw owner key can still claim any label.
+        if hand == "connected":
+            own = opening and opening["hand"] == hand and opening["connection"] == connection
+        else:
+            own = (opening and opening["hand"] == hand and opening["connection"] is None and session
+                   and opening["session"] == session and opening["device"] == owner_place(device))
+        if not own:
+            raise Refusal(409, "Send this request to the manager. This session didn’t open the task.")
     if t["state"] in TERMINAL:
         raise Refusal(409, f"{tref(task_id)} is {t['state']}")
     if active_hold(task_id):

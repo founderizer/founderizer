@@ -6013,12 +6013,15 @@ CHAT_SIGNAL = "New fleet messages. Call read_messages now."     # the helper's s
 # set_kpi and see_history come the same way (KPIs version 2, plan 4.4, release A): a lead's owner chat sets a KPI with
 # the owner's message as asked_by, and reads the KPIs of its team; the hub offers them in a later release, to a lead's
 # chat only. Until then the hub serves them to no chat, and an allowed name that no server lists does nothing.
+# message_contact comes the same way, for a chat whose Shell box is on or off: the owner asks an agent in its chat to
+# write to a person on its list. It is in both lists here one release before the hub offers it to any chat
+# (test_secret_requests, test_conversation_lockdown).
 CHAT_TOOLS = ("read_messages", "tell_owner", "message_owner", "message_agent", "see_responsibilities", "recall",
               "start_task", "request_secret", "search_history", "read_history", "read_attachment",
               "keep_instruction", "end_standing", "set_kpi", "see_history",
-              "share_page", "page_data", "read_page", "end_page")
+              "share_page", "page_data", "read_page", "end_page", "message_contact")
 SHELL_OFF_CHAT = ("read_messages", "tell_owner", "message_owner", "see_responsibilities", "recall",
-                  "read_attachment", "message_agent", "keep_instruction", "end_standing")
+                  "read_attachment", "message_agent", "keep_instruction", "end_standing", "message_contact")
 def chat_instructions(agent, conf):
     """The instructions of an owner chat, the head of its start text (chat_command, standing_text)."""
     prompt = (f'You are {agent}, speaking directly with the owner in this agent\'s chat. '

@@ -1956,10 +1956,71 @@ class Tools(Socket):
         self.assertEqual((row["answer"], row["chosen"], json.loads(row["step_chose"])),
                          ("Vendor: Use Postmark\nPlan: Yearly", 0, [0, 1]))
 
+    def steering_task(self, *, connection=None, session=None, follows=None):
+        # Model start_task's receipt. A follow-up inherits the ask but has no receipt of its own.
+        source = None
+        if connection is not None or session:
+            source = str(uuid.uuid4())
+            hand = "connected" if connection is not None else "tool"
+            client = f"connected:{connection}" if connection is not None else "founderizer-cli/1/t"
+            event = hub.ins(hub.EVENT, ("manager", "say", None, "Start work", hub.now(), None))
+            hub.ins("INSERT INTO ui_requests(request_id,kind,text,event_id,created,client,connection,hand,session,"
+                    "device) VALUES(?,'message','Start work',?,?,?,?,?,?,?)",
+                    (source, event, hub.now(), client, connection, hand, session, hub.owner_place(None)))
+        ask = hub.q1("SELECT ask FROM tasks WHERE id=?", (follows,))["ask"] if follows else source
+        task = hub.ins("INSERT INTO tasks(title,details,done_when,owner,requester,state,created,needs,attempt,ask,"
+                       "follows) VALUES('Work','d','done','manager','manager','working',?,'none',1,?,?)",
+                       (hub.now(), ask, follows))
+        if source:
+            hub.ins("INSERT INTO tool_commands(agent,request_id,tool,digest,receipt,created) "
+                    "VALUES('manager',?,'start_task','d',?,?)", (source, json.dumps({"task": task}), hub.now()))
+        return task
+
+    def test_only_the_opening_tool_session_can_steer(self):
+        client, connection, first, _ = self.signed_in("act")
+        _, _, second, _ = self.signed_in("act", client)
+        connected = self.steering_task(connection=connection)
+        local = self.steering_task(session="claude-code/first")
+        unrelated = self.steering_task()
+        follow = self.steering_task(follows=local)
+        words = "The owner said to change the queue."
+
+        def state():
+            return [[tuple(r) for r in hub.q(f"SELECT * FROM {table} ORDER BY id")]
+                    for table in ("tasks", "steers", "events")]
+
+        before = state()
+        for token, task in ((second, connected), (first, local), (first, unrelated)):
+            with self.subTest(route="connected", task=task):
+                result = self.call(token, "steer_task", task=task, text=words)[2]["result"]
+                self.assertTrue(result["isError"], result)
+                self.assertIn("manager", result["content"][0]["text"])
+                self.assertEqual(state(), before)
+        for task, session in ((local, "claude-code/second"), (local, None), (unrelated, "claude-code/first"),
+                              (follow, "claude-code/first"), (connected, "claude-code/first")):
+            with self.subTest(route="owner tools", task=task, session=session):
+                headers = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/t"}
+                if session:
+                    headers["X-Fleet-Session"] = session
+                code, answer = self.request(f"/ui/tasks/{task}/steer", {
+                    "request_id": str(uuid.uuid4()), "db": "test-generation", "text": words,
+                    "session": "claude-code/first", "hand": "app", "connection": connection}, headers=headers)
+                self.assertEqual(code, 409, answer)
+                self.assertIn("manager", answer["error"])
+                self.assertEqual(state(), before)
+
+    def test_owner_app_and_phone_can_steer_without_an_opening_record(self):
+        task = self.steering_task()
+        path = f"/ui/tasks/{task}/steer"
+        self.assertEqual(self.command(path, text="Continue.")[0], 200)
+        code, answer = self.device(path, {"request_id": str(uuid.uuid4()), "db": "test-generation",
+                                          "text": "Finish today."})
+        self.assertEqual(code, 200, answer)
+        self.assertEqual(self.count("steers"), 2)
+
     def test_steer_and_control_say_where_they_came_from(self):
         _, connection, act, _ = self.signed_in("act")
-        task = hub.ins("INSERT INTO tasks(title,details,done_when,owner,requester,state,created,needs,attempt) "
-                       "VALUES('Work','d','done','manager','manager','working',?,'none',1)", (hub.now(),))
+        task = self.steering_task(connection=connection)
         status, _, answer = self.call(act, "steer_task", task=task, text="Use plain words.")
         self.assertFalse(answer["result"]["isError"], answer)
         said, copy = [r["text"] for r in hub.q("SELECT text FROM events WHERE task=? ORDER BY id", (task,))]
@@ -1978,16 +2039,16 @@ class Tools(Socket):
 
     def test_a_steer_of_a_connected_app_says_so_in_the_history_and_the_owners_own_does_not(self):
         _, connection, act, _ = self.signed_in("act")
-        task = hub.ins("INSERT INTO tasks(title,details,done_when,owner,requester,state,created,needs,attempt) "
-                       "VALUES('Work','d','done','manager','manager','working',?,'none',1)", (hub.now(),))
+        task = self.steering_task(connection=connection)
         status, _, answer = self.call(act, "steer_task", task=task, text="Use plain words.")
         self.assertFalse(answer["result"]["isError"], answer)
         code, own = self.command(f"/ui/tasks/{task}/steer", text="Keep it short.")       # the owner's Mac
         self.assertEqual(code, 200, own)
         # The review of 20 November 2026, issue 4: a steer that an AI session on the owner's Mac sent through the
         # owner tools says so to the task, to its requester and in the history, and its row keeps the session
+        local = self.steering_task(session="claude-code/7e350cc6")
         steer_id = str(uuid.uuid4())
-        code, tool = self.request(f"/ui/tasks/{task}/steer", {"request_id": steer_id, "db": "test-generation",
+        code, tool = self.request(f"/ui/tasks/{local}/steer", {"request_id": steer_id, "db": "test-generation",
                                                                "text": "Cancel the old one."},
                                   headers={"Content-Type": "application/json", "X-Fleet-Client": "founderizer-cli/1/t",
                                            "X-Fleet-Session": "claude-code/7e350cc6"})
@@ -1998,7 +2059,7 @@ class Tools(Socket):
                           ("founderizer-swift/1/test", None, "app", None),
                           ("founderizer-cli/1/t", None, "tool", "claude-code/7e350cc6")])
         said = [r["text"] for r in hub.q("SELECT text FROM events WHERE text LIKE '%Cancel the old one.%' ORDER BY id")]
-        self.assertTrue(said[0].startswith(f"[owner via ai-session] Steering from the owner's AI session for T-{task}: "
+        self.assertTrue(said[0].startswith(f"[owner via ai-session] Steering from the owner's AI session for T-{local}: "
                                            "Cancel the old one."), said)
         self.assertIn(f"through their AI session: Cancel the old one.", said[1])
         self.assertEqual(tuple(hub.q1("SELECT hand, session FROM ui_controls WHERE request_id=?", (steer_id,))),
@@ -2028,7 +2089,7 @@ class Tools(Socket):
         self.assertEqual([r["text"] for r in rows],
                          [f"The owner (through the app Claude), on T-{task}: Use plain words.",
                           f"The owner, on T-{task}: Keep it short.",
-                          f"The owner (through their AI session), on T-{task}: Cancel the old one.",
+                          f"The owner (through their AI session), on T-{local}: Cancel the old one.",
                           f"The owner (through a program), on T-{task}: Stop the export."])
         # the search card shows the record's own words, with neither head (HISTORY_HEADS)
         self.assertEqual([hub.history_own_words(r) for r in rows],

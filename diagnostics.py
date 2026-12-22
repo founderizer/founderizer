@@ -28,7 +28,9 @@ fault of its own handler. At most MAX_KINDS kinds wait between two takes; one mo
 searched a delivery for logins in pure Python for about 4 minutes, every call of the hub ran about 100 times slower,
 and nothing in the hub's own records said which code held it (the area "Hub core", ask 2 of that stall's evidence).
 The watch keeps a stall as a fault keeps itself: its kind, the places of the thread that caused it, a count and
-times, never a value. It is counted as kind "stall", which no app reads and no warning counts: the owner's screen has
+times, never a value. A busy stall whose thread stands in no file of the code tree, or waits for the hub's lock, or
+that names no thread, keeps the places of the thread that held the hub's lock then (lock_reader), behind one
+("lib", 0): files and lines of the code tree, and nothing of what that thread held. It is counted as kind "stall", which no app reads and no warning counts: the owner's screen has
 no element for a stall yet.
 
 view() makes the owner route's answer from the stored rows, and checks every value again on its way out: a value
@@ -335,9 +337,9 @@ def frames_of(frame):
     return out
 
 
-def stack(raw):
+def stack(raw, most=MAX_FRAMES):
     """frames_of's list as places, the innermost last: each run of frames outside the code tree is one ("lib", 0),
-    and the innermost MAX_FRAMES are kept. Each file is resolved once."""
+    and the innermost `most` are kept. Each file is resolved once."""
     names, out = {}, []
     for name, line in reversed(raw):
         if name not in names:
@@ -346,7 +348,26 @@ def stack(raw):
             (names[name], line if isinstance(line, int) and 0 < line < LINE_MOST else 0)
         if here != NO_PLACE[0] or not out or out[-1] != here:
             out.append(here)
-    return tuple(out[-MAX_FRAMES:])
+    return tuple(out[-most:])
+
+
+_lock_readers = []      # the hub's one reader of its lock (TeamLock.held_by), set at its import (hub/db.py)
+
+
+def lock_reader(read):
+    """Name the reader of the hub's lock: a call that gives the ident of the thread that holds it, or None, and the
+    idents of the threads that wait for it. The hub names one; a second call replaces it."""
+    _lock_readers[:] = [read]
+
+
+def lock_state():
+    """The hub's lock now, as its reader gives it: (holder, waiters), or (None, frozenset()) with no reader or a
+    reader that fails. It never raises."""
+    try:
+        holder, waiters = _lock_readers[0]()
+        return (holder if isinstance(holder, int) else None), frozenset(waiters)
+    except Exception:
+        return None, frozenset()
 
 
 def where(places):
@@ -361,8 +382,8 @@ class Watch:
     """The stall watch between two looks (watch()). Its readers are arguments, so that a test gives its own."""
 
     def __init__(self, me=None, cpu=thread_cpu, frames=sys._current_frames, threads=threading.enumerate,
-                 clock=time.monotonic, wall=time.time, process=time.process_time, out=None):
-        self.me, self.cpu, self.frames, self.threads = me, cpu, frames, threads
+                 clock=time.monotonic, wall=time.time, process=time.process_time, out=None, held=lock_state):
+        self.me, self.cpu, self.frames, self.threads, self.held = me, cpu, frames, threads, held
         self.clock, self.wall, self.process, self.out = clock, wall, process, out
         self.lost = 0.0         # the seconds that the looks came late, all of them but holds and pauses
         self.readings = [self.reading()]        # (clock, process, lost, threads), one each STALL_STEP
@@ -467,19 +488,39 @@ class Watch:
         `took` seconds ago, or (a busy thread) as many seconds ago as the thread ran. How many it named."""
         found = [(thread, stack(raw[thread[1]]), used) for used, thread, _ in ran if thread[1] in raw]
         for thread, places, used in found:
-            self.stall(kind, thread, places, used if took is None else took)
+            self.stall(kind, thread, places, used if took is None else took, raw)
         return len(found)
 
-    def stall(self, kind, owner, places, took):
+    def holding(self, owner, places, raw=None):
+        """A new busy stall's places: as they are, or, when its thread stands in no file of the code tree or waits
+        for the hub's lock, or it names no thread, one ("lib", 0) and then the places in the code tree of the thread
+        that holds the hub's lock now, its innermost MAX_FRAMES - 1. Only files and lines: no value of that thread."""
+        holder, waiters = self.held()
+        ident = owner[1] if isinstance(owner, tuple) else None
+        if holder is None or holder == ident:
+            return places, False
+        if any(p[0] != "lib" for p in places) and ident not in waiters:
+            return places, False
+        frames = (self.raw() if raw is None else raw).get(holder)
+        inside = [p for p in stack(frames or [], most=1000) if p[0] != "lib"]
+        if not inside:
+            return places, False
+        return NO_PLACE + tuple(inside[-(MAX_FRAMES - 1):]), True
+
+    def stall(self, kind, owner, places, took, raw=None):
         """A new stall, which began `took` seconds ago, is counted once and said in the journal; one that goes on
         moves its row's last time and keeps its first, so that one stall's row says how long it lasted."""
         now, at = self.clock(), self.wall()
         held = self.stalls.get(owner)
         if held is None:
+            holder = False
+            if kind == "busy":
+                places, holder = self.holding(owner, places, raw)
             key = ("stall", "hub", kind, places)
             held = self.stalls[owner] = [key, now - max(took, 0.0), now, at - max(took, 0.0)]
             _count(key, held[3])
-            self.say(f"WARNING: the hub stalls ({kind}) {where(places)}")
+            self.say(f"WARNING: the hub stalls ({kind}) {where(places)}"
+                     + (", where the thread that holds the hub's lock stands" if holder else ""))
         held[2] = now
         _count(held[0], at, first=held[3], times=0)
 
