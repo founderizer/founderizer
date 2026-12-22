@@ -4248,6 +4248,26 @@ def same_work_note(agent, owner, tid, a, f):
             f"work, {say}.")
 
 
+def unlinked_task_text(want, to, linked):
+    """message_agent's refusal of a to_task, `want`, that is no task of `to` linked to the sender's: the tasks that
+    are (`linked`, their refs), and the call that sends the words."""
+    if not linked:
+        return (f"{want} is no open task of {to} that the hub links to yours, so nothing was sent: call message_agent "
+                f"again without to_task, which reaches {to}'s chat.")
+    others = f" (the linked ones: {', '.join(linked)})" if len(linked) > 1 else ""
+    return (f"{want} is no open task of {to} that the hub links to yours, so nothing was sent: call message_agent "
+            f"again with to_task {linked[0]}{others}, or without to_task to reach {to}'s chat.")
+
+
+def several_links_text(to, titled):
+    """message_agent's refusal when the words could go to several linked tasks of `to`: [(ref, title)] of each, and
+    the call that names one."""
+    return (f"Your message could go to {len(titled)} tasks of {to}: "
+            + "; ".join(f"{ref} ({title})" for ref, title in titled)
+            + f". Name one in to_task: nothing was sent, so call message_agent again with the same words and to_task "
+              f"{titled[0][0]}, or another of those ids if the words are for that task.")
+
+
 def linked_choice(agent, tid, to, to_task):
     """(task id, relation, limit) of the recipient's task that a new message goes to (plan C11), or None for its chat
     window as before. Refused: a to_task that is not linked, several links with none named, and a task that waits on
@@ -4262,13 +4282,11 @@ def linked_choice(agent, tid, to, to_task):
             # that already ran under another task of its own could only start a second session of the same agent.
             links[want] = (None, REQUESTER_LIMIT)
         if want not in links:
-            raise ToolError(f"{tref(want)} is no open task of {to} that the hub links to yours"
-                            + (f"; the linked ones: {', '.join(tref(x) for x in links)}." if links else "."))
+            raise ToolError(unlinked_task_text(tref(want), to, [tref(x) for x in links]))
         links = {want: links[want]}
     if len(links) > 1:
-        raise ToolError(f"Your message could go to {len(links)} tasks of {to}: "
-                        + "; ".join(f"{tref(x)} ({cut_whole(q1('SELECT title FROM tasks WHERE id=?', (x,))['title'], 60)})"
-                                    for x in links) + ". Name one in to_task.")
+        raise ToolError(several_links_text(to, [(tref(x), cut_whole(q1('SELECT title FROM tasks WHERE id=?', (x,))
+                                                                     ['title'], 60)) for x in links]))
     if not links:
         return None
     (task, (relation, limit)), = links.items()

@@ -2386,6 +2386,17 @@ def remembered(agent, tool, key):
 
 
 
+def reminder_one_of(given):
+    """set_reminder's refusal when its call gives none, or more than one, of minutes, at and ci (`given`, their names
+    in that order): which is missing or which are too many, and the call that sets it."""
+    if not given:
+        return ("Give one of minutes (a count from now), at (a time) or ci (a commit whose GitHub Actions runs you wait "
+                "for): this call gave none, so nothing was set; call set_reminder again with one of them, for example "
+                "minutes=30.")
+    return (f"Give one of minutes, at or ci, and not two of them: this call gave {' and '.join(given)}, so nothing was "
+            f"set; call set_reminder again with {given[0]} alone.")
+
+
 def t_set_reminder(agent, a):
     """"Come back to this at this time", for any agent, for a task as well as for a duty's case, which is a task.
 
@@ -2397,9 +2408,9 @@ def t_set_reminder(agent, a):
     if shell_task(agent):       # a session whose Shell box is off: a time and no words (shell_reminder)
         return shell_reminder(agent, a)
     minutes, at, ci = a.get("minutes"), a.get("at"), a.get("ci")
-    if sum(v not in (None, "") for v in (minutes, at, ci)) != 1:
-        raise ToolError("Give one of minutes (a count from now), at (a time) or ci (a commit whose GitHub Actions runs "
-                        "you wait for), and not two of them.")
+    given = [k for k, v in (("minutes", minutes), ("at", at), ("ci", ci)) if v not in (None, "")]
+    if len(given) != 1:
+        raise ToolError(reminder_one_of(given))
     if ci not in (None, ""):
         return ci_reminder(agent, a)
     if at not in (None, ""):

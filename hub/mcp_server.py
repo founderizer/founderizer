@@ -3327,13 +3327,32 @@ def stale_instructions(name, extra, asks=None):
         return (f"{name} does not take {fields} in this task: nothing was asked. It takes one question, with question "
                 f"and agent alone." + (" Access that you need goes up with report_up(kind=\"capacity\")."
                                        if "report_up" in asks else ""))
-    return (f"{name} does not take {fields}. "
-            f"{'These fields are' if len(extra) > 1 else 'This field is'} not part of it: the call was refused and "
-            f"nothing happened. If you were told to pass {'them' if len(extra) > 1 else 'it'}, those instructions "
-            f"are out of date -- a tool's contract changes with the hub, and a profile, a knowledge file or a note "
-            f"that restates it does not. This tool's own description is the current contract and says what the "
-            f"tool is for. Read the description, call it again with the fields it lists, and report that "
-            f"the instructions you followed name a field that is gone.")
+    them = "them" if len(extra) > 1 else "it"
+    return (f"{name} does not take {fields}. {'These fields are' if len(extra) > 1 else 'This field is'} not part "
+            f"of it, so nothing happened: call {name} again without {them}, with only the fields that its description "
+            f"lists, because its description is the current contract. If a profile, a knowledge file, a task or a "
+            f"note told you to pass {them}, those words are out of date: say so in your report.")
+
+
+TAKEN_FIELDS_MOST = 40      # the names of a tool's fields that a refusal of an unknown field lists
+
+
+def taken_fields(name, form=None, role=None, agent=None):
+    """The sentence after stale_instructions at call_tool's check: the fields that this call of `name` takes, from
+    the session's form when it has one, else from the tool's schema in the caller's role (unknown_fields). The names
+    are the hub's own, never the caller's. "" when the tool has none or is not offered."""
+    if form:
+        names = sorted(form[1].get("properties") or {})
+    else:
+        names = next((sorted(set(tool_schema(tname, schema, agent).get("properties") or {})
+                             - {f for n, f in ANSWERED_FIELDS if n == name})
+                      for r, tname, _fn, _desc, schema in TOOLS
+                      if tname == name and (role is None or role_offers(role, r, tname))), [])
+    if not names:
+        return f" {name} takes no fields here: call it with none."
+    shown = ", ".join(names[:TAKEN_FIELDS_MOST]) + (f" and {len(names) - TAKEN_FIELDS_MOST} more"
+                                                   if len(names) > TAKEN_FIELDS_MOST else "")
+    return f" The fields of {name} here: {shown}."
 
 
 # The tools whose function commits team.json under call_tool's LOCK (save_integration, save_grant, move_agent,
@@ -3667,8 +3686,9 @@ def call_tool(agent, name, args, context=None):
         extra = sorted(set(sent) - set(form[1]["properties"])) if form else \
             unknown_fields(name, sent, None if answering else role, agent)
         if extra:
-            raise ToolError(stale_instructions(name, extra, {t["name"] for t in tools_for(agent, context)}
-                                               if typed and name in SHELL_OFF_ASKED_UP else None))
+            asks = {t["name"] for t in tools_for(agent, context)} if typed and name in SHELL_OFF_ASKED_UP else None
+            raise ToolError(stale_instructions(name, extra, asks) + ("" if asks is not None else taken_fields(
+                name, form, None if answering else role, agent)))
         if typed:               # support plan F1, H7: the hub writes the words of a Shell-off session's record
             args = typed_args(agent, name, args)
         for field in AGENT_NAME_FIELDS.get(name, ()):      # "Customer Support", "Nova" and "nova": one agent

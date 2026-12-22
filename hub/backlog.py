@@ -930,9 +930,7 @@ def backlog_fields(agent, a):
                 raise ToolError("A link's relation and kind are words. Relations: " +   # object is no dict key
                                 ", ".join(BACKLOG_RELATIONS) + ".")
             if kind not in BACKLOG_RELATIONS.get(relation, ()):
-                raise ToolError(f"A {relation} link takes " + (", ".join(BACKLOG_RELATIONS[relation])
-                                                              if relation in BACKLOG_RELATIONS else "no kind") +
-                                ". Relations: " + ", ".join(BACKLOG_RELATIONS) + ".")
+                raise ToolError(backlog_link_kinds(k, relation, kind))
             label = str(link.get("label") or "")
             if label and k == "add_links":                      # stored: cleaned, no count line, limit on the result
                 label = hidden_gone(label, agent, "backlog label", told=False)
@@ -1034,6 +1032,20 @@ def backlog_unblocked(agent, item_id, t0):
             except Exception:
                 print_fault()
     return out
+
+
+def backlog_link_kinds(field, relation, kind):
+    """backlog_save's refusal of a link in `field` (add_links or remove_links) whose kind its relation does not take,
+    or whose relation is none of BACKLOG_RELATIONS: what it takes, and the link that it takes, written out."""
+    if relation in BACKLOG_RELATIONS:
+        kinds = BACKLOG_RELATIONS[relation]
+        return (f"A {relation} link takes {', '.join(kinds)}, and this one has kind {json.dumps(kind[:40])}, so "
+                f"nothing was saved: call backlog_save again with {field} "
+                f"[{{\"relation\": \"{relation}\", \"kind\": \"{kinds[0]}\", "
+                f"\"ref\": \"{BACKLOG_PREFIX.get(kinds[0], 'T')}-7\"}}], with your own id.")
+    return (f"A link's relation is one of {', '.join(BACKLOG_RELATIONS)}, and this one has {json.dumps(relation[:40])}, "
+            f"so nothing was saved: call backlog_save again with {field} "
+            f"[{{\"relation\": \"blocked_by\", \"kind\": \"task\", \"ref\": \"T-7\"}}], with your own id.")
 
 
 def t_backlog_save(agent, a):

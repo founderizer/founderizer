@@ -2837,16 +2837,21 @@ def card_reason(a, title, why, todo, options):
     elif reason == "decision":
         plain = card_plain(a.get("owner_words")).strip(" \"'.")
         if len(plain) < CARD_WORDS_MIN:
-            raise ToolError(f"An item for a decision quotes in owner_words the owner's own words that keep it for "
-                            f"them, word for word and at least {CARD_WORDS_MIN} characters: a line of a policy file or "
-                            f"a profile, a standing rule that they gave, or their own message. If no words of theirs "
-                            f"keep it, the decision is yours: decide it inside the policy.")
+            raise ToolError(f"Not raised: an item for a decision quotes in owner_words the owner's own words that keep "
+                            f"it for them, word for word and at least {CARD_WORDS_MIN} characters, so call "
+                            f"raise_needs_you again with reason decision and owner_words copied from a line of a policy "
+                            f"file, a profile, a standing rule that they gave or their own message: for example, for a "
+                            f"choice to pay for a new service, the whole line of a profile's \"Must ask first\" that "
+                            f"names costs, as it stands there. If no words of theirs keep it, the decision is yours: "
+                            f"decide it inside the policy.")
         if owner_words_source(a.get("owner_words")) is None:
-            raise ToolError("Not raised: owner_words are not the owner's own words. Quote them word for word from a "
-                            "policy file of knowledge/owner/, a profile, a standing rule that the owner gave, or a "
-                            "message that they typed. An agent's reading of them, a standing item that an agent wrote, "
-                            "the manager's own profile and an option that the owner pressed do not count. If no words "
-                            "of theirs keep this decision, it is yours: decide it inside the policy.")
+            raise ToolError("Not raised: owner_words are not the owner's own words, so call raise_needs_you again "
+                            "with owner_words copied word for word from a policy file of knowledge/owner/, a profile, a "
+                            "standing rule that the owner gave or a message that they typed, for example a whole line "
+                            "of the policy file as it stands there, and not your summary of it. An agent's reading of "
+                            "them, a standing item that an agent wrote, the manager's own profile and an option that "
+                            "the owner pressed do not count. If no words of theirs keep this decision, it is yours: "
+                            "decide it inside the policy.")
     elif reason == "person" and card_runtime_sign_in((title, why, todo, *options)):
         raise ToolError(CARD_RUNTIME_SIGN_IN_REFUSAL)
     elif reason == "person" and card_sign_in((title, why, todo, *options)):
