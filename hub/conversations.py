@@ -925,6 +925,16 @@ def removed_other_work_rows(convs, cleared, kept=()):
                     removed_receipts_rows("id=?", (c["id"],))
                     DB.execute("UPDATE calls SET args='{}', detail=? WHERE id=?", (REMOVED_WORDS, c["id"]))
             removed_call_records(tid, (head, *said))
+        # a send from the agent's owner chat (t_message_contact): it has no task, and so has its call
+        said = []
+        for r in DB.execute("SELECT id FROM conversation_messages WHERE conversation=? AND who='agent' AND "
+                            "owner_request IS NOT NULL", (cid,)).fetchall():
+            said += [f"Sent as {cm_ref(r['id'])} to ", f"{cm_ref(r['id'])} is in C-{cid}, but not sent to "]
+        for c in DB.execute("SELECT id, detail FROM calls WHERE agent=? AND name='message_contact' AND ok=1 AND "
+                            "task IS NULL AND conversation IS NULL", (conv["agent"],)).fetchall() if said else ():
+            if (c["detail"] or "").startswith(tuple(said)):
+                removed_receipts_rows("id=?", (c["id"],))
+                DB.execute("UPDATE calls SET args='{}', detail=? WHERE id=?", (REMOVED_WORDS, c["id"]))
         # a refusal that showed this conversation's messages (conversation_since): a session that read them so may
         # have no other record with the person, so it is found by its head, among the calls of the conversation's agent
         shown, windows = set(), set()
@@ -4085,6 +4095,95 @@ def contact_route(agent, person, row_of=q1):
     return None
 
 
+# message_contact in an owner's chat (board item B-412): the owner's own message there starts the send, and no task
+# does. What such a send does not take, each as its field: a chat waits for nobody (a wait, a pressed option and a
+# draft's Send go to a task)
+CHAT_SEND_NOT = ("waits", "options", "recommended", "draft", "mail_choice")
+CHAT_SEND_HANDS = ("app", "device", "tool", "other")        # the owner's own hand, an AI session's and a program's
+CHAT_SEEN = "chat-"             # then the first CHAT_SEEN_MOST characters of the chat session's credential hash
+CHAT_SEEN_MOST = 32
+
+
+def chat_send_fields(a):
+    """A send from an owner's chat takes the words, and files where the chat may send them (chat_files_check_session):
+    a ToolError for each other field that asks for something."""
+    asked = [f for f in CHAT_SEND_NOT if a.get(f) not in (None, False, "", [])]
+    if asked:
+        raise ToolError(f"Your owner chat cannot send with {' or '.join(asked)}: a chat has no task that could wait "
+                        f"for an answer or a press. Send the words alone, or open a task that asks. Nothing was sent.")
+
+
+def chat_send_starts(source):
+    """True when the owner's message `source` (its ui_requests row) may start a send to a person: the owner's own
+    words, an AI session's or a program's. By its stored fields alone, and False for each origin that they do not
+    prove: a connected app's, a hand that no row or a newer hub names, and a chat app's message unless its bridge said
+    that it is no forward (chat_in.forwarded 0). A forward's words were written by somebody else, and NULL is a
+    bridge that did not say. chat_task_opening reads NULL as the owner's own words, so it decides nothing here."""
+    if source["connection"] is not None:
+        return False
+    if source["hand"] != "chat":
+        return source["hand"] in CHAT_SEND_HANDS and source["origin"] is None
+    try:
+        origin = json.loads(source["origin"] or "null")
+    except ValueError:
+        return False
+    if not isinstance(origin, dict):
+        return False
+    said = read_rows("SELECT account, forwarded FROM chat_in WHERE request_id=?", (source["request_id"],))
+    return bool(said) and all(r["account"] == origin.get("account") and r["forwarded"] == 0 for r in said)
+
+
+def chat_send_check(source):
+    """A ToolError when the owner's message `source` starts no send now: a press of Stop closed it, also between the
+    unread warning and the next try, or chat_send_starts."""
+    stopped = read_row("SELECT hand FROM chat_stops WHERE request=?", (source["request_id"],))
+    if stopped:
+        raise ToolError(chat_stop_refusal(source, stopped["hand"], "Nothing was sent."))
+    if not chat_send_starts(source):
+        raise ToolError(f"M-{source['event_id']} cannot start a message to a person: it came through a connected app, "
+                        f"or it was forwarded, or the hub cannot tell who wrote it. In your reply, ask the owner to "
+                        f"tell you directly, in this chat, what to send and to whom. Nothing was sent.")
+
+
+def chat_seen_key(agent):
+    """The key of this owner chat session's marks (SEEN_KEY): its own live credential, so that a new session of the
+    chat, which has read nothing, starts with no mark. A ToolError when the call has none, never a key that is missing:
+    message_contact would then send over messages that the chat has not read."""
+    credential = getattr(CALL, "credential", None) or ""
+    row = read_row("SELECT sha256 FROM session_credentials WHERE sha256=? AND agent=? AND kind='chat' AND "
+                   "revoked IS NULL", (credential, agent))
+    if not row:
+        raise ToolError("The hub cannot tell which chat session this is, so it does not know what this chat has read. "
+                        "Nothing was sent. Tell the owner that this chat must be started again.")
+    return CHAT_SEEN + row["sha256"][:CHAT_SEEN_MOST]
+
+
+def chat_seen_row(key, what, value):
+    """Inside the caller's transaction: seen_row for a chat's session, and the end of the marks of the sessions that
+    ended, which nothing reads again."""
+    in_transaction("chat_seen_row")
+    seen_row(key, what, value)
+    live = {CHAT_SEEN + r["sha256"][:CHAT_SEEN_MOST] for r in
+            DB.execute("SELECT sha256 FROM session_credentials WHERE kind='chat' AND revoked IS NULL").fetchall()}
+    first = SEEN_KEY + CHAT_SEEN
+    for r in DB.execute("SELECT k FROM kv WHERE k>=? AND k<?", (first, first + "g")).fetchall():     # then hex digits
+        if r["k"][len(SEEN_KEY):].split(":", 1)[0] not in live:
+            DB.execute("DELETE FROM kv WHERE k=?", (r["k"],))
+
+
+def chat_unread_words(conv, person, unread, more):
+    """The refusal of a chat's send over messages that this chat has not read: how many and the time of the latest,
+    with none of their words, names or files, since a person's words never reach the session that has the owner's. It
+    asks for no other text: the owner said what to send. It begins with the head of the conversation, by which a
+    removal finds it (removed_other_work_rows)."""
+    n = len(unread) + more
+    return (f"[conversation C-{conv['id']}] Not sent: {n} message{'s' if n > 1 else ''} of your conversation with "
+            f"P-{person['id']} {'are' if n > 1 else 'is'} new to this chat, the latest of "
+            f"{conversation_time(unread[-1]['created'])}. This chat does not show what they say. The owner's "
+            f"instruction stands as given: to send it, call message_contact again with the same text and a new "
+            f"request_id. Do not change the text because of this notice.")
+
+
 def t_message_contact(agent, a):
     """AUTONOMY.md P2: a message to a person on this agent's list whose role has tools on, from any session with the
     agent's tools and from a task session of an agent whose Shell box is off (support plan F1: its words go to a
@@ -4099,7 +4198,16 @@ def t_message_contact(agent, a):
     the first time that a session writes there, and after messages that the person or another session wrote since.
     The refusal shows them, oldest first, and is kept under its request_id (keep_refusal): its session has read them,
     and the next call, with a new request_id, sends. A first message, which opens the conversation, has nothing to
-    read, and neither has the conversation's own session in its own conversation."""
+    read, and neither has the conversation's own session in its own conversation.
+
+    In an owner's chat (B-412) it has no task: in_reply_to names the owner's message that asks for it, which this chat
+    read (owner_message, chat_send_check), and every check of the person, their conversation and the apps holds as in a
+    task. Such a chat is told how many messages it has not read, and never what they say (chat_unread_words). One
+    message of the owner's can ask for several sends, each with its own request_id, whose receipt binds that message,
+    the person, the text and the files."""
+    in_chat = chat_context(agent)
+    if in_chat:
+        chat_send_fields(a)
     text = str(a.get("text") or "").strip()
     if not text or len(text) > CONVERSATION_TEXT_MAX:
         raise ToolError(f"text is 1 to {CONVERSATION_TEXT_MAX} characters.")
@@ -4135,15 +4243,20 @@ def t_message_contact(agent, a):
     if not contacts_v2():
         raise ToolError("message_contact works once contacts.v2 is on.")
     with LOCK:
-        if conversation_context(agent):
+        source = None           # the owner's message that a send from the owner's chat answers
+        if in_chat:
+            chat_fence(agent)
+            source, t = owner_message(agent, a.get("in_reply_to")), None
+        elif conversation_context(agent):
             here, _ = conversation_fence(agent)
             t = conversation_task(here["id"])
             if not t:
                 raise ToolError("No message of this conversation waits for an answer now. Call read_messages.")
         else:
             t = fence(agent, parse_task(a.get("task_id")))
+        tid = t["id"] if t else None
         label = apart_person(agent)     # b5-privacy.md, R3: the session of a person's, while people.apart is on
-        step = browser_step(t["id"])
+        step = browser_step(tid) if t else None
         try:
             person = contact_person(agent, a.get("person"))
         except ToolError:
@@ -4157,7 +4270,7 @@ def t_message_contact(agent, a):
         # switch says now (a step keeps its locked form when people.apart goes off); before apart_write, so that the
         # refusal keeps no command that a repeat would answer from. Its answer for another person is the one for a
         # name on no list, so that a step learns nothing of who is on it
-        if step and person["id"] != task_person(t["id"]):
+        if step and person["id"] != task_person(tid):
             raise ToolError(APART_UNREACHED if label is not None else STEP_ONE_PERSON)
         # b5-privacy.md, R3: a session that another person's words drive sends to them, and reads nothing of their
         # conversation: no message of it here, no count of it, no wait that brings their answer here, and no word of
@@ -4181,10 +4294,13 @@ def t_message_contact(agent, a):
                   **({"files": list(ids)} if ids else {}),
                   **({"options": options, "recommended": recommended} if options else {}),
                   **({"draft": draft_id} if draft_id is not None else {}),
-                  **({"mail_choice": mail_question} if mail_question is not None else {})}
+                  **({"mail_choice": mail_question} if mail_question is not None else {}),
+                  **({"in_reply_to": source["request_id"]} if in_chat else {})}
         command, old = apart_write(agent, "message_contact", a, label, reached, person["id"], fields)
         if old:
             return old["text"]
+        if in_chat:             # after a repeat got its first answer: a send that went before a Stop went
+            chat_send_check(source)
         if waits and other:
             raise ToolError(f"Your session is another person's, so {person['name']}'s answer goes to their own "
                             f"conversation and not here: send it without waits. Nothing was sent.")
@@ -4228,13 +4344,25 @@ def t_message_contact(agent, a):
         # what this session has read of the conversation (conversation_since): a task's session, or the session of
         # another conversation of the agent's; a session with no key (one that started before the hub kept a key for
         # it) writes as before
-        key = conversation_window_key(here["id"]) if conversation_context(agent) else seen_task(agent, a)[0]
+        # (an owner's chat always has one, or sends nothing: chat_seen_key)
+        key = chat_seen_key(agent) if in_chat else conversation_window_key(here["id"]) \
+            if conversation_context(agent) else seen_task(agent, a)[0]
         what = conversation_seen_what(conv["id"]) if conv else None
         # a window in its own conversation reads it at each read (conversation_read), and its mark there is what that
         # read gave: a message of its own must not move it past what other sessions said meanwhile
         own = bool(conv) and conversation_context(agent) and here["id"] == conv["id"]
         told = 0            # how many messages of other sessions a session whose Shell box is off is told of
-        if conv and key is not None and not own and not other:
+        if conv and in_chat:
+            unread, more = conversation_since(conv["id"], conversation_mark(key, what),
+                                              narrowed=person_scope(person["id"], agent) is not None)
+            if unread:
+                said = chat_unread_words(conv, person, unread, more)
+                with transaction():
+                    chat_seen_row(key, what, unread[-1]["id"])      # what was counted, and nothing after it
+                    keep_refusal(command, said, now())
+                conversation_head(conv["id"])
+                raise ToolError(said)
+        elif conv and key is not None and not own and not other:
             mark, shell = conversation_mark(key, what), shell_off(agent)
             unread, more = conversation_since(conv["id"], mark, narrowed=person_scope(person["id"], agent) is not None,
                                               own_task=t["id"] if shell else None)
@@ -4265,7 +4393,7 @@ def t_message_contact(agent, a):
                     keep_refusal(command, said, now())
                 conversation_head(conv["id"])
                 raise ToolError(said)
-        effect = project_effect(agent, t["id"], "message_contact", command[1], fields)     # one effect for a case
+        effect = project_effect(agent, tid, "message_contact", command[1], fields)     # one effect for a case
         t0 = now()
         rows = chat_files_rows(agent, ids, chat_apps()[account]["app"], t0)
         with transaction():
@@ -4297,9 +4425,12 @@ def t_message_contact(agent, a):
             offered = (waiting or w1_run_task(t)) and waits and not failure     # W1: a draft's act with no wait
             # a session with more than a list wrote it (no narrowed session has message_contact): no mark
             cm = DB.execute("INSERT INTO conversation_messages(id,conversation,who,text,created,outbound,task,waits,"
-                            "scope_person) VALUES(?,?,?,?,?,?,?,?,NULL)",
-                            (cm, conv["id"], "agent", text, t0, item, t["id"], t["id"] if waiting else None)).lastrowid
-            if key is not None and not own:     # its own message: read (conversation_since)
+                            "owner_request,scope_person) VALUES(?,?,?,?,?,?,?,?,?,NULL)",
+                            (cm, conv["id"], "agent", text, t0, item, tid, tid if waiting else None,
+                             source["request_id"] if in_chat else None)).lastrowid
+            if in_chat:
+                chat_seen_row(key, conversation_seen_what(conv["id"]), cm)
+            elif key is not None and not own:       # its own message: read (conversation_since)
                 seen_row(key, conversation_seen_what(conv["id"]), cm)
             if waiting:
                 DB.execute("UPDATE tasks SET state='input-required', waiting_on=? WHERE id=?", (cm_ref(cm), t["id"]))
@@ -4321,8 +4452,11 @@ def t_message_contact(agent, a):
                     if mail_question is not None:        # P2 piece 2: the act whose press sets their choice
                         mail_ask_rows(person["id"], agent, key, t0)
             DB.execute("UPDATE conversations SET last=? WHERE id=?", (t0, conv["id"]))
+            via = request_via(source["hand"]) if in_chat else None      # an AI session's or a program's words
+            asked = f"the owner chat, for M-{source['event_id']}" + (f", via={via}" if via else "") if in_chat else \
+                tref(tid)
             DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)",
-                       (t0, agent, f"{cm_ref(cm)} to P-{person['id']} in C-{conv['id']} from {tref(t['id'])}"))
+                       (t0, agent, f"{cm_ref(cm)} to P-{person['id']} in C-{conv['id']} from {asked}"))
             answer = ((f"{cm_ref(cm)} is in C-{conv['id']}, but not sent to {person['name']}: {failure}." if failure
                        else f"Sent as {cm_ref(cm)} to {person['name']} in C-{conv['id']}.") + chat_files_words(rows) +
                       (f" {conversation_others_words(told)}" if told else "") +

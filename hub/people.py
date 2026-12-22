@@ -3544,7 +3544,8 @@ def conversation_said_lines(person, rows, strip=True, facts=None):
         elif kind == "opened":
             who = f"you, in {tref(r['task'])}, which a person's conversation opened"
         else:
-            who = f"you, in {tref(r['task'])}" if r["task"] else "you"
+            who = f"you, in {tref(r['task'])}" if r["task"] else \
+                "you, in your owner chat" if r["owner_request"] else "you"
         what = chat_unopened(r["kind"]) if r["who"] == "person" else None
         words = r["text"] or ""
         if strip:

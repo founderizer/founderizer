@@ -350,6 +350,10 @@ def migrate(schema_stepped=False):
                                   # keeper_text the hub's line that the agent reads of it (act_press_take); NULL on
                                   # each other row. Design 10's prepared message takes "page". Plain nullable columns
                                   "hand": "TEXT", "keeper_text": "TEXT",
+                                  # board item B-412, an agent's message_contact in an owner's chat only: the
+                                  # ui_requests row of the owner's message that asked for it (such a send has no
+                                  # task). NULL on each other row. A plain nullable column, as scope_person
+                                  "owner_request": "TEXT",
                                   # Local Work Bridge: a person's handed-off branch, as ui_requests.repo_ref has it
                                   "repo_ref": "TEXT"},
         # P1 T6 (p1-today.md section 5): a draft act's own record of the gmail_draft call that it offers, as JSON

@@ -2110,15 +2110,16 @@ def chat_stop_unhandled(ids, ends):
     return [i for i in ids if i not in handled]
 
 
-def chat_stop_refusal(asked, stop_hand=None):
+def chat_stop_refusal(asked, stop_hand=None, nothing="No task was opened."):
     """The words of a tool that the agent calls for a message that a press of Stop closed (start_task, and an ask of
-    create_task): those of the stop line. asked: its row of ui_requests with its event_id."""
+    create_task, and message_contact in an owner chat): those of the stop line. asked: its row of ui_requests with its
+    event_id; nothing: what the refused call did not do."""
     who = chat_stop_who(stop_hand)
     press = f"{who} pressed Stop" if who else "Stop was pressed"
     which = "their message" if who == "The owner" else "message"
     return (f"{press} in this chat, and that closed {which} M-{asked['event_id']}: do not go on "
             f"with that work, and do not answer that message. The owner's next message says what they want: act on "
-            f"that. No task was opened.")
+            f"that. {nothing}")
 
 
 def chat_stop_asks(agent, requests):

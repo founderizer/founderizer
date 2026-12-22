@@ -717,7 +717,8 @@ class Columns(unittest.TestCase):
         "door_news:": "a host of the door", "history_outside:": "a task",
         "browser_room:": "a server", "browser_refused:": "a server", "browser_place:": "a task",     # build plan 04, S3
         "browser_place_told:": "a task", "browser_wake_held:": "a Needs-you item",
-        "seen:": "a task, the manager's standing session, or a conversation's own session (seen_get)",
+        "seen:": "a task, the manager's standing session, a conversation's own session, or an owner "
+                 "chat's session (chat_seen_key), by its credential (seen_get)",
         "door_untaken_seen:": "a host of the door", "github_app_asked:": "a GitHub account or organization",
         "install_told:": "a server job", "key_swap_answered:": "a server", "key_swap_asked:": "a server",
         "key_swap_read:": "a server", "knowledge_read:": "a knowledge file", "read_base:": "a wake-up rule",
