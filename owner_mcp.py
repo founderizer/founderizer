@@ -3108,7 +3108,7 @@ def write_message(args):
     if "recipient" in body:
         body["recipient"] = message_recipient(body["recipient"])
     try:
-        return wire_command(operation("message"), body, "the message", args.get("request_id"))
+        return with_handoff(body, wire_command(operation("message"), body, "the message", args.get("request_id")))
     except Refused as e:
         if e.status == 400 and "recipient" in body and pack_b():
             # a cached agent that was just deleted: the hub refused its name; the names of a fresh roster go with it
@@ -3232,8 +3232,8 @@ def plain(key, fields, what, rid_from_args=True, timeout=TIMEOUT):
     def run(args):
         field_ready(run, args)
         body = sent(run, fields, args)
-        return wire_command(operation(key, **args), body, what, args.get("request_id") if rid_from_args else None,
-                       **limits)
+        return with_handoff(body, wire_command(operation(key, **args), body, what,
+                                               args.get("request_id") if rid_from_args else None, **limits))
     return table_tool(run, "plain", OPERATIONS[key]["path"], fields, what, rid_from_args=rid_from_args,
                       wait=limits.get("timeout"))
 
@@ -3295,6 +3295,20 @@ FIELD_WORDS = {"spelling": "This hub keeps no spelling of an agent's name yet: i
                            "capital.",
                "repo_ref": "This hub takes no branch handoff yet: it is older than the feature repo_handoff. Update "
                            "the hub, or leave repo_ref out."}
+# A branch handoff names the commit, which the client knows: this program runs no git and reads no folder. The program
+# inside the app has the same two texts (OwnerTools).
+HANDOFF_SHA = ("repo_ref needs sha: the full id of the commit that you hand over, 40 characters of 0-9 and a-f, as git "
+               "rev-parse HEAD gives it. Nothing was sent.")
+HANDOFF_NOT_CHECKED = ("This hub did not check the commit: it is older than that check. Ask the person before any push, "
+                       "and tell the agent if the commit is not pushed.")
+
+
+def with_handoff(body, answer):
+    """The hub's answer to a command with a repo_ref, as it is; one of an older hub, which gives no `handoff`, says
+    that nobody checked the commit."""
+    if body.get("repo_ref") is None or not isinstance(answer, dict) or answer.get("handoff") is not None:
+        return answer
+    return dict(answer, handoff={"state": "not_checked", "words": HANDOFF_NOT_CHECKED})
 
 
 def field_ready(run, args):
@@ -3309,6 +3323,10 @@ def fields_ready(fields, args):
     wanted = [f for f in fields if f in FIELD_FEATURES and args.get(f) is not None]
     if not wanted:
         return
+    if "repo_ref" in wanted:
+        sha = args["repo_ref"].get("sha") if isinstance(args["repo_ref"], dict) else None
+        if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
+            raise Refused(HANDOFF_SHA)
     generation()
     missing = [f for f in wanted if FIELD_FEATURES[f] not in (GENERATION["features"] or [])]
     if missing:

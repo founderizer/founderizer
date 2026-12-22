@@ -8,6 +8,7 @@ as a machine does, because no test provisions a server, and `RootThroughSudo` ru
 stand-in server of test_hub_install, also as a user who is not root. `Refusals` and `NoSecret` prove what the server
 must not do.
 """
+import ast
 import base64
 import bz2
 import contextlib
@@ -88,6 +89,10 @@ LOOPBACK_TAILNET = {"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64
                     "Peer": {"nodekey:hub": {"TailscaleIPs": ["127.0.0.1"], "Online": True}}}
 
 
+AUDITED = ("open", "os.listdir", "os.scandir", "os.chdir", "subprocess.Popen", "os.posix_spawn", "os.fork", "os.forkpty",
+           "os.exec", "os.system", "pty.spawn")
+
+
 class Client:
     """One MCP client of `owner_mcp.py`, over standard input and output, as the owner's agent is. Its home is this
     test's own, so the server's saved hub address and client label are the test's and not this Mac's, and so are the
@@ -98,7 +103,8 @@ class Client:
     between two progress notifications of the server (owner_mcp.PROGRESS_EVERY), for a test that cannot wait 30
     seconds."""
 
-    def __init__(self, test, hub_base=None, path=None, every=None, session=None, loopback_hub=False):
+    def __init__(self, test, hub_base=None, path=None, every=None, session=None, loopback_hub=False,
+                 audit=None):
         self.home = pathlib.Path(tempfile.mkdtemp(prefix="fleet-owner-mcp-"))
         test.addCleanup(shutil.rmtree, str(self.home), True)
         env = dict(os.environ, HOME=str(self.home))
@@ -121,6 +127,12 @@ class Client:
             # as an online peer of this Mac's tailnet (`tailnet_peer`): a status of the test's, never this Mac's own
             setup += ("owner_mcp.HUB_NETWORKS += (ipaddress.ip_network('127.0.0.0/8'),); "
                       f"owner_mcp.tailscale_status = lambda: {LOOPBACK_TAILNET!r}; ")
+        if audit:
+            # audit: a file that gets a line for each process that the server starts and each file or folder that it
+            # opens or lists, from Python's own audit events
+            setup += (f"import os; log = os.open({str(audit)!r}, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600); "
+                      "sys.addaudithook(lambda event, args: os.write(log, (event + ' ' + ascii(args[:1]) + chr(10))"
+                      f".encode()) if event in {AUDITED!r} else None); ")
         server = [sys.executable, "-c", f"import sys, ipaddress; sys.path.insert(0, {str(HERE)!r}); import owner_mcp; "
                                         f"{setup}owner_mcp.HOME_FOR_TESTS = {str(self.home)!r}; "
                                         "sys.exit(owner_mcp.main())"]
@@ -5514,6 +5526,7 @@ class VaultReading(unittest.TestCase):
 # ---- the parity check of the two programs (plan 3.3): owner_mcp.py and the program inside the Founderizer app
 
 PARITY_FIXTURE = HERE / "app" / "Tests" / "FleetOwnerAPITests" / "Fixtures" / "owner-parity.json"
+PARITY_SHA = "0123456789" * 4             # a whole commit id of an example
 PARITY_REMAKE = "python3 test_owner_mcp.py --parity-fixture"
 PARITY_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 PARITY_TEAM = {"sha256": "team-sha-1", "lines": [
@@ -6351,6 +6364,8 @@ def parity_sample(name, schema):
     """One value of a property, from its schema alone: the same arguments every time."""
     if "enum" in schema:
         return schema["enum"][0]
+    if name == "sha":                   # repo_ref's whole commit id
+        return PARITY_SHA
     kind = schema.get("type")
     if isinstance(kind, list):
         kind = next(k for k in kind if k != "null")
@@ -6662,6 +6677,19 @@ def parity_cases():
          lambda s, r: (502, {"Content-Type": "text/html"}, b"<html>Bad gateway</html>")
          if r["method"] == "POST" else None)
     case("send_message: no text", "send_message", {})
+    # A branch handoff (repo_ref): its commit id is needed before any request; the hub's handoff comes back as it is,
+    # and one of an older hub (null, or none: "every field" above) as not_checked.
+    for tool, more in (("send_message", {"text": "Go on."}), ("steer_task", {"task": 7, "text": "Go on."})):
+        ref = {"repo": "acme/web", "branch": "feat/x", "sha": PARITY_SHA}
+        for words, bad in (("no sha", {k: v for k, v in ref.items() if k != "sha"}), ("a short sha", dict(ref, sha="0123456")),
+                           ("a sha in capitals", dict(ref, sha="A" * 40)), ("a sha of null", dict(ref, sha=None)),
+                           ("a sha and a new line", dict(ref, sha=PARITY_SHA + "\n")), ("a text", "feat/x")):
+            case(f"{tool}: a handoff with {words}", tool, dict(more, repo_ref=bad))
+        for state in ("in_branch", "not_in_branch", "not_on_github", "branch_missing", "not_checked", None):
+            handoff = {"state": state, "words": f"The hub's own words: “{state}”."} if state else None
+            case(f"{tool}: the hub's handoff {state}", tool, dict(more, repo_ref=ref),
+                 lambda s, r, handoff=handoff: parity_json(200, {"ok": True, "handoff": handoff})
+                 if r["method"] == "POST" else None)
     case("answer_needs_you: a choice", "answer_needs_you", {"need": 4, "choice": 1}, app_lists=True)
     case("answer_needs_you: choices", "answer_needs_you", {"need": 4.0, "choices": [0, 2]})
     case("answer_needs_you: words", "answer_needs_you", {"need": "5", "answer": "Yes, but later."})
@@ -10794,7 +10822,8 @@ class Table(unittest.TestCase):
                 return owner_mcp.Answer(200, {"db": "g1", "ui_features": features.pop(0)}, b"", {})
             return owner_mcp.Answer(200, {"ok": True}, b"", {})
         runs = {t["name"]: t["run"] for t in owner_mcp.tools()}
-        ref = {"repo": "acme/web", "branch": "feat/x"}
+        ref = {"repo": "acme/web", "branch": "feat/x", "sha": PARITY_SHA}
+        handoff = {"state": "not_checked", "words": owner_mcp.HANDOFF_NOT_CHECKED}      # this stand-in gives none
         calls = (("send_message", {"text": "go", "repo_ref": ref}), ("steer_task", {"task": 7, "text": "go",
                                                                                     "repo_ref": ref}))
         for name, args in calls:
@@ -10810,13 +10839,72 @@ class Table(unittest.TestCase):
                     self.assertIn("This hub takes no branch handoff yet", str(caught.exception))
                     self.assertEqual([m for m, _, _ in sent], ["GET", "GET"])     # read again once, and no command
                     features[:] = [["repo_handoff"]]                              # the hub took the release
-                    self.assertEqual(runs[name](args), {"ok": True})
+                    self.assertEqual(runs[name](args), {"ok": True, "handoff": handoff})
                     self.assertEqual([b for m, _, b in sent if m == "POST"][-1]["repo_ref"], ref)
                     sent.clear()
                     owner_mcp.GENERATION.update(db="g1", features=[])
                     runs[name]({k: v for k, v in args.items() if k != "repo_ref"})
                     self.assertEqual([m for m, _, _ in sent], ["POST"])           # no field, no read of features
                 owner_mcp.GENERATION.update(db=None, features=None)
+
+    def test_the_program_hands_a_branch_over_with_its_commit_and_starts_no_git(self):
+        """The server itself, over its own input and output, against a stand-in hub on 127.0.0.1, started in a folder
+        of a repository. Bugs: a tool drops the commit, or sends a handoff without one; the hub's state or words change
+        on their way to the AI; an older hub's silence reads as a checked commit; the server starts git, or reads the
+        folder. OwnerHandoffProgramTests.swift asks the same of the app's program."""
+        hub = ParityHub()
+        self.addCleanup(hub.close)
+        log = pathlib.Path(tempfile.mkdtemp(prefix="fleet-audit-")) / "events"
+        self.addCleanup(shutil.rmtree, str(log.parent), True)
+        client, given = Client(self, hub_base=hub.base, audit=log), {}
+
+        def answer(_index, req):
+            body = {"db": "g1", "ui_features": ["repo_handoff", "task_steering"]} if req["method"] == "GET" else given
+            return 200, {"Content-Type": "application/json"}, json.dumps(body).encode()
+        hub.answer = answer
+
+        def ask(name, args):
+            hub.requests.clear()
+            result = client.send("tools/call", {"name": name, "arguments": args})["result"]
+            return bool(result.get("isError")), result["content"][0]["text"]
+        client.send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                   "clientInfo": {"name": "test", "version": "1"}})
+        listed = {t["name"]: t for t in client.send("tools/list")["result"]["tools"]}
+        before = len(log.read_bytes())
+        ref = {"repo": "acme/web", "branch": "feat/x", "sha": PARITY_SHA}
+        for name, path, args in (("send_message", "/ui/messages", {"text": "go"}),
+                                 ("steer_task", "/ui/tasks/7/steer", {"task": 7, "text": "go"})):
+            with self.subTest(name):
+                field = listed[name]["inputSchema"]["properties"]["repo_ref"]
+                self.assertEqual(field["required"], ["repo", "branch", "sha"])
+                for part in ("full commit id", "ask the person before any push", "never push on your own"):
+                    self.assertIn(part, field["description"])
+                for wrong in ({}, {"sha": "0123456"}, {"sha": PARITY_SHA.replace("0", "A")}):
+                    failed, words = ask(name, {**args, "repo_ref": {"repo": "acme/web", "branch": "feat/x", **wrong}})
+                    self.assertTrue(failed)
+                    self.assertIn(owner_mcp.HANDOFF_SHA, words)
+                    self.assertEqual(hub.requests, [])
+                older = {"state": "not_checked", "words": owner_mcp.HANDOFF_NOT_CHECKED}
+                for state in ("in_branch", "not_in_branch", "not_on_github", "branch_missing", "not_checked", None):
+                    handoff = {"state": state, "words": f"The hub's own words: {state} \u2013 \"\u00e9\"."}
+                    given.clear()
+                    given.update({"ok": True}, **({"handoff": handoff} if state else {}))
+                    failed, words = ask(name, {**args, "repo_ref": ref})
+                    self.assertFalse(failed, words)
+                    self.assertEqual(json.loads(words)["data"]["handoff"], handoff if state else older)
+                    posts = [r for r in hub.requests if r["method"] == "POST"]
+                    self.assertEqual([r["path"] for r in posts], [path])
+                    self.assertEqual(json.loads(posts[0]["body"])["repo_ref"], ref)
+        events = log.read_bytes()[before:].decode().splitlines()
+        self.assertTrue(any(str(client.home) in e for e in events), "the watch saw nothing, not even the server's own files")
+        python = tuple({os.path.realpath(p) for p in (sys.base_prefix, sys.prefix)} | {sys.base_prefix, sys.prefix})
+        for event in events:
+            kind, _, what = event.partition(" ")
+            self.assertIn(kind, ("open", "os.listdir", "os.scandir"), "the server started a process")
+            place = ast.literal_eval(what)[0]
+            # a number is a file that is open already; a .pyc is a module of Python that this call is the first to need
+            if isinstance(place, str) and not place.endswith(".pyc"):
+                self.assertTrue(place.startswith((str(client.home), *python)), event)
 
     def test_a_folder_that_cannot_lock_sends_the_command_with_no_lock(self):
         scratch = pathlib.Path(tempfile.mkdtemp(prefix="fleet-nolock-"))

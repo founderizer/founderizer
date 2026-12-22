@@ -9494,7 +9494,7 @@
     "repo_ref": {
      "$ref": "SteerTaskBodyRepoRefFields",
      "additionalProperties": false,
-     "description": "repo_ref: hand the agent a branch of a repository it holds; it works and pushes on that branch.",
+     "description": "repo_ref: a branch of a repository the agent holds, to work and push on. sha: the full commit id. The answer's handoff says if GitHub has it; if not, ask the person before any push, never push on your own; then hand it over or say it is not pushed.",
      "properties": {
       "branch": {
        "type": "string"
@@ -9508,7 +9508,8 @@
      },
      "required": [
       "repo",
-      "branch"
+      "branch",
+      "sha"
      ],
      "type": "object"
     },
@@ -9540,7 +9541,8 @@
    },
    "required": [
     "branch",
-    "repo"
+    "repo",
+    "sha"
    ],
    "type": "object"
   },
@@ -15647,7 +15649,7 @@
     },
     "repo_ref": {
      "additionalProperties": false,
-     "description": "repo_ref: hand the agent a branch of a repository it holds; it works and pushes on that branch.",
+     "description": "repo_ref: a branch of a repository the agent holds, to work and push on. sha: the full commit id. The answer's handoff says if GitHub has it; if not, ask the person before any push, never push on your own; then hand it over or say it is not pushed.",
      "properties": {
       "branch": {
        "type": "string"
@@ -15661,7 +15663,8 @@
      },
      "required": [
       "repo",
-      "branch"
+      "branch",
+      "sha"
      ],
      "type": "object"
     },
@@ -16994,7 +16997,7 @@
     "python",
     "swift"
    ],
-   "description": "Work: Say something to an agent, by default the fleet manager. This is how a goal is set: the manager writes down what the owner says they want the fleet to reach, and plans it. A duty is the same: say the standing work and the manager writes it. A lasting rule about how an agent works is the same too: say it in the owner's own words to that agent, and it keeps it and keeps it in order. Not for a task that runs: steer_task. An agent reads no file of this Mac: attach each file that the text names (attach_file). attachments: the ids that attach_file gave. Read the reply on the page owner_chat of the agent that got it.",
+   "description": "Work: Say something to an agent, by default the fleet manager. This is how a goal or a duty is set: say what the owner wants reached, or the standing work, and the manager writes it down and plans it. A lasting rule for an agent: say it to that agent in the owner's own words. For a running task: steer_task. Agents read no file of this Mac: attach each file the text names (attachments: ids from attach_file). The reply is on its page owner_chat.",
    "field_features": {
     "repo_ref": "repo_handoff"
    },
@@ -17012,7 +17015,7 @@
      },
      "repo_ref": {
       "additionalProperties": false,
-      "description": "repo_ref: hand the agent a branch of a repository it holds; it works and pushes on that branch.",
+      "description": "repo_ref: a branch of a repository the agent holds, to work and push on. sha: the full commit id. The answer's handoff says if GitHub has it; if not, ask the person before any push, never push on your own; then hand it over or say it is not pushed.",
       "properties": {
        "branch": {
         "type": "string"
@@ -17026,7 +17029,8 @@
       },
       "required": [
        "repo",
-       "branch"
+       "branch",
+       "sha"
       ],
       "type": "object"
      },
@@ -17059,7 +17063,7 @@
     "python",
     "swift"
    ],
-   "description": "Work: Send a steering message into one open task's own session, with a copy to its requester. Not for new work: use send_message. An agent reads no file of this Mac: attach each file that the text names (attach_file). attachments: the ids that attach_file gave. The files open in that task's session; when a person's conversation opened the task, that person's messages drive it, so they can get what a file says.",
+   "description": "Work: Steer one open task in its own session, copied to its requester. New work: send_message. Agents read no file of this Mac: attach each file the text names (attachments: ids from attach_file). A person whose chat opened the task can get what a file says.",
    "feature": "task_steering",
    "field_features": {
     "repo_ref": "repo_handoff"
@@ -17080,7 +17084,7 @@
      },
      "repo_ref": {
       "additionalProperties": false,
-      "description": "repo_ref: hand the agent a branch of a repository it holds; it works and pushes on that branch.",
+      "description": "repo_ref: a branch of a repository the agent holds, to work and push on. sha: the full commit id. The answer's handoff says if GitHub has it; if not, ask the person before any push, never push on your own; then hand it over or say it is not pushed.",
       "properties": {
        "branch": {
         "type": "string"
@@ -17094,7 +17098,8 @@
       },
       "required": [
        "repo",
-       "branch"
+       "branch",
+       "sha"
       ],
       "type": "object"
      },
@@ -21333,5 +21338,5 @@
    "whole": []
   }
  ],
- "version": "454d9a33f09d089696cb0785b5213abf0499d3061be55e7028c4f58dd22a472e"
+ "version": "0d93743030f6d753173807b2b7b86849163818beda240e678d50b608ef4e1b4e"
 }

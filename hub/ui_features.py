@@ -114,6 +114,9 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "repo_picker",       # the owner, 9 November 2026: "ok yes" to the list that gives an agent repositories
                "repo_handoff",      # Local Work Bridge (api/changes/local_work_bridge.md): POST /ui/messages and POST
                                     # /ui/tasks/<id>/steer take repo_ref, tasks carry repo_refs, GET /ui/repo-work
+               "handoff_check",     # the same change: the answers of those two routes carry "handoff", where the handed
+                                    # commit is on GitHub
+               "steer_opener",      # of the AI sessions and connected apps, only the one that opened a task steers it
                "need_talk",         # the owner, 9 November 2026: short Needs-you cards, Details, ticked options
                "knowledge_fts",     # Wave 5C: SQLite FTS5 multilingual (unicode61 remove_diacritics 2) knowledge search
                "frontdesk_gmail",   # Wave 5B: Shell-off thread-scoped Gmail tools + inbound email triggers enabled
