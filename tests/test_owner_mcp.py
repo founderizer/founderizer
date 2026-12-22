@@ -10283,7 +10283,7 @@ class Table(unittest.TestCase):
     inside the app"): read from the same objects that `tools()` gives, so it cannot drift from them, and the copy that
     the app's Swift tests read is this file's own output. No hub and no network."""
 
-    FIXTURE = HERE / "app" / "Tests" / "FleetOwnerAPITests" / "Fixtures" / "owner-tools.json"
+    FIXTURE = HERE / "owner-tools.json"
     TABLE_KINDS = ("plain", "with_base", "with_revision")
     # The commands on team.json that replace one record, new or there (the hub's create or replace): the client's
     # base goes with a change of a record that it read, and a new record, which replaces nothing, needs none. A new

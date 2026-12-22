@@ -1361,8 +1361,8 @@ host.
     macOS user can reach that agent's Chrome. The one-tab rule guards against mix-ups and is no proof of ownership;
     isolating two tasks of one agent needs separate OS users. On Linux, the broker's pages record guards against stale
     task numbers, not forgery, and the hub check is the boundary.
-13. **The owner's Mac while it is unlocked.** The app signs with the owner key with no Touch ID or password prompt
-    (`Sources/FleetCore/OwnerKey.swift`). So a person or a program that controls the Mac as the owner can sign
+13. **The owner's Mac from its first unlock after a start.** The app signs with the owner key with no Touch ID or
+    password prompt (`Sources/FleetCore/OwnerKey.swift`). So a person or a program that controls the Mac as the owner can sign
     statements: with the app's own controls, or through the app's link, where the tool `grant_secret` of the
     app's own program makes the app sign a grant of a secret to an agent, or its end. The tool `share_secret`
     makes it sign a secret into the grantable pool, or out of it. The tool `answer_secret_request` makes it sign
@@ -1379,7 +1379,10 @@ host.
     When `Founderizer.app` carries its Developer ID provisioning profile (`dataProtectionEntitled`), `FleetKeychainItem`
     in `Sources/FleetCore/OwnerKey.swift` keeps the owner key, the recovery code, the owner access key and the app's
     other credentials in the macOS Data Protection Keychain (`kSecUseDataProtectionKeychain: true`,
-    `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), where hardware key wrapping enforces "this device only", and
+    `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), where hardware key wrapping enforces "this device only". Three
+    items have `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` instead, so the app can read them while the screen is
+    locked too, from the first unlock after a start: the owner key, the list of retired owner access keys, and the
+    claim key of the website's button. One that an earlier build wrote changes class in place. The app
     atomically migrates and deletes any earlier `login.keychain-db` items once recorded in `keychain-move.ledger`.
     While the app build carries no provisioning profile (`!dataProtectionEntitled`, or `-34018` before any item has
     moved on that Mac), `FleetKeychainItem` falls back to the file-based login keychain (`login.keychain-db`), where
