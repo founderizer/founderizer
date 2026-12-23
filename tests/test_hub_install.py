@@ -2549,6 +2549,74 @@ class OwnerAccess(unittest.TestCase):
         self.assertFalse(step.is_alive())
         self.assertEqual(self.keys.read_text(), maker + self.LINE)
 
+    @unittest.skipUnless((KIT / "app").is_dir(), "the published repository has no app/")
+    def test_the_macs_look_at_a_servers_access_keys_runs_with_the_servers_own_tools(self):
+        """Before the Mac app makes an access key or writes a line, it looks at the keys on each server
+        (OwnerAccess.look, app/Sources/FleetCore/OwnerAccessFirstKey.swift). The Mac's own tests run that program with
+        the Mac's tools; here it runs with GNU grep and ls, as the servers do. Bugs it catches: one NUL byte, or one
+        byte that is no UTF-8, makes grep print no line and end with 0, so a server that trusts an old key reads as a
+        new one; a folder that cannot be searched, or a list of retired keys that shows no entry, reads as no key."""
+        text = Path(ROOT, "app/Sources/FleetCore/OwnerAccessFirstKey.swift").read_text()
+        step = re.search(r'(?m)^ +"(\\\(name\)=; if .* fi; )"$', text).group(1)
+        self.assertIn('read("k", "-F \\(OwnerAccessKey.comment)", ', text)
+        self.assertIn('read("r", ".", ', text)
+        self.keys.parent.mkdir(parents=True)
+        line = self.LINE.strip().encode()
+        for what in ("-F founderizer-owner-access", "."):
+            program = (step.replace("\\(name)", "k").replace("\\(what)", what)
+                       .replace("\\(file)", shlex.quote(str(self.keys))))
+            self.assertNotIn("\\", program)
+            for held in (line, b"a\0b\n" + line, line + b"\n\0\0", b"Andr\xe9\n" + line, line + b" Andr\xe9"):
+                self.keys.write_bytes(held + b"\n")
+                for locale in ("C.UTF-8", "C"):
+                    with self.subTest(what=what, held=held, locale=locale):
+                        said = subprocess.run(["/bin/sh", "-c", program + "printf '%s\\n' \"$k\""], capture_output=True,
+                                              env={"PATH": "/usr/bin:/bin", "LC_ALL": locale}, timeout=30)
+                        self.assertEqual(said.returncode, 0, said.stderr)
+                        self.assertIn(line, said.stdout)
+        self.keys.unlink()
+
+        def look(program):
+            said = subprocess.run(["/bin/sh", "-c", program + "echo \"end:$r\""], capture_output=True, text=True,
+                                  env={"PATH": "/usr/bin:/bin"}, timeout=30)
+            return said.returncode, said.stdout
+        read = (step.replace("\\(name)", "r").replace("\\(what)", ".")
+                .replace("\\(file)", shlex.quote(str(self.keys))))
+        self.assertEqual(look(read), (0, "end:\n"), "a file that is not there shows nothing")
+        whole = re.search(r'(?m)"(\[ -n .* exit 14; )"$', text).group(1).replace('\\"', '"')
+        whole = read + whole.replace("\\(InstallPlan.quote(list))", shlex.quote(str(self.keys)))
+        self.assertNotIn("\\", whole)
+        self.assertEqual(look(whole), (0, "end:\n"))
+        for held, want in ((b"", (0, "end:\n")), (b"SHA256:a\n", (0, "end:SHA256:a\n")), (b"\n\n", (14, "")),
+                           (b"\0\0\n", (14, ""))):
+            with self.subTest(held=held):
+                self.keys.write_bytes(held)
+                self.assertEqual(look(whole), want)
+        # Its last words: a part with nothing in it says so in its mark, and no content of a list does, not blanks and not
+        # the same word. The Mac reads blanks as no row, so it takes such a list for no look (OwnerAccessFirstKeyTests).
+        self.assertIn('+ say("k", linesMark) + say("r", retiredMark) + "echo \\(lookedMark)"\n', text)
+        say = re.search(r'(?m)^ +"(if \[ -n .* fi; )"$', text).group(1).replace('\\"', '"').replace("\\\\n", "\\n")
+        shown = "".join(say.replace("\\(name)", name).replace("\\(mark)", mark).replace("\\(noneMark)", "-none")
+                        for name, mark in (("k", "linesMark"), ("r", "retiredMark"))) + "echo lookedMark"
+        self.assertNotIn("\\(", shown)
+        said = {}
+        for held in (None, b"", b" \t\n", b"\r\n", b"SHA256:a\n", b"-none\n", b"retiredMark-none\n"):
+            with self.subTest(held=held):
+                self.keys.unlink(missing_ok=True)
+                if held is not None:
+                    self.keys.write_bytes(held)
+                ran = subprocess.run(["/bin/sh", "-c", "k=; " + whole + shown], capture_output=True,
+                                     env={"PATH": "/usr/bin:/bin"}, timeout=30)
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                said[held] = ran.stdout.decode()
+        for held, out in said.items():
+            want = "retiredMark\n" + held.decode() if held else "retiredMark-none\n"
+            self.assertEqual(out, "linesMark-none\n" + want + "lookedMark\n", held)
+        if os.getuid() != 0:
+            self.keys.parent.chmod(0o600)
+            self.addCleanup(self.keys.parent.chmod, 0o700)
+            self.assertEqual(look(read), (14, ""), "a folder that cannot be searched")
+
     def test_the_hardening_counts_it_as_a_key_of_the_server(self):
         """Step 15 takes keys only where a key line is there: with the word, a server that had no key now has one, so
         its password login ends (HUB-INSTALL.md says so). A bug here would let that change go unseen."""

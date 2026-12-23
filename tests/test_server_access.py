@@ -5480,6 +5480,38 @@ class OwnerAccessRotation(unittest.TestCase):
         import ast
         ast.parse(self.program(), feature_version=(3, 10))
 
+    def test_a_list_that_names_the_old_key_gets_no_new_line(self):
+        """A key that the server's list names opens nothing there, so a rotation from it proves nothing: phase 1 adds no
+        line, and leaves both files as they were. A line that is there already goes on. A call that does not name the
+        old key writes nothing."""
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("this machine has no ssh-keygen")
+        folder = tempfile.mkdtemp(prefix="test-owner-access-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        _, old_line, old_print = self.key(folder, "old")
+        _, new_line, new_print = self.key(folder, "new")
+        listed, held, both = old_print + "\n", old_line + "\n", old_line + "\n" + new_line + "\n"
+        cases = [("a list that names it", listed, held, [old_print], None, "refused_old_key_is_retired"),
+                 ("the same, with no line at all", listed, "", [old_print], None, "refused_old_key_is_retired"),
+                 ("the new line is there", listed, both, [old_print], both, ""),
+                 ("a list of another key", "SHA256:another\n", held, [old_print], both, ""),
+                 ("no word of the old key", "", held, [], None, "refused_arguments")]
+        for number, (what, names, before, retire, after, said) in enumerate(cases):
+            with self.subTest(what):
+                keys_dir = Path(folder, str(number), ".ssh")
+                keys_dir.mkdir(mode=0o700, parents=True)
+                os.chmod(keys_dir.parent, 0o700)
+                keys, ledger = keys_dir / "authorized_keys", keys_dir / ".founderizer-retired-keys"
+                keys.write_text(before)
+                ledger.write_text(names)
+                ran = subprocess.run([sys.executable, "-I", "-", "append", str(keys_dir), new_line, *retire],
+                                     input=self.program(), capture_output=True, text=True, timeout=60)
+                self.assertEqual(ran.returncode == 0, after is not None, ran.stderr)
+                self.assertEqual(f"founderizer-rotate-appended:{new_print}" in ran.stdout, after is not None)
+                self.assertIn(said, ran.stderr)
+                self.assertEqual(keys.read_text(), before if after is None else after)
+                self.assertEqual(ledger.read_text(), names)
+
     def test_a_rotation_over_sshd_retires_the_old_key_and_keeps_every_other_line(self):
         sshd, ssh = shutil.which("sshd") or "/usr/sbin/sshd", shutil.which("ssh")
         if sys.platform != "linux" or not os.path.isfile(sshd) or not ssh or not shutil.which("ssh-keygen"):
@@ -5549,7 +5581,7 @@ class OwnerAccessRotation(unittest.TestCase):
             command = " ".join([python, "-I", "-"] + [shlex.quote(a) for a in (mode, keys_dir, line) + retire])
             return login(key_file, command, script)
 
-        appended = step(old_file, "append", new_line)                                       # phase 1
+        appended = step(old_file, "append", new_line, old_print)                            # phase 1
         self.assertEqual(appended.returncode, 0, appended.stderr)
         self.assertIn(f"founderizer-rotate-appended:{new_print}", appended.stdout.decode())
         checked = login(new_file, "echo founderizer-root=$(id -u)")                         # phase 2a
@@ -5564,7 +5596,7 @@ class OwnerAccessRotation(unittest.TestCase):
         self.assertEqual(Path(keys).read_text(), other_line + "\n" + new_line + "\n")
         self.assertEqual(stat.S_IMODE(os.lstat(keys).st_mode), 0o600)
         self.assertEqual(Path(keys_dir, ".founderizer-retired-keys").read_text(), old_print + "\n")
-        back = step(new_file, "append", old_line)                                           # the way back
+        back = step(new_file, "append", old_line, new_print)                                # the way back
         self.assertEqual(back.returncode, 12)
         self.assertIn(f"retired_key_refused:{old_print}", back.stdout.decode())
         self.assertEqual(Path(keys).read_text(), other_line + "\n" + new_line + "\n")

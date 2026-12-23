@@ -2543,8 +2543,10 @@ class Door:
             facts.update(store_keys=lambda: store_keys(access, agent, repo), sources_due=lambda: self.sources_due(repo))
             facts.update(prune_listing=listing, removed_object=lambda key: self.removed_object(repo, key),
                          made_object=lambda key: self.made(target, "object:" + key),
-                         # a repository that generates files, for a commit that no render writes them for (X3)
-                         declared=lambda: hub.file_at_head(door_targets.DOOR_DECLARATION, head_sha()) is not None)
+                         # a repository that generates files, for a commit that no render writes them for (X3): by the
+                         # tree, which is Stop when GitHub does not give it whole, and not by a read of the file, whose
+                         # 403 or 500 was a repository with no declaration
+                         declared=lambda: door_targets.declares(head_tree()))
         box = self.box or (box_call if os.path.exists(P(RENDER_SOCKET)) else None)
         # A door with no render box gives no render, and the rules that need none stay. But only for a repository that
         # this door never rendered: where it did, templates changed under the render, and the rules that read lines

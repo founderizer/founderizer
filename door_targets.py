@@ -3278,6 +3278,16 @@ DOOR_DECLARATION = ".founderizer/door.json"     # door_render.DECLARATION
 GEN_LINE = 160              # characters of one line of a change in the decision's words
 
 
+def declares(kinds):
+    """Whether the tree at the head (head_tree: {path: "file" | "folder" | "link"}) has anything at DOOR_DECLARATION, in
+    any case of its name. A link, a folder and a file of any size count, as in the box (door_render.declaration): only a
+    tree with nothing there is a repository with no declaration. So does a link at the folder above it, whose
+    target the tree does not name."""
+    above = DOOR_DECLARATION.rpartition("/")[0]
+    return any(path.casefold() == DOOR_DECLARATION or kind == "link" and path.casefold() == above
+               for path, kind in kinds.items())
+
+
 def declared_refusal(report, files):
     "Why a commit refuses because it changes a file that the repository generates, or a rule of one, or None."
     paths = {path for path, _data, _mode in files}
@@ -4928,14 +4938,15 @@ def same_repository(url, repo):
     host is GitHub's own and stands first, after an optional scheme of git's network (https, http, ssh, git) and
     user: another host with the same owner and name (or one such as evilgithub.com, github.com.example.com,
     example.com/github.com, file://github.com or evil.com\\@github.com) is another repository, whose chart the door
-    never read. No address with a port is this repository but GITHUB_443."""
+    never read. No address with a port is this repository but GITHUB_443, as the file writes it: the space around
+    every other address is cut first, as Argo CD does."""
     if not isinstance(url, str):
         return False
     u = url.strip()
     if not u or not u.isascii() or "\\" in u or "?" in u or "#" in u or \
             any(ord(c) < 0x21 or ord(c) == 0x7f for c in u):
         return False
-    found = GITHUB_443.fullmatch(u)
+    found = GITHUB_443.fullmatch(url)
     if found:
         return found.group(1).lower() == repo.lower()
     if "://" in u:

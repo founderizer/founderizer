@@ -684,16 +684,38 @@ class Briefing(Reads):
                   "time": 1.0, "token": "t", "feature_count": 1, "applied": [],
                   "releases": {"revision": "r", "automatic": True, "stale_machines_count": 0,
                                "last_check": {"at": None, "says": text, "status": None}}}
-        sections = {name: dict({"count": 99, "open_count": 99, "active_count": 99, "paused_count": 0, "more": False,
-                                "items": [dict(item) for _ in range(30)]},
-                               **({"warnings": {"count": 99, "more": False, "items": [dict(item)] * 30}}
-                                  if name == "health" else {}))
-                    for name, _, _ in hub.BRIEFING_SECTIONS}
+        sections = {name: {"count": 99, "open_count": 99, "active_count": 99, "paused_count": 0, "more": False,
+                           "items": [item] * 30} for name, _, _ in hub.BRIEFING_SECTIONS}
+        # health as briefing_read makes it: its items are its warnings. With `items` of its own beside them, its frame
+        # took all the room, and neither health nor needs_you was in an answer that this test measured
+        sections["health"] = {"warnings": {"count": 99, "more": False, "items": [
+                                  {"agent": "a", "kind": "k", "detail": text, "fix": text}] * 30},
+                              "backup": {"at": 1765000000.5, "bytes": 2 ** 63 - 1, "sha256": "f" * 64, "age": 1.5,
+                                         "outputs_left_out": 99},
+                              "hub": {"db_bytes": 2 ** 63 - 1}}
         for applied in ([], ["clean_hidden"], ["clean_hidden", "include_features", "mcp_pack"]):
             data = hub.briefing_pack(own(header), ["f"] * 3000, own(sections), applied)
             self.assertLessEqual(len(json.dumps(data)), hub.BRIEFING_RAW, applied)
             self.assertLessEqual(double_encoded(data), hub.BRIEFING_DOUBLE, applied)
             self.assertLessEqual(utf8(compact(data)), hub.BRIEFING_RAW, applied)
+            self.assertEqual(data.get("omitted_sections", []), [], applied)
+            for name, _, _ in hub.BRIEFING_SECTIONS:        # each section is measured with items, cut until they fit
+                items = (data[name]["warnings"] if name == "health" else data[name])["items"]
+                self.assertGreaterEqual(len(items), 1, (name, applied))
+                for one in items:
+                    self.assertLessEqual(len(one.get("options", [])), hub.BRIEFING_STEPS[0][1], (name, applied))
+
+    def test_a_section_that_does_not_fit_is_left_out_and_named(self):
+        """health with more beside its warnings than its share: it alone goes, and every section after it stays."""
+        self.fleet(2)
+        health = dict(hub.health_view(), backup={"sha256": "x" * 2000})
+        with patch.object(hub, "health_view", lambda: health):
+            status, data = self.brief()
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data.get("omitted_sections"), ["health"])
+        self.assertEqual([name for name, _, _ in hub.BRIEFING_SECTIONS if name not in data], ["health"])
+        self.assertEqual([item["id"] for item in data["needs_you"]["items"]], [2, 1])
+        self.assertEqual([item["id"] for item in data["open_tasks"]["items"]], [2, 1])
 
 
 if __name__ == "__main__":

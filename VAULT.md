@@ -532,7 +532,7 @@ The vault protects the value of each secret. The design gives these results:
   that its own renewal made after the owner's Set up made the owner key again on that Mac
   (`Sources/FleetCore/CentralVaultPlan.swift:91-94`, `:177-182`). It replaces the vault's recovery key otherwise only
   at that Set up (`Sources/FleetCore/CentralVaultPlan.swift:82-84`,
-  `Sources/Founderizer/CentralVaultSection.swift:987-990`, `:1010-1042`), and at the owner's Try again on the row
+  `Sources/Founderizer/CentralVaultSection.swift:1028-1031`, `:1051-1087`), and at the owner's Try again on the row
   that says the Mac's code is not the vault's
   (`Sources/FleetCore/CentralVaultPlan.swift:106-109`, `:183-189`). None of these follows the removal of a key, and
   it has no step that signs the end of a record that the hub's
@@ -1949,7 +1949,9 @@ host.
       only) refuses a folder or a file that is a link, not root's, writable by others, or a second name of another file.
       It holds `flock` on `.founderizer-keys.lock`, and it writes a new file of mode 600, synced, then renamed. It keeps
       each other line byte for byte. It refuses a new key that the server's list of retired keys names, and a new key
-      that a line with options of its own names already. The old key stays aside until every server finished. A later
+      that a line with options of its own names already. Phase 1 also adds no line where that list names the old key,
+      which opens nothing there any more. The Mac sends the program at each call, and no server keeps a copy of it, so
+      none runs an older one that lacks a rule. The old key stays aside until every server finished. A later
       call ends the same rotation, and it refuses another new key until then. A keychain that cannot say now which key
       is active, whether a key is aside, or which keys are retired, makes the call throw before anything changes: only
       "not there" counts as none, and the call reads each once (`OwnerAccessKeychain.activeKey`, `asideKey`,
@@ -1960,21 +1962,120 @@ host.
       (`OwnerAccessModel.sweep`, the `access` job of `OwnerSigningCoordinator`, which an isolated build never starts)
       runs one pass of it before its install round: when the hub's list of servers changes, at the app's start, on
       Connect and once an hour. A pass rotates the active key unless the Mac knows that no copy holds it (the app's
-      defaults, `ownerAccessNoCopy`): a key that this version made, or a rotation's new key. So each key from before this
-      version goes once, and a Mac that lost its defaults rotates once more, never once less. The rotation runs on each
-      server of the hub's list that the sweep serves (the hub's own and each Linux server), at the connection that the
-      sweep checks with the Mac's own Tailscale. A server with no connection now, or that does not answer, keeps the
-      rotation open; the next pass ends it there, ten minutes later, six times in a row at most, then at the next start
-      of the app. A server that never held the old key ends it once the sweep gave it the new key's line. Once every
-      server ended it, the old key is retired, and the next pass does nothing.
+      defaults, `ownerAccessNoCopy`): a key that this version made, or a rotation's new key. So each key from before
+      this version goes once, and a Mac that lost its defaults rotates once more, never once less. **A new rotation
+      starts only after the Mac read each server of the hub's list** (below): one that is off, that does not answer or
+      whose kind the hub does not know can be the one that lists the active key as retired. It waits with no limit of
+      time, and the app's log names each such server and since when (`ownerAccessWaits` in the app's defaults); a person
+      ends the wait: they turn the server on, or remove it from the fleet. The rotation runs on each server of the hub's
+      list that the sweep serves (the hub's own and each Linux server), at the connection that the sweep checks with the
+      Mac's own Tailscale. An open rotation goes on without a server that is off: such a server keeps it open, and the
+      next pass ends it there: ten minutes later, and once an hour after six tries that failed in a row. A server that
+      never held the old key ends it once the sweep gave it the new key's line. One that does not trust the old key and
+      shows an access key that the Mac does not know gets no such line (below) and keeps it open. Once every server ended
+      it, the old key is retired, and the next pass does nothing.
+    - **A first key needs proof that the fleet is new** (`OwnerAccessFirstKey`, which the sweep's `OwnerAccessRound`
+      starts, 23 December 2026). A Mac that holds no access key of the fleet and shows no trace of one proves nothing: a
+      lost keychain, a restored Mac and the owner's second Mac look the same, and a new key there would put new lines
+      beside old ones that nobody accounts for. So the sweep alone makes a first key, and only when all of these hold:
+      the app keeps a record (`ownerAccessEnrollment` in its defaults, `OwnerAccessEnrollment`) of this Mac's own first
+      install of the central vault, written before the keychain kept the owner key that the install made, and finished
+      by root's own answer to that install with `--keep-owner`; the record names the owner key that this Mac holds and
+      the vault that it pins; the keychain and the app's marks show no earlier access key; and the Mac read root's
+      `authorized_keys` and the list of retired keys on each server of the hub's list just before (its own and each
+      Linux server; a Mac gets no line), and none shows a line with the comment `founderizer-owner-access` or a retired
+      key. The look only reads (`OwnerAccess.look`), and it does not count as one where a file cannot be read or looked
+      for, or where a list of retired keys that is not empty shows no entry, also one with only blanks. That a file shows
+      nothing stands in the mark before its rows, so no content of a file reads as that. A server that does
+      not answer, or whose kind the hub does not know, keeps the first key waiting for all servers (six failed tries ten
+      minutes apart, then one an hour); only the app's log says so. A keychain that is locked or cannot be read makes
+      nothing and changes nothing. The record ends once the key is made, at the first trace of an earlier key, and when
+      this Mac's own install finds the vault under another owner key; its loss makes no key.
+    - **A fleet with no such proof and no key on this Mac** gets no new key and no line. The Secrets page says so in one
+      row, "Key missing", with the words that the agents go on, that nothing is to do now, and that a later version will
+      ask for a new key. The app's log names each server that lists an earlier access key (a line, or a retired key),
+      with its fingerprint, and each that the Mac could not read. The sweep finds this out only while this Mac pins the
+      fleet's vault: with no pin it does nothing, and the row does not show. The lines stay as they are. The way back, a
+      new key that the owner approves, does not exist yet.
+    - **A key that this Mac holds is no proof that it is the fleet's** (`OwnerAccessHeldKey`, 23 December 2026). An
+      older login keychain, a Mac put back to an earlier day or a copy of another Mac can bring back a key that a
+      rotation took from the fleet. So before a pass starts a rotation or writes a line, it looks at each server of the
+      hub's list (the same look). With nothing of the two due, it looks at none.
+      - **The key is old** when this Mac or a server lists it as retired, or when each server was read, they show access
+        keys of the fleet, and none trusts this one (nor the key aside, while a rotation is open). Then the pass makes
+        nothing and writes nothing, and the Secrets page shows the same row and words with the value "Old key". While a
+        server is not read, a row that is there stays. **After the owner's Set up put the key aside back**, servers that
+        ended the rotation before list it as retired. Each of those trusts the key that the Mac lost, which the Mac's own
+        list names, so they do not make it old while another server still takes a new key: the next rotation gives that
+        one its line. Once each server was read and none could take a new key, the key that is back is old too, so no new
+        key is made that opens nothing. A server that lists it and trusts no such key ended a later rotation: then it is
+        old, as on a Mac put back to the time of that Set up. A key that a server trusts and lists as retired counts as
+        listed: a rotation stopped there between the two files. The
+        new key of that next rotation is not old either when the app stopped before a server took it: each server was
+        read, they trust the lost key, and none shows a key that this Mac does not know or lists the new one.
+      - **A line goes on a server by that server's own answer.** One that trusts the key already gets a mark on this Mac
+        and no program. One that was not read, or that shows an access key that this Mac does not know, waits: also for
+        the new key that a rotation made in the same pass, whose line goes by the answer about the key before it. **So a
+        server that trusts the key before it gets the new key in its place, also beside a key that this Mac does not
+        know**: this Mac's key is root there already, a copy of an older app can hold it, and the other line stays. A key
+        that is due to change goes on no server that lacks its line: that one waits for the new key. An empty
+        one gets the line once a server vouches for the key: with each server read, one that trusts it, or all of them
+        empty of the app's keys (a first setup that stopped); while one is not read, the hub's own server, which must
+        trust it. Else it waits, with no limit of time. A new server gets its line in this way at the next pass, which a
+        change of the hub's list starts.
+      - **While a change is open, a server that lists the key before the new one as retired gets no line of the new
+        one**, also not after a Set up: a key that it does not take any more proves nothing there. The sweep's program
+        and the rotation's hold this too, each under the lock that it writes with. While such a server lacks the new
+        key, it gets no mark, and the change stays open and waits for the way back; one that trusts the new key already
+        gets its mark. **After the change has ended, a server that comes back to the hub's list gets the fleet's current
+        key like any other server**, also when it lists the key before: each server that ended the change lists that
+        one, so the list proves nothing any more.
     - **The other writers keep the rotation's rules.** The access sweep's program (`OwnerAccess.installGuarded`), the
       line of the Mac's own key that the hub's root route puts in (`HubRootRoute`, `OwnerAccess.guarded`) and `hub.sh`
       step 15 (`hubsetup.py owner-access`) hold `flock` on `.founderizer-keys.lock` while they write, and put in no key
       that `.founderizer-retired-keys` names: the shell programs print `retired_key_refused:` and end with 12, and step
-      15 stops with words. So a Mac whose keychain holds a retired key, such as an older keychain from Time Machine,
-      puts no line of it back. A server whose system has no `flock` program runs the shell programs with no lock:
-      util-linux has it, and each Linux system that the installers take has util-linux.
+      15 stops with words. While a change is open, the sweep's program also ends with 15 where that list names the key
+      before its new one and the new key's line is not there yet (above). So a Mac whose keychain holds a retired key,
+      such as an older keychain from Time Machine, puts no line of it back. A server whose system has no `flock` program
+      runs the shell programs with no lock: util-linux has it, and each Linux system that the installers take has
+      util-linux.
     - **Where it stops.**
+      - **A first key.** The look does not show a line of an access key whose comment somebody changed, or that root
+        wrote with another comment or with none (`hub.sh`'s word `FLEET_OWNER_ACCESS`), a server that is not on the
+        hub's list, and one that joins it after the pass read the list. A line that is turned into a comment counts as a
+        trace. **The record proves that this hub's machine held no vault configuration, not that the fleet is new**: on
+        a hub machine with no vault configuration, a Mac with no owner key and no pin opens and finishes a record for an
+        old fleet too, and another Mac that takes the vault over later does not end this Mac's record. There the look
+        alone protects. Until the way back exists, these get no access key: a new Mac of the owner's; a fleet whose
+        first install of the vault an older app made with no access key after it; and a new fleet with a server that
+        keeps an old line from another fleet. The PC makes its own access key with no such proof
+        (`app/windows/Founderizer.Owner/Vault/OwnerAccessKey.cs`, `Kept`).
+      - **A key that this Mac holds already.** While a server that is off keeps a rotation waiting, the older key, which
+        a copy of an older app can hold, stays valid on the other servers. A Mac with an old key and nothing due (each
+        mark there, and no rotation) looks at no server, so the page says nothing until something is due. An old key
+        that no server names as retired passes for the fleet's where a server still trusts it: the hub's own server, for
+        an empty new one while others are off, or any, once each was read. A server that lists the fleet's own key as
+        retired by mistake stops the rotation and each line. **Where this Mac can never read one server, nothing new
+        starts**: the hub's own server is in the list too, and the sweep reaches it only at a connection as root that this
+        Mac keeps, or that the fleet's record gives. Without one, a key that is due to change stays, and an empty new
+        server gets no line. With two devices of the owner, a new server where the other one put its line first never gets
+        this Mac's: it shows a key that this Mac does not know. Only the app's log says these. An open rotation goes on
+        while a server is off, so a Mac put back into one whose new key was changed since can put that key's line on a
+        server that still trusts the key before it, while each server that knows better is off. The Mac looks once, before
+        it writes: what another Mac changes on a server between the two is not seen, but for a list that names the key
+        before. After a Set up on a Mac that also lost the app's defaults, the lost key is not known, so the row can say
+        "Old key" and nothing goes on.
+      - **A server that lists the key before the new one.** While the change is open and it lacks the new key, it waits
+        for the way back. Where each server lists the key that a Set up put back, no new key is made and the row says
+        "Old key". Where some took the new key, the change stays open at the others, and only the app's log says so: the
+        page has no words for one server that waits. **A new key after a Set up can lose its only try**: the app stops,
+        or each write fails, before a server took it, while no server trusts the key before it and one shows a key that
+        this Mac does not know. Once each server was read again, the new key counts as old: it opens nothing, no second
+        one is made, the row says "Old key", and it waits for the way back too. **Set up puts the key aside back only
+        where neither the keychain nor `keychain-move.ledger` names the lost key.** An app since 1 December 2026 records
+        each key that it keeps or reads there, so a key that goes missing alone stays "Key missing", and the press
+        changes nothing. Version 0.1.548 erased the record together with the keys on 18 December 2026; the versions
+        after it keep the record.
       - **The PC.** The PC's access line (`app/windows/Founderizer.Setup/RootJobs/AccessLine.cs`) still sends
         `OwnerAccess.install` alone, the program of the vector `app/vectors/remote-root.json`, which the Mac's
         `RootVectorsTests` makes and the PC's `RootVectorTests` reads byte for byte. So it holds no lock and reads no
@@ -1984,14 +2085,9 @@ host.
       - **Servers.** A server that leaves the hub's list during an open rotation is not waited for, and keeps the old
         key's line. A server where root takes no key login (`PermitRootLogin no`) ends no rotation: the rotation stays
         open, and there the old line opens nothing while root takes no key. A server that has the old key's line by
-        another hand, and that the sweep does not serve, keeps it. The install of a new server
-        (`OwnerAccessModel.install`) reads the active key again after its wait for the connection, right before its SSH,
-        so a rotation that ended in that wait gives it the new key. A pass that read the hub's list before the server
-        joined, and whose rotation makes its new key active only after the install's second read, still leaves the old
-        key's line on the new server: the sweep puts the new key's line beside it, and only a later rotation takes the
-        old one out. A new server holds no list of retired keys yet, so `hub.sh` step 15 there takes the line that the
-        owner's word `FLEET_OWNER_ACCESS` gives, also a retired key's (HUB-INSTALL.md, "A hub that moves to a new
-        server").
+        another hand, and that the sweep does not serve, keeps it. A new server holds no list of retired keys yet, so
+        `hub.sh` step 15 there takes the line that the owner's word `FLEET_OWNER_ACCESS` gives, also a retired key's
+        (HUB-INSTALL.md, "A hub that moves to a new server").
       - **Words that still name the key.** The hub's warning `backup_missing` says "Your copies hold your records,
         but none holds the key to your servers", and `backup_old` says "The last copy with the key to your servers".
         The `RESTORE.md` of each copy says that a copy of the Mac app can hold `owner-access.key`. The refusal of a

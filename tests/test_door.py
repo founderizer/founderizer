@@ -11326,22 +11326,83 @@ class GeneratedPath(SignedRenderDoor):
         got = self.call(ONE, GITOPS, "push", content=content)          # the owner's yes was used once
         self.assertEqual((got["ok"], got["route"]), (False, "yes"), got)
 
-    def test_a_door_with_no_box_asks_github_for_the_declaration(self):
-        self.door.box = None            # and it never rendered this repository: no render, and no tarball
-        api = "https://api.github.com/repos/one-org/cluster/contents/"
-        content = change(("apps/core/app/web.yaml", "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web\n"
-                                                    "data:\n  mode: fast\n"))
-        self.answers[("GET", f"{api}apps/core/app/web.yaml?ref=master")] = (200, {
-            "encoding": "base64", "content": base64.b64encode(GEN_TREE["apps/core/app/web.yaml"].encode()).decode()})
-        self.answers[("GET", f"{api}.founderizer/door.json?ref=master")] = (200, {
-            "encoding": "base64", "content": base64.b64encode(GEN_TREE[".founderizer/door.json"].encode()).decode()})
-        got = self.call(ONE, GITOPS, "push", content=content)
-        self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
-        self.assertIn("the door has no render of this commit that writes them again", got["why"])
-        self.assertEqual(self.asked_raw, [])
-        del self.answers[("GET", f"{api}.founderizer/door.json?ref=master")]       # a repository with none
-        got = self.call(ONE, GITOPS, "push", content=content)
-        self.assertNotIn("writes them again", got.get("why", ""))
+    # GitHub's answers about .founderizer/door.json, read on 23 December 2026 from commits made for it in a repository of
+    # ours: what the trees API lists there (path, type, mode), and the contents API's answer. It answers a link to a
+    # file of the repository with that file's text, under the link's own path and as a file, and a file of over 1 MB
+    # with no text.
+    DECLARED = base64.b64encode(GEN_TREE[".founderizer/door.json"].encode()).decode()
+    HERE = {"name": "door.json", "path": ".founderizer/door.json"}
+    FOLDER = (".founderizer", "tree", "040000")
+    AT_GITHUB = {
+        "a file": ([FOLDER, (".founderizer/door.json", "blob", "100644")],
+                   (200, dict(HERE, type="file", encoding="base64", content=DECLARED))),
+        "a link to a file of the repository": (
+            [FOLDER, (".founderizer/door.json", "blob", "120000")],
+            (200, dict(HERE, type="file", encoding="base64", content=DECLARED))),
+        "a link out of the repository": ([FOLDER, (".founderizer/door.json", "blob", "120000")],
+                                         (200, dict(HERE, type="symlink", target="../../outside.json"))),
+        "a folder": ([FOLDER, (".founderizer/door.json", "tree", "040000"),
+                      (".founderizer/door.json/a.txt", "blob", "100644")],
+                     (200, [{"name": "a.txt", "path": ".founderizer/door.json/a.txt", "type": "file"}])),
+        "a file of over 1 MB": ([FOLDER, (".founderizer/door.json", "blob", "100644")],
+                                (200, dict(HERE, type="file", encoding="none", content="", size=1100000))),
+        "a link at the folder above it": ([(".founderizer", "blob", "120000")], (404, {"message": "Not Found"})),
+        "a name in another case": ([(".Founderizer", "tree", "040000"), (".Founderizer/Door.json", "blob", "100644")],
+                                   (404, {"message": "Not Found"})),
+        "a file that GitHub refuses to give": ([FOLDER, (".founderizer/door.json", "blob", "100644")],
+                                               (403, {"message": "API rate limit exceeded"})),
+        "a file when GitHub fails": ([FOLDER, (".founderizer/door.json", "blob", "100644")],
+                                     (500, {"message": "Server Error"}))}
+    NONE = ([], (404, {"message": "Not Found"}))
+
+    def push_unrendered(self, entries, contents, tree=None):
+        """A commit of one plain file to a repository that this door never rendered and does not render now, whose tree
+        at the head has these entries beside the other files; tree: GitHub's whole answer instead. (the door's answer,
+        the commits that it made)."""
+        api = "https://api.github.com/repos/one-org/cluster"
+        path = "apps/core/app/web.yaml"
+        answer = git_tree([p for p in GEN_TREE if not p.startswith(".founderizer/")])
+        answer["tree"] += [{"path": p, "type": kind, "mode": mode, "sha": "0" * 40} for p, kind, mode in entries]
+        self.answers[("GET", f"{api}/git/trees/{HEAD_SHA}?recursive=1")] = tree or (200, answer)
+        self.answers[("GET", f"{api}/contents/{path}?ref={HEAD_SHA}")] = (200, {
+            "name": "web.yaml", "path": path, "type": "file", "encoding": "base64",
+            "content": base64.b64encode(GEN_TREE[path].encode()).decode()})
+        self.answers[("GET", f"{api}/contents/.founderizer/door.json?ref={HEAD_SHA}")] = contents
+        self.assertFalse(self.door.rendered("one-org/cluster"))
+        before = len(self.calls)
+        got = self.call(ONE, GITOPS, "push", content=change((path, "apiVersion: v1\nkind: ConfigMap\nmetadata:\n"
+                                                                   "  name: web\ndata:\n  mode: fast\n")))
+        return got, [u for m, u, _b in self.calls[before:] if m == "POST" and u.endswith("/git/commits")]
+
+    def unrendered(self):
+        "The ways in which a door gives no render of a repository that it never rendered: no box, and a box that skips."
+        def skips(header, blobs):
+            return {"v": 1, "ok": False, "skip": "the door has no programs to render with yet"}
+        for name, box in (("no box", None), ("a box that skips", skips)):
+            self.door.box = box
+            yield name
+
+    def test_a_commit_with_no_render_is_refused_where_the_tree_has_a_declaration_of_any_kind(self):
+        for box in self.unrendered():
+            for what, (entries, contents) in self.AT_GITHUB.items():
+                with self.subTest(box=box, declaration=what):
+                    got, commits = self.push_unrendered(entries, contents)
+                    self.assertEqual((got["ok"], got["kind"], commits), (False, "refused", []), got)
+                    self.assertIn("the door has no render of this commit that writes them again", got["why"])
+
+    def test_a_commit_with_no_render_is_made_where_the_tree_has_no_declaration(self):
+        for box in self.unrendered():
+            with self.subTest(box=box):
+                got, commits = self.push_unrendered(*self.NONE)
+                self.assertEqual((got["ok"], len(commits)), (True, 1), got)
+
+    def test_a_commit_with_no_render_is_not_made_when_github_gives_no_whole_tree(self):
+        for box in self.unrendered():
+            for tree in ((200, dict(git_tree(["a"]), truncated=True)), (403, {"message": "API rate limit exceeded"}),
+                         (500, {"message": "Server Error"})):
+                with self.subTest(box=box, tree=tree[0]):
+                    got, commits = self.push_unrendered(*self.NONE, tree=tree)
+                    self.assertEqual((got["ok"], commits), (False, []), got)
 
     def test_a_commit_from_which_an_entry_leaves_is_made_at_once_with_the_file(self):
         content = json.dumps({"message": "retire b", "files": [{"path": "apps/core/app/b.yaml", "delete": True}]}).encode()
@@ -16091,6 +16152,43 @@ class Sources(DoorCase):
                 self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
                 self.assertIn("another repository", got["why"])
         self.assertEqual(len(self.plans), 1)
+
+    def test_a_space_or_a_line_end_at_the_address_on_port_443_makes_it_another_repository(self):
+        """The bug: the door cut the space around an address before it compared it, so more texts than GITHUB_443's one
+        form counted as this repository. Now that address is compared as the file writes it, and the read and the fix
+        say so. An address at github.com, where the space is cut as before, keeps its answer."""
+        at_443 = "ssh://git@ssh.github.com:443/one-org/cluster"
+        spaces = (" ", "\t", "\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x85", "\xa0", "\u2003", "\u2028")
+        for address in (at_443, at_443 + ".git"):
+            for space in spaces:
+                for url in (space + address, address + space, space + address + space):
+                    with self.subTest(url=url):
+                        self.assertFalse(door_targets.same_repository(url, "one-org/cluster"))
+        for url in (f" {HERE_URL}", f"{HERE_URL}\n", f"{HERE_URL}\r\n", " git@github.com:one-org/cluster.git\t"):
+            with self.subTest(url=url):
+                self.assertTrue(door_targets.same_repository(url, "one-org/cluster"))
+        for url in (f" {at_443}.git", f"{at_443}.git\n", f"{at_443}.git\r\n"):
+            with self.subTest(source=url):
+                self.head(dict(UNTYPED, **{SITE_PATH: UNTYPED[SITE_PATH].replace(HERE_URL, json.dumps(url))}))
+                site = next(one for one in self.read()[0]["applications"] if one["name"] == "site")
+                self.assertEqual(site["sources"][0]["repository"], "another")
+                got = self.sources("fix", "site")
+                self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
+                self.assertIn("another repository", got["why"])
+        self.assertEqual(self.plans, [])
+
+    def test_only_the_owner_and_the_name_take_other_letters_in_the_address_on_port_443(self):
+        """GitHub reads an owner and a name in any letter case. Every other part of GITHUB_443's form is compared letter
+        for letter, so a capital there is another repository. Red where that form is read in any case."""
+        at_443 = "ssh://git@ssh.github.com:443/one-org/cluster.git"
+        for url, same in ((at_443, True), (at_443.replace("one-org/cluster", "ONE-ORG/CLUSTER"), True),
+                          (at_443.replace("ssh:", "SSH:"), False), (at_443.replace("git@", "GIT@"), False),
+                          (at_443.replace("ssh.github", "SSH.github"), False),
+                          (at_443.replace("github.com", "GitHub.com"), False),
+                          (at_443.replace(".com", ".COM"), False),
+                          (at_443[:-4] + ".GIT", False), (at_443.upper(), False)):
+            with self.subTest(url=url):
+                self.assertEqual(door_targets.same_repository(url, "one-org/cluster"), same)
 
     def test_a_key_record_passes_only_after_each_fix_and_its_apply(self):
         """The whole way, and the hole in it: git names the type, and the cluster still has the old source, which a
