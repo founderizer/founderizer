@@ -7305,7 +7305,7 @@ class LogShip(HostCase):
         with open(self.tmp + binary, "rb") as f:
             self.assertEqual(f.read(), self.BINARY)
         self.assertEqual(os.stat(self.tmp + binary).st_mode & 0o7777, 0o755)
-        self.assertEqual(sorted(os.listdir(self.tmp + self.LIB)), ["vector-0.63.0", "vector.yaml"])
+        self.assertEqual(sorted(os.listdir(self.tmp + self.LIB)), ["known-lines.vrl", "vector-0.63.0", "vector.yaml"])
         self.assertFalse([n for n in os.listdir(self.tmp + "/var/lib/ops-root") if "log-ship" in n])  # no archive left
         settings = self.get(conf)
         for line in ('type: journald', 'type: aws_s3', 'endpoint: "https://s3.us-west-004.backblazeb2.com"',
@@ -7402,6 +7402,60 @@ class LogShip(HostCase):
             self.call("log-ship", "web-1", "logs-bucket-1", "us-west-004", data=b"x")
         self.assertEqual((self.fetched, self.systemctl()), ([], []))
         self.assertFalse(os.path.lexists(self.tmp + self.ENV))
+
+    def test_only_the_two_filter_steps_feed_the_store(self):
+        """The journal reaches the store only through the filter of known lines (B-283). test_private_log_filter.py
+        runs it in Vector itself. Bugs: the store takes the journal, or an entry that the filter dropped is lost."""
+        self.ship()
+        conf, filter_file = self.get(f"{self.LIB}/vector.yaml"), f"{self.LIB}/known-lines.vrl"
+        self.assertEqual(self.get(filter_file).encode(), ROOT.log_filter())
+        steps = conf[conf.index("transforms:"):conf.index("sinks:")]
+        step = f'    type: remap\n    inputs: ["%s"]\n    file: "{filter_file}"\n' \
+               "    drop_on_error: true\n    drop_on_abort: true\n"
+        self.assertEqual(steps, "transforms:\n  known_lines:\n" + step % "journal" + "    reroute_dropped: true\n"
+                                "  withheld:\n" + step % "known_lines.dropped")
+        self.assertEqual(re.findall("inputs: .*", conf[conf.index("sinks:"):]), ['inputs: ["known_lines", "withheld"]'])
+        self.assertEqual(self.unit_lines("Environment"), ["LOG_SHIP_HOST=web-1"])
+        self.assertEqual(os.stat(self.tmp + filter_file).st_mode & 0o7777, 0o644)
+        self.assertTrue(ROOT.protected(filter_file) or ROOT.root_runs(filter_file))
+
+    def test_log_filter_prints_the_same_file_and_its_sum_and_writes_nothing(self):
+        """A host that runs its own Vector takes the filter from here: one file, one SHA-256 for both uses."""
+        before = sorted(os.path.join(at, name) for at, _, names in os.walk(self.tmp) for name in names)
+        said, _, text = self.call("log-filter").partition("\n")
+        self.assertEqual(sorted(os.path.join(at, name) for at, _, names in os.walk(self.tmp) for name in names), before)
+        self.assertEqual(self.ran, [])
+        self.ship()
+        placed = self.get(f"{self.LIB}/known-lines.vrl")
+        self.assertEqual(text + "\n", placed)                    # main's print ends the last line
+        self.assertEqual(said, "sha256 " + hashlib.sha256(placed.encode()).hexdigest())
+        with self.assertRaises(ROOT.Refused):
+            self.call("log-filter", "x")
+
+    def test_a_failed_start_puts_the_last_filtered_files_back_and_never_unfiltered_ones(self):
+        """The last good configuration stays when the new one does not start. Settings of a run before the filter send
+        the whole journal, so they never come back. Bugs: the new files stay; or the old, open settings return."""
+        files = [f"{self.LIB}/vector.yaml", f"{self.LIB}/known-lines.vrl", self.UNIT]
+        self.ship()
+        with patch.object(ROOT, "log_filter", lambda: b"the filter of the run before\n"):
+            self.ship()
+        good = [self.get(path) for path in files]
+        self.ran, self.failing = [], "restart"
+        with self.assertRaisesRegex(ROOT.Failed, "(?s)did not start: .*The files of the run before are back"):
+            self.ship("web-1", "logs-bucket-2", "us-west-004")
+        self.assertEqual([self.get(path) for path in files], good)
+        self.assertEqual([argv[0] for argv in self.systemctl()], ["daemon-reload", "enable", "restart", "daemon-reload",
+                                                                 "restart"])
+        # settings that send the journal with no filter
+        self.put(files[0], 'sources:\n  journal:\n    type: journald\nsinks:\n  store:\n    inputs: ["journal"]\n')
+        with self.assertRaises(ROOT.Failed) as failed:
+            self.ship()
+        self.assertNotIn("are back", str(failed.exception))
+        self.assertEqual(self.get(files[0]).encode(), ROOT.log_ship_settings("web-1", "logs-bucket-1", "us-west-004"))
+        os.remove(self.tmp + files[1])
+        with self.assertRaises(ROOT.Failed) as failed:
+            self.ship()
+        self.assertNotIn("are back", str(failed.exception))
 
     def test_a_start_that_fails_says_so_and_keeps_the_key_file(self):
         self.failing = "restart"

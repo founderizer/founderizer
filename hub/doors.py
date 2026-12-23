@@ -2056,6 +2056,22 @@ def door_call_statement(need, statement):
 
 
 DOOR_MODES = ("auto", "full")           # door.MODES: Auto, the default, and Full access
+# door.MODE_WHY: why the door does not honour a kept Full access, or reset a server to Auto, in the hub's words
+DOOR_MODE_WHY = {
+    "host-not-fix": "the door's access file does not hold the server at fix",
+    "never-list": "the server is on the door's never list",
+    "holder-not-fix": "no agent of the server's business holds it at Fix",
+    "no-holder": "no agent holds the server at Fix",
+    "not-full": "the door keeps no Full access for the server",
+    "host-key-changed": "the server's host key changed since the door took the statement",
+    "statement-form": "the kept statement is not in the door's form",
+    "no-owner-keys": "the door's access file holds no owner key",
+    "owner-key-unknown": "no owner key of the door's access file signed the kept statement (the owner keys changed "
+                         "under it)",
+    "statement-mismatch": "the kept statement names another server, mode or time",
+    "reset": "the door set the server back to Auto when it saw the server leave its access file or change its host "
+             "key, and takes no statement from before then",
+}
 DOOR_MODE_AHEAD = 300                   # seconds that a statement's time may be ahead of the hub's clock, as the door's
 
 
@@ -2284,12 +2300,15 @@ def door_modes_word():
 
 def door_modes_said(answer, t0):
     """What the door says that it keeps as each host's mode, out of its answer to the record read (door.modes_said):
-    kept as door_modes_said when it changed, {at, modes: {host: {mode, at}}}. It is the door's word for the owner's
-    page and nothing reads it back: a statement that the door did not take shows there as not taken."""
+    kept as door_modes_said when it changed, {at, modes: {host: {mode, at[, why]}}}. It is the door's word for the
+    owner's page and nothing reads it back: a statement that the door did not take shows there as not taken, and
+    `why`, one word of DOOR_MODE_WHY from a door of release 2026.12 or later, says why the door does not honour it."""
     given = answer.get("modes")
     if not isinstance(given, dict):         # a door of an older release says nothing
         return
-    modes = {host: {"mode": m["mode"], "at": m.get("at") if type(m.get("at")) is int else None}
+    modes = {host: dict({"mode": m["mode"], "at": m.get("at") if type(m.get("at")) is int else None},
+                        **({"why": m["why"]} if isinstance(m.get("why"), str) and m["why"] in DOOR_MODE_WHY
+                           else {}))
              for host, m in sorted(given.items())[:500]
              if isinstance(host, str) and SERVER_HOST.fullmatch(host) and isinstance(m, dict)
              and m.get("mode") in DOOR_MODES}
@@ -2375,7 +2394,7 @@ DOOR_UNTAKEN_FRESH = 3600       # seconds after its arrival in which a statement
 DOOR_MODE_NAMES = {"full": "Full access", "auto": "Auto"}      # the modes as the owner reads them
 
 
-def door_untaken_line(mode, host, waiting=()):
+def door_untaken_line(mode, host, waiting=(), why=None):
     """door_modes_untaken's line to the manager of the owner's `mode` on `host` that is not in effect at the door: the
     first tell and the line said again (told_line). Each asks for a step, and never for a card that only tells, which
     rules/manager.md refuses ("Needs-you is not a notification center"). Full access is the owner's to give again, on
@@ -2385,7 +2404,10 @@ def door_untaken_line(mode, host, waiting=()):
     effect itself: a hold at rule-only, which the door honours, kept until the owner signs Auto again (a newer
     statement ends the record; the count rests while the door says Auto under the hold). It fails closed. The owner
     signs Auto again on the card "Set <server> back to Auto?" (raise_needs_you door_auto, door_auto_given), which the
-    line names with its field, and which holds the count while it is open."""
+    line names with its field, and which holds the count while it is open. `why` is the door's own reason (its word's
+    `why`, DOOR_MODE_WHY), which the line gives in place of "the door's own log says why"."""
+    because = (f"The door says why: {DOOR_MODE_WHY[why]}. " if isinstance(why, str) and why in DOOR_MODE_WHY else
+               "The door's own log says why. ")
     if mode == "full":
         tasks = [f"{shown_role(t['owner'])}'s task T-{t['id']}" for t in waiting]
         card = (f"raise the door's card for that run again, with the title \"{DOOR_CARD_TITLE.format(host=host)}\", "
@@ -2393,12 +2415,12 @@ def door_untaken_line(mode, host, waiting=()):
                 f"owner can press Full access on {host} once more.")
         return (f"[hub] The owner's Full access on {host} is not in effect at the door: it read the statements that "
                 f"the hub carries two times, and it still says Auto for that server, so each root script with no box "
-                f"there still needs the owner's yes. The door's own log says why. "
+                f"there still needs the owner's yes. " + because
                 + (f"The door refused a root script of {' and '.join(tasks)} there for want of that yes: {card}"
                    if tasks else f"When the door refuses a root script of a task there for want of that yes, {card}"))
     return (f"[hub] The owner's Auto on {host} is not in effect at the door: the door read the statements that the "
             f"hub carries two times and still says Full access, so a root script with no box still runs there with "
-            f"no yes of the owner's. The door's own log says why. Hold {host} at rule-only with door_hold now, and say "
+            f"no yes of the owner's. " + because + f"Hold {host} at rule-only with door_hold now, and say "
             f"in its why that the owner's Auto is not in effect: the door then lets only rule calls run there. Then "
             f"raise \"{DOOR_AUTO_TITLE.format(host=host)}\" again (door_auto \"{host}\"), so that the owner can sign "
             f"Auto once more on the Mac. Keep the hold until a newer Auto of the owner's is in effect.")
@@ -2465,7 +2487,8 @@ def door_modes_untaken(modes, t0):
                         kind=("door_host" if held["mode"] == "full" else "door_auto", host)),
                         t0, writes, start=DOOR_TOLD_START, most=DOOR_TOLD_MOST)
                     if due:
-                        again.append(told_line(due, host, door_untaken_line(held["mode"], host, waiting), t0))
+                        again.append(told_line(due, host, door_untaken_line(held["mode"], host, waiting,
+                                                                            (modes.get(host) or {}).get("why")), t0))
                     continue
                 kv_set(key, None)       # in effect now: the fault ended, and the rules below clear the first read
             news = host in fix and held["received"] < fetched < t0 and says != held["mode"]
@@ -2478,7 +2501,7 @@ def door_modes_untaken(modes, t0):
                 kv_set(seen, fault)     # the first read that shows it
                 continue
             # the record, then its line, in one commit, loud, as before (door_full_waiting reads with q, before it)
-            line = door_untaken_line(held["mode"], host, waiting)
+            line = door_untaken_line(held["mode"], host, waiting, (modes.get(host) or {}).get("why"))
             with transaction():
                 told_mark(key, fault, t0, t0, start=DOOR_TOLD_START)
                 event_rows([(manager_name(), "say", None, line, None)], t0)
@@ -4643,6 +4666,15 @@ def refused_starts(machines):
                     f"It takes the next release that starts there by itself." for server, commit in kept.items()}
 
 
+# While automatic releases are on, two states of an update that pass by themselves are not said (health_view).
+# Seconds after a release in which a machine that still runs what the release replaced is not said to be behind, as
+# VAULT_SETTLES for a vault: the hub's checkout moves before the release asks the machines (finish_release).
+UPDATE_SETTLES = 900
+# Seconds of silence, after offline_after, in which a helper whose machine updates is not said to be silent: its own
+# restart ends the silence, which it gives up on after lifecycle.RESTART_GRACE (120).
+UPDATE_QUIET = 300
+
+
 def health_view(kinds_seen=None):
     """Everything the owner needs to see that the hub, its database, its backup and every machine are in order.
 
@@ -4729,7 +4761,8 @@ def health_view(kinds_seen=None):
     if recent and recent["n"]:
         since = owner_clock(recent["since"], t0)
         warn("hub_fault", f"{recent['n']} times since {since}." if recent["n"] > 1 else f"Once at {since}.", None)
-    helpers = []
+    helpers, heals = [], releases_automatic()
+    updating = {m["agent"] for m in machines if heals and m["update"]["state"] == "updating"}
     for name in agents():
         if unplaced(name):          # no server yet, so no helper that could be silent (manager_server)
             continue
@@ -4737,7 +4770,8 @@ def health_view(kinds_seen=None):
         seen = row["last_seen"] if row else None
         offline = not seen or quiet_for(seen, t0) > CFG.get("offline_after", 90)
         helpers.append({"agent": name, "last_seen": seen, "offline": offline})
-        if offline:         # the app's title names the agent, and its button opens it
+        restarts = name in updating and seen and quiet_for(seen, t0) <= CFG.get("offline_after", 90) + UPDATE_QUIET
+        if offline and not restarts:        # the app's title names the agent, and its button opens it
             warn("helper_offline", f"Silent since {owner_clock(seen, t0) if seen else 'the hub started'}.", None,
                  agent=name)
     # A release that did not start on a server (lifecycle.start_problem) is one fact for its agents and its service: one
@@ -4745,11 +4779,18 @@ def health_view(kinds_seen=None):
     # helpers refuse the same release again at once, so Update cannot help: neither machine_failed nor machine_behind.
     # Decided by release from each machine's record (start_refused), never from the words of an update's detail.
     refused = refused_starts(machines)
+    # what each release of UPDATE_SETTLES replaced, and one whose run still has to ask the machines: a machine that runs
+    # anything else was behind before it, and is said at once
+    left = [row["pinned"] for row in q(
+        "SELECT pinned FROM releases WHERE reached IS NOT NULL AND pinned IS NOT NULL AND (finished IS NULL AND "
+        "state='updating' OR ? - finished BETWEEN 0 AND ?)", (t0, UPDATE_SETTLES))] if heals else []
     for m in machines:
         if m["stale"]:
             warn("machine_stale", "No status for ten minutes.", None, agent=m["agent"], server=m["machine"])
         elif m["release_refused"]:
             continue                                            # said once for its server below (machine_refused)
+        elif m["update"]["state"] == "behind" and any(same_code(m["revision"], rev) for rev in left):
+            continue                                            # it takes the release by itself (UPDATE_SETTLES)
         elif m["update"]["state"] in ("behind", "failed"):      # the app's button: Update <Agent>
             warn("machine_" + m["update"]["state"],
                  "It still runs the version it had." if m["update"]["state"] == "failed" else

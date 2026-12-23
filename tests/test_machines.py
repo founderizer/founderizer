@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from unittest.mock import patch
 import unittest
 import uuid
@@ -490,6 +491,130 @@ class Machines(test_ui_api.OwnerAPI):
         self.status(revision=old, state="failed", detail="git merge failed: not a fast-forward")
         self.status(revision=old)               # a failure stays until a new request: nothing asks again by itself
         self.assertEqual(self.row("vps")["update"]["state"], "failed")
+
+    # ---- the hub asks again by itself (retry_update)
+    FIRST, LONGEST, MOST = 300, 7200, 6     # hub.UPDATE_RETRY_*, as numbers: the test fails on a hub without them
+
+    def behind(self):
+        """The hub moved to a new helper, and nobody asked vps, which reported the old one: the old revision."""
+        old = self.rev
+        self.status(revision=old)
+        self.move_kit(self.push_file("fleet.py", "# the helper, two\n", "a change of the helper"))
+        return old
+
+    def asks(self, agent="vps"):
+        return len(hub.q("SELECT 1 FROM events WHERE agent=? AND kind='update'", (agent,)))
+
+    def later(self, seconds):
+        """The hub's clock, `seconds` on from here for the rest of this test."""
+        self.ahead = getattr(self, "ahead", 0) + seconds
+        patcher = patch.object(hub, "now", lambda ahead=self.ahead: time.time() + ahead)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def refusal(self, **change):
+        """The hub runs release 7..., and this is a start check that refused it."""
+        hub.q("INSERT INTO releases(seen, revision, version, state, finished) VALUES(?,?,?,?,?)",
+              (2.0, "7" * 40, "2026.11.677", "done", 20.0))
+        return dict(self.START_CHECK, revision="7" * 40, **change)
+
+    def test_a_machine_that_stays_behind_is_asked_by_the_hub_itself(self):
+        """Only a first report was asked: a machine that nobody asked stood behind until the owner pressed Update."""
+        old = self.behind()
+        self.assertFalse(self.status(revision=old)[1]["update_requested"])      # seen behind: its wait starts
+        self.later(self.FIRST - 30)
+        self.assertFalse(self.status(revision=old)[1]["update_requested"])
+        self.later(60)
+        answer = self.status(revision=old)[1]
+        self.assertEqual((answer["update_requested"], answer["desired_revision"], self.asks()), (True, self.rev, 1))
+        self.status(revision=old)                                               # it stands: not asked twice
+        self.assertEqual(self.asks(), 1)
+        self.assertFalse(self.status(revision=self.rev)[1]["update_requested"])
+        self.assertEqual(self.row("vps")["update"]["state"], "current")
+
+    def test_a_failed_update_is_asked_again_with_growing_waits_up_to_the_most_tries(self):
+        """A failed row stayed failed until a person pressed Update. The wait doubles up to the longest, counted from
+        the failure, the tries end at UPDATE_RETRY_MOST for one release, and the next release starts them again. The
+        owner's own Update still asks at once after the last try."""
+        old = self.behind()
+        self.update()
+        failed = lambda: self.status(revision=old, state="failed", detail="The checkout could not fetch: timeout")[1]
+        waits = [300, 600, 1200, 2400, 4800, 7200]
+        self.assertFalse(failed()["update_requested"])
+        for n, wait in enumerate(waits):
+            self.later(wait - 30)
+            self.assertFalse(failed()["update_requested"], n)
+            self.later(60)
+            self.assertTrue(failed()["update_requested"], n)
+            self.assertEqual(self.asks(), n + 2)
+            self.assertFalse(failed()["update_requested"], n)       # this try failed too
+        self.later(10 * self.LONGEST)
+        self.assertFalse(failed()["update_requested"])
+        self.assertEqual((self.asks(), self.row("vps")["update"]["state"]), (len(waits) + 1, "failed"))
+        self.assertEqual(self.update()[1]["state"], "requested")
+        self.assertFalse(failed()["update_requested"])
+        hub.q("INSERT INTO releases(seen, revision, version, state, finished) VALUES(?,?,?,?,?)",
+              (hub.now(), "8" * 40, "2026.11.678", "done", hub.now()))
+        self.assertFalse(failed()["update_requested"])
+        self.later(self.FIRST + 30)
+        self.assertTrue(failed()["update_requested"])
+
+    def test_nothing_is_asked_again_with_automatic_releases_off(self):
+        hub.set_releases_automatic(False)
+        old = self.behind()
+        self.status(revision=old)
+        self.later(10 * self.LONGEST)
+        self.assertFalse(self.status(revision=old)[1]["update_requested"])
+        self.assertEqual(self.asks(), 0)
+
+    def test_a_machine_of_a_commit_that_the_hub_does_not_have_is_not_asked_again(self):
+        self.behind()
+        self.status(revision="a" * 40)
+        self.later(10 * self.LONGEST)
+        self.assertFalse(self.status(revision="a" * 40)[1]["update_requested"])
+        self.assertEqual(self.asks(), 0)
+
+    def test_a_machine_that_refused_the_release_is_never_asked_again(self):
+        """release_refused: the release that the hub runs did not start there, so each try would end the same."""
+        old, record = self.behind(), self.refusal()
+        self.update()
+        body = dict(self.report_body("vps", old, state="failed", detail="Release 2026.11.677 did not start."),
+                    start_check=record)
+        for _ in range(self.MOST + 1):
+            self.assertFalse(self.request("/helper/status/vps", body)[1]["update_requested"])
+            self.assertTrue(self.row("vps")["release_refused"])
+            self.later(2 * self.LONGEST)
+        self.assertEqual(self.asks(), 1)                            # the owner's own press
+        # the same failure with a record of an older release is one that can pass
+        self.request("/helper/status/vps", dict(body, start_check=dict(record, revision="5" * 40)))
+        self.assertEqual(self.asks(), 2)
+
+    def test_a_machine_of_a_server_that_refused_the_release_is_never_asked_again(self):
+        """machine_refused is one fact for a server: the refusal of its service, or of another agent there."""
+        old, record = self.behind(), self.refusal()
+        server = hub.TEAM["agents"]["vps"]["machine"]
+        self.status(revision=old)
+
+        def tries():
+            before = self.asks()
+            self.later(2 * self.LONGEST)
+            refuse()
+            self.status(revision=old)
+            return self.asks() - before
+
+        def refuse():
+            hub.q("INSERT INTO server_status(server,data,reported) VALUES(?,?,?) ON CONFLICT(server) DO UPDATE SET "
+                  "reported=excluded.reported", (server, json.dumps({"revision": old, "start_check": record}), hub.now()))
+        self.assertEqual([tries(), tries()], [0, 0])
+        hub.q("DELETE FROM server_status")
+        hub.TEAM["agents"]["vps2"] = {"role": "worker", "runtime": "codex", "machine": server, "can": []}
+
+        def refuse():
+            hub.q("INSERT INTO machine_status(agent,data,reported) VALUES('vps2',?,?) ON CONFLICT(agent) DO UPDATE SET "
+                  "reported=excluded.reported", (json.dumps({"revision": old, "start_check": record}), hub.now()))
+        self.assertEqual([tries(), tries()], [0, 0])
+        hub.TEAM["agents"]["vps2"]["machine"] = "elsewhere"         # another server's refusal holds nothing here
+        self.assertEqual(tries(), 1)
 
     def test_a_release_that_only_changes_the_vault_leaves_the_machine_current_and_the_broker_behind(self):
         """The one piece of the fleet a release does not reach. The broker runs a root-owned copy of vault.py

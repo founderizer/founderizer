@@ -1715,6 +1715,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 chat_open = "owner-chat" in (query.get("alive") or "").split(",") and not (pending and runtime_pending(agent))
                 untaken = {}        # task id: the time up to which its window took neither line (line_untaken)
                 due = deadline      # the first moment at which only the clock can let one of these rows out
+                licence_held = licence_held_signals(rows)      # their person has no licence now (below)
                 for r in rows:
                     t = tasks_of.get(r["task"]) if r["task"] else None
                     extra = json.loads(r["extra"] or "{}")
@@ -1735,6 +1736,9 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                         continue
                     if r["kind"] == "conversation" and (limited or pending or updating):
                         continue        # no window now: the message waits in the hub until this agent can answer
+                    if r["id"] in licence_held:
+                        continue        # no licence for its person: an open window would begin a turn that reads
+                                        # only STOP; it waits in the hub until a licence lets them through
                     if r["kind"] == "conversation" and (r["read_at"] is not None if reads else
                                                         r["helper_ack"] is not None):
                         continue
@@ -1869,6 +1873,11 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 return self.json(404, {"error": "unknown agent"})
             with LOCK:
                 rows = delivery_still_due(rows)     # a row that closed after the round's snapshot (delivery_rows)
+                # and a pause that began after the round's filter (a licence of no users kept, the token gone) holds
+                # its people's conversation signals here too, under the LOCK of the handoff (licence_held_signals)
+                held_now = licence_held_signals(rows)
+                if held_now:
+                    rows = [r for r in rows if r["id"] not in held_now]
                 # plan P0: an update run that began after this round's filter read `updating` holds from here what it
                 # holds there. release_work marks the run under LOCK, after its look, before the run checks the
                 # turns, under LOCK too, so no start or line of this answer goes out that the run's check did not see.

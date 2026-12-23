@@ -4332,6 +4332,8 @@ def kit_commit(writes, message, author, allow, check, pushing):
                     release_found(_release["found"] or now())
         if check:
             check(rev)
+        if writes.get("team.json") is not None:     # a new or raised repository grant is in its project's record first
+            readiness_grants_ahead(writes["team.json"])
         try:
             commit = kit_tree_commit(["--git-dir", bare] if bare else ["-C", kit_dir()], rev, writes, message, author,
                                      allow is not None)

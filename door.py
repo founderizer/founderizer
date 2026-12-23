@@ -142,6 +142,13 @@ DEVICES_FILE = STATE + "/devices.json"      # the owner's phones whose signing k
 PEERS_FILE = STATE + "/peers.json"          # the last round's reading of the tailnet (kept_peers)
 MODES_FILE = STATE + "/modes.json"          # the owner's signed mode of each host: the newest statement of each
 MODES = ("auto", "full")                    # door-modes proposal, step 4: Auto, the default, and Full access
+# Why the door does not honour a kept Full access, or reset a host to Auto (Door.full_refusal, Door.mode_word): words
+# only, which the door says to the hub with its modes and in door:self modes. owner-key-unknown: no owner key of the
+# access file signed the kept statement (the keys changed under it); reset: settle_modes saw the host with a new host
+# key, or leave its view of the access file and come back (also the door-start reset before 5 December 2026), so the
+# door set it to Auto and takes no statement from before then.
+MODE_WHY = ("host-not-fix", "never-list", "holder-not-fix", "no-holder", "not-full", "host-key-changed",
+            "statement-form", "no-owner-keys", "owner-key-unknown", "statement-mismatch", "reset")
 MODES_READ = 2000                           # statements that the door reads of one answer of the hub: the hub serves
                                             # the newest of every server first, the held ones before the others,
                                             # then the older ones; a signed Auto past the cut would leave Full
@@ -1751,13 +1758,16 @@ class Door:
             return held
 
     def modes_said(self):
-        """{host: {mode, at}}: the mode that the door keeps for each host of its access file now, auto or full, and
-        the time of the owner's statement that set it (null for a host at Auto with no statement). The hub reads it
-        with the record and shows it to the owner beside the statement that it carries, so that a statement that
-        the door did not take (another key signed it, or its time is not newer than the door's own) shows as not
+        """{host: {mode, at[, kept, why]}}: the mode that the door keeps for each host of its access file now, auto or
+        full, and the time of the owner's statement that set it (null for a host at Auto with no statement). The hub
+        reads it with the record and shows it to the owner beside the statement that it carries, so that a statement
+        that the door did not take (another key signed it, or its time is not newer than the door's own) shows as not
         taken. Full access is said only while full_access says it for an agent that holds the host at Fix: a host
         at rule-only, on the never list or with no such agent is at Auto in this word, whatever statement the door
-        keeps for it. It is a reading: nothing of the door's reads it back."""
+        keeps for it. Then `kept` is "full" and `why` is the reason (full_refusal): one word of MODE_WHY, and never a
+        value. A host whose entry the door set back to Auto because the access file changed it (settle_modes: a new
+        host key, or a name that left the file and came back) has `why` "reset", and `at` stays null: the time of the
+        reset is in door:self modes. It is a reading: nothing of the door's reads it back."""
         access = self.access()
         hosts = access.get("hosts") or {}
         modes = read_json(MODES_FILE, {})
@@ -1766,15 +1776,58 @@ class Door:
             entry = modes.get(name) if isinstance(modes, dict) else None
             if not isinstance(entry, dict) or entry.get("mode") not in MODES:
                 continue
-            at = mode_time(entry) if "statement" in entry else None
-            # Full access is said when full_access itself says it for an agent: the same check, so the two agree
-            holders = [a for a, me in (access.get("agents") or {}).items()
-                       if isinstance(me, dict) and (me.get("servers") or {}).get(name) == "fix"]
-            if entry["mode"] == "full" and not any(self.full_access(access, name, a) for a in holders):
-                out[name] = {"mode": "auto", "at": None}
-            else:
-                out[name] = {"mode": entry["mode"], "at": at}
+            word = self.mode_word(access, name, entry)
+            out[name] = {k: word[k] for k in ("mode", "at", "kept", "why") if k in word and ("why" in word or
+                                                                                    k in ("mode", "at"))}
         return out
+
+    def mode_word(self, access, name, entry):
+        """{mode, at, kept[, why]} of one host's kept entry (modes_said and door:self modes): the mode that the door
+        honours, the time of its statement, the mode that the entry keeps, and the reason when the two differ or the
+        door reset the entry (MODE_WHY)."""
+        at = mode_time(entry) if "statement" in entry else None
+        # Full access is said when full_access itself says it for an agent: the same check, so the two agree
+        holders = [a for a, me in (access.get("agents") or {}).items()
+                   if isinstance(me, dict) and (me.get("servers") or {}).get(name) == "fix"]
+        if entry["mode"] == "full":
+            why = [self.full_refusal(access, name, a, entry) for a in holders] or ["no-holder"]
+            if None not in why:
+                host = (access.get("hosts") or {}).get(name) or {}
+                first = why[0] if host.get("mode") != "fix" or len(set(why)) == 1 else \
+                    next(w for w in why if w != "holder-not-fix")
+                return {"mode": "auto", "at": None, "kept": "full", "why": first}
+            return {"mode": "full", "at": at, "kept": "full"}
+        if "statement" not in entry and "after" in entry:
+            return {"mode": "auto", "at": None, "kept": "auto", "why": "reset"}
+        return {"mode": "auto", "at": at, "kept": "auto"}
+
+    def modes_kept(self):
+        """door:self modes: one line for each host of the access file, values-free: its name, the mode that the door
+        honours, the mode that it keeps, whether the entry holds a statement and its time, the time of the entry's
+        reset or first sight, whether its host key is the one of the access file, and the reason (MODE_WHY). No
+        statement, signature or key is printed: only words, times and yes or no."""
+        access = self.access()
+        hosts = access.get("hosts") or {}
+        modes = read_json(MODES_FILE, {})
+        modes = modes if isinstance(modes, dict) else {}
+        lines = [f"owner keys in the access file: {len(access.get('owner_keys') or [])}",
+                 "host mode kept statement statement_at entry_at after host_key why"]
+        for name in sorted(hosts)[:500]:
+            entry = modes.get(name)
+            if not isinstance(entry, dict) or entry.get("mode") not in MODES:
+                lines.append(f"{name} auto none no - - - - no-entry")
+                continue
+            word = self.mode_word(access, name, entry)
+
+            def t(v):
+                return "-" if v is None else datetime.datetime.fromtimestamp(v, datetime.timezone.utc) \
+                    .strftime("%Y-%m-%dT%H:%M:%SZ")
+            statement = "statement" in entry
+            key = "same" if entry.get("host_key") == (hosts.get(name) or {}).get("host_key") else "other"
+            lines.append(f"{name} {word['mode']} {entry['mode']} {'yes' if statement else 'no'} "
+                         f"{t(mode_time(entry)) if statement else '-'} {'-' if statement else t(mode_time(entry))} "
+                         f"{t(mode_time(entry, 'after'))} {key} {word.get('why', '-')}")
+        return "\n".join(lines) + "\n"
 
     def caller(self, address):
         """The agent at this address, or None: Tailscale proves the address, and the access file names it."""
@@ -2015,15 +2068,35 @@ class Door:
         the file's owner keys can change: a host at rule-only, or on the never list, ignores any statement. So does a
         host whose host key is not the one that the statement was accepted for (settle_modes): a new server that got
         the name of an old one is at Auto until the owner signs a new statement."""
+        return self.full_refusal(access, host, agent) is None
+
+    def full_refusal(self, access, host, agent, entry=None):
+        """None when full_access honours the host's kept Full access for this agent, or else the reason, one word of
+        MODE_WHY: the same checks in the same order, so that the door's word (modes_said) and door:self modes say why
+        a kept Full access is not in effect. On 20 December 2026 five servers lost theirs after the owner key's repair
+        of the day before, and the door's word said only Auto with no time, the same as a server that never had it."""
         h = (access.get("hosts") or {}).get(host)
         me = (access.get("agents") or {}).get(agent) or {}
-        if not h or h.get("mode") != "fix" or host in ((access.get("never") or {}).get("hosts") or []) or \
-                me.get("business") != h.get("business") or (me.get("servers") or {}).get(host) != "fix":
-            return False
-        entry = read_json(MODES_FILE, {}).get(host)
-        if not isinstance(entry, dict) or entry.get("mode") != "full" or entry.get("host_key") != h.get("host_key"):
-            return False
-        return mode_statement(access, entry.get("statement"), entry.get("signature")) == (host, "full", entry.get("at"))
+        if not h or h.get("mode") != "fix":
+            return "host-not-fix"
+        if host in ((access.get("never") or {}).get("hosts") or []):
+            return "never-list"
+        if me.get("business") != h.get("business") or (me.get("servers") or {}).get(host) != "fix":
+            return "holder-not-fix"
+        entry = read_json(MODES_FILE, {}).get(host) if entry is None else entry
+        if not isinstance(entry, dict) or entry.get("mode") != "full":
+            return "not-full"
+        if entry.get("host_key") != h.get("host_key"):
+            return "host-key-changed"
+        statement, signature = entry.get("statement"), entry.get("signature")
+        found = mode_form(access, statement)
+        if found is None:
+            return "statement-form"
+        if not access.get("owner_keys"):
+            return "no-owner-keys"
+        if not owner_signed(access["owner_keys"], statement, signature):
+            return "owner-key-unknown"
+        return None if found == (host, "full", entry.get("at")) else "statement-mismatch"
 
     def keep_minted(self, answer, about=None):
         """A key that the door minted: its id goes in the minted list, with the form that minted it and the name and
@@ -2272,6 +2345,8 @@ class Door:
                 out = out.rstrip("\n") + f"\n{'journal':<17} {'read':<6} {door_targets.OPS_READ.READS['journal']['help']}\n"
             return out
         plan = d.plan
+        if plan.get("self_read") == "modes":     # door:self modes: the door's own kept modes, values-free
+            return self.modes_kept()
         if "self_read" in plan:         # door:self: a fixed read of the door's own server, as the door's own user
             status, out = run_program(door_targets.OPS_READ.READS[plan["self_read"]]["argv"], None, {}, timeout=120,
                                       limit=HOST_OUT_MAX)

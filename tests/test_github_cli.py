@@ -23,9 +23,10 @@ from unittest.mock import patch
 
 import fleet
 from leftovers import scratch_home
+from release_server import vendor_programs
 
 PROGRAM = b"#!/bin/sh\necho 'gh version test'\n"
-PINNED = dict(fleet.GH_BUILDS)          # the real pins, before a test puts its own archive's in their place
+PINNED = dict(vendor_programs.GH_BUILDS)     # the real pins, before a test puts its own archive's in their place
 
 
 def setUpModule():
@@ -82,7 +83,7 @@ class GitHubCLI(unittest.TestCase):
         self.bin = os.path.join(self.home, ".local", "bin")
         self.target = os.path.join(self.bin, "gh")
         self.system("Linux", "x86_64")
-        self.name = f"gh_{fleet.GH_VERSION}_linux_amd64"
+        self.name = f"gh_{vendor_programs.GH_VERSION}_linux_amd64"
         self.archive = tar_gz([(f"{self.name}/LICENSE", b"MIT"), (f"{self.name}/bin/gh", PROGRAM)])
         self.pin(self.archive)
         for one in (patch.dict(os.environ, {"HOME": self.home, "PATH": f"{self.bin}:{self.empty}"}),
@@ -97,7 +98,10 @@ class GitHubCLI(unittest.TestCase):
         self.addCleanup(uname.stop)
 
     def pin(self, archive, program=PROGRAM, kind="tar.gz", platform="linux_amd64"):
-        builds = patch.dict(fleet.GH_BUILDS, {platform: (kind, sha(archive), sha(program))})
+        # the read-only copy that ensure_gh reads (vendor_programs._GH_BUILDS), in its place for this test: a change
+        # of the plain GH_BUILDS would not reach it
+        builds = patch.object(vendor_programs, "_GH_BUILDS", vendor_programs._frozen(
+            dict(vendor_programs._GH_BUILDS, **{platform: (kind, sha(archive), sha(program))})))
         builds.start()
         self.addCleanup(builds.stop)
 
@@ -123,7 +127,7 @@ class GitHubCLI(unittest.TestCase):
             os.umask(mask)
         self.assertTrue(self.installed())
         self.assertEqual(os.stat(self.target).st_mode & 0o777, 0o755)
-        self.assertEqual(self.fetched, [(f"https://github.com/cli/cli/releases/download/v{fleet.GH_VERSION}/"
+        self.assertEqual(self.fetched, [(f"https://github.com/cli/cli/releases/download/v{vendor_programs.GH_VERSION}/"
                                          f"{self.name}.tar.gz", fleet.OUTSIDE_AGENT, 60)])
         self.assertEqual(sorted(os.listdir(self.bin)), ["gh"])  # nothing of the download, nothing else of the archive
         self.assertEqual(fleet.ensure_gh(self.fetch(self.archive)), "there")
@@ -136,13 +140,13 @@ class GitHubCLI(unittest.TestCase):
         other = os.path.join(self.root, "homebrew")
         for system in (("Darwin", "arm64"), ("Linux", "x86_64")):
             self.system(*system)
-            platform = fleet.gh_platform()
-            name = f"gh_{fleet.GH_VERSION}_{platform}"
-            kind = fleet.GH_BUILDS[platform][0]
+            platform = vendor_programs.gh_platform()
+            name = f"gh_{vendor_programs.GH_VERSION}_{platform}"
+            kind = vendor_programs.GH_BUILDS[platform][0]
             archive = (zipped if kind == "zip" else tar_gz)([(f"{name}/bin/gh", PROGRAM)])
             self.pin(archive, kind=kind, platform=platform)
             with patch.dict(os.environ, {"PATH": f"{self.bin}:{other}"}):
-                for version in ("9.0.0", fleet.GH_VERSION, "2.4.0"):
+                for version in ("9.0.0", vendor_programs.GH_VERSION, "2.4.0"):
                     with self.subTest(system=system, version=version):
                         shutil.rmtree(self.bin, ignore_errors=True)
                         a_gh(other, version)
@@ -195,25 +199,25 @@ class GitHubCLI(unittest.TestCase):
         archive = tar_gz([(f"{self.name}/bin/gh", big)])
         self.pin(archive, program=big)
         self.assertLess(len(archive) + 10, len(big))
-        with patch.object(fleet, "GH_MOST", len(archive) + 10):        # the archive fits, its program does not
+        with patch.object(vendor_programs, "GH_MOST", len(archive) + 10):        # the archive fits, its program does not
             with self.assertRaisesRegex(fleet.Refused, "is not a program of at most"):
                 fleet.ensure_gh(self.fetch(archive))
-        with patch.object(fleet, "GH_MOST", len(archive) - 1):         # and here the download itself does not
+        with patch.object(vendor_programs, "GH_MOST", len(archive) - 1):         # and here the download itself does not
             with self.assertRaisesRegex(fleet.Refused, "larger than"):
                 fleet.ensure_gh(self.fetch(archive))
         self.assertEqual((os.path.lexists(self.target), self.leftovers()), (False, []))
-        with patch.object(fleet, "GH_MOST", len(big)):                 # at the limit, both fit
+        with patch.object(vendor_programs, "GH_MOST", len(big)):                 # at the limit, both fit
             self.assertEqual(fleet.ensure_gh(self.fetch(archive)), "installed")
 
     def test_a_disk_that_is_nearly_full_gets_no_try(self):
-        with patch.object(fleet.shutil, "disk_usage", lambda path: types.SimpleNamespace(free=fleet.GH_ROOM - 1)):
+        with patch.object(fleet.shutil, "disk_usage", lambda path: types.SimpleNamespace(free=vendor_programs.GH_ROOM - 1)):
             with self.assertRaisesRegex(fleet.Refused, "MB free"):
                 fleet.ensure_gh(self.fetch(self.archive))
         self.assertEqual((self.fetched, os.path.lexists(self.target)), ([], False))
 
     def test_a_mac_takes_its_own_zip(self):
         self.system("Darwin", "arm64")
-        name = f"gh_{fleet.GH_VERSION}_macOS_arm64"
+        name = f"gh_{vendor_programs.GH_VERSION}_macOS_arm64"
         archive = zipped([(f"{name}/LICENSE", b"MIT"), (f"{name}/bin/gh", PROGRAM)])
         self.pin(archive, kind="zip", platform="macOS_arm64")
         self.assertEqual(fleet.ensure_gh(self.fetch(archive)), "installed")
@@ -239,7 +243,7 @@ class GitHubCLI(unittest.TestCase):
                 (("Linux", "riscv64", None), None), (("FreeBSD", "amd64", None), None)):
             with self.subTest(sysname=sysname, machine=machine), \
                     patch.object(fleet.os, "uname", lambda: types.SimpleNamespace(sysname=sysname, machine=machine)):
-                self.assertEqual(fleet.gh_platform(run or (lambda *a, **kw: self.fail("no sysctl here"))), platform)
+                self.assertEqual(vendor_programs.gh_platform(run or (lambda *a, **kw: self.fail("no sysctl here"))), platform)
         self.assertEqual(sorted(PINNED), ["linux_amd64", "linux_arm64", "macOS_amd64", "macOS_arm64"])
         for platform, (kind, archive_sum, program_sum) in PINNED.items():
             self.assertEqual(kind, "zip" if platform.startswith("macOS") else "tar.gz")
@@ -284,7 +288,7 @@ class GitHubCLI(unittest.TestCase):
             self.assertEqual(fleet.gh_thread(tries=4, wait=20, sleep=waits.append, say=said.append), "installed")
         self.assertEqual(waits, [20, 20])
         self.assertIn("(try 1 of 4): OSError: no network", said[0])
-        self.assertEqual(said[-1], f"the GitHub CLI gh {fleet.GH_VERSION} is installed in ~/.local/bin for this "
+        self.assertEqual(said[-1], f"the GitHub CLI gh {vendor_programs.GH_VERSION} is installed in ~/.local/bin for this "
                                    f"agent's sessions")
         said.clear()
         waits.clear()
@@ -296,7 +300,7 @@ class GitHubCLI(unittest.TestCase):
         with patch.object(fleet, "ensure_gh", side_effect=fleet.Refused("not the pinned one")) as tried:
             self.assertIsNone(fleet.gh_thread(tries=3, wait=5, sleep=waits.append, say=said.append))
         self.assertEqual((tried.call_count, waits), (1, []))       # the same files would be refused again
-        self.assertEqual(said, [f"the GitHub CLI gh {fleet.GH_VERSION} is not installed: not the pinned one"])
+        self.assertEqual(said, [f"the GitHub CLI gh {vendor_programs.GH_VERSION} is not installed: not the pinned one"])
         with patch.object(fleet, "ensure_gh", return_value="there"), patch.object(fleet, "gh_quiet", return_value=False):
             said.clear()
             self.assertEqual(fleet.gh_thread(say=said.append), "there")

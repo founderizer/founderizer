@@ -231,6 +231,16 @@ class HubSide(OwnerAPI):
             hub.validate_team(t)
 
     # ---- owner routes
+    def grant_said(self, after, words):
+        """The manager's messages after the first `after` of them: ([the grant's own, by their first words], [the
+        others]), each of which is about a readiness record (G-19) and nothing else."""
+        texts = [r["text"] for r in hub.q("SELECT text FROM events WHERE agent='manager' AND kind='say' ORDER BY id")]
+        grants = [t for t in texts[after:] if t.startswith(words)]
+        others = [t for t in texts[after:] if not t.startswith(words)]
+        for text in others:
+            self.assertIn("readiness record", text)
+        return grants, others
+
     def test_the_owner_gives_changes_and_removes_the_access_to_a_repository(self):
         code, data = self.save("/ui/team/repos", repo=" Acme/Web ", access={"ops": "read", "dev": "write"})
         self.assertEqual(code, 200, data)
@@ -240,8 +250,10 @@ class HubSide(OwnerAPI):
                          ({"acme/web": "write"}, {"acme/web": "read"}))
         self.assertEqual(hub.agents()["dev"]["repos"], {"acme/web": "write"})          # applied at once
         self.assertNotIn("repos", team["agents"]["manager"])
-        said = hub.q1("SELECT text FROM events WHERE agent='manager' AND kind='say' ORDER BY id DESC")["text"]
-        self.assertIn("acme/web: dev write, ops read", said)
+        (said,), (record,) = self.grant_said(0, "[hub] The owner changed who may use")
+        self.assertEqual(said, "[hub] The owner changed who may use the GitHub repository acme/web: dev write, ops read. "
+                               "An agent gets it in its next task session.")
+        self.assertIn("The project acme/web (given to the fleet) has its readiness record.", record)
         code, view = self.request("/ui/team?db=test-generation")
         lines = {line["agent"]: line for line in view["lines"]}
         self.assertEqual((lines["dev"]["repos"], lines["ops"]["repos"], lines["manager"]["repos"]),
@@ -290,9 +302,11 @@ class HubSide(OwnerAPI):
         team = self.origin_team()
         self.assertEqual((team["agents"]["dev"]["repos"], team["agents"]["ops"]["repos"]),
                          ({"acme/lib": "read", "acme/web": "read"}, {"acme/web": "write"}))
-        texts = [r["text"] for r in hub.q("SELECT text FROM events WHERE agent='manager' AND kind='say' ORDER BY id")]
-        self.assertEqual(texts[count:], ["[hub] The owner gave dev read access to 2 GitHub repositories (acme/web, "
-                                         "acme/lib). An agent gets the change in its next task session."])
+        said, records = self.grant_said(count, "[hub] The owner gave")
+        self.assertEqual(said, ["[hub] The owner gave dev read access to 2 GitHub repositories (acme/web, "
+                                "acme/lib). An agent gets the change in its next task session."])
+        self.assertEqual(len(records), 1, records)              # acme/web has its record since the first save
+        self.assertIn("The project acme/lib (given to the fleet) has its readiness record.", records[0])
         self.assertEqual(self.save("/ui/team/repos", repo=["acme/web", "acme/lib"], agent="dev", level="read")[1]
                          ["changed"], False)
         code, data = self.save("/ui/team/repos", repo=["acme/web", "acme/lib"], agent="dev", level=None)
@@ -394,10 +408,13 @@ class HubSide(OwnerAPI):
         team = self.origin_team()
         self.assertEqual(team["agents"]["dev"]["repos"], {n.lower(): "read" for n in names})
         self.assertNotIn("repos", team["agents"]["ops"])         # not named for acme/old: it loses that one
-        texts = [r["text"] for r in hub.q("SELECT text FROM events WHERE agent='manager' AND kind='say' ORDER BY id")]
-        self.assertEqual(len(texts), said + 1)
-        self.assertIn("[hub] The owner changed who may use 151 GitHub repositories (acme/r000, acme/r001", texts[-1])
-        self.assertIn("): dev read. An agent gets them in its next task session.", texts[-1])
+        texts, records = self.grant_said(said, "[hub] The owner changed who may use")
+        self.assertEqual(len(texts), 1)
+        self.assertIn("[hub] The owner changed who may use 151 GitHub repositories (acme/r000, acme/r001", texts[0])
+        self.assertIn("): dev read. An agent gets them in its next task session.", texts[0])
+        self.assertEqual(len(records), 1, records)              # one summary, whatever the number of repositories
+        self.assertIn("made 150 new readiness records: acme/r000, acme/r001, acme/r002, acme/r003, acme/r004 and 145 "
+                      "more. 150 of these 150 projects are onboarded, blocked", records[0])
         code, data = self.save("/ui/team/repos", repo=names, access={"dev": "read"})
         self.assertEqual((code, data["changed"]), (200, False))
         for repo, words in ((["acme/a", "Acme/A"], "different ones"), ([], "a list of up to 500"),

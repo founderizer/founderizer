@@ -433,6 +433,7 @@ def person_remove(pid, t0):
         DB.execute("DELETE FROM person_agents WHERE person=?", (pid,))
         DB.execute("DELETE FROM person_scopes WHERE person=?", (pid,))         # person access plan, section 2
         DB.execute("DELETE FROM action_runs WHERE person=?", (pid,))   # D143: the run hashes of their own words
+        licence_paused_forget_rows(pid)         # the mark that they were told of a pause for want of a licence
         DB.execute("DELETE FROM people WHERE id=?", (pid,))
     for page in pages:          # an open artifact reads its rows again
         page_notify(page)
@@ -1641,7 +1642,9 @@ def conversation_post_rows(conv, text, t0, task=None):
         DB.execute("UPDATE conversation_messages SET event=? WHERE id=?",
                    (conversation_signal(conv["agent"], conv["id"], t0), cm))
         person = read_row("SELECT * FROM people WHERE id=?", (conv["person"],))
-        if conversation_works(person, conv["agent"]) and (
+        # no licence for the person (person_licence_paused): the line waits, as for an agent that cannot chat, and
+        # wakes nobody
+        if conversation_works(person, conv["agent"]) and not person_licence_paused(person) and (
                 conversation_task(conv["id"]) or conversation_refusal(conv["agent"], person) is None):
             conversation_task_rows(conv, person, cm, t0)
     DB.execute("UPDATE conversations SET last=? WHERE id=?", (t0, conv["id"]))
@@ -2209,8 +2212,9 @@ def act_press_check(act, option, person, t0, day):
     of a kind that no press answers here, an agent that the person does not reach (blocked, or not on their list), an
     option that the act does not have, an act that ended, or a wait that is gone; `answered`: the act has its answer
     (a press, here or on another device or chat app, or typed words); `cannot_chat`: the conversation is paused, the
-    agent cannot chat now, the role's tools are off, the pair has a list, or the task that waits carries a narrowed
-    person's list; `busy` and `limit`: the day's counts of a message (person_route's). Reads only."""
+    agent cannot chat now, the role's tools are off, the pair has a list, the task that waits carries a narrowed
+    person's list, or the hub has no licence for the person (person_licence_paused); `busy` and `limit`: the day's
+    counts of a message (person_route's). Reads only."""
     agent = act["agent"]
     conv = DB.execute("SELECT * FROM conversations WHERE id=?", (act["conversation"],)).fetchone()
     reach = person_reaches(person, agent) if agent else "not_given"
@@ -2224,7 +2228,7 @@ def act_press_check(act, option, person, t0, day):
         return "answered" if act["state"] == "answered" else "unknown"
     if conv["state"] != "open" or conversation_refusal(agent, person) is not None or \
             not conversation_works(person, agent) or person_scope(person["id"], agent) is not None or \
-            narrowed_task(act["task"]) is not None:
+            narrowed_task(act["task"]) is not None or person_licence_paused(person):
         return "cannot_chat"
     if not DB.execute(f"SELECT 1 FROM conversation_messages m JOIN tasks t ON t.id=m.waits WHERE m.id=? AND "
                       f"m.conversation=? AND m.waits=? AND {OPEN_TASK.replace('state', 't.state')}",
@@ -3205,7 +3209,8 @@ def own_work_refusal(person, agent, link=None):
     sentence that the agent reads). Reads only (read_row, the Teams part's reads): safe inside a transaction. In order:
     W1 is on (own_work_on, contacts.v2); the person has an active app link (a person whom a channel made has none),
     and its app draws own_work (`update`: at the offer any active link of theirs, at the press the link that pressed);
-    the person reaches the agent and the agent can chat with them with its tools, with no list for the pair; the
+    the person reaches the agent and the agent can chat with them with its tools, with no list for the pair and a
+    licence for the person (person_licence_paused); the
     agent is a worker or a lead with a wake route; and B5's locked form is ready for the agent (locked_form_refusal,
     b5-w1-seam.md point 2). The limits of 2.1 are the caller's: a Start counts them again inside its block."""
     no = ("cannot_chat", own_work_no())
@@ -3218,7 +3223,8 @@ def own_work_refusal(person, agent, link=None):
     if app != "ok":
         return no
     if person_reaches(person, agent) is not None or conversation_refusal(agent, person) is not None or \
-            not conversation_works(person, agent) or person_scope(person["id"], agent) is not None:
+            not conversation_works(person, agent) or person_scope(person["id"], agent) is not None or \
+            person_licence_paused(person):
         return no
     route, _why = wakeups.wake_route(wake_org(), agent)
     if route is None or route.get("kind") != "task":

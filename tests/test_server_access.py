@@ -3477,7 +3477,8 @@ class DoorCalls(Access):
                          {"at": t, "modes": {"web-1": {"mode": "full", "at": t - 100},
                                              "db-1": {"mode": "auto", "at": None}}})
         server = self.app_server()
-        self.assertEqual((server["mode"], server["mode_at"], server["mode_door"]), ("auto", t - 5, "full"))
+        self.assertEqual((server["mode"], server["mode_signed"], server["mode_at"], server["mode_door"]),
+                         ("full", "auto", t - 5, "full"))    # the door has not taken the signed Auto: Full holds
         hub.door_modes_said({"modes": {"web-1": {"mode": "auto", "at": t - 5}}}, t + 60)
         self.assertEqual(self.app_server()["mode_door"], "auto")
         self.assertEqual(json.loads(hub.kv_get("door_modes_said"))["at"], t + 60)
@@ -3487,6 +3488,70 @@ class DoorCalls(Access):
         with patch.dict(hub.DOOR, error=t + 180):
             self.assertIsNone(self.app_server()["mode_door"])
         self.assertEqual(self.app_server()["mode_door"], "auto")
+
+    def test_the_servers_page_shows_no_full_access_that_the_door_does_not_honour_and_says_why(self):
+        """T-13475: on 20 December 2026 the hub showed Full access for five servers by the form of the owner's newest
+        statement, while the door honoured none of them and said only Auto with no time. The door now says why
+        (door.MODE_WHY), the hub keeps that word, and /ui/servers shows Auto with the reason in the hub's words; the
+        signed mode and its time stay, so that the Mac's next statement still passes it."""
+        self.grant(agent="vps", server="web-1", level="fix")
+        t = round(hub.now())
+        self.assertEqual(self.set_mode(self.mode_of("web-1", "full", t - 5))[0], 200)
+        server = self.app_server()
+        self.assertEqual((server["mode"], server["mode_signed"], server["mode_door"], server["mode_door_why"]),
+                         ("full", "full", None, None))           # no word of the door yet: the signed mode, as before
+        hub.door_modes_said({"modes": {"web-1": {"mode": "auto", "at": None, "kept": "full",
+                                                 "why": "owner-key-unknown"},
+                                       "db-1": {"mode": "auto", "at": None, "why": "no such word"}}}, t)
+        self.assertEqual(json.loads(hub.kv_get("door_modes_said"))["modes"],
+                         {"web-1": {"mode": "auto", "at": None, "why": "owner-key-unknown"},
+                          "db-1": {"mode": "auto", "at": None}})
+        server = self.app_server()
+        self.assertEqual((server["mode"], server["mode_signed"], server["mode_at"], server["mode_door"]),
+                         ("auto", "full", t - 5, "auto"))
+        self.assertIn("no owner key of the door's access file signed", server["mode_door_why"])
+        self.assertIn("The door says why: no owner key of the door's access file signed the kept statement",
+                      hub.door_untaken_line("full", "web-1", why="owner-key-unknown"))
+        self.assertIn("The door's own log says why.", hub.door_untaken_line("full", "web-1"))
+        hub.door_modes_said({"modes": {"web-1": {"mode": "full", "at": t - 5}}}, t + 60)
+        server = self.app_server()
+        self.assertEqual((server["mode"], server["mode_door"], server["mode_door_why"]), ("full", "full", None))
+
+    def test_the_servers_page_infers_no_mode_from_the_signature_alone(self):
+        """Owner review of #314 (21 December 2026): the page gives both the requested setting (mode_signed, mode_at) and
+        the door's own word (mode_door, mode_door_at), and never shows Auto in effect from the signature alone: a
+        signed Auto that the door has not taken shows Full, in both directions, with a stale word of the door's, with
+        no word, and after an earlier reset. A reason of the door's that is not a word of the hub's (a list, a number,
+        an object) is dropped and never stops the read of the modes."""
+        self.grant(agent="vps", server="web-1", level="fix")
+        t = round(hub.now())
+        self.assertEqual(self.set_mode(self.mode_of("web-1", "auto", t - 5))[0], 200)
+        fields = ("mode", "mode_signed", "mode_at", "mode_door", "mode_door_at", "mode_door_why")
+        row = lambda: tuple(self.app_server()[k] for k in fields)
+        # the reverse disagreement: Auto requested, the door still says Full under an older statement (a stale word)
+        hub.door_modes_said({"modes": {"web-1": {"mode": "full", "at": t - 100}}}, t)
+        self.assertEqual(row(), ("full", "auto", t - 5, "full", t - 100, None))
+        # no word of the door's while it does not answer: the requested setting, and no door word to go with it
+        with patch.dict(hub.DOOR, error=t + 30):
+            self.assertEqual(row(), ("auto", "auto", t - 5, None, None, None))
+        # an invalid optional reason does not stop the read: the mode is kept, the reason dropped
+        for bad in (["reset"], {"reset": 1}, 7, None, ""):
+            hub.door_modes_said({"modes": {"web-1": {"mode": "full", "at": t - 100, "why": bad},
+                                           "db-1": {"mode": "auto", "at": None, "why": "reset"}}}, t + 60)
+            kept = json.loads(hub.kv_get("door_modes_said"))["modes"]
+            self.assertEqual(kept["web-1"], {"mode": "full", "at": t - 100}, bad)
+            self.assertEqual(kept["db-1"], {"mode": "auto", "at": None, "why": "reset"}, bad)
+            self.assertEqual(row()[0], "full", bad)
+        self.assertIn("The door's own log says why.", hub.door_untaken_line("auto", "web-1", why=["reset"]))
+        # an earlier reset: Full signed, the door set the server back to Auto before and takes no older statement
+        self.assertEqual(self.set_mode(self.mode_of("web-1", "full", t - 2))[0], 200)
+        hub.door_modes_said({"modes": {"web-1": {"mode": "auto", "at": None, "why": "reset"}}}, t + 120)
+        server = row()
+        self.assertEqual(server[:5], ("auto", "full", t - 2, "auto", None))
+        self.assertIn("set the server back to Auto", server[5])
+        # the door takes the signed mode: both agree, with the statement's time
+        hub.door_modes_said({"modes": {"web-1": {"mode": "full", "at": t - 2}}}, t + 180)
+        self.assertEqual(row(), ("full", "full", t - 2, "full", t - 2, None))
 
     def test_a_door_card_carries_the_script_that_the_owner_s_mac_hashes(self):
         """Review point 5.6 of 11 November 2026: the owner signed a hash, and the card's script was the manager's
@@ -4536,10 +4601,11 @@ class BrowserBoundary(unittest.TestCase):
         """Real bind, connect, VNC handshake, profile permissions, filtered CDP and a two-step login.
         FLEET_R05_CONTAINER=1 python3 -m unittest test_server_access.BrowserBoundary"""
         import fleet
+        from release_server import vendor_programs
         from leftovers import ROOT, TEST_DIR
         tag = "fleet-r05-test-" + uuid.uuid4().hex[:12]
         package = fleet.BROWSER_MCP_PACKAGE
-        image = f"""FROM node:{fleet.NODE_VERSION}-bookworm-slim
+        image = f"""FROM node:{vendor_programs.NODE_VERSION}-bookworm-slim
 RUN apt-get update -q && apt-get install -y --no-install-recommends \
     python3 nftables chromium chromium-sandbox xvfb xauth x11vnc openbox fonts-liberation util-linux passwd systemd sudo && \
     rm -rf /var/lib/apt/lists/*

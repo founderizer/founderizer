@@ -29,6 +29,7 @@ import urllib.request
 import uuid
 
 import fleet
+from release_server import vendor_programs
 from leftovers import ROOT, scratch_home
 import hub
 import hubsetup
@@ -37,6 +38,13 @@ import mcp
 from test_google_api import StandIn, body, form
 from test_integrations import git, start_text
 from test_ui_api import OwnerAPI
+
+
+def frozen_pins(name, entries):
+    """Patch the frozen copy `name` of vendor_programs with `entries` added. The verifying functions read only the
+    frozen copies taken at import, so patching the public dict (as these tests did before the move) would not reach them."""
+    return patch.object(vendor_programs, name, vendor_programs._frozen({**getattr(vendor_programs, name), **entries}))
+
 
 CODEX = "codex --no-daemon --sandbox danger-full-access --ask-for-approval never {prompt}"
 TEAM = {"hub": {"machine": "hub", "port": 8765},
@@ -1878,13 +1886,13 @@ class ProgramRoutes(HubSide):
             hub.ins("INSERT INTO secrets(label,salt,hash,len) VALUES(?,?,?,?)",
                     ("canary", "canary-salt", hashlib.sha256(("canary-salt" + value).encode()).hexdigest(), len(value)))
         tail = "npm error " * 300               # a long reason, of which the check keeps one line of 500 characters
-        errors["dev"] = (f"node {fleet.NODE_VERSION} does not start:\nthis machine has no libatomic.so.1 (the system package "
+        errors["dev"] = (f"node {vendor_programs.NODE_VERSION} does not start:\nthis machine has no libatomic.so.1 (the system package "
                          f"libatomic1) {token} \x1b[1mbold\x1b[0m\u202e {tail}")
         hub.TEAM["agents"]["ops"]["tools"] = []
         code, data = self.post("/ui/mcp/check", name="odoo", server=ODOO)
         self.assertEqual((code, data["checked"], data["answers"], data["needs"]), (200, True, False, "machine"), data)
         self.assertEqual([(m["agent"], m["state"], m["path"]) for m in data["machines"]], [("dev", "failed", None)])
-        line = (f"node {fleet.NODE_VERSION} does not start: this machine has no libatomic.so.1 (the system package libatomic1) "
+        line = (f"node {vendor_programs.NODE_VERSION} does not start: this machine has no libatomic.so.1 (the system package libatomic1) "
                 f"{hub.MASK} [1mbold[0m {tail}")
         self.assertEqual(data["machines"][0]["says"], "dev (w1): mcp-server-odoo could not be installed: " +
                          line[:500].rstrip() + ".")
@@ -2290,7 +2298,7 @@ class Programs(unittest.TestCase):
         ready = {"program": [str(folder / "bin" / "python"), "-I", str(folder / "bin" / "mcp-server-odoo")],
                  "path": str(folder / "bin") + ":/usr/bin:/bin"}
         if package["registry"] == "npm":                # run by the pinned Node (package_ready)
-            ready["program"][0] = self.node_ready(self.tmp / "pin", fleet.NODE_VERSION)["program"][0]
+            ready["program"][0] = self.node_ready(self.tmp / "pin", vendor_programs.NODE_VERSION)["program"][0]
         (folder / "ready.json").write_text(json.dumps(ready))
         return ready
 
@@ -2399,13 +2407,13 @@ class Programs(unittest.TestCase):
         import datetime
         today = datetime.date(2026, 11, 15)
         tools = {"uv": str(self.home / "programs" / "tools" / "uv"),
-                 "node": str(self.home / "programs" / "tools" / f"node-{fleet.NODE_VERSION}-linux-x64")}
+                 "node": str(self.home / "programs" / "tools" / f"node-{vendor_programs.NODE_VERSION}-linux-x64")}
         for registry, entry in (("pypi", ODOO), ("npm", FILES)):
             asked, run = self.install_steps(registry)
             said = io.StringIO()
             with patch.object(fleet, "program_run", run), \
                     patch.object(fleet, "program_tool", lambda kind, *a, **k: tools[kind]), \
-                    patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
+                    patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"), \
                     contextlib.redirect_stdout(said):
                 ready = fleet.ensure_package(entry["package"], today=today)
                 self.assertEqual(fleet.ensure_package(entry["package"], today=today), ready)    # once
@@ -2445,7 +2453,7 @@ class Programs(unittest.TestCase):
         def fails(argv, env, what):
             raise fleet.Refused(f"{what} failed: no network")
         with patch.object(fleet, "program_run", fails), patch.object(fleet, "program_tool", lambda *a, **k: "/x"), \
-                patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
+                patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"), \
                 self.assertRaisesRegex(fleet.Refused, "no network"):
             fleet.ensure_package(broken, today=today)
         self.assertIsNone(fleet.package_ready(broken))
@@ -2535,8 +2543,8 @@ class Programs(unittest.TestCase):
         return raw, hashlib.sha256(raw).hexdigest()
 
     def test_a_pinned_tool_is_its_vendors_build_and_stays_in_its_folder(self):
-        target = fleet.UV_BUILDS["linux_amd64"][0]
-        uv = f"#!/bin/sh\necho 'uv {fleet.UV_VERSION}'\n".encode()        # a program that says its version
+        target = vendor_programs.UV_BUILDS["linux_amd64"][0]
+        uv = f"#!/bin/sh\necho 'uv {vendor_programs.UV_VERSION}'\n".encode()        # a program that says its version
         raw, digest = self.tool_archive({f"uv-{target}/uv": uv, f"uv-{target}/uvx": ("link", "uv")})
         fetched = []
 
@@ -2544,25 +2552,25 @@ class Programs(unittest.TestCase):
             fetched.append(request.full_url)
             return Answer(raw=raw)
 
-        with patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
-                patch.dict(fleet.UV_BUILDS, {"linux_amd64": (target, digest)}):
+        with patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"), \
+                frozen_pins("_UV_BUILDS", {"linux_amd64": (target, digest)}):
             folder = Path(fleet.program_tool("uv", fetch))
             self.assertEqual((folder / f"uv-{target}" / "uv").read_bytes(), uv)
             self.assertEqual(Path(fleet.program_tool("uv", fetch)), folder)         # in place: no second download
-        self.assertEqual(fetched, [f"{fleet.UV_RELEASES}/{fleet.UV_VERSION}/uv-{target}.tar.gz"])
+        self.assertEqual(fetched, [f"{vendor_programs.UV_RELEASES}/{vendor_programs.UV_VERSION}/uv-{target}.tar.gz"])
         shutil.rmtree(folder)
-        with patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
-                patch.dict(fleet.UV_BUILDS, {"linux_amd64": (target, "0" * 64)}), \
+        with patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"), \
+                frozen_pins("_UV_BUILDS", {"linux_amd64": (target, "0" * 64)}), \
                 self.assertRaisesRegex(fleet.Refused, "does not match its pinned SHA-256"):
             fleet.program_tool("uv", fetch)
         for members in ({f"uv-{target}/../../escape": b"x"}, {"/etc/passwd": b"x"}):
             raw, digest = self.tool_archive(members)
-            with self.subTest(members=list(members)), patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
-                    patch.dict(fleet.UV_BUILDS, {"linux_amd64": (target, digest)}), \
+            with self.subTest(members=list(members)), patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"), \
+                    frozen_pins("_UV_BUILDS", {"linux_amd64": (target, digest)}), \
                     self.assertRaisesRegex(fleet.Refused, "which it may not"):
                 fleet.program_tool("uv", fetch)
         self.assertFalse((self.tmp / "escape").exists())
-        with patch.object(fleet, "gh_platform", lambda run=None: None), \
+        with patch.object(vendor_programs, "gh_platform", lambda run=None: None), \
                 self.assertRaisesRegex(fleet.Refused, "Founderizer installs no node"):
             fleet.program_tool("node")
 
@@ -2571,23 +2579,23 @@ class Programs(unittest.TestCase):
         of an npm program failed with the loader's words. The refusal names the library and its package, after the
         download and again for the Node that the download left in place, and that folder serves with no second
         download once root has installed the package."""
-        target = fleet.NODE_BUILDS["linux_amd64"][0]
-        top = f"node-v{fleet.NODE_VERSION}-{target}"
+        target = vendor_programs.NODE_BUILDS["linux_amd64"][0]
+        top = f"node-v{vendor_programs.NODE_VERSION}-{target}"
         raw, digest = self.tool_archive({f"{top}/bin/node": LOADER_STOPS})
         fetched = []
 
         def fetch(request, timeout=None):
             fetched.append(request.full_url)
             return Answer(raw=raw)
-        with patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
-                patch.dict(fleet.NODE_BUILDS, {"linux_amd64": (target, digest)}):
+        with patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"), \
+                frozen_pins("_NODE_BUILDS", {"linux_amd64": (target, digest)}):
             for _ in range(2):          # the download, then the folder that it left
-                with self.assertRaisesRegex(fleet.Refused, rf"^node {re.escape(fleet.NODE_VERSION)} does not start: "
+                with self.assertRaisesRegex(fleet.Refused, rf"^node {re.escape(vendor_programs.NODE_VERSION)} does not start: "
                                                            r"this machine has no libatomic\.so\.1 \(the system package "
                                                            r"libatomic1\)$"):
                     fleet.program_tool("node", fetch)
-            folder = self.home / "programs" / "tools" / f"node-{fleet.NODE_VERSION}-{target}"
-            (folder / top / "bin" / "node").write_text(f"#!/bin/sh\necho v{fleet.NODE_VERSION}\n")    # root's apt-get
+            folder = self.home / "programs" / "tools" / f"node-{vendor_programs.NODE_VERSION}-{target}"
+            (folder / top / "bin" / "node").write_text(f"#!/bin/sh\necho v{vendor_programs.NODE_VERSION}\n")    # root's apt-get
             self.assertEqual(fleet.program_tool("node", fetch), str(folder))
         self.assertEqual(len(fetched), 1)
 
@@ -2670,13 +2678,13 @@ class Programs(unittest.TestCase):
     def test_an_install_checks_its_lock_and_keeps_the_newest_earlier_version(self):
         import datetime
         tools = {"uv": str(self.home / "programs" / "tools" / "uv"),
-                 "node": str(self.home / "programs" / "tools" / f"node-{fleet.NODE_VERSION}-linux-x64")}
+                 "node": str(self.home / "programs" / "tools" / f"node-{vendor_programs.NODE_VERSION}-linux-x64")}
         asked, run = self.install_steps("npm")
         checked, dropped = [], []
         real_check, real_drop = fleet.npm_lock_check, fleet.drop_old_packages
         with patch.object(fleet, "program_run", run), \
                 patch.object(fleet, "program_tool", lambda kind, *a, **k: tools[kind]), \
-                patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
+                patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"), \
                 patch.object(fleet, "npm_lock_check", lambda *a: (checked.append(a), real_check(*a))[1]), \
                 patch.object(fleet, "drop_old_packages", lambda *a: (dropped.append(a), real_drop(*a))[1]):
             fleet.ensure_package(FILES["package"], today=datetime.date(2026, 11, 15))
@@ -2699,8 +2707,8 @@ class Programs(unittest.TestCase):
         tools/node-<pin>-<target> that is a link starts no npm and leaves no ready.json."""
         import datetime
         real = self.tmp / "real-node"
-        (real / f"node-v{fleet.NODE_VERSION}-linux-x64" / "bin").mkdir(parents=True)
-        link = self.home / "programs" / "tools" / f"node-{fleet.NODE_VERSION}-linux-x64"
+        (real / f"node-v{vendor_programs.NODE_VERSION}-linux-x64" / "bin").mkdir(parents=True)
+        link = self.home / "programs" / "tools" / f"node-{vendor_programs.NODE_VERSION}-linux-x64"
         link.parent.mkdir(parents=True, exist_ok=True)
         link.symlink_to(real)
 
@@ -2708,7 +2716,7 @@ class Programs(unittest.TestCase):
             raise AssertionError("npm ran from a Node that is not the pinned one")
         with patch.object(fleet, "program_run", npm), \
                 patch.object(fleet, "program_tool", lambda kind, *a, **k: str(link)), \
-                patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
+                patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"), \
                 contextlib.redirect_stdout(io.StringIO()), \
                 self.assertRaisesRegex(fleet.Refused, "is not the pinned Node"):
             fleet.ensure_package(FILES["package"], today=datetime.date(2026, 11, 15))
@@ -2717,7 +2725,7 @@ class Programs(unittest.TestCase):
     def node_ready(self, folder, version, target=None):
         """A ready.json in folder as an npm install leaves it, its program run by the Node of `version`, of this
         machine's own target (gh_platform) unless target says another."""
-        target = target or fleet.NODE_BUILDS.get(fleet.gh_platform(), ("linux-x64",))[0]
+        target = target or vendor_programs.NODE_BUILDS.get(vendor_programs.gh_platform(), ("linux-x64",))[0]
         node = self.home / "programs" / "tools" / f"node-{version}-{target}" / f"node-v{version}-{target}" / "bin" / "node"
         ready = {"program": [str(node), str(Path(folder) / "node_modules" / "@acme" / "files-mcp" / "bin" / "cli.js")],
                  "path": str(node.parent) + ":/usr/bin:/bin"}
@@ -2731,16 +2739,16 @@ class Programs(unittest.TestCase):
         version of another system or processor. A PyPI install has no Node and stays as it was."""
         package = lifecycle.mcp_package("x", FILES["package"])
         folder = fleet.package_folder(package)
-        with patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"):
+        with patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"):
             for version in ("26.13.0", "26.15.10", "6.15.1"):
                 with self.subTest(version=version):
                     self.node_ready(folder, version)
                     self.assertIsNone(fleet.package_ready(package))
             for target in ("linux-arm64", "darwin-arm64", "darwin-x64"):
                 with self.subTest(target=target):
-                    self.node_ready(folder, fleet.NODE_VERSION, target)
+                    self.node_ready(folder, vendor_programs.NODE_VERSION, target)
                     self.assertIsNone(fleet.package_ready(package))
-            ready = self.node_ready(folder, fleet.NODE_VERSION, "linux-x64")
+            ready = self.node_ready(folder, vendor_programs.NODE_VERSION, "linux-x64")
             self.assertEqual(fleet.package_ready(package), ready)
         odoo = lifecycle.mcp_package("x", ODOO["package"])
         ready = self.ready(ODOO)
@@ -2751,7 +2759,7 @@ class Programs(unittest.TestCase):
         this machine's own target, and only when no link is on its way down from programs/: a node program that is a
         link, a tools/ folder or a Node folder that is a link, a programs/ that is a link, a Node folder of another
         processor or system, and the same names in another folder are all refused."""
-        v = fleet.NODE_VERSION
+        v = vendor_programs.NODE_VERSION
         programs = self.home / "programs"
         want = programs / "tools" / f"node-{v}-linux-x64" / f"node-v{v}-linux-x64" / "bin" / "node"
         elsewhere = self.tmp / "elsewhere"
@@ -2767,7 +2775,7 @@ class Programs(unittest.TestCase):
                 if path.is_symlink():
                     path.unlink()
                 shutil.rmtree(path, ignore_errors=True)
-        with patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"):
+        with patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"):
             fresh()
             self.assertTrue(fleet.pinned_node(str(want)))           # the path itself, before its unpack too
             real_node(programs)
@@ -2800,9 +2808,9 @@ class Programs(unittest.TestCase):
             self.assertFalse(fleet.pinned_node(str(elsewhere / f"node-v{v}-linux-x64" / "bin" / "node")))
             self.assertFalse(fleet.pinned_node(str(programs / "tools" / f"node-{v}-linux-x64" / ".." /
                                                    f"node-{v}-linux-x64" / f"node-v{v}-linux-x64" / "bin" / "node")))
-        with patch.object(fleet, "gh_platform", lambda run=None: "linux_arm64"):
+        with patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_arm64"):
             self.assertFalse(fleet.pinned_node(str(want)), "an x64 Node on an arm64 machine")
-        with patch.object(fleet, "gh_platform", lambda run=None: None):
+        with patch.object(vendor_programs, "gh_platform", lambda run=None: None):
             self.assertFalse(fleet.pinned_node(str(want)), "a machine for which Founderizer installs no Node")
 
     def test_an_older_helper_that_shares_the_os_user_cannot_reach_an_install_of_this_pin(self):
@@ -2832,14 +2840,14 @@ class Programs(unittest.TestCase):
             return str(self.home / "programs" / "npm" / p["name"].replace("/", "+") / f"{p['version']}@{p['as_of']}")
         package = lifecycle.mcp_package("x", FILES["package"])
         running = [dict(package, version="2.1.0"), dict(package, version="2.0.0")]
-        with patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"):
+        with patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"):
             for age, one in enumerate(running):
                 folder = Path(fleet.package_folder(one))
-                self.node_ready(folder, fleet.NODE_VERSION)
+                self.node_ready(folder, vendor_programs.NODE_VERSION)
                 (folder / "node_modules" / "@acme" / "files-mcp" / "bin").mkdir(parents=True)
                 (folder / "node_modules" / "@acme" / "files-mcp" / "bin" / "cli.js").write_text("// cli\n")
                 os.utime(folder, (time.time() - (age + 1) * 100,) * 2)
-            self.assertIn(os.sep + os.path.join(".pins", f"node{fleet.NODE_VERSION}") + os.sep,
+            self.assertIn(os.sep + os.path.join(".pins", f"node{vendor_programs.NODE_VERSION}") + os.sep,
                           fleet.package_folder(package))
             before = {fleet.package_folder(one): (Path(fleet.package_folder(one)) / "ready.json").read_text()
                       for one in running}
@@ -2861,13 +2869,13 @@ class Programs(unittest.TestCase):
         that a process still runs from stays where it is and is not moved; then a new install runs instead."""
         package = lifecycle.mcp_package("x", FILES["package"])
         top = self.home / "programs" / "npm" / "@acme+files-mcp"
-        old = top / f"2.1.0@2026-11-08~node{fleet.NODE_VERSION}"
+        old = top / f"2.1.0@2026-11-08~node{vendor_programs.NODE_VERSION}"
 
         def make_old():
             cli = old / "node_modules" / "@acme" / "files-mcp" / "bin" / "cli.js"
             cli.parent.mkdir(parents=True)
             cli.write_text("// cli\n")
-            node = self.node_ready(self.tmp / "pin", fleet.NODE_VERSION)["program"][0]
+            node = self.node_ready(self.tmp / "pin", vendor_programs.NODE_VERSION)["program"][0]
             (old / "ready.json").write_text(json.dumps({"program": [node, os.path.realpath(cli)],
                                                         "path": str(Path(node).parent) + ":/usr/bin:/bin"}))
             return node
@@ -2875,7 +2883,7 @@ class Programs(unittest.TestCase):
         def offline(*a, **k):
             raise fleet.Refused("the download of node failed: the registry cannot be reached")
         import datetime
-        with patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
+        with patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"), \
                 patch.object(fleet, "program_tool", offline), patch.object(fleet, "program_run", offline), \
                 contextlib.redirect_stdout(io.StringIO()):
             node = make_old()
@@ -2887,7 +2895,7 @@ class Programs(unittest.TestCase):
             with patch.object(fleet, "process_paths", lambda proc=None: []):
                 ready = fleet.ensure_package(FILES["package"], today=datetime.date(2026, 11, 15))
         new = Path(fleet.package_folder(package))
-        self.assertEqual(new, top / ".pins" / f"node{fleet.NODE_VERSION}" / "2.1.0@2026-11-08")
+        self.assertEqual(new, top / ".pins" / f"node{vendor_programs.NODE_VERSION}" / "2.1.0@2026-11-08")
         self.assertFalse(os.path.lexists(old))
         self.assertEqual(ready["program"], [node, os.path.join(os.path.realpath(new), "node_modules", "@acme",
                                                                "files-mcp", "bin", "cli.js")])
@@ -2896,7 +2904,7 @@ class Programs(unittest.TestCase):
 
     def old_pins(self):
         """A home with the programs of an older Node pin and a newer one beside the pin of now: {name: path}."""
-        v, programs = fleet.NODE_VERSION, self.home / "programs"
+        v, programs = vendor_programs.NODE_VERSION, self.home / "programs"
         made = {}
         for name, version in (("old node", "26.13.0"), ("node", v), ("newer node", "99.0.0")):
             made[name] = programs / "tools" / f"node-{version}-linux-x64"
@@ -3042,7 +3050,7 @@ class Programs(unittest.TestCase):
         package = lifecycle.mcp_package("x", FILES["package"])
         others = {v: Path(fleet.package_folder(dict(package, version=v))) for v in ("2.0.0", "1.9.0", "1.8.0")}
         for age, folder in enumerate([Path(fleet.package_folder(package)), *others.values()]):
-            self.node_ready(folder, fleet.NODE_VERSION)
+            self.node_ready(folder, vendor_programs.NODE_VERSION)
             os.utime(folder, (time.time() - (age + 1) * 100,) * 2)
         named = {"files-old": {"package": dict(package, version="1.8.0")}}
         rows = [(["node", str(others["1.9.0"] / "node_modules" / "x.js")], [])]
@@ -3064,7 +3072,7 @@ class Programs(unittest.TestCase):
                     raise rows
                 return rows
             with self.subTest(rows=rows), patch.object(fleet, "process_paths", paths), \
-                    patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
+                    patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"), \
                     patch.object(fleet, "program_tool", side_effect=AssertionError("no install while it runs")), \
                     contextlib.redirect_stdout(io.StringIO()), \
                     self.assertRaisesRegex(fleet.Refused, "still runs from the unfinished install"):
@@ -3144,31 +3152,31 @@ class Programs(unittest.TestCase):
     def test_the_pinned_node_says_exactly_its_own_version(self):
         """A Node folder whose program starts but is not the pinned release (another --version) is refused, at the
         install and again at each later check of a failed install (install_again)."""
-        target = fleet.NODE_BUILDS["linux_amd64"][0]
-        top = f"node-v{fleet.NODE_VERSION}-{target}"
-        for said in ("v26.13.0", "v99.0.0", f"v{fleet.NODE_VERSION}.1", "", f"node v{fleet.NODE_VERSION}"):
+        target = vendor_programs.NODE_BUILDS["linux_amd64"][0]
+        top = f"node-v{vendor_programs.NODE_VERSION}-{target}"
+        for said in ("v26.13.0", "v99.0.0", f"v{vendor_programs.NODE_VERSION}.1", "", f"node v{vendor_programs.NODE_VERSION}"):
             raw, digest = self.tool_archive({f"{top}/bin/node": f"#!/bin/sh\necho '{said}'\n".encode()})
             shutil.rmtree(self.home / "programs" / "tools", ignore_errors=True)
-            with self.subTest(said=said), patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
-                    patch.dict(fleet.NODE_BUILDS, {"linux_amd64": (target, digest)}):
-                with self.assertRaisesRegex(fleet.NotStarting, rf"^node {re.escape(fleet.NODE_VERSION)} does not "
+            with self.subTest(said=said), patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"), \
+                    frozen_pins("_NODE_BUILDS", {"linux_amd64": (target, digest)}):
+                with self.assertRaisesRegex(fleet.NotStarting, rf"^node {re.escape(vendor_programs.NODE_VERSION)} does not "
                                                                rf"start on this machine: its --version says") as refused:
                     fleet.program_tool("node", lambda request, timeout=None: Answer(raw=raw))
                 install = {"error": "x", "thread": None, "check": refused.exception.check}
                 self.assertFalse(fleet.install_again("folder", install))   # a later start's check refuses it too
                 self.assertIn("its --version says", install["error"])
-        raw, digest = self.tool_archive({f"{top}/bin/node": f"#!/bin/sh\necho 'v{fleet.NODE_VERSION}'\n".encode()})
+        raw, digest = self.tool_archive({f"{top}/bin/node": f"#!/bin/sh\necho 'v{vendor_programs.NODE_VERSION}'\n".encode()})
         shutil.rmtree(self.home / "programs" / "tools")
-        with patch.object(fleet, "gh_platform", lambda run=None: "linux_amd64"), \
-                patch.dict(fleet.NODE_BUILDS, {"linux_amd64": (target, digest)}):
+        with patch.object(vendor_programs, "gh_platform", lambda run=None: "linux_amd64"), \
+                frozen_pins("_NODE_BUILDS", {"linux_amd64": (target, digest)}):
             self.assertTrue(fleet.program_tool("node", lambda request, timeout=None: Answer(raw=raw)).endswith(
-                f"node-{fleet.NODE_VERSION}-{target}"))
+                f"node-{vendor_programs.NODE_VERSION}-{target}"))
 
     def test_the_node_pin_is_26_15_1_with_the_digests_of_its_signed_sums(self):
         """CVE-2026-143945 (CVSS 9.8) is in Node 26.0.0 up to 26.15.0. The four SHA-256s are those of the release's
         SHASUMS256.txt, whose signature by a release key of the nodejs/node README was checked (T-11996)."""
-        self.assertEqual(fleet.NODE_VERSION, "26.15.1")
-        self.assertEqual(fleet.NODE_BUILDS, {
+        self.assertEqual(vendor_programs.NODE_VERSION, "26.15.1")
+        self.assertEqual(vendor_programs.NODE_BUILDS, {
             "linux_amd64": ("linux-x64", "1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd"),
             "linux_arm64": ("linux-arm64", "445cbe20f8dd106dabd470c81bcb0f7758684dac81dc2b68dffcb8af6de927b5"),
             "macOS_amd64": ("darwin-x64", "e03baed9ebdf74d98987bff133984d3546458ace517fe6669c6e995ff0c61a32"),
@@ -3203,7 +3211,7 @@ class Programs(unittest.TestCase):
         sent, said = [], []
         http = lambda method, path, data=None, timeout=40: (sent.append(data), (200, {"taken": True}))[1]
         lost = "the install of mcp-server-odoo 0.9.0 failed: no network"
-        why = f"node {fleet.NODE_VERSION} does not start: this machine has no libatomic.so.1 (the system package libatomic1)"
+        why = f"node {vendor_programs.NODE_VERSION} does not start: this machine has no libatomic.so.1 (the system package libatomic1)"
         folder = fleet.package_folder(lifecycle.mcp_package("x", ODOO["package"]))
         with patch.object(fleet, "http", http), patch.object(helper, "say", said.append), \
                 patch.dict(fleet.PACKAGE_INSTALLS, clear=True), \
@@ -3212,7 +3220,7 @@ class Programs(unittest.TestCase):
             fleet.PACKAGE_INSTALLS[folder] = {"error": lost, "thread": None, "check": None}
             helper.mcp_program({"probe": "p-2", "command": "mcp-server-odoo", "package": ODOO["package"]})
             # a pinned tool that did not start: each start runs it again, so that reason can be gone by then
-            fleet.PACKAGE_INSTALLS[folder] = {"error": why, "thread": None, "check": (f"node {fleet.NODE_VERSION}", "/x/node")}
+            fleet.PACKAGE_INSTALLS[folder] = {"error": why, "thread": None, "check": (f"node {vendor_programs.NODE_VERSION}", "/x/node")}
             helper.mcp_program({"probe": "p-3", "command": "mcp-server-odoo", "package": ODOO["package"]})
             ready = self.ready(ODOO)
             helper.mcp_program({"probe": "p-4", "command": "mcp-server-odoo", "package": ODOO["package"]})

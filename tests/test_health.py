@@ -547,6 +547,54 @@ class Health(OwnerAPI):
         self.assertEqual((failed["detail"], failed["fix"], failed["agent"]),
                          ("It still runs the version it had.", None, "vps"))
 
+    def test_no_machine_is_behind_while_it_still_takes_a_release(self):
+        """The hub's checkout moves before the release asks the machines, so every machine looked behind for a moment.
+        A machine that runs what a release replaced is not said while that run lasts and for UPDATE_SETTLES after it;
+        one that was behind before the release is said at once, and so is every one with automatic releases off."""
+        hub.TEAM["addresses"]["vps"] = "127.0.0.3"
+        hub.TEAM["agents"]["vps"] = {"role": "worker", "runtime": "codex", "machine": "vps", "can": ["shell"]}
+        t0, left = hub.now(), "b" * 40
+
+        def behind():
+            with unittest.mock.patch.object(hub, "kit_revision", return_value="d" * 40):
+                return [w["agent"] for w in self.health()["warnings"] if w["kind"] == "machine_behind"]
+        self.vault_report("vps", None, revision=left)
+        self.assertEqual(behind(), ["vps"])                         # and no release explains it
+        hub.ins("INSERT INTO releases(seen,revision,version,hold,state,started,pinned,reached) VALUES(?,?,?,0,?,?,?,?)",
+                (t0, "e" * 40, "2026.11.442", "updating", t0 - 3600, left, "d" * 40))
+        self.assertEqual(behind(), [])                              # its run has not asked the machines yet
+        hub.q("UPDATE releases SET state=?, finished=?", (hub.releases.DONE, t0 - 10))
+        self.assertEqual(behind(), [])
+        self.vault_report("vps", None, revision="c" * 40)           # behind before this release
+        self.assertEqual(behind(), ["vps"])
+        self.vault_report("vps", None, revision=left)
+        hub.set_releases_automatic(False)
+        self.assertEqual(behind(), ["vps"])
+        hub.set_releases_automatic(True)
+        hub.q("UPDATE releases SET finished=?", (t0 - hub.UPDATE_SETTLES - 1,))
+        self.assertEqual(behind(), ["vps"])                         # its time is over: said as before
+
+    def test_a_helper_that_restarts_for_its_update_is_not_said_to_be_silent(self):
+        """An update ends in the helper's own restart, which "Silent since" reported as a fault. It is held back for
+        UPDATE_QUIET, only while the update runs; a machine that stays silent past it is said."""
+        hub.TEAM["addresses"]["vps"] = "127.0.0.3"
+        hub.TEAM["agents"]["vps"] = {"role": "worker", "runtime": "codex", "machine": "vps", "can": ["shell"]}
+        hub.touch("vps")
+        self.vault_report("vps", None)
+
+        def silent(state, seconds):
+            hub.q("UPDATE machine_updates SET state=? WHERE agent='vps'", (state,))
+            hub.q("UPDATE agents SET last_seen=? WHERE name='vps'", (hub.now() - seconds,))
+            return "vps" in [w.get("agent") for w in self.health()["warnings"] if w["kind"] == "helper_offline"]
+        after = hub.CFG.get("offline_after", 90)
+        with unittest.mock.patch.object(hub, "STARTED", hub.now() - 7200):
+            self.assertFalse(silent("updating", after + 30))
+            self.assertTrue(silent("updating", after + hub.UPDATE_QUIET + 30))
+            for state in ("requested", "waiting_idle", "failed", "current"):
+                self.assertTrue(silent(state, after + 30), state)
+            hub.set_releases_automatic(False)
+            self.assertTrue(silent("updating", after + 30))
+
     def vault_report(self, agent, source, reported=None, revision="b" * 40):
         """One machine report of an agent whose machine has a vault broker that says what its program hashes to."""
         hub.q("INSERT INTO machine_status(agent,data,reported) VALUES(?,?,?) "

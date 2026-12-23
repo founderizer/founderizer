@@ -319,11 +319,9 @@ def conversation_notice_again(t0, person=None, app=None, handle=None):
 def start_conversations():
     """The hub's start: once, the marks of the chats of before (settle_conversation_notices), and then what turning
     contacts.v2 on does (contacts_v2_on) for a team.json that came with it on, so that a switch at the same start as
-    the release of the marks starts over the marks that the settle wrote. Also records the grandfathered free floor
-    once if SHOP_OPEN is True and no Teams token exists."""
+    the release of the marks starts over the marks that the settle wrote."""
     settle_conversation_notices()
     contacts_v2_on()
-    licence_free_floor_settle()
 
 
 def settle_conversation_notices():
@@ -2959,6 +2957,106 @@ def person_reaches(person, agent):
     return None
 
 
+def person_licence_paused(person):
+    """True when this person reaches no agent because the hub has no licence for them (Miguel, 21 December 2026,
+    "Remove it: everyone pays"): with SHOP_OPEN, a person whom the licence counts (a role with tools on, licence_tools)
+    is paused when the hub holds no Teams token, or a token whose claims it read says users < 1. The owner is no person
+    of the People list and is never paused; a customer (tools off) is no user and goes on. Felix's decision (T-13687,
+    C): a verified token whose claims cannot be read now pauses nobody (a write that raises the count stays refused:
+    licence_limit), and a lapsed Teams licence ("ended") pauses nobody either: the terms keep people's tools after the
+    ended word. Nothing of the person's record changes: they stay listed and counted, and a licence lets them through
+    again with no re-adding. The one predicate of every gate where such a person reaches an agent: person_route (a
+    message, a typed answer, a typed send of a draft), act_press_check (a press of a card's option or of a draft's
+    Send, from the members' app or a chat app), own_work_refusal (an offer and a Start), w1_gate and w1_held_rows (the
+    runs of their own work), conversation_post_rows (a hub line that would open a conversation task), conversation_start
+    and conversation_fence (a window that was queued or open before the pause), the helper's delivery of a signal to
+    such a window (licence_held_signals), and chat_file_welcome (a chat app's file). Never at /stop or a card's Stop: those stop work, and a paused person keeps them. Plain reads."""
+    return licence_tools(person) and licence_pause_holds()
+
+
+def licence_pause_holds():
+    """True when the licence that this hub holds now pauses every counted person (person_licence_paused): with
+    SHOP_OPEN, no Teams token, or a verified one whose claims were read says users < 1. store_entitlement asks it after
+    its write, so that only a kept licence that lifts the pause starts a new stop (licence_paused_told). Plain reads:
+    under LOCK, they see the caller's own write."""
+    if not SHOP_OPEN:
+        return False
+    bought = licence_bought()
+    return bought is None or not bought["ended"] and not bought["unread"] and bought["users"] < 1
+
+
+def licence_held_signals(rows):
+    """The ids of the conversation signals among the event rows `rows` whose person person_licence_paused stops now:
+    each `conversation` event of their conversation, and each `say` filed under its conversation task, which the
+    helper types into the same window. A window that was open before the pause begins an AI turn at such a line (a
+    message that came before the pause, a task's result that conversation_post_rows wrote during it), and only
+    conversation_fence stops that turn at its read (Hugo's point 1 of T-13883). So the helper's delivery holds them in
+    the hub, in its round and again at its locked handoff, unhanded and unread, and a licence that lifts the pause lets
+    them out at the next poll. Plain reads."""
+    if not any(r["kind"] == "conversation" or r["kind"] == "say" and r["task"] for r in rows) or \
+            not licence_pause_holds():
+        return set()
+    signals = {}
+    for r in rows:
+        cid = None
+        if r["kind"] == "conversation":
+            try:
+                extra = json.loads(r["extra"] or "{}")
+            except ValueError:
+                continue
+            cid = extra.get("conversation") if isinstance(extra, dict) else None
+        elif r["kind"] == "say" and r["task"]:
+            t = read_row("SELECT * FROM tasks WHERE id=?", (r["task"],))
+            cid = t["source_conversation"] if is_conversation_task(t) else None
+        if isinstance(cid, int) and not isinstance(cid, bool):
+            signals.setdefault(cid, []).append(r["id"])
+    held = set()
+    for cid, ids in signals.items():
+        person = read_row("SELECT p.* FROM conversations c JOIN people p ON p.id=c.person WHERE c.id=?", (cid,))
+        if person is not None and licence_tools(person):
+            held.update(ids)
+    return held
+
+
+def licence_paused_told(person, paused, account, chat, t0):
+    """Inside person_route's transaction: one LICENCE_PAUSED for each stop of a person, not one for each message. The
+    kv list LICENCE_PAUSED_TOLD names the people told in this stop; a message of theirs that passes takes them off it,
+    a kept licence that lifts the pause empties it (store_entitlement), and a person's removal takes them off it
+    (licence_paused_forget_rows), so that the next stop tells them again, also after a licence that came and went while
+    they wrote nothing. True when this message told them (the members' app shows it: teams_person_links.link_inbound),
+    else False."""
+    in_transaction("licence_paused_told")
+    row = DB.execute("SELECT v FROM kv WHERE k=?", (LICENCE_PAUSED_TOLD,)).fetchone()
+    try:
+        told = json.loads(row["v"]) if row else []
+    except ValueError:
+        told = []
+    told = [p for p in told if isinstance(p, int)] if isinstance(told, list) else []
+    if paused == (person["id"] in told):
+        return False
+    if paused:
+        chat_reply(account, chat, LICENCE_PAUSED, t0, person["id"])
+        told.append(person["id"])
+    else:
+        told.remove(person["id"])
+    DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+               (LICENCE_PAUSED_TOLD, json.dumps(told)))
+    return paused
+
+
+def licence_paused_forget_rows(pid):
+    """Inside person_remove's transaction: person `pid` leaves the kv list LICENCE_PAUSED_TOLD."""
+    in_transaction("licence_paused_forget_rows")
+    row = DB.execute("SELECT v FROM kv WHERE k=?", (LICENCE_PAUSED_TOLD,)).fetchone()
+    try:
+        told = json.loads(row["v"]) if row else []
+    except ValueError:
+        told = []
+    if not isinstance(told, list) or pid not in told:
+        return
+    DB.execute("UPDATE kv SET v=? WHERE k=?", (json.dumps([p for p in told if p != pid]), LICENCE_PAUSED_TOLD))
+
+
 def person_of_org(person):
     """True for a person of the org (the owner's direction of 26 November 2026, ~/dev/founderizer-plans/
     channels-direction-2026-11-26): a person of the People list whose role has tools on, a colleague, whom the
@@ -3004,6 +3102,16 @@ def person_route(account, acc, person, m, t0, hit):
         m["refusal"] = own_work_command_rows(person, agent, t0, m["run_ids"], own_work_command(m))
         fixed_once(account, m["chat"], m["refusal"], t0, person["id"])
         return "stored"
+    paused = person_licence_paused(person)
+    if licence_paused_told(person, paused, account, m["chat"], t0):
+        m["licence_told"] = LICENCE_PAUSED  # the members' app shows this sentence with its answer (link_inbound)
+    if paused:
+        # No licence for this person, after /stop, which a paused person keeps: no AI turn, no conversation, no
+        # task and no answer to a wait or a draft, so no agent's tool runs for them. The sentence goes to the chat
+        # once for each stop; the members' app answers cannot_chat (teams_person_links.refusal_code), with the
+        # sentence the one time that it is told
+        m["refusal"] = LICENCE_PAUSED
+        return "ignored"
     refusal = conversation_refusal(agent, person)
     if refusal is None:
         refusal = chat_command(m, person)
@@ -3708,14 +3816,15 @@ def conversation_context(agent, context=None):
 def conversation_fence(agent, context=None):
     """(the conversation of this session, its person) or STOP. Every conversation tool goes through it, so a window
     reaches its own conversation and no other one, and it stops at once when the owner paused the conversation,
-    blocked or removed the person, or took this agent away from them."""
+    blocked or removed the person, or took this agent away from them, or the hub has no licence for the person
+    (person_licence_paused): a window that was open before the pause reaches nothing after it."""
     context = context if context is not None else getattr(CALL, "context", None)
     if not conversation_context(agent, context) or context[0] != kv_get("db_id"):
         raise ToolError("STOP: this is not a valid conversation window. Ask the helper to start it again.")
     conv = q1("SELECT * FROM conversations WHERE id=?", (int(context[2]),))
     person = q1("SELECT * FROM people WHERE id=?", (conv["person"],)) if conv else None
     if not conv or conv["agent"] != agent or conv["state"] != "open" or person is None \
-            or person["blocked"] is not None or not person_may(person["id"], agent):
+            or person["blocked"] is not None or not person_may(person["id"], agent) or person_licence_paused(person):
         raise ToolError("STOP: this conversation is closed. Write nothing more and wait for the next message.")
     return conv, person
 
@@ -3987,6 +4096,8 @@ def conversation_start(agent, cid):
     person = q1("SELECT * FROM people WHERE id=?", (conv["person"],))
     if conv["state"] != "open" or person is None or person["blocked"] is not None or not person_may(person["id"], agent):
         raise Refusal(409, f"C-{cid} is closed: start no window for it")
+    if person_licence_paused(person):       # a window queued before the pause starts after a licence
+        raise Refusal(409, f"C-{cid} waits: this company needs a Founderizer Business licence for its person")
     mode = conversation_mode(person, agent)
     narrowed = bool(mode) and mode.startswith("narrowed")        # person access plan, section 4
     if narrowed and not scope_ready(person["id"], agent):

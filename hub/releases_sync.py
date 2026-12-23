@@ -1562,13 +1562,19 @@ def store_entitlement(token, renews=None):
             raise Refusal(409, "Founderizer couldn't verify the new license. Your team will keep its current license.")
         if not held:
             kv_set("fleet_id", claims["fleet"])
-        q("INSERT INTO entitlement(id,fleet,token,plan,until,machines,agents,verified,stored,ended,ended_word,renews) "
-          "VALUES(1,?,?,?,?,?,?,?,?,NULL,NULL,?) ON CONFLICT(id) DO UPDATE SET fleet=excluded.fleet, "
-          "token=excluded.token, plan=excluded.plan, until=excluded.until, machines=excluded.machines, "
-          "agents=excluded.agents, verified=excluded.verified, stored=excluded.stored, ended=NULL, ended_word=NULL, "
-          "renews=excluded.renews",
-          (claims["fleet"], token, claims["plan"], claims["until"], claims["machines"], claims["agents"],
-           1 if claims["verified"] else 0, now(), None if renews is None else int(bool(renews))))
+        with transaction():     # the licence and, when it lifts the pause, the next stop's empty told list, together
+            q("INSERT INTO entitlement(id,fleet,token,plan,until,machines,agents,verified,stored,ended,ended_word,"
+              "renews) VALUES(1,?,?,?,?,?,?,?,?,NULL,NULL,?) ON CONFLICT(id) DO UPDATE SET fleet=excluded.fleet, "
+              "token=excluded.token, plan=excluded.plan, until=excluded.until, machines=excluded.machines, "
+              "agents=excluded.agents, verified=excluded.verified, stored=excluded.stored, ended=NULL, "
+              "ended_word=NULL, renews=excluded.renews",
+              (claims["fleet"], token, claims["plan"], claims["until"], claims["machines"], claims["agents"],
+               1 if claims["verified"] else 0, now(), None if renews is None else int(bool(renews))))
+            # a kept licence that lifts the pause ends this stop: each person whom person_licence_paused stops after
+            # it is told LICENCE_PAUSED again, also one who wrote nothing while the licence came and went
+            # (licence_paused_told). One that keeps the pause (another token of no users) keeps the stop and its marks.
+            if not licence_pause_holds():
+                q("DELETE FROM kv WHERE k=?", (LICENCE_PAUSED_TOLD,))
     teams_moved()
     log("owner", f"entitlement kept for fleet {claims['fleet']}: plan {claims['plan']}, until "
                  f"{clock(claims['until'])}"
@@ -1820,8 +1826,6 @@ def licence_tools(person):
 
 
 SHOP_OPEN = False           # D166: True only from the release that opens the shop; never a setting, file or env var
-LICENCE_FREE_FLOOR = "licence_free_floor"   # kv: grandfathered count on first start with SHOP_OPEN and no Teams token
-LICENCE_FREE_CAP = 10                       # upper bound of the grandfathered free floor (Gap 3)
 LICENCE_UNREAD = "licence_unread"           # kv: SHA-256 of stored tokens whose claims could not be read, newest last
 LICENCE_UNREAD_MOST = 16
 
@@ -1878,16 +1882,18 @@ def licence_users(team=None, strict=False):
 
 def licence_bought():
     """The licences of the newest verified Teams token that this hub holds, or None when the fleet holds no Teams
-    token. {"users", "next_users", "ended"}. Read-only (read_row only)."""
+    token. {"users", "next_users", "ended", "unread"}: `unread` is True for a verified token whose claims the hub
+    cannot read now, which counts users 0 for a write that raises the count (licence_limit) and pauses nobody
+    (person_licence_paused). Read-only (read_row only)."""
     row = read_row("SELECT token, plan, verified, ended FROM entitlement WHERE id=1")
     if not (row and row["token"] and row["verified"] and row["plan"] == TEAMS_PLAN):
         return None
     try:
         claims = releases.read_entitlement(row["token"])
     except Exception:
-        return {"users": 0, "next_users": None, "ended": row["ended"] is not None}
+        return {"users": 0, "next_users": None, "ended": row["ended"] is not None, "unread": True}
     return {"users": claims.get("users") or 0, "next_users": claims.get("next_users"),
-            "ended": row["ended"] is not None}
+            "ended": row["ended"] is not None, "unread": False}
 
 
 def licence_unread():
@@ -1918,40 +1924,19 @@ def licence_unread():
                    f"It counts no licence of it")
 
 
-def licence_free_floor_settle():
-    """Once on the first start of a SHOP_OPEN=True release for a Free fleet (no Teams token): record the fleet's
-    existing counted users (capped at LICENCE_FREE_CAP) in kv so existing staff can be toggled/unblocked without
-    breaking, while adding new staff past that number requires Teams (Gap 3 / D166)."""
-    if not SHOP_OPEN or licence_bought() is not None:
-        return
-    if read_row("SELECT v FROM kv WHERE k=?", (LICENCE_FREE_FLOOR,)):
-        return
-    floor = max(1, min(LICENCE_FREE_CAP, licence_users()))
-    with transaction():
-        DB.execute("INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)", (LICENCE_FREE_FLOOR, str(floor)))
-
-
-def licence_free_floor():
-    """The grandfathered user ceiling for an existing Free fleet when SHOP_OPEN is True, or 1 if none is stored."""
-    row = read_row("SELECT v FROM kv WHERE k=?", (LICENCE_FREE_FLOOR,))
-    if row and isinstance(row["v"], str) and row["v"].isdigit():
-        return max(1, min(LICENCE_FREE_CAP, int(row["v"])))
-    return 1
-
-
 def licence_limit():
     """The most users that a write which raises the count may leave, and why: {"most", "why"}, or None when nothing
-    is refused (D147, D154, D166, Gap 1 + Gap 3):
-    1. Signed ended word: {"most": 1, "why": "ended"}, whatever SHOP_OPEN says (no free floor for ended Teams).
-    2. No Teams token (or old users=0 token): None while SHOP_OPEN is False; {"most": licence_free_floor(), "why": "none"}
-       once SHOP_OPEN is True.
+    is refused (D147, D154, D166, Gap 1):
+    1. Signed ended word: {"most": 1, "why": "ended"}, whatever SHOP_OPEN says.
+    2. No Teams token (or old users=0 token): None while SHOP_OPEN is False; {"most": 1, "why": "none"} once SHOP_OPEN
+       is True, on every hub, one that had people before it too: only the owner is free (Miguel, 21 December 2026,
+       "Remove it: everyone pays"; the free floor of Gap 3 is gone, and a kv licence_free_floor that an earlier
+       release stored is read by nothing). person_licence_paused stops the messages of those whom it leaves out.
     3. Verified Teams token with users >= 1: {"most": max(1, min(users, next_users)), "why": "bought"}."""
     bought = licence_bought()
     if bought is not None and bought["ended"]:
         return {"most": 1, "why": "ended"}
-    if bought is None:
-        return {"most": licence_free_floor(), "why": "none"} if SHOP_OPEN else None
-    if bought["users"] < 1:
+    if bought is None or bought["users"] < 1:
         return {"most": 1, "why": "none"} if SHOP_OPEN else None
     most = bought["users"] if bought["next_users"] is None else min(bought["users"], bought["next_users"])
     return {"most": max(1, most), "why": "bought"}
@@ -1959,11 +1944,6 @@ def licence_limit():
 
 def licence_before(team=None):
     """Read inside a write's transaction before its mutations: the count now (strict), or None when unlimited."""
-    if SHOP_OPEN and licence_bought() is None and read_row("SELECT v FROM kv WHERE k=?", (LICENCE_FREE_FLOOR,)) is None \
-            and getattr(TX, "open", 0):
-        floor = max(1, min(LICENCE_FREE_CAP, licence_users(team, strict=True)))
-        in_transaction("licence_before")
-        DB.execute("INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)", (LICENCE_FREE_FLOOR, str(floor)))
     licence_unread()
     return None if licence_limit() is None else licence_users(team, strict=True)
 

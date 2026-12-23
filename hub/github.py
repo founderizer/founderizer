@@ -837,8 +837,14 @@ def save_repo_reached(body, _waited):
     """POST /ui/team/repos: save_repo, and in its receipt `unreached`, the page where the owner adds the repository,
     when the hub's GitHub App does not reach it; for a list of repositories, {owner/name: page} of those it does not
     reach. The route waited for a reading first, outside LOCK."""
-    result = save_repo(body)
     many = isinstance(body["repo"], list)
+    before = readiness_holders_before(body["repo"] if many else [body["repo"]])
+    result = save_repo(body)
+    if result.get("changed"):           # route "import" of a project's readiness record (G-19 step 5): its checks
+        try:                            # only read, and a fault stays with its record
+            readiness_granted(before)
+        except Exception:
+            print_fault()
     pages = github_unreached(body["repo"] if many else [body["repo"]]) if body.get("access") or body.get("level") else {}
     page = pages if many else pages.get(body["repo"])
     return dict(result, unreached=page) if page else result
@@ -2008,6 +2014,63 @@ def settle_checks(t0):
               "AND created<=?", (t0, c["agent"], c["requested"] + 1))
 
 
+# **The hub asks again by itself** (the owner's direction of 20 December 2026: a fault that can pass is healed, not
+# shown), while automatic releases are on: a machine that reports, runs an earlier commit than the hub and has no update
+# under way, because nobody asked it or because its last update failed. The first wait, each next one twice as long up
+# to the longest, and the most tries for one release: 5, 10, 20, 40, 80 and 120 minutes, about four and a half hours.
+# The next release, which asks every machine itself (release_asks), starts the count again.
+UPDATE_RETRY_FIRST = 300
+UPDATE_RETRY_LONGEST = 7200
+UPDATE_RETRY_MOST = 6
+UPDATE_RETRIES = "update_retries"       # kv: {agent: [the applied release's revision, the tries, since when]}
+
+
+def server_refused(agent, desired):
+    """Whether the release that this hub runs did not start on the server of `agent` (start_refused): for the agent
+    itself, for another agent there, or for its server service. The health page says that once for the server
+    (refused_starts), and an update that is asked again ends in the same refusal."""
+    applied, server = applied_release()[0], agents()[agent].get("machine")
+    for name, a in agents().items():
+        if name != agent and (not server or a.get("machine") != server):
+            continue
+        st = q1("SELECT data, reported FROM machine_status WHERE agent=?", (name,))
+        data = json.loads(st["data"]) if st else {}
+        if st and start_refused(data.get("start_check"), data.get("revision"), now() - st["reported"] > MACHINE_STALE,
+                                desired, applied):
+            return True
+    reading = server_reading(server, []) if server else None
+    return bool(reading) and start_refused(reading["start_check"], reading["revision"], reading["stale"], desired,
+                                           applied)
+
+
+def retry_update(agent, rev, desired):
+    """Inside LOCK, at a status report of `agent`, whose machine runs `rev`: ask it again for its update when it is
+    due (UPDATE_RETRY_FIRST). The reason of a failure is not read from its words: each one counts as passing, except
+    a release that did not start on the server (server_refused), and UPDATE_RETRY_MOST ends the tries of one that
+    does not pass. A commit that the hub does not have can be a later one, so its machine is not asked."""
+    up = q1("SELECT state, requested, finished FROM machine_updates WHERE agent=?", (agent,))
+    if not desired or not isinstance(rev, str) or not REVISION.match(rev) or \
+            up and up["state"] in ("requested", "waiting_idle", "updating") or same_code(rev, desired) or \
+            not releases_automatic():
+        return
+    release, t0 = applied_release()[0] or "", now()
+    kept = {n: r for n, r in json.loads(kv_get(UPDATE_RETRIES) or "{}").items() if n in agents() and r[0] == release}
+    if agent not in kept:
+        kept[agent] = [release, 0, t0]          # seen behind for the first time: its first wait starts
+        with area("quiet"):
+            kv_set(UPDATE_RETRIES, json.dumps(kept))
+    _, tries, since = kept[agent]
+    since = max(since, (up["requested"] or 0) if up else 0, (up["finished"] or 0) if up else 0)
+    if tries >= UPDATE_RETRY_MOST or t0 - since < min(UPDATE_RETRY_FIRST * 2 ** tries, UPDATE_RETRY_LONGEST) or \
+            git_kit("cat-file", "-e", f"{rev}^{{commit}}")[0] != 0 or \
+            git_kit("merge-base", "--is-ancestor", rev, desired)[0] != 0 or server_refused(agent, desired):
+        return
+    kept[agent] = [release, tries + 1, t0]
+    with area("quiet"):
+        kv_set(UPDATE_RETRIES, json.dumps(kept))
+    request_update(agent, desired)
+
+
 def record_status(agent, data):
     """Store one status report and move a requested update forward. Returns the hub's answer to the helper."""
     desired = kit_revision()
@@ -2125,6 +2188,7 @@ def record_status(agent, data):
             # A commit that the hub does not have yet can hold the update (contains_revision fetches it): it waits.
             q("UPDATE machine_updates SET state='requested', detail=NULL, started=NULL WHERE agent=?", (agent,))
             log(agent, f"its helper started again before its update ended; it is asked again for {target[:12]}")
+    retry_update(agent, data.get("revision"), desired)
     up = q1("SELECT * FROM machine_updates WHERE agent=?", (agent,))
     # The manager's helper too: its kit update is a worker's (request_update), so a release, a change of its own
     # settings and the owner's own button all reach it the same way.

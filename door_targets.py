@@ -20,7 +20,7 @@ gives.
                         source with its fix and its apply (decide_sources), each run through its own fixed
                         workflow of the repository; for one repository only, workflow files on a new branch of the door, with a
                         pull request that a person merges
-    door:self           the door's own server: fixed reads that the door runs as its own user (DOOR_SELF_READS)
+    door:self           the door's own server: fixed reads as the door's own user (DOOR_SELF_READS), and its kept modes
 
 The host forms come from host/ops-root and host/ops-read themselves, so the door and the host check each form with
 the same code, and the host refuses on its own what the door should never have sent.
@@ -291,6 +291,10 @@ def decide(access, agent, target, op, args, content=None, lookups=None):
 # host/ops-read, the same programs that the holder reads on each host.
 DOOR_SELF_READS = ("uptime", "df", "free", "swap", "ps", "listen", "packages", "upgradable", "failed", "units",
                    "timers", "lsblk", "findmnt")
+# Reads of the door's own record that run no program: modes prints the mode that the door keeps and the one that it
+# honours for each host, values-free (Door.modes_kept), so that the holder reads why a kept Full access is not in
+# effect without root (T-13475). No statement, signature or key is in it.
+DOOR_SELF_RECORD_READS = ("modes",)
 
 
 def decide_door(access, me, name, op, args, content=None):
@@ -303,8 +307,9 @@ def decide_door(access, me, name, op, args, content=None):
     if not any(level == "fix" and ((access.get("hosts") or {}).get(host) or {}).get("kind") == "fleet"
                for host, level in (me.get("servers") or {}).items()):
         return refused(f"{target} is for the agent that holds the fleet's own servers", target=target, route="holder")
-    if op not in DOOR_SELF_READS:
-        return refused(f"{target} takes the reads {', '.join(DOOR_SELF_READS)}", target=target)
+    if op not in DOOR_SELF_READS + DOOR_SELF_RECORD_READS:
+        return refused(f"{target} takes the reads {', '.join(DOOR_SELF_READS + DOOR_SELF_RECORD_READS)}",
+                       target=target)
     if args or content:
         return refused(f"{op} of {target} takes no argument and no content", target=target)
     return Decision("read", f"the fixed read {op} of the door's own server, as the door's own user", target=target,

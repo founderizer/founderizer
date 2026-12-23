@@ -41,6 +41,7 @@ import glob
 import plistlib
 import hashlib
 import hmac
+import importlib.util
 import io
 import ipaddress
 import json
@@ -93,6 +94,35 @@ from threads import (CLAUDE_TASK_TOOLS, MAX_LINE, THREAD_ID, CodexFiles, Tailer,
 from usage import Collector, local_model, timestamp
 import acp_programs
 import runner_io
+# The pins of the vendor programs that the helper downloads (Node.js, gh and uv) and the code that holds each download
+# to its pin, in release_server/, which .github/CODEOWNERS gives to the owner (release_server/vendor_pins.py watches it
+# whole, and each statement here that binds or changes `vendor_programs`). This file reads them by their qualified
+# names only. A missing release_server/vendor_programs.py alone leaves vendor_programs None, as lifecycle does for a missing
+# remote_mcp.py: the browser copy of a release (hubsetup.browser_runtime_script) is a fixed list of top-level files
+# that a root helper of the machine writes, and no release replaces that helper. Its fleet.py runs the browser's own
+# commands and downloads no program; any use of a pin there fails (AttributeError), never with another value. Every
+# other fault of the load stops it.
+try:
+    # Hugo's and Vera's reads of #341: this release's own file, loaded by its path, so that no other release_server
+    # package or module on sys.path runs first (release_server/ has no __init__.py, and a regular package anywhere on
+    # the path would win the import); a module of that name already loaded from this same file is reused.
+    _pins_path = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "release_server",
+                                               "vendor_programs.py"))
+    vendor_programs = sys.modules.get("release_server.vendor_programs")
+    if getattr(getattr(vendor_programs, "__spec__", None), "origin", None) is None or os.path.realpath(
+            vendor_programs.__spec__.origin) != _pins_path:
+        _pins_spec = importlib.util.spec_from_file_location("release_server.vendor_programs", _pins_path)
+        vendor_programs = importlib.util.module_from_spec(_pins_spec)
+        sys.modules["release_server.vendor_programs"] = vendor_programs
+        try:
+            _pins_spec.loader.exec_module(vendor_programs)
+        except BaseException:
+            del sys.modules["release_server.vendor_programs"]
+            raise
+except FileNotFoundError as e:
+    if os.path.realpath(e.filename or "") != _pins_path:
+        raise
+    vendor_programs = None
 import lifecycle
 from lifecycle import (APP_SERVER_RUNTIME, CHECK_FILE, CHECK_STORE, FLOOR_FILE, GITHUB_TOKEN, MCP_PROGRAM, REPO_ACCESS,
                        REPO_NAME, RUNTIMES, TOOL_CATALOG, Lifecycle, Updating, app_server_task, check_stores, exe,
@@ -1608,7 +1638,7 @@ DENY = ["Read(~/.fleet/**)", "Edit(~/.fleet/**)", "Bash(*.fleet/*)"] + UNSEEN_TO
 CHROME_TOOLS = "mcp__claude-in-chrome__*"      # the tools that Claude Code's --chrome adds to a browser task
 # The files of this checkout that no worker session edits: Fleet's code, the rules, the owner's files, and the agents'
 # skills, which an agent changes with write_skill only (design v4 D1).
-PROTECTED = ("fleet.py", "hook_clean.py", "hook_hosts.py", "tool_proxy.py", "hidden.py", "remote_mcp.py", "lifecycle.py", "page_names.py", "onboard.py", "vault.py", "acp_runner.py", "claude_runner.py", "runner_io.py", "acp_programs.py", "prices/**", "pins.py", "prices.py", "screen_runner.py", "locked_runner.py", "desktop.py", "FleetWorker.swift", "worker_install.py", "install-worker.sh", "Install Fleet Worker.command", "hub.py", "hub/**", "wakeups.py", "usage.py", "threads.py", "selftest.py", "test_logins.py", "tests/test_logins.py", "verify.py", "verify_case.py", "pilot.py", "publish.py", "publish/**", "team.json", "RULES.md", "rules/**", "CLAUDE.md", "AGENTS.md", "profiles/**", "skills/**")
+PROTECTED = ("fleet.py", "hook_clean.py", "hook_hosts.py", "tool_proxy.py", "hidden.py", "remote_mcp.py", "lifecycle.py", "page_names.py", "onboard.py", "vault.py", "acp_runner.py", "claude_runner.py", "runner_io.py", "acp_programs.py", "release_server/vendor_programs.py", "prices/**", "pins.py", "prices.py", "screen_runner.py", "locked_runner.py", "desktop.py", "FleetWorker.swift", "worker_install.py", "install-worker.sh", "Install Fleet Worker.command", "hub.py", "hub/**", "wakeups.py", "usage.py", "threads.py", "selftest.py", "test_logins.py", "tests/test_logins.py", "verify.py", "verify_case.py", "pilot.py", "publish.py", "publish/**", "team.json", "RULES.md", "rules/**", "CLAUDE.md", "AGENTS.md", "profiles/**", "skills/**")
 # No Claude session that a helper starts loads a setting source of its machine (--setting-sources ''). A Mac keeps one
 # desktop user for its agents (PRODUCT.md P2), so that person's own CLAUDE.md, rules, skills, agents, plugins and hooks
 # would steer every agent there unseen, and an agent could write them to steer its own later sessions; and the
@@ -17274,35 +17304,8 @@ def own_command(path, text):
     return True
 
 
-# The GitHub CLI of the task sessions (gh), as GitHub builds it. A session's GH_TOKEN is for gh and the GitHub tool, but
-# on 10 November 2026 the fleet's Linux servers had no gh (task sessions answered "gh: command not found"), and the
-# agents used curl in its place. The helper puts gh in ~/.local/bin of its own OS user, as it puts the door's ops there:
-# that needs no root, no package source and no root file, which only a join run as root can put on a server, so gh
-# reaches a running server with the release that carries this pin, and a new server with its first agent. On every
-# machine, Linux or Mac, the pinned copy is first on the PATH, so every session runs the same gh (the owner, 11 November
-# 2026: a Mac of the fleet uses it too, for consistency); a gh that the machine has elsewhere (a distribution's package,
-# Homebrew's) stays as it is for its other uses. The pin is a version at least seven days old (the owner's rule for
-# npm packages), and each file is held to its SHA-256: the archive to the one that GitHub publishes with the release
-# (gh_<version>_checksums.txt, which the release's build attestation signs too), and its bin/gh to the one read out
-# of that archive.
-GH_VERSION = "2.103.3"          # GitHub's release of 26 October 2026
-GH_RELEASES = "https://github.com/cli/cli/releases/download"
-GH_SYSTEMS = {"Linux": "linux", "Darwin": "macOS"}
-GH_ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
-GH_BUILDS = {   # gh's name for a system: (its archive, the archive's SHA-256, the SHA-256 of the bin/gh in it)
-    "linux_amd64": ("tar.gz", "4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d",
-                    "b768184570b12536be4ac1528893f6340d1c6a7b40b56ad45bca9cd0e87ad34d"),
-    "linux_arm64": ("tar.gz", "ee32df2323c8847f5fac6cb6b4b69ca75828e9329a8f22f677021f7b3306ce63",
-                    "a82a52e1bbe05bcd485f8cbbd5aa67e11a76fce6bdad394a2d179e1c24cfe367"),
-    "macOS_amd64": ("zip", "a2f86418f4350ae6e9ec60d5000bdf7665728436946a97fc27fe50e6ae752682",
-                    "547afd9491efe0730c7f42791b53529dccecda647837155cbd18ddedf92f799f"),
-    "macOS_arm64": ("zip", "d700207eae9ae98fe2b89535c2c087c07823d4628c56364695a5a07ef311c062",
-                    "5f8d7527e2bdf584249b030cdd1550c91d75e8afb40aa3c11573d416817a1260"),
-}
-GH_MOST = 64 << 20              # bytes of the archive, and of its program: they are about 15 and 40 MB
-GH_ROOM = 3 * GH_MOST           # bytes free on the disk of ~/.local/bin before a try, so that a try fills no disk
-GH_TRIES = 4                    # tries at one start of the helper, GH_WAIT seconds apart, while the network fails
-GH_WAIT = 20
+# The GitHub CLI of the task sessions (gh): its pin, and the code that installs it and holds it to that pin, are in
+# release_server/vendor_programs.py (GH_VERSION, GH_BUILDS, ensure_gh).
 # gh sends telemetry to GitHub unless it is told not to, and it looks for a newer gh once a day: integration_env gives
 # these two to a session with repositories, and the helper's own calls of gh run with them
 GH_QUIET = {"GH_TELEMETRY": "0", "GH_NO_UPDATE_NOTIFIER": "1"}
@@ -17332,105 +17335,12 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def gh_platform(run=subprocess.run):
-    """gh's name for this system and processor (linux_amd64, macOS_arm64), or None where GitHub builds no gh. A Python
-    that runs under Rosetta on an Apple silicon Mac takes the arm64 build, as claude_platform does."""
-    system, machine = GH_SYSTEMS.get(os.uname().sysname), GH_ARCH.get(os.uname().machine)
-    if system == "macOS" and machine == "amd64":
-        try:
-            if run(["sysctl", "-n", "sysctl.proc_translated"], capture_output=True, text=True,
-                   timeout=10).stdout.strip() == "1":
-                machine = "arm64"
-        except (OSError, subprocess.SubprocessError):
-            pass
-    name = f"{system}_{machine}"
-    return name if name in GH_BUILDS else None
-
-
-@contextlib.contextmanager
-def gh_program(archive, kind, member):
-    """The program in gh's archive (a file object), as a file to read: the member at that path, and only a regular
-    file. Nothing else of the archive is read or written."""
-    try:
-        opened = zipfile.ZipFile(archive) if kind == "zip" else tarfile.open(fileobj=archive, mode="r:gz")
-    except (tarfile.TarError, zipfile.BadZipFile) as e:
-        raise Refused(f"the archive of gh {GH_VERSION} cannot be read ({type(e).__name__})") from None
-    with opened:
-        try:
-            info = opened.getinfo(member) if kind == "zip" else opened.getmember(member)
-        except KeyError:
-            raise Refused(f"the archive of gh {GH_VERSION} has no {member}") from None
-        regular = (not info.is_dir() and not stat.S_ISLNK(info.external_attr >> 16) and info.file_size <= GH_MOST
-                   if kind == "zip" else info.isfile() and info.size <= GH_MOST)
-        if not regular:
-            raise Refused(f"{member} in the archive of gh {GH_VERSION} is not a program of at most {GH_MOST} bytes")
-        with (opened.open(info) if kind == "zip" else opened.extractfile(info)) as f:
-            yield f
-
-
-def gh_copy(source, sink, digest):
-    """source into the file object sink, read in blocks into digest: at most GH_MOST bytes."""
-    size = 0
-    for block in iter(lambda: source.read(1 << 20), b""):
-        size += len(block)
-        if size > GH_MOST:
-            raise Refused(f"the files of gh {GH_VERSION} are larger than {GH_MOST} bytes")
-        digest.update(block)
-        sink.write(block)
-
-
 def ensure_gh(fetch=None, run=subprocess.run):
-    """The pinned gh in ~/.local/bin of this OS user, which the helper's PATH and so every session's carries first.
-    What it did: "there" (that gh is in place), "installed" (in place of no gh there, or of any other, older or newer),
-    or "none" (GitHub builds no gh for this system). Where helpers still run as one OS user, they share its
-    ~/.local/bin, so one of them installs it while the others wait, and then they find it in place. The archive stays
-    in memory, and the program appears whole or not at all. Raises Refused when the pinned files cannot be had here
-    (the disk is nearly full, or the archive or its program is not the pinned one), and the error of the download
+    """vendor_programs.ensure_gh with the helper's own services: the pinned gh in ~/.local/bin of this OS user, which
+    the helper's PATH and so every session's carries first. What it did: "there", "installed" or "none" (GitHub builds
+    no gh for this system). Raises Refused when the pinned files cannot be had here, and the error of the download
     when that fails. fetch: urlopen."""
-    platform = gh_platform(run)
-    if platform is None:
-        return "none"
-    kind, archive_sum, program_sum = GH_BUILDS[platform]
-    folder = os.path.join(os.path.expanduser("~"), ".local", "bin")
-    target = os.path.join(folder, "gh")
-    if file_sha256(target) == program_sum:
-        return "there"
-    os.makedirs(folder, exist_ok=True)
-    os.makedirs(HOME, mode=0o700, exist_ok=True)
-    with open(os.path.join(HOME, "gh.lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)        # the lock ends with the file
-        if file_sha256(target) == program_sum:
-            return "there"                      # another helper of this user installed it a moment ago
-        if shutil.disk_usage(folder).free < GH_ROOM:
-            raise Refused(f"the disk of {folder} has less than {GH_ROOM >> 20} MB free")
-        for left in glob.glob(os.path.join(folder, ".gh.*.new")):
-            pid = left.rsplit(".", 2)[-2]
-            if pid.isdigit() and int(pid) != os.getpid() and process_gone(int(pid)):
-                with contextlib.suppress(FileNotFoundError):
-                    os.remove(left)             # what a helper that ended in the middle left behind
-        name = f"gh_{GH_VERSION}_{platform}"
-        new = os.path.join(folder, f".gh.{os.getpid()}.new")
-        try:
-            archive, got = io.BytesIO(), hashlib.sha256()
-            with (fetch or urllib.request.urlopen)(urllib.request.Request(
-                    f"{GH_RELEASES}/v{GH_VERSION}/{name}.{kind}", headers={"User-Agent": OUTSIDE_AGENT}),
-                    timeout=60) as r:
-                gh_copy(r, archive, got)
-            if got.hexdigest() != archive_sum:
-                raise Refused(f"the download of gh {GH_VERSION} does not match the SHA-256 that GitHub publishes")
-            archive.seek(0)
-            got = hashlib.sha256()
-            with gh_program(archive, kind, f"{name}/bin/gh") as program, \
-                    open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755), "wb") as f:
-                gh_copy(program, f, got)
-            if got.hexdigest() != program_sum:
-                raise Refused(f"the program in the archive of gh {GH_VERSION} is not the pinned one")
-            os.chmod(new, 0o755)
-            os.replace(new, target)
-        finally:
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(new)
-    return "installed"
+    return vendor_programs.ensure_gh(HOME, process_gone, Refused, OUTSIDE_AGENT, fetch, run)
 
 
 def gh_quiet(program, run=subprocess.run):
@@ -17453,26 +17363,29 @@ def gh_say(text):
     print(time.strftime("%H:%M:%S"), text, flush=True)
 
 
-def gh_thread(tries=GH_TRIES, wait=GH_WAIT, sleep=time.sleep, say=gh_say):
+def gh_thread(tries=None, wait=None, sleep=time.sleep, say=gh_say):
     """ensure_gh at the start of a worker's or a lead's helper, in a thread of its own: the download takes seconds,
     and the helper's loop does not wait for it. A try that fails on the network is made again `wait` seconds later,
     `tries` times in all, and a refusal is not tried again; after that, the helper's next start tries again. Each
     outcome that changes or blocks something is one line of the helper's log, and nothing reaches the hub or the
-    owner's apps."""
+    owner's apps. tries and wait: vendor_programs.GH_TRIES and GH_WAIT when not given."""
+    tries = vendor_programs.GH_TRIES if tries is None else tries
+    wait = vendor_programs.GH_WAIT if wait is None else wait
     for again in range(1, tries + 1):
         try:
             done = ensure_gh()
         except Refused as e:
-            say(f"the GitHub CLI gh {GH_VERSION} is not installed: {e}")
+            say(f"the GitHub CLI gh {vendor_programs.GH_VERSION} is not installed: {e}")
             return None
         except Exception as e:
-            say(f"the GitHub CLI gh {GH_VERSION} is not installed (try {again} of {tries}): {type(e).__name__}: "
+            say(f"the GitHub CLI gh {vendor_programs.GH_VERSION} is not installed (try {again} of {tries}): "
+                f"{type(e).__name__}: "
                 f"{str(e)[:200]}")
             if again < tries:
                 sleep(wait)
             continue
         if done == "installed":
-            say(f"the GitHub CLI gh {GH_VERSION} is installed in ~/.local/bin for this agent's sessions")
+            say(f"the GitHub CLI gh {vendor_programs.GH_VERSION} is installed in ~/.local/bin for this agent's sessions")
         elif done == "none":
             say(f"GitHub builds no gh for {os.uname().sysname} on {os.uname().machine}, so this agent's sessions "
                 f"have none")
@@ -17519,24 +17432,8 @@ def programs_dir():
 
 
 PROGRAM_SYSTEMS = {"Linux": "linux", "Darwin": "macOS"}
-UV_VERSION = "0.13.7"           # Astral's release of 3 November 2026
-UV_RELEASES = "https://github.com/astral-sh/uv/releases/download"
-UV_BUILDS = {   # gh_platform's name for a system: (the archive's target, its SHA-256, which the release's .sha256 says)
-    "linux_amd64": ("x86_64-unknown-linux-gnu", "c5221ff41b7892bfc223543883600125f6a47fe845093e0f5bdff4f359196d83"),
-    "linux_arm64": ("aarch64-unknown-linux-gnu", "71279f8d3c67241e807b9d8db872d1bf541579fb9f08b7d1eb1682196d1e57dc"),
-    "macOS_amd64": ("x86_64-apple-darwin", "20c47e4c1f630b8abaff8c291fa9b9aa300fef92c4fbff95adf198b55287cda7"),
-    "macOS_arm64": ("aarch64-apple-darwin", "81b811b57e4624df7ed3aac148e0359100d9962f3d9dce00aec533dc2e086731"),
-}
-# A new pin of Node is a new folder for each npm install (package_folder): the installs of the pin before stay as
-# they were, for each session that still runs them.
-NODE_VERSION = "26.15.1"        # the Node.js security release of 17 December 2026 (CVE-2026-143945)
-NODE_DIST = "https://nodejs.org/dist"
-NODE_BUILDS = {  # (the archive's target, its SHA-256 in the release's SHASUMS256.txt, signed by a release key)
-    "linux_amd64": ("linux-x64", "1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd"),
-    "linux_arm64": ("linux-arm64", "445cbe20f8dd106dabd470c81bcb0f7758684dac81dc2b68dffcb8af6de927b5"),
-    "macOS_amd64": ("darwin-x64", "e03baed9ebdf74d98987bff133984d3546458ace517fe6669c6e995ff0c61a32"),
-    "macOS_arm64": ("darwin-arm64", "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515"),
-}
+# The pins of Fleet's uv and Node (UV_VERSION, UV_BUILDS, NODE_VERSION, NODE_BUILDS) and the code that downloads
+# each and holds it to its pin (program_unpack) are in release_server/vendor_programs.py.
 # Google's Chrome DevTools MCP, the one browser tool of an agent on a Linux server (build plan 04, D4 and D13): the
 # fleet's own package, pinned beside the Node that runs it, and installed by the route of the owner's npm servers
 # (ensure_package: the pinned version as of its day, npm's seven-day rule, no install scripts, a lock check). A change
@@ -17645,7 +17542,6 @@ BROWSER_PROOF_AGE = lifecycle.BROWSER_PROOF_AGE     # seconds: a live proof olde
 BROWSER_CHECK_AGAIN = 600       # seconds in which a failed tool check of the same package and command stays failed
 BROWSER_NO_BUS = 3              # rounds in a row with no bus to the user's systemd: then it runs no unit
 BROWSER_CLOSE_WAIT = 5          # seconds that Chrome has to end after Browser.close, before the unit stops (D10)
-PROGRAM_ARCHIVE_MOST = 160 << 20    # bytes of the archive of uv (about 17 MB) or of Node (about 55 MB)
 PROGRAM_ROOM = 2 << 30          # bytes free on the disk of ~/.fleet before an install: Node, a Python and packages
 PROGRAM_WAIT = 600              # seconds that one install of a package may take
 PYPI_INDEX = "https://pypi.org/simple"
@@ -17660,23 +17556,13 @@ PROGRAM_LIBRARIES = {"libatomic.so.1": "libatomic1"}
 
 
 def program_tool(kind, fetch=None, run=subprocess.run):
-    """The folder of Fleet's pinned uv ("uv") or Node ("node") for this system, which the helper installs once for
-    this OS user under ~/.fleet/programs/tools (program_unpack), and whose program starts on this machine
-    (program_starts). Refused where the vendor builds nothing for this system, and with the reason where its program
-    does not start: the folder stays, so a try after the cause has gone downloads nothing."""
-    platform = gh_platform(run)
-    builds, version = (UV_BUILDS, UV_VERSION) if kind == "uv" else (NODE_BUILDS, NODE_VERSION)
-    if platform not in builds:
-        raise Refused(f"Founderizer installs no {kind} for {os.uname().sysname} {os.uname().machine}")
-    target, digest = builds[platform]
-    folder = os.path.join(programs_dir(), "tools", f"{kind}-{version}-{target}")
-    name = f"uv-{target}" if kind == "uv" else f"node-v{version}-{target}"
-    if not os.path.exists(os.path.join(folder, "ready")):
-        program_unpack(kind, version, digest, folder, name, fetch)
-    program_starts(f"{kind} {version}",
-                   os.path.join(folder, name, "uv") if kind == "uv" else os.path.join(folder, name, "bin", "node"), run,
-                   None if kind == "uv" else f"v{version}")
-    return folder
+    """vendor_programs.program_tool with the helper's own services: the folder of Fleet's pinned uv ("uv") or Node
+    ("node") for this system, which the helper installs once for this OS user under ~/.fleet/programs/tools
+    (vendor_programs.program_unpack), and whose program starts on this machine (program_starts). Refused where the
+    vendor builds nothing for this system, and with the reason where its program does not start: the folder stays, so
+    a try after the cause has gone downloads nothing."""
+    return vendor_programs.program_tool(kind, programs_dir(), program_starts, Refused, OUTSIDE_AGENT, PROGRAM_ROOM,
+                                        fetch, run)
 
 
 class NotStarting(Refused):
@@ -17718,50 +17604,6 @@ def program_starts(name, program, run=subprocess.run, version=None):
     raise refused(f" on this machine: {said[-300:] or f'exit {done.returncode}'}")
 
 
-def program_unpack(kind, version, digest, folder, name, fetch=None):
-    """The archive `name` of a pinned tool (program_tool), downloaded and unpacked into folder, which is in place once
-    it has its file ready. One helper of this OS user at a time. The archive is held to its pinned SHA-256 in memory
-    and unpacked with tarfile's data filter, or with the same checks where this Python has none, so no member leaves
-    the folder. Refused where the disk is nearly full."""
-    os.makedirs(os.path.dirname(folder), mode=0o700, exist_ok=True)
-    with open(os.path.join(programs_dir(), "tools.lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if os.path.exists(os.path.join(folder, "ready")):
-            return                              # another helper of this user installed it a moment ago
-        if shutil.disk_usage(programs_dir()).free < PROGRAM_ROOM:
-            raise Refused(f"the disk of {programs_dir()} has less than {PROGRAM_ROOM >> 20} MB free")
-        url = f"{UV_RELEASES}/{version}/{name}.tar.gz" if kind == "uv" else f"{NODE_DIST}/v{version}/{name}.tar.gz"
-        archive, got, size = io.BytesIO(), hashlib.sha256(), 0
-        with (fetch or urllib.request.urlopen)(urllib.request.Request(url, headers={"User-Agent": OUTSIDE_AGENT}),
-                                               timeout=120) as r:
-            for block in iter(lambda: r.read(1 << 20), b""):
-                size += len(block)
-                if size > PROGRAM_ARCHIVE_MOST:
-                    raise Refused(f"the archive of {kind} {version} is larger than {PROGRAM_ARCHIVE_MOST >> 20} MB")
-                got.update(block)
-                archive.write(block)
-        if got.hexdigest() != digest:
-            raise Refused(f"the download of {kind} {version} does not match its pinned SHA-256")
-        shutil.rmtree(folder, ignore_errors=True)       # an earlier try that stopped before its mark
-        archive.seek(0)
-        with tarfile.open(fileobj=archive, mode="r:gz") as tar:
-            for member in tar.getmembers():
-                parts = member.name.split("/")
-                if member.name.startswith("/") or ".." in parts or not (member.isfile() or member.isdir() or
-                                                                         member.issym()):
-                    raise Refused(f"the archive of {kind} {version} holds {member.name!r}, which it may not")
-            if hasattr(tarfile, "data_filter"):
-                tar.extractall(folder, filter="data")
-            else:                               # a Python from before the filter: the checks above, and no link out
-                for member in tar.getmembers():
-                    if member.issym() and (member.linkname.startswith("/") or ".." in os.path.normpath(
-                            os.path.join(os.path.dirname(member.name), member.linkname)).split("/")):
-                        raise Refused(f"the archive of {kind} {version} links {member.name!r} out of its folder")
-                tar.extractall(folder)
-        with open(os.path.join(folder, "ready"), "w") as f:
-            f.write(f"{kind} {version} {digest}\n")
-
-
 NODE_PINS = ".pins"     # the hidden folder of a package's npm installs, one folder node<version> for each Node pin
 
 
@@ -17780,7 +17622,7 @@ def package_folder(package):
     which drop_old_node_pins takes once nothing runs from it."""
     top = os.path.join(programs_dir(), package["registry"], package["name"].replace("/", "+"))
     if package["registry"] == "npm":
-        return os.path.join(top, NODE_PINS, f"node{NODE_VERSION}", package_leaf(package))
+        return os.path.join(top, NODE_PINS, f"node{vendor_programs.NODE_VERSION}", package_leaf(package))
     return os.path.join(top, package_leaf(package))
 
 
@@ -17788,11 +17630,10 @@ def node_program(run=subprocess.run):
     """The one path of the pinned Node's program on this machine (program_tool):
     programs/tools/node-<NODE_VERSION>-<target>/node-v<NODE_VERSION>-<target>/bin/node for this system's own target;
     None where Founderizer installs no Node."""
-    target = (NODE_BUILDS.get(gh_platform(run)) or (None,))[0]
+    target, version = vendor_programs.tool_target("node", run), vendor_programs.NODE_VERSION
     if not target:
         return None
-    return os.path.join(programs_dir(), "tools", f"node-{NODE_VERSION}-{target}", f"node-v{NODE_VERSION}-{target}",
-                        "bin", "node")
+    return os.path.join(programs_dir(), "tools", f"node-{version}-{target}", f"node-v{version}-{target}", "bin", "node")
 
 
 def pinned_node(program):
@@ -17889,7 +17730,7 @@ def ensure_package(package, fetch=None, run=subprocess.run, today=None):
         home = os.path.expanduser("~")
         what = f"the install of {package['name']} {package['version']}"
         if package["registry"] == "pypi":
-            uv = os.path.join(program_tool("uv", fetch, run), f"uv-{UV_BUILDS[gh_platform(run)][0]}", "uv")
+            uv = os.path.join(program_tool("uv", fetch, run), f"uv-{vendor_programs.tool_target('uv', run)}", "uv")
             env = {"HOME": home, "PATH": PROGRAM_PATH, "UV_NO_CONFIG": "1", "UV_PYTHON_PREFERENCE": "only-managed",
                    "UV_TOOL_DIR": os.path.join(folder, "tool"), "UV_TOOL_BIN_DIR": os.path.join(folder, "bin"),
                    "UV_CACHE_DIR": os.path.join(programs_dir(), "cache", "uv"),
@@ -17910,9 +17751,9 @@ def ensure_package(package, fetch=None, run=subprocess.run, today=None):
             path = os.path.join(venv, "bin") + ":" + PROGRAM_PATH
         else:
             node = os.path.join(program_tool("node", fetch, run),
-                                f"node-v{NODE_VERSION}-{NODE_BUILDS[gh_platform(run)][0]}")
+                                f"node-v{vendor_programs.NODE_VERSION}-{vendor_programs.tool_target('node', run)}")
             if not pinned_node(os.path.join(node, "bin", "node")):     # before npm runs, and never a ready.json
-                raise Refused(f"the Node of {what} is not the pinned Node {NODE_VERSION} of this machine")
+                raise Refused(f"the Node of {what} is not the pinned Node {vendor_programs.NODE_VERSION} of this machine")
             empty = os.path.join(folder, ".npmrc")
             open(empty, "w").close()
             # The options also as npm's own variables, which an npm that npm starts for a dependency inherits, and
@@ -18271,7 +18112,7 @@ def older_node(version, pin_too=False):
     number, or with pin_too the pin itself; False for a newer one and for a text that is no version."""
     if not re.fullmatch(r"[0-9]+(\.[0-9]+)*", version):
         return False
-    have, pin = tuple(int(x) for x in version.split(".")), tuple(int(x) for x in NODE_VERSION.split("."))
+    have, pin = tuple(int(x) for x in version.split(".")), tuple(int(x) for x in vendor_programs.NODE_VERSION.split("."))
     return have < pin or (pin_too and have == pin)
 
 
@@ -18374,7 +18215,7 @@ def sibling_of(folder):
     """The folder of the same install of the pinned Node in the layout before .pins (PR #78):
     <name>/<leaf>~node<NODE_VERSION> beside <name>/.pins/node<NODE_VERSION>/<leaf>."""
     pin = os.path.dirname(folder)
-    return os.path.join(os.path.dirname(os.path.dirname(pin)), f"{os.path.basename(folder)}~node{NODE_VERSION}")
+    return os.path.join(os.path.dirname(os.path.dirname(pin)), f"{os.path.basename(folder)}~node{vendor_programs.NODE_VERSION}")
 
 
 def move_sibling(package):
@@ -18394,7 +18235,7 @@ def move_sibling(package):
         return None
     if moved:
         print(time.strftime("%H:%M:%S"), f"MCP: {package['name']} {package['version']} moved into the folder of "
-              f"Node {NODE_VERSION}, with no download", flush=True)
+              f"Node {vendor_programs.NODE_VERSION}, with no download", flush=True)
     return package_ready(package) if moved else None
 
 
@@ -18436,7 +18277,7 @@ def drop_old_node_pins(held=False):
                 if not os.path.lexists(folder):
                     gone.append(folder)
         for top in program_folders(os.path.join(root, "npm")):        # a pin's folder that is empty now
-            for pin in program_folders(os.path.join(top, NODE_PINS), lambda n: n == f"node{NODE_VERSION}"):
+            for pin in program_folders(os.path.join(top, NODE_PINS), lambda n: n == f"node{vendor_programs.NODE_VERSION}"):
                 with contextlib.suppress(OSError):
                     os.rmdir(pin)
     return gone

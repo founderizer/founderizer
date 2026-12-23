@@ -1790,6 +1790,7 @@ def reload_team(revision, hand=None):
                                                "('completed','failed','rejected','canceled') LIMIT 1", (n,))]
     if busy:
         raise Refusal(409, "agents with open tasks cannot be removed or changed: " + ", ".join(busy))
+    readiness_grants_ahead(new)     # as each save of team.json (kit_commit): refused before anything changes
     if added:                       # D143: no yes of an earlier agent of an added name, before the checkout moves
         with transaction():
             action_yes_forget(added)
@@ -1867,6 +1868,10 @@ def apply_team(new, left=()):
         door_grants_note(before, new)
     except Exception as e:      # the record holds a restart and words a refusal, and never stops the team change
         log("hub", f"kept no time of the new repository grants ({type(e).__name__})")
+    try:            # G-19: every path that changes a repository grant ends here, a taking back and a rename too
+        readiness_grants_changed(before)
+    except Exception:           # the readiness record never stops the team change
+        print_fault()
     for name in new["agents"]:
         know(name)
     try:        # UI-API.md 1.426: a new agent's avatar, once the start gave the team theirs (settle_avatars)

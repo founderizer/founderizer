@@ -1765,9 +1765,28 @@ def app_servers_view(team):
         word = said.get(h)
         at = word.get("at") if door_says(h) is not None else None
         return at if type(at) is int else None
+
+    def door_says_why(h):
+        # T-13475: why the door does not honour the owner's kept Full access, or reset the server to Auto, in the
+        # hub's words (DOOR_MODE_WHY), or null
+        word = said.get(h)
+        why = word.get("why") if door_says(h) is not None else None
+        return DOOR_MODE_WHY.get(why) if isinstance(why, str) else None
+
+    def shown_mode(h):
+        # T-13475: the mode shows what the door's own word says, in both directions: the hub checks no signature, and
+        # on 20 December 2026 it showed Full for five servers whose Full access no door honoured; a signed Auto that the
+        # door has not taken (it still says Full) shows Full, because a root script with no box still runs there with no
+        # yes. mode_signed keeps what the owner signed last, and mode_at its time, which the Mac's next statement must
+        # pass. With no word of the door's (none yet, or the door does not answer) it shows the signed mode, as
+        # before, and mode_door is null: nothing in effect is inferred from the signature alone.
+        signed = modes[h]["mode"] if h in modes else "auto"
+        return door_says(h) or signed
     return [{"name": h, "holders": held.get(h, []), "door": words.get(h),
-             "mode": modes[h]["mode"] if h in modes else "auto", "mode_at": modes[h]["at"] if h in modes else None,
-             "mode_door": door_says(h), "mode_door_at": door_says_at(h)} for h in names]
+             "mode": shown_mode(h), "mode_signed": modes[h]["mode"] if h in modes else "auto",
+             "mode_at": modes[h]["at"] if h in modes else None,
+             "mode_door": door_says(h), "mode_door_at": door_says_at(h), "mode_door_why": door_says_why(h)}
+            for h in names]
 
 
 # ---- the owner's Release B collection reads (SPEC-V34 B3 and B4)

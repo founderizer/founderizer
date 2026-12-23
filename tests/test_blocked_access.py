@@ -535,10 +535,18 @@ class BlockedAccess(OwnerAPI):
         tid = self.task_for("dev")
         self.ask("dev", tid, "The fix is written. May I push it?", needs_access=WEB)
         self.door_round()                       # a round that read the hub's view before the grant cannot write it
+        before = hub.q1("SELECT coalesce(max(id), 0) AS n FROM events")["n"]
         self.owner_gives("acme/web", "write")
+        said = [r["text"] for r in hub.q("SELECT text FROM events WHERE agent='manager' AND kind='say' AND id>? "
+                                         "ORDER BY id", (before,))]
+        grants = [t for t in said if t.startswith("[hub] The owner gave")]
+        self.assertEqual(len(grants), 1, said)
         self.assertIn("[hub] The owner gave dev write access to the GitHub repository acme/web. An agent gets the "
                       "change in its next task session. The door gets a new grant at the owner's Mac's next door round",
-                      self.said_to("manager"))
+                      grants[0])
+        records = [t for t in said if t not in grants]
+        self.assertEqual(len(records), 1, said)         # and one of its readiness record (G-19), nothing else
+        self.assertIn("The project acme/web (given to the fleet) has its readiness record.", records[0])
         refused = self.session_of("dev", "127.0.0.5")["errors"]       # the door's refusal of one repository
         self.assertEqual([e["repos"] for e in refused], [["acme/web"]])
         self.assertIn("This is no defect. If this task needs it, ask your requester", refused[0]["error"])

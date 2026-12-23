@@ -32,6 +32,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import fleet
+from release_server import vendor_programs
 import hub
 import lifecycle
 import ports
@@ -217,7 +218,7 @@ class SweepBrowser(unittest.TestCase):
         self.addCleanup(shutil.rmtree, top, True)
         leaf = f"{fleet.BROWSER_MCP_PACKAGE['version']}@{fleet.BROWSER_MCP_PACKAGE['as_of']}"
         names = {"now": fleet.package_folder(fleet.BROWSER_MCP_PACKAGE),
-                 "legacy": os.path.join(top, leaf), "pr78": os.path.join(top, f"{leaf}~node{fleet.NODE_VERSION}"),
+                 "legacy": os.path.join(top, leaf), "pr78": os.path.join(top, f"{leaf}~node{vendor_programs.NODE_VERSION}"),
                  "old pin": os.path.join(top, ".pins", "node26.13.0", leaf),
                  "newer pin": os.path.join(top, ".pins", "node99.0.0", leaf)}
         legacy_in_use = [(["node", os.path.join(names["legacy"], "x.js")], [])]

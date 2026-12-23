@@ -1237,7 +1237,8 @@ def w1_gate(r):
     what W1 piece 4 adds); the agent's locked form is ready
     (w1_locked_refusal); its person has an active app link, reaches the agent (person_reaches), and their chat can open
     work: it runs with the agent's tools (conversation_works), no list narrows it, the agent can chat now
-    (conversation_refusal), the conversation is there and not paused, and the owner did not pause all chats. read_row
+    (conversation_refusal), the hub has a licence for the person (person_licence_paused), the conversation is there
+    and not paused, and the owner did not pause all chats. read_row
     only: run_wake reads it before its transaction, and helper_session under LOCK. Interim and known: a gate that
     fails while a run is in flight (a block, a role with tools off, the agent off her list, a new list) ends that run
     only with piece 4; here it ends a run at its next session start."""
@@ -1262,6 +1263,8 @@ def w1_gate(r):
         return f"Its person's chat with {agent} cannot start work now."
     if conversation_refusal(r["agent"], person):
         return f"{agent} cannot chat now."
+    if person_licence_paused(person):
+        return "Its person is paused: this company needs a Founderizer Business licence for them."
     conv = read_row("SELECT state FROM conversations WHERE person=? AND agent=?", (person["id"], r["agent"]))
     if conv is None or conv["state"] != "open":
         return f"Its person's chat with {agent} is paused or gone."
@@ -1406,13 +1409,16 @@ def w1_held_rows(r, why, t0):
     their chat, once, until a run starts again (W1_HELD; w1_run_rows takes the mark, and w1_run_end sets it, so a hold
     after a run that ended at its start gives no second line). The line goes to the chat's own session, which tells
     them the approved words in their language (conversation_post_rows), and the hub's reason is for that session
-    alone. None for a person that the agent cannot reach, whom no line of it may reach either."""
+    alone. None for a person that the agent cannot reach, whom no line of it may reach either, and for a person whom
+    the hub has no licence for (person_licence_paused): no line wakes the agent's session for them, and no mark is
+    set, so the first hold after a licence tells them."""
     in_transaction("w1_held_rows")
     if DB.execute("SELECT 1 FROM kv WHERE k=?", (W1_HELD + str(r["id"]),)).fetchone():
         return
     person = read_row("SELECT * FROM people WHERE id=?", (r["person"],))
     conv = read_row("SELECT * FROM conversations WHERE person=? AND agent=?", (r["person"], r["agent"]))
-    if person is None or conv is None or person_reaches(person, r["agent"]) is not None:
+    if person is None or conv is None or person_reaches(person, r["agent"]) is not None or \
+            person_licence_paused(person):
         return
     name = " ".join(person["name"].split())
     conversation_post_rows(conv, f"[hub] Your work for {name} did not start this time. Tell {name} this in one line, "

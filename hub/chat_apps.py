@@ -33,6 +33,10 @@ CHAT_TOO_LONG = "This message is too long. The limit is 4,000 characters."
 CHAT_SECRET_HELD = "That message held a saved secret. It was not stored."
 PERSON_DAY_LIMIT = "You reached today's limit. Try again tomorrow."
 PERSON_NO_ACCESS = "You have no access to {agent}. Ask {owner}."     # a person of the org, an agent not on their list
+# A person of the org on a hub with SHOP_OPEN and no Teams licence (person_licence_paused), once for each stop
+LICENCE_PAUSED = ("Your access to this company's agents is paused: the company needs a Founderizer Business licence "
+                  "for each person beyond the owner.")
+LICENCE_PAUSED_TOLD = "licence_paused_told"     # kv: JSON list of the ids of the people told LICENCE_PAUSED, this stop
 # B9's piece 0d (the coordinator's D124, 26 November 2026; ~/dev/founderizer-plans/smb-x100-audit-2026-11-25/
 # designs/b9-phone-members.md, section 4): the messages a day of people over all chat apps' accounts grow with the
 # people whom the licence counts (people_day_most), and the owner's own messages are in no such count (chat_route).
@@ -1644,6 +1648,8 @@ def chat_file_welcome(account, acc, sender, sender_alt, t0):
             return "the sender may not write to this account's agent"
         if conversation_refusal(agent, person) is not None:
             return f"{agent} cannot hold a conversation now"
+        if person_licence_paused(person):
+            return "the sender's access is paused: this company has no licence for them"
         daily = person_daily(person, agent)
         if daily is not None and person_today(person["id"], t0) >= daily:
             return "the sender sent the day's messages"

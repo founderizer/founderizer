@@ -5714,7 +5714,9 @@ class FullAccess(Signed, DoorCase):
         # the door's own word says Full access only where full_access says it for an agent, so the two agree
         said = self.door.modes_said()
         self.assertEqual({host: said[host] for host in ("ci-1", "fleet-1", "site-1", "logs-1")},
-                         {host: {"mode": "auto", "at": None} for host in ("ci-1", "fleet-1", "site-1", "logs-1")})
+                         {host: {"mode": "auto", "at": None, "kept": "full", "why": why} for host, why in
+                          (("ci-1", "host-not-fix"), ("fleet-1", "host-not-fix"), ("site-1", "never-list"),
+                           ("logs-1", "no-holder"))})      # and why, which the hub shows (T-13475)
         self.assertEqual(said["web-2"]["mode"], "full")
         for host, word in said.items():
             holders = [a for a, me in self.door.access()["agents"].items() if (me.get("servers") or {}).get(host) == "fix"]
@@ -5723,7 +5725,8 @@ class FullAccess(Signed, DoorCase):
         data = json.loads(json.dumps(door.read_json(door.ACCESS_FILE, {})))
         data["hosts"]["web-2"]["mode"] = "rule-only"                    # a mode statement never lifts Patch only
         self.write_access(data)
-        self.assertEqual(self.door.modes_said()["web-2"], {"mode": "auto", "at": None})
+        self.assertEqual(self.door.modes_said()["web-2"],
+                         {"mode": "auto", "at": None, "kept": "full", "why": "host-not-fix"})
         self.assertEqual(self.run_on("web-2", TWO)["why"],
                          "web-2 is rule-only at the door, so only rule forms run there, and no file install. The "
                          "door's file does not say why: the manager's hold, the server's own install or a second "
@@ -5812,6 +5815,42 @@ class FullAccess(Signed, DoorCase):
         kept = self.kept()
         self.assertEqual((kept["mode"], kept["host_key"], kept["after"]), ("auto", KEY, before["at"]))
         self.assertEqual(self.run_on("web-2", TWO)["kind"], "refused")          # and no other host got a mode from it
+
+    def test_the_door_says_why_it_does_not_honour_a_kept_full_access(self):
+        """T-13475: on 20 December 2026 the door said Auto with no time for five servers whose Full access the hub
+        still showed, the same word as for a server that never had it. Two causes fit: (A) the owner keys of the
+        access file changed under the kept statements (the key repair of 19 December), and (B) a rewrite of the
+        access file reset the entry, so the old statements sit below its floor. The door now says which, in its word
+        to the hub and in door:self modes, and the two are told apart by the kept mode: full under A, auto under B."""
+        from test_vault_central import owner_point
+        t = round(time.time())
+        self.mode("web-1", at=t - 100)
+        self.assertEqual(self.door.modes_said()["web-1"], {"mode": "full", "at": t - 100})
+        # A: a new owner key in place of the one that signed the kept Full access
+        self.file_with(lambda d: d.update(owner_keys=[owner_point(0x2222)]))
+        door.fetch_approvals(self.door)                     # the hub still serves the old statement: nothing changes
+        self.assertEqual(self.run_on()["kind"], "refused")
+        self.assertEqual((self.kept()["mode"], "statement" in self.kept()), ("full", True))
+        self.assertEqual(self.door.modes_said()["web-1"],
+                         {"mode": "auto", "at": None, "kept": "full", "why": "owner-key-unknown"})
+        got = self.call(ONE, "door:self", "modes")
+        self.assertTrue(got["ok"], got)
+        stamp = datetime.datetime.fromtimestamp(t - 100, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertIn(f"web-1 auto full yes {stamp} - - same owner-key-unknown\n", got["out"])
+        self.assertIn("owner keys in the access file: 1\n", got["out"])
+        for secret in (self.kept()["statement"], self.kept()["signature"], KEY, owner_point(0x2222)):
+            self.assertNotIn(secret, got["out"])        # values-free: no statement, signature or key
+        # B: the name leaves the access file and comes back: the door resets the entry to Auto
+        self.file_with(lambda d: (d["hosts"].pop("web-1"), d["agents"]["ops-one"]["servers"].pop("web-1")))
+        self.run_on()
+        self.file_with(lambda d: (d["hosts"].update({"web-1": dict(ACCESS["hosts"]["web-1"])}),
+                                  d["agents"]["ops-one"]["servers"].update({"web-1": "fix"})))
+        self.run_on()
+        self.assertEqual(self.door.modes_said()["web-1"], {"mode": "auto", "at": None, "kept": "auto", "why": "reset"})
+        line = next(x for x in self.call(ONE, "door:self", "modes")["out"].splitlines() if x.startswith("web-1 "))
+        self.assertRegex(line, r"^web-1 auto auto no - \S+Z \S+Z same reset$")
+        # and the never-seen host says no reason at all
+        self.assertNotIn("why", self.door.modes_said()["db-1"])
 
     def test_a_mode_that_the_code_before_kept_goes_with_the_host_s_key_of_now(self):
         """An entry with no key is from the code before this rule. The door cannot know which server it was signed

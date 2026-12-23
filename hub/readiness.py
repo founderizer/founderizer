@@ -79,9 +79,10 @@ READINESS_FIELD_MOST = 2000     # characters of one field
 READINESS_CSV_MOST = 512 * 1024     # characters of one team file
 READINESS_PROJECT_MOST = 140    # characters of a project's or an environment's name: a repository is one by its own
                                 # owner/name, which GITHUB_FULL_NAME takes up to 39 + 1 + 100
+READINESS_NAMED_MOST = 5        # projects that the one message of a change of many names
 READINESS_SAY_MOST = 8          # rows that the manager's message names one by one
 READINESS_WORDS_MOST = 20       # rows that a project's line names one by one
-READINESS_CHANGES_MOST = 1000   # changes kept for one project, the newest
+READINESS_CHANGES_MOST = 1000   # changes kept for one project, the newest, with the last of each (readiness_change_add)
 
 
 def readiness_clock():
@@ -344,8 +345,9 @@ def readiness_change_add(project, kind, environment="", agent="", at=None, job="
     """One change of a project ("service": a connection refused, expired or removed; "holder": a row's responsible or
     backup agent changed; "grant": an agent's grant to its repository changed), at a UTC epoch (now when left out). A
     ready row whose evidence is older than a change that touches it is stale (project_routing.row_status). It changes no
-    row. job: the row of a holder change, which touches that row only. Joins the caller's transaction when there is
-    one."""
+    row. job: the row of a holder change, which touches that row only. The list keeps its newest READINESS_CHANGES_MOST
+    and, however old, the last change of each kind, environment, agent and job: the one that cancels a read. Joins the
+    caller's transaction when there is one."""
     if kind not in project_routing.CHANGE_KINDS:
         raise ValueError(f"a change is one of {', '.join(project_routing.CHANGE_KINDS)}, not {kind!r}")
     key = f"readiness_changes:{project}"
@@ -354,21 +356,30 @@ def readiness_change_add(project, kind, environment="", agent="", at=None, job="
             kept = json.loads(kv_get(key) or "[]")
         except ValueError:
             kept = []
-        kept = (kept if isinstance(kept, list) else [])[-(READINESS_CHANGES_MOST - 1):]
+        kept = kept if isinstance(kept, list) else []
         kept.append([kind, float(at if at is not None else now()), str(environment or ""), str(agent or ""),
                      str(job or "")])
+        if len(kept) > READINESS_CHANGES_MOST:
+            last = {}
+            for i, (what, t, *whose) in enumerate(kept):
+                last[(what, *whose)] = max(last.get((what, *whose), (t, i)), (t, i))
+            stay = {i for _t, i in last.values()}
+            kept = [c for i, c in enumerate(kept) if i in stay or i >= len(kept) - READINESS_CHANGES_MOST]
         kv_set_rows(key, json.dumps(kept))
 
 
 def readiness_changes(project, job=None):
     """[(kind, UTC datetime, environment, agent)] of the project's changes, oldest first; with job, without the holder
-    changes of the project's other rows (readiness_change_add's job). Certification and routing both take them here."""
+    changes of the project's other rows (readiness_change_add's job). Certification and routing both take them here,
+    with a change now for each grant that is in force and that the record's holders do not have yet: a read made
+    between readiness_grants_ahead and the team change counts for nothing, also when the record after it failed."""
+    meta = readiness_meta(project) or {}        # before the changes: one that is written between the two is in both
     try:
         kept = json.loads(kv_get(f"readiness_changes:{project}") or "[]")
     except ValueError:
-        return []
-    if not isinstance(kept, list):
-        return []
+        kept = []
+    kept = kept if isinstance(kept, list) else []
+    kept += [["grant", now(), repo, name] for repo, name in readiness_grants_unseen(meta)]
     return [(k, readiness_aware(t), e, a) for k, t, e, a, *rest in kept
             if job is None or not rest or not rest[0] or rest[0] == job]
 
@@ -1117,6 +1128,18 @@ def readiness_holders(repo):
             for held, level in (a.get("repos") or {}).items() if str(held).lower() == want}
 
 
+def readiness_holders_before(repos):
+    """{repository: readiness_holders} before a save, for readiness_granted. A repository whose read fails is left out,
+    as what an unknown state gained is not known: it opens no record, and the save goes on."""
+    out = {}
+    for repo in repos:
+        try:
+            out[repo] = readiness_holders(repo)
+        except Exception:
+            print_fault()
+    return out
+
+
 def readiness_access(repo, names, holders=None):
     """The effective access of these agents to the repository, as team.json holds it: "wes: GitHub write on acme/web;
     lena: no grant to acme/web"."""
@@ -1247,6 +1270,28 @@ def readiness_say(project, route, first, t0):
     event_rows([(manager_name(), "say", None, text, None)], t0)
 
 
+def readiness_say_many(answers, route, t0):
+    """The one message to the manager of a call that opened, or gave rows to, the records of these answers of
+    readiness_open (each with rows added): readiness_say's own words for one, a short summary for more, none for
+    none."""
+    if len(answers) < 2:
+        for answer in answers:
+            with LOCK, transaction():
+                readiness_say(answer["project"], route, answer["opened"], t0)
+        return
+    new = sum(1 for answer in answers if answer["opened"])
+    more = len(answers) - new
+    what = " and ".join([f"{new} new readiness record{'' if new == 1 else 's'}"] * bool(new) +
+                        [f"new rows in {more} readiness record{'' if more == 1 else 's'}"] * bool(more))
+    blocked = sum(1 for answer in answers if answer["blocked"])
+    text = (f"[hub] One change ({READINESS_ROUTES.get(route, route)}) made {what}: "
+            f"{named_few([answer['project'] for answer in answers], READINESS_NAMED_MOST)}. {blocked} of these "
+            f"{len(answers)} projects are onboarded, blocked: rows of theirs wait for a next step. Readiness read "
+            f"shows each record. The owning team's lead sends its readiness.csv to the readiness tool (write_rows).")
+    with LOCK, transaction():
+        event_rows([(manager_name(), "say", None, text, None)], t0)
+
+
 def readiness_name_problem(what, name):
     """None for a project's or an environment's name that the record takes, else what is wrong."""
     if not isinstance(name, str) or not name.strip():
@@ -1258,12 +1303,13 @@ def readiness_name_problem(what, name):
     return None
 
 
-def readiness_open(project, route, repo=None, services=(), agents=(), t0=None):
+def readiness_open(project, route, repo=None, services=(), agents=(), t0=None, say=True):
     """The readiness record of a project, opened, or more environments of it: its repository (by its name in lower
     case) and each service is one environment, with one row of each default job that it does not have yet; a project
     with neither has the environment "production". A service is its name, which serves READINESS_SERVICE_JOBS, or a pair
     (name, the jobs that it serves); its other jobs start "n/a: not served by this service". Then the hub's checks at
-    once, and, when rows were added, one message to the manager that names the rows that wait. The agents are the
+    once, and, when rows were added, one message to the manager that names the rows that wait (say; False: the caller
+    says it, readiness_granted's one message for many). The agents are the
     project's (the refusal's "inside"; the first two are a DevOps row's responsible and backup); a second open adds its
     new ones. Takes LOCK and its own transaction. Raises ValueError for a bad name, or for a repository that another
     project holds. Returns {"project", "opened": its first time, "added": rows written, "state", "blocked"}."""
@@ -1320,7 +1366,7 @@ def readiness_open(project, route, repo=None, services=(), agents=(), t0=None):
                                   READINESS_HUB, "")
                     added += 1
         readiness_checks(project, t0, reaches)
-        if added:
+        if added and say:
             readiness_say(project, route, first, t0)
     state, waiting = readiness_project_state(project, t0)
     return {"project": project, "opened": first, "added": added, "state": state, "blocked": waiting}
@@ -1352,14 +1398,15 @@ def readiness_open_services(project, meta, repo, served):
     return out
 
 
-def readiness_open_repo(repo, route, team, t0=None):
+def readiness_open_repo(repo, route, team, t0=None, say=True):
     """A route's open of a repository that the hub met: in the project that holds it already, else in a project of
     its own name in lower case. None for a name that is no repository's, or for one of the product's own."""
     import door_targets
     repo = str(repo or "").strip().lower()
     if not GITHUB_FULL_NAME.fullmatch(repo) or door_targets.vendor(repo):
         return None
-    return readiness_open(readiness_project_of_repo(repo) or repo, route, repo=repo, agents=team, t0=t0)
+    return readiness_open(readiness_project_of_repo(repo) or repo, route, repo=repo, agents=team, t0=t0,
+                          say=say)
 
 
 def readiness_door_made(repo, caller, t0=None):
@@ -1440,6 +1487,122 @@ def readiness_map_scope(project, scope, repos, t0=None):
         if added:
             readiness_say(project, meta.get("route") or "", False, t0)
     return {"project": project, "scope": scope, "repos": want, "added": added}
+
+
+def readiness_granted(before, t0=None):
+    """Route "import": the owner (the team page, save_repo) or the manager (grant_access) changed who holds
+    repositories that the fleet had not made. before: readiness_holders_before. Each one that
+    an agent holds now and did not, or holds at a higher level, opens its project's record, in the project that holds
+    it already, else in one of its own name; a second grant adds no row, and a taking back or a lower level opens
+    nothing (readiness_grants_changed records those). The project's agents are, in a new record, every agent that holds
+    the repository now, else the ones that gained it; the one with the most access first (an earlier holder before a
+    new one of its level), which is the responsible of the rows; and the agent above that one. The manager gets at most
+    one message for the call (readiness_say_many). A fault of one repository is printed and stops no other. Returns the
+    answers of readiness_open, one for each repository that opened or joined a record."""
+    known, levels, out, t0 = agents(), RESOURCE_LEVELS["repo"], [], t0 or now()
+    for repo, was in before.items():
+        try:
+            holders = readiness_holders(repo)
+            gained = {n for n, level in holders.items() if not level_at_least("repo", was.get(n), level)}
+            if not gained:
+                continue
+            names = sorted(gained if readiness_project_of_repo(repo) else holders,
+                           key=lambda n: (-levels.index(holders[n]) if holders[n] in levels else 1, n in gained, n))
+            above = known[names[0]].get("reports_to")
+            out.append(readiness_open_repo(repo, "import", names + ([above] if above else []), t0,
+                                           say=len(before) == 1))
+        except Exception:
+            print_fault()
+    out = [answer for answer in out if answer]
+    if len(before) > 1:
+        try:
+            readiness_say_many([answer for answer in out if answer["added"]], "import", t0)
+        except Exception:
+            print_fault()
+    return out
+
+
+def readiness_grants(team):
+    """{(owner/name in lower case, agent): level} of each repository grant of these agents (team.json's "agents")."""
+    return {(str(repo).lower(), name): level for name, a in team.items()
+            for repo, level in (a.get("repos") or {}).items()}
+
+
+def readiness_grants_unseen(meta):
+    """[(repository, agent)] of each grant in force that is new or higher against the holders in the project's record:
+    its time in force is not recorded (yet)."""
+    seen = {repo: held for repo, held in (meta.get("holders") or {}).items() if isinstance(held, dict)}
+    return [(repo, name) for repo in meta.get("repos") or [] if repo in seen
+            for name, level in readiness_holders(repo).items()
+            if not level_at_least("repo", seen[repo].get(name), level)]
+
+
+def readiness_grants_put(changed, t0):
+    """Inside the caller's transaction: a grant change at t0 for each {(repository, agent): level that the agent holds
+    from now on, or None}, in the project that holds the repository, whose record takes the level as seen, so that the
+    checks do not record it once more. A repository that no project holds gets no record. Returns the projects."""
+    in_transaction("readiness_grants_put")
+    projects = []
+    for project, meta in readiness_metas().items():
+        mine = {k: level for k, level in changed.items() if k[0] in (meta.get("repos") or [])}
+        if not mine:
+            continue
+        seen = dict(meta.get("holders") or {})
+        for (repo, name), level in sorted(mine.items()):
+            readiness_change_add(project, "grant", repo, name, t0)
+            held = seen[repo] if isinstance(seen.get(repo), dict) else readiness_holders(repo)
+            seen[repo] = {n: v for n, v in dict(held, **{name: level}).items() if v}
+        kv_set_rows(f"readiness:{project}", json.dumps(dict(meta, holders=seen), sort_keys=True))
+        projects.append(project)
+    return projects
+
+
+def readiness_grants_ahead(team):
+    """Before a team.json (`team`, its bytes or its value) is saved or taken in: each repository grant that it gives or
+    raises, against the team that runs, is a grant change in the project's record, committed before this returns. So no
+    agent holds a grant whose return the record does not know, whatever fails or stops after it. A KitFault when the
+    change cannot be written, or inside an open transaction, whose rollback would take it back: nothing is saved then.
+    A save that gives or raises no grant reads and writes no record, so a taking back never waits for one. When the
+    save fails after this, the change only makes a read stale. The record keeps the level that the agent holds until
+    the save is in force: readiness_changes holds each read until then."""
+    try:
+        team, was = team if isinstance(team, dict) else json.loads(team), readiness_grants(agents())
+        gained = {k: was.get(k) for k, level in readiness_grants(team.get("agents") or {}).items()
+                  if not level_at_least("repo", was.get(k), level)}
+        if not gained:
+            return
+        if getattr(TX, "open", 0):
+            raise RuntimeError("a repository grant is saved inside an open transaction")
+        with LOCK, transaction():
+            readiness_grants_put(gained, now())
+    except Exception:
+        print_fault()
+        raise KitFault(503, "Nothing was saved. This change gives an agent more access to code on GitHub, and "
+                            "Founderizer could not write that in the project's readiness record first. Try again in "
+                            "a few seconds.") from None
+
+
+def readiness_grants_changed(before, t0=None):
+    """apply_team, the one place where a changed team.json comes into force: each agent's grant to a repository that
+    came, went or changed its level is a grant change of the project that holds the repository, at the time that it is
+    in force. before: {agent: {owner/name: level}} of the team that ran until now. Best effort: a grant that came or
+    rose is in the record already (readiness_grants_ahead), and one that went certifies nothing. The changes are kept
+    first, and then the hub's checks of each project run in a transaction of their own, so that a fault of a check
+    loses no change."""
+    was, has = readiness_grants({n: {"repos": repos} for n, repos in before.items()}), readiness_grants(agents())
+    changed = {k: has.get(k) for k in set(was) | set(has) if was.get(k) != has.get(k)}
+    if not changed:
+        return
+    t0 = t0 or now()
+    with LOCK, transaction():
+        projects = readiness_grants_put(changed, t0)
+    for project in projects:
+        try:
+            reaches = readiness_reaches(project)
+            with LOCK, transaction():
+                readiness_checks(project, t0, reaches)
+        except Exception:
+            print_fault()
 
 
 def readiness_set_row(project, environment, job, state, evidence="", responsible=None, backup=None, access=None,
@@ -1849,8 +2012,15 @@ class ReadinessPartRead(ValueError):
 def readiness_ahead(project):
     """Before a call of the tool, outside LOCK: the App's reading of the project's repositories, waiting a few seconds
     for a new one (github_repos_ahead), so that a hub that just started, or whose reading is old, answers from what its
-    App holds now (readiness_actions, readiness_reach)."""
-    github_repos_ahead((readiness_meta(project) or {}).get("repos") or [])
+    App holds now (readiness_actions, readiness_reach). And a grant in force whose record failed or was cut by a stop
+    is recorded now (the checks), so that the read that this call makes can count."""
+    meta = readiness_meta(project) or {}
+    github_repos_ahead(meta.get("repos") or [])
+    if readiness_grants_unseen(meta):
+        try:
+            readiness_recheck(project)
+        except Exception:
+            print_fault()
 
 
 def t_readiness(agent, a):

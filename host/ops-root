@@ -969,6 +969,12 @@ BILLING_WAIT = 90
 BILLING_NOTICES = False          # notice-prepare and notice-send: off until the owner decides a release that turns it on
 BILLING_NODE = re.compile(r"/opt/[a-z0-9][a-z0-9-]{0,40}/runtime/node-v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}-linux-x64"
                           r"/bin/node")
+# A unit may start its node through a link to a shared one (/opt/nodejs/node-v24/bin/node): ops-root follows it and runs
+# where it leads, which must be a release folder of this form that only root writes, from the file up to /.
+BILLING_NODE_TARGET = re.compile(r"/opt/[a-z0-9][a-z0-9-]{0,40}/(?:runtime/)?node-v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}"
+                                 r"-linux-x64/bin/node")
+BILLING_ENV = "/usr/bin/env"     # ExecStart may say `/usr/bin/env NAME=value ... <node> ...`: those words are the app's
+BILLING_ENV_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}=\S*")
 BILLING_APP_ROOTS = ("/var/www/", "/srv/", "/opt/")
 BILLING_TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{16,512}")
 BILLING_CHARS = re.compile(r'[A-Za-z0-9 "{}:,._@/#-]*')     # the JSON of the schemas below: no shell metacharacter
@@ -1073,9 +1079,35 @@ def billing_unit(unit):
     if not files or any(not f.startswith("/") or os.path.normpath(f) != f for f in files):
         raise Refused(f"{unit} names no settings file")
     words = found["ExecStart"][0].lstrip("-@:+!").split() if len(found["ExecStart"]) == 1 else []
-    if not words or not BILLING_NODE.fullmatch(words[0]) or not os.path.isfile(P(words[0])):
+    if words and words[0] == BILLING_ENV:
+        words = words[1:]
+        while words and BILLING_ENV_WORD.fullmatch(words[0]):
+            words = words[1:]
+    return {"user": users[0], "folder": folders[0], "files": files, "node": billing_node(unit, words[:1])}
+
+
+def billing_node(unit, words):
+    """The node that the call runs: the unit's bundled node as it stands (the rule before links, unchanged), or else
+    where its path leads with each link followed, when that is a node release that only root writes. The call runs
+    the target, so a later change of the link does not change what runs."""
+    node = words[0] if words else ""
+    if BILLING_NODE.fullmatch(node) and os.path.isfile(P(node)):
+        return node
+    target = real(node) if node.startswith("/") and os.path.normpath(node) == node else ""
+    if not BILLING_NODE_TARGET.fullmatch(target):
         raise Refused(f"{unit} names no bundled node runtime in its ExecStart")
-    return {"user": users[0], "folder": folders[0], "files": files, "node": words[0]}
+    owner, path = os.geteuid() if ROOT else 0, target
+    while True:
+        try:
+            info = os.lstat(P(path))
+        except OSError:
+            raise Refused(f"{unit}'s node {target} is not on this host") from None
+        if info.st_uid != owner or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode) or \
+                (path == target) != stat.S_ISREG(info.st_mode):
+            raise Refused(f"{unit}'s node {target} is not a node that only root writes")
+        if path == "/":
+            return target
+        path = os.path.dirname(path)
 
 
 def billing_token(files):
@@ -1167,6 +1199,7 @@ CHECKS = {
     "hide": lambda a: check_hide(a),
     "user-memory": lambda a: check_user_memory(a),
     "log-ship": lambda a: check_log_ship(a),
+    "log-filter": lambda a: no_args(a, "log-filter"),
     "billing-ops": check_billing,
     "backup-script-install": lambda a: check_backup(a),
 }
@@ -5928,7 +5961,8 @@ def do_runner_new(req, data):
 # the key from its environment by the AWS SDK's own chain (0.63 expands no ${...} in its settings without a flag that
 # stays off). The door refuses a <host> that is not its target. The endpoint is Backblaze's own for the region, so the
 # words choose no other service. The health check is off: a key that may only write cannot list the bucket. A second
-# run writes the settings and the unit again, never empties a key that is there, and restarts the service, which is
+# run writes the filter, the settings and the unit again, and puts the last ones back when the shipper does not start
+# with the new ones; it never empties a key that is there, and restarts the service, which is
 # also how a placed key starts working.
 LOG_SHIP_VERSION = "0.63.0"         # published 30 November 2026; the sums are from vector-0.63.0-SHA256SUMS
 LOG_SHIP_SHA256 = {"x86_64": "f69d412daca83eb4bd7bf561c92202b2ddf29123a8766412866a3d3a9a11f2cf",
@@ -5956,6 +5990,239 @@ LOG_SHIP_BUCKET = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{5,62}")
 LOG_SHIP_REGION = re.compile(r"[a-z]{2}-[a-z]+-[0-9]{3}")     # us-west-004, eu-central-003
 
 
+# What of the journal reaches the store: only a line that log_lines knows as a whole. It is then written again from
+# our own fixed words and typed values; every other line, understood or not, leaves as LOG_WITHHELD, with its time,
+# host, unit, priority, process and user number. The filter never looks for a secret. An address must parse as one,
+# and each word comes from a closed list. A line that its own program cut, or that can be read in two ways, is
+# withheld or leaves as fixed words that say so. log_filter makes one file from the table, for log-ship here and for a
+# host that runs its own Vector (the form log-filter): the same bytes, so one SHA-256. Vector's patterns have no
+# lookahead and no \Z.
+LOG_SHIP_FILTER = f"{LOG_SHIP_LIB}/known-lines.vrl"
+LOG_WITHHELD = "message withheld"
+LOG_SSHD_CUT = 500      # sshd ends each line at 500 bytes, so the end of one that long can be a stranger's text
+
+
+def log_lines():
+    """The table: {"lines": {program: rows}, "pam": rows, "pam_programs", "alias", "outer", "user", "host"}. A program
+    is what journald itself names (_COMM, or the kernel's transport). A row is (kind, pattern of the whole line, what
+    leaves[, words that must stand in the line exactly once]), where {x} is a typed value and {x|words} has words for
+    the case without one. `outer` has the form of each field that leaves beside the message."""
+    user = r"[a-z_][a-z0-9_-]{0,31}"
+    ip = r"[0-9a-fA-F:.]{2,45}"             # what stands there must also parse as an address
+    n = r"[0-9]{1,10}"
+    unit = (r"(?:[A-Za-z0-9:_.@-]|\\x[0-9a-f]{2}){1,120}"
+            r"\.(?:service|socket|timer|scope|slice|target|mount|path|device|swap)")
+    prog = r"(?:/bin|/sbin|/usr/bin|/usr/sbin|/usr/local/bin|/usr/local/sbin)/[A-Za-z0-9_.+-]{1,32}"
+    name = rf"(?:invalid user .*|(?P<user>{user}))"         # the name of an unknown user is never kept
+    peer = rf"(?P<ip>{ip}) port (?P<port>[0-9]{{1,5}})"
+    no = (rf"(?:{n} incorrect password attempts?|a password is required|command not allowed|user NOT in sudoers"
+          r"|user NOT authorized on host|a terminal is required to read the password)")
+    key = "(?P<key>(?:RSA|DSA|ECDSA|ED25519|ECDSA-SK|ED25519-SK)(?:-CERT)?) SHA256:(?P<print>[A-Za-z0-9+/]{43})"
+    proto = "(?:TCP|UDPLITE|UDP|ICMPv6|ICMP|SCTP|ESP|AH|GRE|[0-9]{1,3})"
+    result = ("(?:success|resources|protocol|timeout|exit-code|signal|core-dump|watchdog|start-limit-hit|oom-kill"
+              "|exec-condition)")
+    how = "(?P<how>password|publickey|none|keyboard-interactive/pam|hostbased)"
+    ended = "(?P<what>Connection closed by|Connection reset by|Disconnected from)"
+    links = "IN=(?P<in>[a-z0-9@.-]{0,15}) OUT=(?P<out>[a-z0-9@.-]{0,15}) "
+    service = ("(?P<service>sshd|sudo-i|sudo|su-l|su|cron|login|systemd-user|runuser-l|runuser|passwd|chpasswd"
+               "|polkit-1)")
+    lines = {
+        "sshd": [
+            # A name that a stranger types stands before the address. So nothing free may follow the address in those
+            # rows: then only the last "from <address> port <number>" fits, and that is the one that sshd wrote
+            ("login", rf"Accepted {how} for (?P<user>{user}) from {peer} ssh2(?:: {key}(?: .*)?)?",
+             "Accepted {how} for {user} from {ip} port {port} {key} {print}"),
+            ("failed login", rf"Failed {how} for {name} from {peer} ssh2(?:: {key})?",
+             "Failed {how} for {user|an unknown user} from {ip} port {port} {key} {print}"),
+            ("unknown user", rf"Invalid user .* from {peer}", "Invalid user from {ip} port {port}"),
+            ("not allowed", rf"User (?P<user>{user}) from (?P<ip>{ip}) not allowed because .*",
+             "User {user} from {ip} not allowed"),
+            # "user" or "authenticating user" stands only before the name of an account that exists
+            ("connection", rf"{ended}(?: (?P<state>authenticating))? user (?P<user>{user}) {peer}(?: \[preauth\])?",
+             "{what} {state} user {user} {ip} port {port}"),
+            ("connection", rf"{ended} (?P<state>invalid user) .* {peer}(?: \[preauth\])?",
+             "{what} {state} {ip} port {port}"),
+            ("connection", rf"{ended} {peer}(?: \[preauth\])?", "{what} {ip} port {port}"),
+            ("connection", rf"Received disconnect from {peer}:.*", "Received disconnect from {ip} port {port}"),
+            ("too many tries", rf"error: maximum authentication attempts exceeded for {name} from {peer} ssh2 "
+                               r"\[preauth\]",
+             "maximum authentication attempts exceeded for {user|an unknown user} from {ip} port {port}"),
+            ("scan", rf"(?:fatal: )?Timeout before authentication for "
+                     rf"(?:connection from (?P<ip>{ip}) to .*|(?P<to>{ip}) port {n})",
+             "Timeout before authentication for {ip}{to}"),
+            ("scan", r"(?:error: )?(?P<what>kex_exchange_identification|banner exchange|Unable to negotiate with"
+                     r"|Bad protocol version identification)\b.*", "{what}"),
+            ("connection from", rf"Connection from {peer} on (?P<to>{ip}) port (?P<at>{n})(?: rdomain .*)?",
+             "Connection from {ip} port {port} on {to} port {at}"),
+            ("key found", rf"Accepted key {key} found at .*", "Accepted key {key} {print}"),
+            ("key offered", rf"Postponed {how} for {name} from {peer} ssh2(?: \[preauth\])?",
+             "Postponed {how} for {user|an unknown user} from {ip} port {port}"),
+            ("child", rf"User child is on pid (?P<n>{n})", "User child is on pid {n}"),
+            # The words between can be the text of a forced command: never kept
+            ("session start", rf"Starting session: (?P<what>shell|command|subsystem|forced-command)\b.* "
+                              rf"for (?P<user>{user}) from {peer} id (?P<n>{n})",
+             "Starting session: {what} for {user} from {ip} port {port} id {n}"),
+            ("session close", rf"Close session: user (?P<user>{user}) from {peer} id (?P<n>{n})",
+             "Close session: user {user} from {ip} port {port} id {n}"),
+            ("start", r"(?P<what>Server listening on|Received signal) .*", "{what}")],
+        "sudo": [
+            ("command", rf"\s*(?P<user>{user}) :\s+(?:(?P<no>{no}) ; )?(?:TTY=\S+ ; )?PWD=.* ; "
+                        rf"USER=(?P<as>{user}) ;(?: .*;)? COMMAND=(?:(?P<prog>{prog}|list)(?: .*)?|.*)",
+             "{user} : {no} ; USER={as} ; COMMAND={prog|another program}, its words withheld",
+             (" ; USER=", "COMMAND=")),
+            # sudo cuts a long line at a blank, and its first part can look whole. sudo-rs marks the cut with [...]
+            ("cut", rf"\s*(?P<user>{user}) : \(command continued\) .*",
+             "{user} : sudo cut its line, the line before it is no proof"),
+            ("cut", r"\[\.\.\.\] .*", "sudo cut its line, the line before it is no proof")],
+        "cron": [("job", rf"\((?P<user>{user})\) CMD \(.*\)", "({user}) CMD withheld")],
+        "su": [("switch", rf"(?P<what>FAILED SU )?\(to (?P<as>{user})\) (?P<user>{user}) on "
+                          rf"(?P<tty>pts/{n}|tty{n}|none)", "{what}(to {as}) {user} on {tty}")],
+        "accounts": [
+            ("new user", rf"new user: name=(?P<user>{user}), UID=(?P<uid>{n}), GID=(?P<gid>{n}), .*",
+             "new user: name={user}, UID={uid}, GID={gid}"),
+            ("new group", r"(?:new group: |group added to /etc/g?shadow: |group added to /etc/group: )"
+                          rf"name=(?P<user>{user})(?:, GID=(?P<gid>{n}))?", "new group: name={user}, GID={gid}"),
+            ("group member", rf"(?P<what>add|delete) .(?P<user>{user}). (?P<way>to|from) (?:shadow )?group "
+                             rf".(?P<as>{user}).", "{what} {user} {way} group {as}"),
+            ("group member", rf"user (?P<user>{user}) (?P<what>added|removed) by (?P<by>{user}) (?P<way>to|from) "
+                             rf"group (?P<as>{user})", "user {user} {what} by {by} {way} group {as}"),
+            ("password", rf"password for '(?P<user>{user})' changed by '(?P<by>{user})'",
+             "password for {user} changed by {by}"),
+            ("removed", rf"group '(?P<user>{user})' removed", "removed group {user}"),
+            ("removed", rf"(?P<what>delete user|removed group) .(?P<user>{user}).(?: .*)?", "{what} {user}"),
+            ("account change", rf"(?P<what>lock|unlock) user '(?P<user>{user})' password", "{what} user {user}"),
+            ("account change", rf"change user '(?P<user>{user})' (?P<what>UID|GID) from '(?P<a>{n})' "
+                               rf"to '(?P<b>{n})'", "change user {user} {what} from {a} to {b}"),
+            ("account change", rf"change user name '(?P<user>{user})' to '(?P<as>{user})'",
+             "change user name {user} to {as}"),
+            ("account change", rf"change user '(?P<user>{user})' (?P<what>password|shell|home)\b.*",
+             "change user {user} {what}"),
+            ("password", rf"(?:pam_unix\([a-z:-]+\): )?password changed for (?P<user>{user})",
+             "password changed for {user}")],
+        "systemd-logind": [
+            ("session", rf"New session '?(?P<n>c?{n})'? of user '?(?P<user>{user})'?"
+                        r"(?: with class '[a-z-]+' and type '[a-z0-9]+')?\.", "New session {n} of user {user}"),
+            ("session end", rf"(?:Removed session|Session) (?P<n>c?{n})(?: logged out)?\..*", "Session {n} ended")],
+        "systemd": [
+            ("unit", r"(?P<what>Starting|Started|Stopping|Stopped|Finished|Reloading|Reloaded|Failed to start"
+                     r"|Listening on|Closed|Reached target|Created slice|Removed slice|Mounted|Unmounted|Mounting"
+                     rf"|Unmounting|Set up automount) (?P<unit>{unit})(?: - .*)?", "{what} {unit}"),
+            ("unit state", rf"(?P<unit>{unit}): (?P<what>Deactivated successfully|Start request repeated too quickly"
+                           r"|A process of this unit has been killed by the OOM killer)\.", "{unit}: {what}"),
+            ("unit state", rf"(?P<unit>{unit}): Main process exited, code=(?P<code>exited|killed|dumped), "
+                           r"status=(?P<n>[0-9]{1,3})/(?:[A-Z0-9_+-]+|n/a)",
+             "{unit}: Main process exited, code={code}, status={n}"),
+            ("unit state", rf"(?P<unit>{unit}): Failed with result '(?P<code>{result})'\.",
+             "{unit}: Failed with result {code}"),
+            ("unit state", rf"(?P<unit>{unit}): Scheduled restart job, restart counter is at (?P<n>{n})\.",
+             "{unit}: Scheduled restart job, restart counter is at {n}"),
+            ("unit state", rf"(?P<unit>{unit}): Consumed (?P<n>(?:{n}(?:\.{n})?(?:d|h|min|s|ms|us) ?){{1,5}}) ?"
+                           r"CPU time(?:\.|,? .*)", "{unit}: Consumed {n} CPU time")],
+        "kernel": [
+            # A line can be cut in a value: protocol, port and user number leave only when a blank follows them
+            ("firewall", rf"(?:\[[0-9. ]+\] )?\[UFW (?P<what>BLOCK|ALLOW|AUDIT|LIMIT BLOCK)\] {links}"
+                         rf".*?SRC=(?P<ip>{ip}) DST=(?P<to>{ip}) .*?PROTO=(?:{proto}|(?P<proto>{proto}) "
+                         rf"(?:SPT={n} DPT=(?P<port>{n}) )?.*)",
+             "UFW {what} IN={in} OUT={out} {ip} to {to} {proto} {port}"),
+            # Our own rules
+            ("own firewall", r"(?:\[[0-9. ]+\] )?(?P<what>fleet-egress-drop|fleet-egress|fleet-tripwire-addr) "
+                             rf"{links}(?:.*? )?SRC=(?P<ip>{ip}) DST=(?P<to>{ip}) .*?PROTO=(?:{proto}|"
+                             rf"(?P<proto>{proto}) (?:SPT={n} DPT=(?P<port>{n}) )?"
+                             rf"(?:(?:.*? )?UID=(?P<uid>{n}) .*|.*))",
+             "{what} IN={in} OUT={out} {ip} to {to} {proto} {port} UID={uid}"),
+            ("out of memory", r"(?P<what>Out of memory: Killed process|Memory cgroup out of memory: Killed process) "
+                              rf"(?P<n>{n}) .*", "{what} {n}")],
+        "fail2ban-server": [
+            ("ban", rf"[^\[]*\[{n}\]:\s+[A-Z]+\s+\[(?P<jail>[a-z0-9-]{{1,32}})\] "
+                    rf"(?P<what>Ban|Unban|Found|Restore Ban) (?P<ip>{ip})(?:\s.*)?", "[{jail}] {what} {ip}")]}
+    pam = [
+        ("session", rf"pam_unix\({service}:session\): session (?P<what>opened|closed) for user (?P<user>{user})"
+                    rf"(?:\(uid={n}\))?(?: by (?P<by>{user})?\(uid=(?P<uid>{n})\))?",
+         "{service}: session {what} for user {user} by {by} uid={uid}"),
+        # No name here: this line also comes for a user that does not exist
+        ("failed login", rf"pam_unix\({service}:auth\): authentication failure; logname=\S* uid={n} euid={n} tty=\S* "
+                         rf"ruser=\S* rhost=(?P<ip>{ip})?(?:\s.*)?", "{service}: authentication failure from {ip}")]
+    return {
+        "lines": lines, "pam": pam, "pam_programs": ("sshd", "sudo", "cron", "su", "accounts", "systemd-logind"),
+        "alias": {"sshd-session": "sshd", "sshd-auth": "sshd", "CRON": "cron", "(systemd)": "systemd",
+                  "(sd-pam)": "su", **dict.fromkeys(("useradd", "userdel", "usermod", "groupadd", "groupdel",
+                                                     "gpasswd", "passwd", "chpasswd", "chage"), "accounts")},
+        # a program can write PRIORITY itself
+        "outer": {"PRIORITY": "[0-7]", "_PID": n, "_UID": n, "_SYSTEMD_UNIT": unit},
+        "user": user, "host": LOG_SHIP_HOST.pattern}
+
+
+def log_pattern(text):
+    """A pattern of the whole of a text, as Vector's language writes it: `'` ends its raw strings."""
+    return "r'(?s)^(?:" + text.replace("'", r"\x27") + ")$'"
+
+
+def log_row(pattern, out, once=()):
+    """The program text of one row: when no row before it fitted and this one does, `out` is what leaves."""
+    def value(name, other=""):
+        return f'(string(get(m, ["{name}"]) ?? "") ?? "{other}")'
+    checks = [f"if length(split(said, {json.dumps(word)})) != 2 {{ ok = false }}" for word in once]
+    for name in ("ip", "to"):
+        if f"(?P<{name}>" in pattern:
+            checks.append(f'a = {value(name)}\nif a != "" && !is_ipv4(a) && !is_ipv6(a) {{ ok = false }}')
+    said = " + ".join(value(*piece[1:-1].split("|")) if piece.startswith("{") else json.dumps(piece)
+                      for piece in re.split(r"(\{[a-z| ]+\})", out) if piece)
+    two = f'{value("user")} + " : a sudo line that can be read in two ways"' if once else "out"
+    leaves = [f"if ok {{ out = {said} }} else {{ out = {two} }}"] if checks else [f"out = {said}"]
+    return "\n".join(["if !done {", f"m, err = parse_regex(said, {log_pattern(pattern)})", "if err == null {",
+                      "done = true", *(["ok = true"] if checks else []), *checks, *leaves, "}", "}"])
+
+
+def log_filter():
+    """The filter file, bytes: one program in Vector's own language (VRL), made from log_lines. Both steps of a
+    configuration use it. The first reads the journal. An error or an abort there gives the entry to the second, which
+    finds .metadata.dropped, reads nothing of the message, and builds the same new entry with LOG_WITHHELD."""
+    table = log_lines()
+    fields = [f'{name} = string(.{field}) ?? ""\nif !match({name}, {log_pattern(table["outer"][field])}) '
+              f'{{ {name} = "" }}' for name, field in (("unit", "_SYSTEMD_UNIT"), ("priority", "PRIORITY"),
+                                                      ("pid", "_PID"), ("uid", "_UID"))]
+    blocks = [f'if !done && who == "{program}" {{\n' + "\n".join(log_row(*row[1:]) for row in rows) + "\n}"
+              for program, rows in table["lines"].items()]
+    blocks.append(f'if !done && includes({json.dumps(table["pam_programs"])}, who) {{\n' +
+                  "\n".join(log_row(*row[1:]) for row in table["pam"]) + "\n}")
+    return "\n".join([
+        "# Founderizer's log filter: only known lines leave. `ops-root log-filter` prints this file; change it there.",
+        "# A Vector of a host's own uses it in two remap steps, and only these two feed the store:",
+        "#   1. inputs: every journald source; drop_on_error, drop_on_abort and reroute_dropped are true",
+        "#   2. inputs: step 1's name with .dropped; drop_on_error and drop_on_abort are true",
+        "# Vector's environment names the host: LOG_SHIP_HOST.",
+        'time = timestamp(.timestamp) ?? ""',
+        f'host = get_env_var("LOG_SHIP_HOST") ?? ""\nif !match(host, {log_pattern(table["host"])}) {{ host = "" }}',
+        *fields,
+        f'out = "{LOG_WITHHELD}"',
+        "if !exists(.metadata.dropped) {",
+        "done = false",
+        'said = string(.message) ?? ""',
+        "# Which program wrote the line: by fields that journald sets itself",
+        'who = string(._COMM) ?? ""',
+        f'who = string(get({json.dumps(table["alias"])}, [who]) ?? "") ?? who',
+        'how = string(._TRANSPORT) ?? ""',
+        'if how == "kernel" || how == "audit" { who = how }',
+        "# journald strips the blanks at a line's end and keeps the line as it came in SYSLOG_RAW. Vector makes text",
+        "# of bytes, and one text with [ first of a field that is there twice",
+        'if who == "sshd" {',
+        'raw = ""',
+        'if exists(.SYSLOG_RAW) { raw = string(.SYSLOG_RAW) ?? "[" }',
+        f"if length(said) >= {LOG_SSHD_CUT} || length(raw) >= {LOG_SSHD_CUT} || starts_with(raw, \"[\") || "
+        r"match(raw, r'[\x00-\x08\x0b-\x1f\x7f-\x{9f}\x{fffd}]') { done = true }",
+        "}",
+        "# sudo writes the name first, before any text of the caller; sudo-rs ends a line that it cut with [...]",
+        'if who == "sudo" && ends_with(said, " [...]") {',
+        rf"m, err = parse_regex(said, r'^\s*(?P<user>{table['user']}) : ')",
+        'if err == null {\ndone = true\nout = (string(get(m, ["user"]) ?? "") ?? "") + '
+        '" : sudo cut this line, it is no proof"\n}\n}',
+        *blocks,
+        "}",
+        '. = {"timestamp": time, "host": host, "unit": unit, "priority": priority, "pid": pid, "uid": uid, '
+        r'"message": strip_whitespace(replace(out, r' "'" r'\s+' "'" ', " "))}',
+        ""]).encode()
+
+
 def check_log_ship(args):
     if len(args) != 3:
         raise Refused("log-ship takes the host's name at the door, the bucket's name and its Backblaze region, "
@@ -5971,15 +6238,29 @@ def check_log_ship(args):
 
 
 def log_ship_settings(host, bucket, region):
-    return f"""# ops-root log-ship writes this file at each run: this host's journal to the log store.
+    return f"""# ops-root log-ship writes this file at each run: this host's known lines to the log store.
 data_dir: "{LOG_SHIP_DATA}"
 sources:
   journal:
     type: journald
+transforms:
+  known_lines:
+    type: remap
+    inputs: ["journal"]
+    file: "{LOG_SHIP_FILTER}"
+    drop_on_error: true
+    drop_on_abort: true
+    reroute_dropped: true
+  withheld:
+    type: remap
+    inputs: ["known_lines.dropped"]
+    file: "{LOG_SHIP_FILTER}"
+    drop_on_error: true
+    drop_on_abort: true
 sinks:
   store:
     type: aws_s3
-    inputs: ["journal"]
+    inputs: ["known_lines", "withheld"]
     endpoint: "https://s3.{region}.backblazeb2.com"
     region: "{region}"
     bucket: "{bucket}"
@@ -5996,13 +6277,14 @@ sinks:
 """.encode()
 
 
-def log_ship_unit(binary, conf):
+def log_ship_unit(binary, conf, host):
     return f"""[Unit]
 Description=Ships this host's journal to the log store (ops-root log-ship)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
+Environment=LOG_SHIP_HOST={host}
 EnvironmentFile={LOG_SHIP_ENV}
 UnsetEnvironment={" ".join(LOG_SHIP_UNSET)}
 ExecStartPre={binary} validate --no-environment {conf}
@@ -6092,9 +6374,12 @@ def do_log_ship(req, data):
         finally:
             with contextlib.suppress(OSError):
                 os.remove(archive)
-    replace(conf, log_ship_settings(host, bucket, region), 0o644)
     os.makedirs(P("/etc/systemd/system"), exist_ok=True)
-    replace(f"/etc/systemd/system/{LOG_SHIP_UNIT}", log_ship_unit(binary, conf), 0o644)
+    new = {LOG_SHIP_FILTER: log_filter(), conf: log_ship_settings(host, bucket, region),
+           f"/etc/systemd/system/{LOG_SHIP_UNIT}": log_ship_unit(binary, conf, host)}
+    old = {path: read(path, None) for path in new}
+    for path, text in new.items():
+        replace(path, text, 0o644)
     if env is None:
         if not os.path.isdir(P(os.path.dirname(LOG_SHIP_ENV))):
             os.makedirs(P(os.path.dirname(LOG_SHIP_ENV)), exist_ok=True)
@@ -6105,11 +6390,27 @@ def do_log_ship(req, data):
     status, out = systemctl("restart", LOG_SHIP_UNIT)
     if status != 0:
         _, log = run(["journalctl", "--no-pager", "-o", "cat", "-n", "20", "-u", LOG_SHIP_UNIT], timeout=60)
-        raise Failed(f"{LOG_SHIP_UNIT} did not start: {out.strip()}\n{log[-2000:]}")
+        said = f"{LOG_SHIP_UNIT} did not start: {out.strip()}\n{log[-2000:]}"
+        # The last good files come back, but never settings that send the journal with no filter
+        if None not in old.values() and f'file: "{LOG_SHIP_FILTER}"' in old[conf]:
+            for path, text in old.items():
+                replace(path, text.encode(), 0o644)
+            systemctl("daemon-reload")
+            again, _ = systemctl("restart", LOG_SHIP_UNIT)
+            said += "\nThe files of the run before are back, and the shipper " + \
+                    ("runs with them" if again == 0 else "does not start with them either")
+        raise Failed(said)
     return (f"{LOG_SHIP_UNIT} ships this host's journal to {bucket} under {host}/ with Vector {LOG_SHIP_VERSION}; "
             f"{LOG_SHIP_ENV} " + ("is kept as it was" if env else "is new, with empty key lines") +
             f": key-place puts the writer key there with the old value {hashlib.sha256(b'').hexdigest()}, then "
             f"restart {LOG_SHIP_UNIT}")
+
+
+@form("log-filter", write=False,
+      help="print the log filter that log-ship uses, for a host that runs its own Vector: its SHA-256, then the file")
+def do_log_filter(req, data):
+    text = log_filter()
+    return f"sha256 {hashlib.sha256(text).hexdigest()}\n{text.decode().rstrip()}"
 
 
 # ---- the app's vhost (new-projects plan N7)

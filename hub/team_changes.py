@@ -4813,6 +4813,7 @@ def t_grant_access(agent, a):
                             f"{shown_role(target)} write none of them: give write_shared, or read.")
         # The record of a folder is the folder's own, as the owner's grant writes it (save_google), never a resource id
         phrase, record = f"the {DRIVE_FOLDER_WORD} {link} of {what}", f"drive:{what}/{folder}"
+    before = readiness_holders_before([what] if kind == "repo" else [])
     try:
         result = grant_resource(agent, rid, target, level, phrase, folder=folder)
     except Refusal as e:
@@ -4822,6 +4823,13 @@ def t_grant_access(agent, a):
     # the hold in force and not of the commit alone: a repeat of the same request_id whose first attempt reached the
     # commit and no further finds no record of it, writes that record, and answers what the first attempt would have.
     gave = result["changed"] or resource_recorded(record, target) != level
+    if kind == "repo" and gave:         # route "import" of a project's readiness record (G-19 step 5): checks only read
+        if not result["changed"]:       # the repeat of a call that stopped after its commit: the grant is new here
+            before.get(what, {}).pop(target, None)
+        try:
+            readiness_granted(before)
+        except Exception:
+            print_fault()
     text = (f"{target} {'now has' if gave else 'already had'} {phrase} at level {level}. "
             f"{'Revision ' + result['revision'][:12] + '. ' if gave else ''}"
             f"It gets it in its next task session; a running session keeps what it started with. The grant is the "
