@@ -218,12 +218,13 @@ class Call(threading.local):
     """What a thread knows of the request that it serves now: the session of a tool call (context), the agent that the
     request works for (agent, see TeamLock), the Drive folder that a grant_access call gives, as its account read
     it before LOCK (folder, see grant_folder_ahead), and the answer of the MCP server that an add_mcp_server call
-    saves, as the hub asked it before LOCK (mcp, see manager_mcp_ahead). None for a thread that serves no such
-    request."""
+    saves, as the hub asked it before LOCK (mcp, see manager_mcp_ahead), and the store of a request_secret, as the
+    door read it before LOCK (store, see store_request_ahead). None for a thread that serves no such request."""
     context = None
     agent = None
     folder = None
     mcp = None
+    store = None
     heads = ()              # the conversations whose words this tool call's answer gives (conversation_head)
     hand = None             # the hand of the owner command whose act runs now (command_run, command_actor)
     mail_kept = False       # P2 piece 2: this mail send is the repeat of one whose receipt is kept (mail_send_kept)
@@ -884,12 +885,14 @@ CREATE INDEX IF NOT EXISTS resource_grant_of ON resource_grants(resource, id);
 -- agent, repo, store_kind, store, namespace and name are the request's own, copied at the step open and never
 -- changed by the route. state: creating (open_id is the command that opened it) or made; secret (the key's reference),
 -- remote (the store's item), statement and signature (the owner's signed record, which the door checks) are null
--- until made. One made row for each place in a store and for each item of a store. An agent's delete deletes its
--- rows (AGENT_REMOVAL).
+-- until made. One made row for each place in a store and for each item of a store. An agent that leaves team.json
+-- takes its rows with it (AGENT_REMOVAL, settle_store_keys). target is the row's own copy of the rest of the request,
+-- which goes when its last task ends (secret_waits_end): JSON {path, provider, region, organization, project} and
+-- makes where the Mac made the key, written once at the step open; null in a row of before it.
 CREATE TABLE IF NOT EXISTS store_keys(need INTEGER PRIMARY KEY, agent TEXT NOT NULL, repo TEXT NOT NULL,
   store_kind TEXT NOT NULL, store TEXT NOT NULL, namespace TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL,
   open_id TEXT NOT NULL, secret TEXT, remote TEXT, statement TEXT, signature TEXT, opened REAL NOT NULL, made REAL,
-  updated REAL);
+  updated REAL, target TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS store_key_place ON store_keys(repo, namespace, name) WHERE state='made';
 CREATE UNIQUE INDEX IF NOT EXISTS store_key_remote ON store_keys(remote) WHERE state='made';
 -- D143 (customer-keyed-tools design v5, 4): the owner's yes for one customer action of an agent, as resource_grants

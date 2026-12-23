@@ -1186,8 +1186,9 @@ MCP_RENEW_SOON = 14 * 86400     # seconds before an access that cannot renew end
 MCP_RENEW_EVERY = 600           # seconds between two looks of mcp_renew_sweep
 MCP_DEFINITE_ENDS = ("invalid_grant", "invalid_client", "unauthorized_client")   # a refused refresh that is no outage
 # Only in the hub's memory: each server's access token (with the SHA-256 of the refresh token that it came from), the
-# problem of each server whose refresh the server refused, the pending Connect, and the program checks of
-# POST /ui/mcp/check that wait for a machine's answer. A restart ends them all.
+# problem of each server whose refresh the server refused, the pending Connect, the program checks of
+# POST /ui/mcp/check that wait for a machine's answer, and the renewals that run now (mcp_shared). A restart ends them
+# all.
 MCP = {"tokens": {}, "problems": {}, "pending": None, "probes": {}, "kinds": {}}
 MCP_OPENED = {"last": None}
 MCP_LOCK = threading.Lock()
@@ -1300,12 +1301,93 @@ def mcp_why(e):
     return e.reason or str(e) or "no answer"
 
 
+def mcp_sign_in(entry):
+    """Which sign-in a saved connection is: the id that its Connect gave it (ui_mcp_finish), and its time, which tells
+    apart those from before the id. A new refresh token keeps both. The time alone has whole seconds, and the owner can
+    sign in twice in one."""
+    return entry.get("sign_in"), entry.get("connected_at")
+
+
 def mcp_access(name):
     """A fresh access token of one connected server: (token, expires_at). The hub refreshes it when less than
     MCP_REFRESH seconds are left, keeps it in memory only, and never logs it. Refusal: a Refusal with the reason, and
-    the problem shows on the owner's page until a Connect or a working refresh."""
-    if not LOCK._is_owned():
-        google_vault_ask()
+    the problem shows on the owner's page until a Connect or a working refresh.
+
+    One renewal at a time for each sign-in (mcp_shared): two session starts at the same moment sent the same refresh
+    token, and a server that rotates its refresh tokens takes the second use of one for a theft and ends the whole
+    sign-in. A call waits for a renewal at most as long as one call to the server lasts (mcp.TIMEOUT for the
+    connection, mcp.ANSWER for the answer). That is one limit for the whole call, also when the owner signs in anew
+    meanwhile and a second renewal follows: the helper waits 90 seconds for its answer."""
+    def address():
+        return ((TEAM.get("mcp") or {}).get(name) or {}).get("url")
+    asked, ends = address(), time.monotonic() + mcp.TIMEOUT + mcp.ANSWER
+    access = None
+    while not access:
+        if not LOCK._is_owned():
+            google_vault_ask()
+        entry, access = mcp_held(name)
+        if not access:
+            access = mcp_shared(name, mcp_sign_in(entry), ends)
+            # The last look, by each call for itself: the owner can have acted after the renewal kept its access. The
+            # loop then gives the access of the sign-in that took the place, or the refusal that there is none
+            if mcp_sign_in(mcp_held(name)[0]) != mcp_sign_in(entry):
+                access = None
+    if address() != asked:      # never an access for the address that the caller knows no more
+        raise Refusal(409, MCP_UNCONNECTED)
+    return access
+
+
+def mcp_shared(name, sign_in, ends):
+    """The answer of the one renewal of this sign-in (mcp_sign_in) that runs now, or of a new one when none runs: its
+    access, its refusal, or None when another connection, or none, took the sign-in's place. A call that meets a
+    running renewal sends nothing. It waits until `ends` (time.monotonic), and not at all while its thread holds LOCK:
+    each route of the hub would wait with it, and the renewal needs LOCK to keep what it got. So such a call begins no
+    renewal either.
+
+    A renewal has a thread of its own. A call that comes to its limit leaves, and the renewal still keeps the new
+    refresh token, for the one before works no more. It works for no one agent (TeamLock), so the agent whose call
+    began it can leave the fleet meanwhile. No lock is held while the server is asked, so nothing else waits for it: no
+    other server's renewal, and none of a sign-in that the owner made meanwhile."""
+    none, left = f"the MCP server {name} gave no access now", ends - time.monotonic()
+    if LOCK._is_owned() or left <= 0:
+        raise Refusal(502, none)
+    key = name, sign_in
+    with MCP_LOCK:
+        renewals = MCP.setdefault("renewals", {})
+        running = renewals.get(key)
+        if running is None:
+            # the renewal's end, and its answer: this refusal until then, also when an error of the hub's own ends it
+            running = [threading.Event(), Refusal(502, none)]
+            thread = threading.Thread(target=mcp_renewal, args=(renewals, key, running), name="mcp-renewal",
+                                      daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:        # the system gives no thread now: nothing was sent, and the next call can begin
+                raise Refusal(502, none) from None
+            renewals[key] = running     # the thread takes it out under MCP_LOCK, so never before this
+    running[0].wait(left)
+    got = running[1]
+    if isinstance(got, Refusal):
+        raise Refusal(got.status, str(got))
+    return got
+
+
+def mcp_renewal(renewals, key, running):
+    """The thread of one renewal (mcp_shared): its answer is for each call that waits for it. An error of the hub's own
+    ends the wait too, and is a fault of the hub (thread_fault)."""
+    try:
+        running[1] = mcp_renewed(*key)
+    except Refusal as e:
+        running[1] = e
+    finally:
+        with MCP_LOCK:
+            renewals.pop(key, None)
+        running[0].set()
+
+
+def mcp_held(name):
+    """What the hub holds of one server now: (its saved connection, its access as (token, expires_at), or None when a
+    renewal must come first). Refusal: there is no connection, or its access ended and nothing can renew it."""
     saved, bad = mcp_saved()
     if bad:
         raise Refusal(409, bad)
@@ -1319,33 +1401,32 @@ def mcp_access(name):
                 MCP["problems"][name] = MCP_ENDED
             changed()
             raise Refusal(409, MCP_ENDED)
-        return entry["access_token"], int(ends)
+        return entry, (entry["access_token"], int(ends))
     print_name = hashlib.sha256(entry["refresh_token"].encode()).hexdigest()
     with MCP_LOCK:
         held = MCP["tokens"].get(name)
         if held and held["refresh_sha256"] == print_name and held["expires_at"] - now() > MCP_REFRESH:
-            return held["access_token"], held["expires_at"]
-    def taken(field):
-        """Another call's refresh or the owner took the place of this connection while its server answered."""
-        saved, bad = mcp_saved()
-        return not bad and (mcp_connection(saved, name) or {}).get(field) != entry.get(field)
+            return entry, (held["access_token"], held["expires_at"])
+    return entry, None
 
-    def address():
-        return ((TEAM.get("mcp") or {}).get(name) or {}).get("url")
-    asked = address()
 
-    def again():
-        """The access of the connection that took the place, never for the address that the caller knows no more."""
-        access = mcp_access(name)
-        if address() != asked:
-            raise Refusal(409, MCP_UNCONNECTED)
+def mcp_renewed(name, sign_in):
+    """The renewal of one sign-in (mcp_sign_in), in one thread at a time: its new access, or None when another
+    connection, or none, took its place. What the hub holds is read again first: a renewal that ended after the caller
+    read it has used the refresh token that the caller saw."""
+    entry, access = mcp_held(name)
+    if mcp_sign_in(entry) != sign_in:
+        return None
+    if access:
         return access
+    print_name = hashlib.sha256(entry["refresh_token"].encode()).hexdigest()
     try:
         got = mcp.refresh(entry["token_endpoint"], entry["client_id"], entry.get("client_secret"),
                           entry["refresh_token"], resource=entry.get("resource"))
     except mcp.McpError as e:
-        if taken("refresh_token"):      # the server refused a token that the hub keeps no more: it says nothing of now
-            return again()
+        saved, bad = mcp_saved()
+        if not bad and mcp_sign_in(mcp_connection(saved, name) or {}) != sign_in:
+            return None                 # the server refused a sign-in that the hub keeps no more
         if e.why == "token_form":       # the hub refused what the server gave, and a new Connect gets the same
             with MCP_LOCK:
                 MCP["problems"][name] = mcp.TOKEN_FORM_SAYS
@@ -1359,31 +1440,30 @@ def mcp_access(name):
         changed()
         log("owner", f"the MCP server {name} refused the saved access: {mcp_why(e)}")
         raise Refusal(502, f"the MCP server {name} refused the saved access: {mcp_why(e)}") from None
-    if taken("connected_at"):           # this access is of the account that the owner left
-        return again()
-    if got["refresh_token"] != entry["refresh_token"]:      # a server that rotates its refresh token
-        if not LOCK._is_owned():
-            google_vault_ask()
-        with LOCK:
-            saved, bad = mcp_saved()
-            kept = None if bad else mcp_connection(saved, name)
-            if kept and kept.get("connected_at") == entry.get("connected_at"):
-                servers = dict(saved["servers"])
-                servers[name] = dict(servers[name], refresh_token=got["refresh_token"])
-                try:
-                    mcp_store(dict(saved, servers=servers))
-                except GoogleKeyError as e:
-                    log("hub", f"could not keep the rotated refresh token of {name} in the MCP file "
-                               f"({e.strerror or type(e).__name__})")
-                else:
-                    mcp_fingerprints(name, got["refresh_token"], "", rotated=True)
-                    print_name = hashlib.sha256(got["refresh_token"].encode()).hexdigest()
-    with MCP_LOCK:
-        MCP["tokens"][name] = {"access_token": got["access_token"], "expires_at": got["expires_at"],
-                               "refresh_sha256": print_name}
-        MCP.setdefault("ended", {}).pop(name, None)
-        if MCP["problems"].pop(name, None) is not None:
-            changed()
+    google_vault_ask()
+    with LOCK:      # the look and what is kept in one hold: no Connect, Disconnect or new address comes between them
+        saved, bad = mcp_saved()
+        if bad:     # nothing says whose access this is now
+            raise Refusal(409, bad)
+        if mcp_sign_in(mcp_connection(saved, name) or {}) != sign_in:       # it is of the account that the owner left
+            return None
+        if got["refresh_token"] != entry["refresh_token"]:      # a server that rotates its refresh token
+            servers = dict(saved["servers"])
+            servers[name] = dict(servers[name], refresh_token=got["refresh_token"])
+            try:
+                mcp_store(dict(saved, servers=servers))
+            except GoogleKeyError as e:
+                log("hub", f"could not keep the rotated refresh token of {name} in the MCP file "
+                           f"({e.strerror or type(e).__name__})")
+            else:
+                mcp_fingerprints(name, got["refresh_token"], "", rotated=True)
+                print_name = hashlib.sha256(got["refresh_token"].encode()).hexdigest()
+        with MCP_LOCK:
+            MCP["tokens"][name] = {"access_token": got["access_token"], "expires_at": got["expires_at"],
+                                   "refresh_sha256": print_name}
+            MCP.setdefault("ended", {}).pop(name, None)
+            if MCP["problems"].pop(name, None) is not None:
+                changed()
     return got["access_token"], got["expires_at"]
 
 

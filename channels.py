@@ -53,6 +53,8 @@ WA_CAPTION = 1024           # WhatsApp: a text this short is the caption of a me
 FILE_MOST = 25 << 20        # bytes of one file of a message: the hub's own limit (hub.CHAT_FILE_MAX)
 OUTBOX = "outbox"           # beside the sessions: the files of the messages that are being sent, mode 600
 INBOX = "inbox"             # beside the sessions: the files that wa-link downloaded for the bridge, mode 600
+POSITIONS = ".at"           # beside the events of the journal: the positions of a Discord account (Discord.save)
+HELD_MOST = 500             # Discord: the live messages that wait in memory, at most, while the journal takes none
 # The files that a person's or the owner's message brings (the design "Files from chat apps to agents", version 2, of
 # 20 November 2026, and the owner's words of that day: "does it accept multiple files, images etc? it should"): the
 # bridge uploads each file of a message, of any type, to POST /bridge/files before the message's own POST
@@ -135,6 +137,8 @@ TELEGRAM_WAITS = 5          # Telegram: waits of retry_after for one part before
 BACKOFF_FIRST, BACKOFF_MAX = 1.0, 60.0
 TOKEN_POLL = 5              # how often a Discord account looks for a new token file (16.4: it starts within 15 s)
 INVALID_WAIT = (1.0, 5.0)   # Discord: wait this long after INVALID_SESSION
+ORDER_WAIT = 3              # Discord: a live message waits at most this long for what its chat missed before it
+GATEWAY_END = 3             # Discord: a stop waits at most this long, for all accounts, for the Gateway's threads
 SEND_TRIES = 3              # Discord: tries of one part with the same nonce when no answer comes
 WA_SEND_TIMEOUT = 25        # WhatsApp: wait this long for wa-link's "sent" event (4 parts stay under the hub's 120)
 WA_STABLE = 60              # a wa-link that ran this long starts its backoff again
@@ -364,6 +368,18 @@ def tg_plain(text):
 def wa_message_id(db, item_id, n):
     """The WhatsApp message ID of part n of an outbound item: the same for each try (15.11)."""
     return "3EB0" + hashlib.sha256(f"{db}:{item_id}:{n}".encode()).hexdigest()[:16].upper()
+
+
+def discord_ids(event):
+    """(chat, message ID as a number) of a journal event of Discord's, else None: an ID of Telegram's has a colon, and a
+    chat of WhatsApp's an @."""
+    chat, mid = str(event.get("chat") or ""), str(event.get("id") or "")
+    return (chat, int(mid)) if SNOWFLAKE.match(chat) and SNOWFLAKE.match(mid) else None
+
+
+def snowflake_at(seconds):
+    """The first ID that Discord could give at this time: a page can begin after it as after a message's own."""
+    return (int(seconds * 1000) - 1420070400000) << 22
 
 
 def snowflake_time(message_id):
@@ -884,27 +900,60 @@ class Journal:
         self.lock = threading.Lock()
         for name in os.listdir(folder):
             if name.endswith(".tmp"):       # a write that a crash cut off: its platform got no confirmation
-                os.unlink(os.path.join(folder, name))
+                with contextlib.suppress(FileNotFoundError):    # one of a bridge that still runs, whole meanwhile
+                    os.unlink(os.path.join(folder, name))
+
+    def path(self, aid, message):
+        return os.path.join(self.folder, aid + "-" + hashlib.sha256(str(message).encode()).hexdigest()[:32] + ".json")
 
     def write(self, event):
-        name = event["account"] + "-" + hashlib.sha256(str(event["id"]).encode()).hexdigest()[:32] + ".json"
-        path = os.path.join(self.folder, name)
+        path = self.path(event["account"], event["id"])
         with self.lock:
-            if os.path.exists(path):        # the same message waits already (a live event and a catch-up)
-                return path
-            tmp = path + ".tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"at": time.time(), "event": event}, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.rename(tmp, path)
-            folder = os.open(self.folder, os.O_RDONLY)
-            try:
-                os.fsync(folder)
-            finally:
-                os.close(folder)
+            if not os.path.exists(path):    # else the same message waits already (a live event and a catch-up)
+                self.put(path, {"at": time.time(), "event": event})
         return path
+
+    def put(self, path, value):
+        """`value` as JSON in `path`, whole and on the disk when this returns. No two threads write one path at once,
+        but two bridges can, for the moment that both run: the file that is not whole yet has a name of its process."""
+        tmp = f"{path}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.rename(tmp, path)
+        folder = os.open(self.folder, os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+
+    def put_positions(self, aid, removed, chats):
+        """The positions of an account's chats, beside the events: pending reads no such file, nor does an older
+        bridge. One thread writes it at a time (Discord.save), so it waits for no event's write."""
+        self.put(os.path.join(self.folder, aid + POSITIONS), {"removed": removed, "chats": chats})
+
+    def positions(self, aid):
+        """(`removed`, `chats`) of put_positions, or (None, None): there is no file, or none that can be read, and the
+        hub's word stands alone (Discord.know)."""
+        try:
+            with open(os.path.join(self.folder, aid + POSITIONS), encoding="utf-8") as f:
+                kept = json.load(f)
+            removed, chats = kept["removed"], {chat: at for chat, at in kept["chats"].items()
+                                               if SNOWFLAKE.match(chat) and isinstance(at, int)}
+            if removed is None or isinstance(removed, (int, float)):
+                return removed, chats
+        except FileNotFoundError:
+            return None, None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        log(f"journal: {aid}{POSITIONS} cannot be read")
+        return None, None
+
+    def forget_positions(self, aid):
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(self.folder, aid + POSITIONS))
 
     def pending(self):
         """[(path, event)], oldest first."""
@@ -1195,6 +1244,13 @@ class Account:
     def claim(self):
         """Before its start: what an account of this ID left on the disk is not this account's."""
 
+    def settled(self, event):
+        """The hub stored an event of this account, or refused it for good, and the event left the journal."""
+
+    def covers(self, event, tried):
+        """Whether the hub can have an event of the journal now (Bridge.goes)."""
+        return True
+
     def set_state(self, state, error=None):
         self.bridge.set_state(self, {"id": self.id, "state": state, "user": self.user, "name": self.name,
                                      "application_id": self.application_id, "error": error[:300] if error else None})
@@ -1351,8 +1407,26 @@ class _Reconnect(Exception):
     pass
 
 
+class Place:
+    """How far the bridge is in one Discord chat. `read`: each message up to this ID is in `open`, or has the hub's last
+    word, or is left out (Discord.on_message). `open`: the messages that wait for the hub's word. `level`: whether this
+    session read the chat to its end, so that a live message is the next one after `read`; None while it reads
+    (Discord.read_chat)."""
+    def __init__(self, read, level=False):
+        self.read, self.level, self.open = read, level, set()
+
+    def position(self):
+        """The hub gave its last word on each message up to this ID: a bridge that starts later reads on from here."""
+        return min([self.read] + [mid - 1 for mid in self.open])
+
+
 class Discord(Account):
-    """One bot: one Gateway connection (DIRECT_MESSAGES only) and the REST calls."""
+    """One bot: one Gateway connection (DIRECT_MESSAGES only) and the REST calls.
+
+    After each new session the bridge reads what its chats missed (catch_up). The hub's last message of a chat does not
+    say from where: it can be a live one that came before the missed ones. So the bridge keeps a position of its own for
+    each chat (Place). Only the hub's answers move it, and it is on the disk before a message of its chat goes to the
+    journal. The hub takes a message that comes again only once."""
     app = "discord"
     sends_files = True          # with the last part of a message (CHAT-APPS.md 20)
 
@@ -1362,9 +1436,40 @@ class Discord(Account):
         self._opened = [None]
         self.rest = DiscordREST(bridge.api, self.token)
         self.session_id = self.resume_url = self.seq = None
-        self.ws = None
+        self.ws = self.conn = None
         self.backoff = Backoff()
         self.dms = {}               # (token digest, user ID) -> DM channel ID; a new token can be another bot
+        self.named = conf.get("chats")          # the hub's word on the chats when this account started (know)
+        self.began, self.knew = time.time(), True       # then, or since when the sessions are new to `know`
+        self.places, self.saved = {}, None      # chat -> Place, and chat -> the position that is on the disk
+        self.claimed = False                    # whether `places` holds what a stop left (claim)
+        self.lock = threading.RLock()           # of both: nothing is written under it, so the Gateway waits for no disk
+        self.saving = threading.Lock()          # the positions are written once at a time (save), never under `lock`
+        self.behind = threading.Event()         # chats wait to be read (read_loop)
+        self.held, self.until = [], 0.0         # the live messages that wait, and the end of the wait for their order
+        self.arrived = threading.Event()        # one came, or can go now (write_loop)
+        self.writing = threading.Lock()         # one of them is written at a time (write_next)
+
+    def start(self):
+        super().start()
+        threading.Thread(target=self.read_loop, daemon=True).start()
+        threading.Thread(target=self.write_loop, daemon=True).start()
+
+    def stop(self):
+        while self.write_next(ends=True):
+            pass
+        with self.saving:                       # after it, no thread of this account saves a position
+            self.stopping.set()
+        super().stop()
+        self.behind.set()
+        self.arrived.set()
+        if self.conn:                           # its thread can still have a message that no list holds yet
+            begun, most = time.monotonic(), self.bridge.gateway_end
+            self.conn.done.wait(most)
+            if self.bridge.stopping.is_set():   # the next account waits for as long as this one left
+                self.bridge.gateway_end = max(0.0, most - (time.monotonic() - begun))
+        while self.write_next(ends=True):       # what came until the connection ended: a chat that nobody knew has
+            pass                                # only this event on the disk (claim)
 
     def token(self):
         got, form = open_hub_file(self.token_path, f"chat-apps/{self.id}.json", cache=self._opened)
@@ -1403,7 +1508,8 @@ class Discord(Account):
         except (OSError, WSError, WSClosed) as e:
             log(f"discord {self.id}: cannot open the Gateway ({type(e).__name__})")
             return None
-        self.ws, conn = ws, _Connection()
+        conn = _Connection()
+        self.ws, self.conn = ws, conn           # both before the look at `stopping`: a stop ends and awaits them
         threading.Thread(target=self.watch_token, args=(ws, conn, token), daemon=True).start()
         try:
             if self.stopping.is_set():
@@ -1484,7 +1590,13 @@ class Discord(Account):
         if op == 0:
             kind, d = msg.get("t"), msg.get("d") or {}
             if kind == "READY":
-                self.session_id = d.get("session_id")
+                with self.lock:         # a chat can have messages that no session brought, until it is read again
+                    self.session_id, self.until = d.get("session_id"), time.monotonic() + ORDER_WAIT
+                    if self.knew:       # else the session before this one ended before `know` had its turn
+                        self.began, self.knew = time.time(), False
+                    self.place_held()
+                    for place in self.places.values():
+                        place.level = False
                 self.resume_url = d.get("resume_gateway_url") or None
                 user = d.get("user") or {}
                 self.user = str(user.get("id") or "") or None
@@ -1493,7 +1605,7 @@ class Discord(Account):
                 self.backoff.reset()
                 self.set_state("connected")
                 log(f"discord {self.id}: new session")
-                threading.Thread(target=self.catch_up, args=(self.session_id,), daemon=True).start()
+                self.behind.set()
             elif kind == "RESUMED":
                 self.backoff.reset()
                 self.set_state("connected")
@@ -1512,19 +1624,20 @@ class Discord(Account):
         elif op == 11:
             conn.acked = True
 
-    def on_message(self, d):
+    def on_message(self, d, take=None):
         """A direct message from a person goes to the journal. Bots, the bot itself, servers and system messages
         do not. Its files, or a forward's (those of its first snapshot), go as `media`: each one's CDN address, name,
         type and size, which the bridge fetches and uploads before the message (Bridge.files_up). A forward (its
         reference of type 1, or its snapshots) is `forwarded`; a reply (type 19) gives the ID of the message that it
         answers as `reply_to`. An edit (MESSAGE_UPDATE) and a reaction never come here:
-        dispatch takes only MESSAGE_CREATE, and INTENTS asks for no reaction."""
+        dispatch takes only MESSAGE_CREATE, and INTENTS asks for no reaction. `take` brings it to the journal: live, or
+        keep for one that the bridge read. False when it did not."""
         author = d.get("author") or {}
         if d.get("guild_id") or d.get("type", 0) not in (0, 19) or author.get("bot") or author.get("system"):
-            return
+            return True
         sender, mid, chat = str(author.get("id") or ""), str(d.get("id") or ""), str(d.get("channel_id") or "")
-        if not sender or not mid or not chat or sender == self.user:
-            return
+        if not sender or not SNOWFLAKE.match(mid) or not SNOWFLAKE.match(chat) or sender == self.user:
+            return True
         attachments, words = d.get("attachments") or [], d.get("content") or ""
         snapshots = d.get("message_snapshots")
         if not attachments and not words and isinstance(snapshots, list) and snapshots and \
@@ -1546,10 +1659,10 @@ class Discord(Account):
             kind = "other"
         files = [media(a.get("filename"), a.get("content_type"), a.get("size"), url=str(a.get("url") or ""))
                  for a in (attachments if isinstance(attachments, list) else []) if isinstance(a, dict)]
-        self.bridge.inbound(with_media({"account": self.id, "id": mid, "chat": chat, "group": False, "sender": sender,
-                                        "sender_alt": None, "sender_name": author.get("username"), "bot": False,
-                                        "from_me": False, "kind": kind, "text": str(words), "forwarded": forwarded,
-                                        "reply_to": reply_to, "ts": snowflake_time(mid)}, files))
+        return (take or self.live)(with_media(
+            {"account": self.id, "id": mid, "chat": chat, "group": False, "sender": sender, "sender_alt": None,
+             "sender_name": author.get("username"), "bot": False, "from_me": False, "kind": kind, "text": str(words),
+             "forwarded": forwarded, "reply_to": reply_to, "ts": snowflake_time(mid)}, files))
 
     def fetch_media(self, f, timeout):
         """An HTTPS GET of the file's address on Discord's CDN, which Discord signed itself: no token goes with it."""
@@ -1558,37 +1671,289 @@ class Discord(Account):
             raise Missed("download", "not an address of Discord's CDN")
         return download(url, timeout, {"User-Agent": USER_AGENT})
 
+    # The way of a message into the journal, and the positions of the chats (Place)
+
+    def claim(self):
+        """Before its start: where each chat is read on from. The positions of an account that left the fleet are not
+        this one's (WhatsApp.claim says why only a later time counts)."""
+        removed, saved = self.bridge.journal.positions(self.id)
+        if removed_later(self.removed, removed):
+            saved = None
+        elif removed is not None:
+            self.removed = removed
+        with self.lock:
+            self.saved = saved
+            self.places = {chat: Place(at) for chat, at in (saved or {}).items()}
+            for _, event in self.bridge.journal.pending():
+                ids = discord_ids(event) if event.get("account") == self.id else None
+                if ids and removed_later(snowflake_time(ids[1]), self.removed):
+                    self.places.setdefault(ids[0], Place(ids[1] - 1)).open.add(ids[1])
+            self.know(self.named)
+            self.claimed = True
+        self.save()
+
+    def know(self, chats):
+        """Under the lock: the hub names each chat of its last 7 days, with the message that it stored last. A chat is
+        read on from its position, or from the hub's message when that is the earlier one (a hub from a backup). One
+        that the hub does not name is read on too, but not from longer ago than the 7 days, unless a message of it waits
+        for the hub: a bot that was off for months brings no old messages. A message of the present session says nothing
+        about the time before it, so it changes neither. A chat that this session read stays as it is."""
+        mine = [c for c in chats or [] if isinstance(c, dict) and c.get("account") == self.id]
+        named = dict(filter(None, (discord_ids({"chat": c.get("chat"), "id": c.get("last")}) for c in mine)))
+        for chat, last in named.items():
+            self.places.setdefault(chat, Place(last))
+        week, began = snowflake_at(time.time() - 7 * 86400), snowflake_at(self.began)
+        for chat, place in self.places.items():
+            if not place.level:
+                place.read = min(place.position(), named.get(chat, place.read))
+                if min([named.get(chat, began), *place.open]) >= began:
+                    place.read = max(place.read, week)
+
+    def place_held(self, *events):
+        """Under the lock: a chat that nobody knew begins before its first live message, also while that one waits."""
+        for event in (*self.held, *events):
+            self.places.setdefault(event["chat"], Place(int(event["id"]) - 1))
+
+    def save(self):
+        """The positions go to the disk, when one changed. An account that stopped saves none: the file is of the next
+        one of its ID then."""
+        with self.saving:
+            with self.lock:
+                now = {chat: place.position() for chat, place in self.places.items()}
+                if now == self.saved or self.stopping.is_set():
+                    return
+                # until this write is over, the old or the new position is on the disk: keep goes by the later one
+                self.saved = {chat: max(at, now.get(chat, at)) for chat, at in (self.saved or {}).items()} or None
+            try:
+                self.bridge.journal.put_positions(self.id, self.removed, now)
+                self.saved = now        # only now: a message that needs it on the disk waits for this write (keep)
+            except OSError as e:
+                self.saved = None       # the next one writes again
+                log(f"journal: cannot write the positions of {self.id} ({type(e).__name__})")
+
+    def keep(self, event):
+        """A message goes to the journal, once a position before it is on the disk. False when the journal did not take
+        it: the position stays before it until the hub has it. When only the positions cannot be written, the journal
+        takes the message, and the hub gets it once that hides none before it (covers)."""
+        chat, mid = event["chat"], int(event["id"])
+        with self.lock:
+            place = self.places.get(chat)
+            if place is None:       # a chat that was never seen: nothing before its first message is read
+                place = self.places[chat] = Place(mid - 1, level=True)
+            place.open.add(mid)
+            if place.level:
+                place.read = max(place.read, mid)
+        if not self.on_disk(chat, mid):
+            self.save()
+        return self.bridge.inbound(event)
+
+    def on_disk(self, chat, mid):
+        """Whether the position on the disk is before each message of the chat, up to this one, that the hub lacks."""
+        with self.lock:
+            return (self.saved or {}).get(chat, mid) <= self.places[chat].position()
+
+    def covers(self, event, tried):
+        """The hub's word on a chat is the message that it stored last, so the next bridge finds none that is missing
+        before that one, unless a position on the disk is before it. Without such a position, the message waits until
+        each one before it is in the journal or has the hub's last word. `tried` holds the accounts that did so in
+        this round of the journal: a disk that takes no position is asked once."""
+        chat, mid = discord_ids(event)
+        with self.lock:
+            place = self.places.get(chat)
+            if not place:           # after the claim: one from before the account left the fleet and was added again
+                return self.claimed
+            if self.on_disk(chat, mid):
+                return True
+            before = [m for m in place.open if m < mid] if mid <= place.read else None
+        if before is not None and all(os.path.exists(self.bridge.journal.path(self.id, m)) for m in before):
+            return True
+        if self.id in tried:
+            return False
+        tried.add(self.id)
+        self.save()
+        return self.on_disk(chat, mid)
+
+    def settled(self, event):
+        ids = discord_ids(event)
+        with self.lock:
+            place = self.places.get(ids[0]) if ids else None
+            if not place or ids[1] not in place.open:
+                return
+            place.open.discard(ids[1])
+            last = place.level and not place.open       # else the reading saves it (read_chat)
+        if last:
+            self.save()
+
+    def live(self, event):
+        """A live message waits in memory for write_loop: the Gateway's thread also takes the answers to the heartbeats,
+        so it waits for no disk and for no order. When the journal takes nothing for so long that HELD_MOST messages
+        wait, the newest one is let go. That loses nothing: the position of its chat stays before it, and the chat is
+        read again from there."""
+        if len(self.held) < HELD_MOST:
+            self.held.append(event)
+            self.arrived.set()
+            return True
+        with self.lock:
+            self.place_held(event)
+            self.places[event["chat"]].level = False
+        self.behind.set()
+        log(f"discord {self.id}: {HELD_MOST} messages wait for the journal; {event['id']} is read again later")
+        return False
+
+    def write_next(self, ends=False):
+        """The first live message that can go to the journal goes there: one of a chat that misses nothing before it, or
+        any one when the wait for the order is over. When the bridge `ends`, also one that no position on the disk is
+        before; any other one that waits stays out, and the next bridge reads it after what its chat missed. None when
+        there is none, False when the disk did not take it: then it stays the first one of its chat."""
+        with self.writing:
+            with self.lock:
+                late, places, saved = time.monotonic() >= self.until, self.places, self.saved or {}
+                n = next((n for n, event in enumerate(self.held) if late or event["chat"] not in places or
+                          places[event["chat"]].level or
+                          ends and saved.get(event["chat"], int(event["id"])) >= int(event["id"])), None)
+            if n is None:
+                return None
+            if not self.keep(self.held[n]):
+                return False
+            del self.held[n]        # nobody else takes one out, and a new one comes at the end
+            return True
+
+    def write_loop(self):
+        """Writes the live messages into the journal, those of one chat in their order. After a new session, one of a
+        chat that is not read yet waits for that, at most ORDER_WAIT seconds, so that it comes after what the chat
+        missed. If the bridge ends meanwhile, it is read again: the position of its chat is before it."""
+        backoff = Backoff()
+        while not self.stopping.is_set():
+            try:
+                wrote = self.write_next()
+            except Exception as e:      # a fault here must not end the writing for good
+                log(f"discord {self.id}: the write of a live message raised {type(e).__name__}")
+                wrote = False
+            if wrote:
+                backoff.reset()
+            elif wrote is False:
+                self.stopping.wait(backoff.next())
+            else:
+                self.arrived.wait(max(0.0, self.until - time.monotonic()) if self.held else None)
+                self.arrived.clear()
+
+    def end_wait(self, session):
+        """The live messages wait for no order any more in this session. A reading that the bridge's stop ended says
+        nothing about the order."""
+        with self.lock:
+            if self.session_id == session and not self.stopping.is_set():
+                self.until = 0.0
+        self.arrived.set()
+
+    # The reading of what the chats missed
+
+    def read_loop(self):
+        """Reads the chats after each new session, and after a live message was let go. It is one thread for the
+        account's whole life, so two never read at a time, and the reading of a session ends with the session."""
+        while True:
+            self.behind.wait()
+            self.behind.clear()
+            if self.stopping.is_set():
+                return
+            try:
+                self.catch_up(self.session_id)
+            except Exception as e:      # a fault here must not end the reading for good
+                log(f"discord {self.id}: the catch-up raised {type(e).__name__}")
+                self.lasts(self.session_id, BACKOFF_MAX)
+                self.behind.set()
+
+    def lasts(self, session, seconds=0):
+        """Whether the account still has this session, after a wait that the session's end cuts short."""
+        end = time.monotonic() + seconds
+        while self.session_id == session and not self.stopping.is_set():
+            left = end - time.monotonic()
+            if left <= 0:
+                return True
+            self.stopping.wait(min(left, 1))
+        return False
+
     def catch_up(self, session):
-        """After a new session (not a resume): read each known chat after its last stored message."""
+        """After a new session (not a resume): reads each known chat on from its position to its end. A chat of which
+        Discord gave no page, or the journal did not take a message, is read on after a wait (Backoff), as long as the
+        session lasts, and the other chats are read meanwhile; only a rate limit holds them too (DiscordREST.call). One
+        that Discord does not let this bot read is asked for once, and keeps its position for the next session."""
         backoff = Backoff()
         while True:
-            if self.stopping.is_set() or self.session_id != session:
+            if not self.lasts(session):
                 return
             code, config = self.bridge.hub.call("GET", "/bridge/config")
             if code == 200:
                 break
-            self.stopping.wait(backoff.next())
-        chats = [c for c in config.get("chats") or [] if isinstance(c, dict) and c.get("account") == self.id]
-        count = 0
-        for c in chats:
-            chat, after = str(c.get("chat") or ""), str(c.get("last") or "")
-            if not SNOWFLAKE.match(chat) or not SNOWFLAKE.match(after):
-                continue
-            while not self.stopping.is_set() and self.session_id == session:
-                code, _, page = self.rest.call("GET", f"/channels/{chat}/messages?after={after}&limit=100")
-                if code != 200 or not isinstance(page, list):
-                    log(f"discord {self.id}: catch-up of chat {chat} failed ({code})")
-                    break
-                page = sorted((m for m in page if isinstance(m, dict) and SNOWFLAKE.match(str(m.get("id") or ""))),
-                              key=lambda m: int(m["id"]))
-                for m in page:
-                    m.setdefault("channel_id", chat)
-                    self.on_message(m)
-                count += len(page)
-                if len(page) < 100:
-                    break
-                after = page[-1]["id"]
+            self.end_wait(session)          # the hub is away: the live messages wait on the disk
+            self.lasts(session, backoff.next())
+        with self.lock:
+            self.know(config.get("chats"))
+            self.knew = True
+        backoff.reset()
+        chats, closed, count = set(), set(), 0
+        while self.lasts(session):
+            with self.lock:
+                left = [chat for chat, place in sorted(self.places.items(), key=lambda x: -x[1].read)
+                        if not place.level and chat not in closed]      # the quiet chats last
+            chats.update(left)
+            again = False
+            for chat in left:
+                n, code = self.read_chat(chat, session)
+                count += n
+                if 400 <= code < 500 and code != 429:
+                    closed.add(chat)
+                elif code != 200:
+                    again = True
+            if not again:
+                break
+            self.lasts(session, backoff.next())
+        self.end_wait(session)
         log(f"discord {self.id}: catch-up read {count} message(s) in {len(chats)} chat(s)")
+
+    def read_chat(self, chat, session):
+        """Reads a chat on from its position, page by page: (the messages read, Discord's code). 200 only when the chat
+        is read to its end; 0 when it is not, and Discord gave no other code."""
+        place, count = self.places[chat], 0
+        while True:
+            with self.lock:
+                if not self.lasts(session):
+                    return count, 0
+                after, place.level = place.read, None
+                gone = {mid for mid in place.open if mid > after}
+            code, _, page = self.rest.call("GET", f"/channels/{chat}/messages?after={after}&limit=100")
+            if code != 200 or not isinstance(page, list):
+                log(f"discord {self.id}: catch-up of chat {chat} failed ({code})")
+                return count, 0 if code == 200 else code
+            for m in sorted((m for m in page if isinstance(m, dict) and SNOWFLAKE.match(str(m.get("id") or ""))),
+                            key=lambda m: int(m["id"])):
+                m.setdefault("channel_id", chat)
+                if not self.lasts(session):
+                    return count, 0
+                try:
+                    kept = self.on_message(m, self.keep)
+                except (ValueError, KeyError, TypeError, AttributeError) as e:
+                    kept = True             # no message as Discord gives them: it must not hold the ones after it
+                    log(f"discord {self.id}: message {m['id']} cannot be read ({type(e).__name__}); left out")
+                if not kept:
+                    return count, 0
+                with self.lock:
+                    place.read = max(place.read, int(m["id"]))
+                gone.discard(int(m["id"]))
+                count += 1
+            # one that waited, that Discord does not give any more and that the journal does not hold was deleted
+            gone = {mid for mid in gone if (len(page) < 100 or mid < place.read) and
+                    not os.path.exists(self.bridge.journal.path(self.id, mid))}
+            with self.lock:
+                place.open -= gone
+                same = place.read == after
+                level = place.level = len(page) < 100 and place.level is None   # else a live one was let go meanwhile
+            self.save()
+            self.bridge.inbound_due.set()       # a message in the journal can have waited for this page (covers)
+            if level:
+                self.arrived.set()
+                return count, 200
+            if len(page) < 100 or same:
+                return count, 0
 
     def dm_channel(self, user):
         """(the DM channel with a user, None), or (None, error). Discord gives the same channel each time
@@ -2751,7 +3116,9 @@ class Bridge:
         self.accounts = {}
         self.states = {}
         self.configured, self.version = False, None
+        self.off = None             # the Discord accounts that are turned off; None before the first configuration
         self.inbound_due = threading.Event()
+        self.gateway_end = GATEWAY_END      # what is left of it (Discord.stop)
         # files_up's memory, in this process only (the journal does not change): for each journal path, when the hub
         # took each file ("up", by its number) and the attempts that it kept each one ("tries"; 0 is the hub's
         # question); and (path, number, bytes) of the one file whose upload got no answer, which goes again as it is
@@ -2790,14 +3157,16 @@ class Bridge:
     def inbound_loop(self):
         """Post the journal to the hub, oldest first, until the hub answers. Replays what a restart left. The files of
         a message go up first, at each attempt (files_up), and the message goes with the codes of those that did not
-        and without its `media`."""
+        and without its `media`. One that cannot go yet (goes) holds no other one."""
         backoff = Backoff()
         while not self.stopping.is_set():
             self.inbound_due.clear()
-            retry = False
+            retry, tried = False, set()
             for path, event in self.journal.pending():
                 if self.stopping.is_set():
                     return
+                if not self.goes(event, tried):
+                    continue        # what lets it go sets inbound_due, and a disk that is good again is seen in 30 s
                 where = f"{event.get('account')} {event.get('id')}"
                 missed = self.files_up(path, event, where)
                 if missed is None:
@@ -2811,11 +3180,14 @@ class Bridge:
                     self.journal.remove(path)
                     self.forget_files(path)
                     log(f"inbound {where}: {answer.get('result')}")
+                    self.settled(event)
                 elif code in (400, 413) or (code == 409 and answer.get("error") == "unknown chat app account"):
                     # a bad event, or one of an account that the hub does not have (any more): it never gets in
                     self.journal.remove(path)
                     self.forget_files(path)
                     log(f"inbound {where}: the hub refused the event ({code}); removed")
+                    if code != 409:             # that is no word on the message: no position goes past it
+                        self.settled(event)
                 elif code == 409:
                     retry = True
                     log(f"inbound {where}: the hub does not know the account yet; kept")
@@ -2828,6 +3200,23 @@ class Bridge:
             else:
                 backoff.reset()
                 self.inbound_due.wait(30)
+
+    def goes(self, event, tried):
+        """Whether the hub can have this event of the journal now. One of Discord's waits until its account knows it and
+        the hub's word on its chat can hide none before it (Discord.covers). One of an account that is turned off waits
+        until it is on again: the hub would take it and give it to no agent, and nothing would show what is missing
+        before it. One of an account that left the fleet goes, and the hub refuses it."""
+        if not discord_ids(event):
+            return True
+        aid = str(event.get("account") or "")
+        with self.lock:
+            account, off = self.accounts.get(aid), self.off
+        if account:
+            return account.covers(event, tried)
+        if off is None and aid not in tried:
+            tried.add(aid)
+            log(f"inbound {aid} {event.get('id')}: the bridge does not run its account yet; kept")
+        return off is not None and aid not in off and not self.stopping.is_set()       # a stop empties `accounts`
 
     def files_up(self, path, event, where):
         """The files of an inbound event (its `media`), in their order and numbered 1 to FILES_IN, each held to its chat
@@ -2988,6 +3377,12 @@ class Bridge:
             (f"; missed {', '.join(missed)}" if missed else ""))
         return missed
 
+    def settled(self, event):
+        with self.lock:
+            account = self.accounts.get(str(event.get("account") or ""))
+        if account:
+            account.settled(event)
+
     def forget_files(self, path):
         """files_up's memory of an entry that left the journal."""
         self.files_seen.pop(path, None)
@@ -3001,7 +3396,7 @@ class Bridge:
         if code != 200 or not isinstance(config.get("accounts"), list):
             log(f"cannot read /bridge/config ({code or config.get('error') or 'no answer'})")
             return False
-        want = {}
+        want, off = {}, set()
         for conf in config["accounts"]:
             aid = str((conf or {}).get("id") or "") if isinstance(conf, dict) else ""
             if not ACCOUNT_ID.match(aid) or conf.get("app") not in APPS:
@@ -3009,6 +3404,8 @@ class Bridge:
                 continue
             if conf.get("enabled", True) is not False:
                 want[aid] = conf
+            elif conf["app"] == "discord":
+                off.add(aid)
         # The accounts that the hub saw leave the fleet (CHAT-APPS.md 18.4). Only its word ends a phone's link and
         # deletes a session: an account that is turned off, or that a configuration only does not name, keeps both.
         known = {str(conf.get("id") or "") for conf in config["accounts"] if isinstance(conf, dict)}
@@ -3025,10 +3422,11 @@ class Bridge:
                 self.states.pop(account.id, None)
             # A bridge that stops while it reads this starts no account: nothing ends one that starts after its stop.
             started = [] if self.stopping.is_set() else \
-                [APPS[conf["app"]](self, conf) for aid, conf in want.items() if aid not in self.accounts]
+                [APPS[conf["app"]](self, dict(conf, chats=config.get("chats")))
+                 for aid, conf in want.items() if aid not in self.accounts]
             for account in started:
                 self.accounts[account.id] = account
-            self.configured, self.version = True, config.get("version")
+            self.configured, self.version, self.off = True, config.get("version"), off
         for account in stopped:
             leaves = account.id in left or account.id in again
             if leaves:
@@ -3039,12 +3437,14 @@ class Bridge:
                 log(f"account {account.id}: its session file is removed")
         # A session of an account that left while no account of it ran here (the bridge was down, or it was off).
         for aid in sorted(left):
+            self.journal.forget_positions(aid)
             if forget_store(self.folder, aid):
                 log(f"account {aid}: its session file is removed")
         for account in started:
             account.claim()
             account.start()
             log(f"account {account.id}: started ({account.app})")
+        self.inbound_due.set()
         if stopped:
             self.status_due.set()
         return True

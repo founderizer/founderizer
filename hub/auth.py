@@ -2250,6 +2250,10 @@ APP_DRAWS = {"need_pictures": "pictures as the options of a Needs-you item",    
              # MachineInstall.update, the PC app's InstallPlan.Update) fetches the configuration with the agent's
              # key, which step (c) of who reads the configuration waits for (CODE_APP_FEATURE)
              "machine_update_keyed": "a machine update that fetches the configuration with the agent's key",
+             # the Mac only: the forms of a key for a cluster's store and of a store's writer key (store_request_ahead)
+             "store_keys": "the cards of a key for a cluster's store",
+             # the Mac only, and no app says it yet: such an item has secret.store and secret.replaces (store_renewal)
+             "store_key_renewals": "the card of a new value of a key that is in a cluster's store",
              "need_steps": "steps on a Needs-you item",         # owner API 1.404: two or three questions, one card
              "pages": "interactive artifacts that an agent keeps",   # artifacts stage 1, piece 1 step A (dormant)
              "need_proposal": "a proposal box on a Needs-you item",  # owner API 1.432: draft email or change diff

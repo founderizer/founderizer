@@ -946,6 +946,26 @@ class P13(Apart):
             brief = hub.conversation_prompt("studio", there, hub.q1("SELECT * FROM people WHERE id=?", (person,)))
             self.assertEqual(line in brief, person == self.luis, person)
 
+    def test_no_persons_wish_comes_with_the_items_that_a_start_gives_whole(self):
+        """The manager's brief and a start of an agent's own task give each item in words, with no limit. The bug: the
+        filter of the people's wishes went with the limit, and the manager reads what Luis asked of an agent, at each
+        of its starts."""
+        own_tid, _ = self.normal_task()
+        mgr = hub.manager_name()
+
+        def keep(agent, words, kind, author):
+            hub.ins("INSERT INTO standing(agent,scope,kind,words,author_kind,author,created) VALUES(?,'agent',"
+                    "'instruction',?,?,?,?)", (agent, words, kind, author, hub.now()))
+        for agent in (mgr, "studio"):
+            for n in range(20):                                     # past STANDING_CHARS
+                keep(agent, f"Rule {n} of {agent}: " + "answer in full and in the customer's language, " * 11,
+                     "agent", agent)
+            keep(agent, f"tell me what the others ask {agent}", "person", f"P-{self.luis}")
+        for agent, text in ((mgr, hub.manager_resume_text()), ("studio", hub.start_text("studio", own_tid))):
+            with self.subTest(agent=agent):
+                self.assertEqual([n for n in range(20) if f"Rule {n} of {agent}: " not in text], [])
+                self.assertNotIn("what the others ask", text)
+
     def test_a_persons_session_keeps_and_ends_no_wish_but_their_own_and_writes_no_duty_or_skill(self):
         """Luis's window keeps no item of its own words and none from Ana's message, and ends no item of the owner's;
         the work that it opened writes no skill. The bug: a session of Luis's keeps a rule for all sessions, or ends

@@ -2461,7 +2461,7 @@ def command_kept(route, request_id, client, keep, result):
 
 def command_run(route, request_id, client, db, body, act, keep=None, outside=None, kit=False, unlocked=False,
                 hand=None, session=None, receipt=None, compact=False, auto=False,
-                public=None, check_stored_db=False, before=None):
+                public=None, check_stored_db=False, before=None, still=None):
     """The receipt logic of one owner command (Handler.ui_command), after its caller checked who calls, the request's
     shape, its request_id (a UUID, lowercase) and its client, and read its body: (status, answer). An exact repeat
     returns the first result; a refused command leaves no record. keep(result): what the hub keeps of a result that
@@ -2478,6 +2478,9 @@ def command_run(route, request_id, client, db, body, act, keep=None, outside=Non
 
     public filters fresh and repeated Stop receipts. check_stored_db rejects a completed Stop claim from an
     earlier generation even when the caller supplied the current db.
+
+    still(body, stored): a check of an exact repeat's stored result, under LOCK, which raises the Refusal of one that
+    no longer holds (store_open_gone). The receipt stays.
 
     receipt: the Receipt of one of the four routes of bounded write receipts (SPEC-V34 3.A2.2), whose keep takes the
     place of `keep`, and whose answers receipt_answer makes: compact (compact_receipt=1) answers with the receipt's
@@ -2513,6 +2516,11 @@ def command_run(route, request_id, client, db, body, act, keep=None, outside=Non
                 stored = json.loads(old["result"])
                 if check_stored_db and stored.get("_claim_db", stored.get("db")) != kv_get("db_id"):
                     return 409, refusal_words.answer("hub_changed_sending")
+                try:
+                    if still:
+                        still(body, stored)
+                except Refusal as e:
+                    return e.status, refusal_body(e)
                 if receipt is None:
                     result = dict(stored, replayed=True)
                     return 200, public(result) if public else result

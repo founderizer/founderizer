@@ -119,6 +119,9 @@ class UiTeamRoutes:
             catalog = {ref: dict(entry, kind=entry.get("kind", "login"), protected=ref in covered,
                                  grants=grants.get(ref, {}), deliveries=delivered.get(ref, {}))
                        for ref, entry in (team.get("logins") or {}).items()}
+            for ref, store in store_key_targets().items():      # the door's stage B: a key that is in a store too
+                for held in [r for r in catalog if r.lower() == ref]:
+                    catalog[held]["store"] = store
             made = created_logins()
         return self.json(200, dict(db=generation, revision=rev, sha256=digest, lines=lines, open_tasks=busy,
                                    accounts=team.get("accounts") or {},
@@ -748,6 +751,7 @@ class UiTeamRoutes:
                              "refresh_token": got["refresh_token"], "token_endpoint": found["token_endpoint"],
                              "issuer": found["issuer"], "resource": found["resource"] or entry["url"],
                              "scopes": list(got["scopes"] or found["scopes"]), "connected_at": int(now()),
+                             "sign_in": secrets.token_hex(8),       # this Connect's own id (mcp_sign_in): no secret
                              "token_kind": token_kind(got["access_token"]),
                              "server": about.get("server"), "tools": list(about.get("tools") or [])}
             if not got["refresh_token"]:    # this server keeps no refresh token: its access token is the connection
@@ -1446,11 +1450,13 @@ class UiTeamRoutes:
         card shows it at the save. Owner feature secret_clarify: clarify, the owner's words about the request in place
         of an answer, which close it and go to the agent that asked."""
         def read(data):
-            extra = sorted(set(data) - {"request_id", "db", "login", "decline", "clarify", "note"})
+            extra = sorted(set(data) - {"request_id", "db", "login", "decline", "clarify", "note", "public_key",
+                                         "store_writer"})
             if extra:
                 raise ValueError(f"unknown field {extra[0]}")
             login, decline, clarify = data.get("login"), data.get("decline"), data.get("clarify")
-            if sum(x is not None for x in (login, decline, clarify)) != 1:
+            writer = data.get("store_writer")
+            if sum(x is not None for x in (login, decline, clarify, writer)) != 1:
                 raise ValueError("send login, the reference of the secret that answers this request, or decline, or "
                                  "clarify, the owner's words about the request")
             if decline is not None and not (isinstance(decline, str) and len(decline) <= SECRET_DECLINE_MAX
@@ -1461,6 +1467,18 @@ class UiTeamRoutes:
             if "note" in data and (login is None or not isinstance(data["note"], str)):
                 raise ValueError("note is the note of the secret that answers the request, a string: it comes with "
                                  "login")
+            # The door's stage B: only the owner's Mac writes a store, and makes a key pair for one
+            public = data.get("public_key")
+            if (writer is not None or public is not None) and self.request_device() is not None:
+                raise store_refusal("mac_only", "A key for a cluster's store needs the signature of the owner key on "
+                                                "the Mac. Save it in Founderizer on the Mac.")
+            if writer is not None and not (isinstance(writer, dict) and set(writer) == {"project"} and isinstance(
+                    writer["project"], str) and STORE_UUID.fullmatch(writer["project"])):
+                raise ValueError("store_writer is {project}: the project that the writer key writes, a UUID in lower "
+                                 "case")
+            if public is not None and (login is None or store_public_half(public) is None):
+                raise ValueError("public_key is the public half of the key pair that the Mac made, a PEM of RSA-2048 "
+                                 "in lines of 64: it comes with login")
             if "note" in data:
                 # A phone saves no secret, so its card has no note: a phone's key sends none (DEVICE_NEED gives it this
                 # route). Its words about a request come from here since owner API 1.252 (secret_clarify_phone): the
@@ -1474,6 +1492,10 @@ class UiTeamRoutes:
             # of an app before it stays as it was. A registered login in either one is command_run's refusal.
             if clarify is not None:
                 body["clarify"] = clarify.strip()
+            if writer is not None:
+                body["store_writer"] = writer
+            if public is not None:
+                body["public_key"] = store_public_half(public)
             if "note" in data:
                 # as the card showed it, made plain; one that is over the most then is cut, because the value is in
                 # the vault already and the note must refuse no answer (answer_note)
@@ -1707,8 +1729,8 @@ class UiTeamRoutes:
             if "open_id" in fields and not (isinstance(body["open_id"], str)
                                             and STORE_UUID.fullmatch(body["open_id"])):
                 raise ValueError("open_id is a UUID in lower case, new for each open")
-            if "statement" not in fields or \
-                    (step == "updated" and body["statement"] is None and body["signature"] is None):
+            # a null is a field that was given: only an updated with neither key has no statement
+            if "statement" not in fields or (step == "updated" and not {"statement", "signature"} & set(data)):
                 return body
             if step == "made":
                 if not isinstance(body["secret"], str) or not STORE_SECRET.fullmatch(body["secret"]):
@@ -1723,7 +1745,7 @@ class UiTeamRoutes:
                 raise ValueError(f"signature is the padded base64 of the statement's DER signature, at most "
                                  f"{STORE_SIGNATURE_MAX} characters")
             return body
-        return self.ui_command("door/store-key", read, store_key_step)
+        return self.ui_command("door/store-key", read, store_key_step, still=store_open_gone)
 
     def ui_door_github_app(self):
         """POST /ui/door/github-app (owner feature door_setup): the ID of a GitHub App that the app made with GitHub's

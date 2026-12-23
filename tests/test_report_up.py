@@ -608,7 +608,7 @@ class Resume(Base):
         self.assertNotIn("required", harness)
         self.assertNotIn("  decide_report.", lines)
 
-    def test_the_brief_says_where_each_thing_stood_and_is_shorter_than_see_team(self):
+    def test_the_brief_says_where_each_thing_stood_and_does_not_repeat_see_team(self):
         goal = hub.ins("INSERT INTO goals(title,text,state,revision,limits,created,updated,request_id,next_step) "
                        "VALUES('Open the shop','Sell the first thing.','active',1,'{}',?,?,?,'Price the first ten')",
                        (self.clock, self.clock, str(uuid.uuid4())))
@@ -628,18 +628,31 @@ class Resume(Base):
                 "VALUES(?,2,'Price the first ten',NULL,'todo',?,?)", (goal, self.clock, self.clock))
         said = hub.manager_resume_text()            # the plan's own step comes before the goal's next_step line
         self.assertIn("next: Write the shop pages (T-1)", said)
-        self.assertIn("you gave it because: vps is the only agent with the deploy secret", said)
+        self.assertIn("given to vps because: vps is the only agent with the deploy secret", said)
         self.assertIn("Results waiting for your check", said)
         self.assertIn("Q-1 from vps", said)
         self.assertIn("UP-1", said)
         self.assertIn("N-1 A Stripe account", said)
         self.assertIn("Then call read_messages", said)
         # the team directory, the manager's parts of the rules and the rules of its packs are the brief's too (plan
-        # P9.1 and P9.3, R20): see_team never carried them, so the comparison with see_team leaves them out
+        # P9.1 and P9.3, R20)
         brief = said.replace(hub.team_start_text(hub.manager_name()), "").replace(hub.manager_parts_line(), "") \
             .replace(hub.packs_brief_text(), "")
-        self.assertLess(len(brief), len(hub.overview_text(hub.OWNER_VIEW)))
         self.assertLess(len(brief.splitlines()), 20)
+        # It does not repeat see_team, which says these texts in full: with 2,000 more characters in each of them, the
+        # brief grows by the few that it shows of a title, a reason and a question, however long its own words are.
+        def sizes():
+            return len(hub.manager_resume_text()), len(hub.overview_text(hub.OWNER_VIEW))
+        brief_before, team_before = sizes()
+        more = " and more" * 222
+        hub.q("INSERT INTO notes(task,agent,ts,text) VALUES(?,?,?,?)", (self.task, "vps", self.clock, more))
+        hub.q("UPDATE tasks SET title=title||?, why=why||?, what=what||?", (more,) * 3)
+        hub.q("UPDATE questions SET text=text||?", (more,))
+        hub.q("UPDATE needs SET title=title||?", (more,))
+        brief_after, team_after = sizes()
+        # a note, two titles, a reason, a result, a question and an item
+        self.assertGreaterEqual(team_after - team_before, 7 * len(more))
+        self.assertLess(brief_after - brief_before, len(more) // 2)
 
     def test_an_empty_fleet_s_brief_says_so_in_a_line_each(self):
         hub.q("DELETE FROM tasks")

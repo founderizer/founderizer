@@ -4604,9 +4604,8 @@ def long_texts_seed(t0):
                     + f". Put each one in order, one plan for each profile. {PROFILE_LONG_RULE}")
     if crowded:
         mine = read_row("SELECT count(*) n FROM standing WHERE agent=? AND ended IS NULL", (mgr,))["n"]
-        said.append("The standing items that steer these agents take more than 6,000 of the 8,000 characters that a "
-                    "start shows whole: " + "; ".join(f"{'you' if n == mgr else shown_role(n)} {fit:,}"
-                                                      for n, fit in crowded)
+        said.append("The standing items that steer these agents take more than 6,000 characters at each start: "
+                    + "; ".join(f"{'you' if n == mgr else shown_role(n)} {fit:,}" for n, fit in crowded)
                     + f". You keep {mine} active item{'s' if mine != 1 else ''} yourself. Put yours in order: end one "
                     "that is done; pass one that is for one agent to that agent; write the rule of one duty into that "
                     "duty's words, and end the item with that place in why. Tell each lead that keeps items for others "

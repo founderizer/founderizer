@@ -8368,7 +8368,8 @@ def ask_permission(path, body, stopped=lambda: False, send=None, mask=None):
     """The decision of one permission request (plan C7): the hub's answer with hookSpecificOutput, or None when it
     refused the request. Each ask is held for a moment and answered `pending` with the prompt's id, and this asks
     again for that prompt, with no limit of its own, until a decision, a hold or the end of the task (both of which
-    the hub answers with a denial). No answer at all, as while the hub restarts, is asked again after a pause.
+    the hub answers with a denial). No answer, or one cut short, as while the hub restarts (HUB_AWAY), is asked again
+    after a pause.
 
     T-11478: what goes to the hub is masked first (mask, or a SessionMask of this process's environment, which is the
     session's: the hook's and each runner's), and `hidden` names the variables whose values were in it, so the hub
@@ -8379,7 +8380,7 @@ def ask_permission(path, body, stopped=lambda: False, send=None, mask=None):
     while not stopped():
         try:
             code, data = (send or http)("POST", path, dict(body), timeout=HOOK_ASK)
-        except (urllib.error.URLError, OSError, ValueError):
+        except (*HUB_AWAY, ValueError):
             code, data = None, {}
         data = data if isinstance(data, dict) else {}
         if code == 200 and data.get("hookSpecificOutput"):
@@ -15190,13 +15191,14 @@ class Helper:
         """True when this closed a standing session -- the manager's, or an owner chat -- so that it starts again on a
         new conversation, with the hub's brief or its recap, instead of being told of its messages (signal): its watch
         starts it within ten seconds, and the next poll tells the new session. Between two turns only, and for one of
-        two reasons:
+        these reasons:
 
         - The session reuse rule says so (lifecycle.session_reuse, plan P9.10, helper feature session_reuse): its
-          cache is cold, its context has grown past the growth factor since its start, it has no room before its
-          compaction, or it runs another model, effort or account than the agent has now. Telling it would read all
-          of its context again at the price of writing it, where a new session pays only for a start. Nothing is
-          lost that a read cannot give back: the fleet's state is in the hub, and the brief opens with it.
+          cache is cold, its context has grown past the growth factor since its start (an owner chat's; the comment
+          below says when the manager's growth is no reason), it has no room before its compaction, or it runs
+          another model, effort or account than the agent has now. Telling it would read all of its context again at
+          the price of writing it, where a new session pays only for a start. The fleet's state is in the hub, and
+          the brief opens with it; what only the conversation held is lost.
         - It started without the compaction window (STANDING_COMPACT), before this helper had it: one time.
         - An ACP program's chat whose last turn ended at its provider's refusal of its key, or at no credit: its key is
           in its start, so only a new start reads the owner's new key from the vault (the validator's read of piece 1,
@@ -15235,8 +15237,18 @@ class Helper:
                 typed = time.time() - (time.monotonic() - self.typed_at.get(window, float("-inf")))
                 seen = seen[:2] + (max(seen[2], typed),) + seen[3:]
             started = dict(started_runs(start, runtime), account=account or None) if start.strip() else None
-            reuse, why = session_reuse(runtime, seen, started, self.reuse_runs(started, runtime),
-                                       reuse_settings(team), facts=facts_now(team, runtime))
+            settings, facts = reuse_settings(team), facts_now(team, runtime)
+            if window == "manager" and facts["compact_tokens"] and \
+                    not local_model(self.conf, (team or {}).get("accounts")):
+                # The manager's conversation grows with its work, as a task's does (window_reuse). What it asked, gave
+                # out and decided is in that conversation, and the hub's brief does not give it back: from 20 to 22
+                # December 2026 the growth factor ended about 400 of its conversations, each on a warm cache. The room
+                # before its compaction still bounds it. A runtime whose compaction point is not known has no such
+                # bound, nor has a model on the machine itself or on the owner's own server, for which the runtime's
+                # point is not true: such a manager keeps the factor. So does an owner chat, whose recap gives its
+                # talk back.
+                settings = dict(settings, growth=None)
+            reuse, why = session_reuse(runtime, seen, started, self.reuse_runs(started, runtime), settings, facts=facts)
             if reuse:
                 return False
         with contextlib.suppress(subprocess.CalledProcessError, Refused):

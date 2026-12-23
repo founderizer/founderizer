@@ -570,7 +570,13 @@ class Client:
                                      preexec_fn=child.child if child else None)
         self.on_update, self.on_request, self.on_notice = on_update, on_request, on_notice
         self.next_id, self.waiting, self.lock = 0, {}, threading.Lock()
-        threading.Thread(target=self.read, daemon=True, name="acp-read").start()
+        self.rest = queue.Queue(1000)       # the requests for which no thread could start (answer_rest)
+        try:
+            threading.Thread(target=self.read, daemon=True, name="acp-read").start()
+            threading.Thread(target=self.answer_rest, daemon=True, name="acp-rest").start()
+        except (RuntimeError, MemoryError):
+            self.stop()                     # no program without its reader
+            raise
 
     def write(self, message):
         with self.lock:
@@ -596,7 +602,12 @@ class Client:
                     except Exception:
                         pass
                 elif "method" in message and "id" in message:
-                    threading.Thread(target=self.answer, args=(message,), daemon=True).start()
+                    once = threading.Lock()
+                    try:
+                        threading.Thread(target=self.answer, args=(message, once), daemon=True,
+                                         name="acp-answer").start()
+                    except (RuntimeError, MemoryError):
+                        self.rest.put_nowait((message, once))   # no more threads on this system; full: the program ends
                 elif "method" in message and self.on_notice:
                     try:            # a notification of the program's own (the adapter reads it)
                         self.on_notice(message["method"], message.get("params") or {})
@@ -608,6 +619,14 @@ class Client:
             self.kill()
         for waiter in list(self.waiting.values()):
             waiter.put({"ended": True})
+        self.rest.put(None)
+
+    def answer_rest(self):
+        """Answers the requests for which no thread could start, one after the other, from a thread that runs since the
+        program's start. It waits for no decision, which would hold every later one. The reader never writes itself:
+        with both pipes full, it and the program would wait for each other."""
+        for message, once in iter(self.rest.get, None):
+            self.answer(message, once, wait=False)
 
     def kill(self):
         try:
@@ -615,10 +634,14 @@ class Client:
         except (ProcessLookupError, PermissionError):
             pass
 
-    def answer(self, message):
+    def answer(self, message, once, wait=True):
+        """The answer to one request of the program. once: the lock that its one answer takes, because a start can fail
+        after the thread runs. wait=False: an answer that must not wait for a person's or the hub's decision."""
+        if not once.acquire(blocking=False):
+            return
         try:
-            self.write({"jsonrpc": "2.0", "id": message["id"],
-                        "result": self.on_request(message["method"], message.get("params") or {})})
+            self.write({"jsonrpc": "2.0", "id": message["id"], "result": self.on_request(
+                message["method"], message.get("params") or {}, **({} if wait else {"wait": False}))})
         except LookupError:
             try:
                 self.write({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601,
@@ -775,7 +798,9 @@ class Runner:
         self.resume_refused = False     # the program itself refused to go on with the kept conversation
         self.closing = False            # the end of the run: no copy into the keep after it (carry)
 
-    def request(self, method, params):
+    def request(self, method, params, wait=True):
+        """The answer to one request of the program. wait=False (Client.answer_rest): a permission that the requester
+        decides is refused for this call, and everything else is answered as always, with no wait."""
         if method != "session/request_permission":
             # a hook of the program's own (its adapter's answer), else nothing: no file system or terminal is offered.
             # A check that fails with an error denies in a chat: a program lets a call go on at an error of its client
@@ -805,7 +830,10 @@ class Runner:
                 allowed = self.policy == "full"
         else:
             raw = tool.get("rawInput") if isinstance(tool.get("rawInput"), dict) else {"title": tool.get("title")}
-            allowed = self.permission(self.mask(str(tool.get("title") or tool.get("kind") or "tool"))[:80], raw)
+            name = self.mask(str(tool.get("title") or tool.get("kind") or "tool"))[:80]
+            allowed = wait and self.permission(name, raw)
+            if not wait:
+                self.log.write("error", name=name, text="permission request failed: no thread could start")
         # Once, either way: a reject_always could take a tool from the session for the rest of its life, and from its
         # keep (Door's read of round 2, SHOULD 2). With no such option the request is cancelled.
         wanted = "allow_once" if allowed else "reject_once"
@@ -1545,7 +1573,7 @@ def read_models(argv, cwd, env, adapter, how, auth=None, timeout=60):
     """(options, error): the model options of an ACP program, read with no prompt, from where the table's acp_models
     says: "initialize", the answer of that call, or "session", the options of a new session, which is closed again
     where the program offers that. Each option is (model, efforts, default effort, is the current model)."""
-    def nothing(method, params):
+    def nothing(method, params, wait=True):
         raise LookupError(method)       # a reading offers the program nothing and answers no question
     try:
         client = Client(argv, cwd, lambda update: None, nothing, env=env, on_notice=adapter.notified)

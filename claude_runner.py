@@ -172,8 +172,8 @@ class Activity:
                 thread = threading.Thread(target=self.work, daemon=True, name="activity")
                 try:
                     thread.start()
-                except RuntimeError:        # the system can make no more threads: the session goes on without it,
-                    self.told.put((0, len(self.names), "no thread could start"))    # and the next call tries again
+                except (RuntimeError, MemoryError):     # no more threads on this system: the session goes on without
+                    self.told.put((0, len(self.names), "no thread could start"))    # it, and the next call tries again
                     self.names = []
                     return
                 self.thread = thread
@@ -710,18 +710,31 @@ class Runner:
         tool, tool_input = str(request.get("tool_name") or "tool"), request.get("input")
         self.log.write("permission", name=tool)
 
+        def answer(allowed, why="Fleet's requester did not allow this tool call."):
+            self.log.write("permission", name=tool, allowed=allowed)
+            self.replies.put({"type": "control_response", "response": {
+                "subtype": "success", "request_id": ident, "response": {
+                    "behavior": "allow", "updatedInput": tool_input if isinstance(tool_input, dict) else {}}
+                if allowed else {"behavior": "deny", "message": why}}})
+
+        once = threading.Lock()         # one answer: a start can fail after its thread runs
+
         def decide():
+            if not once.acquire(blocking=False):
+                return
             try:
                 allowed = self.allowed(tool, tool_input if isinstance(tool_input, dict) else {})
             except Exception as e:      # a failed ask is a refusal
                 self.log.write("error", text=f"permission request failed: {type(e).__name__}")
                 allowed = False
-            answer = {"behavior": "allow", "updatedInput": tool_input if isinstance(tool_input, dict) else {}} \
-                if allowed else {"behavior": "deny", "message": "Fleet's requester did not allow this tool call."}
-            self.log.write("permission", name=tool, allowed=allowed)
-            self.replies.put({"type": "control_response", "response": {
-                "subtype": "success", "request_id": ident, "response": answer}})
-        threading.Thread(target=decide, daemon=True, name="permission").start()
+            answer(allowed)
+        try:
+            threading.Thread(target=decide, daemon=True, name="permission").start()
+        except (RuntimeError, MemoryError):     # no more threads on this system: a refusal, and the session goes on
+            if once.acquire(blocking=False):
+                self.log.write("error", text="permission request failed: no thread could start")
+                answer(False, "Fleet could not ask the requester: this server can start no more threads now. "
+                              "Try the call again in a minute.")
 
     def allowed(self, tool, tool_input):
         if self.permission is not None:

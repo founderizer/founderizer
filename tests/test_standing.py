@@ -298,46 +298,60 @@ class Keeping(Base):
         self.assertIn(words[:100], self.lines()[-1])
 
     def test_the_block_shows_each_item_whole_and_names_the_ones_that_do_not_fit(self):
+        """STANDING_CHARS is the limit of a person's conversation with tools alone, whose recap keeps its room, since
+        23 December 2026: a task's own start has none. Bugs: a start names an item by its id again; or the brief of a
+        conversation loses its limit too."""
         rules = [f"Rule {n}: " + "answer each ticket in full and in the customer's own language, " * 9
                  for n in (1, 2, 3)]
         for words in rules:
             self.ok("hand", "keep_instruction", words=words, scope="agent")
-        self.assertTrue(all(words.strip() in hub.standing_start_text("hand") for words in rules))
+        cid = self.window("hand")
         with patch.object(hub, "STANDING_CHARS", 1000):
-            block = hub.standing_start_text("hand")
-        self.assertIn(rules[0].strip(), block)
-        self.assertNotIn("Rule 2", block)
-        self.assertIn("and I-2, I-3, which do not fit here: read them with see_standing", block)
-        with patch.object(hub, "STANDING_CHARS", 10):                   # the first comes, whole, whatever its size
-            self.assertIn(rules[0].strip(), hub.standing_start_text("hand"))
+            start = hub.start_text("hand", self.tasks["hand"])
+            self.person_writes(cid, "One more question")
+            hub.kv_set(f"conversation_brief:{cid}", str(hub.now()))
+            brief = self.read(cid)
+        self.assertTrue(all(words.strip() in start for words in rules))
+        self.assertIn(rules[0].strip(), brief)
+        self.assertNotIn("Rule 2", brief)
+        self.assertIn("and I-2, I-3, which do not fit here: read them with see_standing", brief)
+        self.assertIn(rules[0].strip(), hub.standing_start_text("hand", 10))    # the first comes, whole, at any limit
 
     def test_a_keep_that_crowds_a_members_start_tells_its_keeper(self):
-        """The design "An agent keeps its own rules", slice 2: a start shows 8,000 characters of items whole and names
-        the rest by their ids. Bug: a keep takes the items that steer a team member past three quarters of that, and
-        the keeper hears nothing, so that member's starts lose the newest wishes to an id (the state of 20 November
-        2026); or every keep says it, also one that stays under the mark; or a keeper whose Shell box is off, whose
-        start shows each item whole, reads of a limit that it does not have. And the next task session of an agent
-        that keeps items itself puts them in order (F15, piece 4): bug, no start says so, so the crowded items stay;
-        or each start says so, also below the mark, in a person's window, to a Shell-off agent, or to an agent whose
-        items are all its lead's, which it may not end."""
+        """The design "An agent keeps its own rules", slice 2: each start reads every item that steers its agent, whole.
+        Bug: a keep takes the items that steer a team member past STANDING_MARK, and the keeper hears nothing, so that
+        member's starts grow with items that nobody puts in order (the state of 20 November 2026); or every keep says
+        it, also one that stays under the mark; or its words name a limit that a start does not have. And the next task
+        session of an agent that keeps items itself puts them in order (F15, piece 4): bug, no start says so, so the
+        crowded items stay; or each start says so, also below the mark, in a person's window, to a Shell-off agent, or
+        to an agent whose items are all its lead's, which it may not end."""
         def words(n):
             return (f"Rule {n}: " + "answer each ticket in full and in the customer's own language, " * 10)[:590]
         for n in range(1, 5):                                           # hand's own items
-            self.assertNotIn("that a start shows whole", self.ok("hand", "keep_instruction", words=words(n),
-                                                                     scope="agent"))
+            self.assertNotIn("characters at each start", self.ok("hand", "keep_instruction", words=words(n),
+                                                                 scope="agent"))
         team = hub.team_below("lead")
         n, said = 4, ""
         while hub.standing_fit("hand") <= hub.STANDING_MARK:
-            self.assertNotIn("that a start shows whole", said)          # under the mark: not a word of it
+            self.assertNotIn("characters at each start", said)          # under the mark: not a word of it
             n += 1
             said = self.ok("lead", "keep_instruction", words=words(n), scope="team")
             self.assertIn(f"It now reaches {len(team)} agents: {', '.join(hub.shown_role(x) for x in team)}. An item "
                           f"for fewer of them goes to those agents, which keep it.", said)
         self.assertLessEqual(hub.standing_fit("lead"), hub.STANDING_MARK)
-        self.assertIn(f"The items that steer {hub.shown_role('hand')} now take {hub.standing_fit('hand'):,} of the "
-                      f"8,000 characters that a start shows whole. Put yours in order: end one that is done; pass one "
-                      f"that is for one agent to that agent; write the rule of one duty into that duty's words, and "
-                      f"end the item with that place in why.", said)
+        order = ("Put yours in order: end one that is done; pass one that is for one agent to that agent; write the "
+                 "rule of one duty into that duty's words, and end the item with that place in why.")
+        self.assertIn(f"The items that steer {hub.shown_role('hand')} now take {hub.standing_fit('hand'):,} characters "
+                      f"at each start. {order}", said)
+        with patch.object(hub, "STANDING_MARK", 100):       # more than one agent past the mark
+            self.assertEqual(hub.standing_crowded("lead", ["lead", "hand"]),
+                             f" The items that steer each of these agents now take more than 100 characters at each "
+                             f"start: you {hub.standing_fit('lead'):,}; {hub.shown_role('hand')} "
+                             f"{hub.standing_fit('hand'):,}. {order}")
+            with patch.object(hub, "chat_context", lambda name: name == "lead"):        # and in the lead's own chat
+                self.assertIn(f" The items that steer each of these agents now take more than 100 characters at each "
+                              f"start: you {hub.standing_fit('lead'):,}; ",
+                              hub.standing_crowded("lead", ["lead", "hand"]))
         # the lead's own chat: only a member passes the mark, so the words name each of them, not the lead's session
         with patch.object(hub, "chat_context", lambda name: name == "lead"):
             chat = hub.standing_crowded("lead", team)
@@ -351,10 +365,10 @@ class Keeping(Base):
                                  f"message_agent.")
         # F15, piece 4: above the mark, a task's own session of an agent that keeps items itself is told to put them in
         # order when its work is done, the work that its owner chat leaves to it (standing_crowded)
-        tidy = (f" They take {hub.standing_fit('hand'):,} of the 8,000 characters that a start shows whole. When the "
-                "work of this session is done and before you deliver it, put yours in order: end one that is done, "
-                "and write the rule of one duty into that duty's words or the steps of a job into a skill, then end "
-                "its item with that place in why.\n")
+        tidy = (f" They take {hub.standing_fit('hand'):,} characters at each start. When the work of this session is "
+                "done and before you deliver it, put yours in order: end one that is done, and write the rule of one "
+                "duty into that duty's words or the steps of a job into a skill, then end its item with that place in "
+                "why.\n")
         self.assertIn(tidy, hub.start_text("hand", self.tasks["hand"]))
         cid = self.window("hand")               # a person's conversation window: its session ends at its reply
         self.person_writes(cid, "One more question")

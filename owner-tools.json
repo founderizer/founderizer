@@ -4217,6 +4217,9 @@
     "note": {
      "type": "string"
     },
+    "public_key": {
+     "type": "string"
+    },
     "request_id": {
      "type": "string"
     }
@@ -9565,6 +9568,25 @@
    ],
    "type": "object"
   },
+  "StoreWriterSecretBody": {
+   "properties": {
+    "db": {
+     "type": "string"
+    },
+    "request_id": {
+     "type": "string"
+    },
+    "store_writer": {
+     "type": "object"
+    }
+   },
+   "required": [
+    "db",
+    "request_id",
+    "store_writer"
+   ],
+   "type": "object"
+  },
   "SwitchRuntimeBody": {
    "properties": {
     "base_sha256": {
@@ -10380,6 +10402,7 @@
     "body.db": "transport.generation",
     "body.login": "app-prepared login",
     "body.note": "app-prepared note",
+    "body.public_key": "app-prepared public_key",
     "body.request_id": "argument.request_id or new UUID",
     "path.need": "argument.need"
    },
@@ -10391,6 +10414,9 @@
      "type": "string"
     },
     "note": {
+     "type": "string"
+    },
+    "public_key": {
      "type": "string"
     },
     "request_id": {
@@ -15720,6 +15746,41 @@
    "request": "StopChatBody",
    "required": [
     "message",
+    "db",
+    "request_id"
+   ],
+   "response": "Receipt"
+  },
+  "store_writer_secret": {
+   "auth": "owner",
+   "binary": false,
+   "bindings": {
+    "body.db": "transport.generation",
+    "body.request_id": "argument.request_id or new UUID",
+    "body.store_writer": "app-prepared store_writer",
+    "path.need": "argument.need"
+   },
+   "body": {
+    "db": {
+     "type": "string"
+    },
+    "request_id": {
+     "type": "string"
+    },
+    "store_writer": {
+     "type": "object"
+    }
+   },
+   "headers": {},
+   "method": "POST",
+   "path": "/ui/needs/{need}/secret",
+   "path_fields": [
+    "need"
+   ],
+   "query": {},
+   "request": "StoreWriterSecretBody",
+   "required": [
+    "store_writer",
     "db",
     "request_id"
    ],
@@ -21338,5 +21399,5 @@
    "whole": []
   }
  ],
- "version": "0d93743030f6d753173807b2b7b86849163818beda240e678d50b608ef4e1b4e"
+ "version": "d7d886352c0d9d9657b2cf190fe1e8e0138dadda147c964fb8f04cd815ab21d2"
 }

@@ -205,12 +205,23 @@ def lean_session(agent, context, tools):
     return packs_window(agent, context) is not None and any(t["name"] == "enable_capabilities" for t in tools)
 
 
+# The entry of a tool whose answer a session must see whole. Claude Code puts an MCP answer of more than 50,000
+# characters into a file and shows the session its first 2 KB, unless the tool's entry names a higher number, of which
+# it takes 500,000 at most (its documentation of MCP; an answer of 53.8 KB was cut so on 14 December 2026).
+LONG_ANSWER = {"anthropic/maxResultSizeChars": 500_000}
+
+
 def tools_listed(agent, context=None):
     """What tools/list gives the session that calls: of what it may call (tools_for), the core and the tools of its
     packs, the ones that its work implies (auto_packs) and the ones that it turned on (session_packs); a session with
     a fixed list of its own gets it whole. The same packs give the same bytes, so two tasks of one agent with the same
     packs list the same tools, in the order of TOOLS."""
     tools = tools_for(agent, context)
+    # The task session of a runtime that gets its task in its first read_messages answer (the fact task_opening): that
+    # start has no limit, because it holds each standing item whole (start_text).
+    if session_place(agent, context)[0] == "task" and \
+            runtime_fact(agents()[agent].get("runtime"), "task_opening") == "read":
+        tools = [dict(t, _meta=LONG_ANSWER) if t["name"] == "read_messages" else t for t in tools]
     if not lean_session(agent, context, tools):
         return tools
     shown = set(CORE_TOOLS) | pack_tools(auto_packs(agent, context) | set(session_packs(agent, context)))
@@ -1237,6 +1248,7 @@ TOOLS = [
         "details": {"type": "string", "description": f"Behind Details on the owner's card: numbered steps to make "
                     f"the key (its page's full https:// address, the buttons' words, its permissions and scope); at "
                     f"most {NEED_DETAILS_CHARS} characters"},
+        "store": {"type": "object", "description": STORE_FIELD_WORDS},
         "in_reply_to": {"type": "string", "description": "In your owner chat: the request_id of the owner's newest "
                                                          "message to you"},
         "door": {"type": "string", "description": "Only for a key that the DevOps door uses for you: its name in "
@@ -3135,6 +3147,12 @@ def tools_for(agent, context=None, cut=True):
             return out
         tools = [dict(t, inputSchema=dict(t["inputSchema"], properties=unstepped(t["inputSchema"]["properties"])))
                  if t["name"] == "raise_needs_you" else t for t in tools]
+    # And of a key for a cluster's store: request_secret has no `store` while the Mac app draws no card of it
+    if any(t["name"] == "request_secret" and "store" in t["inputSchema"]["properties"] for t in tools) and \
+            not app_said(DRAWS_COMPUTER, STORE_DRAWS):
+        tools = [dict(t, inputSchema=dict(t["inputSchema"], properties={
+            k: v for k, v in t["inputSchema"]["properties"].items() if k != "store"}))
+            if t["name"] == "request_secret" else t for t in tools]
     # And the guard of a proposal box (owner API 1.432): strip `proposal` while any app does not draw it
     if not apps_draw(NEED_PROPOSAL):
         tools = [dict(t, inputSchema=dict(t["inputSchema"], properties={
@@ -3316,21 +3334,25 @@ def task_started(t):
 NO_TAIL = ("read_messages", "deliver_result", "message_agent", "message_owner")
 
 
-def unread_tail(agent, tid):
-    """The messages of a task that its session has not read, read now and added to the MCP answer of another fleet
-    call as a block of their own (rpc, plan P9.4), so that the session needs no read_messages for them and its helper
-    types no signal. "" when none. A start event alone is not one of them: its read is the session's own, which its
-    start tells it to make. It reads in the call's own context (CALL.context), as read_messages does. This block comes
-    after the last mask of a tool's answer (call_tool), and it went out with no mask at all, so a login registered
-    after its message was written went out in it. Its masks are the read's own now (mask_message), with the logins
-    that the read took under the lock that marked the messages read: one more mask here would take the lock again
+def unread_tail(agent, tid, beside=0):
+    """The messages of a task that its session has not read, read now and added to the MCP answer of another fleet call
+    as a block of their own (rpc, plan P9.4), so that the session needs no read_messages for them and its helper types
+    no signal. "" when none, and when they and the tool's own answer (beside, its bytes) are more than READ_BYTES
+    together: Claude Code counts both blocks as one answer, puts one of more than 50,000 characters into a file and
+    shows its first 2 KB, so the messages would be read and seen by nobody. They then wait for the session's own
+    read_messages, for which the helper types its signal, also when they were quiet. The task's start is never one of
+    them: its read is the session's own, which its start tells it to make, and only the entry of read_messages lets an
+    answer of its size through (tools_listed). It reads in the call's own context (CALL.context), as read_messages does.
+    This block comes after the last mask of a tool's answer (call_tool), and it went out with no mask at all, so a login
+    registered after its message was written went out in it. Its masks are the read's own now (mask_message), with the
+    logins that the read took under the lock that marked the messages read: one more mask here would take the lock again
     after that, where TeamLock raises Left for an agent that left meanwhile, and the messages would be lost. For the
     same reason the read takes the hidden characters out of each message itself, before its mask (t_read_messages)."""
     unread = q1("SELECT 1 FROM events WHERE agent=? AND task=? AND kind='say' AND read_at IS NULL LIMIT 1",
                 (agent, tid))
     if not unread:
         return ""
-    said = t_read_messages(agent, {"task_id": tref(tid)})
+    said = t_read_messages(agent, {"task_id": tref(tid)}, beside=beside)
     return "" if said.startswith("No unread messages") else "\n\nNEW MESSAGES of this task, read now:\n" + said
 
 
@@ -3649,6 +3671,9 @@ def call_tool(agent, name, args, context=None):
         # refused in the words of a direct call.
         if name == "call_capability" and any(t["name"] == name for t in tools_for(agent, context)):
             inner, inner_args = capability_call(sent)
+            if inner == "read_messages":        # only its own entry in the list lets a long answer through (LONG_ANSWER)
+                raise ToolError("Call read_messages itself, not through call_capability: it is in your tool list, and "
+                                "a long answer of it reaches you whole only that way. Nothing was read.")
             return call_tool(agent, inner, inner_args, context)
         conversation = conversation_context(agent, context)
         if conversation:
@@ -3750,6 +3775,7 @@ def call_tool(agent, name, args, context=None):
                     tool_reads_ahead(name, args)        # its git reads, before LOCK
                     CALL.folder = grant_folder_ahead(args) if name == "grant_access" else None    # Google, before LOCK
                     CALL.mcp = manager_mcp_ahead(args) if name == "add_mcp_server" else None      # its server too
+                    CALL.store = store_request_ahead(agent, args) if name == "request_secret" else None     # the door
                     github_repos_ahead(call_repos(name, args))      # the App's reading, and its list where it decides
                     # A tool that commits team.json takes the turn of the hub's writes first (KIT_TOOLS), so that it
                     # waits for an owner's write that runs its git now instead of being refused (kit_flying).
@@ -3816,7 +3842,7 @@ def call_tool(agent, name, args, context=None):
         pattern_args(agent, name, args)         # for the owner's card: the AI provider has seen a refused key too
         return text + pattern_told(agent, name), True
     finally:
-        CALL.context = CALL.folder = CALL.mcp = CALL.patterns = None
+        CALL.context = CALL.folder = CALL.mcp = CALL.store = CALL.patterns = None
         CALL.heads = ()
         CALL.mail_kept = False
 

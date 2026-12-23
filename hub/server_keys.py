@@ -1225,8 +1225,8 @@ AGENT_REMOVAL = {
     ("role_sets", "agent"): "delete",       # a role's set (Founderizer for Teams, design 3), as a person's list
     ("sealed", "recipient"): "delete",
     # the door's stage B, piece H-S: the owner's signed records of its keys in a cluster's store, so that a new agent
-    # of the name gets no key by an earlier agent's record
-    ("store_keys", "agent"): "delete",
+    # of the name gets no key by an earlier agent's record, also after a hand edit of team.json (B-520)
+    ("store_keys", "agent"): "team",
     ("session_tokens", "agent"): "spent", ("model_changes", "agent"): "spent", ("triggers", "agent"): "spent",
     ("token_slots", "agent"): "spent",      # the lane "Tokens by day and model": its sessions' slots, with them
     ("calls", "agent"): "spent", ("server_jobs", "agent"): "spent", ("attachments", "agent"): "spent",

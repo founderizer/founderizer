@@ -23,10 +23,10 @@ STANDING_SCOPES = ("agent", "team")
 STANDING_WORDS_MAX = 600        # characters of an item's words
 STANDING_FIELD_MAX = 300        # characters of a target's measure and of how it is measured
 STANDING_WHY_MAX = 500          # characters of why an item ended
-STANDING_CHARS = 8000           # the most that the items add to a session's opening text, as for its lessons
+STANDING_CHARS = 8000           # the most that the items add to a person's conversation with tools (conversation_brief)
 STANDING_PAGE = 200             # items of one owner read
-# Three quarters of STANDING_CHARS: above it, a keep tells its keeper which agents its items crowd, and the first start
-# of the release that brought it tells the manager once (the design "An agent keeps its own rules", slice 2)
+# Above it, a keep tells its keeper which agents its items crowd, and the first start of the release that brought it
+# tells the manager once (the design "An agent keeps its own rules", slice 2)
 STANDING_MARK = 6000
 STANDING_LONG_SEEDED = "standing_long_seeded"   # kv: that first start named them
 TARGET_FIELDS = ("words", "measure", "number", "due", "how", "check")       # what a target says, beside its progress
@@ -343,7 +343,7 @@ def standing_fit(agent):
 
 def standing_crowded(agent, names):
     """The words of a keep's answer for the agents of `names` whose items now pass STANDING_MARK, or "": the
-    keeper can put its own in order before a start of one of them names one by its id alone. A keeper whose Shell
+    keeper can put its own in order, because each start of one of them reads every item whole. A keeper whose Shell
     box is off keeps only a colleague's own wish, so its line keeps the rest in order (shell_tools), also for its
     owner chat. Any other owner chat ends the owner's items only on the owner's word (standing_chat), and no agent of
     its line ends one of its items but the fleet manager (t_end_standing), so a task of its own puts them in order
@@ -370,11 +370,11 @@ def standing_crowded(agent, names):
                        "nothing of it to the owner.")
     if len(crowded) == 1:
         n, fit = crowded[0]
-        head = (f" The items that steer {'you' if n == agent else shown_role(n)} now take {fit:,} of the 8,000 "
-                f"characters that a start shows whole.")
+        head = (f" The items that steer {'you' if n == agent else shown_role(n)} now take {fit:,} characters at each "
+                f"start.")
     else:
-        head = (f" The items that steer each of these agents now take more than {STANDING_MARK:,} of the 8,000 "
-                f"characters that a start shows whole: {whose}.")
+        head = (f" The items that steer each of these agents now take more than {STANDING_MARK:,} characters at each "
+                f"start: {whose}.")
     return (head + " Put yours in order: end one that is done; pass one that is for one agent to that agent; "
             "write the rule of one duty into that duty's words, and end the item with that place in why.")
 
@@ -385,17 +385,18 @@ def standing_start_text(agent, limit=None, kpis=True, closed=None, tidy=False, r
     has its tools on (conversation_prompt, with a smaller limit), and for a new conversation of its owner chat
     (chat_recap_text, closed: a chat has no see_standing, so it shows each item whole with no limit, and it ends the
     owner's items only on the owner's word and its own on its own, as its instructions say, so no sentence here names
-    either). The nearest come
-    first and the first always comes; one that does not fit is named, for see_standing. When an item came from a
-    person, one sentence says whom it is for: an agent that kept "links for next time" for one colleague had asked
-    for it for two (19 November 2026).
+    either). The nearest come first. When an item came from a person, one sentence says whom it is for: an agent that
+    kept "links for next time" for one colleague had asked for it for two (19 November 2026).
 
-    A session of an agent whose Shell box is off has no see_standing, so its start shows each item whole, with no
-    limit: an item that it named by its id alone was lost to it. On 20 November 2026 each start of a support agent
-    named 5 of the owner's wishes so (design "An agent keeps its own rules", slice 2, item 0). An item's words hold
-    at most STANDING_WORDS_MAX characters, and a target's measure and how STANDING_FIELD_MAX each, so their number
-    bounds the block. A colleague's closed window keeps its own limit
-    (conversation_prompt gives CLOSED_STANDING_CHARS), so that its recap keeps its room.
+    limit: the most characters of the items, only for a conversation with a person, so that its recap keeps its room:
+    STANDING_CHARS where the session has the agent's tools (start_text), and the smaller CLOSED_STANDING_CHARS in a
+    closed window (conversation_prompt). The first item always comes there, and one that does not fit is named by its
+    id, for see_standing. Every other start has no limit, because an item that it named by its id alone was lost to
+    its session. On 20 November 2026 each start of a support agent, whose Shell box is off and which has no
+    see_standing, named 5 of the owner's wishes so (design "An agent keeps its own rules", slice 2, item 0). On 22
+    December 2026 the brief of the fleet manager named 37 of its 62 items so, and it raised two cards for the owner
+    against one of them. An item's words hold at most STANDING_WORDS_MAX characters, and a target's measure and how
+    STANDING_FIELD_MAX each, so their number bounds the block.
 
     tidy: a task's own session (start_text). When the items that steer the agent pass STANDING_MARK (standing_fit)
     and it keeps one itself that it may end, one sentence more tells it to put its own in order when its work is
@@ -406,8 +407,6 @@ def standing_start_text(agent, limit=None, kpis=True, closed=None, tidy=False, r
         return ""
     if closed is None:              # support plan F1: no see_standing, and end_standing only for another's wish
         closed = shell_off(agent)
-    if limit is None:               # read at the call: a setting or a test may change it
-        limit = None if closed else STANDING_CHARS
     t0, kept, left, people, kpi = now(), [], [], False, False
     apart = standing_apart(reader)          # b5-privacy.md: a person's session reads no check or progress of a target
     for r in rows:
@@ -432,10 +431,9 @@ def standing_start_text(agent, limit=None, kpis=True, closed=None, tidy=False, r
                " Keep yours in order: end one with end_standing when its author, a person whose role allows it or the "
                "owner asks, when a target is reached, or when you wrote it whole into the place that its work reads."
                if ends else "")
-            + (f" They take {fit:,} of the {STANDING_CHARS:,} characters that a start shows whole. When the work of "
-               "this session is done and before you deliver it, put yours in order: end one that is done, and write "
-               "the rule of one duty into that duty's words or the steps of a job into a skill, then end its item with "
-               "that place in why."
+            + (f" They take {fit:,} characters at each start. When the work of this session is done and before you "
+               "deliver it, put yours in order: end one that is done, and write the rule of one duty into that duty's "
+               "words or the steps of a job into a skill, then end its item with that place in why."
                if fit > STANDING_MARK else "") + "\n")
 
 
@@ -4581,10 +4579,11 @@ def team_allowance_news(mgr, t0):
 #
 # The standing session is the fleet's single point of forgetting: when it dies, everything it worked out goes except
 # what the hub stores. Its start said "read the rules, read your profile, read_messages, see_team" - a cold start,
-# and see_team is over a hundred lines of everything. This is where it stood, in about a dozen lines, assembled from
+# and see_team is over a hundred lines of everything. This is where it stood, in a few dozen lines, assembled from
 # readers that already exist, and it is cheaper than the start it replaces by one large tool call.
 
 RESUME_ROWS = 4                 # rows of one block
+RESUME_TASKS = 24               # and of the open tasks
 
 
 def resume_lines(t0):
@@ -4612,18 +4611,21 @@ def resume_lines(t0):
     if waits:
         out.append(f"The door's parts wait after {waits}, whose door check passed: once its Operator's normal work "
                    f"there through the door with rule calls passed (test 6), call door_rollout with go true.")
+    # The newest first, because they are what the conversation before this one gave out: until 23 December 2026 the
+    # eight oldest stood here, and the manager gave some work out a second time.
     # a narrowed pair's task is in no line, in no count and in no "and N more" (narrowed_from): it is filtered before
     # the slice, and its question too
-    tasks = [t for t in q(f"SELECT * FROM tasks WHERE {OPEN_TASK} ORDER BY id") if not narrowed_from(t, None)]
+    tasks = [t for t in q(f"SELECT * FROM tasks WHERE {OPEN_TASK} ORDER BY id DESC") if not narrowed_from(t, None)]
     if tasks:
-        out.append("Open tasks:")
-        for t in tasks[:RESUME_ROWS * 2]:
+        out.append("Newest open tasks first:")
+        for t in tasks[:RESUME_TASKS]:
             out.append(f"  {tref(t['id'])} [{t['state']}] {clip(t['title'], 70)} -- {t['owner']}, quiet "
                        f"{ago(t['last_activity'])}"
                        + (f", waiting on {t['waiting_on']}" if t["waiting_on"] else "")
-                       + (f"; you gave it because: {clip(t['why'], 120)}" if t["why"] else ""))
-        if len(tasks) > RESUME_ROWS * 2:
-            out.append(f"  and {len(tasks) - RESUME_ROWS * 2} more: see_team.")
+                       # see_team's words, because a lead, a person, the owner or the hub gave many of these tasks
+                       + (f"; given to {t['owner']} because: {clip(t['why'], 120)}" if t["why"] else ""))
+        if len(tasks) > RESUME_TASKS:
+            out.append(f"  and {len(tasks) - RESUME_TASKS} more: see_team.")
     else:
         out.append("No task is open.")
     # Only what this session can act on. These two read every agent's work, so a lead's unchecked subtask and a
@@ -4705,20 +4707,32 @@ def manager_resume_text(parts=True):
     # where a login stays that the mask cannot place (mask_message), with the logins read once (logins_held): one such
     # login, as JSON writes one with a quote, made the whole brief MASK, and the manager's session started blind.
     with logins_held(secret_key()):
-        return mask_message((manager_parts_line() if parts else "")
-                            + "Where the fleet stands, as the hub has it (nothing here is only in this session):\n"
-                            + "\n".join(resume_lines(t0))
-                            + team_start_text(manager_name())               # the team directory (P9.1)
-                            + people_elsewhere_text(manager_name())         # the people of every list
-                            + standing_start_text(manager_name(), reader=None).rstrip("\n")   # its items (L3, 6.4)
-                            + kpi_parent_text(manager_name()).rstrip("\n")     # the KPI parent's line (spec 7.4)
-                            # its skills, where its stable text does not list them (design v4 D3)
-                            + skills_start_text(manager_name(), not parts).rstrip("\n")
-                            + knowledge_start_text(manager_name()).rstrip("\n")     # the knowledge files, no text
-                            + manager_checks_text(t0).rstrip("\n")         # its checks and its reports' new ones (L4)
-                            + packs_brief_text()            # the capability packs of its list, with their rules (R20)
-                            + pages_start_text(manager_name()).rstrip("\n")     # and the artifacts that it keeps
-                            + "\nThen call read_messages: its read is the receipt.")
+        text = (
+            (manager_parts_line() if parts else "")
+            + "Where the fleet stands, as the hub has it (nothing here is only in this session):\n"
+            + "\n".join(resume_lines(t0))
+            + team_start_text(manager_name())               # the team directory (P9.1)
+            + people_elsewhere_text(manager_name())         # the people of every list
+            + standing_start_text(manager_name(), reader=None).rstrip("\n")   # its items (L3, 6.4)
+            + kpi_parent_text(manager_name()).rstrip("\n")     # the KPI parent's line (spec 7.4)
+            # its skills, where its stable text does not list them (design v4 D3)
+            + skills_start_text(manager_name(), not parts).rstrip("\n")
+            + memory_start_text(manager_name(), None).rstrip("\n")     # its own newest lessons (L6)
+            + knowledge_start_text(manager_name()).rstrip("\n")     # the knowledge files, no text
+            + manager_checks_text(t0).rstrip("\n")         # its checks and its reports' new ones (L4)
+            + packs_brief_text()            # the capability packs of its list, with their rules (R20)
+            + pages_start_text(manager_name()).rstrip("\n")     # and the artifacts that it keeps
+            + "\nThen call read_messages: its read is the receipt.")
+        # Hidden characters go before the last mask, as in start_text: a login that one of them splits then costs only
+        # itself, and not its line. But a login that itself holds one is not found once that is gone, so each login that
+        # stands whole goes first, and a line with a backslash, which can hold one escaped, gets the whole mask here.
+        for start, end in reversed(_mask_spans(text)):
+            text = text[:start] + MASK + text[end:]
+        text = "\n".join(mask_message(one) if "\\" in one else one for one in text.split("\n"))
+        said, line = hidden_stripped(text, "the manager's brief")
+        if line:        # the hub's output, as start_text's
+            print(f"{manager_name()}: {line}", flush=True)
+        return mask_message(said)
 
 
 def S(props, required=()):

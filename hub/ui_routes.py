@@ -2611,7 +2611,7 @@ class UiRoutes:
         return self.json(200, scrub(answer), {"Cache-Control": "no-store"})
 
     def ui_command(self, route, read, act, limit=65536, keep=None, outside=None, kit=False, unlocked=False,
-                   receipt=None, ready=None, public=None, check_stored_db=False, before=None):
+                   receipt=None, ready=None, public=None, check_stored_db=False, before=None, still=None):
         """Owner task controls. The same UUID, generation and client rules as owner messages.
         An exact repeat returns the first result; a refused command leaves no record. keep(result): what the hub keeps
         of a result that must not be stored whole (a link code); a repeat returns that.
@@ -2682,7 +2682,7 @@ class UiRoutes:
             return self.json(e.status, refusal_body(e))
         return self.json(*command_run(route, request_id, client, data.get("db"), body, act, keep, outside,
                                       kit=kit, unlocked=unlocked, session=session, public=public,
-                                      check_stored_db=check_stored_db, before=before,
+                                      check_stored_db=check_stored_db, before=before, still=still,
                                       hand=request_hand(client, self.ui_device, None, None,
                                                       session), receipt=receipt, compact=compact, auto=auto))
 

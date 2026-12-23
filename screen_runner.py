@@ -248,12 +248,21 @@ class Runner:
         self.stopping = True
         raise RuntimeError("Fleet refused this task attempt; stop")
 
-    def decide(self, message):
-        method, params = message["method"], message.get("params", {})
-        denied = permission_reply(method, params, False)
+    def refused(self, message):
+        """The refusal of one request of the server, in its method's own form."""
+        params = message.get("params")
+        denied = permission_reply(message["method"], params if isinstance(params, dict) else {}, False)
         if denied is None:
             return {"id": message["id"], "error": {"code": -32601,
                     "message": "Use Fleet ask_my_requester for questions; this request is not supported"}}
+        return {"id": message["id"], "result": denied}
+
+    def decide(self, message):
+        method, params = message["method"], message.get("params", {})
+        refused = self.refused(message)
+        denied = refused.get("result")
+        if denied is None:
+            return refused
         # A request from a different task or turn must never inherit this task's consent; a standing session has no
         # requester, and its start policy asks nothing.
         if not self.task or params.get("threadId") != self.thread or \
@@ -276,9 +285,23 @@ class Runner:
 
     def ask(self, message):
         print("Waiting for Fleet's runtime permission decision.", flush=True)
+        once = threading.Lock()         # one answer: a start can fail after its thread runs
+
         def work():
-            self.replies.put(self.decide(message))
-        threading.Thread(target=work, daemon=True).start()
+            if not once.acquire(blocking=False):
+                return
+            try:
+                answer = self.decide(message)
+            except Exception as e:      # a failed ask is a refusal (claude_runner's twin): the turn waits for an answer
+                print(f"Fleet refused this request: asking for a decision failed ({type(e).__name__}).", flush=True)
+                answer = self.refused(message)
+            self.replies.put(answer)
+        try:
+            threading.Thread(target=work, daemon=True, name="permission").start()
+        except (RuntimeError, MemoryError):     # no more threads on this system: a refusal, and the session goes on
+            if once.acquire(blocking=False):
+                print("Fleet refused this request: no thread could start to ask for a decision.", flush=True)
+                self.replies.put(self.refused(message))
 
     def save_images(self, item):
         paths = []

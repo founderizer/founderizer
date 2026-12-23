@@ -2484,7 +2484,9 @@ def need_key_held(r):
     The grants of team.json only: the logins of a profile need a read of the hub's checkout, which a sweep of every
     minute does not make."""
     spec = need_secret(r)
-    if not spec or "tasks" in spec or spec.get("door") or spec.get("failed") or \
+    # (nor a key for a cluster's store: its Save gives the key to the agent before the store's record is made)
+    if not spec or "tasks" in spec or spec.get("door") or spec.get("failed") or spec.get("store") or \
+            spec.get("store_writer") or \
             role_of(r["by"]) not in ("worker", "lead"):
         return None
     catalog = logins()

@@ -4184,6 +4184,7 @@ class StoreKeys(Access):
     gives the made records to the app. The hub checks forms and holds no owner key: every signature here is none."""
 
     REF = "bws://00000002-0000-4000-8000-000000000000"
+    SPARE = "bws://00000004-0000-4000-8000-000000000000"
     REMOTE = "11111111-2222-4333-8444-555555555555"
     OPEN = "aaaaaaaa-0000-4000-8000-000000000001"
     RECEIPT = ("ok", "request_id", "client", "replayed", "db")       # of every owner command's answer
@@ -4197,6 +4198,7 @@ class StoreKeys(Access):
         super().setUp()
         team = self.origin_team()
         team["logins"] = {self.REF: {"kind": "api_key", "env": "STRIPE_SECRET_KEY", "title": "Stripe key"},
+                          self.SPARE: {"kind": "api_key", "env": "SPARE_KEY", "title": "Spare key"},
                           "bws://00000003-0000-4000-8000-000000000000": {"kind": "login", "title": "site · user"}}
         team["door"] = {"address": DOOR, "port": 8766}
         self.write_team(team)
@@ -4206,10 +4208,11 @@ class StoreKeys(Access):
         of the hub writes one, so the test writes the row."""
         part = {k: v for k, v in dict(self.STORE, **store).items() if v is not None}
         with hub.LOCK, hub.transaction():
+            need = hub.unused_id("needs")       # each request has a variable name of its own, as the list wants it
             return hub.DB.execute(
                 "INSERT INTO needs(id,title,why,todo,raised,by,kind,secret) VALUES(?,?,?,?,?,?,?,?)",
-                (hub.unused_id("needs"), "Enter the API key STRIPE_SECRET_KEY", "billing", "Enter it", hub.now(), by,
-                 "secret", json.dumps({"kind": kind, "env": "STRIPE_SECRET_KEY", "store": part}))).lastrowid
+                (need, f"Enter the API key STORE_KEY_{need}", "billing", "Enter it", hub.now(), by,
+                 "secret", json.dumps({"kind": kind, "env": f"STORE_KEY_{need}", "store": part}))).lastrowid
 
     def step(self, need, step, **more):
         """One step of the route: its status, and its answer without the fields of every command's receipt."""
@@ -4250,10 +4253,11 @@ class StoreKeys(Access):
         the door read, only while the agent holds the repository through the door."""
         self.gitops()
         need, other = self.ask(), "aaaaaaaa-0000-4000-8000-000000000002"
+        opened = {"need": need, "state": "first", "project": self.STORE["project"]}
         self.assertEqual(self.listed(), [])
-        self.assertEqual(self.step(need, "open", open_id=self.OPEN), (200, {"need": need, "state": "first"}))
-        self.assertEqual(self.step(need, "open", open_id=self.OPEN), (200, {"need": need, "state": "first"}))
-        self.assertEqual(self.step(need, "open", open_id=other), (200, {"need": need, "state": "creating"}))
+        self.assertEqual(self.step(need, "open", open_id=self.OPEN), (200, opened))
+        self.assertEqual(self.step(need, "open", open_id=self.OPEN), (200, opened))
+        self.assertEqual(self.step(need, "open", open_id=other), (200, dict(opened, state="creating")))
         row = self.row(need)
         self.assertEqual({k: row[k] for k in ("agent", "repo", "store_kind", "store", "namespace", "name", "state",
                                               "open_id", "secret", "remote", "statement", "signature", "made")},
@@ -4266,13 +4270,13 @@ class StoreKeys(Access):
         self.assertEqual(self.step(need, "none", open_id=self.OPEN), (200, {"need": need, "deleted": True}))
         self.assertIsNone(self.row(need))
         self.assertEqual(self.step(need, "none", open_id=self.OPEN), (200, {"need": need, "deleted": False}))
-        self.assertEqual(self.step(need, "open", open_id=other), (200, {"need": need, "state": "first"}))
+        self.assertEqual(self.step(need, "open", open_id=other), (200, opened))
         self.assertEqual(self.listed(), [])                     # a row that is not made is no record
         first = self.said(need)
         made = {"need": need, "state": "made", "secret": self.REF, "remote": self.REMOTE}
         self.assertEqual(self.make(need, first), (200, made))
         self.assertEqual(self.make(need, first), (200, made))   # the same record again changes nothing
-        self.assertEqual(self.step(need, "open", open_id=self.OPEN), (200, made))
+        self.assertEqual(self.step(need, "open", open_id=self.OPEN), (200, dict(made, project=self.STORE["project"])))
         self.assertEqual(self.step(need, "none", open_id=other), (200, {"need": need, "deleted": False}))
         record = {"repo": "acme/gitops", "store_kind": "ClusterSecretStore", "store": "bitwarden",
                   "remote": self.REMOTE, "namespace": "billing", "name": "stripe-key-a1b2c3", "agent": "vps",
@@ -4291,7 +4295,7 @@ class StoreKeys(Access):
         # the request answered: the record stays, and its open still says made (a second Save reads it)
         with hub.LOCK, hub.transaction():
             hub.DB.execute("UPDATE needs SET answer='saved', answered=? WHERE id=?", (hub.now(), need))
-        self.assertEqual(self.step(need, "open", open_id=self.OPEN), (200, made))
+        self.assertEqual(self.step(need, "open", open_id=self.OPEN), (200, dict(made, project=self.STORE["project"])))
         # an agent that no longer holds the repository through the door has no record at the door
         self.grant(level=None)
         self.assertEqual(self.listed(), [])
@@ -4397,7 +4401,8 @@ class StoreKeys(Access):
         for again, statement in ((same_place, self.said(same_place, remote=elsewhere)),
                                  (same_item, self.said(same_item, name="stripe-key-d4e5f6"))):
             self.assertEqual(self.step(again, "open", open_id=self.OPEN)[0], 200)
-            self.refused("taken", self.make(again, statement, remote=json.loads(statement)["remote"]))
+            self.refused("taken", self.make(again, statement, secret=self.SPARE,
+                                             remote=json.loads(statement)["remote"]))
             self.assertEqual(self.row(again)["state"], "creating")
         # the door reads at most 100 records of one repository of an agent (Sam, 21 December 2026): the hub makes
         # no record past that, so that none is ever cut from a list in silence
@@ -4405,9 +4410,9 @@ class StoreKeys(Access):
         self.assertEqual(self.step(last, "open", open_id=self.OPEN)[0], 200)
         with patch.object(hub, "STORE_KEYS_TARGET", 1):
             self.refused("full", self.make(last, self.said(last, name="stripe-key-e5f6g7", remote=elsewhere),
-                                           remote=elsewhere))
+                                           secret=self.SPARE, remote=elsewhere))
         self.assertEqual(self.make(last, self.said(last, name="stripe-key-e5f6g7", remote=elsewhere),
-                                   remote=elsewhere)[0], 200)
+                                   secret=self.SPARE, remote=elsewhere)[0], 200)
 
     def test_a_phone_signs_no_store_key(self):
         """Only the Mac holds the owner key that signs the record: the route is none of a device's
@@ -4420,11 +4425,11 @@ class StoreKeys(Access):
         self.assertEqual([r.device for r in owner_routes.ROUTES if r.path == "/ui/door/store-key"], ["no"])
 
     def test_an_agent_that_leaves_takes_its_store_records_and_a_renamed_one_signs_again(self):
-        """store_keys.agent is the agent of the owner's signed record. A delete of the agent deletes its rows
-        (hub.AGENT_REMOVAL), so no new agent of the name gets a key by an earlier agent's record. A rename moves the
+        """store_keys.agent is the agent of the owner's signed record. An agent that leaves team.json takes its rows
+        with it (hub.AGENT_REMOVAL), so no new agent of the name gets a key by an earlier agent's record. A rename moves the
         row, and its statement still names the old agent: GET /ui/door leaves the record out until the Mac signs
         one for the new name (updated)."""
-        self.assertEqual(hub.AGENT_REMOVAL[("store_keys", "agent")], "delete")
+        self.assertEqual(hub.AGENT_REMOVAL[("store_keys", "agent")], "team")
         self.assertIn(("store_keys", "agent"), hub.AGENT_COLUMNS)
         self.gitops()
         need = self.ask()

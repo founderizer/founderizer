@@ -1768,6 +1768,8 @@ class StartText(Base):
         for n in range(40):
             self.remember(about="acme/web", text=f"Lesson {n} on the deploy: " + f"word{n} " * 140,
                           prevents=f"Mistake {n}.", new=True)
+        self.remember(about="stripe", text="A refund over 50 EUR answers 402 with the test key.",
+                      prevents="A wrong reading.")                  # no match of this task, so in no count of its block
         said = self.block()
         self.assertEqual(hub.MEMORY_START_CHARS, 3000)
         self.assertLessEqual(len(self.whole_part(said)), hub.MEMORY_START_CHARS)

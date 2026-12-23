@@ -2336,20 +2336,24 @@ def store_key_form(statement):
 def store_key_part(item):
     """What a store-key row takes from a Needs-you item, or None: {agent, repo, store_kind, store, namespace, name}
     of a request for an API key (need_secret) whose store part is whole, each of its ten fields in its form
-    (StoreKeyTarget of the Mac), and that an agent raised. The request side writes that part; no item has one before
-    it."""
+    (StoreKeyTarget of the Mac), and that an agent raised. store_spec writes that part."""
     spec = need_secret(item) if item is not None else None
     store = spec.get("store") if spec else None
-    if not isinstance(store, dict) or spec.get("kind") != "api_key" or \
+    # (a request for a new value, failed, has the part of the first one: its Save updates that one's row)
+    if not isinstance(store, dict) or spec.get("kind") != "api_key" or spec.get("failed") or \
             not isinstance(item["by"], str) or not STORE_AGENT.fullmatch(item["by"]):
         return None
     if not store_place_form(store) or not isinstance(store.get("path"), str) or len(store["path"]) > 200 or \
             ".." in store["path"] or not STORE_PATH.fullmatch(store["path"]) or \
-            store.get("provider") != STORE_PROVIDER or store.get("region") not in STORE_REGIONS or \
-            not all(isinstance(store.get(k), str) and STORE_UUID.fullmatch(store[k])
-                    for k in ("organization", "project")):
+            not store_project_form(store):
         return None
-    return dict({k: store[k] for k in STORE_KEY_PLACE}, agent=item["by"])
+    return dict({k: store[k] for k in STORE_KEY_PLACE}, repo=store_repo(store["repo"]), agent=item["by"])
+
+
+def store_repo(repo):
+    """A repository in the spelling of the door's GitOps targets (door.gitops), which the door and the Mac compare
+    letter by letter, while GitHub reads Acme/gitops and acme/gitops as one. One with no target stays as it is."""
+    return next((r for r in (team_read().get("door") or {}).get("gitops") or {} if r.lower() == repo.lower()), repo)
 
 
 def store_refusal(code, words):
@@ -2376,7 +2380,8 @@ def store_key_step(body):
     """POST /ui/door/store-key (the door's stage B, piece H-S): one step of the owner's Save of a key for a cluster's
     store, on the row of its Needs-you item in store_keys. The Mac writes the store first and the hub last, so:
     open: the row in `creating` with the command's open_id, once (first); a second command learns that one is at work
-        (creating), or what was made (made, with secret and remote).
+        (creating), or what was made (made, with secret and remote). Each answer has the project that the card names
+        now, which stays while there is a row: the Mac makes the store's item in no other one.
     none: the command takes back its own open, and nothing else; it is never refused for the row's state.
     made: the owner's signed record of a row in `creating`: the key's reference, the store's item and the statement.
     updated: a later Save of a made row; with a statement, a newer one of the same item.
@@ -2390,26 +2395,44 @@ def store_key_step(body):
         with transaction():
             gone = DB.execute("DELETE FROM store_keys WHERE need=? AND state='creating' AND open_id=?",
                               (need, body["open_id"])).rowcount
+            card = DB.execute("SELECT * FROM needs WHERE id=?", (need,)).fetchone() if gone else None
+            asks = need_secret(card) if card else None      # no card: its task ended while this Save was at work
+            if asks and asks.get("store_project"):      # a writer key that came while this Save was at work
+                store_cards_follow(store_reads(asks))
         return {"need": need, "deleted": gone > 0}
-    item = q1("SELECT * FROM needs WHERE id=?", (need,)) if row is None else None
+    item = q1("SELECT * FROM needs WHERE id=?", (need,)) if row is None or step == "open" else None
     part = store_key_part(item) if row is None else None
     if row is None and (part is None or step == "updated"):
         raise store_refusal("no_request", "this Needs-you item has no record of a key in a store" if part else
                             "this Needs-you item is no request for a key with a store")
     if step == "open":
+        project = need_secret(item)["store"]["project"] if item else None       # None: the request is gone
         if made:
-            return made
+            return dict(made, project=project)
         if row:
-            return {"need": need, "state": "first" if row["open_id"] == body["open_id"] else "creating"}
+            return {"need": need, "state": "first" if row["open_id"] == body["open_id"] else "creating",
+                    "project": project}
         keys = item.keys()
         if item["answered"] is not None or ("replaced_by" in keys and item["replaced_by"] is not None):
             raise store_refusal("closed", "this request is closed and has no key in a store: a new request takes a "
                                           "new key")
+        # the Mac writes the store before the list, and the list takes no second key of one variable name (save_secret)
+        spec = need_secret(item)
+        env = spec.get("env")
+        if key_named(TEAM, env) or q1("SELECT 1 FROM store_keys k JOIN needs n ON n.id=k.need WHERE k.state='creating' "
+                                      "AND n.answer IS NULL AND json_extract(n.secret, '$.env')=?", (env,)):
+            raise store_refusal("taken", f"the fleet's list has an API key named {env} already, or another Save of "
+                                         f"that name is at work: this key needs a request with another name")
+        # the row's own copy of what the request alone says (store_key_target): the request can go before the Save ends
+        target = {k: spec["store"][k] for k in ("path",) + STORE_PROJECT}
+        if spec.get("makes"):
+            target["makes"] = spec["makes"]
         with transaction():
-            DB.execute("INSERT INTO store_keys(need,agent,repo,store_kind,store,namespace,name,state,open_id,opened) "
-                       "VALUES(?,?,?,?,?,?,?,'creating',?,?)",
-                       (need, part["agent"], *(part[k] for k in STORE_KEY_PLACE), body["open_id"], now()))
-        return {"need": need, "state": "first"}
+            DB.execute("INSERT INTO store_keys(need,agent,repo,store_kind,store,namespace,name,state,open_id,opened,"
+                       "target) VALUES(?,?,?,?,?,?,?,'creating',?,?,?)",
+                       (need, part["agent"], *(part[k] for k in STORE_KEY_PLACE), body["open_id"], now(),
+                        json.dumps(target)))
+        return {"need": need, "state": "first", "project": project}
     if row is None or (step == "updated" and not made):
         raise store_refusal("not_open", "this key has no record yet: the step made comes first" if step == "updated"
                             else "no Save of this key is open: the step open comes first")
@@ -2428,12 +2451,15 @@ def store_key_step(body):
         if (logins().get(secret) or {}).get("kind") != "api_key":
             raise store_refusal("no_secret", "the reference is no API key of the fleet's list: the vault step comes "
                                              "before this one")
+        if q1("SELECT 1 FROM store_keys WHERE state='made' AND need<>? AND secret=?", (need, secret)):
+            raise store_refusal("taken", "another key's record has this reference of the list, and a new value would "
+                                         "reach the store's item of only one of them")
         if q1("SELECT need FROM store_keys WHERE state='made' AND need<>? AND "
-              "(remote=? OR (repo=? AND namespace=? AND name=?))",
+              "(remote=? OR (lower(repo)=lower(?) AND namespace=? AND name=?))",
               (need, remote, row["repo"], row["namespace"], row["name"])):
             raise store_refusal("taken", "another key's record holds this item of the store, or this name in this "
                                          "namespace of the repository")
-        if q1("SELECT COUNT(*) n FROM store_keys WHERE state='made' AND agent=? AND repo=?",
+        if q1("SELECT COUNT(*) n FROM store_keys WHERE state='made' AND agent=? AND lower(repo)=lower(?)",
               (row["agent"], row["repo"]))["n"] >= STORE_KEYS_TARGET:
             raise store_refusal("full", f"{row['agent']} has {STORE_KEYS_TARGET} keys in the stores of {row['repo']} "
                                         f"already, and the door reads no more for one repository of an agent")
@@ -2466,20 +2492,314 @@ def store_key_step(body):
     return dict(made, changed=True)
 
 
+def store_open_gone(body, stored):
+    """Refuse the repeat of an open whose row its own none took back: its receipt still says first, and there is no
+    row for the step made (not_open). A repeat of any other open gets its receipt's answer, as every command does.
+    `still` of command_run, so a none lands before this check or after the repeat's answer, and never between."""
+    if body["step"] == "open" and stored.get("state") == "first" and not q1(
+            "SELECT 1 FROM store_keys WHERE need=? AND open_id=?", (body["need"], body["open_id"])):
+        raise store_refusal("not_open", "this open was taken back: a new Save takes a new request_id and a new open_id")
+
+
+def settle_store_keys():
+    """At the start, after the hub took in team.json: the store_keys rows of each name that no agent of the team has
+    go (B-520). A hub of before the table knows no store_keys, so an agent that it renamed or deleted leaves its row,
+    which holds the place in the store (taken); and a hand edit of team.json between two starts never reaches
+    forget_removed_agents. As settle_action_yes, a file with no agents forgets nothing, and a fault stops no start."""
+    try:
+        team = agents()
+        if not isinstance(team, dict) or not team:
+            return
+        with transaction():
+            names = sorted({r["agent"] for r in DB.execute("SELECT DISTINCT agent FROM store_keys").fetchall()}
+                           - set(team))
+            for name in names:
+                DB.execute("DELETE FROM store_keys WHERE agent=?", (name,))
+            if names:
+                log_row("hub", f"forgot the store key records of agents that team.json no longer has: "
+                               f"{', '.join(names)}")
+    except Exception:
+        print_fault()
+
+
 def store_key_records(gitops, holders):
     """GET /ui/door store_keys: the made rows as records of STORE_KEY_RECORD, the newest statement first (then by
     item), so that the order is fixed. Only a row whose agent holds
-    the row's repository as a GitOps target of the door now (door.gitops, door_holders), and whose statement still
-    reads as that row's: after a rename the statement names the old agent, and the record is out until the Mac signs
-    one for the new name (the step updated). Called with LOCK held."""
+    the row's repository, in any letter case, as a GitOps target of the door now (door.gitops, door_holders), and whose
+    statement still reads as that row's: after a rename the statement names the old agent, and the record is out until
+    the Mac signs one for the new name (the step updated). A record keeps the spelling that was signed. Called with
+    LOCK held."""
+    held = {(repo.lower(), name) for repo, target in gitops.items() for name in target.get("agents", ())}
     found = []
     for row in read_rows("SELECT * FROM store_keys WHERE state='made' ORDER BY need"):
         said = store_key_form(row["statement"])
-        if row["agent"] in holders and row["agent"] in (gitops.get(row["repo"]) or {}).get("agents", ()) and \
+        if row["agent"] in holders and (row["repo"].lower(), row["agent"]) in held and \
                 said and said["agent"] == row["agent"] and said["need"] == row["need"] and \
                 said["remote"] == row["remote"] and all(said[k] == row[k] for k in STORE_KEY_PLACE):
             found.append((-said["at"], row["need"], {k: row[k] for k in STORE_KEY_RECORD}))
     return [record for _, _, record in sorted(found, key=lambda one: one[:2])]
+
+
+# The door's stage B, the request side (B-525): request_secret with a store. The agent names the store's manifest in
+# its GitOps repository, the door says which Bitwarden project that store reads (POST /store), and the owner's Mac
+# makes or takes the key and writes it there. The hub never holds a value: of a key pair that the Mac makes it gets the
+# public half, with the answer.
+STORE_DRAWS = "store_keys"          # APP_DRAWS: an app of before would draw such a request as the form of a plain key
+STORE_RENEWS = "store_key_renewals"     # APP_DRAWS: an app that says STORE_DRAWS alone refuses the card of a new value
+STORE_STEM = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?")
+STORE_NAME_MARKS = "abcdefghijklmnopqrstuvwxyz0123456789"
+STORE_MAKES = ("rsa-2048",)         # what the Mac can make in place of a typed value
+STORE_ASKED = ("repo", "path", "store_kind", "store", "namespace")          # what the door is asked about, with agent
+STORE_PROJECT = ("provider", "region", "organization", "project")           # and what it answers
+STORE_RECORD = ("need", "remote", "statement", "signature")                 # of a made key, beside its place
+STORE_DOOR_WORDS = {
+    "no_target": "the door has no GitOps target of that repository for you: ask your requester. A new target reaches "
+                 "the door in a few minutes",
+    "no_file": "the repository has no such file at the head of the target's branch",
+    "not_one": "the file does not hold exactly one store of that kind and name",
+    "rendered": "Helm or Kustomize renders that file, so its text is not what the cluster has",
+    "other_provider": "that store does not read from Bitwarden Secrets Manager",
+    "not_own_address": "that store uses an address that is not Bitwarden's own",
+    "no_namespace": "that store does not serve that namespace"}
+# DER of an RSA-2048 SubjectPublicKeyInfo: all before the modulus, and the exponent 65537 after it
+STORE_RSA_HEAD = bytes.fromhex("30820122300d06092a864886f70d01010105000382010f003082010a0282010100")
+STORE_RSA_TAIL = bytes.fromhex("0203010001")
+
+
+def store_public_half(text):
+    """The public half of a key pair that the Mac made, as its PEM with no last line end, or None for any other text:
+    one SubjectPublicKeyInfo of RSA with 2048 bits and the exponent 65537, in lines of 64. A private key is none."""
+    if not isinstance(text, str) or len(text) > 600:
+        return None
+    text = text[:-1] if text.endswith("\n") else text
+    lines = text.split("\n")
+    if lines[0] != "-----BEGIN PUBLIC KEY-----" or lines[-1] != "-----END PUBLIC KEY-----":
+        return None
+    try:
+        der = base64.b64decode("".join(lines[1:-1]), validate=True)
+    except ValueError:
+        return None
+    whole = base64.b64encode(der).decode()
+    if [whole[i:i + 64] for i in range(0, len(whole), 64)] != lines[1:-1]:
+        return None
+    modulus = der[len(STORE_RSA_HEAD):-len(STORE_RSA_TAIL)]
+    if not der.startswith(STORE_RSA_HEAD) or not der.endswith(STORE_RSA_TAIL) or len(modulus) != 256 or \
+            modulus[0] < 0x80 or not modulus[-1] & 1:
+        return None
+    return text
+
+
+def store_cards_drawn():
+    """Refuse a store request while the Mac app draws no card for it."""
+    if not app_said(DRAWS_COMPUTER, STORE_DRAWS):
+        raise ToolError("The owner's Founderizer app has no card for a key of a cluster's store yet, so nothing was "
+                        "asked. Leave store out, or go on without the key.")
+
+
+def store_request_ahead(agent, a):
+    """The store of a request_secret, read before LOCK: None when the call names none, else {asked: what the agent
+    named, target: the store's place and its project as the door says it}. Never under LOCK: it asks the door."""
+    given = a.get("store")
+    if given is None:
+        return None
+    if role_of(agent) not in ("worker", "lead"):
+        raise ToolError("store is asked for by the agent that holds the GitOps repository through the door: give it "
+                        "the work, and it asks.")
+    if str(a.get("kind") or "api_key").strip() != "api_key" or any(
+            a.get(k) not in (None, "") for k in ("failed", "door", "account")):
+        raise ToolError("store goes with a new API key only: leave failed, door, account and kind out. A new value of "
+                        "a key that is in a store takes failed alone.")
+    if not isinstance(given, dict):
+        raise ToolError("store is an object: {repo, path, store_kind, store, namespace, name}.")
+    extra = sorted(set(given) - set(STORE_ASKED) - {"name", "makes", "writer"})
+    if extra:
+        raise ToolError("store has only repo, path, store_kind, store, namespace, name, makes and writer.")
+    asked = {k: given.get(k) for k in STORE_ASKED}
+    for k, form in (("repo", STORE_REPO), ("path", STORE_PATH), ("store", STORE_LABEL), ("namespace", STORE_LABEL)):
+        if not isinstance(asked[k], str) or not form.fullmatch(asked[k]) or \
+                (k == "path" and (len(asked[k]) > 200 or ".." in asked[k])):
+            raise ToolError(f"store.{k} is " + {
+                "repo": "the GitOps repository, owner/name.",
+                "path": "the file of the store's manifest in the repository, .yaml, .yml or .json, at most 200 "
+                        "characters.",
+                "store": "the store's name in the cluster.",
+                "namespace": "the namespace that gets the Secret."}[k])
+    if asked["store_kind"] not in STORE_KINDS:
+        raise ToolError("store.store_kind is ClusterSecretStore or SecretStore.")
+    asked["repo"] = store_repo(asked["repo"])       # as the row and the owner's signed statement have it
+    writer = given.get("writer")
+    if writer not in (None, False, True) or not isinstance(writer, (bool, type(None))):
+        raise ToolError("store.writer is true for the store's writer key, else left out.")
+    makes = given.get("makes")
+    if writer:
+        if given.get("name") is not None or makes is not None or a.get("note") not in (None, ""):
+            raise ToolError("The store's writer key stays on the owner's Mac: leave store.name, store.makes and note "
+                            "out.")
+        asked["writer"] = True
+    else:
+        if not isinstance(given.get("name"), str) or not STORE_STEM.fullmatch(given["name"]):
+            raise ToolError("store.name is the start of the Secret's name: a-z, 0-9 and -, at most 40 characters. The "
+                            "hub adds a dash and 6 characters.")
+        if makes is not None and makes not in STORE_MAKES:
+            raise ToolError(f"store.makes is {' or '.join(STORE_MAKES)}, or left out for a key that the owner types.")
+        asked["name"] = given["name"]
+        if makes:
+            asked["makes"] = makes
+    with LOCK:
+        store_cards_drawn()
+    conf = door_conf()
+    if conf is None:
+        raise ToolError("This fleet has no door, and only the door reads a cluster's store: leave store out.")
+    status, answer = door_call(conf, "POST", "/store", conf["token"],
+                               dict({k: asked[k] for k in STORE_ASKED}, agent=agent))
+    word = answer.get("error") if status == 422 and isinstance(answer, dict) else None
+    if isinstance(word, str) and word in STORE_DOOR_WORDS:
+        raise ToolError(f"The door refused the store: {STORE_DOOR_WORDS[word]}.")
+    if status != 200 or not isinstance(answer, dict) or not store_project_form(answer):
+        raise ToolError("The door did not say what that store is, so nothing was asked. Try again in a few minutes.")
+    return {"asked": asked, "target": dict({k: asked[k] for k in STORE_ASKED},
+                                           **{k: answer[k] for k in STORE_PROJECT})}
+
+
+def store_project_form(got):
+    """Whether provider, region, organization and project of a dict are in their forms."""
+    return got.get("provider") == STORE_PROVIDER and got.get("region") in STORE_REGIONS and all(
+        isinstance(got.get(k), str) and STORE_UUID.fullmatch(got[k]) for k in ("organization", "project"))
+
+
+def store_write_project(target):
+    """The project that this store's writer key writes, as the newest answered writer card says it, or None."""
+    for r in read_rows("SELECT secret FROM needs WHERE kind='secret' AND answer IS NOT NULL AND "
+                       "json_extract(secret, '$.writes') IS NOT NULL ORDER BY answered DESC, id DESC"):
+        spec = json.loads(r["secret"])
+        if spec.get("store_writer") == {k: target[k] for k in STORE_PROJECT}:
+            return spec["writes"]
+    return None
+
+
+def store_spec(ahead):
+    """The fields of a request's spec for its store. Under LOCK. store.project is the one that the Mac writes: the
+    writer key's own, once a writer card was answered, and under it the Mac finds the writer key. Two fields stay the
+    hub's own: store_project, the project that the store reads, as the door said it, and store_asked, what the agent
+    named, which with store_reads tells one request from another (store_apart)."""
+    asked, target = ahead["asked"], ahead["target"]
+    if asked.get("writer"):
+        return {"store_writer": {k: target[k] for k in STORE_PROJECT}, "store_asked": asked}
+    taken = {r["name"] for r in read_rows("SELECT name FROM store_keys UNION SELECT json_extract(secret, "
+                                          "'$.store.name') FROM needs WHERE kind='secret'")}
+    while True:
+        name = asked["name"] + "-" + "".join(secrets.choice(STORE_NAME_MARKS) for _ in range(6))
+        if name not in taken:
+            break
+    return dict({"store": dict(target, name=name, project=store_write_project(target) or target["project"]),
+                 "store_project": target["project"], "store_asked": asked},
+                **({"makes": asked["makes"]} if asked.get("makes") else {}))
+
+
+def store_reads(spec):
+    """The store of a request as the door named it: provider, region, organization and the project that it reads."""
+    part = spec.get("store_writer") or dict(spec["store"], project=spec.get("store_project"))
+    return {k: part[k] for k in STORE_PROJECT}
+
+
+def store_cards_follow(reads):
+    """Inside the caller's transaction: each open first request for a key of the store that `reads` names takes the
+    project that the store's writer key writes, as a request raised after the writer card's answer does. One with a
+    Save at work keeps its project, where the Mac may have made the item; its none calls this again."""
+    in_transaction("store_cards_follow")
+    project = store_write_project(reads)
+    for r in DB.execute("SELECT id, secret FROM needs WHERE +kind='secret' AND answer IS NULL AND "
+                        "json_extract(secret, '$.store_project')=? AND id NOT IN (SELECT need FROM store_keys)",
+                        (reads["project"],)).fetchall() if project else ():
+        spec = json.loads(r["secret"])
+        if not spec.get("failed") and store_reads(spec) == reads:
+            DB.execute("UPDATE needs SET secret=? WHERE id=?",
+                       (json.dumps(dict(spec, store=dict(spec["store"], project=project))), r["id"]))
+
+
+def store_asked_words(spec):
+    """What the agent does with its request: the Secret's name, and the writer key when no card of it was answered."""
+    if spec.get("store_writer"):
+        return "The key stays on the owner's Mac. "
+    place = spec["store"]
+    return (f"The Secret is {place['namespace']}/{place['name']}: name it so in your GitOps manifests. " +
+            ("" if q1("SELECT 1 FROM needs WHERE kind='secret' AND json_extract(secret, '$.writes')=?",
+                      (place["project"],)) else
+             "No writer key of this store was given yet: ask for it too, with store.writer true. "))
+
+
+def store_apart(r, spec, ahead):
+    """Refuse a request whose variable name an open request has for another place: one answer never fits both. The
+    place is what the agent named and the store as the door named it, whose manifest can change between two asks."""
+    if spec.get("store_asked") != (ahead["asked"] if ahead else None) or \
+            (ahead and store_reads(spec) != {k: ahead["target"][k] for k in STORE_PROJECT}):
+        raise ToolError(f"N-{r['id']} already asks the owner for {spec.get('env')}, for another place: give this key "
+                        f"another env, or wait for that answer.")
+
+
+def store_key_target(row):
+    """A made row as the Mac's second Save takes it: the ten fields of the request's store part and the four of the
+    record, all from the row, whose request can be gone. None for a row of before its copy (target)."""
+    if row["target"] is None:
+        return None
+    kept = dict(json.loads(row["target"]), **{k: row[k] for k in STORE_KEY_PLACE})
+    return dict({k: kept[k] for k in STORE_ASKED + ("name",) + STORE_PROJECT}, **{k: row[k] for k in STORE_RECORD})
+
+
+def store_key_targets():
+    """{reference: store_key_target} of the keys of the list that are in a store: logins[ref].store of GET /ui/team."""
+    found = {}
+    for row in read_rows("SELECT * FROM store_keys WHERE state='made' ORDER BY need"):
+        target = store_key_target(row)
+        if target:
+            found[row["secret"]] = target
+    return found
+
+
+def store_renewal(ref):
+    """The spec fields of a request for a new value of a key (failed) that is in a store, or {} for any other key: the
+    Mac replaces the store's item too, so an app that does not say both STORE_DRAWS (a card with a store) and
+    STORE_RENEWS is asked for nothing."""
+    rows = read_rows("SELECT * FROM store_keys WHERE state='made' AND secret=?", (ref.lower(),))
+    if not rows:
+        return {}
+    if not (app_said(DRAWS_COMPUTER, STORE_DRAWS) and app_said(DRAWS_COMPUTER, STORE_RENEWS)):
+        raise ToolError("This key is also in a cluster's store, and the owner's Founderizer app has no card for a new "
+                        "value of such a key yet, so nothing was asked: ask for a new key with store and another env.")
+    if len(rows) > 1:       # (the step made takes no second one)
+        raise ToolError("This key has two records in the clusters' stores, and a new value would reach only one of "
+                        "them: ask for a new key with store and another env.")
+    row = rows[0]
+    target = store_key_target(row)
+    if not target:
+        raise ToolError("This key is also in a cluster's store, and its record does not say where: ask for a new key "
+                        "with store and another env.")
+    makes = json.loads(row["target"]).get("makes")
+    return dict({"store": target}, **({"makes": makes} if makes else {}))
+
+
+def store_answer_fits(need, spec, body):
+    """Refuse an answer that does not fit a request with a store part or a writer part, or that brings their fields to
+    another request. A login answers a store request only when the record of that Save is made (for a new value: was
+    updated after the request), so a key that an app of before saved plainly never does."""
+    ref = body["login"]
+    if (body.get("store_writer") is not None) != bool(spec.get("store_writer")) and \
+            (ref is not None or body.get("store_writer") is not None):
+        raise store_refusal("not_this_key", "this answer is not of the kind that the request asks for")
+    if ref is None:
+        return
+    if bool(spec.get("makes")) != (body.get("public_key") is not None):
+        raise store_refusal("not_this_key", "the public half goes with a key pair that the Mac makes, and only with it")
+    if spec.get("store"):
+        row = read_row("SELECT * FROM store_keys WHERE need=? AND state='made'",
+                       (spec["store"].get("need") or need["id"],))
+        if not row or row["secret"] != ref.lower() or (spec.get("failed") and row["updated"] < need["raised"]):
+            raise store_refusal("not_open", "the store does not have this key yet: the record of its Save comes first")
+
+
+def store_public_words(spec):
+    """The public half of a made key, for the agent that asked: in its events only, never on the owner's card."""
+    return f" Its public half:\n{spec['public_key']}" if spec.get("public_key") else ""
 
 
 def door_auto_close_rows(host, mode, t0, but=None):

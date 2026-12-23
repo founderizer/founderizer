@@ -769,6 +769,9 @@ def migrate(schema_stepped=False):
         # the author evidence of a review task's head (hub/tasks.py review_evidence): the commits of the range and who
         # pushed, as JSON; NULL for a row of before it or with none handed over, which gives no pass
         "review_tasks": {"commits": "TEXT", "pushers": "TEXT"},
+        # where the store of a key is, beside its place (hub/doors.py store_key_target); NULL for a row of before it,
+        # which no app opened
+        "store_keys": {"target": "TEXT"},
     }.items():
         try:
             have = {r["name"] for r in q(f"PRAGMA table_info({table})")}
@@ -1374,7 +1377,7 @@ def read_fits(rows, sizes):
     return rows, []
 
 
-def t_read_messages(agent, a):
+def t_read_messages(agent, a, beside=None):
     """The read is the receipt. A helper wake-up is never a receipt. Each message of a read, and the team directory
     that an owner chat's first read begins with, is masked on its own (mask_message), so a login that the mask cannot
     place costs its own message, and not every message that the read marked read. The masks run after the lock: they
@@ -1382,7 +1385,8 @@ def t_read_messages(agent, a):
     every other call of the hub. So call_tool runs this tool outside its lock, and each branch fences its session. The
     masks use the logins that the hub reads in the section that marks the messages read (logins_held), so they take
     no lock. Each message loses its hidden characters before its mask (hidden_counted), and one line at the end says
-    how many."""
+    how many. beside: only unread_tail gives it, and no call of an agent can: the bytes of the tool's answer that a
+    task's messages join. The task's start stays unread then, and so do all of them when they do not fit beside it."""
     with LOCK:
         window, period = conversation_context(agent), switch_period(agent)
     if window:                                  # a locked window with another person: its own messages only
@@ -1419,7 +1423,13 @@ def t_read_messages(agent, a):
             rows = q("SELECT * FROM events WHERE agent=? AND task=? AND kind IN ('say','task') "
                      "AND read_at IS NULL ORDER BY id", (agent, tid))
             rows = [r for r in rows if ((r["kind"] != "task" and not json.loads(r["extra"] or "{}").get("steer")) or
-                    json.loads(r["extra"] or "{}").get("attempt", 1) == t["attempt"]) and not takeover_held(r)]
+                    json.loads(r["extra"] or "{}").get("attempt", 1) == t["attempt"]) and not takeover_held(r) and
+                    (beside is None or r["kind"] != "task")]
+            # counted here, under the lock that marks them read, so none comes between; 400: a message's own first line
+            # and its Handoff line
+            if beside is not None and \
+                    beside + sum(len(r["text"].encode(errors="replace")) + 400 for r in rows) > READ_BYTES:
+                rows, wait = [], rows
         else:
             # owner feature runtime_switch: only the new session reads them. The press and the end of a switch take LOCK
             # too, so none comes between this check and the marks
@@ -1438,7 +1448,7 @@ def t_read_messages(agent, a):
         read_at = now()         # one read is one moment: what a cut turn read is found by it (chat_stop_unread)
         # The artifacts' record of this read (H8) and the marks of its messages commit together. With no message, the
         # record alone is written, which no screen shows: area("quiet"), so it wakes no GET /ui/wait.
-        with (contextlib.nullcontext() if rows else area("quiet")), transaction():
+        with (contextlib.nullcontext() if rows or wait else area("quiet")), transaction():
             if chat_context(agent):
                 if pages_open():
                     page_record_chat_read(agent, rows, read_at)
@@ -1965,7 +1975,7 @@ START_SETTINGS = {
                                     "runtime that it started with",
     "conversations.closed_version": "the version of that runtime at a closed session's next start: a running session "
                                     "keeps its own",
-    "memory.start_chars": "only the size of the lessons block of a task's start: a running session has its block",
+    "memory.start_chars": "only the size of the lessons block of a start: a running session has its block",
 }
 
 
@@ -2407,9 +2417,11 @@ def start_text(agent, task_id, resume=False, note="", row=None, opening=None, fi
             + (backlog_start_text(agent) if first is None and kpis and not bare and apart is None and not w1 and
                not shell_off(agent) and not is_reviewer(agent) and not (task_id is not None and contact_session(
                    agent, ("", f"T-{task_id}", 0))) else "")
-            # 3. standing items (L3), with the sentence that puts crowded ones in order in a task's own session
-            + ("" if bare else standing_start_text(agent, kpis=kpis, tidy=first is None, reader=steer_reader(
-                lambda: task_person(task_id) if task_id is not None else None)))
+            # 3. standing items (L3): each one whole in a task's own session, with the sentence that puts crowded ones
+            # in order, and within STANDING_CHARS in a conversation's brief, whose recap keeps its room
+            + ("" if bare else standing_start_text(
+                agent, None if first is None else STANDING_CHARS, kpis=kpis, tidy=first is None,
+                reader=steer_reader(lambda: task_person(task_id) if task_id is not None else None)))
             + (kpi_parent_text(agent) if kpis and team_results_task(own) else "")   # and the KPI parent's line: its
             # title alone makes a team-results task, and a person's session can give a task that title (open_work)
             # (person access plan, section 5: a narrowed task reads none of the agent's notes, skills, lessons or

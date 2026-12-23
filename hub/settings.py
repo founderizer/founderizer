@@ -99,7 +99,8 @@ SETTINGS = {
     "memory.start_chars": (MEMORY_START_CHARS, setting_int(1000, 100000),
                            "The size bound, in characters, of the lessons that a task's start block shows whole: every "
                            "lesson that matches the task and fits, and one line for each further match (AUTONOMY.md "
-                           "P7, decision 44)."),
+                           "P7, decision 44). The fleet manager's brief shows its newest lessons inside the same "
+                           "bound."),
     # plan P9.10: the session reuse rule, which each helper reads from its own team.json (lifecycle.reuse_settings)
     "session_reuse": (dict(REUSE_SETTINGS), reuse_value,
                       "Session reuse (on), its growth factor (growth) and its margin in seconds (margin): a standing "
@@ -107,7 +108,8 @@ SETTINGS = {
                       "most the growth factor and there is room before compaction; otherwise it starts again with "
                       "the hub's brief. A task's own session is not started again for its growth, nor for the room "
                       "before its compaction when it started with its compaction window: it compacts, and then reads "
-                      "its task again."),
+                      "its task again. Nor is the manager's session started again for its growth, where its "
+                      "runtime's compaction point is known and its model is not the owner's own."),
     # AUTONOMY.md P10 (lane L2): what a closed conversation runs on, whatever the agent's own runtime is
     "conversations.closed_runtime": (CLOSED_RUNTIMES[0], closed_runtime_check,
                                      "The runtime that runs a closed conversation (a role with tools off), for every "

@@ -829,7 +829,8 @@ def secret_same(spec, kind, env, site, account="", failed=""):
 # account, as the start of its User name field (the owner, 19 November 2026, of a site with several accounts: one card
 # for each account); its why names it too, as before.
 SECRET_ACCOUNT_MAX = 100        # characters of an account's user name or email at its site, which why also holds
-SECRET_HUB_ONLY = ("failed",)           # the hub's own fields of a request, which need_view leaves out
+# the hub's own fields of a request, which need_view leaves out (the last four: of a key for a cluster's store)
+SECRET_HUB_ONLY = ("failed", "store_asked", "store_project", "writes", "public_key")
 LOGIN_ACCOUNT = ("For a login: the user name or email at the site, which why names too. One that the fleet holds "
                  "for it (or for any account, when you name none) is refused while an agent can give it: name the "
                  "account when the work needs another one")
@@ -841,6 +842,11 @@ LOGIN_ACCOUNT = ("For a login: the user name or email at the site, which why nam
 SECRET_FAILED = ("The reference (bws://...) of a key or a login of the fleet whose value no longer works: the owner "
                  "types a new one. A key keeps its name and holders (leave env, door and give_to out); details say "
                  "only how to make it. The old login is named no more")
+# request_secret's store, a worker's field alone (store_request_ahead)
+STORE_FIELD_WORDS = ("Only for a key that goes into a cluster's store of your GitOps repository: {repo, path (the "
+                     "store's manifest), store_kind, store, namespace, name (the hub adds 6 characters)}. makes: "
+                     "\"rsa-2048\": the owner's Mac makes the key pair and you get the public half. writer: true in "
+                     "place of name: the store's writer key, asked for first")
 # request_secret's own sentence for a key whose value no longer works, the manager's and the worker's
 SECRET_RENEW = "For a wrong or expired key, use failed, never steps that send the owner into the vault."
 SECRET_FAILED_OWN = SECRET_FAILED.replace(
@@ -1183,6 +1189,9 @@ def t_request_secret(agent, a):
             raise ToolError("You have no tool named request_secret.")
         tid = parse_task(a.get("task_id") or (getattr(CALL, "context", None) or ("", ""))[1])
     reply = secret_reply(agent, a.get("in_reply_to")) if chat else None
+    store = CALL.store        # the door's stage B: store_request_ahead asked the door before LOCK
+    if store:
+        store_cards_drawn()     # again: the owner's app can have changed while the door answered
     kind = str(a.get("kind") or "api_key").strip()
     if kind not in SECRET_KINDS:
         raise ToolError('kind is "api_key", a key that an agent reads as a variable or that its vault sends with '
@@ -1284,7 +1293,7 @@ def t_request_secret(agent, a):
     if kind == "login" and not site:
         raise ToolError("A login needs site: the address of its sign-in page, with https://, so the owner knows "
                         "which account you mean and the vault knows where to sign in.")
-    if kind == "api_key" and worker and not site and not renew:
+    if kind == "api_key" and worker and not site and not renew and not store:
         raise ToolError("An API key that your vault uses needs site: the address of the API that it is sent to.")
     if kind == "login" and provider_site(urllib.parse.urlsplit(site).hostname):
         raise ToolError("Fleet keeps no login of a model provider: " + ", ".join(PROVIDER_SITES) + ". The owner "
@@ -1328,7 +1337,8 @@ def t_request_secret(agent, a):
     except ValueError as e:
         raise ToolError(str(e)) from None
     # a new value keeps the holders of the old one, and the door's rules too: no grant, and no name more
-    give = {} if renew else {"door": "use"} if door else {agent: "use"} if worker else a.get("give_to") or {}
+    give = {} if renew or (store and store["asked"].get("writer")) else {"door": "use"} if door else \
+        {agent: "use"} if worker else a.get("give_to") or {}
     proposed = ""
     if not worker and kind == "login" and failed and not give:
         # a new password is a second login, which the form gives to the agents of its "Who can use it" rows: the
@@ -1361,7 +1371,8 @@ def t_request_secret(agent, a):
             **({"give": dict(sorted(give.items()))} if give else {}), **({"door": door} if door else {}),
             **({"door_user": door_user} if door and not renew and door_user else {}),   # the door's user of it
             **({"reply": reply["request_id"]} if chat else {}),         # the owner message it answers
-            **({"tasks": [tid]} if tid else {})}                        # the task that waits on it
+            **({"tasks": [tid]} if tid else {}),                        # the task that waits on it
+            **(store_spec(store) if store else store_renewal(failed) if renew else {})}
     if kind == "api_key" and not renew:
         have = next((ref for ref, e in sorted(logins().items())
                      if e.get("kind") == "api_key" and e.get("env") == env), None)
@@ -1397,6 +1408,8 @@ def t_request_secret(agent, a):
                 h["agent"] == agent for h in resource_holders("secret", old["saved"]))
             if r["answer"] is not None and not mine:
                 continue
+            if not renew:
+                store_apart(r, old, store)
             with transaction():
                 now_spec = need_secret(DB.execute("SELECT * FROM needs WHERE id=?", (r["id"],)).fetchone()) or {}
                 if tid not in (now_spec.get("tasks") or []):
@@ -1408,14 +1421,15 @@ def t_request_secret(agent, a):
                 secret_wakes()      # a delivery that ended before this task joined wakes it now, not at the next tick
                 now_row = read_row("SELECT * FROM needs WHERE id=?", (r["id"],))
                 if now_row and (need_secret(now_row) or {}).get("woken"):
-                    words = secret_woken_words(now_row, need_secret(now_row))
+                    words = secret_woken_words(now_row, need_secret(now_row)) + store_public_words(need_secret(now_row))
                     # this result gives the wake's words, so its message to this task is read: no signal repeats them
                     q("UPDATE events SET read_at=? WHERE task=? AND kind='say' AND read_at IS NULL AND text=?",
                       (now(), tid, words))
                     return words.removeprefix("[hub] ")
                 return (f"N-{r['id']}: the owner saved {secret_asked(old)} for you, and this task waits on it too."
                         f"{told} End your turn: this session goes on once your machine's vault has it.")
-            return f"N-{r['id']} already asks the owner for {secret_asked(old)}, and this task waits on it too. {waits}"
+            return (f"N-{r['id']} already asks the owner for {secret_asked(old)}, and this task waits on it too. "
+                    f"{store_asked_words(old) if store else ''}{waits}")
     if kind == "login" and not failed:         # a login whose password no longer works goes to the owner
         known = login_known(agent, site, account, worker, chat, tid)
         if known:
@@ -1450,8 +1464,11 @@ def t_request_secret(agent, a):
         old = need_secret(r)
         if bool(old.get("tasks")) != bool(tid) or not secret_same(old, kind, env, site, account, failed):
             continue
-        return (f"N-{r['id']} already asks the owner for {secret_asked(old)}, so nothing was raised again. The "
-                f"owner's answer {'comes to this chat' if chat else 'arrives as a message in this session'}.")
+        if not renew:
+            store_apart(r, old, store)
+        return (f"N-{r['id']} already asks the owner for {secret_asked(old)}, so nothing was raised again. "
+                f"{store_asked_words(old) if store else ''}The owner's answer "
+                f"{'comes to this chat' if chat else 'arrives as a message in this session'}.")
     if len(waiting) >= SECRET_REQUESTS_OPEN:
         raise ToolError(f"{len(waiting)} of your secret requests already wait for the owner: "
                         + ", ".join(f"N-{r['id']}" for r in waiting)
@@ -1506,6 +1523,8 @@ def t_request_secret(agent, a):
         secret_parked(tid, nid)
     emit("owner", "notify", f"Needs you: {title}")
     ping_need(nid)
+    if store:
+        waits = store_asked_words(spec) + waits
     if tid:
         return f"Asked the owner for {secret_asked(spec)} as N-{nid}. {waits} Never ask the owner for it in words."
     if worker:
@@ -1513,6 +1532,7 @@ def t_request_secret(agent, a):
         # its reply, and a sentence about it is one he removes (UI-PATTERNS.md): these words give it none to copy.
         line = (' The owner wrote from a chat app, where the form cannot show: send them this line there, "The form '
                 'is in Founderizer on your Mac. Never send it here."' if reply["origin"] else "")
+        line += " " + store_asked_words(spec).rstrip() if store else ""
         return (f"Asked the owner for {secret_asked(spec)} as N-{nid}.{line} The owner's answer comes to this chat as "
                 f"a message that needs no reply. Open the work that needs it with start_task only after their answer: "
                 f"a task session that starts before it does not have it. Never ask the owner for it in words.")
@@ -1959,6 +1979,8 @@ def answer_secret(body, request_id, client, device=None, session=None, place=NO_
     if q1("SELECT 1 FROM ui_requests WHERE request_id=?", (request_id,)):
         raise Refusal(409, code="command_reused_message")
     spec, ref = need_secret(need), body["login"]
+    store_answer_fits(need, spec, body)
+    writer = body.get("store_writer")           # the store's writer key, which stays on the owner's Mac
     renew = spec.get("kind", "api_key") == "api_key" and bool(spec.get("failed"))      # a new value (key_failed)
     clarify = body.get("clarify")
     # the tasks that wait on it, when a task session asked: his answer goes to them, not to a chat
@@ -2017,6 +2039,9 @@ def answer_secret(body, request_id, client, device=None, session=None, place=NO_
                      f": once one does, request_secret with door {spec['door']} and that agent's name in give_to "
                      f"gives it to that agent, with nothing to type."))
         text += answer_note(ref, need, spec, body)      # after the last step that can refuse the answer
+    elif writer is not None:
+        text = f"Saved the API key {spec.get('env')}."
+        spec = dict(spec, writes=writer["project"])
     elif clarify is not None:
         # Needs clarification on the card (owner feature secret_clarify): his own words are the item's answer, as on
         # every other item, and the hub's words about them go only to the agent's session (SECRET_CLARIFIED)
@@ -2026,20 +2051,27 @@ def answer_secret(body, request_id, client, device=None, session=None, place=NO_
             " Do not ask for it in words instead."
     t0 = now()
     kept = " The key keeps the value that it had." if renew else ""      # after his decline of a new value
+    if body.get("public_key") is not None:      # the hub keeps it for the wake of the tasks (store_public_words)
+        spec = dict(spec, public_key=body["public_key"])
+    half = store_public_words(spec) if ref is not None else ""
+    if writer is not None:
+        half = " It stays on the owner's Mac, and no agent holds it. Ask for the keys of that store now."
     with transaction():
         if spec.get("tasks"):
             # A save that gives the asker the secret wakes its tasks once their machine's vault has it (secret_wakes):
             # until then one quiet line, which wakes nobody. A decline, or a save that gives it nothing, goes on now.
             # the next step of a task that goes on without it, in its own events and never in his bubble
-            note = "" if gave or (ref is not None and spec.get("door")) else clarified if clarify is not None \
-                else (" Go on without it, or deliver what you can." + kept if ref is None else
-                      " The owner does not give it to you: go on without it, or deliver what you can.")
+            note = "" if gave or (ref is not None and spec.get("door")) else half if writer is not None \
+                else clarified if clarify is not None else (" Go on without it, or deliver what you can." + kept if ref is None else
+                      half + " The owner does not give it to you: go on without it, or deliver what you can.")
             event_id = owner_message_rows(request_id, "answer", need, text, client, need["by"], None, t0,
                                           device=device, session=session, place=place,
                                           task=waiters[0] if waiters else None, quiet=gave or not waiters, note=note)
             if ref is not None:
                 DB.execute("UPDATE needs SET secret=? WHERE id=?",
                            (json.dumps(dict(spec, saved=ref, **({} if gave else {"woken": t0}))), need["id"]))
+            elif writer is not None:
+                DB.execute("UPDATE needs SET secret=? WHERE id=?", (json.dumps(spec), need["id"]))
             if not gave:
                 for tid in waiters[1:]:
                     event_rows([(need["by"], "say", tid, f"[owner{f' via {request_via(hand)}' if request_via(hand) else ''}] Answer to Needs-you N-{need['id']} "
@@ -2049,9 +2081,13 @@ def answer_secret(body, request_id, client, device=None, session=None, place=NO_
         else:
             event_id = owner_message_rows(request_id, "answer", need, text, client, need["by"], None, t0,
                                           device=device, session=session, place=place,
-                                          note=clarified if clarify is not None else kept if ref is None else "")
-            if ref is not None:
-                DB.execute("UPDATE needs SET secret=? WHERE id=?", (json.dumps(dict(spec, saved=ref)), need["id"]))
+                                          note=clarified if clarify is not None else half if ref is not None or
+                                          writer is not None else kept)
+            if ref is not None or writer is not None:
+                DB.execute("UPDATE needs SET secret=? WHERE id=?",
+                           (json.dumps(dict(spec, saved=ref) if ref is not None else spec), need["id"]))
+        if writer is not None:
+            store_cards_follow(spec["store_writer"])
         if clarify is not None:         # no decline: the asker may ask again at once (t_request_secret)
             # his words are the card's answer only: the request that takes its place writes them as its talk
             # (secret_clarified_card), so each card shows them once
@@ -2184,7 +2220,7 @@ def secret_wakes(t0=None):
                     continue
                 if state == "delivered":
                     spec["woken"] = t0
-                    words = secret_woken_words(r, spec)
+                    words = secret_woken_words(r, spec) + store_public_words(spec)
                     browser_wake_rows(need_id, tasks, False, t0)    # and takes it now, in this transaction
                 else:
                     spec["told"] = t0

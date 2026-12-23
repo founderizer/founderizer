@@ -4,6 +4,7 @@ program whole and at once; a line in the window's inbox reaches the session, als
 turn and keeps the session; a permission request goes to the requester; a compaction changes nothing of the turns;
 the program never sees the session's credential; a session without the fleet's tools takes no prompt; and the
 helper's state file and the session's log say what happened. No test calls tmux."""
+import itertools
 import json
 import os
 import shutil
@@ -118,6 +119,8 @@ while True:
         emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 1})
         continue
     if word == "ASK":
+        with cond:
+            answers.pop("perm-1", None)     # an earlier turn's answer is none to this one
         emit({"type": "control_request", "request_id": "perm-1", "request": {
             "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}}})
         with cond:
@@ -530,6 +533,57 @@ class Permissions(RunnerTest):
         answer = [r["msg"]["response"] for r in self.stand.notes("stdin") if r["msg"].get("type") == "control_response"]
         self.assertEqual(answer[0]["response"]["behavior"], "deny")
 
+    def test_a_request_whose_thread_cannot_start_is_refused_and_the_session_goes_on(self):
+        """The bug (B-498): on a server that can make no more threads, Thread.start raised in the runner's own loop,
+        and the session ended with its turn. The one call is refused, with the true cause and nobody asked, and the
+        next turn asks again."""
+        start, short, asked = threading.Thread.start, [RuntimeError("can't start new thread"), MemoryError()], []
+
+        def starts(thread):
+            if thread.name == "permission" and short:
+                raise short.pop(0)
+            return start(thread)
+        with mock.patch.object(threading.Thread, "start", starts):
+            self.runner("ASK first", permission=lambda tool, args: asked.append(tool) or True)
+            for turn in (1, 2, 3):
+                self.idle_after(turn)
+                self.assertEqual(asked, ["Bash"] if turn == 3 else [])
+                if turn < 3:
+                    runner_io.post(self.stand.folder, "line", "ASK again")
+        answers = [r["msg"]["response"]["response"] for r in self.stand.notes("stdin")
+                   if r["msg"].get("type") == "control_response"]
+        self.assertEqual([a["behavior"] for a in answers], ["deny", "deny", "allow"])
+        self.assertIn("no more threads", answers[0]["message"])
+
+    def test_a_start_that_fails_after_its_thread_runs_gives_one_answer(self):
+        """Thread.start can raise MemoryError in its own wait, when the thread runs already: a refusal must not get the
+        requester's yes behind it. The one of the two that comes first answers."""
+        start, gate, late, asked = threading.Thread.start, threading.Event(), [], []
+
+        def starts(thread):
+            if thread.name != "permission":
+                return start(thread)
+            target, first = thread._target, not late
+            if not first:
+                thread._target = lambda: (gate.wait(20), target())
+            late.append(thread)
+            start(thread)
+            if first:
+                thread.join(20)
+            raise MemoryError()
+        with mock.patch.object(threading.Thread, "start", starts):
+            self.runner("ASK first", permission=lambda tool, args: asked.append(tool) or True)
+            self.idle_after(1)
+            runner_io.post(self.stand.folder, "line", "ASK again")
+            self.idle_after(2)
+            gate.set()
+            late[1].join(20)
+            runner_io.post(self.stand.folder, "line", "the last turn")
+            self.idle_after(3)
+        answers = [r["msg"]["response"]["response"]["behavior"] for r in self.stand.notes("stdin")
+                   if r["msg"].get("type") == "control_response"]
+        self.assertEqual((answers, asked), (["allow", "deny"], ["Bash"]))
+
     def test_the_hub_route_is_the_hooks_route(self):
         """Without a decider of its own, the request takes the PermissionRequest hook's route of the hub."""
         import fleet
@@ -753,13 +807,14 @@ class ActivityOfTheCalls(RunnerTest):
         self.assertEqual(sum(lost for _, lost, _ in told), 21)
 
     def test_a_thread_that_cannot_start_loses_its_calls_and_not_the_session(self):
-        """On a server that can make no more threads, Thread.start raises RuntimeError in the runner's own loop, where
-        it would end the session. The calls are counted as lost, the next turn runs, and a later call sends again."""
+        """On a server that can make no more threads, Thread.start raises RuntimeError, or MemoryError where it has no
+        memory for one, in the runner's own loop, where it would end the session. The calls are counted as lost, the next turn runs, and a later call sends again."""
         hub, start, short = StandHub(self), threading.Thread.start, [True]
+        faults = itertools.cycle([RuntimeError("can't start new thread"), MemoryError()])
 
         def starts(thread):
             if thread.name == "activity" and short[0]:
-                raise RuntimeError("can't start new thread")
+                raise next(faults)
             return start(thread)
         with mock.patch.object(threading.Thread, "start", starts):
             runner = self.session(hub, 3)

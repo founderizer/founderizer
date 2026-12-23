@@ -1305,7 +1305,8 @@ def memory_start_fit(agent, task_id):
     Reads only: start_text runs inside admit_task's transaction. Never read back from the start text, whose earlier
     parts quote other people's words. While people.apart is on, a task that a person's words drive reads the
     company's lessons and that person's own, and each other task no person's (memory_reader, memory_label_sql;
-    b5-privacy.md R4)."""
+    b5-privacy.md R4). task_id None: the fleet manager's brief (manager_resume_text), which has no words of a task to
+    match, so it shows the newest lessons."""
     reader = memory_start_fit_reader(task_id)
     label, largs = memory_label_sql(reader)
     total = memory_count(agent, f"AND {MEMORY_ON_SHELF}{label}", largs)
@@ -1315,6 +1316,9 @@ def memory_start_fit(agent, task_id):
         if task_id else None
     rows, named = memory_matches(agent, " ".join(str(t[k] or "") for k in ("title", "details", "done_when"))
                                  if t else "", reader=reader)
+    if task_id is None:
+        rows = read_rows(f"SELECT * FROM memories WHERE agent=? AND {MEMORY_ON_SHELF}{label} ORDER BY id DESC LIMIT ?",
+                         (agent, *largs, MEMORY_MOST))
     duty = set()
     if t and t["responsibility"]:
         # memory phase 3: a task of a duty's case starts with the lessons of that duty, which its own cases wrote
@@ -1358,19 +1362,21 @@ def memory_start_text(agent, task_id):
     """Slot 4 of the per-task block (AUTONOMY.md 6.4): every current lesson that matches the task, by tag and by words
     (memory_matches), a task of a duty's case its duty's own first, whole inside one bound of characters (the setting
     memory.start_chars, 3,000 since decision 44), and each further match on one line of its own, MEMORY_INDEX_LINES at
-    most, with how to reach the rest. Reads only: start_text runs inside admit_task's transaction."""
+    most, with how to reach the rest. With task_id None the newest lessons, in the same form, and no word for an agent
+    that has none (memory_start_fit). Reads only: start_text runs inside admit_task's transaction."""
     total, named, shown, ids, more, foot, duty = memory_start_fit(agent, task_id)
     if not total:
         return ("\nYou have written no memories yet. What you learn in this session is lost when it ends, unless "
                 "you write it down: remember keeps one lesson, with how you know it and what you expect it to "
                 "change.\n") \
-            if session_holds(agent, task_id, "remember") else ""          # support plan F1
+            if task_id is not None and session_holds(agent, task_id, "remember") else ""          # support plan F1
     lessons = f"{total} lesson{'s' if total != 1 else ''}"
     if not shown and not more:
         return (f"{MEMORY_BLOCK_HEAD}{lessons}, and none matches this task's words. Your tags: "
                 f"{memory_tags(agent, memory_start_fit_reader(task_id))}. " + foot)
     tagged, own = named & set(ids), duty & set(ids)
-    head = (f"These {len(shown)} match this task" + (", its duty's own first:" if own else
+    head = ("Newest first:" if task_id is None and shown else
+            f"These {len(shown)} match this task" + (", its duty's own first:" if own else
                                                      ", the ones whose tag it names first:" if tagged else
                                                      ", by its words:") if len(shown) > 1 else
             "This one matches this task, " + ("as its duty's own:" if own else "by its tag:" if tagged else
@@ -1378,11 +1384,15 @@ def memory_start_text(agent, task_id):
     out = [f"{MEMORY_BLOCK_HEAD}{lessons}." + (" " + head if head else "")]
     out += shown
     if more:
-        out.append(f"{len(more)} {'more ' if shown else ''}match{'es' if len(more) == 1 else ''} this task and did "
-                   f"not fit whole" + ("." if shell_off(agent) else ': recall memory="M-<id>" gives one whole.'))
-        out += [memory_index_line(m) for m in more[:MEMORY_INDEX_LINES]]
-        if len(more) > MEMORY_INDEX_LINES:
-            out.append(f"  and {len(more) - MEMORY_INDEX_LINES} more.")
+        # of the newest lessons one read gives MEMORY_MOST at most, so the rest is what the store holds beside the shown
+        rest = len(more) if task_id is not None else total - len(shown)
+        out.append(f"{rest} {'more ' if shown else ''}"
+                   + ("" if task_id is None else f"match{'es' if rest == 1 else ''} this task and ") + "did not fit "
+                   "whole" + ("." if shell_off(agent) else ': recall memory="M-<id>" gives one whole.'))
+        lines = [memory_index_line(m) for m in more[:MEMORY_INDEX_LINES]]
+        out += lines
+        if rest > len(lines):
+            out.append(f"  and {rest - len(lines)} more.")
     out.append(foot)
     return "\n".join(out)
 

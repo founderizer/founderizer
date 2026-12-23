@@ -2993,7 +2993,7 @@ def rpc(agent, m, headers, context=None, credential=None):
                     called not in NO_TAIL and role_of(agent) in ("worker", "lead"):
                 CALL.context = context              # the read is the session's own, fenced as its call was
                 try:
-                    tail = unread_tail(agent, parse_task(context[1]))
+                    tail = unread_tail(agent, parse_task(context[1]), len(text.encode(errors="replace")))
                 except ToolError:
                     tail = ""                       # the tail never costs the call its answer
                 finally:
@@ -3509,6 +3509,7 @@ def main():
     key_swap_answered()         # an owner's press of a key swap item that a stop cut before it reached team.json
     settle_first_jobs()         # once: a fleet with a worker now is past its first job (P5 piece J)
     team_plans_pressed()        # owner API 1.214: a plan that the owner pressed, whose steps a stop cut
+    settle_store_keys()         # B-520: no store key record of a name that this team lacks, for the same reason
     settle_action_yes()         # D143: no yes of a name that this team lacks, after the team and its plan's steps
     key_swap_checked()          # and the asks for the owner's word, again after a turn of the manager that failed
     settle_avatars()            # each agent with no avatar its avatar, at first by the apps' rule (UI-API.md 1.426)
