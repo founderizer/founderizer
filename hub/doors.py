@@ -2679,11 +2679,24 @@ def backups_enabled():
 # so a second download (an automatic copy while the save panel waited for a person) made the first copy's confirm a
 # 409, also on a retry. 16: between one download and its confirm can come a person's save panel, the automatic copy (at
 # most one an hour after a failure), owner commands and the phone's copy (G7), and the value stays near 2 KB. A
-# restore's start clears it, with the generation (main).
+# restore's start clears it, with the generation (main). A receipt also has the number of copy_left_out.
 BACKUP_RECEIPTS = 16
 # Who saved a confirmed copy (G7 H4): the Mac app (Save copy and the automatic copy), an owner command (`take_backup`
 # of owner_mcp.py or of the app's own program), the phone (G7). A confirm with none is an older client's: `older`.
 BACKUP_MAKERS = ("mac", "command", "phone")
+# How many of the tasks' files the copy that this thread packed last left out, by the size of its zip: {size: number}.
+# backup_packed sets it, and the copy's receipt takes it (copy_served), in the same request and thread. A thread's own,
+# and by the size, so that no receipt takes the number of another copy: one that another thread packs at the same time
+# (only the route takes BACKUP_LOCK, and not backup_packed), or one that this thread packed before and then refused.
+COPY_PACKED = threading.local()
+
+
+def copy_left_out(number):
+    """{"outputs_left_out": number}: how many of the tasks' files in the hub's store a copy left out (`outputs.left` of
+    its fleet.json), as its receipt, its kept record and health's data say it; 0 is a copy that left none of them out.
+    {} where nobody knows it, which must never read as 0: a copy that was served or confirmed before the hub kept this
+    number, and a value that is no count (a restored or hand-edited database)."""
+    return {"outputs_left_out": number} if type(number) is int and 0 <= number < 2 ** 63 else {}
 
 
 def served_copies():
@@ -2702,9 +2715,14 @@ def served_copies():
 
 
 def copy_served(digest, size, at):
-    """One more receipt, under LOCK, before the copy's first byte goes out; the oldest beyond BACKUP_RECEIPTS go."""
-    kept = served_copies() + [{"sha256": digest, "bytes": size, "at": at}]
+    """One more receipt, under LOCK, before the copy's first byte goes out; the oldest beyond BACKUP_RECEIPTS go. It
+    says how many of the tasks' files the copy left out (copy_left_out), and so does a line of the hub's log: the copy
+    of a large fleet leaves many out, and only the fleet.json inside the zip said so."""
+    left_out = copy_left_out(getattr(COPY_PACKED, "left_out", {}).get(size))
+    kept = served_copies() + [{"sha256": digest, "bytes": size, "at": at, **left_out}]
     kv_set("backup_served", json.dumps(kept[-BACKUP_RECEIPTS:]))
+    if left_out:
+        log("hub", f"the copy of {size} bytes left out {left_out['outputs_left_out']} of the tasks' delivered files")
 
 
 def copy_confirmed(receipt, keyed, maker):
@@ -2725,9 +2743,15 @@ def copy_confirmed(receipt, keyed, maker):
     The writes commit together, so a hub that stops between them leaves no `backup_at` without its size.
 
     A kept time that is no finite number (stored_time: a restored or hand-edited database) is no time, so the confirmed
-    copy replaces it."""
+    copy replaces it.
+
+    The number of the tasks' files that the copy left out (copy_left_out) goes with it from its receipt: into its
+    maker's record, and for `backup` into kv `backup_left_out`, after the copy's digest. A hub of before this number,
+    which a release can be taken back to, writes the other three for a later copy and leaves that row, and stored_backup
+    then sees that it is another copy's."""
     t0 = now()
-    copy = {"at": receipt["at"], "bytes": receipt["bytes"], "sha256": receipt["sha256"]}
+    copy = {"at": receipt["at"], "bytes": receipt["bytes"], "sha256": receipt["sha256"],
+            **copy_left_out(receipt.get("outputs_left_out"))}
     makers = copy_makers()
     one = makers.get(maker or "older")
     one_at = stored_time(one.get("at")) if one else None
@@ -2745,16 +2769,22 @@ def copy_confirmed(receipt, keyed, maker):
             kv_set_rows("backup_at", copy["at"])
             kv_set_rows("backup_bytes", copy["bytes"])
             kv_set_rows("backup_sha256", copy["sha256"])
+            kv_set_rows("backup_left_out", f"{copy['sha256']}:{copy['outputs_left_out']}"
+                        if "outputs_left_out" in copy else None)
     return dict(copy, keyed=keyed, maker=maker)
 
 
 def copy_makers():
-    """The newest confirmed copy of each maker: {maker: {at, bytes, sha256, keyed}}."""
+    """The newest confirmed copy of each maker: {maker: {at, bytes, sha256, keyed}}, with the number of copy_left_out
+    where the hub knows it."""
     try:
         makers = json.loads(kv_get("backup_makers") or "{}")
     except ValueError:
         return {}
-    return {k: v for k, v in makers.items() if isinstance(v, dict)} if isinstance(makers, dict) else {}
+    makers = {k: v for k, v in makers.items() if isinstance(v, dict)} if isinstance(makers, dict) else {}
+    for one in makers.values():
+        one.update(copy_left_out(one.pop("outputs_left_out", None)))
+    return makers
 
 
 HANDOVER_UNOPENED = 24 * 3600      # an unopened sealed handover is thrown away after a day
@@ -2826,6 +2856,10 @@ BACKUP_MANIFEST_MAX = 1024 * 1024
 # inside zipfile.ZIP64_LIMIT keeps the tasks' files inside it beside them (backup_outputs), and a copy for a client
 # without COPY_ZIP64 holds no more files than this (copy_over_restore).
 RESTORE_UNPACK = 2048 * 1024 * 1024
+# What a copy unpacks at most for a client of COPY_ZIP64, all its members together: the Mac app keeps no larger copy
+# (unpackMost in app/Sources/FleetCore/HubCopyForm.swift, and in CopyShape, the same check of its owner program). It
+# checks that only after the whole copy arrived, with words that name no size, so the hub refuses such a copy first.
+COPY_UNPACK_ZIP64 = 64 * 1024 * 1024 * 1024
 # A copy is made and sent through passing files (copy_folder), so its size is bounded by the room on the hub's disk and
 # by the ZIP format that the client reads, never by the hub's memory. Python's zipfile writes the fields of Zip64 for a
 # member of more than zipfile.ZIP64_LIMIT bytes (2,147,483,647). A client that reads them says so with the request
@@ -3473,21 +3507,31 @@ def backup_read(folder, central=None):
 BACKUP_STORED = "\0stored"          # backup_read's list of the store's files in its `config`: no path is this
 
 
+def copy_key_file(path):
+    """Whether the clients of a copy read this path as a name of the fleet's access key, by their own rule (key_member
+    of owner_mcp.py, the widest of their three checks): its last part, split at "/" and "\\", is one of COPY_KEY_NAMES,
+    in any case of ASCII and with any dots and spaces after it. They keep nothing of a copy that holds such a file,
+    because only the app puts the key into a copy, and no hub does. As bytes, like theirs: lower() of text makes ASCII
+    letters of some others too."""
+    return re.split(rb"[/\\]", path.encode())[-1].rstrip(b". ").lower() in {name.encode() for name in COPY_KEY_NAMES}
+
+
 def backup_outputs(facts, config, member):
     """([(path, sha256, size)] of the tasks' delivered files of the hub's store that a copy holds, (R15), the count of
-    those that it leaves out): newest task first, within BACKUP_OUTPUTS_FILES and BACKUP_OUTPUTS_BYTES, within what a
-    restore without Zip64 unpacks beside records that need none, and within the copy's fleet.json (BACKUP_MANIFEST_MAX)
+    those that it leaves out): newest task first, within BACKUP_OUTPUTS_FILES and BACKUP_OUTPUTS_BYTES, within what the
+    copy's client unpacks beside the records (`unpack` below), and within the copy's fleet.json (BACKUP_MANIFEST_MAX)
     and central directory (BACKUP_DIRECTORY_MAX) that a restore reads, beside what the copy's other members take of
     them: the facts of its manifest but `outputs`, the owner's files `config` and the central vault's member
     (central_member). Each file adds its entry of `files` to fleet.json (manifest_file_bytes) and its member to the
     directory (copy_member_bytes); some 7,000 files of usual paths passed the manifest's bound, and every copy was
     refused (copy_over_restore). A file of the mark `lost`, whose bytes the copy that this hub was restored from did not
-    hold (outputs_not_copied), is left out and counted. Under LOCK, with the records of the copy's moment."""
+    hold (outputs_not_copied), is left out and counted, and so is a file with a name of the fleet's access key
+    (copy_key_file). Under LOCK, with the records of the copy's moment."""
     import zipfile
     records = q1("PRAGMA page_count")[0] * q1("PRAGMA page_size")[0]
-    # records past ZIP64_LIMIT make a copy that only a reader of Zip64 takes, which the room on its disk bounds
-    room = BACKUP_OUTPUTS_BYTES if records > zipfile.ZIP64_LIMIT else \
-        max(0, min(BACKUP_OUTPUTS_BYTES, RESTORE_UNPACK - records - 256 * MIB))
+    # records past ZIP64_LIMIT make a copy that only a client of COPY_ZIP64 takes, and that one unpacks more
+    unpack = COPY_UNPACK_ZIP64 if records > zipfile.ZIP64_LIMIT else RESTORE_UNPACK
+    room = max(0, min(BACKUP_OUTPUTS_BYTES, unpack - records - 256 * MIB))
     rows = read_rows("SELECT path, sha256, size, lost FROM task_output_files ORDER BY task DESC, path")
     # The numbers that are known only later stand at their largest here, a few bytes of margin: the records' size
     # (backup_packed sums the file that it writes from the pinned read), and the counts of `outputs`, which
@@ -3501,6 +3545,8 @@ def backup_outputs(facts, config, member):
     directory = sum(copy_member_bytes(name, zip64) for name in [BACKUP_MANIFEST, "RESTORE.md", *rest["files"]])
     kept, total = [], 0
     for r in [r for r in rows if r["lost"] is None]:    # the restored copy did not hold it: none to read now
+        if copy_key_file(r["path"]):        # one such file, and the clients keep nothing of the copy
+            continue
         more = manifest_file_bytes(r["path"], r["sha256"], r["size"]), copy_member_bytes(r["path"], zip64)
         if len(kept) >= BACKUP_OUTPUTS_FILES or total + r["size"] > room or \
                 manifest + more[0] > BACKUP_MANIFEST_MAX or directory + more[1] > BACKUP_DIRECTORY_MAX:
@@ -3651,6 +3697,7 @@ def backup_packed(read, folder, zip64=False):
                 out.truncate()
                 pack(out, True)
         os.remove(records)
+        COPY_PACKED.left_out = {os.path.getsize(packed): manifest["outputs"]["left"]}   # for its receipt (copy_served)
         return packed, manifest
     finally:
         blob_let_go([sha for _, sha, _ in read[2].get(BACKUP_STORED, [])])
@@ -3673,14 +3720,19 @@ def copy_over_restore(path, manifest, zip64=False):
     """The words of the first limit of a restore (read_bundle) that the copy at `path` with this manifest passes, or
     None. Each copy that the hub serves is one that a restore takes, on the Mac app and on the hub (ui_backup's 413).
     For a client of COPY_ZIP64 (zip64 true), the room on the disk of a restore is the new machine's, which the hub
-    cannot know; the members that a restore holds in memory stay inside RESTORE_MEMORY. For any other client, the Mac app of an older release, a restore unpacks at most RESTORE_UNPACK: records of a
-    raw image with secure_delete and no VACUUM pack 8:1 to 30:1, so a fleet can state more than that in a small copy,
-    and its copy would be refused only at the restore, when the old machine is gone. The zip is read from its end and
-    its central directory alone (zip_file_shape)."""
-    files = sum(entry["bytes"] for entry in manifest["files"].values())
-    if files > RESTORE_UNPACK and not zip64:
+    cannot know; the members that a restore holds in memory stay inside RESTORE_MEMORY, and all the copy's members
+    together inside COPY_UNPACK_ZIP64, as the Mac app counts them: also fleet.json and RESTORE.md, which the manifest
+    does not name. For any other client, the Mac app of an older release, a restore unpacks at most RESTORE_UNPACK:
+    records of a raw image with secure_delete and no VACUUM pack 8:1 to 30:1, so a fleet can state more than that in a
+    small copy, and its copy would be refused only at the restore, when the old machine is gone. The zip is read from
+    its end and its central directory alone (zip_file_shape)."""
+    files, most = sum(entry["bytes"] for entry in manifest["files"].values()), RESTORE_UNPACK
+    if zip64:
+        files += len(manifest_bytes(manifest)) + len(restore_notes(manifest).encode())
+        most = COPY_UNPACK_ZIP64
+    if files > most:
         return (f"the copy holds {-(-files // MIB):,} MiB of files, and a restore unpacks at most "
-                f"{RESTORE_UNPACK // MIB:,} MiB")
+                f"{most // MIB:,} MiB")
     memory = restore_memory({name: entry["bytes"] for name, entry in manifest["files"].items()})
     if memory > RESTORE_MEMORY:
         return (f"the copy holds {-(-memory // MIB):,} MiB of files that a restore holds in memory, and a restore "
@@ -4493,12 +4545,16 @@ def stored_backup(t0):
     """health's `backup`: the newest confirmed copy with the fleet's access key (copy_confirmed's kv `backup_at`,
     `backup_bytes`, `backup_sha256`) with its `age`, or None for none. A record that both apps refuse (FleetHealth's
     validate, in Swift and in C#: a time that is no finite number above 0, a size that is no whole number from 1 to
-    Int64's top, a digest that is no 64 lowercase hex) is no copy as well, so the page answers, with `backup_missing`."""
+    Int64's top, a digest that is no 64 lowercase hex) is no copy as well, so the page answers, with `backup_missing`.
+    `outputs_left_out` is how many of the tasks' files this very copy left out (kv `backup_left_out`), and is not there
+    where nobody knows it (copy_left_out)."""
     at, size, digest = stored_time(kv_get("backup_at")), stored_count(kv_get("backup_bytes")), kv_get("backup_sha256")
     if at is None or at <= 0 or size is None or not 0 < size < 2 ** 63 or \
             not (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
         return None
-    return {"at": at, "bytes": size, "sha256": digest, "age": t0 - at}
+    of, _, left_out = str(kv_get("backup_left_out")).partition(":")
+    return {"at": at, "bytes": size, "sha256": digest, "age": t0 - at,
+            **copy_left_out(stored_count(left_out) if of == digest else None)}
 
 
 def integrity_check(t0):
