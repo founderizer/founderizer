@@ -1248,7 +1248,7 @@ BLOB_AAD = b"founderizer blob\x01\x00"         # then the SHA-256 (32 bytes), th
 BLOB_KEY_FILE = ".key"                          # in blob_dir: the store's key, sealed (sealed_write)
 BLOB_KEY_NAME = "blobs.key"                     # its name in its associated bytes (sealed_aad)
 BLOB_KEY = {"key": None, "dir": None}           # the store's key, once read, and the folder it is of
-BLOB_KEY_LOCK = threading.Lock()
+BLOB_KEY_LOCK = threading.Lock()                # taken with LOCK held (a write stores a blob), so LOCK never under it
 # {agent: OrderedDict(sha256 -> (the facts of its bytes, BytesFacts.done; the time of the upload))}: the blobs that
 # the agent's helper sent to this process (PUT /helper/blobs). A send of a task's folder names a blob only when its
 # helper sent its bytes in the last BLOB_HELD_LIFE seconds (helper_outputs): the SHA-256 alone is no proof that the
@@ -1291,11 +1291,13 @@ def blob_key():
     BlobFault 503 when the file cannot be read now or its key does not open it: nothing is written then, and no key is
     made in place of one that is there."""
     folder = blob_dir()
+    if (BLOB_KEY["key"] is None or BLOB_KEY["dir"] != folder) and not LOCK._is_owned():
+        google_vault_ask()          # before BLOB_KEY_LOCK, never under it: what the vault gives is kept under LOCK
     with BLOB_KEY_LOCK:
         if BLOB_KEY["key"] is not None and BLOB_KEY["dir"] == folder:
             return BLOB_KEY["key"]
         path = os.path.join(folder, BLOB_KEY_FILE)
-        data, problem, _form = sealed_read(path, BLOB_KEY_NAME, retry_lost=not LOCK._is_owned())
+        data, problem, _form = sealed_read(path, BLOB_KEY_NAME, retry_lost=True, ask_vault=False)
         if problem is None and data == {}:
             try:
                 sealed_write(path, BLOB_KEY_NAME, {"key": atrest.new_key().hex()}, part=False, prefix=".blobs-key.")

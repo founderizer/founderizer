@@ -2,6 +2,7 @@
 files and the tasks' delivered files are sealed blobs of the hub's own store, read and written in pieces, and the
 configuration ref is written with git's plumbing straight into the bare repository, with no temporary clone.
 In-process hub, temporary git repositories and the hub's own routes on 127.0.0.1; no fleet or AI calls."""
+import contextlib
 import hashlib
 import http.client
 import io
@@ -356,6 +357,84 @@ class Store(Blobs):
             self.assertEqual((envelope["key"], envelope["key_id"]), target)
             hub.BLOB_KEY.update(key=None, dir=None)
             self.assertEqual(hub.blob_key(), key)
+
+    def sealed_by_a_vault(self):
+        """The store's key sealed by the central vault's key, as a hub reads it first after its start: it holds
+        neither. Returns (the store's key, the vault's key)."""
+        key, vault = hub.blob_key(), atrest.new_key()
+        with patch.dict(hub.GOOGLE_OPENED, {"vault": vault, "key": None}):
+            self.assertIsNone(hub.sealed_hub_files_moved(("vault", atrest.key_id(vault))))
+        hub.BLOB_KEY.update(key=None, dir=None)
+        status = {"central": True, "hub_keys": True, "hub_key_ids": {"google": atrest.key_id(vault)}}
+        for p in (patch.dict(hub.GOOGLE_OPENED, {"vault": None, "key": None, "before": {}}),
+                  patch.dict(hub.CENTRAL, {"status": status, "read_at": hub.now(), "error": None})):
+            p.start()
+            self.addCleanup(p.stop)
+        return key, vault
+
+    def test_the_first_read_of_the_stores_key_never_waits_for_a_write_that_waits_for_it(self):
+        """The bug (B-666): the first read after a start asked the central vault while it held BLOB_KEY_LOCK, and the
+        vault's key is kept under LOCK. A write that held LOCK and stored a blob waited for BLOB_KEY_LOCK at that
+        moment: each waited for the other, and every call of the hub waited for LOCK."""
+        key, vault = self.sealed_by_a_vault()
+        asked, writing, got = threading.Event(), threading.Event(), {}
+
+        def vault_answers(op, fields=None):
+            self.assertEqual((op, fields), ("hub_key", {"name": "google"}))
+            asked.set()
+            writing.wait(10)                    # the answer comes while the write holds LOCK
+            return {"ok": True, "key": vault.hex()}
+
+        def reads():
+            with contextlib.suppress(RuntimeError):         # the cleanup below may have released its lock
+                got["read"] = hub.blob_key()
+
+        def writes():
+            asked.wait(10)
+            with hub.LOCK:
+                writing.set()
+                time.sleep(0.2)                 # the reader has the vault's answer now, and waits for LOCK
+                try:
+                    got["write"] = hub.blob_key()
+                except hub.BlobFault as e:      # LOCK never asks the vault: refused until the hub holds its key
+                    got["write"] = e.status
+        threads = [threading.Thread(target=run, daemon=True) for run in (reads, writes)]
+        with patch.object(hub, "central_call", side_effect=vault_answers):
+            for one in threads:
+                one.start()
+            for one in threads:
+                one.join(10)
+            stuck = [one for one in threads if one.is_alive()]
+            if stuck:                           # end the wait, so that the other tests run
+                hub.BLOB_KEY_LOCK.release()
+                for one in threads:
+                    one.join(10)
+        self.assertEqual(stuck, [])
+        self.assertEqual(got, {"read": key, "write": 503})
+        with hub.LOCK:
+            self.assertEqual(hub.blob_key(), key)
+
+    def test_the_stores_key_that_moves_while_it_is_read_still_opens(self):
+        """A read that found the file before the move to the vault's key, and its key file gone after it, reads the
+        file once more. It asks the vault for nothing while it holds BLOB_KEY_LOCK."""
+        old = Path(hub.blob_dir(), hub.BLOB_KEY_FILE)
+        hub.blob_key()
+        before = old.read_bytes()
+        key, vault = self.sealed_by_a_vault()
+        os.remove(hub.google_key_path())
+        real, reads = hub.owner_file_bytes, []
+
+        def file_bytes(path):
+            reads.append(path)
+            return (before, None) if len(reads) == 1 else real(path)
+
+        def vault_answers(_op, _fields=None):
+            self.assertFalse(hub.BLOB_KEY_LOCK.locked())
+            return {"ok": True, "key": vault.hex()}
+        with patch.object(hub, "owner_file_bytes", side_effect=file_bytes), \
+                patch.object(hub, "central_call", side_effect=vault_answers):
+            self.assertEqual(hub.blob_key(), key)
+        self.assertEqual(reads, [str(old)] * 2)
 
 
 class Deliveries(Blobs):

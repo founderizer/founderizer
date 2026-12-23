@@ -19,7 +19,7 @@ import refusal_words, secrets, stat, threading, time, uuid
 SEALED_PREFIX = ".sealed."      # the temporary files of a write of a part's sealed file (sealed_file_put)
 
 
-def sealed_read(path, name, *, plain_ok=False, retry_lost=False):
+def sealed_read(path, name, *, plain_ok=False, retry_lost=False, ask_vault=True):
     """(what a sealed file holds, problem, form): {} with no problem and form None when there is no file; the data and
     "sealed"; or None and the problem: google_file_mode (not a regular file of the hub's user with mode 600),
     google_file_unreadable, google_file_key (its key cannot be read now) or google_file_lost (its key does not open it).
@@ -28,7 +28,9 @@ def sealed_read(path, name, *, plain_ok=False, retry_lost=False):
     many open files); None for bytes that were read whole and do not parse, or that are no JSON object; "plain" for a
     JSON object that is not sealed, a fault for a Teams part (plain_ok=False) and legacy data for a hub file from before
     R03 (plain_ok=True); "sealed" for a sealed file whose content is no JSON object. `name` is what the file is, in its
-    associated bytes (sealed_aad). It writes nothing."""
+    associated bytes (sealed_aad). It writes nothing. With plain_ok or retry_lost it reads a lost file once more, which
+    can have moved to another key meanwhile, and asks the central vault for a key that the hub does not hold yet, but
+    not with ask_vault=False: for a caller that holds a lock, because the vault's key is kept under LOCK."""
     raw, fault = owner_file_bytes(path)
     if raw is None and fault is None:
         return {}, None, None
@@ -46,9 +48,10 @@ def sealed_read(path, name, *, plain_ok=False, retry_lost=False):
         if plain_ok:
             return envelope, None, "plain"
         return None, refusal_words.words("google_file_unreadable"), "plain"
-    ask_vault = plain_ok or retry_lost
+    again_ok = plain_ok or retry_lost
+    ask_vault = ask_vault and again_ok
     plain, problem = sealed_plain(envelope, name, ask_vault=ask_vault)
-    if problem == refusal_words.words("google_file_lost") and ask_vault:
+    if problem == refusal_words.words("google_file_lost") and again_ok:
         again, _fault = owner_file_bytes(path)
         try:
             newer = json.loads(again) if again is not None and again != raw else None
