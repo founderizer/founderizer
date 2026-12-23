@@ -260,6 +260,12 @@ class CloudCATests(unittest.TestCase):
         for days in (0, 91, 365, True, "90", 1.0):
             with self.subTest(days=days), self.assertRaises(ValueError):
                 cloud_hub.issue_worker_cert(worker_ca, csr, "worker-1", days=days)
+        # an RSA key whose name says P-256 is refused by the key itself
+        rsa_key, rsa_csr = self.tmp / "rsa.key", self.tmp / "rsa.csr"
+        _openssl("genrsa", "-out", str(rsa_key), "2048", cwd=self.tmp)
+        _openssl("req", "-new", "-key", str(rsa_key), "-subj", "/CN=ASN1 OID: prime256v1", "-out", str(rsa_csr), cwd=self.tmp)
+        with self.assertRaises(ValueError):
+            cloud_hub.issue_worker_cert(worker_ca, rsa_csr.read_text(encoding="ascii"), "worker-1")
         for name in ("hub", "owner", "door", "Worker-1", "worker_1", "w", "1-worker", "worker-1\n", "a/CN=b", "", None,
                      "w" * 32):
             with self.subTest(name=name), self.assertRaises(ValueError):

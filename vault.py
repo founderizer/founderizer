@@ -8785,8 +8785,8 @@ SWAP_TABLES = (("/proc/net/tcp", False), ("/proc/net/tcp6", True))
 
 def swap_peer(conn):
     """The user ID that owns the other end of this TCP connection on this machine, from the kernel's own lookup or
-    its table of sockets, or None. The socket must have exactly this connection's two addresses and ports: while this
-    process holds the connection, no other socket has them. A program with one socket for both IP versions (.NET,
+    its table of sockets, or None. The socket must have exactly this connection's two addresses and ports, which
+    egress_diag checks in the kernel's reply. A program with one socket for both IP versions (.NET,
     Java) is in the IPv6 table, with the IPv4 address in its mapped form."""
     try:
         (peer_ip, peer_port), (own_ip, own_port) = conn.getpeername()[:2], conn.getsockname()[:2]
@@ -12184,6 +12184,7 @@ def egress_rows(table):
 NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY = 4, 20
 NLMSG_ERROR, NLMSG_DONE = 2, 3
 NLM_F_REQUEST, NLM_F_DUMP = 1, 0x300
+EGRESS_LISTEN = 10              # the TCP state of a socket that listens (idiag_state)
 EGRESS_PORT_ROWS = 4096         # the sockets of one UDP port that the gate reads to place one DNS question, at most
 
 # Whether the kernel's lookup works in this process, for TCP and for UDP: egress_lookup_check sets it at each start.
@@ -12223,11 +12224,20 @@ def egress_lookup_check(tcp_to=None):
     return {"tcp": tcp, "udp": udp}
 
 
+def egress_diag_ip(family, raw):
+    """One address of inet_diag (16 bytes, of which IPv4 uses the first 4) in one form for both IP versions: an IPv4
+    address as ::ffff:a.b.c.d."""
+    return bytes(10) + b"\xff\xff" + raw[:4] if family == socket.AF_INET else raw
+
+
 def egress_diag(family, protocol, local, remote):
     """The UID of the one socket of this protocol whose local end is `local` and whose remote end is `remote` (an
     exact lookup of the kernel, inet_diag), None when the kernel has no such socket, or False when the lookup itself
     cannot run here (no netlink, or the start check found that it does not work). An IPv4 lookup also finds a socket
-    of both IP versions (Java, .NET)."""
+    of both IP versions (Java, .NET).
+    TCP: the kernel can answer with another socket than the asked one, so its reply counts only when both of its ends
+    are the asked ends and it does not listen; any other reply is None, and never False, which would send the caller
+    to /proc."""
     if not EGRESS_LOOKUP.get(protocol, True):
         return False
 
@@ -12254,6 +12264,14 @@ def egress_diag(family, protocol, local, remote):
     while i + 16 <= len(data):
         size, kind = struct.unpack_from("=IH", data, i)
         if kind == SOCK_DIAG_BY_FAMILY and size >= 16 + 72 and i + 16 + 72 <= len(data):
+            if protocol == socket.IPPROTO_TCP:
+                kin, state = data[i + 16], data[i + 17]                     # inet_diag_msg idiag_family, idiag_state
+                ports = struct.unpack_from("!HH", data, i + 20)
+                ends = (*ports, egress_diag_ip(kin, data[i + 24:i + 40]), egress_diag_ip(kin, data[i + 40:i + 56]))
+                asked = (local[1], remote[1], egress_diag_ip(family, packed(local[0])),
+                         egress_diag_ip(family, packed(remote[0])))
+                if state == EGRESS_LISTEN or ends != asked:
+                    return None
             return struct.unpack_from("=I", data, i + 16 + 64)[0]            # inet_diag_msg idiag_uid
         if kind in (NLMSG_ERROR, NLMSG_DONE) or size < 16:
             return None

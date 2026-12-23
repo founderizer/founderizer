@@ -818,9 +818,11 @@ server that joined before, it is off until root switches it on.
   text say a thing that is not so.
 - **The placeholder.** The broker makes one placeholder for each agent and key: `vaultswap_` and 160 random bits.
   It keeps a list of them with the OS user, the agent, the name of the key, the site and the form, and no value
-  (`vault.py`). A placeholder is no secret: it is of use only on that server, to that OS user, for that site. At
-  each read of an agent's keys, the broker switches off the placeholders of that OS user for keys that the hub
-  names with a site no more. The broker gives no value for a placeholder that is off, and the proxy does not read
+  (`vault.py`). A placeholder is not the key: it is of use only on that server, to that OS user, for that site. An
+  agent still keeps it as it keeps a secret, out of files, messages and command lines that others can read, because
+  it names one key of that agent, and it has no end date. At each read of an agent's keys, the broker switches off
+  the placeholders of that OS user for keys that the hub names with a site no more. The broker gives no value for a
+  placeholder that is off, and the proxy does not read
   a connection to a site that only such a placeholder names. An entry is for its OS user by number and by name
   (`vault.py`).
 - **A placeholder with no read.** When the agent has no read grant left, its helper asks for no read (`fleet.py`).
@@ -1061,8 +1063,9 @@ host.
   connection through `tailscaled` that the rules never saw. A file system that keeps no ACL cannot hold a closure; the
   step then names it, and the rest of the gate goes on.
 - **The gate.** The gate reads the original destination and the agent's UID from the kernel (its exact lookup of one
-  socket, `sock_diag`; the tables in `/proc` only on a kernel where that lookup does not work), reads the host's name
-  from the first bytes (a TLS ClientHello or an HTTP request head) or from what its resolver gave this agent, connects,
+  socket, `sock_diag`, where a TCP reply counts only with the asked addresses and ports and when it does not listen;
+  the tables in `/proc` only on a kernel where that lookup does not work), reads the host's name from the first bytes
+  (a TLS ClientHello or an HTTP request head) or from what its resolver gave this agent, connects,
   and counts. It reads no byte after the first ones, and it never ends TLS. In this step it connects to the address that
   the program chose; when that address does not answer, it also tries the name's other addresses, because the program's
   own fallback from IPv6 to IPv4 cannot run behind it: only those of the answer that its resolver gave that agent for
