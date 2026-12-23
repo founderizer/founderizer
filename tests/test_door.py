@@ -16416,8 +16416,10 @@ class RetiredFiles(Sources):
         self.assertIn("an external-secrets kind", self.key()["why"])        # the old file alone stops it
         got = self.card()
         for words in (OLD_PATH, RETIRED_PATH, hashlib.sha256(OLD.encode()).hexdigest(),
-                      "2 Applications: gone-a, gone-b", "git and not the cluster", "makes no secret safe",
-                      "the cluster has none of these Applications any more", "no workflow or script"):
+                      "2 Applications: argocd/gone-a, argocd/gone-b.", "git and not the cluster",
+                      "makes no secret safe",
+                      "the cluster has none of these Applications any more", "no workflow or script",
+                      "for no name or namespace that an ApplicationSet or a kustomization makes"):
             self.assertIn(words, got["why"])
         for words in ("inline-word", "old-key", "github.com", "by hand", "kept:"):
             self.assertNotIn(words, json.dumps(got))
@@ -16501,6 +16503,9 @@ class RetiredFiles(Sources):
             ("one that takes its folder by another way", {
                 at: argo_app("all", site.format("apps/../_config/old/"))}, reads),
             ("one that names the file as its folder", {at: argo_app("all", site.format(OLD_PATH))}, reads),
+            # held on purpose: the door follows no address, so it takes each source as one of this repository
+            ("one that takes the top folder of another repository", {
+                at: argo_app("all", site.format(".").replace("one-org/cluster", "one-org/other"))}, reads),
             ("a folder that a template names", {at: argo_app("all", site.format("apps/{{x}}"))}, unknown),
             ("a folder that a template names, with a .. after it", {
                 at: argo_app("all", site.format("apps/{{x}}/../site"))}, unknown),
@@ -16555,6 +16560,9 @@ class RetiredFiles(Sources):
                 "boot/kustomization.yaml": "resources:\n  - child.yaml\ncomponents:\n"
                                            "  - https://github.com/one-org/parts//app?ref=main\n"}), changes),
             ("a kustomization that no parser reads", {"boot/kustomization.yaml": "resources: {{ all }}\n"},
+             "a kustomization that the door cannot read"),
+            ("a kustomization that is longer than the door reads", {
+                "boot/kustomization.yaml": "# more\n" * 150000 + "resources:\n  - ../apps/flat\n"},
              "a kustomization that the door cannot read"),
             ("a plugin somewhere", {at: argo_app("all", site.format("apps/flat") + "    plugin:\n      name: x\n")},
              "can read a file that the door cannot follow"),
@@ -16633,12 +16641,202 @@ class RetiredFiles(Sources):
         """An old file can be a copy that holds live Applications too. The bug: a card that is right only when the
         cluster has none of its names, for a file whose name `site` the cluster rightly has from the live file."""
         self.head(self.old)
-        self.assertNotIn("Another file", self.card()["why"])
-        self.head(dict(self.old, **{OLD_PATH: OLD + "\n---\n" + argo_app("site", SITE.replace("apps/site", "x"))}))
+        self.assertFalse(re.search("Another file|A file of the live", self.card()["why"]))
+        self.head(self.beside("site", "argocd"))
         why = self.card()["why"]
-        for words in ("3 Applications: gone-a, gone-b, site.", "holds 1 of these names too: site. The cluster may "
-                      "still have such a name, as that other file gives it."):
+        for words in ("3 Applications: argocd/gone-a, argocd/gone-b, argocd/site.", "A file of the live Applications "
+                      "holds 1 of these too, in the same namespace: argocd/site. The cluster may still have such a "
+                      "one, but only as that file gives it: look at its source there."):
             self.assertIn(words, why)
+
+    def test_the_card_says_that_a_set_leaves_its_applications(self):
+        """The bug: the card asked for the names of the file alone. A set can go from a cluster while the Applications
+        that it made stay, and the file names none of them."""
+        words = "and none that an ApplicationSet here made, which can stay when the set is gone"
+        self.head(self.old)
+        self.assertNotIn(words, self.card()["why"])
+        self.head(dict(self.old, **{OLD_PATH: OLD + "\n---\n" + JOBS}))
+        self.assertIn(words, self.card()["why"])
+
+    def test_a_name_that_the_card_cannot_say_gets_no_card(self):
+        """The bug: a name that is missing or no plain word stood in the card as "another text", which nobody can look
+        for in a cluster, and a name with a comma in it looked like two."""
+        name, space = "  name: gone-a\n", "  namespace: argocd\n"
+        self.assertEqual((OLD.count(name), OLD.count(space) > 0), (1, True))
+        for what, old, new in (("made by the cluster", name, "  generateName: gone-\n"),
+                               ("empty", name, "  name: ''\n"), ("two in one", name, "  name: 'gone-a, argocd/b'\n"),
+                               ("a number", name, "  name: 7\n"), ("a namespace", space, "  namespace: 'a b'\n")):
+            with self.subTest(what=what):
+                self.head(dict(self.old, **{OLD_PATH: OLD.replace(old, new, 1)}))
+                got = self.retire()
+                self.assertEqual((got["ok"], got["kind"], got.get("route")), (False, "refused", "none"), got)
+                self.assertIn("whose name or namespace is no plain word, so no card can name it", got["why"])
+
+    @staticmethod
+    def spaced(name, space):
+        "The file of an Application of this namespace, or of none."
+        return argo_app(name, SITE.replace("apps/site", "x")).replace(
+            "  namespace: argocd\n", f"  namespace: {space}\n" if space else "", 1)
+
+    def beside(self, name, space, more={}):
+        "The tree whose old file holds this Application too."
+        return dict(self.old, **{OLD_PATH: OLD + "\n---\n" + self.spaced(name, space)}, **more)
+
+    def test_the_card_tells_two_applications_of_one_name_apart(self):
+        """An Application is its kind, namespace and name. The bug: the old team-a/site counted
+        as the live argocd/site, and the card said that the cluster may still have it. The owner's yes then lets key
+        records pass while the cluster still has the old one. The same bug: a copy in another old file counted as a
+        live one."""
+        same, unclear = "in the same namespace: {}.", "git does not say whether the cluster has it from there: {}."
+        boot, at = "boot/kustomization.yaml", "_config/live/more.yaml"
+        options = SITE.replace("apps/site", "boot") + "    kustomize:\n      "
+        listed = "resources:\n  - ../_config/live/child.yaml\n"
+        taken = {"_config/live/child.yaml": argo_app("child", SITE), boot: listed}
+        # the live folder by a name that the tree does not show: git does not say what such a base gives
+        address = "https://github.com/one-org/cluster//_config/live?ref=main"
+        far = "resources:\n  - {}\n".format
+        for what, tree, label, words in (
+                ("another namespace", self.beside("site", "team-a"), "team-a/site", None),
+                ("no namespace in the old file", self.beside("site", None), "site (no namespace)", unclear),
+                ("none in the live file", self.beside("site", "argocd", {SITE_PATH: self.spaced("site", None)}),
+                 "argocd/site", unclear),
+                ("none in both", self.beside("site", None, {SITE_PATH: self.spaced("site", None)}),
+                 "site (no namespace)", unclear),
+                ("none in one live file, and the same one in another", self.beside("site", "argocd", {
+                    at: self.spaced("site", None)}), "argocd/site", same),
+                ("the same one in another old file, which no cluster needs to run", self.beside("lost", "argocd", {
+                    "_config/old/more.yaml": self.spaced("lost", "argocd")}), "argocd/lost", unclear),
+                ("the same one in a folder that a live one may take", self.beside("child", "argocd", {
+                    "boot/child.yaml": argo_app("child", SITE)}), "argocd/child", unclear),
+                ("an Application with the name of a set", self.beside("jobs", "argocd"), "argocd/jobs", None),
+                ("a set", dict(self.old, **{OLD_PATH: OLD + "\n---\n" + JOBS}), "argocd/jobs (ApplicationSet)", same),
+                ("a set with no namespace", dict(self.old, **{
+                    OLD_PATH: OLD + "\n---\n" + JOBS.replace("  namespace: argocd\n", "", 1)}),
+                 "jobs (ApplicationSet, no namespace)", unclear),
+                ("a kustomization that takes it as it is", self.beside("child", "argocd", taken), "argocd/child", same),
+                ("one that writes another namespace", self.beside("child", "argocd", dict(taken, **{
+                    boot: "namespace: team-b\n" + listed})), "argocd/child", unclear),
+                ("one that writes the old namespace", self.beside("child", "team-a", dict(taken, **{
+                    boot: "namespace: team-a\n" + listed})), "team-a/child", unclear),
+                ("one that writes another name", self.beside("child", "argocd", dict(taken, **{
+                    boot: "namePrefix: a-\n" + listed})), "argocd/child", unclear),
+                ("the options of a source that write a namespace", self.beside("child", "argocd", dict(taken, **{
+                    at: argo_app("all", options + "namespace: team-b\n")})), "argocd/child", unclear),
+                ("the options of a source that write none", self.beside("child", "argocd", dict(taken, **{
+                    at: argo_app("all", options + "commonLabels:\n        a: b\n")})), "argocd/child", same),
+                ("one that writes the old namespace for an address", self.beside("child", "team-a", dict(taken, **{
+                    boot: "namespace: team-a\n" + far(address)})), "team-a/child", unclear),
+                ("one that writes another namespace for an address", self.beside("child", "argocd", dict(taken, **{
+                    boot: "namespace: team-b\n" + far(address)})), "argocd/child", unclear),
+                ("an address with no scheme", self.beside("child", "team-a", dict(taken, **{
+                    boot: "namespace: team-a\n" + far("git@github.com:one-org/cluster//_config/live")})),
+                 "team-a/child", unclear),
+                ("an address that is a folder of the tree too", self.beside("child", "team-a", dict(taken, **{
+                    boot: "namespace: team-a\n" + far("github.com/one-org/cluster"),
+                    "boot/github.com/one-org/cluster/kustomization.yaml": far("map.yaml")})),
+                 "team-a/child", unclear),
+                ("a path that is too long for the door", self.beside("child", "team-a", dict(taken, **{
+                    boot: "namespace: team-a\n" + far("./" * 500 + "../_config/live/child.yaml")})),
+                 "team-a/child", unclear),
+                ("a file that is not in the tree", self.beside("child", "team-a", dict(taken, **{
+                    boot: "namespace: team-a\n" + far("../self/live.yaml")})), "team-a/child", unclear),
+                ("the bases in other letters", self.beside("child", "team-a", dict(taken, **{
+                    boot: "namespace: team-a\n" + far(address).replace("resources", "Resources")})),
+                 "team-a/child", unclear),
+                ("the namespace in other letters", self.beside("child", "team-a", dict(taken, **{
+                    boot: "Namespace: team-a\n" + far(address)})), "team-a/child", unclear),
+                ("an address below another kustomization", self.beside("child", "team-a", dict(taken, **{
+                    boot: "namespace: team-a\n" + far("../part"), "part/kustomization.yaml": far(address)})),
+                 "team-a/child", unclear),
+                ("the options of a source, for an address", self.beside("child", "team-a", dict(taken, **{
+                    boot: far(address), at: argo_app("all", options + "namespace: team-a\n")})),
+                 "team-a/child", unclear),
+                ("an address with no name written", self.beside("child", "argocd", dict(taken, **{
+                    boot: far(address)})), "argocd/child", same),
+                ("a namespace for files of the tree alone", self.beside("child", "argocd", dict(taken, **{
+                    boot: "namespace: team-b\n" + far("map.yaml"), "boot/map.yaml": PLAIN_MAP})),
+                 "argocd/child", same)):
+            with self.subTest(what=what):
+                self.head(tree)
+                why = self.card()["why"]
+                self.assertIn(f"3 Applications: argocd/gone-a, argocd/gone-b, {label}.", why)
+                self.assertEqual([one for one in (same, unclear) if one.format(label) in why], [words] if words else [])
+                self.assertEqual(bool(re.search("Another file|A file of the live", why)), bool(words))
+                self.assertEqual("in no namespace at all" in why, "no namespace" in label)
+
+    def test_the_card_names_every_application_or_there_is_none(self):
+        """The owner's yes is to each name of the card. The bug: both lists stopped at ten, so
+        nobody saw which one the eleventh was. A copy of a whole cluster holds many more. The next bug: a file with 200
+        names got words that no field of the owner's card takes, so whoever raised the card had to cut them."""
+        names = [f"many-{n:03}" for n in range(201)]
+        texts = [self.spaced(name, None) for name in names]
+        live = {"_config/live/many.yaml": "---\n".join(self.spaced(name, None) for name in names[:6])}
+        for held in (200, 201):
+            self.head(dict(self.old, **{OLD_PATH: "---\n".join(texts[:held])}, **live))
+            got = self.retire()
+            self.assertEqual((got["ok"], got["kind"], got.get("route")), (False, "refused", "none"), got)
+            self.assertRegex(got["why"], rf"holds {held} Applications, .* \d{{4}} characters.* shows "
+                                         rf"{door_targets.CARD_WORDS} at most")
+            self.assertNotIn("many-", got["why"])
+        # as many names as a real repository's largest old file (81, of 15 characters in the mean), in their longest form
+        self.head(dict(self.old, **{OLD_PATH: "---\n".join(self.spaced(name + "-of-old", None) for name in names[:81])},
+                       **live))
+        got = self.card()
+        why = got["why"].partition(" Its call hash is ")[0]
+        self.assertEqual([why.count(f"{name}-of-old (no namespace)") for name in names], [1] * 81 + [0] * 120)
+        self.assertLessEqual(len(why), door_targets.CARD_WORDS)
+        self.assertIn("what_to_do takes the words before the call hash, unchanged", got["why"])
+
+    def test_the_owners_card_takes_the_words_of_a_new_name_whole(self):
+        """The bound is the one of the hub's own field, with room for a sentence of whoever raises the card, and it
+        counts each word that the door says, also of a file that a generator writes. The bugs: a hub that takes less
+        than the door gives, and a count of the names alone."""
+        hub = (pathlib.Path(door_targets.__file__).parent / "hub" / "needs_you.py").read_text(encoding="utf-8")
+        most = int(re.search(r"^NEED_DETAILS_CHARS = (\d+)$", hub, re.M)[1])
+        self.assertIn("if len(todo) > NEED_DETAILS_CHARS:", hub)            # what_to_do
+        self.assertLessEqual(door_targets.CARD_WORDS + 200, most)
+        self.tools["ruby"] = [sys.executable, "-I"]
+        script = ("import glob\nwith open('list.yaml', 'w') as f:\n"
+                  "    f.writelines(f'- {p}\\n' for p in sorted(glob.glob('_config/*/*')))\n")
+        written = {"list.yaml": "".join(f"- {p}\n" for p in sorted(p for p in self.old if p.startswith("_config/"))),
+                   "tools/list.py": script, ".founderizer/door.json": json.dumps(
+                       {"generated": [{"path": "list.yaml", "run": ["ruby", "tools/list.py"], "rules": []}]})}
+        for what, tree in (("the names", self.old), ("and a written file", dict(self.old, **written))):
+            with self.subTest(what=what):
+                self.head(tree)
+                words = self.card()["why"].partition(" Its call hash is ")[0]
+                self.assertEqual("list.yaml gains" in words, tree is not self.old)
+                with patch.object(door_targets, "CARD_WORDS", len(words)):
+                    self.card()
+                with patch.object(door_targets, "CARD_WORDS", len(words) - 1):
+                    self.assertEqual(self.retire().get("route"), "none")
+
+    def test_a_refusal_names_the_other_file_that_it_is_about(self):
+        """The bug: the refusal said that the file holds an Application that no parser reads,
+        and it was another file. A path that the door gives no agent stays out of the words, as in the read."""
+        broken = "apiVersion: argoproj.io/v1alpha1\nkind: Application\nspec: {{ x }}\n"
+        self.head(dict(self.old, **{"apps/flat/broken.yaml": broken}))
+        self.assertIn(f"keeps its name: apps/flat/broken.yaml: {door_render.UNREAD}", self.retire()["why"])
+        self.head(dict(self.old, **{"_config/Secrets/broken.yaml": broken}))
+        why = self.retire()["why"]
+        self.assertIn(f"keeps its name: {door_render.UNREAD}", why)
+        self.assertNotIn("Secrets", why)
+        # a kustomization too: the bug was a rule that gave its folder, _config/Secrets, which no rule of a path hides
+        rule = "a kustomization has generators, transformers or configurations"
+        for folder, shown in (("apps/flat", "apps/flat/kustomization.yaml"), ("_config/Secrets", None)):
+            with self.subTest(folder=folder):
+                self.head(dict(self.old, **{f"{folder}/kustomization.yaml": "generators:\n  - made.yaml\n"}))
+                why = self.retire()["why"]
+                self.assertIn(f"keeps its name: {shown}: {rule}" if shown else f"keeps its name: {rule}", why)
+                self.assertEqual("Secrets" in why, False)
+                self.assertEqual(self.read()[0]["any_file_rule"], {"rule": rule, "path": shown})
+        rule = "the repository has a kustomization that the door cannot read"
+        for folder, shown in (("apps/flat", "apps/flat/kustomization.yaml"), ("_config/Secrets", None)):
+            with self.subTest(folder=folder, what="that no parser reads"):
+                self.head(dict(self.old, **{f"{folder}/kustomization.yaml": "resources: {{ all }}\n"}))
+                why = self.retire()["why"]
+                self.assertIn(f"keeps its name: {shown}: {rule}" if shown else f"keeps its name: {rule}", why)
+                self.assertNotIn("Secrets", why)
 
     def test_a_file_that_github_refuses_for_a_secret_stays_as_it_is(self):
         """GitHub can refuse the bytes of a file for a secret that it knows. That is the end of it: the door makes no

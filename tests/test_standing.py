@@ -13,6 +13,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import hub
+from test_secrets import B64, key_cards, one_of_each, pem, rand, stored_places
 from test_ui_api import OwnerAPI
 
 MADRID = ZoneInfo("Europe/Madrid")
@@ -46,7 +47,7 @@ def at(text):
 def load_tests(loader, _tests, _pattern):
     """Only this file's cases, not the inherited OwnerAPI ones."""
     suite = unittest.TestSuite()
-    for cls in (Keeping, Provenance, Ending, Targets, Proposals, Sessions, OwnerRoutes):
+    for cls in (Keeping, Provenance, Ending, Targets, Keys, Proposals, Sessions, OwnerRoutes):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -1088,6 +1089,158 @@ class Targets(Base):
         self.ok("hand", "set_target", id="I-1", number=8, words="Keep open tickets under 8", asked_by=f"M-{event}")
         self.assertEqual((self.item(1)["author"], self.item(1)["message"]), ("owner", event))
         self.assertEqual(len(self.lines()), lines)                  # his own ask: no line
+
+
+class Keys(Base):
+    """A key that nobody registered, in the words of a standing item (B-790): each start and brief that the item steers
+    gives those words, so the hub keeps [REDACTED:<kind>] in the key's place, as in a lesson. The keys are made up
+    (test_secrets), and a failure names the place, never the text."""
+    CARD = "It is removed there, but the AI provider has seen it."
+
+    def clean(self, key, said, kind="github_token"):
+        """No table keeps a part of the key, the agent is told, and the owner has one card, which this answers."""
+        self.assertEqual(stored_places(key), [], kind)
+        self.assertTrue(f"[REDACTED:{kind}]" in said and "bws://<uuid>" in said, f"{kind}: the agent is not told")
+        card, = key_cards()
+        self.assertTrue(card["title"].startswith("Replace a key that ") and self.CARD in card["why"], kind)
+        hub.q("UPDATE needs SET answer='I replaced it' WHERE id=?", (card["id"],))
+
+    def test_each_kind_in_a_wish_of_its_own_steers_the_team_without_the_key(self):
+        for n, (kind, (text, key)) in enumerate(one_of_each().items(), 1):
+            with self.subTest(kind=kind):
+                said = self.ok("lead", "keep_instruction", scope="team", words=f"Rule {n}: the shop takes {text}")
+                self.clean(key, said, kind)
+                self.assertTrue(f"Rule {n}: " in self.item(n)["words"] and f"[REDACTED:{kind}]" in
+                                self.item(n)["words"], kind)
+                for reader in ("lead", "hand", "deep"):         # the running sessions' news, and the next start
+                    self.assertFalse(key in hub.start_text(reader, self.tasks[reader]), f"{kind}: a start text")
+        news = self.said("hand", self.tasks["hand"])
+        self.assertTrue(len(news) == len(one_of_each()) and all("[REDACTED:" in one for one in news))
+
+    def test_the_owner_s_own_words_are_checked_against_his_message_and_kept_without_the_key(self):
+        """The message is compared with the words as they were sent, and only the copy that the item keeps is clean."""
+        key = "ghp_" + rand(36)
+        m = self.owner_says("hand", f"From now on use {key} for the deploy.")
+        said = self.ok("hand", "keep_instruction", scope="agent", source=f"M-{m}",
+                       words=f"From now on use {key} for the deploy")
+        self.assertEqual({p.split(".")[0] for p in stored_places(key)} & {"standing", "calls", "owner_reports", "log"},
+                         set())
+        self.assertTrue("bws://<uuid>" in said and self.CARD in key_cards()[0]["why"])
+        row = self.item(1)
+        self.assertEqual((row["words"], row["author_kind"], row["message"]),
+                         ("From now on use [REDACTED:github_token] for the deploy", "owner", m))
+        self.assertIn("already says this", self.ok("hand", "keep_instruction", scope="agent", source=f"M-{m}",
+                                                    words=f"From now on use {key} for the deploy"))
+        self.assertIsNone(hub.q1("SELECT 1 FROM standing WHERE id=2"))
+        other = self.refused("hand", "keep_instruction", scope="agent", source=f"M-{m}",
+                             words="From now on use [REDACTED:github_token] for the deploy")
+        self.assertIn("not part of", other)         # the marker is no word of his
+
+    def test_a_target_and_each_change_of_it(self):
+        measure, how, words = ("ghp_" + rand(36) for _ in range(3))
+        said = self.ok("hand", "set_target", measure=f"drafts seen with {measure}", number=90, how=f"the API with {how}",
+                       scope="agent")
+        for key in (measure, how):
+            self.assertEqual(stored_places(key), [])
+        self.clean(measure, said)
+        row = self.item(1)
+        self.assertEqual((row["measure"], row["how"], row["words"]),
+                         ("drafts seen with [REDACTED:github_token]", "the API with [REDACTED:github_token]",
+                          "drafts seen with [REDACTED:github_token]: reach 90"))
+        # the same words again are no change of it, and the card comes for each call that wrote a key
+        self.assertIn("Nothing changed", self.ok("hand", "set_target", id="I-1", how=f"the API with {how}"))
+        self.assertEqual(stored_places(how), [])
+        hub.q("UPDATE needs SET answer='I replaced it'")
+        for field in ("words", "measure", "how"):
+            with self.subTest(field=field):
+                key = "ghp_" + rand(36)
+                self.clean(key, self.ok("hand", "set_target", id="I-1", **{field: f"New {field} with {key}"}))
+                self.assertEqual(self.item(1)[field], f"New {field} with [REDACTED:github_token]")
+        m = self.owner_says("hand", f"Reach 95 drafts with {words} please.")
+        self.ok("hand", "set_target", id="I-1", asked_by=f"M-{m}", number=95, words=f"Reach 95 drafts with {words}")
+        row = self.item(1)
+        self.assertEqual((row["words"], row["author_kind"], row["message"]),
+                         ("Reach 95 drafts with [REDACTED:github_token]", "owner", m))
+
+    def test_a_key_that_only_one_form_of_the_words_shows(self):
+        """The item keeps one line of what was sent. A key's name far from its value shows only there, and the last lines
+        of a private key only in the lines as they were sent. No record keeps either one, the call's own included."""
+        self.ok("hand", "keep_instruction", scope="agent", words="Ask before a refund.")
+        self.ok("hand", "set_target", measure="drafts", number=90, how="the API", scope="agent")
+        for n, (name, args) in enumerate((("keep_instruction", {"scope": "agent", "words": "{}"}),
+                                          ("set_target", {"measure": "{}", "number": 9, "how": "x", "scope": "agent"}),
+                                          ("set_target", {"measure": "x", "number": 9, "how": "{}", "scope": "agent"}),
+                                          ("set_target", {"id": "I-2", "words": "{}"}),
+                                          ("set_target", {"id": "I-2", "how": "{}"}),
+                                          ("end_standing", {"id": "I-1", "why": "{}"}))):
+            far, tail = rand(40, B64), pem("RSA ", lines=2).split("\n")[1:]
+            for form, key, text in (("the line", far, f"aws_secret_access_key:\n{' ' * 60}{far}"),
+                                    ("the lines", tail[0], "\n".join(tail))):
+                if name == "end_standing" and form == "the lines":
+                    args = dict(args, id="I-2")
+                with self.subTest(tool=name, n=n, shown_in=form):
+                    said = self.ok("hand", name, **{k: text if v == "{}" else v for k, v in args.items()})
+                    self.assertEqual(stored_places(key), [])
+                    self.assertTrue("[REDACTED:" in said and "bws://<uuid>" in said, "the agent is not told")
+                    card, = key_cards()
+                    hub.q("UPDATE needs SET answer='I replaced it' WHERE id=?", (card["id"],))
+
+    def test_the_words_that_the_hub_makes_are_compared_with_the_message_too(self):
+        """An agent's own target whose words the hub made: a changed number makes new ones, and with asked_by they are
+        what the message must say, never the words that were sent."""
+        self.ok("hand", "set_target", measure="drafts", number=90, how="the API", scope="agent")
+        made = self.item(1)["words"]
+        m = self.owner_says("hand", f"{made}, as before.")
+        for args in ({}, {"words": made}):
+            with self.subTest(**args):
+                said = self.refused("hand", "set_target", id="I-1", number=95, asked_by=f"M-{m}", **args)
+                self.assertIn("not part of", said)
+                self.assertEqual((self.item(1)["words"], self.item(1)["number"], self.item(1)["message"]),
+                                 (made, 90, None))
+        m = self.owner_says("hand", f"{hub.target_words('drafts', 95, None)} from now on.")
+        self.ok("hand", "set_target", id="I-1", number=95, asked_by=f"M-{m}")
+        self.assertEqual((self.item(1)["words"], self.item(1)["author_kind"], self.item(1)["message"]),
+                         ("drafts: reach 95", "owner", m))
+
+    def test_the_reason_of_an_end(self):
+        key = "ghp_" + rand(36)
+        self.ok("lead", "keep_instruction", scope="team", words="Ask before a refund.")
+        self.clean(key, self.ok("lead", "end_standing", id="I-1", why=f"Now {key} does it"))
+        self.assertEqual(self.item(1)["ended_why"], "Now [REDACTED:github_token] does it")
+
+    def test_a_scan_that_fails_keeps_no_item_and_no_change_but_an_end_stands(self):
+        """The bug: words that nobody checked are kept. An end stands without its reason, as forget does."""
+        key = "ghp_" + rand(36)
+        self.ok("hand", "keep_instruction", scope="agent", words="Ask before a refund.")
+        self.ok("hand", "set_target", measure="drafts", number=90, how="the API", scope="agent")
+        before = [dict(r) for r in hub.q("SELECT * FROM standing ORDER BY id")]
+
+        def broken(*_):
+            raise RuntimeError(key)
+        with patch.object(hub, "redact_unregistered_secrets", broken):
+            for name, args in (("keep_instruction", {"scope": "agent", "words": f"Use {key}"}),
+                               ("set_target", {"measure": f"drafts {key}", "number": 9, "how": "x", "scope": "agent"}),
+                               ("set_target", {"id": "I-2", "how": f"with {key}"})):
+                self.assertTrue("Nothing was written" in self.refused("hand", name, **args), name)
+            self.assertEqual([dict(r) for r in hub.q("SELECT * FROM standing ORDER BY id")], before)
+            said = self.ok("hand", "end_standing", id="I-1", why=f"Now {key} does it")
+        self.assertTrue("could not check your reason" in said and key[:12] not in said)
+        self.assertEqual((self.item(1)["ended_why"], self.item(1)["ended"]), ("[withheld]", self.clock))
+        self.assertEqual((stored_places(key), key_cards()), ([], []))
+
+    def test_a_registered_login_is_refused_as_before(self):
+        """guard comes first: the scan would take a login of a known shape out, and the write would then stand."""
+        key = "ghp_" + rand(36)
+        self.ok("hand", "set_target", measure="drafts", number=90, how="the API", scope="agent")
+        with patch.object(hub, "secret_hit", lambda *texts: any(key in str(t) for t in texts)):
+            for name, args in (("keep_instruction", {"scope": "agent", "words": f"Use {key}"}),
+                               ("set_target", {"measure": f"with {key}", "number": 9, "how": "x", "scope": "agent"}),
+                               ("set_target", {"id": "I-1", "how": f"with {key}"}),
+                               ("end_standing", {"id": "I-1", "why": f"Now {key}"})):
+                self.assertTrue("contains a login" in self.refused("hand", name, **args), name)
+        self.assertEqual((self.item(1)["how"], self.item(1)["ended"]), ("the API", None))
+        self.assertIsNone(hub.q1("SELECT 1 FROM standing WHERE id=2"))
+        self.assertEqual(stored_places(key), [])
 
 
 class Proposals(Base):

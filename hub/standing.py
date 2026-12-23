@@ -1282,7 +1282,13 @@ def t_set_kpi(agent, a):
         raise ToolError("In your owner chat, set_kpi takes the owner's message to you that asks for it, in asked_by: "
                         "M-<n>, as read_messages gives it.")
     task = None if chat else session_task(agent, a)
-    guard(agent, *(str(a.get(k) or "") for k in ("name", "words", "how", "agent_part", "unit")))
+    said = {k: str(a[k]) for k in ("name", "words", "how", "agent_part", "unit", "metric") if a.get(k)}
+    guard(agent, *said.values())
+    clean = dict(zip(said, pattern_line(*said.values())))       # B-790: before the first write of each path
+    if _PATTERN_MARKERS.search(clean.get("metric", "")):        # a name with a marker in it is none that a check prints
+        raise ToolError("metric reads as a key, so nothing was written. Give the metric a plain name, for example "
+                        "drafts_sent.")
+    a = dict(a, **clean)
     if a.get("id") in (None, ""):
         return kpi_new(agent, a, task)
     r = kpi_item(parse_item(a["id"]))
@@ -2458,6 +2464,7 @@ def t_keep_instruction(agent, a):
     if label is not None and (kind != "person" or author != f"P-{label}"):
         raise ToolError("In a session that a person's words drive, keep_instruction keeps only that person's own "
                         "wish: give the words of their message, and name it in source (CM-<number>).")
+    words, = pattern_line(str(a["words"]))      # B-790: after standing_source, which compares them as they were sent
     return standing_keep(agent, task, {"scope": scope, "kind": "instruction", "words": words, "author_kind": kind,
                                        "author": author, "conversation": conversation, "message": message})
 
@@ -2479,9 +2486,11 @@ def t_set_target(agent, a):
     sourced = a.get("source") not in (None, "")
     if sourced and a.get("words") in (None, ""):
         raise ToolError("A target from a message gives words: its author's own words of it, as written there.")
-    words = item_words(a["words"]) if a.get("words") not in (None, "") else target_words(measure, number, due)
-    guard(agent, words, measure, how)
+    words = item_words(a["words"]) if a.get("words") not in (None, "") else None
+    guard(agent, words or "", measure, how)
     kind, author, conversation, message = standing_source(agent, a.get("source"), words if sourced else None)
+    words, measure, how = pattern_line(words and str(a["words"]), str(a["measure"]), str(a["how"]))     # B-790
+    words = words or target_words(measure, number, due)
     return standing_keep(agent, task, {"scope": scope, "kind": "target", "words": words, "measure": measure,
                                        "number": number, "due": due, "how": how, "check": check, "progress": progress,
                                        "author_kind": kind, "author": author, "conversation": conversation,
@@ -2543,6 +2552,9 @@ def target_update(agent, item, a, task):
         change["check"] = target_check(agent, a["check"])
     if a.get("words") not in (None, ""):
         change["words"] = item_words(a["words"])
+    sent = {k: change[k] for k in ("words", "measure", "how") if k in change}       # for guard and standing_source
+    guard(agent, *sent.values())
+    change.update(zip(sent, pattern_line(*(str(a[k]) for k in sent))))      # B-790: before they meet the row
     change = {k: v for k, v in change.items() if v != r[k]}         # a value that it already has is no change
     own, asked = r["author"] == agent and not r["message"], a.get("asked_by") not in (None, "") and bool(change)
     if change and not own and not asked:
@@ -2554,7 +2566,7 @@ def target_update(agent, item, a, task):
             {"measure", "number", "due"} & set(change):
         new = dict(r)
         new.update(change)
-        change["words"] = target_words(new["measure"], new["number"], new["due"])
+        change["words"] = sent["words"] = target_words(new["measure"], new["number"], new["due"])
     progress = None if a.get("progress") in (None, "") else item_value(a["progress"], "progress")
     if progress is not None and change.get("check", r["check"]):
         raise ToolError(f"{iref(item)} takes its progress only from its check: leave progress out.")
@@ -2565,7 +2577,8 @@ def target_update(agent, item, a, task):
     guard(agent, *[str(v) for v in change.values()])
     source = None
     if asked:
-        kind, author, conversation, message = standing_source(agent, a["asked_by"], change.get("words"))
+        kind, author, conversation, message = standing_source(agent, a["asked_by"],
+                                                              sent["words"] if "words" in change else None)
         source = (author, f"{SOURCE_PREFIX[kind]}-{message}")
         if "words" in change:           # the words are that message's now, so the item is its author's
             change.update(author_kind=kind, author=author, conversation=conversation, message=message)
@@ -2638,6 +2651,7 @@ def t_end_standing(agent, a):
         if r["author"] != f"P-{person['id']}":
             raise ToolError(f"{iref(item)} is not a wish of {person['name']}'s: this task ends only theirs.")
     guard(agent, why)
+    why, unchecked = pattern_reason(str(a["why"]), pattern_line)        # B-790: the end stands, as forget does
     task = None if chat else session_task(agent, a)
     asked_by = ("owner" if said else agent) if kpi else \
         standing_source(agent, a.get("asked_by"), ending="own" if standing_own(agent, r) else True)[1] \
@@ -2652,7 +2666,7 @@ def t_end_standing(agent, a):
     standing_seen_here(agent, task, item)
     return (f"{iref(item)} ended" + (f", as {standing_who(asked_by, agent)} asked" if asked_by != agent else "")
             + ". New sessions no longer start with it, and every other running session it steered is told"
-            + (", and the owner reads one line about it." if r["author_kind"] == "person" else "."))
+            + (", and the owner reads one line about it." if r["author_kind"] == "person" else ".") + unchecked)
 
 
 def t_see_standing(agent, a):

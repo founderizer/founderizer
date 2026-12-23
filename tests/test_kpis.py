@@ -12,6 +12,7 @@ from unittest.mock import patch
 import hub
 import test_checks_v2
 import test_standing
+from test_secrets import B64, key_cards, pem, rand, stored_places
 
 DAY = 86400
 KPI = {"name": "Drafts sent as written", "direction": "at_least", "number": 80, "unit": "%", "metric": "drafts_sent",
@@ -22,7 +23,7 @@ LINES = test_standing.LINES
 def load_tests(loader, _tests, _pattern):
     """Only this file's cases, not the inherited ones."""
     suite = unittest.TestSuite()
-    for cls in (Parents, Steps, StartText, Reads, Values, Now):
+    for cls in (Parents, Keys, Steps, StartText, Reads, Values, Now):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -539,6 +540,80 @@ class Parents(Kpis):
             hub.kpi_unlink_rows(rule["id"], "Its rule was deleted.", self.clock)
         daily()
         self.assertEqual(steps(), [("lead", "Link Team drafts"), ("lead", "Link Drafts kept")])
+
+
+class Keys(Kpis):
+    """A key that nobody registered, in the fields of a KPI (B-790): the hub keeps [REDACTED:<kind>] in its place, in the
+    KPI, its history, its setup task and each session that it steers."""
+
+    def told(self, said, *keys):
+        for key in keys:
+            self.assertEqual(stored_places(key), [])
+        self.assertTrue("[REDACTED:github_token]" in said and "bws://<uuid>" in said, "the agent is not told")
+        card, = key_cards()
+        self.assertEqual(card["title"], "Replace a key that Lead wrote down")
+        hub.q("UPDATE needs SET answer='I replaced it' WHERE id=?", (card["id"],))
+
+    def test_a_key_in_a_new_a_changed_and_a_linked_kpi(self):
+        keys = ["ghp_" + rand(36) for _ in range(5)]
+        r, said = self.set_kpi("lead", "hand", words=f"Drafts from {keys[0]} are sent.", measured_by="hand")
+        self.told(said, keys[0])
+        self.assertEqual(r["words"], "Drafts from [REDACTED:github_token] are sent.")
+        self.assertIn("[REDACTED:github_token]", hub.start_text("hand", self.tasks["hand"]))
+        said = self.kpi_ok("lead", id=hub.iref(r["id"]), name=keys[1], words=f"Drafts with {keys[2]}.")
+        self.told(said, keys[1], keys[2])
+        self.assertEqual((self.kpi(r)["name"], self.kpi(r)["words"]),
+                         ("[REDACTED:github_token]", "Drafts with [REDACTED:github_token]."))
+        rule = self.rule("hand", saved_in=self.kpi(r)["setup_task"])
+        self.end(self.kpi(r)["setup_task"])
+        said = self.kpi_ok("lead", id=hub.iref(r["id"]), check=rule["id"], how=f"The query with {keys[3]}",
+                           agent_part=f"Mark each one with {keys[4]}")
+        self.told(said, keys[3], keys[4])
+        self.assertEqual((self.kpi(r)["how"], self.kpi(r)["agent_part"]),
+                         ("The query with [REDACTED:github_token]", "Mark each one with [REDACTED:github_token]"))
+
+    def test_a_key_that_only_one_form_of_the_words_shows(self):
+        """As for each standing item (test_standing): a KPI keeps one line of what was sent."""
+        r, _ = self.set_kpi("lead", "hand", measured_by="hand")
+        far, tail = rand(40, B64), pem("RSA ", lines=2).split("\n")[1:]
+        for key, text in ((far, f"aws_secret_access_key:\n{' ' * 60}{far}"), (tail[0], "\n".join(tail))):
+            said = self.kpi_ok("lead", id=hub.iref(r["id"]), words=text)
+            self.assertEqual(stored_places(key), [])
+            self.assertTrue("[REDACTED:" in said and "bws://<uuid>" in said, "the agent is not told")
+            hub.q("UPDATE needs SET answer='I replaced it' WHERE answer IS NULL")
+
+    def test_a_metric_that_reads_as_a_key_is_refused(self):
+        """A metric has no blank and no bracket, so no marker can stand in it: a new KPI and a change both stop."""
+        r, _ = self.set_kpi("lead", "hand", measured_by="hand")
+        before = dict(self.kpi(r))
+        for args in (dict(KPI, agent="hand", name="Another number", measured_by="hand"), {"id": hub.iref(r["id"])}):
+            key = "sk_live_" + rand(24, "abcdefghijklmnopqrstuvwxyz0123456789")
+            said = self.kpi_refused("lead", **dict(args, metric=key))
+            self.assertTrue("Give the metric a plain name" in said and key not in said, "the agent is not told")
+            self.assertEqual(stored_places(key), [])
+            card, = key_cards()
+            hub.q("UPDATE needs SET answer='I replaced it' WHERE id=?", (card["id"],))
+        self.assertEqual([dict(row) for row in hub.q("SELECT * FROM standing WHERE kind='kpi'")], [before])
+
+    def test_a_zero_is_no_word(self):
+        """An empty value stays what it was before the check for keys: 0 is no words, and no unit."""
+        r, _ = self.set_kpi("lead", "hand", measured_by="hand")
+        self.assertIn("words is 1 to", self.kpi_refused("lead", id=hub.iref(r["id"]), words=0))
+        self.assertEqual(self.kpi(r)["words"], r["words"])
+        self.kpi_ok("lead", id=hub.iref(r["id"]), unit=0)
+        self.assertEqual(self.kpi(r)["unit"], "")
+
+    def test_a_scan_that_fails_sets_no_kpi(self):
+        key = "ghp_" + rand(36)
+
+        def broken(*_):
+            raise RuntimeError(key)
+        with patch.object(hub, "redact_unregistered_secrets", broken):
+            said = self.kpi_refused("lead", **dict(KPI, agent="hand", words=f"Drafts with {key}."))
+        self.assertIn("Nothing was written", said)
+        self.assertIsNone(hub.q1("SELECT 1 FROM standing"))
+        self.assertEqual(stored_places(key), [])
+
 
 class Steps(Kpis):
     def linked(self, agent, parent="lead"):

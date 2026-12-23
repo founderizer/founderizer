@@ -2,9 +2,9 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds connected apps; the
 # durable owner-state cursor; the changes of the state; the phone's functions; the connected apps' socket.
 
-import collections, contextlib, hashlib, hidden, hmac, html, html.parser, http.client, io, json, math, oauth_server, os
-import re, refusal_words, secrets, shutil, socketserver, stat, subprocess, sys, threading, time, urllib.error
-import urllib.parse, urllib.request, uuid, wakeups
+import collections, contextlib, diagnostics, hashlib, hidden, hmac, html, html.parser, http.client, io, json, math
+import oauth_server, os, re, refusal_words, secrets, shutil, socketserver, stat, subprocess, sys, threading, time
+import urllib.error, urllib.parse, urllib.request, uuid, wakeups
 
 
 # ---------------------------------------------------------------- connected apps: the data and the owner's routes
@@ -4975,6 +4975,12 @@ class CappServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
     request_queue_size = 64
 
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            diagnostics.counted_rest()
+
 
 class ConnectHandler(BaseHTTPRequestHandler):
     """The connected apps' own requests, from the gate over the hub's Unix socket (section 1, rule 5). One request on
@@ -5077,6 +5083,7 @@ class ConnectHandler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self.capp_serve("DELETE")
 
+    @diagnostics.counted_route("apps ")
     def capp_serve(self, method):
         try:
             begun = self.capp_begin(method)

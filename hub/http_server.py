@@ -78,6 +78,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             if self.in_call:
                 self.in_call = False
                 calls_end()
+            diagnostics.counted_rest()      # a connection's time after its last request
 
     def parse_request(self):
         """A request is open from its first line on, until handle_one_request ends: a stop of the hub waits for it
@@ -1019,6 +1020,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    @diagnostics.counted_route()
     def do_DELETE(self):
         self._reset_request_cache()
         try:
@@ -1034,6 +1036,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         finally:
             self._reset_request_cache()
 
+    @diagnostics.counted_route()
     def do_GET(self):
         self._reset_request_cache()
         try:
@@ -1063,6 +1066,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             self._reset_request_cache()
             self.serving, CALL.agent = False, None
 
+    @diagnostics.counted_route()
     def do_POST(self):
         self._reset_request_cache()
         try:
@@ -1183,6 +1187,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             self._reset_request_cache()
             self.serving, CALL.agent = False, None
 
+    @diagnostics.counted_route()
     def do_PUT(self):
         """PUT /helper/blobs/<agent>/<sha256> and PUT /ui/blobs/<sha256> (R15): one blob's bytes, read in pieces
         (blobs_in). Every other path answers 405 with no byte of its body read."""
@@ -1868,7 +1873,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 told = chat
                 if holding and not updating:
                     due = min(due, release_hold_until() or now())
-                TOPICS.wait((own, EVERY_AGENT), since, due - now())
+                if TOPICS.wait((own, EVERY_AGENT), since, due - now()) > since:
+                    diagnostics.counted_wake()
                 if TOPICS.seq(own) <= mine and now() < due:     # a change elsewhere: its burst comes in one round
                     TOPICS.wait((own,), mine, round_at + DELIVERY_GATHER - time.monotonic())
             if agent not in agents():       # it left inside the last round: nothing is handed to a name that is gone
@@ -2979,7 +2985,8 @@ def rpc(agent, m, headers, context=None, credential=None):
             # None before the call, so that no picture of an earlier call on this thread rides along
             CALL.picture = None
             CALL.credential = credential        # R20: enable_capabilities keeps the packs for this credential
-            text, is_error = call_tool(agent, params.get("name"), params.get("arguments") or {}, context)
+            with diagnostics.counted("tool ", known_tool, params.get("name")):
+                text, is_error = call_tool(agent, params.get("name"), params.get("arguments") or {}, context)
             picture, CALL.picture = CALL.picture, None
             result = {"content": [{"type": "text", "text": text}] + ([picture] if picture and not is_error else []),
                       "isError": is_error}

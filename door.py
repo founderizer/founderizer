@@ -2190,7 +2190,7 @@ class Door:
             d.kind, d.why = "approved", f"the owner's signed yes (N-{yes['need']}) to this exact call, used once"
         elif d.kind == "full":  # door-modes proposal, step 3: what the next mode allows runs only with his yes
             d = door_targets.refused(d.why + "." + APPROVAL_NOTE.format(sha=sha) +
-                                     (FULL_NOTE.format(host=full_host) if full_host else ""), target=d.target)
+                                     (FULL_NOTE.format(host=full_host) if full_host else "") + d.note, target=d.target)
         elif d.kind == "own":
             if unmade:          # D25: the owner's, by code
                 d = door_targets.refused(door_providers.delete_refusal(unmade[0], d.plan) + APPROVAL_NOTE.format(sha=sha),

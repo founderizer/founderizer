@@ -2,8 +2,8 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds the raw records that
 # the hub lets go; a wait for the CI of a commit; read checks; the hub's tick.
 
-import contextlib, datetime, functools, google, hashlib, json, re, refusal_words, threading, time, urllib.error
-import urllib.parse, urllib.request, wakeups
+import contextlib, datetime, diagnostics, functools, google, hashlib, json, re, refusal_words, threading, time
+import urllib.error, urllib.parse, urllib.request, wakeups
 
 
 # ---------------------------------------------------------------- the raw records that the hub lets go (F14-3)
@@ -2597,8 +2597,9 @@ def tick():
             ended.append(fn)
             return
         try:
-            if when is None or db_read_one(when[0] + " LIMIT 1", when[1]) is not None:
-                (fn if free else functools.partial(tick_slice, fn))(*args)
+            with diagnostics.counted("timer ", getattr, fn, "__name__", "other"):
+                if when is None or db_read_one(when[0] + " LIMIT 1", when[1]) is not None:
+                    (fn if free else functools.partial(tick_slice, fn))(*args)
         except Exception:
             print_fault()
             if restarts:

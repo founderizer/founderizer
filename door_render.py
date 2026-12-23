@@ -575,7 +575,9 @@ class Kustomize:
     def __init__(self, runner, tree):
         self.tree, self.files = tree, kustomizations(tree)
         folders = sorted(self.files)
-        self.texts = [(read(tree, self.files[f]) or b"").decode("utf-8", "replace") for f in folders]
+        data = [read(tree, self.files[f]) for f in folders]
+        self.texts = [(one or b"").decode("utf-8", "replace") for one in data]
+        self.unread = {f for f, one in zip(folders, data) if one is None}       # unread_kustomization
         self.runner, self.folders, self.read, self.reached = runner, folders, None, {}
 
     @property
@@ -1577,8 +1579,8 @@ def any_file(trees, apps, links, lost, kustomize=()):
 
 
 def any_file_rule(trees, apps, links, lost, kustomize=()):
-    """The first of the reasons of any_file, as (the reason, its file or folder where there is one), or None for a
-    tree with none of them."""
+    """The first of the reasons of any_file, as (the reason, its file where there is one), or None for a tree with
+    none of them."""
     for found, unread in apps:
         for app, rel in found:
             spec = app.get("spec") if isinstance(app.get("spec"), dict) else {}
@@ -1599,7 +1601,8 @@ def any_file_rule(trees, apps, links, lost, kustomize=()):
     for one in kustomize:
         for root, doc in one.docs.items():
             if isinstance(doc, dict) and any(key in doc for key in KUSTOMIZE_CONFIGS):
-                return "a kustomization has generators, transformers or configurations", root
+                # its file and not its folder: no rule of a hidden path knows _config/Secrets alone
+                return "a kustomization has generators, transformers or configurations", one.files[root]
     for tree in trees:
         for folder, dirs, names in os.walk(tree):
             dirs[:] = [d for d in dirs if d != ".git" and not os.path.islink(os.path.join(folder, d))]
@@ -2055,12 +2058,19 @@ def typed_sources(runner, tree, links, found, name, header, texts):
 KUSTOMIZE_LEAVES = {"apiVersion", "kind", "metadata", "resources", "bases", "components", "namespace", "namePrefix",
                     "nameSuffix", "commonLabels", "commonAnnotations", "images", "replicas", "configMapGenerator",
                     "secretGenerator", "generatorOptions", "sortOptions", "buildMetadata"}
+KUSTOMIZE_NAMES = {"namespace", "namePrefix", "nameSuffix"}     # those of them that change its namespace or its name
+KUSTOMIZE_BASES = ("resources", "bases", "components")          # those that take the objects of a file or a folder
+# A text that a tool can take as an address (Kustomize's repospec.go, v5.7.1: git::, a scheme, a user or a host before
+# a colon, and GitHub's own name with none of them), also where a folder of the tree has that name
+ADDRESS = re.compile(r"(?i)[^/]*[@:]|github\.com/|.*://", re.S)
+APP_NAME = re.compile(r"[A-Za-z0-9._-]{1,253}")                 # a name or a namespace that the rename card can say
 
 
-def changes_application(kustomize, folder, files, patched=False):
+def changes_application(kustomize, folder, files, patched=False, leaves=KUSTOMIZE_LEAVES):
     """True when a build of this Kustomize folder takes one of these files, which hold Applications, and can change what
-    it takes: by a key of a kustomization that it reads, by a component from outside the repository, or by the patches
-    of the source that names the folder (patched). The object in the file is then not the one that a cluster gets."""
+    it takes: by a key of a kustomization that it reads and that is not in leaves, by a component from outside the
+    repository, or by the options of the source that names the folder (patched). The object in the file is then not the
+    one that a cluster gets."""
     root = os.path.realpath(kustomize.tree)
 
     def real(at):
@@ -2073,39 +2083,69 @@ def changes_application(kustomize, folder, files, patched=False):
     for at in () if patched else folders:
         doc = kustomize.docs.get(at)
         parts = doc.get("components") or [] if isinstance(doc, dict) else []
-        if isinstance(doc, dict) and set(doc) - KUSTOMIZE_LEAVES or not isinstance(parts, list) or \
+        if isinstance(doc, dict) and set(doc) - leaves or not isinstance(parts, list) or \
                 any(inside(at, part) not in kustomize.files for part in parts):
             patched = True
     # reach follows no link to a folder, so such a folder counts as one with an Application
     return patched and (any(real(at) in files for at in taken) or any(real(at) != at for at in folders))
 
 
+def unread_kustomization(kustomize):
+    "any_file_rule's kind of answer for the first kustomization that the box does not read (READ_MAX too), or None."
+    for folder, path in sorted(kustomize.files.items()):
+        if folder in kustomize.unread or not isinstance(kustomize.docs.get(folder), dict):
+            return "the repository has a kustomization that the door cannot read", path
+    return None
+
+
+def bases_shown(kustomize):
+    """True when the tree shows each base of each kustomization: a file of it, or one of its Kustomize folders. Where it
+    does not (an address, a file that is not there, a path that the box does not follow), git does not say which
+    objects the kustomization takes. Kustomize reads its keys in any case, so they count so here."""
+    for folder, doc in kustomize.docs.items():
+        for key, items in doc.items():
+            if str(key).casefold() not in KUSTOMIZE_BASES or items is None:
+                continue
+            for item in items if isinstance(items, list) else [None]:
+                path = inside(folder, item)
+                if path is None or ADDRESS.match(item) or \
+                        path not in kustomize.files and not is_file(kustomize.tree, path):
+                    return False
+    return True
+
+
 def retired(own, apps, ends, path, wanted, held, kustomize):
-    """(names, twice): the names (said_text) of the Applications and ApplicationSets that the file at `path` holds at
-    HEAD, and those of them that another file holds too, for a commit that gives the file a name which Argo CD reads as
-    no manifest (door_targets.sources_retire). Held where it holds none, and where anything of the repository can read
-    it at its path: the commit would take it from that reader. The box follows git alone, and what the cluster runs is
-    the owner's to know. own: the objects of the file, whose card asks that the cluster has none of them, so what they
-    would read holds nothing; apps: those of each other file; ends: where each link of HEAD ends (unpack); wanted: the
-    charts and Kustomize folders that read the file; held: any_file_rule's answer; kustomize: the Kustomize folders of
-    HEAD."""
+    """[(name, same, like)] for each Application and ApplicationSet that the file at `path` holds at HEAD: its namespace
+    and name (APP_NAME), the other files that hold it too, and the other files that hold its name where git does not
+    say whether it is the same object. For a commit that gives the file a name which Argo CD reads as no manifest
+    (door_targets.sources_retire). Held where it holds none, and where anything of the repository can read it at its
+    path: the commit would take it from that reader. The box follows git alone, and what the cluster runs is the owner's
+    to know. own: the objects of the file, whose card asks that the cluster has none of them, so what they would read
+    holds nothing; apps: those of each other file; ends: where each link of HEAD ends (unpack); wanted: the charts and
+    Kustomize folders that read the file; held: (the reason of any_file_rule or unread_kustomization, its file where the
+    door may name it, or None); kustomize: the Kustomize folders of HEAD."""
     if held:
-        raise Held(held[0])
+        raise Held(f"{held[1]}: {held[0]}" if held[1] else held[0])
     if wanted:
         raise Held("a chart or a Kustomize folder of the repository reads it")
     if any(end in (".", path) or path.startswith(end + "/") for end in ends):
         raise Held("a link of the repository leads to it")
-    if not all(isinstance(doc, dict) for doc in kustomize.docs.values()):
-        raise Held("the repository has a kustomization that the door cannot read")
     files = {rel for _app, rel in apps[0][0]}
     changed = "changes an Application, so the door cannot tell what that one reads"
     if any(kustomize.unit(folder) and changes_application(kustomize, folder, files) for folder in kustomize.files):
         raise Held(f"a kustomization of the repository {changed}")
+    # True when Kustomize gives an Application of another file a namespace or a name that the file does not write, or
+    # can give one to an Application of a base that the tree does not show
+    leaves, shown = KUSTOMIZE_LEAVES - KUSTOMIZE_NAMES, bases_shown(kustomize)
+    plain = {key.casefold() for key in leaves}
+    moved = any(changes_application(kustomize, folder, files, leaves=leaves) for folder in kustomize.files) or \
+        not shown and any(str(key).casefold() not in plain for doc in kustomize.docs.values() for key in doc)
 
     def called(app):
-        return app.get("kind"), (app.get("metadata") if isinstance(app.get("metadata"), dict) else {}).get("name")
+        meta = app.get("metadata") if isinstance(app.get("metadata"), dict) else {}
+        return app.get("kind"), meta.get("namespace") or None, meta.get("name")
     for app, _rel in apps[0][0]:
-        name = said_text(called(app)[1])
+        name = said_text(called(app)[2])
         # what plain_files reads as a source of any folder; a templatePatch is any_file_rule's
         spec = app.get("spec") if isinstance(app.get("spec"), dict) else {}
         loose = False
@@ -2124,6 +2164,9 @@ def retired(own, apps, ends, path, wanted, held, kustomize):
             if isinstance(options, dict) and options.get("patches") and \
                     changes_application(kustomize, folder, files, patched=True):
                 raise Held(f"{name} {changed}")
+            moved = moved or isinstance(options, dict) and (
+                bool(KUSTOMIZE_NAMES & set(options)) and changes_application(kustomize, folder, files, patched=True) or
+                not shown and bool((KUSTOMIZE_NAMES | {"patches"}) & set(options)))
             for value in named_values(source):
                 if not isinstance(value, str):
                     raise Held(f"{name} takes values from a file that only a cluster knows")
@@ -2159,9 +2202,17 @@ def retired(own, apps, ends, path, wanted, held, kustomize):
                 raise Held(f"the source of {name} is the folder that holds it")
     if not own:
         raise Held("it holds no Application, so it stops no key record by one")
-    others = [called(app) for app, _rel in apps[0][0]]
-    return [said_text(called(app)[1]) for app, _rel in own], \
-        [said_text(called(app)[1]) for app, _rel in own if called(app) in others]
+    others, names = [(called(app), rel) for app, rel in apps[0][0]], []
+    for app, _rel in own:
+        kind, space, name = called(app)
+        if not all(isinstance(one, str) and APP_NAME.fullmatch(one) for one in (name, space or "none")):
+            raise Held("it holds an Application whose name or namespace is no plain word, so no card can name it")
+        notes = ", ".join(["ApplicationSet"] * (kind == "ApplicationSet") + ["no namespace"] * (space is None))
+        alike = [(other, rel) for (one, other, called_so), rel in others if (one, called_so) == (kind, name)]
+        names.append(((f"{space}/" if space else "") + name + (f" ({notes})" if notes else ""),
+                      [rel for other, rel in alike if space and other == space and not moved],
+                      [rel for other, rel in alike if moved or None in (space, other)]))
+    return names
 
 
 def source_report(runner, tree, links, header, exposure, held):
@@ -2349,9 +2400,13 @@ def answer(header, tar, blobs, tools, scratch, log=False):
             return source_report(runner, before, links, header, exposure,
                                  any_file_rule(trees, apps, links, lost, kustomize))
         if header.get("op") == "retire":
+            import door_targets
+            held = any_file_rule(trees, apps, links, lost, kustomize) or unread_kustomization(kustomize[0])
+            if held and held[1] and (door_targets.source_path_refused(held[1], {"exposure": exposure}) or
+                                     not SOURCE_TEXT.fullmatch(held[1])):
+                held = (held[0], None)
             try:
-                names = retired(own, apps, ends, commit[0], wanted,
-                                any_file_rule(trees, apps, links, lost, kustomize), kustomize[0])
+                names = retired(own, apps, ends, commit[0], wanted, held, kustomize[0])
             except Held as e:
                 return {"v": 1, "ok": True, "held": str(e)}
         if len(wanted) > UNITS_MOST:
@@ -2394,7 +2449,7 @@ def answer(header, tar, blobs, tools, scratch, log=False):
                   "values": None if apps[0][1] else chart_values(apps[0][0], exposure),
                   "any_file": any_file(trees, apps, links, lost, kustomize), "head_secrets": None}
         if header.get("op") == "retire":
-            report["retired"], report["retired_twice"] = names
+            report["retired"] = names
         # last, so that a tree that takes too long to read costs the commit only the key records' pass
         if any(files[path].get("plain") is True and SECRET_WORD.encode() in (read(after, path) or b"").lower()
                for path in commit):

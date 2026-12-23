@@ -36,6 +36,7 @@ no element for a stall yet.
 view() makes the owner route's answer from the stored rows, and checks every value again on its way out: a value
 that does not have its type and its shape is left out. Standard library only, as hidden.py is."""
 
+import functools
 import gc
 import hashlib
 import json
@@ -385,8 +386,10 @@ class Watch:
                  clock=time.monotonic, wall=time.time, process=time.process_time, out=None, held=lock_state):
         self.me, self.cpu, self.frames, self.threads, self.held = me, cpu, frames, threads, held
         self.clock, self.wall, self.process, self.out = clock, wall, process, out
+        self.spent = Spent(self.say, threads, clock, process)   # what the hub's time goes to (CPU_EVERY)
         self.lost = 0.0         # the seconds that the looks came late, all of them but holds and pauses
         self.readings = [self.reading()]        # (clock, process, lost, threads), one each STALL_STEP
+        self.spent.take(self.readings[0])
         self.stalls = {}    # (native id, ident) of its thread, or its kind when it names none: [key, since, seen, first]
         # (since and seen on the clock, first on the wall clock: the row's first time)
 
@@ -458,6 +461,7 @@ class Watch:
         longer than two is not measured, as late looks say what happened in it."""
         current = self.reading()
         self.readings.append(current)
+        self.spent.take(current)
         while len(self.readings) > 2 and self.readings[1][0] <= now - STALL_WINDOW:
             del self.readings[0]
         base, before = self.readings[0], self.readings[-2]
@@ -586,3 +590,314 @@ def watch_stalls():
             gc.callbacks.append(_gc_timer)
             _watching["thread"] = threading.Thread(target=watch, name="stall-watch", daemon=True)
             _watching["thread"].start()
+
+
+# ---------------------------------------------------------------- what the hub's time on a CPU goes to (B-720)
+#
+# On 23 December 2026 the owner's hub ran half a CPU or more for 92% of an hour, and for the largest part of it the
+# watch above named no place in the code: a stall says where a thread stood, not what it spent. So each request, each
+# tool call and each step of the timers is a piece (counted) that adds its thread's CPU time to its name, and every
+# CPU_EVERY seconds the watch says one line in the journal: the process's own time in the window, what no name
+# explains of it, and each name with CPU_LEAST seconds or more, the most first, with its calls that ended. What the
+# count itself costs follows from the line: its calls of each kind and its threads (measured on 23 December 2026,
+# Python 3.12: up to 8 microseconds a call, and 1 microsecond a thread each second).
+#
+# - A second counts once: a piece inside another one takes its own time, and the outer one keeps the rest.
+# - A piece that is still open (a stream, a thread's loop) has its time so far: at each reading of the threads (every
+#   STALL_STEP) the watch gives each thread's new time to the piece that it has open, or else to the thread's own name.
+#   So a thread that ends between two readings leaves at most its last second to "no name".
+# - A window ends in one moment, under the count's lock: its clock, its process time and its rows. What a thread spent
+#   across that end is in a name only when the watch read the thread just before (what it spent since that reading is
+#   in the next window). With no /proc the watch reads only itself: a piece that goes on over the end keeps its call and
+#   leaves its time to "no name", where all time of a thread with no piece is.
+# - Each connection has a thread, and "connections" is their time outside the requests: a thread's start, the head of a
+#   request until its route begins, and the end. It has no call for a connection of a server in a protected file.
+# - A name comes from the code alone: a route of CPU_ROUTES with its method, a tool of the hub's list, a function of
+#   the timers, a thread of CPU_THREADS. Everything else is "other", so no id, value or text of a request is kept.
+# - It takes no lock but its own, for one update of a small dict, and an error of the count fails nothing.
+
+CPU_EVERY = 600.0       # seconds between two lines
+CPU_LEAST = 1.0         # a name with fewer seconds in a window is in one sum with the others like it
+CPU_LINE = 3000         # characters of a line, at most
+# The routes of the hub (hub/http_server.py) and of the connected apps (hub/connect.py), by how they begin: "*" is one
+# part of a path that is no fixed word, "**" the rest of it. A route that is not here counts as "route other".
+CPU_ROUTES = {
+    "/": """
+        / .well-known/oauth-authorization-server .well-known/oauth-protected-resource
+        .well-known/oauth-protected-resource/mcp api/price attachment/file/* authorize board board.txt cases
+        code/** events/* evidence google/file/* health hook/activity/*/* hook/permission/*/* join keys/* leakcheck
+        mac-setup/* mcp mcp/* mcp/*/*/*/* needs/* outbox records register revoke say sealed sealed/* secrets token
+        worker/install/*""",
+    "/bridge/": """
+        config files files/* inbound link out out/* places receipt status""",
+    "/door/": """
+        approvals peer-policy release sealed sealed/* sealed/fresh""",
+    "/helper/": """
+        ack/* blobs/*/* chat-stop/* control/* conversations/*/*/start deposit/*/* desktop/*/* dialog/*/* events/*
+        fresh/*/* integrations/* job/*/* key/* knowledge/* limit/* login/*/* mcp/program/* mint/* outputs/*
+        outputs/*/* pages/* presence/* repo-upstream/* session/* status/* takeover/* trigger/*/* turn/* usage/*
+        vault/* vault/*/created vault/*/fingerprints vault/*/read vault/*/signed vault/*/swap withdraw/*/*""",
+    "/server/": """
+        */egress */homes */jobs */jobs/* */needs */setup */signin */status""",
+    "/site/": """
+        account blue check key login logout mfa mfa/expire orange price""",
+    "/ui/": """
+        agent-messages attachments attachments/* attachments/*/keep backlog backup backups/confirm blobs/*
+        briefing capacity chat-apps chat-apps/*/link chat-apps/*/token chat-apps/*/unlink chat-apps/pause
+        chat-stops/* chats/*/stop chats/*/stop-tool checks cloud/certs cloud/certs/enroll cloud/certs/renew
+        cloud/certs/revoke cloud/devices/pair commands/* company company/assistant/propose company/layout
+        company/templates connect connect/*/revoke connect/code connect/settings conversations conversations/*
+        costs diagnostics door door/github-app door/host door/mode door/repo-app door/repo-reach door/secrets
+        door/store-key error-reports github-app github/repos goals/* goals/*/state google/connect
+        google/disconnect google/finish health history homes hosts knowledge knowledge/access knowledge/list
+        kpis machines machines/*/check machines/*/manager machines/*/signin machines/*/signin/cancel
+        machines/*/signin/code machines/*/update mcp/check mcp/connect mcp/disconnect mcp/find mcp/finish
+        mcp/package memory/* memory/*/*/forget messages mobile mobile/asks/* mobile/chat/* mobile/ended
+        mobile/requests/* mobile/task/* needs needs/* needs/*/later needs/*/secret needs/*/takeover needs/*/talk
+        notes/* notes/*/restore older outbound/*/again outcomes/* owner/computer owner/devices
+        owner/devices/*/certify owner/devices/*/code owner/devices/*/push owner/devices/*/recovery
+        owner/devices/*/recovery/held owner/devices/code owner/enroll owner/key pages pages/* pages/*/files/**
+        pages/*/rows pages/*/wait people people/*/handles people/*/links people/accounts people/codes
+        people/handles profile-orders profiles profiles/* releases releases/auto releases/check
+        releases/control-hold releases/entitlement releases/update repo-work resources resources/take
+        responsibilities responsibilities/* responsibilities/*/state restore roles secrets/add
+        secrets/fingerprints secrets/grant secrets/import secrets/salts secrets/same servers servers/*/agents
+        servers/*/install-ended servers/*/key-swap servers/*/key-swap-reading servers/*/prepare servers/*/remove
+        servers/grant servers/join servers/made servers/made/swept servers/shape settings skills skills/remove
+        standing standing/*/end state stream tasks tasks/*/artifact tasks/*/artifacts tasks/*/control
+        tasks/*/desktop tasks/*/events tasks/*/steer tasks/older team team/access team/accounts team/agents/*
+        team/agents/*/key team/agents/*/move team/agents/*/remove team/agents/*/rename team/chat-apps
+        team/google team/lines team/logins team/mcp team/reload team/repos team/tools teams/claim triggers
+        triggers/* triggers/*/state vault vault/client vault/grant vault/intake vault/kept vault/kept/delete
+        vault/kept/put-back vault/launch vault/pin vault/recovery wait""",
+}
+# The hub's own threads by their names in the code, a number at the end left out ("read-12"), and those that have
+# none by their functions. A connection's thread is not here: its name is CPU_CONNECTIONS.
+CPU_THREADS = frozenset("""
+    MainThread central-vault children-before ci-waits cloud-owner-wait cloud-revoked-later cloud-unix code_feed
+    config-keyed config-ref-look config-ref-size connected-apps connected-apps-gate connected-apps-sync
+    control-sign door-record drive-names error-report feed fetch-for-update github-reach github-repos
+    google-revokes handoff-check history-index history-unindex hub-hardening hub-stop integrity-check
+    kit-own-unreadable kit-pack knowledge-pages launch-pin licence-poll logins-ahead machine-names parent-pipe pings
+    read read-checks release-probe release-restart release-update repo-writers review-verdicts search-cache
+    session-token-count skill-marks stall-watch tailnet-names teams-sweep timers w1-sent
+    watchdog-pings""".split())
+CPU_CONNECTIONS = "connections"
+
+_own_time = time.thread_time
+_cpu_lock = threading.Lock()
+_cpu = {}               # name -> [calls that ended, seconds, wakes], since the last line
+_cpu_window = 0         # the number of the window that these rows are of
+
+
+def _route_tree(groups):
+    tree = {}
+    for head, routes in groups.items():
+        for route in routes.split():
+            route, node = head + route.lstrip("/"), tree
+            for part in filter(None, route.split("/")):
+                node = node.setdefault(part, {})
+            node[None] = route
+    return tree
+
+
+_ROUTES = _route_tree(CPU_ROUTES)
+# A path is cut so often and no more, two above the deepest route (a slash at its end, and a doubled one)
+_ROUTE_CUTS = 2 + max((head + route).count("/") for head, routes in CPU_ROUTES.items() for route in routes.split())
+
+
+def route_name(request):
+    """A request's method with its route of CPU_ROUTES, else "route other": never a part of its path that is no fixed
+    word. A method is a name of the code too: http.server answers only those that its handler has a function for.
+    It reads the path as it came, and Handler.route() decodes it first: so "route other" also holds the encoded paths
+    of real routes ("/ui/st%61te"). It runs before any check of the request, so a path of 65,000 slashes must cost
+    hardly more than a short one: what is left after _ROUTE_CUTS is one part with a slash in it, which no route has."""
+    node = _ROUTES
+    for part in request.path.partition("?")[0].split("/", _ROUTE_CUTS):
+        if part:
+            node = None if "/" in part else node.get(part) or node.get("*")
+            if node is None:
+                return "route other"
+            if "**" in node:
+                node = node["**"]
+                break
+    route = node.get(None)
+    return f"{request.command} {route}" if route else "route other"
+
+
+def thread_name(name):
+    """A thread's name of CPU_THREADS, else "thread other"; and CPU_CONNECTIONS for the thread of a connection."""
+    unnamed = re.fullmatch(r"Thread-\d+ \((\w+)\)", name)
+    name = unnamed[1] if unnamed else re.sub(r"-\d+$", "", name)
+    if name == "process_request_thread":        # socketserver's own
+        return CPU_CONNECTIONS
+    return "thread " + (name if name in CPU_THREADS else "other")
+
+
+class _Account:
+    """One thread's time on a CPU: the thread's own name, the names of its open pieces, its seconds that are given
+    already, and the window in which it was last read. It stands on its Thread object, so that it ends with it."""
+    __slots__ = ("own", "open", "given", "window")
+
+    def __init__(self, name):
+        self.own, self.open, self.given, self.window = thread_name(name), [], 0.0, _cpu_window
+
+
+def _account(thread):
+    """The account of a thread. Under _cpu_lock."""
+    account = thread.__dict__.get("cpu_account")
+    if account is None:
+        account = thread.__dict__["cpu_account"] = _Account(thread.name)
+    return account
+
+
+def _give(account, seconds, calls=0):
+    """Give what the thread spent until `seconds` and no name has yet to its innermost open piece, or to its own name.
+    A reading that is older than the last one gives nothing, and neither does the first one of a window at whose
+    beginning the thread was not read: how much of that time is this window's, nobody knows. Under _cpu_lock."""
+    row = _cpu.setdefault(account.open[-1] if account.open else account.own, [0, 0.0, 0])
+    row[0] += calls
+    if seconds > account.given:
+        if account.window == _cpu_window:
+            row[1] += seconds - account.given
+        account.given = seconds
+    account.window = _cpu_window
+
+
+class counted:
+    """`with counted(kind, name, *args)`: the body is one piece of work named kind + name(*args). The name is made in
+    here, so that an error in it, as every error of the count, leaves the body as it was: it runs once, uncounted."""
+    __slots__ = ("kind", "name", "args", "account")
+
+    def __init__(self, kind, name, *args):
+        self.kind, self.name, self.args, self.account = kind, name, args, None
+
+    def __enter__(self):
+        try:
+            name = self.kind + self.name(*self.args)
+            with _cpu_lock:
+                account = _account(threading.current_thread())
+                _give(account, _own_time())
+                account.open.append(name)
+            self.account = account
+        except Exception:
+            pass
+
+    def __exit__(self, *exc):
+        if self.account is not None:
+            try:
+                with _cpu_lock:
+                    try:
+                        _give(self.account, _own_time(), calls=1)
+                    finally:
+                        self.account.open.pop()
+            except Exception:
+                pass
+
+
+def counted_route(kind=""):
+    """The decorator of a handler's method that answers one request: the request is one piece, named by its route."""
+    def decorate(answer):
+        @functools.wraps(answer)
+        def run(handler, *args, **kwargs):
+            with counted(kind, route_name, handler):
+                return answer(handler, *args, **kwargs)
+        return run
+    return decorate
+
+
+def counted_as(kind, name, *args):
+    """This thread's open piece of that kind goes on under another name: call_capability is the call of the tool that
+    it names, so it is one call of that tool and none of its own."""
+    try:
+        name = kind + name(*args)
+        with _cpu_lock:
+            pieces = _account(threading.current_thread()).open
+            if pieces and pieces[-1].startswith(kind):
+                pieces[-1] = name
+    except Exception:
+        pass
+
+
+def counted_wake():
+    """A change woke the request that this thread holds (Handler.events), for one more round of its reads: one more in
+    the row of the piece that it has open."""
+    try:
+        with _cpu_lock:
+            _cpu.setdefault(_account(threading.current_thread()).open[-1], [0, 0.0, 0])[2] += 1
+    except Exception:
+        pass
+
+
+def counted_rest():
+    """The end of a connection, in its thread: its time since its last piece goes to its own name, with one call."""
+    try:
+        with _cpu_lock:
+            _give(_account(threading.current_thread()), _own_time(), calls=1)
+    except Exception:
+        pass
+
+
+def cpu_line(took, process, threads, rows):
+    """The journal's line of a window of `took` seconds in which the process ran `process` seconds, with its threads
+    now and its rows of _cpu: "<name> <seconds>/<calls>" (a thread has no calls), with "(<n> wakes)" for a held request
+    that changes woke. That one and the connections have their own number also when it is small, and the names that do
+    not fit in CPU_LINE are in one sum."""
+    big, small, ended = [], [], {"tool": 0, "timer": 0, CPU_CONNECTIONS: 0, "request": 0}
+    for name, (calls, s, wakes) in rows.items():
+        (big if s >= CPU_LEAST or wakes or name == CPU_CONNECTIONS else small).append((s, name, calls, wakes))
+        kind = name.partition(" ")[0]
+        ended[kind if kind in ended else "request"] += calls
+    big.sort(reverse=True)
+    few, seconds_of_few = sum(row[2] for row in small), sum(row[0] for row in small)
+    unnamed = process - sum(row[1] for row in rows.values())
+    line = (f"the hub's CPU time in {took:.0f} s: {process:.1f} s; {threads} threads, {ended[CPU_CONNECTIONS]} "
+            f"connections, {ended['request']} requests, {ended['tool']} tool calls, {ended['timer']} steps of timers. "
+            f"No name explains {unnamed:.1f} s; {len(small)} names under {CPU_LEAST:.0f} s have "
+            f"{seconds_of_few:.1f}/{few}. Seconds/calls by name:")
+    for i, (seconds, name, calls, wakes) in enumerate(big):
+        item = (f" {name} {seconds:.1f}" + ("" if name.startswith("thread ") else f"/{calls}") +
+                (f" ({wakes} wakes)" if wakes else "") + ",")
+        if len(line) + len(item) > CPU_LINE - 50:       # room for the words of the rest
+            return line + f" and {len(big) - i} more {sum(b[0] for b in big[i:]):.1f}/{sum(b[2] for b in big[i:])}"
+        line += item
+    return line.rstrip(",:") if big else line + " none"
+
+
+class Spent:
+    """The count's side of the watch: each reading of the threads goes to their names, and each CPU_EVERY seconds the
+    rows go into one line. The first reading only begins: what was spent before it is in no window."""
+
+    def __init__(self, say, threads, clock, process):
+        self.say, self.threads, self.clock, self.process, self.since = say, threads, clock, process, None
+
+    def take(self, reading):
+        """One reading of the watch: (clock, _, _, threads). After an error of its own it takes no more."""
+        global _cpu_window
+        if self.say is None:
+            return
+        try:
+            clock, _, _, seen = reading
+            me, threads, read = threading.current_thread(), list(self.threads()), []
+            for thread in threads:
+                seconds, ident = (seen or {}).get(thread.native_id, (0.0, None))
+                if thread is me:            # the watch reads no file for itself
+                    seconds, ident = _own_time(), me.ident
+                with _cpu_lock:
+                    account = _account(thread)      # also when it is not read: this is its first window
+                    if ident == thread.ident:
+                        _give(account, seconds)
+                        read.append(account)
+            if self.since is None or clock - self.since[0] >= CPU_EVERY:
+                with _cpu_lock:     # in one moment: a piece that ended since the reading is in the rows
+                    clock, process, rows = self.clock(), self.process(), dict(_cpu)
+                    _cpu.clear()
+                    _cpu_window += 1
+                    for account in read:
+                        account.window = _cpu_window
+                if self.since is not None:
+                    self.say(cpu_line(clock - self.since[0], process - self.since[1], len(threads), rows))
+                self.since = clock, process
+        except Exception:
+            self.say = None
+            record("hub")

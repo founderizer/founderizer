@@ -2393,7 +2393,11 @@ PATTERN_FIELDS = {"remember": ("text", "prevents", "about"), "forget": ("reason"
                   "write_knowledge": ("path", "text", "edits", "why"),
                   "write_skill": ("name", "description", "text", "files", "why"),
                   "deliver_result": ("learned", "prevents", "tried", "about"),
-                  "close_case": ("learned", "tried", "about")}
+                  "close_case": ("learned", "tried", "about"),
+                  # B-790: a standing item steers each session that it reaches, so its words stay as a lesson's do
+                  "keep_instruction": ("words",), "set_target": ("words", "measure", "how"), "end_standing": ("why",),
+                  "set_kpi": ("name", "words", "how", "agent_part", "unit", "metric")}
+PATTERN_LINES = ("keep_instruction", "set_target", "end_standing", "set_kpi")     # they keep each field as one line
 PATTERN_PLACES = {"write_notes": "notes", "write_knowledge": "knowledge file", "write_skill": "skill"}    # or memory
 PATTERN_WITHHELD = "[withheld]"         # in the place of words that the scan could not check
 PATTERN_OPTIONS = ("I replaced it", "It is not a real key")
@@ -2412,8 +2416,8 @@ class PatternFailed(ToolError):
     """The scan of a memory field failed, so the tool writes nothing. It says no word of the text, and no word of the
     fault, which can quote it."""
     def __init__(self):
-        super().__init__("The hub could not check this text for keys now. Nothing was written. Call the tool again "
-                         "with the same request_id. If it says this again, tell your requester.")
+        super().__init__("The hub could not check this text for keys now. Nothing was written. Call the tool again, "
+                         "with the same request_id if it takes one. If it says this again, tell your requester.")
 
 
 def pattern_clean(*texts):
@@ -2433,6 +2437,12 @@ def pattern_clean(*texts):
     return clean
 
 
+def pattern_line(*texts):
+    """pattern_clean for fields that are kept as one line: the words as they were sent, and then the line that they
+    make, because each form can show a key that the other one hides."""
+    return pattern_clean(*(None if text is None else " ".join(text.split()) for text in pattern_clean(*texts)))
+
+
 def pattern_lesson(*fields):
     """pattern_clean for the lesson that a delivery or a closed case brings: (*the fields, ""), or, when the scan fails,
     (None for each, the sentence that says so), because the delivery stands and only its lesson is lost."""
@@ -2442,11 +2452,11 @@ def pattern_lesson(*fields):
         return (*(None for _ in fields), " The hub could not check your lesson for keys, so it kept no lesson.")
 
 
-def pattern_reason(why):
+def pattern_reason(why, check=pattern_clean):
     """pattern_clean for the reason of a removal: (the reason, ""), or, when the scan fails, ("[withheld]", the sentence
     that says so), because the removal stands: a person can have asked for it."""
     try:
-        return (*pattern_clean(why), "")
+        return (*check(why), "")
     except PatternFailed:
         return PATTERN_WITHHELD, (f" The hub could not check your reason for keys, so it keeps {PATTERN_WITHHELD} in "
                                   f"its place.")
@@ -2484,6 +2494,10 @@ def pattern_args(agent, name, args):
         if isinstance(value, str):
             text, found = redact_unregistered_secrets(value)
             counts.update(dict(found))
+            if name in PATTERN_LINES:           # a key that only the line shows: the record keeps the line
+                line, found = redact_unregistered_secrets(" ".join(text.split()))
+                counts.update(dict(found))
+                text = line if found else text
             return text
         if isinstance(value, dict):
             return {clean(k): clean(v) for k, v in value.items()}

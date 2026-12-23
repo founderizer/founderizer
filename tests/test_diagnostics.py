@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
 import threading
@@ -233,6 +234,7 @@ def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite(loader.loadTestsFromTestCase(Recorder))
     suite.addTests(OnTheHub(name) for name in OnTheHub.__dict__ if name.startswith("test_"))
     suite.addTests(loader.loadTestsFromTestCase(Stalls))
+    suite.addTests(loader.loadTestsFromTestCase(Spending))
     return suite
 
 
@@ -616,6 +618,284 @@ class Stalls(unittest.TestCase):
         (row,) = diagnostics.pending()
         self.assertEqual((tuple(row["frames"][0]), tuple(row["frames"][-1])), (("lib", 0), line))
 
+def spent_rows(line):
+    """The names of the journal's line of the hub's CPU time: {name: (seconds, calls)}, a thread's calls as None; the
+    wakes of a held request are left out."""
+    rows = {}
+    for item in line.partition("by name:")[2].split(","):
+        name, seconds, calls = re.fullmatch(r"(?: and)? (.+?) (-?[0-9.]+)(?:/([0-9]+))?(?: \([0-9]+ wakes\))?",
+                                            item).groups()
+        rows[name] = (float(seconds), calls and int(calls))
+    return rows
+
+
+class Spending(unittest.TestCase):
+    """The journal's line of what the hub's time on a CPU goes to (diagnostics.counted, Spent and cpu_line), with a
+    clock, the process's time and each thread's time on a CPU of the test's own. `spent` holds each thread's seconds,
+    for the piece's own readings and for the watch's."""
+
+    def setUp(self):
+        diagnostics.pending()
+        self.addCleanup(diagnostics.pending)
+        self.now, self.process, self.journal, self.spent = [5000.0], [70.0], io.StringIO(), {}
+        for name, value in (("_own_time", lambda: self.spent.get(threading.get_native_id(), 0.0)), ("_cpu", {})):
+            patch = unittest.mock.patch.object(diagnostics, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(threading.current_thread().__dict__.pop, "cpu_account", None)
+        threading.current_thread().__dict__.pop("cpu_account", None)
+
+    def watch(self, *threads, proc=True):
+        """The watch of a hub whose threads are these; it stands in a thread of its own, which is none of them. With
+        `proc` False the system has no /proc."""
+        return diagnostics.Watch(me=0, cpu=lambda ids: {n: self.spent.get(n, 0.0) for n in ids} if proc else None,
+                                 threads=lambda: threads, clock=lambda: self.now[0], process=lambda: self.process[0],
+                                 out=self.journal)
+
+    def run_for(self, seconds, thread=None):
+        """A thread (this one) runs so long on a CPU, and the process with it."""
+        native = (thread or threading.current_thread()).native_id
+        self.spent[native] = self.spent.get(native, 0.0) + seconds
+        self.process[0] += seconds
+
+    def ended(self, w, after=diagnostics.STALL_WINDOW * 60):
+        """The lines of the journal once `after` more seconds went by."""
+        self.journal.seek(0)
+        self.journal.truncate()
+        self.now[0] += after
+        w.look(0.0, 0.0)
+        return self.journal.getvalue().splitlines()
+
+    def waiter(self, name, work=None):
+        """A thread of that name which waits in `work`, or in nothing."""
+        ready, end = threading.Event(), threading.Event()
+
+        def body():
+            ready.set()
+            end.wait(30)
+        thread = threading.Thread(target=lambda: work(body) if work else body(), name=name, daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(30))
+        self.addCleanup(thread.join)
+        self.addCleanup(end.set)
+        return thread
+
+    def test_one_line_says_each_piece_once_and_what_no_name_explains(self):
+        """A tool's 2 s inside a request of 4 s are the tool's 2 and the request's own 2, so the names add up. The line
+        says the window's real length, the process's time, the names below a second as one sum, and the rest."""
+        me = threading.current_thread()
+        self.run_for(9.0)           # before the watch began: in no window
+        w = self.watch(me)
+        self.run_for(0.25)
+        for _ in range(3):
+            with diagnostics.counted("GET ", str, "/a"):
+                self.run_for(0.5)
+                with diagnostics.counted("tool ", str, "ask"):
+                    self.run_for(2.0)
+                self.run_for(1.5)
+        with diagnostics.counted("timer ", str, "small"):
+            self.run_for(0.5)
+        self.process[0] += 5.0      # and 5 s that no piece and no thread had
+        self.assertEqual(self.ended(w, 599.0), [])
+        self.assertEqual(self.ended(w, 13.0), [
+            "the hub's CPU time in 612 s: 17.8 s; 1 threads, 0 connections, 3 requests, 3 tool calls, 1 steps of "
+            "timers. No name explains 5.0 s; 2 names under 1 s have 0.8/1. "
+            "Seconds/calls by name: tool ask 6.0/3, GET /a 6.0/3"])
+        self.assertEqual(self.ended(w), [       # the next window begins with nothing
+            "the hub's CPU time in 600 s: 0.0 s; 1 threads, 0 connections, 0 requests, 0 tool calls, 0 steps of "
+            "timers. No name explains 0.0 s; 1 names under 1 s have 0.0/0. Seconds/calls by name: none"])
+        self.assertEqual(diagnostics.pending(), [])
+
+    def test_a_stream_and_a_threads_loop_count_in_each_window_while_they_go_on(self):
+        """Neither ends in a window: a count at the end alone would leave their time to "no name". And a thread's name
+        that is not the code's own, or ends with an id, gives no word of it."""
+        def stream(body):
+            with diagnostics.counted("GET ", str, "/stream"):
+                body()
+        open_piece, loop = self.waiter("Thread-7 (process_request_thread)", stream), self.waiter("pings")
+        sent, strange = self.waiter("w1-sent-4711"), self.waiter("Ana's T-4711")
+        w = self.watch(open_piece, loop, sent, strange)
+        for _ in range(2):
+            for thread, seconds in ((open_piece, 3.0), (loop, 2.0), (sent, 1.5), (strange, 1.25)):
+                self.run_for(seconds, thread)
+            (line,) = self.ended(w)
+            self.assertIn(" s; 4 threads, 0 connections, 0 requests, ", line)
+            self.assertIn(" No name explains 0.0 s", line)
+            self.assertEqual(spent_rows(line), {"GET /stream": (3.0, 0), "thread pings": (2.0, None),
+                                                "thread w1-sent": (1.5, None), "thread other": (1.2, None)})
+            self.assertNotIn("4711", line)
+
+    def test_time_over_the_end_of_a_window_has_no_name_where_no_thread_is_read(self):
+        """How much of a held request's 3 s and 1 s is of the second window, nobody knows on a system with no /proc:
+        given to its name there, they made more than the process ran, and "no name" less than nothing."""
+        def held():
+            with diagnostics.counted("GET ", str, "/held"):
+                self.run_for(3.0)
+                yield
+                self.run_for(1.0)
+
+        def late():             # its first piece comes in the second window
+            self.run_for(2.0)
+            yield
+            self.run_for(0.5)
+            with diagnostics.counted("GET ", str, "/late"):
+                self.run_for(1.5)
+
+        def body(work, turn, done):
+            turn.acquire(timeout=30)
+            for _ in work():
+                done.release()
+                turn.acquire(timeout=30)
+            done.release()
+        turns = [(work, threading.Semaphore(0), threading.Semaphore(0)) for work in (held, late)]
+        threads = [threading.Thread(target=body, args=turn, name="Thread-3 (process_request_thread)", daemon=True)
+                   for turn in turns]
+        for thread in threads:
+            thread.start()
+        w = self.watch(*threads, proc=False)
+
+        def window():           # each thread goes on to its next yield or its end, one after the other
+            for _, turn, done in turns:
+                turn.release()
+                self.assertTrue(done.acquire(timeout=30))
+            return self.ended(w)[0]
+        self.assertIn(" s: 5.0 s; 2 threads, 0 connections, 0 requests, 0 tool calls, 0 steps of timers. "
+                      "No name explains 5.0 s; ", window())
+        line = window()
+        self.assertIn(" s: 3.0 s; 2 threads, 0 connections, 2 requests, 0 tool calls, 0 steps of timers. "
+                      "No name explains 1.5 s; 1 names under 1 s have 0.0/1. ", line)
+        self.assertEqual(spent_rows(line), {"GET /late": (1.5, 1), "connections": (0.0, 0)})
+        for thread in threads:
+            thread.join(30)
+
+    def test_a_piece_that_ends_after_the_reading_is_whole_in_one_window(self):
+        """The watch reads the clock and the process, then each thread, and then it takes the rows: a tool that ended
+        in between had its seconds in this window's rows and in the next one's process time."""
+        w = self.watch(threading.current_thread())
+        self.now[0] += diagnostics.CPU_EVERY
+        reading = w.reading()
+        with diagnostics.counted("tool ", str, "ask"):
+            self.run_for(2.0)
+            self.now[0] += 3.0
+        w.spent.take(reading)
+        line = self.journal.getvalue().strip()
+        self.assertIn(" CPU time in 603 s: 2.0 s; ", line)
+        self.assertIn(" No name explains 0.0 s; ", line)
+        self.assertEqual(spent_rows(line), {"tool ask": (2.0, 1)})
+        self.assertIn(" CPU time in 600 s: 0.0 s; 1 threads, 0 connections, 0 requests, 0 tool calls, 0 steps of "
+                      "timers. No name explains 0.0 s; ", self.ended(w)[0])
+
+    def test_a_connections_time_outside_its_requests_is_a_number_of_its_own(self):
+        """Its thread's start, what comes before the route begins, and the end: also when it is under a second."""
+        def connection(body):
+            self.run_for(0.25)
+            for path in ("/health", "/health"):
+                with diagnostics.counted("GET ", str, path):
+                    self.run_for(2.0)
+            self.run_for(0.5)
+            diagnostics.counted_rest()
+            body()
+        w = self.watch()
+        self.waiter("Thread-12 (process_request_thread)", connection)
+        (line,) = self.ended(w)
+        self.assertIn(" 1 connections, 2 requests, 0 tool calls, ", line)
+        self.assertIn(" No name explains 0.0 s; 0 names under 1 s ", line)
+        self.assertEqual(spent_rows(line), {"GET /health": (4.0, 2), "connections": (0.8, 1)})
+
+    def test_a_held_request_that_changes_woke_has_its_own_number_also_under_a_second(self):
+        w = self.watch(threading.current_thread())
+        with diagnostics.counted("GET ", str, "/events/*"):
+            self.run_for(0.5)
+            diagnostics.counted_wake()
+            diagnostics.counted_wake()
+        with diagnostics.counted("GET ", str, "/health"):
+            self.run_for(0.5)
+        (line,) = self.ended(w)             # the two small names are /health and this thread's own
+        self.assertIn(" 2 names under 1 s have 0.5/1. Seconds/calls by name: GET /events/* 0.5/1 (2 wakes)", line)
+
+    def test_a_line_has_a_bound_and_says_how_much_it_left_out(self):
+        rows = {f"GET /{'long/' * 20}{n}": [n, 1.0 + n, 0] for n in range(400)}
+        line = diagnostics.cpu_line(600.0, 90000.0, 80, rows)
+        self.assertLessEqual(len(line), diagnostics.CPU_LINE)
+        self.assertGreater(len(line), diagnostics.CPU_LINE - 200)
+        self.assertEqual(line.count("\n"), 0)
+        named, _, rest = line.rpartition(" and ")
+        named, more = spent_rows(named.rstrip(",")), re.fullmatch(r"([0-9]+) more ([0-9.]+)/([0-9]+)", rest)
+        self.assertEqual(list(named)[0], f"GET /{'long/' * 20}399")
+        self.assertEqual(len(named) + int(more[1]), 400)
+        self.assertAlmostEqual(sum(s for s, _ in named.values()) + float(more[2]), sum(r[1] for r in rows.values()))
+        self.assertEqual(sum(n for _, n in named.values()) + int(more[3]), sum(r[0] for r in rows.values()))
+
+    def test_an_error_of_the_count_fails_no_work_and_no_watch(self):
+        def broken(*_):
+            raise RuntimeError(canary())
+        ran = []
+
+        @diagnostics.counted_route()
+        def answer(handler):
+            ran.append(handler)
+            return "the answer"
+        self.assertEqual(answer(None), "the answer")            # a handler with no path: no name can be made
+        with unittest.mock.patch.object(diagnostics, "_own_time", broken):
+            self.assertEqual(answer(types.SimpleNamespace(command="GET", path="/health")), "the answer")
+            with diagnostics.counted("tool ", str, "ask"):
+                ran.append("a tool")
+            diagnostics.counted_as("tool ", broken)
+            diagnostics.counted_rest()
+        diagnostics.counted_wake()                              # and no piece is open here
+        self.assertEqual(len(ran), 3)
+        with self.assertRaises(KeyError), diagnostics.counted("tool ", str, "ask"):
+            raise KeyError("the work's own error goes on")
+        self.assertEqual(threading.current_thread().__dict__["cpu_account"].open, [])      # no piece stays open
+        self.assertEqual(diagnostics.pending(), [])
+        w = self.watch(types.SimpleNamespace(native_id=1, ident=1))     # not a thread: the reading of it fails
+        self.spent[1] = 1.0
+        self.assertEqual(self.ended(w) + self.ended(w), [])
+        (fault,) = diagnostics.pending()                        # said once, and the watch looks on
+        self.assertEqual((fault["name"], fault["count"]), ("AttributeError", 1))
+        self.assertEqual(len(w.readings), 2)
+
+    def test_a_route_is_a_name_of_the_code_and_never_a_part_of_a_path(self):
+        def name(path, method="GET"):
+            return diagnostics.route_name(types.SimpleNamespace(command=method, path=path))
+        secret = uuid.uuid4().hex
+        for path, route in (("/", "/"), ("/health", "/health"), (f"/ui/state?wait={secret}", "/ui/state"),
+                            (f"/ui/tasks/{secret}/events?after={secret}", "/ui/tasks/*/events"),
+                            ("/ui/tasks/older", "/ui/tasks/older"), (f"/ui/pages/PG-7/files/a/{secret}/b.js",
+                                                                     "/ui/pages/*/files/**"),
+                            (f"/mcp/{secret}", "/mcp/*"), (f"/mcp/{secret}/db/T-4711/2", "/mcp/*/*/*/*"),
+                            (f"/code/acme/{secret}/info/refs", "/code/**"), (f"/helper/events/{secret}/",
+                                                                             "/helper/events/*")):
+            self.assertEqual(name(path), f"GET {route}")
+        for path in (f"/{secret}", f"/ui/{secret}", f"/ui/tasks/4711/{secret}", "/ui/tasks/4711/events/more", "/ui",
+                     f"http://{secret}/ui/state", "", "*"):
+            self.assertIn(name(path), ("route other", "GET /"))
+            self.assertNotIn(secret, name(path))
+        self.assertEqual(name(f"/{secret}", "POST"), "route other")
+
+    def test_a_path_with_more_parts_than_a_route_can_have_is_not_walked(self):
+        """The name is made before any check of the request: 65,000 slashes took 1.5 ms, also of one that is refused."""
+        def name(path):
+            return diagnostics.route_name(types.SimpleNamespace(command="GET", path=path))
+        for path in ("/ui/state" + "/" * 65000, "/" * 65000 + "ui/state", "/ui/state" + "/a" * 32000,
+                     "/ui" + "/" * 65000 + "state", "/mcp" + "/" * 65000 + "a"):
+            self.assertEqual(name(path), "route other")
+        for path, route in (("//ui/state/", "/ui/state"), ("/code/a/b" + "/c" * 32000, "/code/**")):
+            self.assertEqual(name(path), f"GET {route}")
+        for head, routes in diagnostics.CPU_ROUTES.items():     # and each route has its name, also the deepest
+            for route in routes.split():
+                route = head + route.lstrip("/")
+                self.assertEqual(name(f"/{route}/"), f"GET {route}")
+
+    def test_a_route_that_counts_takes_each_argument_as_it_came(self):
+        @diagnostics.counted_route("apps ")
+        def serve(handler, method, late=False):
+            return handler.path, method, late
+        handler = types.SimpleNamespace(command="GET", path="/health")
+        self.assertEqual(serve(handler, "GET"), ("/health", "GET", False))
+        self.assertEqual(serve(handler, method="GET", late=True), ("/health", "GET", True))
+
+
 class OnTheHub(OwnerAPI):
     def setUp(self):
         super().setUp()
@@ -768,6 +1048,103 @@ class OnTheHub(OwnerAPI):
         self.assertIn("diagnostics.code_id()", start)
         self.assertIn("threading.excepthook = thread_fault", start)
         self.assertIn("diagnostics.watch_stalls()", start)          # and a stall names itself while the hub runs
+
+    def cpu_calls(self, act):
+        """What the journal's line of a window says of `act`: {name: calls that ended}, also with less than a second,
+        and the line. The names of the test's own threads are left out."""
+        def connections_end():          # a request and its connection count after the answer went
+            for thread in threading.enumerate():
+                if "(process_request_thread)" in thread.name:
+                    thread.join(30)
+        now, journal = [0.0], io.StringIO()
+        connections_end()
+        w = diagnostics.Watch(me=threading.get_native_id(), clock=lambda: now[0], out=journal)
+        act()
+        connections_end()
+        now[0] += 600.0
+        with unittest.mock.patch.object(diagnostics, "CPU_LEAST", 0.0, create=True):
+            w.look(0.0, 0.0)
+        lines = [line for line in journal.getvalue().splitlines() if "CPU time" in line]
+        self.assertEqual(len(lines), 1, "no line of the hub's CPU time in the journal")
+        return {name: calls for name, (_, calls) in spent_rows(lines[0]).items() if calls}, lines[0]
+
+    def test_each_request_counts_once_by_its_route_and_no_id_reaches_the_line(self):
+        secret = uuid.uuid4().hex
+        capp = types.SimpleNamespace(command="GET", path=f"/authorize?state={secret}", capp_begin=lambda method: None)
+        apps = hub.CappServer(os.path.join(self.tmp.name, "apps"),
+                              lambda *_: hub.ConnectHandler.capp_serve(capp, "GET"))
+        self.addCleanup(apps.server_close)
+
+        def act():
+            self.request("/ui/state?db=test-generation")
+            for path in (f"/ui/tasks/4711/events?after={secret}", "/ui/tasks/4712/events", f"/{secret}/4711",
+                         "/ui/nothing-here/4711"):
+                self.request(path)
+            self.request("/ui/needs/4711", body={"answer": secret})
+            one, other = socket.socketpair()
+            with one, other:
+                thread = threading.Thread(target=apps.process_request_thread, args=(one, None))
+                thread.start()
+                thread.join(30)
+        calls, line = self.cpu_calls(act)
+        self.assertEqual(calls, {"GET /ui/state": 1, "GET /ui/tasks/*/events": 2, "route other": 2,
+                                 "POST /ui/needs/*": 1, "apps GET /authorize": 1, "connections": 7})
+        self.assertIn(" 7 connections, 7 requests, 0 tool calls, ", line)
+        self.assertNotIn(secret, line)
+        self.assertNotRegex(line, "471[12]")
+
+    def test_a_held_request_says_how_often_a_change_woke_it(self):
+        """The helpers' long poll reads again at each change of the hub: that round is a wake, its end by the clock is
+        none."""
+        def held(change):
+            codes = []
+            poll = threading.Thread(target=lambda: codes.append(self.request(
+                "/events/manager?delivery=1&after=0&wait=2", source="127.0.0.2")[0]))
+            poll.start()
+            end = time.monotonic() + 30
+            while not hub.TOPICS.waiting() and poll.is_alive() and time.monotonic() < end:
+                time.sleep(0.01)
+            self.assertEqual(hub.TOPICS.waiting(), 1, "the request is not held")
+            if change:
+                hub.TOPICS.bump(hub.EVERY_AGENT)
+            poll.join(30)
+            self.assertEqual(codes, [200])
+        calls, line = self.cpu_calls(lambda: held(False))
+        self.assertEqual(calls, {"GET /events/*": 1, "connections": 1})
+        self.assertNotIn("wakes", line)
+        calls, line = self.cpu_calls(lambda: held(True))
+        self.assertRegex(line, r" GET /events/\* [0-9.]+/1 \(1 wakes\)")
+
+    def test_each_tool_call_counts_once_by_the_tool_that_ran(self):
+        """call_capability's call is the call of the tool that it names; a name that is no tool of the hub's, which a
+        model wrote, is "other"."""
+        def call(name, /, **arguments):
+            answer = hub.rpc("manager", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                         "params": {"name": name, "arguments": arguments}}, {})
+            return answer["result"]["isError"]
+        made_up = "no_such_tool_" + uuid.uuid4().hex[:6]
+        offered = hub.tools_for("manager", None)
+        self.assertIn("call_capability", {t["name"] for t in offered})
+
+        def act():
+            self.assertFalse(call("see_team"))
+            self.assertFalse(call("call_capability", name="see_team"))
+            self.assertFalse(call("call_capability", name="see_goals"))
+            self.assertTrue(call("call_capability", name=made_up))
+            self.assertTrue(call(made_up))
+        calls, line = self.cpu_calls(act)
+        self.assertEqual(calls, {"tool see_team": 2, "tool see_goals": 1, "tool other": 2})
+        self.assertNotIn(made_up, line)
+        self.assertEqual(hub.known_tool({"a": "name that is no text"}), "other")
+
+    def test_each_step_of_the_timers_counts_once_a_pass(self):
+        def failing(t0):
+            raise KeyError(canary())
+        with unittest.mock.patch.object(hub, "goal_sweep", failing), contextlib.redirect_stderr(io.StringIO()):
+            calls, line = self.cpu_calls(lambda: (hub.tick(), hub.tick()))
+        steps = set(re.findall(r"^    step\((\w+)", inspect.getsource(hub.tick), re.M)) - {"goal_sweep"} | {"failing"}
+        self.assertGreater(len(steps), 60)
+        self.assertEqual(calls, {f"timer {step}": 2 for step in steps})
 
     def test_the_tick_writes_what_was_counted(self):
         try:
@@ -924,7 +1301,7 @@ class OnTheHub(OwnerAPI):
         it lasted, also when the database refused the write of its first count."""
         clock, me = [100.0, hub.now() - 60], sys._getframe()
         w = diagnostics.Watch(cpu=lambda ids: {7: (clock[0] - 100.0) * 0.9}, frames=lambda: {70: me},
-                              threads=lambda: [types.SimpleNamespace(native_id=7, ident=70)],
+                              threads=lambda: [types.SimpleNamespace(native_id=7, ident=70, name="timers")],
                               clock=lambda: clock[0], wall=lambda: clock[1], process=lambda: clock[0] - 100.0,
                               out=io.StringIO())
         for second in range(20):

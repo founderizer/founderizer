@@ -198,6 +198,8 @@ class Decision:
         self.hash_content = more.get("hash_content")
         # what the door sends as the request's call: the app of billing-ops, from the owner's access file (`calls`)
         self.call = more.get("call")
+        # what the caller hears after the call hash that waits for the owner's yes, beside the words of the card
+        self.note = more.get("note") or ""
 
     def __repr__(self):
         return f"Decision({self.kind}, {self.why!r})"
@@ -2521,7 +2523,11 @@ SOURCES_FORM = (f"sources takes nothing, for a read; fix and 1 to {SOURCES_MOST}
 LIVE_FOLDERS = {"48479bb9e49516f760d0de2a660c277a154cb5ec21ecc5b365b77d21ea391e4a": "_config/hetzner"}
 RETIRE_PATH = re.compile(r"_config/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:yaml|yml|json)")
 RETIRED = ".retired"
-RETIRED_SHOWN = 10                      # names of Applications in the words of its card
+# The most characters of the words of one such new name. The owner reads them in the what_to_do of a Needs-you item,
+# which takes 4000 (hub/needs_you.py NEED_DETAILS_CHARS): the rest is for a sentence of whoever raises it.
+CARD_WORDS = 3800
+CARD_NOTE = (" The item's what_to_do takes the words before the call hash, unchanged: the owner's yes is to each name in "
+             "them, and no other field of the item holds them all.")
 SOURCE_ADDED = re.compile(r" *(?:directory:|include: '\*'|helm:|releaseName: '[a-z0-9][a-z0-9.-]{0,52}')")
 # the fixed workflow file of each call that dispatches one: what a github target never runs as its own workflow
 FIXED_WORKFLOWS = dict(NODE_WORKFLOWS, restart=RESTART_WORKFLOW, sources=SOURCE_WORKFLOW)
@@ -3235,19 +3241,27 @@ def sources_retire(access, entry, repo, target, path, lookups):
     why = tag_scan_refusal(report) or declared_refusal(report, files)
     if why:
         return refused(why, target=target)
-    names, twice = report["retired"], report["retired_twice"]
-
-    def shown(names):
-        return ", ".join(names[:RETIRED_SHOWN]) + (
-            f" and {len(names) - RETIRED_SHOWN} more" if len(names) > RETIRED_SHOWN else "")
-    both = f" Another file of the repository holds {len(twice)} of these names too: {shown(twice)}. The cluster may " \
-           f"still have such a name, as that other file gives it." if twice else ""
+    names = [name for name, _same, _like in report["retired"]]
+    # only a file of the live folder says that the cluster may still have the same one: another can be old too
+    twice = [name for name, same, _like in report["retired"] if any(file.startswith(live + "/") for file in same)]
+    unclear = [name for name, same, like in report["retired"] if name not in twice and (same or like)]
+    both = f" A file of the live Applications holds {len(twice)} of these too, in the same namespace: " \
+           f"{', '.join(twice)}. The cluster may still have such a one, but only as that file gives it: look at its " \
+           f"source there." if twice else ""
+    if unclear:
+        both += f" Another file holds the name of {len(unclear)} of these, and git does not say whether the cluster " \
+                f"has it from there: {', '.join(unclear)}. Look at each of them in the cluster."
+    bare = ", and one with no namespace here in no namespace at all" \
+        if any(name.endswith("no namespace)") for name in names) else ""
+    if any("(ApplicationSet" in name for name in names):
+        bare += ", and none that an ApplicationSet here made, which can stay when the set is gone"
     d = Decision("full", f"the new name {new} for {path}, with the same bytes (SHA-256 "
                          f"{hashlib.sha256(old).hexdigest()}), so that Argo CD and the rule of the key records read it "
                          f"no more. It holds {len(names)} Application{'s' if len(names) != 1 else ''}: "
-                         f"{shown(names)}. The door reads git and not the cluster: this is right only when the cluster "
-                         f"has none of these Applications any more, because key records can pass after it.{both} It "
-                         f"looks for no workflow or script that names the file. It makes no "
+                         f"{', '.join(names)}. The door reads git and not the cluster: this is right only when the "
+                         f"cluster has none of these Applications any more{bare}, because key records can pass after "
+                         f"it.{both} It looks for no workflow or script that names the file, and for no name or "
+                         f"namespace that an ApplicationSet or a kustomization makes. It makes no "
                          f"secret safe: one that the file holds is as open as before, until its key is changed",
                  target=target, window="deploy", plan=plan)
     if owner_change(report, files):         # with_owner shows lines of the file, which this card never does
@@ -3257,7 +3271,12 @@ def sources_retire(access, entry, repo, target, path, lookups):
            gitattributes_refused(d.plan["files"])) if d.kind != "refused" else None
     if why:
         return refused(why, target=target)
+    size = len(d.why + ".")
+    if d.kind != "refused" and size > CARD_WORDS:             # a card that is cut leaves a name out of the yes
+        return refused(f"{path} holds {len(names)} Applications, and the words of its card take {size} characters. A "
+                       f"card shows {CARD_WORDS} at most", target=target)
     if d.kind != "refused":     # the agent sent no bytes: the owner's yes is to each byte that the door commits
+        d.note = CARD_NOTE
         d.hash_content = b"".join(p.encode() + b"\0" + (data or b"") + b"\0" for p, data, _mode in d.plan["files"])
     return d
 

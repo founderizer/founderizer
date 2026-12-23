@@ -3674,6 +3674,7 @@ def call_tool(agent, name, args, context=None):
             if inner == "read_messages":        # only its own entry in the list lets a long answer through (LONG_ANSWER)
                 raise ToolError("Call read_messages itself, not through call_capability: it is in your tool list, and "
                                 "a long answer of it reaches you whole only that way. Nothing was read.")
+            diagnostics.counted_as("tool ", known_tool, inner)      # one call, of the inner tool
             return call_tool(agent, inner, inner_args, context)
         conversation = conversation_context(agent, context)
         if conversation:

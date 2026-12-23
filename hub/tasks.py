@@ -2792,7 +2792,14 @@ def limit_account(agent, t0):
     the account that the reading names now, unless a sign-in of that route's runtime ended on its machine since the
     hold began, which made that account a new one. A new account whose allowance is spent too is not predicted: its
     first turn reports it, and start_limit holds the agent again, on that account. Each route's hold is read on its
-    own: the reading of each route names the account of that route (route_account)."""
+    own: the reading of each route names the account of that route (route_account). Where one reading ends both, they
+    end in one transaction and resume a task once: a Codex agent's screen task runs on its own route when both readings
+    name one account (needs_route), so the end of the first hold resumes it, and the second one held it too.
+
+    A hold of the agent that reached its reset, and whose work a stop of the hub or a fault kept from resuming, goes
+    first: it held some of the same tasks. The next pass of end_limits settles it, and the agent's next reading, which
+    comes every 30 seconds, ends these."""
+    left = []
     for route in ("primary", "screen"):
         lim = active_limit(agent, route)
         if not lim:
@@ -2805,7 +2812,13 @@ def limit_account(agent, t0):
             if not any((finished_sign_in(n, runtime) or 0) > lim["since"] for n in sign_in_agents(agent)):
                 q("UPDATE agent_limits SET account=? WHERE id=?", (key, lim["id"]))
                 continue
-        leave_limit(lim, t0)
+        left.append(lim)
+    if left and not read_row("SELECT 1 FROM agent_limits WHERE agent=? AND ended IS NOT NULL AND resumed IS NULL AND "
+                             "until<=? LIMIT 1", (agent, t0)):
+        with transaction():
+            taken = set()
+            for lim in left:
+                leave_limit(lim, t0, taken)
 
 
 def limit_left_text(t):
@@ -2814,16 +2827,20 @@ def limit_left_text(t):
             f"that already happened.")
 
 
-def leave_limit(lim, t0):
+def leave_limit(lim, t0, taken=None):
     """This agent's hold ends before the reset, because it now uses another account (limit_account). Only its own row:
     the other agents of the episode still spend the account that reached the limit, and their rows keep their reset
     and their cause. `until` stays as it was, because helper_limit knows an episode that it already held by its reset.
     Its held work resumes one time, each task in a new session where its session may go (resume_held `fresh`), and
-    the manager reads one message, but none about its own answer tasks (B5's way up), which resume as any other's."""
+    the manager reads one message, but none about its own answer tasks (B5's way up), which resume as any other's.
+    The end, the resumes and their mark land together or not at all, as at the reset (end_limits): after a stop of the
+    hub between them the hold still stands, and the agent's next reading ends it. `taken`: resume_held's, for two holds
+    of the agent that end together (limit_account)."""
     agent = lim["agent"]
-    q("UPDATE agent_limits SET ended=? WHERE id=?", (t0, lim["id"]))
-    done = resume_held(lim, t0, text=limit_left_text, fresh=True)
-    q("UPDATE agent_limits SET resumed=? WHERE id=?", (t0, lim["id"]))
+    with transaction():
+        q("UPDATE agent_limits SET ended=? WHERE id=?", (t0, lim["id"]))
+        done = resume_held(lim, t0, text=limit_left_text, fresh=True, taken=taken)
+        q("UPDATE agent_limits SET resumed=? WHERE id=?", (t0, lim["id"]))
     root = lim["cause"] or lim["id"]
     rows = [r for r in q("SELECT * FROM agent_limits WHERE ended IS NULL AND (id=? OR cause=?) ORDER BY id",
                          (root, root)) if r["agent"] != manager_name()]
@@ -2883,6 +2900,25 @@ def screen_failed(key, seq, error):
     log("hub", f"{tref(t['id'])} on {t['owner']} is paused: its {session} failed ({error.get('code') or 'no error record'})")
 
 
+def limit_cut_start(t):
+    """True when a usage limit cut the start of submitted task row `t`: by its records, the session of its attempt met
+    one, and it made no fleet call, which makes a task working. Its start does not wake that session at the reset when
+    it took neither line that its helper typed meanwhile: the delivery holds the start back for good (line_untaken).
+    So the reset resumes the task as a working one (resume_held).
+
+    False for an attempt that met none: one that never started waits in the hub, which hands its start out at the
+    reset. False for an agent in setup, which gets no work. False for a conversation task: it runs in its conversation's
+    own session, and a new attempt would open a task session beside that one. False for an attempt that the hub gave up
+    on (session_lost): its requester was told that the hub starts it no more, and this reset is of a later limit. The
+    count of losses alone does not say that, because the owner's Resume keeps it for the attempt that it starts; the
+    notice to the requester (stuck_told) goes with each new attempt (attempt_rows)."""
+    if t["restarts"] >= LOST_IN_A_ROW and kv_get(f"stuck_notice:{t['id']}"):
+        return False
+    return t["state"] == "submitted" and agent_active(t["owner"]) and not is_conversation_task(t) and read_row(
+        "SELECT 1 FROM thread_events WHERE task=? AND attempt=? AND type='error' AND "
+        "json_extract(data, '$.code')='usage_limit' LIMIT 1", (t["id"], t["attempt"])) is not None
+
+
 def resume_held(lim, t0, text=None, fresh=False, taken=None):
     """One held agent's working tasks that this hold held, each resumed one time: a message when its session still
     runs, a new attempt when it does not, or when its window still shows its runtime's usage-limit menu, where no line
@@ -2893,19 +2929,23 @@ def resume_held(lim, t0, text=None, fresh=False, taken=None):
     fresh_refusal lets its session go: one with a command in the background, a job or a permission prompt open keeps
     its session and gets the message, as at a reset.
 
+    A submitted task whose start a usage limit cut (limit_cut_start) resumes as a working one.
+
     An answer task of B5's way up that owes the owner a reply under its card (answer_owes) starts in a new attempt too,
-    which reads their message again.
+    which reads their message again. So does one whose start a usage limit cut: emit writes its session nothing before
+    its first fleet call (answer_go_on), and that session did nothing that a new one would lose.
 
     A hold of the screen route held only the agent's screen tasks, one of a task (hold_task) only that task, and a
     task that another hold still holds (task_limit) waits for the end of that one, which resumes it. `taken`: the
-    tasks that the same pass resumed already (end_limits), which this one adds to: two holds of one agent that end
-    together resume a task once."""
+    tasks that the same transaction resumed already (resume_agents, limit_account), which this one adds to: two holds
+    of one agent that end together resume a task once."""
     done, screen = [], limit_route(lim) == "screen"
     taken = set() if taken is None else taken
-    for t in q("SELECT * FROM tasks WHERE owner=? AND state IN ('working','input-required') ORDER BY id",
+    for t in q("SELECT * FROM tasks WHERE owner=? AND state IN ('submitted','working','input-required') ORDER BY id",
                (lim["agent"],)):
-        owes = t["state"] != "working" and answer_owes(answer_card(answer_question_of(t["id"])))
-        if t["state"] != "working" and not owes:
+        owes = t["state"] == "input-required" and answer_owes(answer_card(answer_question_of(t["id"])))
+        cut = limit_cut_start(t)
+        if t["state"] != "working" and not owes and not cut:
             continue
         if (screen and t["needs"] != "screen") or (limit_route(lim) == "task" and t["id"] != lim["task"]) or \
                 t["id"] in taken or task_limit(t):
@@ -2914,7 +2954,8 @@ def resume_held(lim, t0, text=None, fresh=False, taken=None):
             continue            # a parked task comes back at its own time (reminder_sweep); a running turn needs nothing
         taken.add(t["id"])
         text_t = (text or limit_reset_text)(t)
-        again = owes or fresh and needs_route(lim["agent"], t["needs"]) == limit_route(lim) and \
+        again = owes or cut and answer_question_of(t["id"]) is not None or \
+            fresh and needs_route(lim["agent"], t["needs"]) == limit_route(lim) and \
             fresh_refusal(t, t["attempt"]) is None
         if not again and session_alive(lim["agent"], t["id"]) and kv_get(f"screen_limit:{t['id']}") != str(t["attempt"]):
             emit(lim["agent"], "say", "[hub] " + text_t, task=t["id"])
@@ -2930,13 +2971,37 @@ def resume_held(lim, t0, text=None, fresh=False, taken=None):
 LIMIT_ORPHANS_SETTLED = "limit_orphans_settled"
 
 
+def resume_agents(episodes, t0):
+    """Resumes the work that the ended rows of these episodes held (end_limits: each a list of agent_limits rows) and
+    marks them `resumed`: all rows of one agent, across its routes and episodes, in one transaction. Yields (episode,
+    {row id: what resume_held did}) once every row of the episode is marked, and before the next agent's transaction:
+    a fault there takes no word about an episode that is done."""
+    due, done = {}, {}
+    for r in (r for episode in episodes for r in episode):
+        due.setdefault(r["agent"], []).append(r)
+    for rows in due.values():
+        taken, now_done = set(), {}
+        with transaction():
+            for r in rows:                  # the manager's too: its answer tasks (B5's way up)
+                now_done[r["id"]] = resume_held(r, t0, taken=taken)
+                q("UPDATE agent_limits SET resumed=? WHERE id=?", (t0, r["id"]))
+        done.update(now_done)
+        for episode in episodes:
+            if any(r["id"] in now_done for r in episode) and all(r["id"] in done for r in episode):
+                yield episode, done
+
+
 def end_limits(t0):
     """At the reset, held messages flow again, and each held task is read at once (plan C9): a turn that runs needs
     nothing, an idle session gets the resume message, and a lost session gets a new attempt.
 
     One episode of one account is one reported row and a row for each other agent it holds (account_limits), and it
     ends as one thing: every agent's work resumes exactly once, and the manager reads one message for the episode
-    and not one for each agent. The rows of an episode carry one `until`, which start_limit moves together."""
+    and not one for each agent. The rows of an episode carry one `until`, which start_limit moves together.
+
+    The resumes of one held agent and the marks `resumed` of all its rows that this pass ends are one transaction
+    (resume_agents). A stop of the hub, or a fault at one of its tasks, came between them before, and the next pass
+    resumed the same tasks again: a second message to each live session, a second new session for each lost one."""
     if not kv_get(LIMIT_ORPHANS_SETTLED):
         # The second loop below resumes a held row whose reported row a delete took, since 17 November 2026. One that
         # ended before this release ended at a reset long past, and never resumed: to resume it now would act on that
@@ -2956,7 +3021,7 @@ def end_limits(t0):
     # the episode before the reset (leave_limit: that agent uses another account now). The derived rows of one cause
     # resume together, so the manager reads one message for the rest of that episode, in the pass that ends it or,
     # after a fault in that pass, in the next.
-    taken, resumed = set(), set()           # resumed: the tasks that this pass resumed (resume_held)
+    taken, episodes = set(), []
     for lim in q("SELECT l.* FROM agent_limits l LEFT JOIN agent_limits c ON c.id=l.cause "
                  "WHERE l.ended IS NOT NULL AND l.resumed IS NULL AND l.until<=? "
                  "AND (l.cause IS NULL OR c.id IS NULL OR c.resumed IS NOT NULL) ORDER BY l.id", (t0,)):
@@ -2965,13 +3030,14 @@ def end_limits(t0):
         episode = [lim] + [r for r in q("SELECT * FROM agent_limits WHERE cause=? AND resumed IS NULL AND ended IS NOT "
                                         "NULL ORDER BY id", (lim["cause"] or lim["id"],)) if r["id"] != lim["id"]]
         taken.update(r["id"] for r in episode)
-        told, count = [], 0
+        episodes.append(episode)
+    for episode, resumed in resume_agents(episodes, t0):
+        lim, told, count = episode[0], [], 0
         for r in episode:
-            done = resume_held(r, t0, taken=resumed)        # the manager's too: its answer tasks (B5's way up)
+            done = resumed[r["id"]]
             count += len(done)
             if r["agent"] != manager_name() and limit_route(r) != "task":       # hold_task said that it tries it again
                 told.append((limit_words(r), done))
-            q("UPDATE agent_limits SET resumed=? WHERE id=?", (t0, r["id"]))
         if len(told) == 1 and not lim["cause"]:
             agent, done = told[0]
             emit(manager_name(), "say", (f"[hub] {agent}'s usage limit has reset. The hub resumed its held work one "
