@@ -206,7 +206,7 @@ def address_of(who):
 
 
 def address_of_machine(machine):
-    return (TEAM.get("addresses") or {}).get(machine) or ""
+    return (team_read().get("addresses") or {}).get(machine) or ""
 
 
 def machine_at(address):

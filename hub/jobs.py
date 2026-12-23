@@ -2927,14 +2927,16 @@ _responsible = {}               # (revision, agent) -> that profile's line, whic
 
 def responsible_line(agent, rev):
     """The owner's "Responsible for" paragraph of one profile, as one line. Kept by commit, because every caller
-    needs it for every agent and nothing but a commit of the configuration ref changes it."""
+    needs it for every agent and nothing but a commit of the configuration ref changes it. Two reads outside LOCK can
+    be here at once, and one can clear what the other kept: each gives the line that it has, never a second look."""
     key = (rev, agent)
-    if key not in _responsible:
+    said = _responsible.get(key)
+    if said is None:
         if len(_responsible) > 256:
             _responsible.clear()
-        _responsible[key] = " ".join(next((x["text"] for x in profile_view(agent, rev)["sections"]
-                                           if x["key"] == "responsible_for"), "").split()) if rev else ""
-    return _responsible[key]
+        said = _responsible[key] = " ".join(next((x["text"] for x in profile_view(agent, rev)["sections"]
+                                                  if x["key"] == "responsible_for"), "").split()) if rev else ""
+    return said
 
 
 def looks_after(agent, rev, duties=None):
@@ -3103,7 +3105,8 @@ def capacity_view(names=None, expertise=None, needs=None, login=None):
     # owner feature resource_grants: beside what each agent holds, what the manager may give it. Access is part of
     # suitability, so the choice of an agent and the grant that would make it suitable are read in one place.
     return {"time": t0, "stale_after": USAGE_STALE, "accounts": accounts_out, "agents": out,
-            "resources": grant_pool([a["agent"] for a in out]), "resource_default": grant_default()}
+            "resources": grant_pool([a["agent"] for a in out], team_read()),
+            "resource_default": grant_default(team_read())}
 
 
 def gb(size):

@@ -2346,14 +2346,14 @@ ENV_RESERVED = lifecycle.ENV_RESERVED
 
 def accounts():
     """team.json "accounts" (owner API 1.10): the owner's labels of paid accounts, {id: {"provider", "title"}}."""
-    return TEAM.get("accounts") or {}
+    return team_read().get("accounts") or {}
 
 
 def logins():
     """team.json "logins" (owner feature secrets): the catalog of login references, {"bws://<uuid>": {"title", "kind",
     "env"}}. kind is login (also when absent) or api_key; an API key has its variable name in env. An entry gives no
     access: the grants and the profile decide that."""
-    return TEAM.get("logins") or {}
+    return team_read().get("logins") or {}
 
 
 def env_name(value):
@@ -2367,7 +2367,7 @@ def secret_grants(agent, team=None):
     """team.json agents.<agent>.secrets (owner feature secrets): {"bws://<uuid>": "use" | "read"}. use: the agent's
     vault uses the secret for it (sign_in, call_api). read: an API key that the agent also reads, in its sessions'
     environment."""
-    return dict(((team or TEAM)["agents"].get(agent) or {}).get("secrets") or {})
+    return dict(((team or team_read())["agents"].get(agent) or {}).get("secrets") or {})
 
 
 def granted_logins(agent, rev=None, strict=False):
@@ -2473,7 +2473,7 @@ def note_stored(note):
 def note_words(ref, team=None):
     """The note of a secret after its name, where an agent reads it: who wrote it, and its words in quotation marks;
     "" for a secret with none."""
-    entry = ((team or TEAM).get("logins") or {}).get(ref) or {}
+    entry = ((team or team_read()).get("logins") or {}).get(ref) or {}
     if not entry.get("note"):
         return ""
     return f'; note of {"the owner" if entry.get("note_by") == "owner" else "an agent"}: "{entry["note"]}"'

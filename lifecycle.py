@@ -623,6 +623,7 @@ FEATURES = ["trigger_check", "agent_setup", "trigger_code", "screen_model", "age
             # build plan 04, S6: it opens the sharing of its agent's screen on a Linux server for the owner's take-over
             # (takeover_open) and stops it at his answer (takeover_close)
             "takeover_screen",
+            "read_ids",         # its turn reports name the manager's reads that a normal turn end finished (B-367)
             # B5 piece 4 (R7b): a start whose extra block says browser_step true gets a Chrome of its own, behind its
             # filter and its proxy, in a scope of its own, never the agent's (fleet.Helper.step_browser_start)
             "browser_step",

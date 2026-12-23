@@ -9567,20 +9567,26 @@ def team_runtime(agent):
 
 
 HANDOVER_MAX = 256      # message ids in one runtime's list of a hand-over: the hub takes no more (hub.HANDOVER_MAX)
-READ_HEAD = re.compile(r"\AUnread messages: (M-\d+(?:, M-\d+)*)\.\n")     # the first line of a read answer
+# the first line of a read answer, and in the manager's the read's own id in the second (hub.open_read_rows)
+READ_HEAD = re.compile(r"\AUnread messages: (M-\d+(?:, M-\d+)*)\.\n(?:Read id: ([0-9a-f]{12})\.\n)?")
 FLEET_READ = "mcp__fleet__read_messages"
 HANDOVER_TAIL = 4 * 1024 * 1024     # the end of a conversation file that unfinished_turn_reads reads first
+
+
+def read_head(value):
+    """The head of one answer of read_messages (READ_HEAD), or None: read_ids says from what."""
+    text = text_of(value)
+    if text.lstrip().startswith(("{", "[")):
+        with contextlib.suppress(ValueError):
+            text = text_of(json.loads(text))
+    return READ_HEAD.match(text)
 
 
 def read_ids(value):
     """The message ids that one answer of read_messages names in its first line, the manager's or an owner chat's
     (hub t_read_messages), from its text, or from the tool result's JSON in older rollouts. Only that line counts: no
     message text can name one."""
-    text = text_of(value)
-    if text.lstrip().startswith(("{", "[")):
-        with contextlib.suppress(ValueError):
-            text = text_of(json.loads(text))
-    head = READ_HEAD.match(text)
+    head = read_head(value)
     return [int(i) for i in re.findall(r"\d+", head.group(1))] if head else []
 
 
@@ -9590,23 +9596,38 @@ def reads_its_turns(runtime):
     return runtime == "claude"
 
 
-def turn_reads(runtime, rows):
+def turn_reads(runtime, rows, finished=None):
     """(ended, ids, at): whether a turn of the session ended normally in these conversation rows, the ids of the
     messages that read_messages gave it after the last such end, and the time of that end's own row (None with no
     time). A Claude turn ends normally with the model's own
     end_turn, a Codex turn with a task_complete that has no error. A turn that its usage limit or another error stopped,
     or that was interrupted, did not end normally. An ACP program's turn ends normally with a result record of
-    end_turn, and its reads are the fleet calls of read_messages in its runner's journal (acp_fleet_read)."""
-    ended, ids, calls, at = False, [], set(), None
+    end_turn, and its reads are the fleet calls of read_messages in its runner's journal (acp_fleet_read).
+    finished: a list that takes the read ids (READ_HEAD) of the answers before the last such end (finished_reads)."""
+    ended, ids, calls, at, unended = False, [], set(), None, []
+
+    def gave(*forms):
+        """The message ids of the first of these forms of one answer that names some, and its read id is kept."""
+        head = next(filter(None, map(read_head, forms)), None)
+        if head and head.group(2):
+            unended.append(head.group(2))
+        return [int(i) for i in re.findall(r"\d+", head.group(1))] if head else []
+
+    def ends():
+        if finished is not None:
+            finished.extend(unended)
+        unended.clear()
+
     for row in rows:
         if acp_runtime(runtime):
             kind = row.get("type")
             if kind == "result" and row.get("stop_reason") == "end_turn" and "parent" not in row:
                 ended, ids, calls, at = True, [], set(), row_when(row.get("timestamp"))
+                ends()
             elif kind == "tool_call" and acp_fleet_read(row) and isinstance(row.get("tool_call_id"), str):
                 calls.add(row["tool_call_id"])
             elif kind == "tool_call_update" and row.get("tool_call_id") in calls and row.get("output"):
-                ids += read_ids(row["output"])
+                ids += gave(row["output"])
             continue
         if runtime == "claude":
             if row.get("isSidechain"):
@@ -9617,6 +9638,7 @@ def turn_reads(runtime, rows):
             if row.get("type") == "assistant" and message.get("stop_reason") == "end_turn" and \
                     not row.get("isApiErrorMessage"):
                 ended, ids, calls, at = True, [], set(), row_when(row.get("timestamp"))
+                ends()
             elif row.get("type") == "assistant":
                 calls.update(b["id"] for b in blocks if b.get("type") == "tool_use" and b.get("name") == FLEET_READ
                              and isinstance(b.get("id"), str))
@@ -9626,23 +9648,36 @@ def turn_reads(runtime, rows):
                 whole = row.get("toolUseResult") if len(results) == 1 and isinstance(row.get("toolUseResult"), list) else None
                 for b in results:
                     if str(b.get("tool_use_id")) in calls:
-                        ids += read_ids(whole) or read_ids(b.get("content"))
+                        ids += gave(whole, b.get("content"))
             continue
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         kind, ptype = row.get("type"), payload.get("type")
         if kind == "event_msg" and ptype == "task_complete" and not payload.get("error"):
             ended, ids, calls, at = True, [], set(), row_when(row.get("timestamp"))
+            ends()
         elif kind == "event_msg" and ptype == "item_completed":
             item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
             if item.get("type") == "McpToolCall" and item.get("server") == "fleet" and item.get("tool") == "read_messages":
-                ids += read_ids((item.get("result") if isinstance(item.get("result"), dict) else {}).get("content"))
+                ids += gave((item.get("result") if isinstance(item.get("result"), dict) else {}).get("content"))
         elif kind == "response_item" and ptype == "function_call" and isinstance(payload.get("call_id"), str) and \
                 (payload.get("name") == FLEET_READ or (payload.get("name") == "read_messages" and
                                                        "fleet" in str(payload.get("namespace") or ""))):
             calls.add(payload["call_id"])
         elif kind == "response_item" and ptype == "function_call_output" and str(payload.get("call_id")) in calls:
-            ids += read_ids(payload.get("output"))
+            ids += gave(payload.get("output"))
     return ended, ids, at
+
+
+def finished_reads(runtime, path):
+    """The read ids (READ_HEAD) that a standing session's conversation file shows before its last normal turn end
+    (turn_reads), in the end of the file that unfinished_turn reads first. The hub closes only these reads
+    (hub.close_reads), so one that is not here costs a second read of its messages at a switch, and no message."""
+    found = []
+    if path and runtime in STANDING_RUNTIMES:
+        with contextlib.suppress(OSError), open(path, "rb") as stream:
+            stream.seek(max(0, os.path.getsize(path) - HANDOVER_TAIL))
+            turn_reads(runtime, complete_rows(stream.read(HANDOVER_TAIL)), found)
+    return sorted(set(found))
 
 
 def unfinished_turn_reads(runtime, path, until=None):
@@ -15533,7 +15568,11 @@ class Helper:
                     marks["cut_end"] = ts
             elif r["type"] not in ("session", "model", "error") and not turn["running"]:
                 turn["running"], marks["started"] = True, r["ts"]
-        for marks in reports + ([marks] if marks else []):
+        reports += [marks] if marks else []
+        finished = self.finished_reads() if any("ended" in marks for marks in reports) else []
+        if finished:        # B-367: the reads that the session's normal turn ends finished, which alone close them
+            reports[-1]["reads"] = finished
+        for marks in reports:
             if "ended" in marks:    # owner feature chat_stop: a turn that ended after a press is not the press's turn
                 self.manager_turn_end = max(self.manager_turn_end, marks["ended"])
             if "cut_end" in marks:  # owner feature chat_stop: what the cut turn read, up to its end
@@ -17041,6 +17080,11 @@ class Helper:
             if wake.wait(0.5):
                 break
         return False, "its conversation file still changes after the interrupt"
+
+    def finished_reads(self):
+        """The ids of the reads that the manager's session finished, from its own conversation file (finished_reads)."""
+        runtime, state = self.conf.get("runtime"), self.manager_state()
+        return finished_reads(runtime, manager_binding(self.agent, runtime, state[0]) if state and state[0] else None)
 
     def cut_reads(self, window, generation, until=None):
         """(ids, at, cut): the ids of the messages that the cut turn of `window` had read, the time of the session's

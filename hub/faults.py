@@ -52,7 +52,7 @@ def browser_kv_rows(prefix):
 
 def linux_agent(name, team=None):
     """True for an agent on a server that joined as Linux (team.json alone, so that a transaction may read it)."""
-    team = team or TEAM
+    team = team or team_read()
     a = (team.get("agents") or {}).get(name) or {}
     return ((team.get("servers") or {}).get(a.get("machine")) or {}).get("kind") == "linux"
 

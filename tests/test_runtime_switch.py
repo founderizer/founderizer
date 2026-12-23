@@ -251,6 +251,57 @@ class Switch(OwnerAPI):
                 hub.q(undo[field])
         self.assertTrue(self.line()["runtime_switch"]["ready"])
 
+    def desktops_read(self, *request):
+        """The answer to a request, and for each agent how often it read desktop_busy, each time with whether that
+        thread held LOCK."""
+        read, real = {}, hub.desktop_busy
+
+        def counted(name, *args, **kw):
+            read.setdefault(name, []).append(hub.LOCK._is_owned())
+            return real(name, *args, **kw)
+        with patch.object(hub, "desktop_busy", counted):
+            code, data = self.request(*request)
+        return code, data, read
+
+    def test_the_team_page_reads_what_keeps_an_agent_busy_once_for_its_line(self):
+        """DR-23 (B-638): a line of GET /ui/team read switch_busy again for each runtime that its agent could
+        change to, up to four times. It reads that once now, and says what a read for each runtime of its own says."""
+        desk, turn = self.task(state="working", owner="studio"), self.task(state="working")
+        hub.q("UPDATE tasks SET needs='screen' WHERE id=?", (desk,))
+        code, data, read = self.desktops_read("/ui/team?db=test-generation")
+        self.assertEqual((code, len(data["lines"])), (200, len(TEAM["agents"])), data)
+        self.assertEqual({name: len(times) for name, times in read.items()}, {name: 1 for name in TEAM["agents"]})
+        busy = {line["agent"]: line["switch_targets"]["grok"]["busy"] for line in data["lines"] if line["agent"] != "lab"}
+        self.assertEqual({name: b and (b["open_tasks"], b["desktop"]) for name, b in busy.items()},
+                         {"manager": None, "vps": ([f"T-{turn}"], None), "studio": ([f"T-{desk}"], f"T-{desk}"), "pm": None})
+        for line in data["lines"]:
+            name = line["agent"]
+            with self.subTest(name):
+                self.assertEqual((line["runtime_switch"], line["switch_targets"]),
+                                 (hub.runtime_switch(name, TEAM), hub.runtime_switch_targets(name, TEAM)))
+        real = hub.runtime_switch       # the whole answer, as it was when each runtime read switch_busy itself
+        with patch.object(hub, "runtime_switch", lambda *args, busy=None, **kw: real(*args, **kw)):
+            code, before, again = self.desktops_read("/ui/team?db=test-generation")
+        self.assertEqual((code, before), (200, data))
+        self.assertGreater(len(again["vps"]), 1)
+        code, data, read = self.desktops_read("/ui/team/agents/studio?db=test-generation")
+        self.assertEqual((code, data["settings"]["runtime_switch"]["busy"]["desktop"], len(read.pop("studio")), read),
+                         (200, f"T-{desk}", 1, {}))
+
+    def test_a_switch_reads_what_keeps_the_agent_busy_itself_under_lock(self):
+        """No switch goes by what the page read: a task that starts after that read refuses the switch, to another
+        runtime and to another account of the same one."""
+        line, sha, head = self.line(), self.sha(), self.head()
+        self.assertEqual((line["runtime_switch"]["ready"], line["runtime_switch"]["busy"]), (True, None))
+        task = self.task(state="working")
+        for change in ({"runtime": "claude"}, {"runtime": "codex", "account": None}):
+            with self.subTest(change):
+                body = dict(request_id=str(uuid.uuid4()), db="test-generation", base_sha256=sha, **change)
+                code, data, read = self.desktops_read("/ui/team/agents/vps", body)
+                self.assertEqual((code, data.get("missing")), (409, ["agent_busy"]), data)
+                self.assertEqual((data["busy"]["open_tasks"], read), ([f"T-{task}"], {"vps": [True]}))
+        self.assertEqual(self.head(), head)
+
     def test_missing_runtime_or_sign_in_or_an_old_helper_is_a_reason(self):
         for runtimes, features, code in (
                 ({"claude": {"version": None, "signed_in": None}}, None, "runtime_not_installed"),

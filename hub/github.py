@@ -2070,20 +2070,23 @@ def record_status(agent, data):
             (data.get("runtime") or {}).get("name") == agents()[agent].get("runtime"):
         # The end of the hold, the hand-over and its notice commit together: a hub that stops between them would end
         # the hold and lose the hand-over.
-        ids, t0, kv = handover_ids(agent, data.get("manager_handover")), now(), \
-            "INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
-        handled = handled_elsewhere(agent, data.get("manager_handover"), ids)
-        notices = [(agent, "say", filed_under(agent, "say", None), text, None) for text in
-                   ([handover_notice(agent, ids)] if ids else []) + ([handled_notice(agent, handled)] if handled else [])]
+        t0 = now()
         with transaction():
-            DB.execute("DELETE FROM kv WHERE k=?", ("switching:" + agent,))       # its held messages go on
-            DB.execute(kv, ("switched:" + agent, str(t0)))      # and its silence counts from now (switch_ended)
-            if ids:     # read by the previous session's turn that stopped: unread again, in their own order
-                DB.execute(f"UPDATE events SET read_at=NULL WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))
-            if notices:
-                event_rows(notices, t0)
+            # what the helper's lists name, and every read that is still open (open_reads), one that an older hub's
+            # press left too: read by a turn that stopped, so unread again, in their own order
+            back = {i: r["read_at"] for i in handover_ids(agent, data.get("manager_handover"))
+                    for r in read_rows("SELECT read_at FROM events WHERE id=?", (i,))}
+            back.update(reads_waiting(agent, open_reads(agent).values()))
+            handled = handled_elsewhere(agent, data.get("manager_handover"), back)
+            hand_back(agent, back, t0)
+            if handled:
+                event_rows([(agent, "say", filed_under(agent, "say", None), handled_notice(agent, handled), None)], t0)
+            open_reads_rows(agent, {})
+            kv_set_rows("switching:" + agent, None)             # its held messages go on
+            kv_set_rows("switched:" + agent, str(t0))           # and its silence counts from now (switch_ended)
         released = True                             # the helper forgets the hand-over (handover_done)
         log(agent, "the manager session of its new runtime runs; its messages are delivered again")
+    return_reads(agent)
     # **A machine's first report that is behind the hub is asked to follow.** apply_team asks the machines that have
     # reported, so a helper that loaded team.json before a change of it, and reports for the first time after it, was
     # asked by nobody: it kept the settings that it loaded, the hub waited for the new ones (settings_pending), and no

@@ -458,13 +458,15 @@ class RunOutOfTime(AptHost):
         Path(self.tmp, "etc/ops-root").mkdir(parents=True)
         Path(self.tmp, "etc/ops-root/mode").write_text("fix\n")
         Path(self.tmp, "etc/debconf.conf").write_text("Name: config\n")
-        for op, args, program in (("exec", ["ls"], "systemd-run"), ("apt-clean", [], "apt-get")):
-            timeout = subprocess.TimeoutExpired(program, 900, output=b"partial\n")
+        # exec's box ends within BOX_SECONDS (540), before the countdown that its form armed, and its caller 30 s later
+        for op, args, program, seconds in (("exec", ["ls"], "systemd-run", 570),
+                                           ("apt-clean", [], "apt-get", 900)):
+            timeout = subprocess.TimeoutExpired(program, seconds, output=b"partial\n")
             with self.subTest(op=op), patch.object(subprocess, "run", side_effect=timeout), \
                     patch.object(ROOT, "checked", wraps=ROOT.checked) as checked:
                 with self.assertRaises(ROOT.Failed) as failed:
                     ROOT.call({"v": 1, "op": op, "args": args})
-                sentence = f"{program} took longer than 900 seconds"
+                sentence = f"{program} took longer than {seconds} seconds"
                 self.assertEqual(checked.call_args.args[0], (124, sentence))
                 self.assertEqual(str(failed.exception), sentence)
 

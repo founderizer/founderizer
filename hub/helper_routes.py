@@ -3133,6 +3133,11 @@ class HelperRoutes:
                 with area("quiet"):
                     kv_set(f"turn_normal:{agent}", end)
                     kv_set(f"turn_normal_cut:{agent}", min(float(kv_get(f"turn_cut:{agent}") or 0), end))
+            # the reads that a normal turn end finished (B-367): first what an older hub's switch left, then these
+            finished = f.get("reads")
+            with transaction():
+                return_reads(agent)
+                close_reads(agent, {i for i in finished if isinstance(i, str)} if isinstance(finished, list) else set())
             if end is not None:         # owner feature chat_stop: a press that cut the turn that ended now
                 with area("state"):
                     chat_stop_turn_end(agent, end, t0)

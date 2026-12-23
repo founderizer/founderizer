@@ -1932,6 +1932,7 @@ def team_line_settings(team, name):
     LOCK or a moment of the records (state_moment), as for the rest of its read. `spelling` is there only where the
     owner typed one."""
     a = team["agents"].get(name) or {}
+    busy = switch_busy(name)        # read once: it is the same for every runtime of the two reads at the end
     settings = dict(active=a.get("active", True) is not False, model=a.get("model"), effort=a.get("effort"),
                     can=list(a.get("can") or []), settings_pending=settings_pending(name),
                     web_hosts=list(a.get(WEB_HOSTS) or []),
@@ -1948,8 +1949,8 @@ def team_line_settings(team, name):
                     vault_create=a.get("vault_create") is True,             # create_login, off by default
                     vault_create_grant=vault_create_grant(name, team) if a else None,
                     reviewer=a.get("reviewer") is True,     # gate step 7: work only from the manager
-                    runtime_switch=runtime_switch(name, team),     # owner feature runtime_switch
-                    switch_targets=runtime_switch_targets(name, team))  # runtime_switch_multi
+                    runtime_switch=runtime_switch(name, team, busy=busy),     # owner feature runtime_switch
+                    switch_targets=runtime_switch_targets(name, team, busy=busy))  # runtime_switch_multi
     spelled = agent_spelling(name, team["agents"])     # owner feature agent_spelling, as on /ui/state: only where
     if spelled:                                         # there is one
         settings["spelling"] = spelled

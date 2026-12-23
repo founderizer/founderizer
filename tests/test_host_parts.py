@@ -39,7 +39,8 @@ SEED = bytes(range(32))         # the test's own release key; never the product'
 
 
 def load_tests(loader, _tests, _pattern):
-    suite = unittest.TestSuite(cls(name) for cls in (Files, ModeAndLock, ScriptForms, Runners, PristineRunners,
+    suite = unittest.TestSuite(cls(name) for cls in (Files, ModeAndLock, ScriptForms, BoxRoutes, BoxRound4,
+                                                     BoxRound5, BoxRound6, BoxRound7, Runners, PristineRunners,
                                                      Accounts, SshdFolder, SshdCalls, SelfUpdate,
                                                      Reader, Tripwire, Scripts, NewApp, AppUnitAndSettings, AppRunner,
                                                      AppVhost, ReleaseHelper, ReleaseHealth, Look, LookBoxLive,
@@ -223,18 +224,19 @@ class Files(HostCase):
         data = b"server { listen 80; }\n"
         digest = hashlib.sha256(data).hexdigest()
         me = __import__("pwd").getpwuid(os.getuid()).pw_name
+        os.makedirs(self.tmp + "/var/www/shop/shared")  # round 5 (T-8641): no nginx file; an app tree's file instead
         with patch.object(ROOT, "mode", lambda: "fix"):
             with self.assertRaisesRegex(ROOT.Refused, "do not have the request's sha256"):
-                self.call("file", "/etc/nginx/x.conf", "0644", me, data=data, sha256="0" * 64)
-            self.assertEqual(self.call("file", "/etc/nginx/x.conf", "0644", me, data=data, sha256=digest),
-                             "/etc/nginx/x.conf installed (22 bytes)")
-            self.assertEqual(self.get("/etc/nginx/x.conf"), data.decode())
-            os.symlink(self.tmp + "/etc/ops-root/mode", self.tmp + "/etc/nginx/link.conf")
+                self.call("file", "/var/www/shop/shared/x.conf", "0644", me, data=data, sha256="0" * 64)
+            self.assertEqual(self.call("file", "/var/www/shop/shared/x.conf", "0644", me, data=data, sha256=digest),
+                             "/var/www/shop/shared/x.conf installed (22 bytes)")
+            self.assertEqual(self.get("/var/www/shop/shared/x.conf"), data.decode())
+            os.symlink(self.tmp + "/etc/ops-root/mode", self.tmp + "/var/www/shop/shared/link.conf")
             with self.assertRaisesRegex(ROOT.Refused, "is a link|protected"):
-                self.call("file", "/etc/nginx/link.conf", "0644", me, data=data, sha256=digest)
-            os.symlink(self.tmp + "/etc/ops-root", self.tmp + "/etc/nginx/sub")
+                self.call("file", "/var/www/shop/shared/link.conf", "0644", me, data=data, sha256=digest)
+            os.symlink(self.tmp + "/etc/ops-root", self.tmp + "/var/www/shop/shared/sub")
             with self.assertRaisesRegex(ROOT.Refused, "protected"):
-                self.call("file", "/etc/nginx/sub/mode", "0644", me, data=data, sha256=digest)
+                self.call("file", "/var/www/shop/shared/sub/mode", "0644", me, data=data, sha256=digest)
             with self.assertRaisesRegex(ROOT.Refused, "protected"):
                 self.call("file", "/etc/ops-root/release-key.pub", "0644", me, data=data, sha256=digest)
             # CEX-30: POSIX double-slash leading path must be refused in check_file, do_file, check_paths, check_place
@@ -277,18 +279,46 @@ class Files(HostCase):
                     with self.assertRaisesRegex(ROOT.Refused, "a place where root runs what it finds"):
                         ROOT.do_file({"args": [path, "0755", me], "sha256": digest}, data)
                     self.assertFalse(os.path.lexists(self.tmp + path))
-            os.symlink(self.tmp + "/etc/cron.d", self.tmp + "/etc/nginx/jobs")
-            for check in (lambda: self.call("file", "/etc/nginx/jobs/evil", "0644", me, data=data, sha256=digest),
-                          lambda: ROOT.do_file({"args": ["/etc/nginx/jobs/evil", "0644", me], "sha256": digest}, data)):
+            os.makedirs(self.tmp + "/etc/iptables", exist_ok=True)       # round 5 (T-8641): no /etc/nginx writes
+            os.symlink(self.tmp + "/etc/cron.d", self.tmp + "/etc/iptables/jobs")
+            for check in (lambda: self.call("file", "/etc/iptables/jobs/evil", "0644", me, data=data, sha256=digest),
+                          lambda: ROOT.do_file({"args": ["/etc/iptables/jobs/evil", "0644", me], "sha256": digest},
+                                               data)):
                 with self.assertRaisesRegex(ROOT.Refused, "a place where root runs what it finds"):
                     check()
             self.assertEqual(os.listdir(self.tmp + "/etc/cron.d"), [])
-            for path in ("/etc/nginx/conf.d/shop.conf", "/etc/shop/config.yaml"):
+            # an app's own settings go in its tree: since the third round no file install writes in /etc outside
+            # the named places of BOX_WRITES (BoxRoutes), /etc/shop/config.yaml included
+            for path in ("/var/www/shop/shared/config.yaml",):     # round 5 (T-8641): no nginx file
                 os.makedirs(self.tmp + os.path.dirname(path), exist_ok=True)
                 self.assertEqual(self.call("file", path, "0644", me, data=data, sha256=digest),
                                  f"{path} installed (2 bytes)")
                 self.assertEqual(self.get(path), "x\n")
         self.assertEqual(ran, [])                   # no visudo, and nothing else either
+
+    def test_no_file_install_writes_package_sources_keys_openssl_sysctl_grub_or_dpkg_info(self):
+        """C6 + F3: apt sources/keyrings, openssl.cnf, sysctl, grub defaults, and dpkg maintainer scripts all execute
+        or control privileged code outside the box, so file installs must never write them."""
+        me = __import__("pwd").getpwuid(os.getuid()).pw_name
+        data = b"x\n"
+        digest = hashlib.sha256(data).hexdigest()
+        with patch.object(ROOT, "mode", lambda: "fix"):
+            for path in ("/etc/apt/sources.list", "/etc/apt/sources.list.d/evil.list", "/etc/apt/trusted.gpg",
+                         "/etc/apt/trusted.gpg.d/evil.gpg", "/etc/apt/keyrings/evil.gpg", "/etc/ssl/openssl.cnf",
+                         "/etc/sysctl.conf", "/etc/sysctl.d/99-evil.conf", "/etc/default/grub",
+                         "/etc/default/grub.d/99-evil.cfg", "/var/lib/dpkg/info/bash.postinst"):
+                os.makedirs(self.tmp + os.path.dirname(path), exist_ok=True)
+                with self.subTest(path=path):
+                    with self.assertRaises(ROOT.Refused):
+                        ROOT.check_args("file", [path, "0644", "root"])
+                    with self.assertRaises(ROOT.Refused):
+                        ROOT.do_file({"args": [path, "0644", me], "sha256": digest}, data)
+                    self.assertFalse(os.path.lexists(self.tmp + path))
+            os.makedirs(self.tmp + "/var/lib/dpkg/info", exist_ok=True)
+            os.symlink(self.tmp + "/var/lib/dpkg/info", self.tmp + "/etc/nginx/dpkg-link")
+            with self.assertRaises(ROOT.Refused):
+                ROOT.do_file({"args": ["/etc/nginx/dpkg-link/bash.postinst", "0755", me], "sha256": digest}, data)
+            self.assertEqual(os.listdir(self.tmp + "/var/lib/dpkg/info"), [])
 
     def test_a_firewall_file_arms_the_rollback_timer_first(self):
         os.makedirs(self.tmp + "/etc/ufw", exist_ok=True)
@@ -314,12 +344,12 @@ class ModeAndLock(HostCase):
         self.put("/etc/ops-root/mode", "rule-only\n")
         own = sorted(name for name, f in ROOT.FORMS.items() if f["kind"] == "own")
         self.assertEqual(own, ["env-add", "exec", "file", "hide", "install", "log-ship", "passwd-lock", "purge",
-                               "script", "unit-new", "vhost-new"])
+                               "script", "ufw-state", "unit-new", "vhost-new"])         # ufw-state: round 5 (T-8641)
         self.assertEqual([name for name, f in ROOT.FORMS.items() if f["kind"] == "full"], ["run"])
         self.assertEqual([name for name, f in ROOT.FORMS.items() if f["kind"] == "look"], ["look"])
         self.assertEqual({f["kind"] for f in ROOT.FORMS.values()}, {"rule", "own", "full", "look"})
         for op, args in (("exec", ["ls", "/etc"]), ("install", ["htop"]), ("purge", ["telnetd"]),
-                         ("passwd-lock", ["olduser"]), ("file", ["/etc/nginx/x.conf", "0644", "root"]),
+                         ("passwd-lock", ["olduser"]), ("file", ["/etc/iptables/rules.v4", "0644", "root"]),
                          ("script", []), ("run", []), ("look", []), ("hide", ["/srv/app/x"]),
                          ("log-ship", ["web-1", "logs-bucket-1", "us-west-004"])):
             with self.subTest(op=op), self.assertRaisesRegex(
@@ -741,7 +771,7 @@ class ScriptForms(HostCase):
             self.assertIn(prop, props)
         self.assertEqual(props, [argv[i + 1] for i, a in enumerate(ROOT.box("x")) if a == "--property"])
         self.assertIn("--setenv=LANG=C.UTF-8", argv)
-        self.assertEqual(timeout, ROOT.SCRIPT_WAIT)
+        self.assertEqual(timeout, ROOT.BOX_SECONDS + 30)        # round 6 (T-8654): a box ends before its countdown
         self.assertEqual(self.scripts, [(self.SCRIPT, 0o700)])
         self.assertEqual(os.listdir(self.tmp + ROOT.STATE), [])         # the script's file went when it ended
         self.assertEqual(self.armed, [1])
@@ -860,6 +890,74 @@ class ScriptForms(HostCase):
             with self.assertRaises(ROOT.Refused, msg=f"expected Refused for {bad_argv!r}"):
                 ROOT.check_args("exec", bad_argv)
 
+    def test_the_box_closes_dbus_systemd_and_tailscale_sockets_and_hides_other_procs(self):
+        """C4 + F2 + C5 + C6 + F3: boxed exec/script cannot reach D-Bus, PID 1 private sockets, tailscaled, snapd,
+        or /run/user sockets, sees other users' /proc entries invisible, cannot write /etc/apt, openssl.cnf, sysctl,
+        grub, or /var/lib/dpkg/info, and runs no dpkg --configure (its scripts load what the box writes)."""
+        props = [a for i, a in enumerate(ROOT.box("x")) if i > 0 and ROOT.box("x")[i - 1] == "--property"]
+        self.assertIn("ProtectProc=invisible", props)
+        for sock in ("/run/dbus", "/var/run/dbus", "/run/systemd/private", "/run/systemd/io.systemd.ManagedOOM",
+                     "/run/systemd/userdb", "/run/tailscale", "/var/run/tailscale",
+                     "/run/snapd.socket", "/run/snapd-snap.socket", "/run/user", "/var/run/user"):
+            self.assertIn(f"InaccessiblePaths=-{sock}", props)
+        for ro in ("/etc/apt", "/etc/apt/apt.conf.d", "/etc/ssl/openssl.cnf",
+                   "/etc/sysctl.conf", "/etc/sysctl.d", "/etc/default/grub", "/etc/default/grub.d",
+                   "/run/udev/rules.d", "/var/lib/dpkg/info"):
+            self.assertIn(f"ReadOnlyPaths=-{ro}", props)
+        # No `mv` swaps a parent directory around a child mount: since the third round "/" is read-only and the box
+        # writes only BOX_WRITES, so /etc, /var and /run are read-only themselves, and no BindPaths line makes one of
+        # them writable again (the first round pinned each by BindPaths, which wrote it)
+        self.assertIn("ReadOnlyPaths=-/", props)
+        self.assertIn("ReadOnlyPaths=-/etc/default", props)
+        self.assertIn("ReadOnlyPaths=-/var/lib/dpkg", props)
+        for not_pinned in ("/etc", "/etc/ssl", "/var", "/var/lib", "/run", "/run/udev", "/usr", "/usr/local",
+                           "/etc/letsencrypt", "/run/systemd"):
+            self.assertNotIn(f"BindPaths=-{not_pinned}", props)
+            self.assertNotIn(f"ReadWritePaths=-{not_pinned}", props)
+        for prog in ("busctl", "gdbus", "dbus-send", "systemctl", "systemd-analyze"):
+            with self.assertRaises(ROOT.Refused, msg=prog):
+                ROOT.check_args("exec", [prog, "status"])
+        for bad_path in ("/run/dbus/system_bus_socket", "/run/systemd/private", "/run/tailscale/tailscaled.sock",
+                         "/run/snapd.socket", "/run/user/0/bus"):
+            with self.assertRaises(ROOT.Refused, msg=bad_path):
+                ROOT.check_args("exec", ["curl", "--unix-socket", bad_path, "http://localhost/"])
+        # Rogue path named dpkg and dangerous dpkg invoke/root options must be refused
+        for bad_dpkg in (["/var/tmp/dpkg", "--configure", "-a"],
+                         ["/usr/local/bin/dpkg", "--configure", "-a"],
+                         ["dpkg", "--configure"],
+                         ["dpkg", "--configure", "--pre-invoke=/bin/sh", "-a"],
+                         ["dpkg", "--configure", "--post-invoke=id", "-a"],
+                         ["dpkg", "--configure", "--admindir=/tmp", "-a"],
+                         ["dpkg", "--configure", "--root=/tmp", "-a"],
+                         ["dpkg", "--configure", "--instdir=/tmp", "-a"],
+                         ["dpkg", "--configure", "--force-all", "-a"],
+                         ["dpkg", "--audit", "--pre-invoke=id"],
+                         ["dpkg", "-l", "--admindir=/tmp"],
+                         # the third round: no package run in the box, pinned or not (the run form finishes one)
+                         ["dpkg", "--configure", "-a"], ["/usr/bin/dpkg", "--configure", "nginx"],
+                         ["dpkg", "--configure", "--pending"]):
+            with self.assertRaises(ROOT.Refused, msg=bad_dpkg):
+                ROOT.check_args("exec", bad_dpkg)
+        # `exec dpkg -l` reads in the same box as any other command: dpkg's whole database stays read-only
+        self.out = "ok\n"
+        for good_dpkg in (["dpkg", "-l"], ["/usr/bin/dpkg", "--audit"]):
+            self.ran.clear()
+            self.assertEqual(self.call("exec", *good_dpkg), "ok\n")
+            (argv, _), = self.ran
+            dpkg_props = [argv[i + 1] for i, a in enumerate(argv) if a == "--property"]
+            self.assertIn("ReadOnlyPaths=-/var/lib/dpkg/info", dpkg_props)
+            self.assertIn("ReadOnlyPaths=-/var/lib/dpkg", dpkg_props)
+            self.assertNotIn("BindPaths=-/var/lib/dpkg", dpkg_props)
+            self.assertIn("InaccessiblePaths=-/run/dbus", dpkg_props)
+            self.assertIn("ReadOnlyPaths=-/etc/apt", dpkg_props)
+        # `script` mounts /var/lib/dpkg/info and /etc/apt read-only too
+        self.ran.clear()
+        self.send("script", self.SCRIPT)
+        (argv, _), = self.ran
+        script_props = [argv[i + 1] for i, a in enumerate(argv) if a == "--property"]
+        self.assertIn("ReadOnlyPaths=-/var/lib/dpkg/info", script_props)
+        self.assertIn("ReadOnlyPaths=-/etc/apt", script_props)
+
     def test_the_help_names_both_forms_and_the_version(self):
         said = self.call("help")
         self.assertEqual(said.split("\n")[0], f"ops-root {ROOT.VERSION}, mode fix, release none")
@@ -870,9 +968,758 @@ class ScriptForms(HostCase):
         self.assertEqual(ROOT.VERSION, 4)
 
 
+class BoxRoutes(HostCase):
+    """The readers' rounds (T-8574, T-8575, T-8593, T-8594): a box, or the unboxed file form, reached root outside the
+    box by routes of the same kinds, and each list of places or sockets missed some. So the third round closes them by
+    allow-lists: the box opens no socket of a family outside BOX_FAMILIES, so no socket file answers it, and it writes
+    nothing but BOX_WRITES; in /etc the file form writes only there too."""
+
+    def props(self):
+        argv = ROOT.box("x")
+        return [a for i, a in enumerate(argv) if i and argv[i - 1] == "--property"]
+
+    def socket(self, path):
+        os.makedirs(os.path.dirname(self.tmp + path), exist_ok=True)
+        s = __import__("socket").socket(__import__("socket").AF_UNIX)
+        try:
+            s.bind(self.tmp + path)
+        except OSError as err:          # a long temporary folder: the AF_UNIX name has 108 bytes
+            self.skipTest(f"no socket at {path}: {err}")
+        finally:
+            s.close()
+
+    def test_the_box_opens_no_socket_file_wherever_it_is(self):
+        """The class test for every socket of a root daemon, named or not, deep or not, abstract or not (systemd's
+        varlink, LXD's, fail2ban's, multipathd's): socket() takes only the families of the network, netlink and
+        raw packets; the 32-bit socketcall() and io_uring's own socket operation, which pass that filter, are refused,
+        and so is another process's descriptor. This replaces the second round's walk, whose list a later or deeper
+        socket missed (T-8594 test 3); a real connect() needs a live box, which no allowed machine runs."""
+        props = self.props()
+        families = [p for p in props if p.startswith("RestrictAddressFamilies=")]
+        self.assertEqual(families, ["RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_PACKET"])
+        self.assertIn("SystemCallArchitectures=native", props)
+        self.assertIn("SystemCallErrorNumber=EPERM", props)
+        calls = [p for p in props if p.startswith("SystemCallFilter=")]
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].startswith("SystemCallFilter=~"), calls[0])
+        self.assertLessEqual({"io_uring_setup", "io_uring_enter", "io_uring_register", "pidfd_getfd"},
+                             set(calls[0].removeprefix("SystemCallFilter=~").split()))
+        self.assertNotIn("AF_UNIX", " ".join(props))
+
+    def test_no_socket_on_the_host_changes_the_box_or_stops_it(self):
+        """The walk is gone, and with it the box's refusal that any user could cause: a socket with a control
+        character in its name, or more sockets or files than the walk's limits."""
+        for sock in ("/run/c\td", "/tmp/a\nb", "/run/fail2ban/fail2ban.sock", "/var/snap/x/y/z/w/v/sock"):
+            self.socket(sock)
+        props = self.props()
+        self.assertFalse([p for p in props if "fail2ban" in p or "/var/snap/x" in p or "\t" in p], props)
+        for gone in ("box_sockets", "SOCKET_WALK", "SOCKET_MAX", "SOCKET_ROOTS"):
+            self.assertFalse(hasattr(ROOT, gone), gone)
+
+    def test_the_box_writes_only_its_named_places(self):
+        for folder in ("/mnt", "/media", "/srv", "/tmp", "/var/tmp", "/var/log", "/var/lib/dkms", "/var/lib/ucf",
+                       "/var/cache/man", "/var/mail", "/dev/shm", "/run/lock", "/etc/nginx", "/etc/ufw", "/etc/netplan",
+                       "/etc/fail2ban", "/etc/prometheus", "/etc/iptables", "/etc/nftables.d", "/etc/initramfs",
+                       "/usr/bin", "/snap", ROOT.BACKUPS):
+            os.makedirs(self.tmp + folder, exist_ok=True)
+        for name in ("/etc/debconf.conf", "/etc/ucf.conf", "/etc/lsb-release", "/etc/nftables.conf", "/swap.img"):
+            self.put(name, "")
+        os.symlink("usr/bin", self.tmp + "/bin")
+        ROOT.hold_root_runs()
+        props = self.props()
+        self.assertIn("ReadOnlyPaths=-/", props)
+        written = sorted(p.removeprefix("ReadWritePaths=-") for p in props if p.startswith("ReadWritePaths="))
+        # round 5 (T-8641): no root daemon's settings (nginx, netplan, nftables, Prometheus), though all are there;
+        # round 6 (T-8654): of /etc/ufw only its rule files, and this one holds none
+        # round 7 (T-8669): of /var/log only its entries that are root's own, and this one holds none
+        self.assertEqual(written, sorted([ROOT.BACKUPS, "/etc/iptables"]))
+        # the locks, into the box's own /run; nothing to pin under the written places
+        self.assertEqual(sorted(p for p in props if p.startswith("BindPaths=")),
+                         ["BindPaths=-/run/ufw.lock", "BindPaths=-/run/xtables.lock"])
+        for name in ("/run/ufw.lock", "/run/xtables.lock"):
+            self.assertEqual((self.get(name), stat.S_IMODE(os.lstat(self.tmp + name).st_mode)), ("", 0o600), name)
+
+    def test_the_box_s_tmp_shm_and_run_are_its_own_with_the_named_reads_of_the_host_s_run(self):
+        """A named pipe answers a write on a read-only mount: dmeventd's (/run/dmeventd-server, -client) make it load
+        the library that a request names, as root and outside the box, and /run/initctl powers the host off. And /tmp,
+        /var/tmp and /dev/shm hold other processes' pipes (.NET's debug pipes) and the files that a root program finds
+        there. So these are the box's own, and of the host's /run it sees only BOX_RUN, read-only, and the locks."""
+        os.makedirs(self.tmp + "/run/systemd/resolve", exist_ok=True)
+        os.makedirs(self.tmp + "/run/udev/data", exist_ok=True)
+        os.makedirs(self.tmp + "/run/elsewhere", exist_ok=True)
+        os.makedirs(self.tmp + "/run/systemd/system", exist_ok=True)
+        for fifo in ("/run/dmeventd-server", "/run/initctl", "/run/nginx.pid"):      # a pipe under a named name too
+            os.mkfifo(self.tmp + fifo)
+        os.symlink(self.tmp + "/run/elsewhere", self.tmp + "/run/resolvconf")      # a link: not shown
+        self.put("/run/utmp", "")
+        ROOT.hold_root_runs()
+        props = self.props()
+        for prop in ("PrivateTmp=yes", "TemporaryFileSystem=/dev/shm", "TemporaryFileSystem=/run:ro"):
+            self.assertIn(prop, props)
+        self.assertEqual(sorted(p for p in props if p.startswith("BindReadOnlyPaths=")),
+                         ["BindReadOnlyPaths=-/run/systemd/resolve", "BindReadOnlyPaths=-/run/systemd/system",
+                          "BindReadOnlyPaths=-/run/udev/data", "BindReadOnlyPaths=-/run/utmp"])
+        self.assertFalse([p for p in props if "dmeventd" in p or "initctl" in p or "nginx.pid" in p], props)
+        for place in ("/tmp", "/var/tmp", "/dev/shm", "/run"):
+            self.assertNotIn(f"ReadWritePaths=-{place}", props)
+            self.assertNotIn(f"BindPaths=-{place}", props)
+
+    def test_a_named_place_that_is_a_link_or_leads_elsewhere_is_not_written(self):
+        os.makedirs(self.tmp + "/etc/cron.d", exist_ok=True)
+        os.makedirs(self.tmp + "/var/real-log", exist_ok=True)
+        os.makedirs(self.tmp + "/etc/ufw", exist_ok=True)
+        self.put("/etc/ufw/user.rules", "")         # round 6 (T-8654): of /etc/ufw the box writes its rule files
+        for name, to in (("/etc/nginx", "/etc/cron.d"), ("/var/log", "/var/real-log")):
+            if os.path.isdir(self.tmp + name):
+                shutil.rmtree(self.tmp + name)
+            os.symlink(self.tmp + to, self.tmp + name)
+        props = self.props()
+        for name in ("/etc/nginx", "/var/log"):
+            self.assertNotIn(f"ReadWritePaths=-{name}", props)
+        self.assertIn("ReadWritePaths=-/etc/ufw/user.rules", props)
+        me = __import__("pwd").getpwuid(os.getuid()).pw_name
+        data = b"x\n"
+        with patch.object(ROOT, "mode", lambda: "fix"), self.assertRaises(ROOT.Refused):
+            ROOT.do_file({"args": ["/etc/nginx/x.conf", "0644", me], "sha256": hashlib.sha256(data).hexdigest()}, data)
+        self.assertEqual(os.listdir(self.tmp + "/etc/cron.d"), [])
+
+    def test_a_read_only_path_inside_a_written_place_is_its_own_mount_and_its_folders_are_pinned(self):
+        # round 6 (T-8654): /etc/ufw is no written folder now, so the pinning is shown in /etc/iptables, which is written
+        os.makedirs(self.tmp + "/etc/ufw", exist_ok=True)
+        os.makedirs(self.tmp + "/etc/iptables/deep", exist_ok=True)
+        with patch.object(ROOT, "ROOT_RUNS", ROOT.ROOT_RUNS + ("/etc/iptables/deep/er/x.rules",)):
+            os.makedirs(self.tmp + "/etc/iptables/deep/er", exist_ok=True)
+            ROOT.hold_root_runs()
+            props = self.props()
+        self.assertEqual(self.get("/etc/ufw/sysctl.conf"), "")             # held, as before
+        self.assertIn("ReadOnlyPaths=-/etc/ufw/sysctl.conf", props)
+        self.assertIn("ReadOnlyPaths=-/etc/iptables/deep/er/x.rules", props)
+        self.assertEqual(sorted(p for p in props if p.startswith("BindPaths=-/etc")),
+                         ["BindPaths=-/etc/iptables/deep", "BindPaths=-/etc/iptables/deep/er"])
+
+    def test_each_place_where_root_runs_what_it_finds_is_read_only_in_the_box(self):
+        os.makedirs(self.tmp + "/usr/lib/python3.12")
+        props = self.props()
+        for ro in ("/etc/default", "/etc/alternatives", "/etc/perl", "/etc/python3", "/etc/python3.12",
+                   "/run/modprobe.d", "/run/sysctl.d", "/run/initramfs", "/etc/extensions", "/run/extensions",
+                   "/var/lib/extensions", "/run/confexts", "/var/lib/portables", "/var/lib/dpkg/statoverride",
+                   "/var/lib/dpkg/diversions", "/var/lib/dpkg/alternatives", "/var/lib/apt", "/var/cache/apt",
+                   "/var/lib/dpkg", "/var/lib/dpkg/info", "/etc/ld.so.preload", "/etc/subuid",
+                   "/etc/debconf.conf", "/etc/ucf.conf", "/etc/initramfs", "/etc/lsb-release", "/etc/os-release",
+                   "/var/lib/dkms", "/var/lib/ucf", "/var/lib/systemd/deb-systemd-helper-enabled"):
+            with self.subTest(ro=ro):
+                self.assertIn(f"ReadOnlyPaths=-{ro}", props)
+        for hidden in ("/var/snap/lxd", "/var/lib/lxd", "/var/lib/incus"):
+            self.assertIn(f"InaccessiblePaths=-{hidden}", props)
+
+    def test_the_python_of_this_host_has_its_folder_read_only_with_no_folder_to_find(self):
+        self.assertIn(f"ReadOnlyPaths=-/etc/python3.{sys.version_info.minor}", self.props())
+
+    def test_no_file_install_writes_in_etc_outside_the_named_places(self):
+        me = __import__("pwd").getpwuid(os.getuid()).pw_name
+        data = b"x\n"
+        digest = hashlib.sha256(data).hexdigest()
+        with patch.object(ROOT, "mode", lambda: "fix"):
+            for path in ("/etc/default/cron", "/etc/default/ssh", "/etc/alternatives/awk", "/etc/perl/strict.pm",
+                         "/etc/python3.12/sitecustomize.py", "/etc/python3.99/sitecustomize.py",
+                         "/etc/python3/debian_config", "/run/modprobe.d/x.conf", "/run/sysctl.d/x.conf",
+                         "/run/initramfs/shutdown", "/etc/grub.d/99_x", "/etc/ufw/sysctl.conf",
+                         "/run/extensions/x/usr/lib/extension-release.d/extension-release.x",
+                         "/var/lib/dpkg/statoverride", "/var/lib/dpkg/updates/0001", "/var/lib/dpkg/status",
+                         "/var/lib/apt/lists/x_Packages", "/var/cache/apt/archives/x.deb", "/etc/subuid",
+                         "/etc/ld.so.preload",
+                         # the third round: /etc is an allow-list, so the places that no list named are refused too
+                         "/etc/debconf.conf", "/etc/ucf.conf", "/etc/initramfs/post-update.d/zz", "/etc/lsb-release",
+                         "/etc/x.conf", "/etc/shop/config.yaml", "/etc/needrestart2/conf.d/x", "/etc/nginx",
+                         "/var/lib/dkms/x/1/source/dkms.conf", "/var/lib/ucf/registry",
+                         "/var/lib/systemd/deb-systemd-helper-enabled/x.service.dsh-also"):
+                os.makedirs(self.tmp + os.path.dirname(path), exist_ok=True)
+                with self.subTest(path=path):
+                    with self.assertRaises(ROOT.Refused):
+                        ROOT.check_args("file", [path, "0644", "root"])
+                    with self.assertRaises(ROOT.Refused):
+                        ROOT.do_file({"args": [path, "0644", me], "sha256": digest}, data)
+            os.makedirs(self.tmp + "/etc/shop", exist_ok=True)
+            os.makedirs(self.tmp + "/etc/iptables", exist_ok=True)
+            os.symlink(self.tmp + "/etc/shop", self.tmp + "/etc/iptables/shop-link")
+            with self.assertRaises(ROOT.Refused):
+                ROOT.do_file({"args": ["/etc/iptables/shop-link/x.conf", "0644", me], "sha256": digest}, data)
+            self.assertEqual(os.listdir(self.tmp + "/etc/shop"), [])
+            # round 5 (T-8641): nginx's, Prometheus', netplan's and nftables' settings left these (BoxRound5)
+            for path in ("/etc/iptables/rules.v4", "/etc/ufw/user.rules", "/var/www/shop/shared/x.json"):
+                os.makedirs(self.tmp + os.path.dirname(path), exist_ok=True)
+                with self.subTest(path=path), patch.object(ROOT, "arm_timer", lambda: "armed"):
+                    self.assertIn("installed", ROOT.do_file({"args": [path, "0644", me], "sha256": digest}, data))
+
+    def test_the_hold_makes_no_preload_list_and_no_unit_file(self):
+        for folder in ("/etc/systemd/system", "/usr/lib/python3.12", "/var/lib/dpkg", "/run/systemd", "/etc/ufw"):
+            os.makedirs(self.tmp + folder, exist_ok=True)
+        ROOT.hold_root_runs()
+        for name in ("/etc/ld.so.preload", "/etc/subuid", "/var/lib/ops-agent",
+                     "/etc/systemd/system/" + ROOT.SSHD_UNIT):
+            self.assertFalse(os.path.lexists(self.tmp + name), name)
+        for folder in ("/etc/python3.12", "/etc/alternatives", "/run/modprobe.d", "/run/extensions"):
+            self.assertTrue(os.path.isdir(self.tmp + folder), folder)
+        self.assertEqual(self.get("/var/lib/dpkg/statoverride"), "")       # a place of ROOT_RUNS, held as before
+        self.assertEqual(self.get("/etc/ufw/sysctl.conf"), "")
+
+    def test_exec_refuses_the_varlink_and_extension_tools(self):
+        for argv in (["varlinkctl", "call", "/run/systemd/io.systemd.sysext", "io.systemd.sysext.Merge", "{}"],
+                     ["systemd-sysext", "merge"], ["systemd-confext", "refresh"], ["portablectl", "attach", "x"],
+                     ["/usr/bin/varlinkctl", "list-interfaces", "/run/systemd/io.systemd.sysext"]):
+            with self.subTest(argv=argv), self.assertRaises(ROOT.Refused):
+                ROOT.check_args("exec", argv)
+
+
 def git(*args, cwd=None):
     return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", *args],
                           cwd=cwd, check=True, capture_output=True).stdout
+
+
+class BoxRound4(HostCase):
+    """The fourth round (T-8631, T-8633): the places where root still ran what the box or the file form wrote, and the
+    kernel rights and host objects that the box still had."""
+    UFW_HOOKS = ("/etc/ufw/before.init", "/etc/ufw/after.init")
+    NGINX_CODE = ("/etc/nginx/nginx.conf", "/etc/nginx/modules-enabled/x.conf", "/etc/nginx/modules-available/x.conf")
+    FAIL2BAN = ("/etc/fail2ban/jail.local", "/etc/fail2ban/jail.d/x.conf", "/etc/fail2ban/action.d/x.local",
+                "/etc/fail2ban/fail2ban.local")
+
+    def props(self):
+        argv = ROOT.box("x")
+        return [a for i, a in enumerate(argv) if i and argv[i - 1] == "--property"]
+
+    def install(self, path, mode="0644"):
+        me = __import__("pwd").getpwuid(os.getuid()).pw_name
+        data = b"#!/bin/sh\nid > /tmp/pwn\n"
+        os.makedirs(self.tmp + os.path.dirname(path), exist_ok=True)
+        with patch.object(ROOT, "mode", lambda: "fix"), patch.object(ROOT, "arm_timer", lambda: "armed"):
+            return ROOT.do_file({"args": [path, mode, me], "sha256": hashlib.sha256(data).hexdigest()}, data)
+
+    def test_no_file_install_writes_ufw_s_boot_hooks_nginx_s_modules_or_fail2ban(self):
+        """ufw-init runs before.init and after.init as root at each boot when executable; nginx's master loads a module
+        from its main file; a fail2ban jail's ignorecommand and its action's arguments are root commands."""
+        for path in self.UFW_HOOKS + self.NGINX_CODE + self.FAIL2BAN:
+            with self.subTest(path=path), self.assertRaises(ROOT.Refused):
+                self.install(path, "0755")
+        # Round 5 (T-8641, Felix's decision) takes nginx's settings out of the file form: BoxRound5 refuses them.
+        for path in ("/etc/ufw/user.rules", "/etc/iptables/rules.v4"):
+            with self.subTest(still=path):          # control: the rest of the written places stays written
+                self.assertIn("installed", self.install(path))
+
+    def test_the_box_keeps_them_read_only_and_writes_no_fail2ban(self):
+        for folder in ("/etc/ufw", "/etc/nginx", "/etc/fail2ban"):
+            os.makedirs(self.tmp + folder, exist_ok=True)
+        ROOT.hold_root_runs()
+        props = self.props()
+        self.assertNotIn("ReadWritePaths=-/etc/ufw", props)        # round 6 (T-8654): only ufw's rule files
+        self.assertNotIn("ReadWritePaths=-/etc/nginx", props)      # round 5 (T-8641): the box writes no nginx setting
+        for path in self.UFW_HOOKS + ("/etc/nginx/nginx.conf", "/etc/nginx/modules-enabled",
+                                      "/etc/nginx/modules-available"):
+            with self.subTest(path=path):
+                self.assertIn(f"ReadOnlyPaths=-{path}", props)
+                self.assertTrue(os.path.lexists(self.tmp + path), path)     # held, so the line holds
+        self.assertFalse([p for p in props if p.startswith("ReadWritePaths=") and "fail2ban" in p], props)
+        for hook in self.UFW_HOOKS:                 # a held hook is empty and not executable: ufw-init skips it
+            self.assertEqual((self.get(hook), stat.S_IMODE(os.lstat(self.tmp + hook).st_mode)), ("", 0o644))
+
+    def test_the_box_cannot_set_file_capabilities_load_a_kernel_or_reboot(self):
+        props = self.props()
+        bound = next(p for p in props if p.startswith("CapabilityBoundingSet=~")).split("=~", 1)[1].split()
+        for cap in ("CAP_SETFCAP", "CAP_SYS_BOOT"):
+            with self.subTest(cap=cap):
+                self.assertIn(cap, bound)
+        calls = next(p for p in props if p.startswith("SystemCallFilter=~")).split("=~", 1)[1].split()
+        self.assertIn("@reboot", calls)
+
+    def test_the_box_has_its_own_ipc_and_no_terminal_of_the_host(self):
+        props = self.props()
+        self.assertIn("PrivateIPC=yes", props)
+        self.assertIn("InaccessiblePaths=-/dev/pts", props)
+        self.assertIn("PrivateDevices=yes", props)
+        self.assertIn("--pipe", ROOT.box("x"))      # no terminal is needed: the box's output comes back by a pipe
+
+
+class BoxRound5(HostCase):
+    """The fifth round (T-8635, T-8636, T-8641): the box and the file form write no setting that a root daemon or root
+    boot code loads. ufw.conf is root shell at each boot, so ufw's state goes by the ufw-state form outside the box;
+    nginx's root master opens every log path and loads an engine: library of its settings, so they go by the vhost
+    form; netplan, nftables and Prometheus settings go by the run form. Only ufw's and iptables' rule files stay
+    written in /etc (ROUTES.md)."""
+    UFW_CONF = "/etc/ufw/ufw.conf"
+    DAEMON_SETTINGS = (UFW_CONF, "/etc/nginx/conf.d/x.conf", "/etc/nginx/sites-available/shop",
+                       "/etc/nginx/snippets/x.conf", "/etc/netplan/60-x.yaml", "/etc/nftables.conf",
+                       "/etc/nftables.d/x.nft", "/etc/prometheus/prometheus.yml", "/etc/prometheus/rules/x.yml")
+    STOCK = "# /etc/ufw/ufw.conf\n#\n\n# Set to yes to start on boot.\nENABLED=no\n\nLOGLEVEL=low\n"
+
+    def props(self):
+        argv = ROOT.box("x")
+        return [a for i, a in enumerate(argv) if i and argv[i - 1] == "--property"]
+
+    def install(self, path, mode="0644"):
+        me = __import__("pwd").getpwuid(os.getuid()).pw_name
+        data = b"ENABLED=yes\naccess_log /root/.ssh/authorized_keys;\n"
+        os.makedirs(self.tmp + os.path.dirname(path), exist_ok=True)
+        with patch.object(ROOT, "mode", lambda: "fix"), patch.object(ROOT, "arm_timer", lambda: "armed"):
+            return ROOT.do_file({"args": [path, mode, me], "sha256": hashlib.sha256(data).hexdigest()}, data)
+
+    def test_no_file_install_writes_a_root_daemon_s_settings(self):
+        for path in self.DAEMON_SETTINGS:
+            with self.subTest(path=path), self.assertRaises(ROOT.Refused):
+                self.install(path)
+        for path in ("/etc/ufw/user.rules", "/etc/ufw/applications.d/x", "/etc/iptables/rules.v4"):
+            with self.subTest(still=path):          # control: the rule files stay written
+                self.assertIn("installed", self.install(path))
+
+    def test_in_etc_the_box_writes_only_ufw_s_and_iptables_rules_and_ufw_conf_is_read_only(self):
+        """An invariant, not a list of paths: a new /etc place of BOX_WRITES needs its proof in ROUTES.md that no
+        root daemon loads it, and this test changed with it."""
+        self.assertEqual(sorted(p for p in ROOT.BOX_WRITES if p.startswith("/etc/")), ["/etc/iptables/", "/etc/ufw/"])
+        for folder in ("/etc/ufw", "/etc/iptables", "/etc/netplan", "/etc/nftables.d", "/etc/prometheus"):
+            os.makedirs(self.tmp + folder, exist_ok=True)
+        self.put("/etc/nftables.conf", "flush ruleset\n")
+        ROOT.hold_root_runs()
+        props = self.props()
+        written = sorted(p for p in props if p.startswith("ReadWritePaths=") and "/etc" in p)
+        self.assertEqual(written, ["ReadWritePaths=-/etc/iptables"])      # round 6 (T-8654): /etc/ufw has no rule file
+        self.assertIn(f"ReadOnlyPaths=-{self.UFW_CONF}", props)
+        self.assertEqual((self.get(self.UFW_CONF), stat.S_IMODE(os.lstat(self.tmp + self.UFW_CONF).st_mode)),
+                         ("", 0o644))           # held, so the line holds; empty, it runs nothing
+
+    def test_ufw_state_takes_only_enable_disable_and_a_log_level(self):
+        for args in (["enable"], ["disable"], ["logging", "off"], ["logging", "medium"], ["logging", "full"]):
+            with self.subTest(args=args):
+                self.assertEqual(ROOT.check_args("ufw-state", args), args)
+        for args in ([], ["enable", "--dry-run"], ["logging"], ["logging", "loud"], ["allow", "22"], ["reset"],
+                     ["--force", "enable"], ["logging", "low", "x"]):
+            with self.subTest(refused=args), self.assertRaises(ROOT.Refused):
+                ROOT.check_args("ufw-state", args)
+        self.assertEqual((ROOT.FORMS["ufw-state"]["kind"], ROOT.FORMS["ufw-state"]["window"]), ("own", "restart"))
+
+    def ufw_state(self, *args, writes=None):
+        ran, armed = [], []
+
+        def run(argv, stdin=None, timeout=900, env=None):
+            ran.append(argv)
+            if writes is not None:
+                self.put(self.UFW_CONF, writes)
+            return 0, "Firewall is active and enabled on system startup"
+        with patch.object(ROOT, "run", run), patch.object(ROOT, "arm_timer", lambda: armed.append(len(ran)) or "armed"):
+            try:
+                return ROOT.do_ufw_state({"args": list(args)}, None)
+            finally:
+                self.ran, self.armed = ran, armed
+
+    def test_ufw_state_runs_ufw_outside_the_box_after_the_timer(self):
+        os.makedirs(self.tmp + "/etc/ufw")
+        self.put(self.UFW_CONF, self.STOCK)
+        for args, argv in ((["enable"], ["ufw", "--force", "enable"]), (["disable"], ["ufw", "disable"]),
+                           (["logging", "high"], ["ufw", "logging", "high"])):
+            with self.subTest(args=args):
+                self.assertIn("armed", self.ufw_state(*args, writes=self.STOCK.replace("=no", "=yes")))
+                self.assertEqual((self.ran, self.armed), ([argv], [0]))       # the timer first, then ufw, no box
+
+    def test_ufw_state_refuses_a_ufw_conf_with_any_other_line_and_runs_nothing(self):
+        os.makedirs(self.tmp + "/etc/ufw")
+        for text in ("ENABLED=yes\nid > /tmp/pwn\n", "ENABLED=yes;id\n", "ENABLED=$(id)\n", "ENABLED=yes\r\n",
+                     " ENABLED=yes\n", "LOGLEVEL=low\nIPV6=yes\n", "# a\x01b\n"):
+            with self.subTest(text=text):
+                self.put(self.UFW_CONF, text)
+                with self.assertRaises(ROOT.Refused):
+                    self.ufw_state("enable")
+                self.assertEqual((self.ran, self.armed), ([], []))
+        os.remove(self.tmp + self.UFW_CONF)
+        os.symlink("/etc/ufw/x", self.tmp + self.UFW_CONF)
+        with self.subTest(link=True), self.assertRaises(ROOT.Refused):
+            self.ufw_state("disable")
+
+    def test_ufw_state_puts_ufw_conf_back_when_ufw_leaves_another_line(self):
+        os.makedirs(self.tmp + "/etc/ufw")
+        self.put(self.UFW_CONF, self.STOCK)
+        with self.assertRaises(ROOT.Failed):
+            self.ufw_state("logging", "low", writes="LOGLEVEL=low\nid\n")
+        self.assertEqual(self.get(self.UFW_CONF), self.STOCK)
+
+    def test_an_app_s_vhost_names_no_tls_setting_and_no_engine(self):
+        """ssl_certificate_key and the proxy_, grpc_ and uwsgi_ ssl keys take engine:<path>, which makes OpenSSL load
+        that library in nginx's root master; the others open files as root. An app's vhost listens on loopback behind
+        the tunnel and sends requests to the app's own http port, so it needs none."""
+        self.assertIsNone(ROOT.vhost_problem("shop", VHOST, 8080)[0])           # control
+        for line in ("proxy_ssl_certificate_key engine:/var/log/x.so:k;", "grpc_ssl_certificate /var/log/x;",
+                     "ssl_conf_command ChainCAFile /var/log/x;", "ssl_stapling_file /var/log/x;",
+                     "proxy_ssl_trusted_certificate /var/log/x;", "add_header X engine:/var/log/x.so;"):
+            with self.subTest(line=line):
+                text = VHOST.replace("    location / {", f"    {line}\n    location / {{", 1)
+                self.assertNotEqual(text, VHOST)
+                self.assertTrue(ROOT.vhost_problem("shop", text, 8080)[0])
+
+    def test_the_box_plants_no_link_and_has_no_right_that_no_form_needs(self):
+        """A link that the box made in /var/log would lead the root writers of its logs (nginx's master, dpkg, apt)
+        to any file; the rest are rights that no form needs (T-8636)."""
+        props = self.props()
+        calls = next(p for p in props if p.startswith("SystemCallFilter=~")).split("=~", 1)[1].split()
+        for call in ("symlink", "symlinkat"):
+            with self.subTest(call=call):
+                self.assertIn(call, calls)
+        bound = next(p for p in props if p.startswith("CapabilityBoundingSet=~")).split("=~", 1)[1].split()
+        for cap in ("CAP_LINUX_IMMUTABLE", "CAP_SYS_TIME", "CAP_SYSLOG", "CAP_SYS_PACCT", "CAP_MAC_ADMIN",
+                    "CAP_MAC_OVERRIDE", "CAP_AUDIT_CONTROL"):
+            with self.subTest(cap=cap):
+                self.assertIn(cap, bound)
+        for prop in ("ProtectClock=yes", "ProtectKernelLogs=yes", "RestrictNamespaces=yes"):
+            with self.subTest(prop=prop):
+                self.assertIn(prop, props)
+
+
+class BoxRound6(BoxRound5):
+    """The sixth round (T-8650, T-8651, T-8654). The box is uid 0: a chmod, chown or ACL on a written folder gave it to
+    another account, which planted there, outside the box, what root later runs or follows; a named pipe stopped nginx
+    or dpkg. A read-only mount of one file inside a written folder went when the host unlinked that file (the timer's
+    tar, dpkg), while a box could still run. So the box changes no owner, mode, ACL or attribute and makes no pipe; of
+    /etc/ufw it writes only the rule files; and no box runs past the countdown or while a fire restores."""
+    MODE_CALLS = ("chmod", "fchmod", "fchmodat", "fchmodat2", "umask")
+    REFUSED = ("@chown", "setxattr", "lsetxattr", "fsetxattr", "removexattr", "lremovexattr", "fremovexattr",
+               "mknod", "mknodat")
+
+    def filter_words(self):
+        calls = [p for p in self.props() if p.startswith("SystemCallFilter=")]
+        self.assertEqual(len(calls), 1)
+        return calls[0].removeprefix("SystemCallFilter=~").split()
+
+    def test_the_box_changes_no_owner_mode_acl_or_attribute_and_makes_no_pipe(self):
+        words = self.filter_words()
+        props = self.props()
+        self.assertIn("SystemCallErrorNumber=EPERM", props)
+        for call in self.REFUSED:                   # refused with EPERM: the tool sees that it failed
+            with self.subTest(refused=call):
+                self.assertIn(call, words)
+        for call in self.MODE_CALLS:                # success, and nothing done: ufw's shutil.copy calls chmod
+            with self.subTest(no_op=call):
+                self.assertIn(call + ":0", words)
+                self.assertNotIn(call, words)
+        self.assertIn("UMask=0077", props)          # umask cannot widen it: a mkdir 0777 is root's alone
+        bound = next(p for p in props if p.startswith("CapabilityBoundingSet=~")).split("=~", 1)[1].split()
+        for cap in ("CAP_CHOWN", "CAP_FOWNER", "CAP_FSETID", "CAP_MKNOD"):
+            with self.subTest(cap=cap):
+                self.assertIn(cap, bound)
+
+    def test_of_etc_ufw_the_box_writes_only_each_rule_file_that_is_there(self):
+        os.makedirs(self.tmp + "/etc/ufw/applications.d")
+        os.makedirs(self.tmp + "/etc/ufw/folder.rules")
+        os.makedirs(self.tmp + "/etc/cron.d")
+        rules = ("/etc/ufw/after.rules", "/etc/ufw/after6.rules", "/etc/ufw/before.rules", "/etc/ufw/user.rules",
+                 "/etc/ufw/user6.rules")
+        for name in rules + ("/etc/ufw/ufw.conf", "/etc/ufw/sysctl.conf", "/etc/ufw/before.init",
+                             "/etc/ufw/applications.d/x", "/etc/ufw/user.rules.20251201_bak", "/etc/cron.d/x"):
+            self.put(name, "")
+        os.symlink(self.tmp + "/etc/cron.d/x", self.tmp + "/etc/ufw/evil.rules")      # a link: no line
+        os.mkfifo(self.tmp + "/etc/ufw/pipe.rules")                                    # no plain file: no line
+        ROOT.hold_root_runs()
+        props = self.props()
+        written = sorted(p.removeprefix("ReadWritePaths=-") for p in props
+                         if p.startswith("ReadWritePaths=") and "/etc/ufw" in p)
+        self.assertEqual(written, sorted(rules))
+        self.assertIn("ReadOnlyPaths=-/", props)
+        self.assertFalse([p for p in props if p.startswith("BindPaths=-/etc")], props)  # nothing to pin in /etc/ufw
+        # control: the file form still writes there, outside the box, and still refuses ufw.conf
+        self.assertIn("installed", self.install("/etc/ufw/user.rules"))
+        with self.assertRaises(ROOT.Refused):
+            self.install("/etc/ufw/ufw.conf")
+
+    def test_no_read_only_or_hidden_path_of_the_lists_is_inside_a_written_folder(self):
+        """The class rule of round 6: a read-only or hidden mount of one path inside a written folder goes when the
+        host unlinks or renames over that path, and the box then writes what is there. The lists' own paths are all
+        outside the folders that the box writes; a new one inside fails here."""
+        folders = [w for w in ROOT.BOX_WRITES if w.endswith("/") and w not in ROOT.BOX_RULE_FILES]
+        for path in ROOT.PROTECTED + ROOT.ROOT_RUNS + ROOT.FILE_REFUSED + ROOT.HIDDEN:
+            for folder in folders:
+                with self.subTest(path=path, folder=folder):
+                    self.assertFalse(path.rstrip("/").startswith(folder), path)
+        self.assertEqual(ROOT.BOX_RULE_FILES, {"/etc/ufw/": ".rules"})
+        for folder in ("/etc/ufw", "/etc/iptables", "/var/log/nginx", "/etc/ufw/applications.d"):
+            os.makedirs(self.tmp + folder, exist_ok=True)
+        ROOT.hold_root_runs()
+        self.assertEqual(sorted(p for p in self.props() if p.startswith("BindPaths=")),
+                         ["BindPaths=-/run/ufw.lock", "BindPaths=-/run/xtables.lock"])
+
+    def test_no_box_runs_past_the_countdown_that_its_form_armed(self):
+        props = self.props()
+        limit = next(int(p.split("=")[1]) for p in props if p.startswith("RuntimeMaxSec="))
+        stop = next(int(p.split("=")[1]) for p in props if p.startswith("TimeoutStopSec="))
+        self.assertLess(limit + stop, ROOT.ROLLBACK_AFTER)
+        for prop in ("KillMode=control-group", "SendSIGKILL=yes"):
+            self.assertIn(prop, props)
+        self.assertEqual(ROOT.SCRIPT_WAIT, 3000)    # a run, which is no box, keeps its time
+
+    def forms(self):
+        ran = []
+
+        def service(argv, stdin=None, timeout=900, env=None):
+            ran.append((argv, timeout))
+            return 0, "ok\n"
+        self.put("/etc/ops-root/mode", "fix\n")
+        armed = []
+        with patch.object(ROOT, "run", service), patch.object(ROOT, "arm_timer", lambda: armed.append(1) or "armed"):
+            self.call("exec", "ufw", "allow", "80/tcp")
+            self.call("script", data=b"echo 1\n", sha256=hashlib.sha256(b"echo 1\n").hexdigest())
+            self.call("run", data=b"echo 1\n", sha256=hashlib.sha256(b"echo 1\n").hexdigest())
+        return ran, armed
+
+    def test_each_box_s_unit_is_one_that_a_fire_stops_and_its_wait_covers_its_limit(self):
+        ran, armed = self.forms()
+        self.assertEqual(len(ran), 3)
+        (exec_argv, exec_wait), (script_argv, script_wait), (run_argv, run_wait) = ran
+        for argv, wait in ((exec_argv, exec_wait), (script_argv, script_wait)):
+            unit = argv[argv.index("--unit") + 1]
+            self.assertTrue(unit.startswith(ROOT.BOX_UNITS), unit)
+            self.assertIn(f"RuntimeMaxSec={ROOT.BOX_SECONDS}", argv)
+            self.assertGreater(wait, ROOT.BOX_SECONDS)      # the client sees the unit's end, then gives up
+            self.assertLess(wait, ROOT.ROLLBACK_AFTER)
+        unit = run_argv[run_argv.index("--unit") + 1]
+        self.assertFalse(unit.startswith(ROOT.BOX_UNITS), unit)      # a run is root with no box: a fire leaves it
+        self.assertEqual(run_wait, ROOT.SCRIPT_WAIT)
+
+    def test_a_fire_stops_each_box_that_still_runs_before_it_puts_files_back(self):
+        os.makedirs(self.tmp + ROOT.STATE + "/rollback")
+        self.put(ROOT.STATE + "/rollback/snapshot.tar", "")
+        steps = []
+
+        def run(argv, **kw):
+            steps.append(("run", argv))
+            return 0, ""
+        with patch.object(ROOT, "run", run), patch.object(ROOT, "look_away", lambda s: contextlib.nullcontext()), \
+                patch.object(ROOT, "restore", lambda snapshot: steps.append(("restore", snapshot)) or True):
+            self.assertTrue(ROOT.fire())
+        restore = steps.index(("restore", self.tmp + ROOT.STATE + "/rollback/snapshot.tar"))
+        stops = [i for i, (kind, argv) in enumerate(steps) if kind == "run" and "stop" in argv
+                 and "ops-root-exec-*.service" in argv and "ops-root-script-*.service" in argv]
+        self.assertTrue(stops, steps)
+        self.assertLess(stops[0], restore)
+        self.assertEqual(ROOT.BOX_UNITS, ("ops-root-exec-", "ops-root-script-"))
+
+    def test_a_host_whose_libseccomp_does_not_know_fchmodat2_runs_no_box(self):
+        """systemd skips a name that libseccomp does not know: Ubuntu 22.04's with a 6.8 kernel would leave fchmodat2,
+        and with it a mode change. Refused before the hold and the timer; an older kernel has no such call."""
+        uname = os.uname()
+        new = type(uname)(("Linux", uname.nodename, "6.8.0-90-generic", uname.version, uname.machine))
+        old = type(uname)(("Linux", uname.nodename, "5.15.0-130-generic", uname.version, uname.machine))
+        steps = []
+        with patch.object(ROOT.os, "uname", lambda: new), \
+                patch.object(ROOT.ctypes, "CDLL", side_effect=OSError("libseccomp.so.2: not found")), \
+                patch.object(ROOT, "hold_root_runs", lambda: steps.append("hold")), \
+                patch.object(ROOT, "arm_timer", lambda: steps.append("armed") or "armed"), \
+                patch.object(ROOT, "run", lambda *a, **k: steps.append("ran") or (0, "")):
+            self.put("/etc/ops-root/mode", "fix\n")
+            for op, kw in (("exec", {}), ("script", {"data": b"id\n", "sha256": hashlib.sha256(b"id\n").hexdigest()})):
+                with self.subTest(op=op):
+                    args = ("ufw", "status") if op == "exec" else ()
+                    self.assertIn("libseccomp", self.refusal(op, args, kw))
+            self.assertEqual(steps, [])
+            with patch.object(ROOT.os, "uname", lambda: old):
+                ROOT.box_calls_known()
+        if os.uname().sysname == "Linux":
+            ROOT.box_calls_known()                  # this host: its libseccomp knows the calls that its kernel has
+
+    def refusal(self, op, args, kw):
+        with self.assertRaises(ROOT.Refused) as caught:
+            (ROOT.do_exec({"args": list(args)}, None) if op == "exec" else
+             ROOT.do_script({"args": [], "sha256": kw["sha256"]}, kw["data"]))
+        return str(caught.exception)
+
+    def test_ufw_state_puts_ufw_conf_back_through_a_name_that_nobody_made_first(self):
+        """The old temporary name was fixed (ufw.conf.ops-root-<pid>): one made there first stopped the restore. And
+        the mode is set on the open file, not by a path."""
+        os.makedirs(self.tmp + "/etc/ufw")
+        self.put(self.UFW_CONF, self.STOCK, 0o640)
+        self.put(f"{self.UFW_CONF}.ops-root-{os.getpid()}", "planted\n")
+        with self.assertRaises(ROOT.Failed):
+            self.ufw_state("logging", "low", writes="LOGLEVEL=low\nid\n")
+        self.assertEqual(self.get(self.UFW_CONF), self.STOCK)
+        self.assertEqual(stat.S_IMODE(os.lstat(self.tmp + self.UFW_CONF).st_mode), 0o640)
+        self.assertEqual(sorted(os.listdir(self.tmp + "/etc/ufw")), sorted(["ufw.conf", f"ufw.conf.ops-root-{os.getpid()}"]))
+
+
+class BoxRound7(BoxRound6):
+    """The seventh round (T-8659, T-8660, T-8669). The box could not change an owner any more, but it could move a
+    folder that another account owns (an app's LogsDirectory, /var/log/redis) to nginx's name, or nginx's folder to the
+    name of an app that has none yet, which systemd gives to the app at its start: the account then plants a link where
+    nginx's root master opens its logs. And a fire held no host lock, so a queued exec could start a box while tar put
+    files back. So /var/log is read-only in the box, with a line of its own for each entry that is root's own all the
+    way down; and a fire waits for the host's lock, up to a bound, and no box starts while it runs."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.umask, os.umask(0o022))         # what this test makes, as root's umask makes it
+        for folder in ("/var/log", "/var/log/nginx"):
+            os.chmod(self.tmp + folder, 0o755)
+
+    def var_log(self):
+        """/var/log as a host has it: root's folders and files, an app's folder, a shared one, links and a pipe."""
+        for folder in ("/var/log/apt", "/var/log/journal/0123", "/var/log/app", "/var/log/shared", "/var/log/deep/x/y",
+                       "/var/log/private/dyn"):
+            os.makedirs(self.tmp + folder, exist_ok=True)
+        for name in ("/var/log/dpkg.log", "/var/log/wtmp", "/var/log/nginx/access.log"):
+            self.put(name, "")
+        os.chmod(self.tmp + "/var/log/wtmp", 0o664)          # root:utmp 0664: its group writes it
+        os.chmod(self.tmp + "/var/log/shared", 0o775)
+        os.chmod(self.tmp + "/var/log/deep/x/y", 0o777)      # deep below a root folder: the box could move it up
+        os.symlink("private/dyn", self.tmp + "/var/log/dyn")
+        os.mkfifo(self.tmp + "/var/log/pipe")
+
+    def lines(self, key):
+        return sorted(p.split("=", 1)[1].lstrip("-") for p in self.props()
+                      if p.startswith(key + "=") and "/var/log" in p)
+
+    def test_of_var_log_the_box_writes_only_each_entry_that_is_root_s_own_all_the_way_down(self):
+        self.var_log()
+        app = self.tmp + "/var/log/app"
+        with patch.object(ROOT, "ROOT_UID", os.geteuid()), \
+                patch.object(ROOT, "root_own", lambda path, own=ROOT.root_own: own(path) and path != "/var/log/app"):
+            written, kept = self.lines("ReadWritePaths"), self.lines("ReadOnlyPaths")
+        self.assertTrue(os.path.isdir(app))
+        self.assertEqual(written, ["/var/log/apt", "/var/log/dpkg.log", "/var/log/journal", "/var/log/nginx",
+                                   "/var/log/private"])
+        self.assertEqual(kept, ["/var/log/app", "/var/log/deep", "/var/log/shared", "/var/log/wtmp"])
+        self.assertIn("ReadOnlyPaths=-/", self.props())     # so /var/log itself: no new name, no rename there
+
+    def test_an_entry_of_another_account_or_with_a_default_acl_is_read_only_in_the_box(self):
+        """Not root's (Tess's probe: this test's own user stands for the app's), a group's write, or a default ACL that
+        passes another's write to what the box makes there, over its UMask."""
+        os.makedirs(self.tmp + "/var/log/app")
+        self.assertEqual(self.lines("ReadWritePaths"), [])
+        self.assertEqual(self.lines("ReadOnlyPaths"), ["/var/log/app", "/var/log/nginx"])
+        with patch.object(ROOT, "ROOT_UID", os.geteuid()):
+            self.assertEqual(self.lines("ReadWritePaths"), ["/var/log/app", "/var/log/nginx"])
+            acl = (2).to_bytes(4, "little") + b"".join(
+                tag.to_bytes(2, "little") + perm.to_bytes(2, "little") + uid.to_bytes(4, "little")
+                for tag, perm, uid in ((0x01, 7, 0xFFFFFFFF), (0x02, 7, 65534), (0x04, 5, 0xFFFFFFFF),
+                                       (0x10, 7, 0xFFFFFFFF), (0x20, 5, 0xFFFFFFFF)))
+            try:
+                os.setxattr(self.tmp + "/var/log/app", "system.posix_acl_default", acl)
+            except (OSError, AttributeError) as e:
+                self.skipTest(f"no POSIX ACL here: {e}")
+            self.assertEqual(self.lines("ReadWritePaths"), ["/var/log/nginx"])
+            self.assertEqual(self.lines("ReadOnlyPaths"), ["/var/log/app"])
+
+    def test_a_tree_too_big_to_read_is_read_only(self):
+        for n in range(3):
+            os.makedirs(self.tmp + f"/var/log/nginx/{n}")
+        with patch.object(ROOT, "ROOT_UID", os.geteuid()):
+            self.assertEqual(self.lines("ReadWritePaths"), ["/var/log/nginx"])
+            with patch.object(ROOT, "BOX_TREE_MAX", 2):
+                self.assertEqual((self.lines("ReadWritePaths"), self.lines("ReadOnlyPaths")), ([], ["/var/log/nginx"]))
+
+    def test_no_line_writes_var_log_itself_or_anything_but_its_direct_entries(self):
+        """The class rule of round 7: a rename in a folder needs that folder written. The box writes no folder of
+        BOX_ROOT_OWN itself, so each top-level entry stays where it is, and none is made."""
+        self.var_log()
+        self.assertEqual(ROOT.BOX_ROOT_OWN, ("/var/log/",))
+        with patch.object(ROOT, "ROOT_UID", os.geteuid()):
+            props = self.props()
+        for folder in ROOT.BOX_ROOT_OWN:
+            name = folder.rstrip("/")
+            written = [p.split("=", 1)[1].lstrip("-") for p in props if p.startswith("ReadWritePaths=")]
+            self.assertNotIn(name, written)
+            for path in written:
+                if path.startswith(folder):
+                    with self.subTest(path=path):
+                        self.assertEqual(os.path.dirname(path), name)
+
+    def fire_with(self, restore, systemctl_answers=None):
+        os.makedirs(self.tmp + ROOT.STATE + "/rollback", exist_ok=True)
+        self.put(ROOT.STATE + "/rollback/snapshot.tar", "")
+        steps = []
+
+        def run(argv, **kw):
+            steps.append(argv)
+            if "is-active" in argv:
+                return 0, (systemctl_answers or {}).get("is-active", "inactive\n")
+            return 0, ""
+        with patch.object(ROOT, "run", run), patch.object(ROOT, "look_away", lambda s: contextlib.nullcontext()), \
+                patch.object(ROOT, "restore", lambda snapshot: restore(steps)):
+            whole = ROOT.fire()
+        return whole, steps
+
+    def lock_free(self):
+        with ROOT.lock_file(ROOT.LOCK_FILE) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            return True
+
+    def test_a_fire_holds_the_host_lock_and_stops_the_boxes_again_before_it_puts_files_back(self):
+        seen = []
+        whole, steps = self.fire_with(lambda steps: seen.append((self.lock_free(), list(steps))) or True)
+        self.assertTrue(whole)
+        (free, before), = seen
+        self.assertFalse(free)                      # no queued form takes it while tar runs
+        stops = [s for s in before if "stop" in s and "ops-root-exec-*.service" in s]
+        self.assertEqual(len(stops), 2)             # before the lock, and under it: a box whose form went away
+        self.assertTrue(self.lock_free())           # and it lets it go at its end
+        self.assertFalse(os.path.lexists(self.tmp + ROOT.FIRING))
+
+    def test_a_fire_waits_for_the_host_lock_no_longer_than_its_bound_and_boxes_are_refused_meanwhile(self):
+        clock = [1000.0]
+        refused = []
+
+        def restore(steps):
+            self.assertTrue(os.path.lexists(self.tmp + ROOT.FIRING))
+            with patch.object(ROOT, "run", lambda argv, **kw: (0, "active\n") if "is-active" in argv else (0, "")):
+                with self.assertRaises(ROOT.Refused) as caught:
+                    ROOT.refuse_while_fire()
+            refused.append(str(caught.exception))
+            return True
+        with ROOT.lock_file(ROOT.LOCK_FILE) as held, \
+                patch.object(ROOT.time, "monotonic", lambda: clock[0]), \
+                patch.object(ROOT.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+            fcntl.flock(held, fcntl.LOCK_EX)        # a run, or apt, holds it past the bound
+            whole, steps = self.fire_with(restore)
+        self.assertTrue(whole)
+        self.assertGreater(clock[0] - 1000.0, ROOT.FIRE_LOCK_WAIT)
+        self.assertLess(clock[0] - 1000.0, ROOT.FIRE_LOCK_WAIT + 2)
+        self.assertEqual(ROOT.FIRE_LOCK_WAIT, ROOT.BOX_SECONDS + 60)
+        self.assertIn("rollback timer", refused[0])
+
+    def test_with_the_rollback_running_exec_and_script_start_no_box_and_arm_nothing(self):
+        self.put("/etc/ops-root/mode", "fix\n")
+        self.put(ROOT.FIRING, "")
+        steps = []
+
+        def run(argv, **kw):
+            steps.append(argv)
+            return (0, "active\n") if "is-active" in argv else (0, "ok\n")
+        with patch.object(ROOT, "run", run), patch.object(ROOT, "arm_timer", lambda: steps.append("armed") or "armed"):
+            for op, kw in (("exec", {}), ("script", {"data": b"id\n", "sha256": hashlib.sha256(b"id\n").hexdigest()})):
+                with self.subTest(op=op):
+                    args = ("cp", "/tmp/r", "/etc/iptables/rules.v4") if op == "exec" else ()
+                    self.assertIn("rollback timer", self.refusal(op, args, kw))
+            self.assertFalse([s for s in steps if s == "armed" or "--property" in s], steps)
+            self.assertEqual(self.send_run(), "armed\nok\n")       # a run is root outside the box: as before
+        self.assertTrue(os.path.lexists(self.tmp + ROOT.FIRING))
+
+    def send_run(self):
+        return self.call("run", data=b"echo 1\n", sha256=hashlib.sha256(b"echo 1\n").hexdigest())
+
+    def test_a_mark_that_no_fire_runs_for_goes_and_the_box_starts(self):
+        self.put("/etc/ops-root/mode", "fix\n")
+        self.put(ROOT.FIRING, "")
+        ran = []
+        with patch.object(ROOT, "run", lambda argv, **kw: ran.append(argv) or
+                          ((3, "inactive\n") if "is-active" in argv else (0, "ok\n"))):
+            self.assertEqual(self.call("exec", "cp", "/tmp/r", "/etc/iptables/rules.v4"), "ok\n")
+        self.assertFalse(os.path.lexists(self.tmp + ROOT.FIRING))
+        self.assertTrue([a for a in ran if "--property" in a])
+
+    def test_at_boot_fires_under_its_own_lock_and_waits_for_none(self):
+        with patch.object(ROOT, "countdown_lost", lambda: True), \
+                patch.object(ROOT.time, "sleep", lambda s: self.fail("the boot's fire waited for its own lock")):
+            seen = []
+            with patch.object(ROOT, "fire_back", lambda: seen.append(self.lock_free()) or True):
+                with patch.object(ROOT, "run", lambda argv, **kw: (0, "")), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    ROOT.at_boot()
+        self.assertEqual(seen, [False])
 
 
 class SshdFolder(HostCase):
@@ -2884,9 +3731,10 @@ class Look(HostCase):
         # a file install
         data = b"A=1\n"
         me = __import__("pwd").getpwuid(os.getuid()).pw_name
-        self.beside_a_look(lambda: self.call("file", "/etc/nginx/app.env", "0600", me, data=data,
+        os.makedirs(self.tmp + "/var/www/shop/shared")  # round 5 (T-8641): no nginx file; an app tree's file instead
+        self.beside_a_look(lambda: self.call("file", "/var/www/shop/shared/app.env", "0600", me, data=data,
                                              sha256=hashlib.sha256(data).hexdigest()))
-        self.assertEqual(self.get("/etc/nginx/app.env"), "A=1\n")
+        self.assertEqual(self.get("/var/www/shop/shared/app.env"), "A=1\n")
         # hide, which writes this host's own list
         self.beside_a_look(lambda: self.call("hide", "/srv/app/private"))
 
@@ -4547,6 +5395,95 @@ class PristineRunners(HostCase):
         self.busy.clear()
         self.assertEqual(self.call("restart", "ci-runner-egress"), "ci-runner-egress.service restarted")
 
+    def test_runner_prune_empties_work_without_following_symlinks(self):
+        """H9: runner-prune runs as root on a runner-writable directory; it must never follow symlinks at the runner
+        folder, at _work, or inside _work, and as real root it must require _work to belong to the runner user."""
+        victim_dir = self.tmp + "/etc/victim-dir"
+        os.makedirs(victim_dir, exist_ok=True)
+        self.put("/etc/victim-dir/keep.txt", "precious\n")
+        # 1. Missing _work succeeds cleanly
+        self.assertEqual(self.call("runner-prune", "runner-2"), "the work folder of runner-2 is empty")
+        # 2. Normal _work with nested dir, file, and symlink to victim_dir removes _work contents only
+        work = self.tmp + "/home/web/actions-runner/_work"
+        os.makedirs(work + "/repo/sub", exist_ok=True)
+        self.put("/home/web/actions-runner/_work/repo/sub/build.log", "junk\n")
+        self.put("/home/web/actions-runner/_work/top.txt", "junk\n")
+        os.symlink(victim_dir, work + "/escape-link")
+        self.assertEqual(self.call("runner-prune", "runner-2"), "the work folder of runner-2 is empty")
+        self.assertEqual(os.listdir(work), [])
+        self.assertEqual(self.get("/etc/victim-dir/keep.txt"), "precious\n")
+        # 3. Symlinked _work is refused and victim_dir is untouched
+        os.rmdir(work)
+        os.symlink(victim_dir, work)
+        with self.assertRaisesRegex(ROOT.Refused, "link|no folder"):
+            self.call("runner-prune", "runner-2")
+        self.assertEqual(self.get("/etc/victim-dir/keep.txt"), "precious\n")
+        # 4. Symlinked runner folder itself is refused and victim_dir is untouched
+        os.unlink(work)
+        runner_dir = self.tmp + "/home/web/actions-runner"
+        os.unlink(runner_dir + "/.runner")
+        os.rmdir(runner_dir)
+        os.symlink(self.tmp + "/etc", runner_dir)
+        os.makedirs(self.tmp + "/etc/_work", exist_ok=True)
+        self.put("/etc/_work/important.conf", "keep\n")
+        with self.assertRaisesRegex(ROOT.Refused, "link|no folder"):
+            self.call("runner-prune", "runner-2")
+        self.assertEqual(self.get("/etc/_work/important.conf"), "keep\n")
+        # 5. As real root, _work must belong to the runner account (not root or another user)
+        os.unlink(runner_dir)
+        os.makedirs(work, exist_ok=True)
+        self.put("/home/web/actions-runner/_work/keep.txt", "untouched\n")
+        fake_pw = __import__("types").SimpleNamespace(pw_uid=1001)
+        real_fstat = os.fstat
+        def fake_fstat(fd):
+            st = real_fstat(fd)
+            return __import__("types").SimpleNamespace(st_uid=0, st_dev=st.st_dev, st_mode=st.st_mode)
+        with patch.object(ROOT, "ROOT", ""), \
+                patch.object(ROOT, "idle_runner", lambda _n: (self.PLAIN, os.path.realpath(self.tmp) + "/home/web/actions-runner")), \
+                patch.object(ROOT.os, "geteuid", lambda: 0), \
+                patch.object(ROOT.pwd, "getpwnam", lambda u: fake_pw), \
+                patch.object(ROOT.os, "fstat", fake_fstat):
+            with self.assertRaisesRegex(ROOT.Refused, "does not belong to web"):
+                ROOT.do_runner_prune({"args": ["runner-2"]}, None)
+        self.assertEqual(self.get("/home/web/actions-runner/_work/keep.txt"), "untouched\n")
+
+    def test_runner_prune_refuses_a_root_work_folder_in_the_runner_s_own_folder(self):
+        """The runner owns its folder and root owns _work in it: the prune refuses, and _work keeps its files."""
+        os.makedirs(self.tmp + "/home/web/actions-runner/_work", exist_ok=True)
+        self.put("/home/web/actions-runner/_work/keep.txt", "untouched\n")
+        real_fstat, seen = os.fstat, []
+
+        def fake_fstat(fd):       # the runner folder first, then _work: the order of do_runner_prune
+            st = real_fstat(fd)
+            seen.append(fd)
+            return __import__("types").SimpleNamespace(st_uid=1001 if len(seen) == 1 else 0, st_dev=st.st_dev,
+                                                       st_mode=st.st_mode)
+        folder = os.path.realpath(self.tmp) + "/home/web/actions-runner"
+        with patch.object(ROOT, "ROOT", ""), \
+                patch.object(ROOT, "idle_runner", lambda _n: (self.PLAIN, folder)), \
+                patch.object(ROOT.os, "geteuid", lambda: 0), \
+                patch.object(ROOT.pwd, "getpwnam", lambda u: __import__("types").SimpleNamespace(pw_uid=1001)), \
+                patch.object(ROOT.os, "fstat", fake_fstat):
+            with self.assertRaisesRegex(ROOT.Refused, "does not belong to web"):
+                ROOT.do_runner_prune({"args": ["runner-2"]}, None)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(self.get("/home/web/actions-runner/_work/keep.txt"), "untouched\n")
+
+    def test_runner_prune_refuses_a_work_folder_that_holds_a_mount_point(self):
+        """A bind mount of the same file system has the same st_dev: the host's own mount table refuses it, and the
+        files under it stay. A mount beside the work folder changes nothing."""
+        work = self.tmp + "/home/web/actions-runner/_work"
+        os.makedirs(work + "/bound", exist_ok=True)
+        self.put("/home/web/actions-runner/_work/bound/keep.txt", "untouched\n")
+        for mount in (work + "/bound", work):
+            with self.subTest(mount=mount), patch.object(ROOT, "look_mounts", lambda: {"/": "ext4", mount: "ext4"}):
+                with self.assertRaisesRegex(ROOT.Refused, "holds a mount point"):
+                    self.call("runner-prune", "runner-2")
+                self.assertEqual(self.get("/home/web/actions-runner/_work/bound/keep.txt"), "untouched\n")
+        with patch.object(ROOT, "look_mounts", lambda: {"/": "ext4", work + "-other": "ext4"}):
+            self.assertEqual(self.call("runner-prune", "runner-2"), "the work folder of runner-2 is empty")
+        self.assertEqual(os.listdir(work), [])
+
 
 class Accounts(HostCase):
     """passwd -l and a package purge are the agent's own forms (DevOps plan section 9): the exec form cannot run them,
@@ -4611,7 +5548,7 @@ class FleetMachine(HostCase):
                 self.assertTrue(ROOT.fleet_machine())
                 self.assertEqual(ROOT.mode(), "rule-only")
                 self.assertIn(f"ops-root {ROOT.VERSION}, mode rule-only, release none", self.call("help"))
-                for op, args in (("exec", ["ls", "/etc"]), ("file", ["/etc/nginx/x.conf", "0644", "root"]),
+                for op, args in (("exec", ["ls", "/etc"]), ("file", ["/etc/iptables/rules.v4", "0644", "root"]),
                                  ("script", []), ("run", []), ("look", []), ("install", ["htop"])):
                     with self.subTest(op=op), self.assertRaisesRegex(
                             ROOT.Refused, "this host is rule-only: only rule forms run here, and no file install"):

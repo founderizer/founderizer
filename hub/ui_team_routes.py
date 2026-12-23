@@ -1861,7 +1861,7 @@ class UiTeamRoutes:
                 or login is not None and not BWS_REF.fullmatch(login):
             return self.json(400, {"error": "expertise is a tag, needs is none, browser or screen, login is bws://<uuid>"})
         kit_reads_ahead(profile_paths())       # git outside LOCK: capacity_view reads each profile
-        with LOCK:
+        with state_moment():            # a moment of the records: under LOCK this read held every writer (DR-1)
             view = capacity_view(None, expertise, needs, login)
         filters = {"expertise": expertise, "needs": needs, "login": login}
         return self.json(200, scrub(dict(view, db=generation, filters=filters)), {"Cache-Control": "no-store"})

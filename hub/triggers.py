@@ -2850,9 +2850,10 @@ def reported_model(agent, screen=False):
     or with screen of its screen runtime (owner API 1.11), so that one never stands for the other. After a runtime
     switch only the new runtime's records count, so it is None until the new runtime reports."""
     since = 0.0 if screen else float(kv_get("runtime_since:" + agent) or 0)
-    r = q1("SELECT te.data, te.created FROM thread_events te JOIN tasks t ON t.id=te.task WHERE t.owner=? AND "
-           "te.type='model' AND (COALESCE(t.needs,'none')='screen')=? AND te.created>? ORDER BY te.id DESC LIMIT 1",
-           (agent, int(screen), since))
+    # the agent's tasks first (CROSS JOIN keeps that order), then their model records from the index thread_model_of
+    r = q1("SELECT data, created FROM thread_events WHERE id=(SELECT MAX(te.id) FROM tasks t CROSS JOIN thread_events te "
+           "ON te.task=t.id WHERE t.owner=? AND te.type='model' AND (COALESCE(t.needs,'none')='screen')=? AND "
+           "te.created>?)", (agent, int(screen), since))
     if not r:
         return None
     d = json.loads(r["data"])
@@ -3304,22 +3305,28 @@ HANDOVER_MAX = 256      # message ids in one status report's manager_handover (f
 HANDOVER_RUNTIMES = tuple(sorted(runtimes_with("manager")))     # its runtimes (fleet.MANAGER_RUNTIMES)
 
 
-def reports_since(name, ids):
+def reports_since(name, ids, first=None):
     """The owner reports that this manager sent after its first read of these messages, as words for a notice: a
-    session has no other way to see them, and so it can check before it answers one of them again."""
-    first = q1(f"SELECT MIN(read_at) t FROM events WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))["t"]
+    session has no other way to see them, and so it can check before it answers one of them again. first: the time of
+    that read, for messages that are unread again already."""
+    first = first or q1(f"SELECT MIN(read_at) t FROM events WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))["t"]
     reports = q("SELECT id, text FROM owner_reports WHERE agent=? AND created>=? ORDER BY id", (name, first))
     told = "; ".join(f'R-{r["id"]}: "{cut_whole(" ".join(r["text"].split()), 300)}"' for r in reports[-10:])
     return (f"{len(reports)} reports; the last 10: {told}." if len(reports) > 10 else
             f"these reports: {told}." if reports else "no report.")
 
 
-def handover_notice(name, ids):
-    """The notice of a hand-over (record_status), with the reports that the previous session sent the owner after its
-    first read of these messages."""
-    return ("[hub] The previous manager session read " + ", ".join(f"M-{i}" for i in ids) + ", but its turn did not "
-            "finish before the switch (for example, its usage limit stopped it). They are unread again, in their own "
-            "order. After its first read of them, it sent the owner " + reports_since(name, ids) +
+HANDOVER_SAID = "[hub] The previous manager session read "      # the first words of each notice, an older hub's too
+HANDOVER_NAMED = 200    # messages that one notice names, for a helper whose reads have a limit (READ_IDS)
+
+
+def handover_notice(name, ids, first=None):
+    """The notice of a hand-over (hand_back), with the reports that the previous session sent the owner after its
+    first read of these messages. It says "may": a turn that ended after the switch, or whose end no report named, comes
+    again too."""
+    return (HANDOVER_SAID + ", ".join(f"M-{i}" for i in ids) + ", but its turn may not have "
+            "finished before the switch (for example, its usage limit stopped it). They are unread again, in their own "
+            "order. After its first read of them, it sent the owner " + reports_since(name, ids, first) +
             " First check what was already done for each (rule 9), then act on each one that still needs it.")
 
 
@@ -3347,6 +3354,105 @@ def handled_notice(name, ids):
             "switch. The other runtime's manager session read them after that, and they were handled there: do not "
             "act on them again unless something is still missing (rule 9). After its read of them, the manager sent "
             "the owner " + reports_since(name, ids))
+
+
+# The open reads of the manager's standing session (B-367). A message that it read counted as handled unless the record
+# of its program named it as unfinished, so a record that was cut, missing or late lost messages at a switch. Now each
+# read stays open until the helper reports that the session's record holds this very read and a normal turn end after
+# it. kv open_reads:<agent> holds the open ones: {read id: {"at": its time, "ids": its messages, "switch": the end of
+# the last switch before it (switched:), "given": true once a press made them unread again}}. What is cut, missing or
+# late costs a second read with a notice, and no message.
+# **Do not switch the manager's program while the hub is back on a release from before this one**: that hub does not
+# know the open reads, so it gives at most what its helper's lists name, and the rest waits until the hub is new again.
+READ_IDS = "read_ids"           # the helper reports the ids of the finished reads (lifecycle.FEATURES)
+READ_MOST = 200                 # messages in one read of such a helper's manager,
+READ_BYTES = 30000              # and bytes of its whole answer: Codex cuts the middle out of about 40,000
+
+
+def open_reads(name):
+    return json.loads(kv_get("open_reads:" + name) or "{}")
+
+
+def open_reads_rows(name, book):
+    """Inside a transaction: the open reads are these."""
+    kv_set_rows("open_reads:" + name, json.dumps(book) if book else None)
+
+
+def open_read_rows(name, ids, at):
+    """Inside the transaction that marks these messages read at `at`: the read is open. Its id, for its answer. An
+    earlier read of the same message stays: only the read that a message's read_at names counts (reads_waiting)."""
+    read = uuid.uuid4().hex[:12]
+    open_reads_rows(name, {**open_reads(name), read: {"at": at, "ids": ids, "switch": kv_get("switched:" + name)}})
+    return read
+
+
+def reads_waiting(name, reads):
+    """{message: the time of its read} of these open reads: each message that this read still marks as read, or that a
+    press made unread and no session read since. One that a later read has, that the hub itself marked read or that the
+    owner stopped (CHAT_STOPPED) is not of them."""
+    out = {}
+    for read in reads:
+        for n in range(0, len(read["ids"]), 500):
+            some = read["ids"][n:n + 500]
+            for r in read_rows("SELECT id, read_at, extra FROM events WHERE agent=? AND kind='say' AND "
+                               f"id IN ({','.join('?' * len(some))})", (name, *some)):
+                extra = json.loads(r["extra"] or "{}")
+                extra = extra if isinstance(extra, dict) else {}
+                if r["read_at"] == (None if read.get("given") else read["at"]) and \
+                        not any(extra.get(k) is not None for k in CHAT_STOPPED):
+                    out[r["id"]] = min(read["at"], out.get(r["id"], read["at"]))
+    return out
+
+
+def hand_back(name, back, t0, press=False):
+    """Inside a transaction: the messages of `back` ({id: the time of its read}) are unread again, with their notice.
+    In a hold it takes the place of the notice that the press wrote, which no session read: the new one names all of
+    them, with what the previous session sent the owner since."""
+    in_transaction("hand_back")
+    held = kv_get("switching:" + name)
+    if held is not None:
+        DB.execute("UPDATE events SET read_at=? WHERE agent=? AND kind='say' AND read_at IS NULL AND created>=? AND "
+                   "json_extract(extra, '$.handover')='press'", (t0, name, float(held)))
+    ids = sorted(back)
+    most = HANDOVER_NAMED if READ_IDS in helper_features(name) else len(ids) or 1
+    parts = [ids[n:n + most] for n in range(0, len(ids), most)]
+    event_rows([(name, "say", None, handover_notice(name, part, min(back[i] for i in part)),      # it is about no task
+                 {"handover": "press"} if press else None) for part in parts], t0)
+    for part in parts:
+        DB.execute(f"UPDATE events SET read_at=NULL WHERE id IN ({','.join('?' * len(part))})", tuple(part))
+
+
+def press_reads(name, t0):
+    """Inside the transaction that begins a switch, before its hold is written: each open read is unread again now, so
+    the hub that ends the switch gives them all, also one of an older release. No read is closed after it: the end of a
+    turn that comes in the hold can be of a turn that read nothing, and a message can have new words by then."""
+    book = open_reads(name)
+    if book:
+        hand_back(name, reads_waiting(name, book.values()), t0, press=True)
+        open_reads_rows(name, {read: dict(e, given=True) for read, e in book.items()})
+
+
+def return_reads(name):
+    """Before a report closes a read: an open read from before the last switch's end was left by an older hub, which
+    ended that switch and did not know it. What it still marks as read is unread again. A switch that this hub ends
+    leaves none (record_status)."""
+    book, last = open_reads(name), kv_get("switched:" + name)
+    left = {read: e for read, e in book.items() if e["switch"] == last}
+    if len(left) < len(book) and not manager_held(name):
+        with area("state"), transaction():
+            hand_back(name, reads_waiting(name, [e for read, e in book.items() if read not in left and
+                                                 not e.get("given")]), now())
+            open_reads_rows(name, left)
+
+
+def close_reads(name, finished):
+    """The reads that the session's record shows before its last normal turn end are finished (fleet.finished_reads):
+    by their ids alone, never by a time, and none while a switch holds the messages (press_reads)."""
+    book = open_reads(name)
+    left = {read: e for read, e in book.items() if read not in finished}
+    if len(left) < len(book) and not manager_held(name):
+        with transaction():
+            open_reads_rows(name, left)
 
 
 def handover_ids(name, reported):
@@ -3445,11 +3551,13 @@ def account_ready_for_machine(team, account_id, machine, runtime):
     return missing
 
 
-def runtime_switch(name, team=None, to=None, account=None):
+def runtime_switch(name, team=None, to=None, account=None, busy=NOT_READ):
     """{"to", "ready", "missing", "busy", "rules"}: whether the owner can switch the agent to another runtime now.
     When `to` is None, evaluates the legacy 2-runtime switch_target(runtime) (codex <-> claude). When `to` is given
     (owner feature runtime_switch_multi), evaluates switching `name` to any target runtime in RUNTIMES (including ACP
-    runtimes with model accounts), returning per-agent structural `blockers` and `requires_account`."""
+    runtimes with model accounts), returning per-agent structural `blockers` and `requires_account`.
+    `busy`: what the caller read with switch_busy(name) in the same moment (team_line_settings); a switch gives none,
+    so it reads that itself."""
     t = team or TEAM
     a = t["agents"].get(name) or {}
     runtime = a.get("runtime")
@@ -3522,7 +3630,7 @@ def runtime_switch(name, team=None, to=None, account=None):
     rules = switch_rules(name, a, to) if (not manager or runtime_fact(to, "manager")) else []
     if rules:
         missing.append("wakeup_rules_depend")
-    busy = switch_busy(name)
+    busy = switch_busy(name) if busy is NOT_READ else busy
     if busy:
         missing.append("agent_busy")
     out = {"to": to, "ready": not missing, "missing": missing, "busy": busy, "rules": rules}
@@ -3532,11 +3640,12 @@ def runtime_switch(name, team=None, to=None, account=None):
     return out
 
 
-def runtime_switch_targets(name, team=None):
-    """Per-agent readiness map {runtime: runtime_switch(..., to=runtime)} across every other runtime in RUNTIMES."""
+def runtime_switch_targets(name, team=None, busy=NOT_READ):
+    """Per-agent readiness map {runtime: runtime_switch(..., to=runtime)} across every other runtime in RUNTIMES.
+    `busy`: as for runtime_switch."""
     t = team or TEAM
     current = (t["agents"].get(name) or {}).get("runtime")
-    return {rt: runtime_switch(name, t, to=rt) for rt in RUNTIMES if rt != current}
+    return {rt: runtime_switch(name, t, to=rt, busy=busy) for rt in RUNTIMES if rt != current}
 
 
 def save_runtime(agent, body):
@@ -3669,6 +3778,7 @@ def save_runtime(agent, body):
         DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                    ("runtime_since:" + agent, str(t0)))
         if a.get("role") == "manager":      # its messages wait for its new session (manager_held)
+            press_reads(agent, t0)
             DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                        ("switching:" + agent, str(t0)))
     if acp_target or (new_account and lifecycle.model_account(team, a)):

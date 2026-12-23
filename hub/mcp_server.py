@@ -3380,10 +3380,18 @@ KIT_TOOLS = ("grant_access", "add_mcp_server", "move_agent", "set_agent_model", 
              "change_team")     # F15: an order commits the profile files (profile_order_make)
 
 
+# The tools that only read, for seconds on a large fleet: call_tool checks their session under LOCK, and in that same
+# hold begins the moment of the records (state_moment) that their function then reads from, with no lock held. A
+# function here writes nothing (a read connection refuses it), and all that it reaches reads the team through
+# team_read. Under LOCK see_capacity held every writer of the owner's hub for up to 24 seconds (23 December 2026, DR-1).
+MOMENT_TOOLS = ("see_capacity",)
+
+
 def tool_reads_ahead(name, args):
-    """call_tool, before the LOCK of a tool: the configuration ref's files that its function reads under LOCK
-    (kit_reads_ahead). see_capacity reads every profile, and so does create_task, for the start text of the task's
-    owner, which names what each agent that it can write to looks after (team_start_text)."""
+    """call_tool, before the LOCK of a tool: the configuration ref's files that its function reads under LOCK, or in
+    its moment (MOMENT_TOOLS), with kit_reads_ahead. see_capacity reads every profile, and so does create_task, for
+    the start text of the task's owner, which names what each agent that it can write to looks after
+    (team_start_text)."""
     if name == "change_team":
         team_plan_search_ahead(args)
     elif name == "see_capacity":
@@ -3739,15 +3747,22 @@ def call_tool(agent, name, args, context=None):
                     github_repos_ahead(call_repos(name, args))      # the App's reading, and its list where it decides
                     # A tool that commits team.json takes the turn of the hub's writes first (KIT_TOOLS), so that it
                     # waits for an owner's write that runs its git now instead of being refused (kit_flying).
-                    with kit_lock() if name in KIT_TOOLS else LOCK:
-                        if conversation_context(agent, context):
-                            conversation_fence(agent, context)
-                        elif chat_context(agent, context):
-                            chat_fence(agent, context)
-                        elif role in ("worker", "lead") or own:
-                            fence(agent, tid, context)
-                            gate(agent, tid, name, args)
-                        text = fn(agent, args)
+                    with contextlib.ExitStack() as moment:
+                        with kit_lock() if name in KIT_TOOLS else LOCK:
+                            if conversation_context(agent, context):
+                                conversation_fence(agent, context)
+                            elif chat_context(agent, context):
+                                chat_fence(agent, context)
+                            elif role in ("worker", "lead") or own:
+                                fence(agent, tid, context)
+                                gate(agent, tid, name, args)
+                            if name in MOMENT_TOOLS:
+                                # without a read connection it takes LOCK again, and so keeps it until the read ends
+                                moment.enter_context(state_moment())
+                            else:
+                                text = fn(agent, args)
+                        if name in MOMENT_TOOLS:
+                            text = fn(agent, args)
                 log(agent, f"{name} ok")
                 # The last gate before any text reaches a session. Each tool that renders stored words masks its
                 # own (memory_said, search_knowledge), but a tool that only reads a column masked nothing: a

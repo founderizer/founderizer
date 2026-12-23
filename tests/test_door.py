@@ -920,7 +920,8 @@ class Callers(Served):
         path = os.path.join(self.root, "shop.conf")
         with open(path, "wb") as f:
             f.write(b"server { listen 127.0.0.1:8080; }\n")
-        code, out = self.ops("web-1", "file", "/etc/nginx/conf.d/shop.conf", "0644", "root", "--content", path)
+        # round 5 (T-8641): no file install writes nginx's settings, so the example is a file of an app's tree
+        code, out = self.ops("web-1", "file", "/var/www/shop/shared/shop.conf", "0644", "root", "--content", path)
         self.assertEqual(code, 0, out)
         self.assertEqual(self.stubs.ssh_calls[-1][3], b"server { listen 127.0.0.1:8080; }\n")
 
@@ -1294,7 +1295,12 @@ class Refusals(DoorCase):
             with self.subTest(path=path):
                 self.assertEqual(self.decide("web-1", "file", path, "0644", "root", content=b"x").kind, "refused")
         self.assertEqual(self.decide("web-1", "file", "/etc/nginx/conf.d/shop.conf", "0644", "root", content=b"x").kind,
+                         "refused")         # round 5 (T-8641): nginx's master opens what its settings name, as root
+        self.assertEqual(self.decide("web-1", "file", "/etc/ufw/user.rules", "0644", "root", content=b"x").kind,
                          "own")
+        # round 5 (T-8641): ufw's state goes by its own form, which the door checks with the host's table
+        self.assertEqual(self.decide("web-1", "ufw-state", "logging", "low").kind, "own")
+        self.assertEqual(self.decide("web-1", "ufw-state", "reset").kind, "refused")
 
     def test_cluster_forms_that_code_refuses_in_rendered_output(self):
         old = "kind: Deployment\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n" \
@@ -1656,8 +1662,8 @@ class Refusals(DoorCase):
                 self.assertEqual((d.kind, d.host, d.business), (kind, "fleet-1", "one"))
         rule_only = "fleet-1 is rule-only: it holds the fleet's own keys, so only rule forms run there, and no file install"
         for op, args, content, why in (
-                ("exec", ["systemctl", "status"], None, rule_only), ("script", [], b"id\n", rule_only),
-                ("file", ["/etc/x.conf", "0644", "root"], b"x", rule_only),
+                ("exec", ["ls", "/etc"], None, rule_only), ("script", [], b"id\n", rule_only),
+                ("file", ["/var/www/shop/shared/x.conf", "0644", "root"], b"x", rule_only),     # round 5: no nginx
                 ("run", [], b"id\n", rule_only), ("install", ["htop"], None, rule_only),
                 ("look", [], b"cat /etc/hostname\n",
                  "fleet-1 is rule-only: it holds the fleet's own keys, so no look runs there")):
@@ -6287,15 +6293,17 @@ class HostPath(DoorCase):
     def test_a_file_install_reaches_ops_root_with_the_sha256_of_its_bytes(self):
         data = b"server { listen 8080; }\n"
         me = pwd.getpwuid(os.getuid()).pw_name
-        got = self.call(ONE, "web-1", "file", "/etc/nginx/shop.conf", "0640", me, content=data)
+        target = "/var/www/shop/shared/shop.conf"      # round 5 (T-8641): no file install writes nginx's settings
+        os.makedirs(self.host + os.path.dirname(target), exist_ok=True)
+        got = self.call(ONE, "web-1", "file", target, "0640", me, content=data)
         self.assertEqual((got["ok"], got["kind"], got.get("out")),
-                         (True, "own", f"/etc/nginx/shop.conf installed ({len(data)} bytes)\n"), got)
-        self.assertEqual(slurp(self.host + "/etc/nginx/shop.conf"), data)
-        self.assertEqual(os.stat(self.host + "/etc/nginx/shop.conf").st_mode & 0o777, 0o640)
+                         (True, "own", f"{target} installed ({len(data)} bytes)\n"), got)
+        self.assertEqual(slurp(self.host + target), data)
+        self.assertEqual(os.stat(self.host + target).st_mode & 0o777, 0o640)
         argv = self.commands[0]
         self.assertEqual((argv[0], argv[-2]), ("ssh", "ops-agent@100.64.1.1"))
         self.assertEqual(json.loads(base64.b64decode(argv[-1])),
-                         {"v": 1, "op": "file", "args": ["/etc/nginx/shop.conf", "0640", me],
+                         {"v": 1, "op": "file", "args": [target, "0640", me],
                           "sha256": hashlib.sha256(data).hexdigest()})
 
 
@@ -8097,7 +8105,7 @@ EVENTS = [
     ("an OAuth client that scans the private network: revoke it", "tailscale:net", "oauth-client",
      ["revoke", "kQ2xY7"], None, "own"),
     ("alert noise: the new rules file", "web-1", "file", ["/etc/prometheus/rules/audit.yml", "0644", "root"],
-     b"groups: []\n", "own"),
+     b"groups: []\n", "refused"),        # round 5 (T-8641): promtool reads it as root; the run form writes it
     ("the same: Prometheus reloads after promtool", "web-1", "monitoring-reload", [], None, "rule"),
     ("a PHP advisory: the packages of a host", "web-1", "packages", [], None, "read"),
     ("the same: what listens on a host", "logs-1", "listen", [], None, "read"),

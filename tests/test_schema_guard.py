@@ -358,6 +358,53 @@ class StartingHub(unittest.TestCase):
         self.assertEqual(self.made_reads(path, "acme/newapp"),
                          ([False], [["SEARCH door_record USING INDEX door_record_made (<expr>=?)"]]))
 
+    def model_reads(self, path):
+        """What reported_model says of each agent of the test below on the records at `path`, main and screen, and the
+        plans of the statement that it ran itself (made_reads), each different one once."""
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        kept, says, plans = query_plans.Kept(db), {}, []
+        with patch.object(hub, "DB", kept):
+            for agent in ("ada", "bob", "cy"):
+                for screen in (False, True):
+                    said = hub.reported_model(agent, screen=screen)
+                    says[agent, screen] = said and (said["model"], said["effort"], said["at"])
+                    plan = query_plans.plan_lines(db, *kept.ran[-1])    # after its read of runtime_since
+                    if plan not in plans:
+                        plans.append(plan)
+        return says, plans
+
+    def test_a_start_gives_older_records_the_index_of_the_models_that_sessions_reported(self):
+        """DR-23 (B-638): GET /ui/team asks reported_model twice for each agent, and each ask
+        read every session record of the agent's tasks. The hub's own start makes the index, reported_model's own
+        statement then takes the model records of those tasks from it and sorts nothing, and it says what it said."""
+        path = fleet_database(self.root / "older.db")
+        db = sqlite3.connect(path)
+        db.executemany("INSERT INTO tasks(id,title,state,owner,needs) VALUES(?,'a task','completed',?,?)",
+                       [(2, "ada", "none"), (3, "ada", "screen"), (4, "ada", None), (5, "bob", "shell"), (6, "cy", None)])
+        db.execute("INSERT INTO kv(k,v) VALUES('runtime_since:bob','25')")
+        rows = [(2, "model", "old", 10), (4, "model", "later task", 11), (3, "model", "on screen", 12),
+                (5, "model", "before the switch", 20), (2, "model", "newest", 21), (3, "tool_call", "no", 22),
+                (4, "session", "no", 23), (5, "session", "no", 30), (6, "session", "no", 31)]
+        db.executemany("INSERT INTO thread_events(id,task,attempt,session,seq,type,data,created) VALUES(?,?,1,'s',?,?,?,?)",
+                       [(n, task, n, kind, json.dumps({"model": model, "effort": "high"}), created)
+                        for n, (task, kind, model, created) in enumerate(rows, 1)])
+        db.commit()
+        db.close()
+        right = {("ada", False): ("newest", "high", 21), ("ada", True): ("on screen", "high", 12),
+                 ("bob", False): None, ("bob", True): None, ("cy", False): None, ("cy", True): None}
+        says, plans = self.model_reads(path)
+        self.assertEqual(says, right)
+        self.assertNotIn("thread_model_of", str(plans))                                         # the fault
+        _, base = self.start(path)
+        self.assertEqual(get(base + "/ui/health?db=a-fleet")[1]["hub"]["schema"], [])           # no step refused
+        says, plans = self.model_reads(path)
+        self.assertEqual(says, right)
+        self.assertEqual(plans, [["SEARCH thread_events USING INTEGER PRIMARY KEY (rowid=?)", "SCALAR SUBQUERY 1",
+                                  "SEARCH t USING INDEX task_owner_state (owner=?)",
+                                  "SEARCH te USING COVERING INDEX thread_model_of (task=?)"]])
+
 
 # ---------------------------------------------------------------- the whole update run
 

@@ -1153,6 +1153,174 @@ class Capacity(OwnerAPI):
         self.assertIn("big spend the same allowance", hub.allowance_ahead("deva")[0])
         self.assertIsNone(hub.account_group("pma"))                   # no reading, so no account identity
 
+    # ---- the capacity is read from a moment of the records (DR-1)
+    def wal(self):
+        """The records in WAL mode with read connections, as main() runs the hub."""
+        self.assertEqual(hub.wal_on(), (True, None))
+        hub.readers_for(self.path)
+        self.addCleanup(hub.readers_for, None)
+
+    def writer_during(self, read, write):
+        """read() while hub.capacity_view stands still at its start, and a writer that comes then: (the writer took
+        LOCK within 2 seconds and did write(), what read() gave). The read goes on once the writer is done or gave
+        up, so all that it reads for its view is read after the write."""
+        reading, wrote, got, real = threading.Event(), threading.Event(), [], hub.capacity_view
+
+        def slow(*args, **kwargs):
+            reading.set()
+            wrote.wait(10)
+            return real(*args, **kwargs)
+        with patch.object(hub, "capacity_view", slow):
+            reader = threading.Thread(target=lambda: got.append(read()), daemon=True)
+            reader.start()
+            took = False
+            try:
+                self.assertTrue(reading.wait(10))
+                took = hub.LOCK.acquire(timeout=2)
+                if took:
+                    try:
+                        write()
+                    finally:
+                        hub.LOCK.release()
+            finally:
+                wrote.set()
+                reader.join(30)
+        return took, got[0]
+
+    def capacity_reads(self):
+        """{name: a read of the capacity by the tool or by the owner's route}, with one clock and one load of the hub's
+        own machine for all of them, so that two reads of the same records are equal."""
+        for thing, name, value in ((hub, "now", lambda at=hub.now(): at), (hub, "HUB_LOAD", {"at": None, "load": None}),
+                                   (hub.lifecycle, "machine_load", lambda platform: dict.fromkeys(
+                                       hub.lifecycle.LOAD_KEYS, 1))):
+            held = patch.object(thing, name, value)
+            held.start()
+            self.addCleanup(held.stop)
+        return {"see_capacity": lambda: self.call("manager", "see_capacity", {}),
+                "GET /ui/capacity": lambda: self.request("/ui/capacity?db=test-generation")}
+
+    def test_a_writer_does_not_wait_for_a_reading_of_the_capacity(self):
+        """see_capacity and GET /ui/capacity read from a moment of the records (state_moment): a writer that comes
+        while one runs takes LOCK at once and commits, and the answer is of the moment before that write. Under LOCK
+        their reads held every writer of the owner's hub 34 times in 7 hours, for up to 24 seconds (23 December
+        2026)."""
+        later = self.baseline()
+        self.wal()
+        for n, (name, read) in enumerate(self.capacity_reads().items()):
+            with self.subTest(name):
+                before = read()
+
+                def write():
+                    hub.kv_set("another writer", name)
+                    self.reading("deva", self.limits(DEVA, 60 + n, later))
+                took, during = self.writer_during(read, write)
+                self.assertTrue(took, f"the writer waited for {name}")
+                self.assertEqual(hub.kv_get("another writer"), name)
+                self.assertEqual(during, before)
+                self.assertNotEqual(read(), before)         # the next read has the write
+
+    def test_a_reading_of_the_capacity_names_the_team_of_its_own_moment(self):
+        """A change of team.json that is applied while the capacity is read is in the next answer, whole, and in no
+        part of this one: each part of the view and of its text reads the team through team_read. The bug: beside the
+        rows and the agents of its moment, an answer gives the accounts, the secrets, their notes and grants, or the
+        servers of the team of now."""
+        self.baseline()
+        third = LOGIN_A.replace("1", "3", 1)        # a grant that is not in seo's profile
+        hub.TEAM.update(accounts={"codex-main": {"provider": "openai", "title": "Codex"}},
+                        logins={LOGIN_A: {"title": "Shop admin", "note": "the old shop", "note_by": "owner"}, third: {}},
+                        servers={"vps": {"kind": "linux", "user": "fleet"}},
+                        resources={"repo:acme/site": {"max": "write"}, "repo:acme/own": {"owner": True}})
+        agents, addresses = hub.TEAM["agents"], hub.TEAM["addresses"]
+        agents["seo"]["secrets"] = {LOGIN_A: "use", third: "use"}
+        agents["big"].update(account="codex-main", can=["shell", "browser"])
+        addresses["vps"] = addresses["w4"]          # seo and big: one address, and big's own task holds its desktop
+        hub.q("INSERT INTO tasks(title,owner,requester,state,needs) VALUES('Shop','big','manager','working','browser')")
+        self.wal()
+        reads, team = self.capacity_reads(), json.loads(json.dumps(hub.TEAM))
+        changed = json.loads(json.dumps(team["agents"]))
+        changed["seo"].pop("secrets")
+        changed["deva"].update(machine="vps", secrets={LOGIN_A: "use"})
+        new = {"accounts": {"codex-main": {"provider": "anthropic", "title": "Another"}},
+               "logins": {LOGIN_A: {"title": "Bank", "note": "another shop", "note_by": "owner"}}, "agents": changed,
+               "addresses": {"owner": addresses["owner"], "hub": addresses["hub"], "w9": "127.0.0.10"},
+               "servers": {}, "resources": {}, "hub": {"machine": "w4", "port": 8765}}
+        for name, read in reads.items():
+            before = read()
+            for key, value in new.items():
+                took, during = self.writer_during(read, lambda: hub.TEAM.update({key: value}))
+                hub.TEAM[key] = json.loads(json.dumps(team[key]))
+                with self.subTest(name, changed=key):
+                    self.assertTrue(took, f"the change waited for {name}")
+                    self.assertEqual(during, before)
+
+    def test_a_session_that_ends_just_before_the_capacity_is_read_reads_stop(self):
+        """The checks of the session run again under LOCK after the files are read ahead, and the read begins in the
+        same hold of LOCK: a lead's task that was restarted or stopped, or records of another generation, meanwhile
+        read STOP, and no capacity is read for it. The bug: a tool outside call_tool's LOCK skips these checks."""
+        self.baseline()
+        self.wal()
+        ahead, tasks = hub.kit_reads_ahead, [self.create("manager", "pma", why="pma leads seo") for _ in range(3)]
+        ends = {"restarted": lambda tid: hub.q("UPDATE tasks SET attempt=attempt+1 WHERE id=?", (tid,)),
+                "stopped": lambda tid: hub.q("INSERT INTO holds(task,kind,by,state,created,attempt) VALUES(?,'stop',"
+                                             "'owner','stopped',?,1)", (tid, hub.now())),
+                "of another generation": lambda tid: hub.kv_set("db_id", "another")}
+        for tid, (how, end) in zip(tasks, ends.items()):
+            with self.subTest(how):
+                context = ("test-generation", f"T-{tid}", 1)
+                text, error = hub.call_tool("pma", "see_capacity", {}, context)
+                self.assertFalse(error, text)
+
+                def ended(*args, **kwargs):
+                    end(tid)
+                    return ahead(*args, **kwargs)
+                with patch.object(hub, "kit_reads_ahead", ended), \
+                        patch.object(hub, "capacity_view", side_effect=AssertionError("read")) as view:
+                    text, error = hub.call_tool("pma", "see_capacity", {}, context)
+                self.assertTrue(error and text.startswith("STOP: "), text)
+                view.assert_not_called()
+
+    def test_the_capacity_that_a_session_may_read_is_the_same_outside_the_lock(self):
+        """With and without a read connection, an old attempt of a task reads STOP, a lead reads its own team and no
+        other agent, and a session that a contact drives reads no email. The bug: a check of who reads that holds only
+        under LOCK."""
+        later = self.baseline()
+        for name, key in (("seo", SEO), ("deva", DEVA), ("big", SHARED)):
+            self.reading(name, dict(self.limits(key, 1, later), account_email=f"{name}@example.com"))
+        self.capacity_reads()
+        own, asked = (self.create("manager", "pma", why="pma leads seo") for _ in "ab")
+        hub.q("UPDATE tasks SET source_conversation=1 WHERE id=?", (asked,))
+        old = ("test-generation", f"T-{own}", 0)
+        got = []
+        for wal in (False, True):
+            if wal:
+                self.wal()
+            with self.subTest(read_connection=wal):
+                stopped, error = hub.call_tool("pma", "see_capacity", {}, old)
+                self.assertTrue(error and stopped.startswith("STOP: "), stopped)
+                lead, contact = self.call("pma", "see_capacity", {}, own), self.call("pma", "see_capacity", {}, asked)
+                self.assertFalse(lead[1] or contact[1], lead[0] + contact[0])
+                for word in ("seo", "deva", "seo@example.com", "deva@example.com"):
+                    self.assertIn(word, lead[0])
+                for word in ("pmb", "big"):
+                    self.assertNotIn(word, lead[0] + contact[0])
+                self.assertIn("deva", contact[0])
+                self.assertNotIn("@example.com", contact[0])
+                got.append((stopped, lead, contact))
+        self.assertEqual(got[0], got[1])
+
+    def test_the_line_of_a_profile_that_another_read_clears_at_once_is_still_given(self):
+        """responsible_line keeps each line for the reads that follow, and two reads outside LOCK share what it keeps:
+        one that clears it just after the other kept its line takes nothing from that other's answer. The bug: a
+        KeyError in the middle of a reading of the capacity."""
+        class Cleared(dict):
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value)
+                self.clear()
+        rev = hub.kit_revision(fresh=True)
+        with patch.object(hub, "_responsible", Cleared()):
+            self.assertEqual(hub.responsible_line("seo", rev), "Its own work.")
+        self.assertEqual(hub.responsible_line("seo", rev), "Its own work.")
+
     # ---- git reads outside the lock
     def test_the_reads_of_the_profiles_run_no_git_under_the_lock_and_read_the_owners_new_commit(self):
         """GET /ui/capacity, /ui/profiles, /ui/team and /ui/resources, see_capacity and create_task read the

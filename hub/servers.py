@@ -769,13 +769,13 @@ def mac_desktop_sweep():
 
 def server_names(team=None):
     """The servers, in the order of team.json "addresses": every machine but the owner's own computer."""
-    return [m for m in (team or TEAM).get("addresses") or {} if m != "owner"]
+    return [m for m in (team or team_read()).get("addresses") or {} if m != "owner"]
 
 
 def server_agents(name, team=None):
     """The agents on this server, in team order. An agent with no server yet is on none (unplaced), also not on the
     hub's machine that its entry names until it has one."""
-    return [n for n, a in ((team or TEAM).get("agents") or {}).items()
+    return [n for n, a in ((team or team_read()).get("agents") or {}).items()
             if a.get("machine") == name and a.get("placed") is not False]
 
 
@@ -835,7 +835,7 @@ def server_load(name, reading, t0):
     """A server's load (lifecycle.machine_load) with when it was read, or None: the hub's own machine measured by the
     hub itself, which needs no service there, and every other server as its own service measured it at its newest
     reading."""
-    if name == (TEAM.get("hub") or {}).get("machine"):
+    if name == (team_read().get("hub") or {}).get("machine"):
         if HUB_LOAD["at"] is None or not 0 <= t0 - HUB_LOAD["at"] < HUB_LOAD_KEEP:
             HUB_LOAD.update(at=t0, load=lifecycle.machine_load(sys.platform))
         return dict(HUB_LOAD["load"], at=HUB_LOAD["at"])

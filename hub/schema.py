@@ -1043,6 +1043,9 @@ def migrate(schema_stepped=False):
         # the repositories that the door made, in the words of door_made's read, which the capacity reads ask once for
         # each repository under LOCK: with no index each ask read the door's whole record. A migrated column, so here
         "CREATE INDEX IF NOT EXISTS door_record_made ON door_record(lower(made)) WHERE made IS NOT NULL",
+        # the model that each session reported, for reported_model's two reads of each agent on the owner's team page:
+        # with no index each one read every record of the agent's tasks. With `created` it opens the newest record alone
+        "CREATE INDEX IF NOT EXISTS thread_model_of ON thread_events(task, id, created) WHERE type='model'",
     ]:
         sql_step(statement, problems)
     chat_stop_uid_migrate(problems)
@@ -1270,6 +1273,66 @@ def stand_in(text, first="  "):
     return first + "\n  ".join(text.splitlines())
 
 
+def read_shown(n, start, text, line):
+    """(what a read gives of one message, hidden characters removed, tag characters among them, the failure's log line
+    or ""). start: the words in place of a start event's text. line: its Handoff line, or None."""
+    removed, tags, failed = 0, 0, ""
+    if not start:
+        text, removed, tags, failed = hidden_counted(text, "read_messages")
+    return (f"Message M-{n}:\n" + (f"{mask_message(line)}\n" if line and not start else "") +
+            stand_in(start or mask_message(text)), removed, tags, failed)
+
+
+def read_order(rows):
+    """The manager's unread messages in the order of its reads: the notices of a hand-over first, an older hub's too,
+    because the messages that they are about can fill the reads after them."""
+    return sorted(rows, key=lambda r: (not r["text"].startswith(HANDOVER_SAID), r["id"]))
+
+
+def switch_period(agent):
+    """The end of the manager's last runtime switch ("" for none), or None in a switch's hold. A read that began in a
+    hold, or in another period than the one of its marks, is the previous session's, whose answer nobody may get: it
+    marks nothing, so the new session's messages stay unread."""
+    return None if manager_held(agent) else kv_get("switched:" + agent) or ""
+
+
+def read_sizes(agent):
+    """(bytes of a read's answer without its messages, {(id, text): the bytes that this message adds}) for the
+    manager's next read, or None when its helper reports no read ids: such a read has no limit. The sizes are of the
+    finished words, after the masks, which run outside the lock (t_read_messages); so they come before the read marks
+    anything, and a message that is not among them waits for the next read."""
+    with LOCK:
+        if READ_IDS not in helper_features(agent):
+            return None
+        rows = read_order(read_rows("SELECT * FROM events WHERE agent=? AND kind='say' AND read_at IS NULL AND "
+                                    f"{EVENTS_NOT_ANSWER}", (agent,)))[:READ_MOST]
+        handed, key = message_handoffs(agent, rows), secret_key()
+        rest = OWNER_CHAT_GUIDANCE + asks_block(agent) + people_elsewhere_text(agent)
+    with logins_held(key):
+        # its first lines and the line about hidden characters are under 400 bytes
+        rest, sizes = 400 + len(mask_message(rest).encode(errors="replace")), {}
+        size = rest
+        for r in rows:
+            shown = read_shown(r["id"], None, r["text"], handed.get(r["id"]))[0]
+            size += sizes.setdefault((r["id"], r["text"]),
+                                     len(shown.encode(errors="replace")) + len(f", M-{r['id']}") + 2)
+            if size > READ_BYTES:
+                break
+    return rest, sizes
+
+
+def read_fits(rows, sizes):
+    """(the messages of this read, those that wait for the next one): at most READ_MOST in READ_BYTES of answer, and
+    always at least one."""
+    size, sizes = sizes
+    rows = read_order(rows)
+    for n, r in enumerate(rows):
+        size += sizes.get((r["id"], r["text"]), READ_BYTES)
+        if n and (n == READ_MOST or size > READ_BYTES):
+            return rows[:n], rows[n:]
+    return rows, []
+
+
 def t_read_messages(agent, a):
     """The read is the receipt. A helper wake-up is never a receipt. Each message of a read, and the team directory
     that an owner chat's first read begins with, is masked on its own (mask_message), so a login that the mask cannot
@@ -1280,13 +1343,15 @@ def t_read_messages(agent, a):
     no lock. Each message loses its hidden characters before its mask (hidden_counted), and one line at the end says
     how many."""
     with LOCK:
-        window = conversation_context(agent)
+        window, period = conversation_context(agent), switch_period(agent)
     if window:                                  # a locked window with another person: its own messages only
         return conversation_read(agent)
     reader = None
     # the fleet manager's standing session, and never an answer session of the manager (B5's way up), which reads its
     # own task's messages as a worker's session does
     standing = agents()[agent].get("role") == "manager" and context_task(getattr(CALL, "context", None)) is None
+    sizes = read_sizes(agent) if standing and period is not None and not chat_context(agent) else None
+    wait, read_id = [], None
     with LOCK:
         if chat_context(agent):
             chat_fence(agent)
@@ -1315,10 +1380,14 @@ def t_read_messages(agent, a):
             rows = [r for r in rows if ((r["kind"] != "task" and not json.loads(r["extra"] or "{}").get("steer")) or
                     json.loads(r["extra"] or "{}").get("attempt", 1) == t["attempt"]) and not takeover_held(r)]
         else:
-            if manager_held(agent):         # owner feature runtime_switch: only the new session reads them
+            # owner feature runtime_switch: only the new session reads them. The press and the end of a switch take LOCK
+            # too, so none comes between this check and the marks
+            if period is None or period != switch_period(agent):
                 return "No unread messages. Wait for the next signal."
             rows = q(f"SELECT * FROM events WHERE agent=? AND kind='say' AND read_at IS NULL AND {EVENTS_NOT_ANSWER} "
                      "ORDER BY id", (agent,))
+            if sizes and rows:
+                rows, wait = read_fits(rows, sizes)
             # Which runtime's standing session read each one (handover_ids). No read comes during a switch's hold, so
             # the agent's runtime is the reader's.
             reader = agents()[agent].get("runtime")
@@ -1340,6 +1409,11 @@ def t_read_messages(agent, a):
                     extra = json.loads(r["extra"] or "{}")
                     q("UPDATE events SET extra=? WHERE id=?",
                       (json.dumps(dict(extra if isinstance(extra, dict) else {}, read_by=reader)), r["id"]))
+            if sizes and rows:
+                read_id = open_read_rows(agent, [r["id"] for r in rows], read_at)       # open until its turn ended
+            for r in wait:      # a quiet message comes with the next read, and this one was it: now it wakes
+                if json.loads(r["extra"] or "{}").get("quiet"):
+                    q("UPDATE events SET extra=json_remove(extra, '$.quiet') WHERE id=?", (r["id"],))
             if first:           # chat apps round 2: the read of an agent's message is its receipt
                 q(f"UPDATE agent_messages SET read_at=COALESCE(read_at,?) WHERE event_id IN "
                   f"({','.join('?' * len(first))})", (now(), *first))
@@ -1370,7 +1444,10 @@ def t_read_messages(agent, a):
                 # The first line names the messages: after a switch the helper finds them there in the previous
                 # session's conversation file (fleet.read_ids), where no message text can stand in for that line. The
                 # guidance is about the owner's own words, so it comes with them and not with every read.
-                head = ("Unread messages: " + ", ".join(f"M-{r['id']}" for r in rows) + ".\n\n"
+                # The second line is the read's own id: the helper reports it once a turn that has it ended normally.
+                head = ("Unread messages: " + ", ".join(f"M-{r['id']}" for r in rows) + ".\n"
+                        + (f"Read id: {read_id}.\n" if read_id else "")
+                        + (f"{len(wait)} more wait for your next read_messages.\n" if wait else "") + "\n"
                         + (OWNER_CHAT_GUIDANCE if any(r["text"].startswith("[owner") for r in rows) else ""))
             elif chat_context(agent):
                 # owner feature chat_stop: an owner chat's answer names its messages in the same first line, so that
@@ -1395,13 +1472,11 @@ def t_read_messages(agent, a):
         for n, start, text in said:
             if not start and conversation_event_head(text):
                 conversation_head(conversation_event_head(text))
-            if not start:
-                text, gone, tag, failed = hidden_counted(text, "read_messages")
-                removed, tags = removed + gone, tags + tag
-                if failed:
-                    print(f"{agent}: {failed}", flush=True)
-            shown.append(f"Message M-{n}:\n" + (f"{mask_message(handed[n])}\n" if n in handed and not start else "")
-                         + stand_in(start or mask_message(text)))
+            words, gone, tag, failed = read_shown(n, start, text, handed.get(n))
+            removed, tags = removed + gone, tags + tag
+            if failed:
+                print(f"{agent}: {failed}", flush=True)
+            shown.append(words)
         out = head + team + "\n\n".join(shown) + people
         if removed:
             print(f"{agent}: read_messages: removed {removed} hidden characters (tag characters: {tags})", flush=True)

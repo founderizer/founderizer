@@ -516,13 +516,13 @@ class ManagerSwitch(OwnerAPI):
         code, answer = self.report("codex", manager_handover={"claude": unfinished})
         self.assertEqual((code, answer["handover_done"]), (200, True))  # the helper can forget it now
         handed = hub.t_read_messages("manager", {})                     # the new session's first read
-        self.assertIn("did not finish before the switch", handed)
+        self.assertIn("may not have finished before the switch", handed)
         self.assertIn("rule 9", handed)
         self.assertIn("[owner] Answer me, please.", handed)
         self.assertEqual(hub.t_read_messages("manager", {}), HELD)
         self.assertEqual(self.switch("claude")[0], 200)                 # the next switch hands over only what its
         self.report("claude")                                           # helper reports: here nothing
-        self.assertNotIn("did not finish", hub.t_read_messages("manager", {}))
+        self.assertNotIn("may not have finished", hub.t_read_messages("manager", {}))
         # Grok runs a manager's session too (Wave 4B), so a start's hand-over can have a "grok" list
         # (fleet.start_handover). Bug: the hub refuses each status report that has it, so the switch back from Grok
         # never ends, the manager stays held, and the message that Grok's stopped turn read stays read by nobody.
@@ -730,7 +730,7 @@ class ManagerSwitch(OwnerAPI):
         self.report("codex", manager_bound=True, manager_handover={"claude": [old]})
         text = hub.t_read_messages("manager", {})
         self.assertLess(text.index(f"Message M-{old}:\n  [owner] Do X."), text.index("[owner] Cancel X."))
-        self.assertIn(f"The previous manager session read M-{old}, but its turn did not finish", text)
+        self.assertIn(f"The previous manager session read M-{old}, but its turn may not have finished", text)
         self.assertEqual(text.count("Do X."), 1)                        # once, in its own place
 
     def test_a_later_commit_that_only_origin_has_closes_an_update(self):

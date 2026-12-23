@@ -124,7 +124,9 @@ ENV = {"PATH": PATH, "LANG": "C.UTF-8", "SYSTEMD_PAGER": "", "PAGER": "cat", "DE
 OUT_MAX = 64 * 1024          # bytes of output that go back to the door
 FILE_MAX = 1024 * 1024       # bytes of one file install
 SCRIPT_MAX = 256 * 1024      # bytes of one script or run, the door's own cap of a call's content
-SCRIPT_WAIT = 3000           # seconds that a script or a run may take: the door's session waits 3600
+SCRIPT_WAIT = 3000           # seconds that a run may take: the door's session waits 3600
+# A box ends before the countdown that its form armed, so no box writes while the timer's restore runs (box, fire)
+BOX_SECONDS = ROLLBACK_AFTER - 60
 ARGS_MAX = 64
 ARG_MAX = 4096
 VACUUM = "500M"              # journalctl --vacuum-size, fixed
@@ -158,14 +160,16 @@ REFUSED_PROGRAMS = {
     "containerd", "runc", "kubectl", "k3s", "helm", "crontab", "at", "batch", "chpasswd", "chsh", "dd", "hexdump",
     "od", "strings", "make", "cmake", "gcc", "cc", "ld", "tar", "cpio", "zip", "unzip", "git", "apt", "apt-get",
     "snap", "pip", "pip3", "npm", "npx", "yarn", "pnpm", "cargo", "go", "java", "dotnet", "mono", "R", "Rscript",
-    "julia", "swipl", "visudo", "ops-root", "tailscale"}
+    "julia", "swipl", "visudo", "ops-root", "tailscale",
+    "busctl", "gdbus", "dbus-send", "systemctl", "systemd-analyze",
+    "varlinkctl", "systemd-sysext", "systemd-confext", "portablectl"}
 REFUSED_ARGS = {"-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls", "--exec"}
 # Paths that no file install writes and that an exec command sees read-only: this file and its own, ops-agent's
 # files, the second sshd, the login files and the preload list (DevOps plan, "The host login"). And the door's own
 # settings, state and code, where a door runs on a host that it manages (door.sh).
 PROTECTED = ("/usr/local/sbin/ops-root", LIB + "/", ETC + "/", STATE + "/", "/var/lib/ops-agent/",
              "/etc/sudoers.d/ops-agent", "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/sudoers",
-             "/etc/ld.so.preload", "/etc/pam.d/", "/etc/ssh/", "/etc/security/",
+             "/etc/ld.so.preload", "/etc/subuid", "/etc/subgid", "/etc/pam.d/", "/etc/ssh/", "/etc/security/",
              "/etc/systemd/system/" + SSHD_UNIT, "/etc/systemd/system/" + SSHD_UNIT + ".d/", SSHD_FOLDER_KEEP,
              "/etc/systemd/system/" + BOOT_UNIT, "/etc/systemd/system/" + BOOT_UNIT + ".d/",
              SSH_KEEP + "/", "/usr/local/lib/founderizer-kit/",
@@ -189,48 +193,89 @@ PROTECTED += RUNTIME_ETC
 # links, the certificates' hooks, OpenSSL's settings, and Python's and Perl's own settings and modules (the next install
 # or purge runs them), the hooks of a new kernel, the network and certbot (renew-certs runs them), and who may run what
 # as root. No file install writes in them, and the box sees them read-only: an app's unit comes by unit-new, its sudoers
-# line and its release helper by app-new, and the rest by the run form, with the owner's yes. Each box first makes every
-# absent one (hold_root_runs), as for RUNTIME_ETC. Unlike PROTECTED, an exec command names them, and same, covers and
-# drop take them. A root daemon's own settings stay the agent's to write, even where one can load code (nginx's
-# load_module).
+# line and its release helper by app-new, and the rest by the run form, with the owner's yes. The box writes only
+# BOX_WRITES, so this list is its second line; each box first makes an absent one (hold_root_runs). Unlike PROTECTED,
+# an exec command names them, and same, covers and drop take them. No setting that a root daemon or root boot code
+# loads is the box's or the file form's to write (BOX_WRITES): each goes by a form of its own, outside the box, with
+# its checks (ufw-state, vhost-new), or by the run form. The lines here for nginx's and ufw's files are a second line
+# beside "/" read-only: no written folder holds one of them (BOX_RULE_FILES, round 6).
 ROOT_RUNS = (
     "/etc/systemd/system/", "/etc/systemd/system.control/", "/etc/systemd/system.attached/", "/etc/systemd/user/",
     "/etc/systemd/system.conf", "/etc/systemd/system.conf.d/", "/etc/systemd/user.conf", "/etc/systemd/user.conf.d/",
     "/etc/systemd/system-generators/", "/etc/systemd/system-environment-generators/", "/etc/systemd/user-generators/",
     "/etc/systemd/user-environment-generators/", "/run/systemd/", "/etc/tmpfiles.d/", "/run/tmpfiles.d/",
-    "/etc/binfmt.d/", "/run/binfmt.d/", "/etc/init.d/", "/etc/rc.local", "/etc/udev/rules.d/", "/etc/modprobe.d/",
+    "/etc/binfmt.d/", "/run/binfmt.d/", "/etc/init.d/", "/etc/rc.local", "/etc/udev/rules.d/", "/run/udev/rules.d/",
+    "/etc/modprobe.d/",
     "/etc/cloud/", "/var/lib/cloud/", "/etc/acpi/",
     "/etc/crontab", "/etc/cron.d/", "/etc/cron.hourly/", "/etc/cron.daily/", "/etc/cron.weekly/", "/etc/cron.monthly/",
     "/etc/anacrontab", "/var/spool/cron/", "/etc/logrotate.conf", "/etc/logrotate.d/",
     "/etc/sudoers.d/", "/etc/sudo.conf", "/etc/polkit-1/", "/etc/profile", "/etc/profile.d/", "/etc/bash.bashrc",
     "/etc/environment", "/etc/update-motd.d/", "/root/",
     "/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/boot/",
-    "/etc/ld.so.conf", "/etc/ld.so.conf.d/", "/etc/ld.so.cache",
-    "/etc/apt/", "/var/lib/apt/", "/var/cache/apt/", "/var/lib/dpkg/", "/etc/debconf.conf", "/var/cache/debconf/",
-    "/etc/ucf.conf", "/var/lib/ucf/", "/etc/alternatives/", "/etc/ca-certificates/update.d/",
-    "/etc/ca-certificates.conf", "/etc/ssl/openssl.cnf", "/etc/python3/", "/etc/perl/",
+    "/etc/ld.so.conf", "/etc/ld.so.conf.d/", "/etc/ld.so.cache", "/etc/apt/", "/etc/apt/apt.conf", "/etc/apt/apt.conf.d/",
+    "/etc/ssl/openssl.cnf", "/etc/sysctl.conf", "/etc/sysctl.d/", "/etc/default/grub", "/etc/default/grub.d/",
     "/etc/dpkg/", "/etc/kernel/", "/etc/initramfs-tools/", "/etc/needrestart/", "/etc/network/",
-    "/etc/networkd-dispatcher/", "/etc/dhcp/", "/etc/letsencrypt/renewal/", "/etc/letsencrypt/renewal-hooks/", "/etc/letsencrypt/cli.ini")
+    "/etc/networkd-dispatcher/", "/etc/dhcp/", "/etc/letsencrypt/renewal/", "/etc/letsencrypt/renewal-hooks/", "/etc/letsencrypt/cli.ini",
+    # Whole folders, not single files: every file of /etc/default is a unit's EnvironmentFile or a script's source
+    # (LD_PRELOAD, SSHD_OPTS, ufw-init); /etc/alternatives holds the links of awk, iptables and the like; /etc/perl
+    # and /etc/python3* come first in the interpreters' paths (python's by PYTHON_ETC below); update-grub runs
+    # /etc/grub.d, update-ca-certificates its hooks, root's shells /etc/bash_completion.d, the boot /etc/modules, and
+    # dhcpcd and NetworkManager their hooks.
+    "/etc/default/", "/etc/alternatives/", "/etc/perl/", "/etc/python3/", "/etc/grub.d/", "/etc/ca-certificates/",
+    "/etc/bash_completion.d/", "/etc/doas.conf", "/etc/ufw/sysctl.conf", "/etc/modules", "/etc/modules-load.d/",
+    # ufw.service runs these two as root at each boot, and at status and flush-all, when they are executable
+    # (ufw-init-functions), and ufw-init sources ufw.conf as root shell at each boot, whatever it holds: the
+    # ufw-state form writes its two lines; nginx's master loads a module in the main context only, so in nginx.conf
+    # and in what it includes there (modules-enabled, whose links lead into modules-available).
+    "/etc/ufw/before.init", "/etc/ufw/after.init", "/etc/ufw/ufw.conf",
+    "/etc/nginx/nginx.conf", "/etc/nginx/modules-enabled/", "/etc/nginx/modules-available/",
+    "/etc/sysusers.d/", "/etc/dhcpcd.conf", "/etc/dhcpcd.enter-hook", "/etc/dhcpcd.exit-hook",
+    "/etc/NetworkManager/dispatcher.d/",
+    # systemd-sysext, -confext and portabled lay these over /usr, /etc and the units (no socket answers the box:
+    # BOX_FAMILIES); kmod, systemd-sysctl, -sysusers and -modules-load read /run too, and
+    # systemd-shutdown runs /run/initramfs/shutdown as PID 1.
+    "/etc/extensions/", "/run/extensions/", "/var/lib/extensions/", "/run/confexts/", "/var/lib/confexts/",
+    "/etc/portables/", "/run/portables/", "/var/lib/portables/", "/run/modprobe.d/", "/run/sysctl.d/",
+    "/run/modules-load.d/", "/run/sysusers.d/", "/run/initramfs/",
+    # Loaded as root by package runs, outside any box: debconf evals its settings' Driver and Frontend lines, ucf
+    # sources its settings, update-initramfs runs /etc/initramfs/post-update.d, motd-news and 00-header source
+    # lsb-release, and os-release is a link that they follow; dkms builds what its folders hold, and
+    # deb-systemd-helper's and ucf's records say what a later package run enables or keeps. The box writes none of
+    # them anyway (BOX_WRITES): these lines name them for the file form, the hold and look.
+    "/etc/debconf.conf", "/etc/ucf.conf", "/etc/initramfs/", "/etc/lsb-release", "/etc/os-release",
+    "/var/lib/dkms/", "/var/lib/ucf/", "/var/lib/systemd/deb-systemd-helper-enabled/",
+    "/var/lib/systemd/deb-systemd-user-helper-enabled/",
+    # dpkg's and apt's own records, which a later package run trusts: a stat override makes a file setuid, a
+    # diversion or an alternative moves one, and a package list with a .deb in apt's cache installs that .deb; snapd
+    # mounts what its folder holds, and polkit's local rules give root's actions.
+    "/var/lib/dpkg/statoverride", "/var/lib/dpkg/diversions", "/var/lib/dpkg/alternatives/", "/var/lib/apt/",
+    "/var/cache/apt/", "/var/lib/polkit-1/", "/snap/", "/var/lib/snapd/",
+    "/var/lib/dpkg/", "/var/cache/debconf/", "/etc/ca-certificates/update.d/", "/etc/ca-certificates.conf")
+PYTHON_ETC_HELD = tuple(f"/etc/python3.{minor}/" for minor in range(8, 21))     # there or not: python_etc
+ROOT_RUNS += PYTHON_ETC_HELD
 # and, beside them, the log shipper's key file (LOG_SHIP_ENV, below), which its unit reads as root
-
-
-def python_etc(root):
-    """Python's own settings folders, /etc/python3.N, that each root Python run reads at its start: each one that is
-    there, and each from 3.8 to 3.20 also where it is absent, so that a box cannot put one there before its Python
-    comes (the hold makes the absent ones)."""
-    import glob
-    there = {p[len(root):] + "/" for p in glob.glob(glob.escape(root + "/etc") + "/python3.*")}
-    return tuple(sorted(there | {f"/etc/python3.{minor}/" for minor in range(8, 21)}))
-
-
-ROOT_RUNS += python_etc(ROOT)
+# /etc/python3.<n>/sitecustomize.py is what /usr/lib/python3.<n>/sitecustomize.py links to: each version's folder
+# is a place of ROOT_RUNS, the ones of this host by python_etc, and any version's for a file install (root_runs).
+PYTHON_ETC = re.compile(r"/etc/python3(?:\.[0-9]+)?(?:/.*)?")
+# Additional paths that no file install writes and that the box sees read-only: dpkg's whole database, whose status,
+# updates and triggers say which scripts of info/ the next package run runs. exec runs no `dpkg --configure`: those
+# scripts load what the box writes (nginx's settings under `nginx -t`), so a package run that stopped is the run form's.
+FILE_REFUSED = ("/var/lib/dpkg/", "/var/lib/dpkg/info/")
 # The app trees and secret paths of every host, beside the host's own list (HIDDEN_FILE). The door's keys and state
 # are in it (its code is under /opt), and the keys and the store of the central vault on a hub's server.
 HIDDEN = ("/var/www", "/srv", "/opt", "/home", "/root", "/etc/letsencrypt", "/etc/ssl/private", "/etc/credstore",
           "/etc/founderizer", "/var/lib/docker", "/var/lib/containerd", "/var/lib/postgresql", "/var/lib/mysql",
           "/var/lib/redis", "/run/docker.sock", "/var/run/docker.sock", "/run/containerd", "/run/podman",
+          "/run/dbus", "/var/run/dbus", "/run/systemd/private", "/run/systemd/io.systemd.ManagedOOM",
+          "/run/systemd/userdb", "/run/tailscale", "/var/run/tailscale",
+          "/run/snapd.socket", "/run/snapd-snap.socket", "/run/user", "/var/run/user",
           "/var/lib/fleet-vault", "/var/lib/fleet-vault-central", "/var/lib/tailscale", "/etc/tailscale",
-          "/var/backups", "/etc/fleet-door", "/var/lib/fleet-door")
+          "/var/backups", "/etc/fleet-door", "/var/lib/fleet-door",
+          "/var/snap/lxd", "/var/lib/lxd", "/var/lib/incus",      # a privileged container's settings and disks
+          # no socket answers the box (BOX_FAMILIES): these are named too, for look, and as a second line where
+          # systemd-sysext merges over /usr and lxd-installer installs LXD as root
+          "/run/systemd/io.systemd.sysext", "/run/systemd/io.systemd.confext", "/run/lxd-installer.socket",
+          "/run/udev/control")
 # Units that no form starts: systemd's own ways to power a host off, restart it, put it to sleep or open a root
 # console. The reboot form restarts a host, and the door keeps its rules.
 POWER_UNITS = ("systemd-poweroff", "systemd-halt", "systemd-reboot", "systemd-kexec", "systemd-soft-reboot",
@@ -247,8 +292,74 @@ TIMED_PROGRAMS = {"ufw", "nft", "iptables", "ip6tables", "iptables-restore", "ip
 # What the timer restores: sshd's files and every path that arms it, each exactly as it was at the first arm.
 SNAPSHOT = ("/etc/ssh",) + tuple(p.rstrip("/") for p in TIMED_PATHS)
 UFW_INIT = "/lib/ufw/ufw-init"              # ufw.service's own program: force-stop is what `ufw disable` runs
+# CAP_SETFCAP would give a file that the box writes (in /var/log) the capabilities that any later user of it gets,
+# which RestrictSUIDSGID does not see; CAP_SYS_BOOT is kexec_load and reboot. CAP_LINUX_IMMUTABLE would let chattr +i
+# stop the rollback timer's restore; the clock, the kernel's log, process accounting, the MAC policy and the audit
+# rules are no form's (ProtectClock and ProtectKernelLogs in box() are their second line). CAP_CHOWN, CAP_FOWNER and
+# CAP_FSETID are the second line of BOX_CALLS_NO_OP: no owner or mode changes in the box. A deny-list: an allow-list
+# would need each tool's rights read first (NOTE.md).
 CAPS_DROPPED = ("CAP_SYS_ADMIN", "CAP_SYS_PTRACE", "CAP_DAC_READ_SEARCH", "CAP_SETUID", "CAP_SETGID",
-                "CAP_SYS_MODULE", "CAP_SYS_RAWIO", "CAP_MKNOD", "CAP_BPF")
+                "CAP_SYS_MODULE", "CAP_SYS_RAWIO", "CAP_MKNOD", "CAP_BPF", "CAP_SETFCAP", "CAP_SYS_BOOT",
+                "CAP_LINUX_IMMUTABLE", "CAP_SYS_TIME", "CAP_SYSLOG", "CAP_SYS_PACCT", "CAP_MAC_ADMIN",
+                "CAP_MAC_OVERRIDE", "CAP_AUDIT_CONTROL", "CAP_CHOWN", "CAP_FOWNER", "CAP_FSETID")
+# All that the box writes; the rest of the host it sees read-only, or not at all (HIDDEN). A root package run, a boot
+# or a daemon loads code from far more places than any list of them names (/etc/debconf.conf, dkms's folders,
+# deb-systemd-helper's records), so the box writes only these, each for the form or timer that needs it: /var/log
+# for each daemon's and tool's log (only its entries that are root's own, BOX_ROOT_OWN, round 7), and the backups folder (BACKUPS, the box's StateDirectory) for the agent's copies;
+# the locks of ufw and iptables (TIMED_PROGRAMS, under the rollback timer) and their rule files in /etc/ufw and
+# /etc/iptables (TIMED_PATHS), which iptables-restore and ufw read as rules and no root code runs; ufw.conf, which
+# ufw-init sources as shell, is read-only in it (ROOT_RUNS) and the ufw-state form's. No setting that a root daemon
+# or root boot code loads: nginx's master opens each log file that its settings name and loads an engine: library as
+# root (the vhost form checks an app's vhost), netplan's generator runs at each boot, nft's include reads any file,
+# and promtool reads Prometheus' settings as root (the monitoring form): the run form, with the owner's yes, writes
+# those. A new /etc place here needs its proof in ROUTES.md that root loads nothing of it. Its /tmp, /var/tmp,
+# /dev/shm and /run are its own (box). In /etc these are also all that the file form writes (etc_writable). One that
+# is a link, or that leads elsewhere, is not written at all. Of a folder of BOX_RULE_FILES the box writes only the
+# rule files that are there, each by its own line, and not the folder (round 6).
+BOX_WRITES = ("/var/log/", BACKUPS + "/", "/run/ufw.lock", "/run/xtables.lock", "/etc/ufw/", "/etc/iptables/")
+# /etc/ufw holds ufw.conf, sysctl.conf, before.init and after.init, which root runs or sources: a read-only mount of
+# one file inside a written folder goes when anything on the host unlinks or renames over that file (tar's restore,
+# dpkg, ufw-state), and the box would then write the new one. So the box writes only the *.rules files there, which
+# ufw rewrites in place (shutil.copy): an unlink on the host takes the box's write away, never gives it.
+BOX_RULE_FILES = {"/etc/ufw/": ".rules"}
+# /var/log is read-only in the box too (round 7, T-8660 B5). An app's log folder is its account's (unit-new's
+# LogsDirectory, a package's /var/log/redis), and the box, uid 0 with CAP_DAC_OVERRIDE, could rename such a folder to
+# nginx's name, or rename nginx's folder to the name of an app that has none yet, which systemd then gives to the app
+# at its start: either way an account plants a link where nginx's root master opens its logs. So the box writes each
+# folder or plain file directly in /var/log that is root's own, and every folder below it too (BOX_ROOT_OWN), by its
+# own line, and never /var/log itself: a rename of a top-level entry fails (EBUSY on its mount, EROFS in /var/log), and
+# no new name is made there. An entry that is not root's own gets a read-only line of its own. Below a written entry
+# renames still work (sed -i).
+BOX_ROOT_OWN = ("/var/log/",)
+BOX_TREE_MAX = 4096         # folders read below one entry of BOX_ROOT_OWN; more, and the entry is read-only
+BOX_LOCKS = ("/run/ufw.lock", "/run/xtables.lock")      # made empty, 0600, when absent: a lock that the box takes
+# All that the box sees of the host's /run, read-only: where a daemon puts its sockets and its named pipes, which a
+# read-only mount does not close (dmeventd's pipes make it load the library that a request names, and /run/initctl
+# powers the host off). So the box's /run is an empty read-only folder of its own, with these: the resolver's file
+# that /etc/resolv.conf leads to, the folder that says systemd runs the host, udev's records of the disks (lsblk),
+# the logins (who) and nginx's pid file (`nginx -s reload`); and the locks of BOX_LOCKS, written. Each that is there
+# as a folder or a plain file and no link; anything else is not shown.
+BOX_RUN = ("/run/systemd/resolve", "/run/resolvconf", "/run/systemd/system", "/run/udev/data", "/run/utmp",
+           "/run/nginx.pid")
+# The only socket families that the box opens: the network, netlink (ip, ufw's iptables-nft) and raw packets. No
+# AF_UNIX, so no socket file answers it, wherever a root daemon makes one and whatever it is called (systemd's varlink,
+# LXD's, fail2ban's), nor an abstract one; the 32-bit socketcall() and io_uring's own socket operation would pass the
+# family filter, so the box runs only native calls and no io_uring, and it takes no other process's descriptor
+# (pidfd_getfd). A pipe and a socketpair() still work, as do the descriptors that systemd gives it. @reboot is
+# kexec_load and reboot, a second line beside CAP_SYS_BOOT. It makes no symbolic link: root's writers of /var/log
+# (nginx's master, dpkg, apt) follow one, so a link there would lead their next write to any file (ROUTES.md).
+# It changes no owner, ACL or other extended attribute, and makes no named pipe or device node: a written folder given
+# to another account (chown, an ACL) lets that account plant a link for root's writers outside the box, and a pipe
+# where nginx's master or dpkg opens its log stops it (T-8651).
+BOX_FAMILIES = ("AF_INET", "AF_INET6", "AF_NETLINK", "AF_PACKET")
+BOX_CALLS_REFUSED = ("io_uring_setup", "io_uring_enter", "io_uring_register", "pidfd_getfd", "@reboot", "symlink",
+                     "symlinkat", "@chown", "setxattr", "lsetxattr", "fsetxattr", "removexattr", "lremovexattr",
+                     "fremovexattr", "mknod", "mknodat")
+# Nor does it change a mode, for the same reason (chmod 0777 on a written folder), but these report success and do
+# nothing (errno 0), because ufw's own rule write calls chmod with the mode that the file has (shutil.copy). umask is
+# one of them, so the unit's UMask=0077 holds: a mkdir 0777 makes a folder that only root reaches, and a tool that
+# narrows its umask for a secret file gets one that only root reads all the same.
+BOX_CALLS_NO_OP = ("chmod", "fchmod", "fchmodat", "fchmodat2", "umask")
 
 UNIT = re.compile(r"[A-Za-z0-9][A-Za-z0-9@_.:-]{0,99}")
 APP = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
@@ -504,9 +615,15 @@ def check_exec(args):
                       f"script form runs a bash script in the same box")
     if any(a in REFUSED_ARGS or a.startswith("--exec") for a in args[1:]):
         raise Refused("an option that runs a command is never passed")
-    if program == "dpkg" and (len(args) < 2 or args[1] not in ("--audit", "-l", "-L", "-s", "-S")):
-        raise Refused("dpkg runs here only to --audit, -l, -L, -s and -S: a package comes by install, and a "
-                      "half-installed one is set up by the run form, with the owner's yes")
+    if program == "dpkg":
+        if args[0] not in ("dpkg", "/usr/bin/dpkg"):
+            raise Refused("dpkg runs here only as dpkg or /usr/bin/dpkg")
+        if len(args) < 2 or args[1] not in ("--audit", "-l", "-L", "-s", "-S"):
+            raise Refused("dpkg runs here only to --audit, -l, -L, -s and -S: a package comes by install, and a "
+                          "half-installed one is set up by the run form, with the owner's yes")
+        for a in args[2:]:
+            if a.startswith(("--pre-invoke", "--post-invoke", "--admindir", "--root", "--instdir", "--path-")):
+                raise Refused(f"dpkg runs here without {a.split('=', 1)[0]}")
     if program == "find" and any(a == "-delete" or a.startswith("-fprint") for a in args[1:]):
         raise Refused("find runs here without -delete and without -fprint")
     if program == "nginx" and any(a in ("-T", "-c", "-g", "-p") or a.startswith(("-T", "-c", "-g", "-p"))
@@ -563,7 +680,7 @@ def check_file(args):
         raise Refused("the owner is a user, or user:group")
     if protected(path):
         raise Refused(f"{path} is protected: no file install writes it")
-    if root_runs(path):
+    if root_runs(path) or file_refused(path) or not etc_writable(path):
         raise Refused(root_runs_said(path))
     return [path, mode_text, owner]
 
@@ -582,12 +699,52 @@ def protected(path):
 def root_runs(path):
     """True when the path, or where it really leads, is in one of the places where root runs what it finds
     (ROOT_RUNS), or under where one of its folders really leads: no file install writes it."""
-    return listed({norm_abs(path), real(path)}, ROOT_RUNS)
+    names = {norm_abs(path), real(path)}
+    return listed(names, ROOT_RUNS) or any(PYTHON_ETC.fullmatch(name) for name in names)
+
+
+def python_etc(root):
+    """Python's own settings folders, /etc/python3.<n>/, that each root Python run reads at its start, as places of
+    ROOT_RUNS for the box and its hold: one for each /etc/python3.<n> and /usr/lib/python3.<n> folder under root, and
+    each from 3.8 to 3.20 also where it is absent, so that a box cannot put one there before its Python comes (the hold
+    makes the absent ones)."""
+    found = set(PYTHON_ETC_HELD)
+    for top in ("/etc", "/usr/lib"):
+        with contextlib.suppress(OSError):
+            for entry in os.scandir(root + top):
+                if re.fullmatch(r"python3\.[0-9]+", entry.name) and entry.is_dir(follow_symlinks=False):
+                    found.add(f"/etc/{entry.name}/")
+    return tuple(sorted(found))
+
+
+def root_run_places():
+    "ROOT_RUNS with this host's Python folders: what the box sees read-only and its hold makes."
+    return tuple(dict.fromkeys(ROOT_RUNS + python_etc(ROOT)))
+
+
+def file_refused(path):
+    """True when the path, or where it really leads, is in FILE_REFUSED: no file install writes it."""
+    return listed({norm_abs(path), real(path)}, FILE_REFUSED)
+
+
+def etc_writable(path):
+    """True when the path, and where it really leads, is outside /etc or in one of the places of /etc that the box
+    writes (BOX_WRITES): no file install writes anywhere else in /etc, where root loads settings and code from more
+    places than any list names. Both names are checked, so a place that is a link takes only what leads into those
+    places again."""
+    allowed = [p for p in BOX_WRITES if p.startswith("/etc/")]
+    for name in {norm_abs(path), real(path)}:
+        if (name == "/etc" or name.startswith("/etc/")) and not any(
+                name.startswith(p) if p.endswith("/") else name == p for p in allowed):
+            return False
+    return True
 
 
 def root_runs_said(path):
-    return (f"{path} is in a place where root runs what it finds: no file install writes it. An app's unit comes by "
-            f"unit-new, and the rest by the run form, with the owner's yes")
+    return (f"{path} is in a place where root runs what it finds: no file install writes it. In /etc a file install "
+            f"writes only ufw's and iptables' rule files, never ufw.conf. ufw's state comes by ufw-state, an "
+            f"app's vhost by vhost-new, an app's unit by unit-new, and the rest by the run form, with the owner's "
+            f"yes")
 
 
 def listed(names, paths):
@@ -643,17 +800,22 @@ def hold_runtime_folders():
 def hold_root_runs():
     """Before each box: each place where root runs what it finds (ROOT_RUNS) that is absent, in a folder that is
     there, is made as this program's own, so that the box's read-only line for it holds. systemd skips a line whose
-    path is not there, and a box could then make /etc/rc.local, which the next boot runs, or a folder of generators,
-    which each daemon-reload runs. A folder is made 0755, and a file empty and 0644, which runs nothing; an install
+    path is not there, and where the box writes, it could then make it (no written folder holds one since round 6:
+    BOX_RULE_FILES); elsewhere the line is a second one, beside "/" read-only. A folder is made 0755, and a file empty and 0644, which runs nothing; an install
     takes such an empty file away first, so that a package that comes later puts its own there (do_install). The host's
-    top folders (/usr, /root) are always there, and the box never sees a hidden path: neither is made. One that appears
-    meanwhile is there, so its line holds, and one that root cannot make, the box cannot make either. Two are never
-    made empty: debconf stops at an empty /etc/debconf.conf, so an absent one becomes a copy of debconf's own default
-    (DEBCONF_DEFAULT), and with no default the box does not run; an empty /etc/ca-certificates.conf would trust no
-    certificate, so an absent one stays absent: it is there wherever its package is."""
+    top folders (/usr, /root) are always there, and the box never sees a hidden path: neither is made. A protected path
+    or one of FILE_REFUSED is made only in a place that the box writes, where it could make it: elsewhere nothing would
+    (no empty /etc/ld.so.preload, which rootkit checks report). Each lock of BOX_LOCKS that is absent is made empty and
+    0600, so that ufw and iptables take it in the box. One that appears meanwhile is there, so its line holds, and one
+    that root cannot make, the box cannot make either. Two are never made empty: debconf stops at an empty
+    /etc/debconf.conf, so an absent one becomes a copy of debconf's own default (DEBCONF_DEFAULT), and with no default
+    the box does not run; an empty /etc/ca-certificates.conf would trust no certificate, so an absent one stays absent:
+    it is there wherever its package is. RUNTIME_ETC keeps its own hold (hold_runtime_folders)."""
+    writes = box_writes()
+    own = tuple(p for p in PROTECTED + FILE_REFUSED if p not in ROOT_RUNS and p not in RUNTIME_ETC)
     old = os.umask(0o022)
     try:
-        for entry in ROOT_RUNS:
+        for entry in root_run_places() + own:
             name = entry.rstrip("/")
             parent = os.path.dirname(name)
             if parent == "/" or os.path.lexists(P(name)) or not os.path.isdir(P(parent)) or hidden(name) or \
@@ -662,11 +824,17 @@ def hold_root_runs():
             if name == "/etc/debconf.conf":
                 copy_debconf_default()
                 continue
+            if entry in own and not any(name.startswith(w + "/") for w in writes):
+                continue
             with contextlib.suppress(OSError):
                 if entry.endswith("/"):
                     os.mkdir(P(name), 0o755)
                 else:
                     os.close(os.open(P(name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644))
+        for lock in BOX_LOCKS:
+            if os.path.isdir(P(os.path.dirname(lock))) and not os.path.lexists(P(lock)):
+                with contextlib.suppress(OSError):
+                    os.close(os.open(P(lock), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
     finally:
         os.umask(old)
 
@@ -995,6 +1163,7 @@ CHECKS = {
     "env-add": lambda a: check_env(a, "env-add"),
     "runner-new": lambda a: [check_app_name(one(a, "runner-new", "the app's name"))],
     "vhost-new": lambda a: [check_app_name(one(a, "vhost-new", "the app's name"))],
+    "ufw-state": lambda a: check_ufw_state(a),
     "hide": lambda a: check_hide(a),
     "user-memory": lambda a: check_user_memory(a),
     "log-ship": lambda a: check_log_ship(a),
@@ -1664,18 +1833,89 @@ def do_runner_restart(req, data):
     return checked(systemctl("restart", unit), f"{name} restarted")
 
 
+def _empty_dir_fd(dir_fd, root_dev, _depth=0):
+    """Recursively remove every entry inside an open directory descriptor using dir_fd operations only: never follows
+    symlinks and never crosses a filesystem boundary."""
+    if _depth > 128:
+        raise Failed("the work folder is nested too deeply to prune safely")
+    for entry in os.listdir(dir_fd):
+        try:
+            st = os.lstat(entry, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                child_fd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                                   dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as err:
+                if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(entry, dir_fd=dir_fd)
+                    continue
+                raise
+            try:
+                child_st = os.fstat(child_fd)
+                if child_st.st_dev != root_dev:
+                    raise Refused("the work folder crosses a mount point")
+                if (child_st.st_mode & 0o700) != 0o700:
+                    with contextlib.suppress(OSError):
+                        os.fchmod(child_fd, 0o700)
+                _empty_dir_fd(child_fd, root_dev, _depth + 1)
+            finally:
+                os.close(child_fd)
+            with contextlib.suppress(FileNotFoundError):
+                os.rmdir(entry, dir_fd=dir_fd)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(entry, dir_fd=dir_fd)
+
+
 @form("runner-prune", help="empty the work folder of one idle runner")
 def do_runner_prune(req, data):
     unit, folder = idle_runner(req["args"][0])
+    if not folder.startswith("/") or folder.startswith("//") or os.path.normpath(folder) != folder:
+        raise Refused(f"{folder!r} is not a normal absolute path")
     work = os.path.join(folder, "_work")
-    if os.path.isdir(P(work)):
-        for entry in os.listdir(P(work)):
-            target = os.path.join(P(work), entry)
-            if os.path.isdir(target) and not os.path.islink(target):
-                shutil.rmtree(target, ignore_errors=True)
-            else:
-                with contextlib.suppress(OSError):
-                    os.remove(target)
+    try:
+        folder_fd = _open_dir_nofollow(folder)
+    except FileNotFoundError:
+        return f"the work folder of {req['args'][0]} is empty"
+    except OSError as err:
+        if err.errno in (errno.ELOOP, errno.ENOTDIR, errno.EINVAL):
+            raise Refused(f"{folder} is a link or no folder") from None
+        raise
+    try:
+        try:
+            work_fd = os.open("_work", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                              dir_fd=folder_fd)
+        except FileNotFoundError:
+            return f"the work folder of {req['args'][0]} is empty"
+        except OSError as err:
+            if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise Refused(f"{work} is a link or no folder") from None
+            raise
+        try:
+            folder_st = os.fstat(folder_fd)
+            work_st = os.fstat(work_fd)
+            if not ROOT and os.geteuid() == 0:
+                runner = unit_user(unit)
+                try:
+                    runner_uid = pwd.getpwnam(runner).pw_uid
+                except KeyError:
+                    raise Refused(f"{runner} is no user of this host") from None
+                if runner_uid == 0 or folder_st.st_uid != runner_uid or work_st.st_uid != runner_uid:
+                    raise Refused(f"{work} does not belong to {runner}")
+            # st_dev does not see a bind mount of the same file system: the host's own table does
+            inside = sorted(m for m in look_mounts() if m == P(work) or m.startswith(P(work) + "/"))
+            if inside:
+                raise Refused(f"{work} holds a mount point ({inside[0][len(ROOT):]}): the prune does not run")
+            _empty_dir_fd(work_fd, work_st.st_dev)
+        finally:
+            os.close(work_fd)
+    finally:
+        os.close(folder_fd)
     return f"the work folder of {req['args'][0]} is empty"
 
 
@@ -2399,35 +2639,206 @@ def health_user_caps():
 
 # ---- the agent's own forms: a host in fix mode only
 
+ROOT_UID = 0
+
+
+def root_own(path):
+    """True when root alone can write this path, and what the box makes in it: root's (ROOT_UID), no write bit for
+    its group or others, and no ACL entry but the owner's that gives write. (A named entry of an access ACL writes
+    only through its mask, which is the group bits; a default ACL passes its entries to each new file and folder, over
+    the box's UMask.) Not followed when it is a link. False when it cannot be read."""
+    try:
+        st = os.lstat(P(path))
+    except OSError:
+        return False
+    if st.st_uid != ROOT_UID or st.st_mode & 0o022:
+        return False
+    for name in ("system.posix_acl_access", "system.posix_acl_default") if hasattr(os, "getxattr") else ():
+        try:      # a host of this file is Linux; a test on a Mac has no getxattr and no POSIX ACL
+            acl = os.getxattr(P(path), name, follow_symlinks=False)
+        except OSError as e:
+            if e.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+                continue
+            return False
+        if any(int.from_bytes(acl[i:i + 2], "little") != 0x01 and int.from_bytes(acl[i + 2:i + 4], "little") & 0o2
+               for i in range(4, len(acl) - 7, 8)):        # 4 bytes of version, then (tag, perm, id): 2, 2, 4 bytes
+            return False
+    return True
+
+
+def root_own_tree(path):
+    """True when the path is root's own (root_own), and so is each folder below it, read with no link followed and up
+    to BOX_TREE_MAX folders: the box could move a folder of another account below it to where root writes."""
+    if not root_own(path):
+        return False
+    if not stat.S_ISDIR(os.lstat(P(path)).st_mode):
+        return True
+    todo, seen = [path], 0
+    while todo:
+        folder = todo.pop()
+        try:
+            with os.scandir(P(folder)) as it:
+                subs = [folder + "/" + e.name for e in it if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            return False
+        seen += len(subs)
+        if seen > BOX_TREE_MAX or not all(root_own(s) for s in subs):
+            return False
+        todo += subs
+    return True
+
+
+def box_root_own_entries(name):
+    """(written, kept) of one folder of BOX_ROOT_OWN: each folder or plain file directly in it that leads nowhere else
+    and that is root's own all the way down, and each other such folder or file, which gets a read-only line."""
+    written, kept = [], []
+    with contextlib.suppress(OSError):
+        for child in sorted(os.listdir(P(name))):
+            path = name + "/" + child
+            with contextlib.suppress(OSError):
+                mode = os.lstat(P(path)).st_mode
+                if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) or real(path) != path or LOOK_NEVER.search(path):
+                    continue
+                (written if root_own_tree(path) else kept).append(path)
+    return written, kept
+
+
+def box_kept():
+    """The entries of BOX_ROOT_OWN's folders that are not root's own: the box sees each read-only by its own line."""
+    out = []
+    for entry in BOX_ROOT_OWN:
+        name = entry.rstrip("/")
+        if os.path.lexists(P(name)) and real(name) == name and not LOOK_NEVER.search(name):
+            out += box_root_own_entries(name)[1]
+    return out
+
+
+def box_writes():
+    """The places of BOX_WRITES that the box writes on this host: each that is there and leads nowhere else, as a path.
+    A link would make the place that it leads to writable (a planted /etc/nginx -> /etc/cron.d), so it gets no line.
+    Of a folder of BOX_RULE_FILES, each plain file directly in it with the rule files' ending, and never the folder; of
+    a folder of BOX_ROOT_OWN, each entry directly in it that is root's own all the way down, and never the folder."""
+    out = []
+    for entry in BOX_WRITES:
+        name = entry.rstrip("/")
+        if not os.path.lexists(P(name)) or real(name) != name or LOOK_NEVER.search(name):
+            continue
+        if entry in BOX_ROOT_OWN:
+            out += box_root_own_entries(name)[0]
+            continue
+        if entry not in BOX_RULE_FILES:
+            out.append(name)
+            continue
+        with contextlib.suppress(OSError):
+            for child in sorted(os.listdir(P(name))):
+                path = name + "/" + child
+                if child.endswith(BOX_RULE_FILES[entry]) and stat.S_ISREG(os.lstat(P(path)).st_mode) \
+                        and real(path) == path and not LOOK_NEVER.search(path):
+                    out.append(path)
+    return out
+
+
+def box_run(names):
+    """Each of the names that is a folder or a plain file of this host, no link, and leads nowhere else: a named pipe
+    or a socket there is not shown in the box's own /run."""
+    out = []
+    for name in names:
+        with contextlib.suppress(OSError):
+            mode = os.lstat(P(name)).st_mode
+            if (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) and real(name) == name and not LOOK_NEVER.search(name):
+                out.append(name)
+    return out
+
+
 def box(unit):
-    """systemd-run's argv for one transient service in the box of exec and script: the host's app trees and secret
-    paths hidden, the protected paths and the places where root runs what it finds read-only, and the kernel rights
-    dropped that would open them again (DevOps plan, "The host login"). The agent's own copies go to BACKUPS, which
-    the box writes and only root reads: systemd makes it for the service, as its state folder, and names it in
-    $STATE_DIRECTORY. Its callers hold each agent runtime's system folder and each of those places first
-    (hold_runtime_folders, hold_root_runs), before any timer: this builds the argv only."""
+    """systemd-run's argv for one transient service in the box of exec and script. The box writes nothing but the
+    places of BOX_WRITES: "/" is read-only, and each of those places is written through its own line, so a root
+    package run, a boot or a daemon finds nothing of the box's anywhere else, whatever list names its places. The
+    host's app trees and secret paths are hidden; the protected paths and the places where root runs what it finds
+    keep their read-only lines too, as a second line. No written folder holds one of them (BOX_RULE_FILES); one that a
+    host's own hidden list puts under a written place is its own mount point, and a folder between it and its written
+    place is pinned by a BindPaths line, so `mv` fails with EBUSY. No socket file answers the box, wherever it is (BOX_FAMILIES); its
+    /tmp, /var/tmp, /dev/shm and System V and POSIX IPC are its own, and its /run is its own, read-only, with only
+    BOX_RUN and BOX_LOCKS of the host's, so no daemon's named pipe is there either; it sees no terminal of the host
+    (/dev/pts), and runs with none (--pipe). The kernel rights are dropped that would open these again
+    (DevOps plan, "The host login"). Known limit while the box runs as UID 0: a root script can still traverse `/proc/<pid>/root` of another root process with a subset of
+    capabilities, and can signal a root daemon, which reads its own settings again (ROUTES.md row E); removing UID 0
+    from the box is the structural round. The agent's own copies go to BACKUPS, which the box writes and only root
+    reads: systemd makes it for the service, as its state folder, and names it in $STATE_DIRECTORY. Its callers hold
+    each agent runtime's system folder, each of those places and the locks first (hold_runtime_folders,
+    hold_root_runs), and check box_calls_known, before any timer: this builds the argv only. It changes no owner,
+    mode, ACL or attribute and makes no pipe or device node (BOX_CALLS_REFUSED, BOX_CALLS_NO_OP), and it ends within
+    BOX_SECONDS, before the countdown that its form armed; a fire stops any box that still runs (fire)."""
     props = ["PrivateDevices=yes", "NoNewPrivileges=yes", "ProtectKernelModules=yes", "ProtectKernelTunables=yes",
-             "ProtectControlGroups=yes", "RestrictSUIDSGID=yes", "LockPersonality=yes",
+             "ProtectControlGroups=yes", "ProtectProc=invisible", "RestrictSUIDSGID=yes", "LockPersonality=yes",
+             "ProtectClock=yes", "ProtectKernelLogs=yes", "RestrictNamespaces=yes",
              "CapabilityBoundingSet=~" + " ".join(CAPS_DROPPED),
+             "RestrictAddressFamilies=" + " ".join(BOX_FAMILIES), "SystemCallArchitectures=native",
+             "SystemCallErrorNumber=EPERM",
+             "SystemCallFilter=~" + " ".join(BOX_CALLS_REFUSED + tuple(c + ":0" for c in BOX_CALLS_NO_OP)),
+             "UMask=0077", f"RuntimeMaxSec={BOX_SECONDS}", "TimeoutStopSec=5", "KillMode=control-group",
+             "SendSIGKILL=yes",
+             "PrivateTmp=yes", "TemporaryFileSystem=/dev/shm", "TemporaryFileSystem=/run:ro", "PrivateIPC=yes",
+             "InaccessiblePaths=-/dev/pts",
              "StateDirectory=" + BACKUPS.removeprefix("/var/lib/"), "StateDirectoryMode=0700"]
-    props += [f"InaccessiblePaths=-{p}" for p in hidden_paths()]
-    props += [f"ReadOnlyPaths=-{p.rstrip('/')}" for p in PROTECTED + ROOT_RUNS]
+    hidden_list = hidden_paths()
+    ro_clean = [p.rstrip("/") for p in PROTECTED + root_run_places() + FILE_REFUSED]
+    writes = [w for w in box_writes() if not w.startswith("/run/")]
+    pins = set()
+    for target in set(hidden_list) | set(ro_clean):
+        for top in writes:
+            cur = os.path.dirname(target)
+            while cur.startswith(top + "/"):
+                pins.add(cur)
+                cur = os.path.dirname(cur)
+    props += [f"BindPaths=-{p}" for p in sorted(pins)]
+    props += [f"InaccessiblePaths={look_word('-' + p)}" for p in hidden_list]
+    props += [f"ReadOnlyPaths=-{p}" for p in ro_clean]
+    props += [f"ReadOnlyPaths={look_word('-' + p)}" for p in box_kept()]     # their own mounts: no rename (B5)
+    props += ["ReadOnlyPaths=-/"] + [f"ReadWritePaths={look_word('-' + p)}" for p in writes]
+    props += [f"BindReadOnlyPaths=-{p}" for p in box_run(BOX_RUN)] + [f"BindPaths=-{p}" for p in box_run(BOX_LOCKS)]
     argv = ["systemd-run", "--pipe", "--wait", "--collect", "--quiet", "--unit", unit]
     for p in props:
         argv += ["--property", p]
     return argv
 
 
+BOX_UNITS = ("ops-root-exec-", "ops-root-script-")      # box()'s units, by their callers; a fire stops each
+FCHMODAT2_KERNEL = (6, 6)       # the first Linux with fchmodat2
+
+
+def box_calls_known():
+    """systemd skips a name of its filter that this host's libseccomp does not know, so a kernel with fchmodat2 and a
+    libseccomp older than it (Ubuntu 22.04 with a 6.8 kernel) would leave the box a call that changes a mode. Refused
+    then, before any timer: such a host takes the run form, with the owner's yes."""
+    if os.uname().sysname != "Linux":
+        return
+    release = tuple(int(n) for n in re.findall(r"[0-9]+", os.uname().release)[:2])
+    if release < FCHMODAT2_KERNEL:
+        return
+    try:
+        lib = ctypes.CDLL("libseccomp.so.2")
+        lib.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+        known = lib.seccomp_syscall_resolve_name(b"fchmodat2") >= 0
+    except (OSError, AttributeError):
+        known = False
+    if not known:
+        raise Refused("this host's libseccomp does not know fchmodat2, which its kernel has, so the box could change "
+                      "a mode: the run form, with the owner's yes, works here")
+
+
 @form("exec", kind="own", window="restart", help=f"one command, no shell, in the box: a service that hides the app "
                                                  f"trees, where copies go to {BACKUPS}")
 def do_exec(req, data):
     args = req["args"]
+    box_calls_known()
+    refuse_while_fire()
     hold_runtime_folders()          # before the timer: a refusal here arms nothing that the door would not end
     hold_root_runs()
     said = ""
     if os.path.basename(args[0]) in TIMED_PROGRAMS:
         said = arm_timer() + "\n"
-    status, out = run(box(f"ops-root-exec-{os.getpid()}") + ["--", *args])
+    status, out = run(box(BOX_UNITS[0] + str(os.getpid())) + ["--", *args], timeout=BOX_SECONDS + 30)
     return said + checked((status, out), out or "done")
 
 
@@ -2447,9 +2858,12 @@ def run_script(name, req, data, boxed):
     run. The rollback timer is armed first, whatever the script does, because no code reads in a script whether it
     changes the firewall, the network or sshd; the door ends the countdown when the host answers it after the script,
     and a host that does not answer gets them back. The script's file is in this file's own folder, which the box reads
-    and never writes, and it goes when the script ends."""
+    and never writes, and it goes when the script ends. A script in the box ends within BOX_SECONDS, before the
+    countdown that it armed; a run takes up to SCRIPT_WAIT."""
     data = script_bytes(req, data, name)
     if boxed:
+        box_calls_known()
+        refuse_while_fire()
         hold_runtime_folders()      # before the timer: a refusal here arms nothing that the door would not end
         hold_root_runs()
     said = arm_timer() + "\n"
@@ -2462,7 +2876,7 @@ def run_script(name, req, data, boxed):
             f.write(data)
         argv = box(unit) if boxed else ["systemd-run", "--pipe", "--wait", "--collect", "--quiet", "--unit", unit]
         status, out = run(argv + [f"--setenv={k}={v}" for k, v in ENV.items()] + ["--", "/bin/bash", path],
-                          timeout=SCRIPT_WAIT)
+                          timeout=BOX_SECONDS + 30 if boxed else SCRIPT_WAIT)
     finally:
         with contextlib.suppress(OSError):
             os.remove(P(path))
@@ -4278,8 +4692,9 @@ def look_writes():
 @contextlib.contextmanager
 def look_away(seconds):
     """For the rollback timer's restore, which puts files back as new files: the looks' lock, alone, when it comes
-    within `seconds`, and no lock after that. The restore never waits for a form that writes, which can be the very
-    script that the countdown guards and which keeps looks out by itself; a look ends within its own limit."""
+    within `seconds`, and no lock after that. A look ends within its own limit. The fire waits for the host's lock, and
+    so for a form that writes, only up to FIRE_LOCK_WAIT: the form that holds it can be the very script that the
+    countdown guards, and that script keeps looks out by itself."""
     with lock_file(LOOK_GATE) as gate, lock_file(LOOK_LOCK) as lock:
         end = time.monotonic() + seconds
         for held in (gate, lock):
@@ -4625,7 +5040,8 @@ def check_hide(args):
 def do_install(req, data):
     # An empty file that a box's hold made (hold_root_runs) gives way to the one that a package brings: dpkg keeps a
     # file that it finds where its own goes (--force-confold), so a later cron would start with an empty /etc/crontab
-    for name in (p for p in ROOT_RUNS if not p.endswith("/")):
+    # (/etc only: dpkg's own records, such as an empty /var/lib/dpkg/statoverride, stay)
+    for name in (p for p in ROOT_RUNS if not p.endswith("/") and p.startswith("/etc/")):
         with contextlib.suppress(OSError):
             st = os.lstat(P(name))
             if stat.S_ISREG(st.st_mode) and st.st_size == 0 and st.st_uid == os.geteuid():
@@ -4649,6 +5065,79 @@ def do_purge(req, data):
     if keep:
         raise Refused(f"the purge would remove {keep}, which the door's way in needs")
     return detached("purge", ["apt-get", "purge", "-y", "-o", "DPkg::Lock::Timeout=600", *req["args"]])
+
+
+# ---- ufw's state (T-8641)
+#
+# ufw-init sources /etc/ufw/ufw.conf as root shell at each boot, so the box sees it read-only (ROOT_RUNS) and no file
+# install writes it; `ufw enable`, `ufw disable` and `ufw logging` rewrite it, so they run here, outside the box,
+# under the rollback timer. Before and after, ufw.conf holds nothing but comments, empty lines and its ENABLED and
+# LOGLEVEL lines, as ufw writes them: one with anything else is refused, and one that ufw left so goes back as it was.
+
+UFW_CONF = "/etc/ufw/ufw.conf"
+UFW_LEVELS = ("off", "on", "low", "medium", "high", "full")
+UFW_CONF_LINE = re.compile(rb"|#[\x20-\x7e\t]*|ENABLED=(?:yes|no)|LOGLEVEL=(?:" + "|".join(UFW_LEVELS).encode() + rb")")
+UFW_CONF_MAX = 64 * 1024
+
+
+def check_ufw_state(args):
+    if args in (["enable"], ["disable"]) or (len(args) == 2 and args[0] == "logging" and args[1] in UFW_LEVELS):
+        return list(args)
+    raise Refused(f"ufw-state takes enable, disable, or logging and one of {', '.join(UFW_LEVELS)}")
+
+
+def ufw_conf():
+    """(bytes or None when absent, mode, problem or None): ufw.conf read with no link followed. A problem: it is no
+    plain file of root's that only root can change, or a line is not one that ufw writes."""
+    try:
+        fd = os.open(P(UFW_CONF), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, 0o644, None
+    except OSError:
+        return None, 0, f"{UFW_CONF} is a link or cannot be read"
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        data = f.read(UFW_CONF_MAX + 1)
+    mode = stat.S_IMODE(st.st_mode)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or mode & 0o022 or len(data) > UFW_CONF_MAX:
+        return data, mode, f"{UFW_CONF} is no plain file of root's that only root can change"
+    for number, line in enumerate(data.split(b"\n"), 1):
+        if not UFW_CONF_LINE.fullmatch(line):
+            return data, mode, f"line {number} of {UFW_CONF} is not a comment, ENABLED=yes|no or LOGLEVEL=<level>"
+    return data, mode, None
+
+
+@form("ufw-state", kind="own", window="restart", help="ufw enable, disable or logging <level>, outside the box and "
+                                                      "under the rollback timer, when ufw.conf holds only its "
+                                                      "ENABLED and LOGLEVEL lines")
+def do_ufw_state(req, data):
+    args = req["args"]
+    before, mode, problem = ufw_conf()
+    if problem:
+        raise Refused(f"{problem}: the run form, with the owner's yes, can set it right")
+    said = arm_timer() + "\n"
+    status, out = run(["ufw", "--force", "enable"] if args == ["enable"] else ["ufw", *args])
+    _after, _mode, problem = ufw_conf()
+    if problem:
+        if before is None:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(P(UFW_CONF))
+        else:
+            # a name that nobody knows first, and the mode set on the open file: nothing by a path that can change
+            fd, new = tempfile.mkstemp(prefix="ufw.conf.ops-root-", dir=os.path.dirname(P(UFW_CONF)))
+            try:
+                with open(fd, "wb") as f:
+                    f.write(before)
+                    os.fchmod(f.fileno(), mode)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(new, P(UFW_CONF))
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.remove(new)
+                raise
+        raise Failed(said + f"ufw left {problem}, so it is back as it was")
+    return said + checked((status, out), out.strip() or "done")
 
 
 @form("passwd-lock", kind="own", help="passwd -l of one user, never root's or ops-agent's")
@@ -4680,7 +5169,8 @@ def do_file(req, data):
     real_path = real_parent.rstrip("/") + "/" + os.path.basename(path)
     if protected(path) or protected(real_path):
         raise Refused(f"{path} is protected: no file install writes it")
-    if root_runs(path) or root_runs(real_path):
+    if (root_runs(path) or root_runs(real_path) or file_refused(path) or file_refused(real_path)
+            or not etc_writable(path) or not etc_writable(real_path)):
         raise Refused(root_runs_said(path))
     said = ""
     if any(target == p.rstrip("/") or target.startswith(p) for target in (path, real_path) for p in TIMED_PATHS):
@@ -5755,6 +6245,9 @@ def vhost_problem(app, text, port):
                 return f"{name} writes to /var/log/nginx only, or is off", None, []
         elif name in VHOST_PATHS:
             return f"{name} names a file that nginx opens as root, which an app's vhost does not", None, []
+        elif "ssl" in name or any(a.startswith("engine:") for a in args):
+            return (f"{name} is a TLS setting, which nginx's master reads as root (engine: loads a library): an "
+                    f"app's vhost listens on loopback behind the tunnel and needs none"), None, []
     if len(ports) != 1:
         return "the vhost listens on one port of its own, on 127.0.0.1 and [::1]", None, []
     vport = ports.pop()
@@ -6125,7 +6618,7 @@ def at_boot():
     with lock_file(LOCK_FILE) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if countdown_lost():
-            whole = fire()
+            whole = fire(lock_held=True)
             print("the reboot ended a rollback countdown: " + ("the files are back as at its first arm" if whole else
                                                               "tar could not put every file back"))
 
@@ -6189,7 +6682,36 @@ def cancel_timer():
         "the rollback timer is off, and no snapshot waited: its fire or a boot put the files back, or nothing armed it"
 
 
-def fire():
+FIRE_LOCK_WAIT = BOX_SECONDS + 60      # how long a fire waits for the host's lock, and no longer
+FIRING = STATE + "/firing"             # a fire's mark, made before its stop: then a form asks systemd (refuse_while_fire)
+
+
+def rollback_running():
+    """True while the rollback timer's own service runs (a fire): its state, as systemd says it."""
+    state = systemctl("is-active", TIMER_UNIT + ".service")[1].strip()
+    return state in ("active", "activating", "deactivating", "reloading", "refreshing")
+
+
+def refuse_while_fire():
+    """Under the host's lock, before a box: no box starts while a fire puts files back, also when the fire did not get
+    the lock within FIRE_LOCK_WAIT (T-8660 B4). The unit's state decides; the fire's mark only says when to ask, and
+    it comes before the fire's stop, so a box that started before it is stopped, or holds the lock that the fire waits
+    for. A mark that no fire still runs for (a killed fire) goes."""
+    if not os.path.lexists(P(FIRING)):
+        return
+    if not rollback_running():
+        with contextlib.suppress(OSError):
+            os.remove(P(FIRING))
+        return
+    raise Refused("the rollback timer is putting the firewall, the network and sshd back now, and no box starts "
+                  "before it ends: try again in a few minutes")
+
+
+def stop_boxes():
+    systemctl("stop", *[u + "*.service" for u in BOX_UNITS])     # bounded by their TimeoutStopSec and SIGKILL
+
+
+def fire(lock_held=False):
     """The timer fired, or a boot found a countdown that the reboot ended: systemd's failed states first (one past
     revert failed on the start limit), then the files exactly as at the first arm, and what applies them. systemd reads
     its units again (a tailscaled drop-in, and sshd's socket from its Port), and netplan applies when its files changed.
@@ -6197,7 +6719,47 @@ def fire():
     every rule; ufw, whose own restart skips a ufw that its file says is not enabled, so a changed ufw.conf stops it
     first; netfilter-persistent only when /etc/iptables changed, as its start replaces whole tables, Docker's too. Then
     the Tailscale version, as its downgrade can need the network, and Tailscale and the door's own sshd after it. True
-    when tar put every file back."""
+    when tar put every file back. No box writes while tar puts files back: each box that still runs is stopped first
+    (BOX_UNITS), so the form that waits on it ends; then the fire takes the host's lock (at_boot holds it already),
+    stops the boxes again (one whose form went away) and holds the lock to its end, so no queued exec or script starts
+    a box meanwhile. A form that holds the lock past FIRE_LOCK_WAIT is no box form (a box ends within BOX_SECONDS): a
+    run or a package form, which is root outside the box. The fire then goes on without the lock, and an exec or a
+    script that comes meanwhile is refused (refuse_while_fire)."""
+    with contextlib.suppress(OSError):
+        os.makedirs(os.path.dirname(P(FIRING)), mode=0o700, exist_ok=True)
+        open(P(FIRING), "w").close()
+    try:
+        return fire_locked(lock_held)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(P(FIRING))
+
+
+def fire_locked(lock_held):
+    """fire's stop of the boxes and its host lock, up to FIRE_LOCK_WAIT, then fire_back."""
+    stop_boxes()
+    if lock_held:
+        return fire_back()
+    try:
+        held = lock_file(LOCK_FILE)
+    except (Refused, OSError):
+        return fire_back()          # no lock to take: the files go back all the same, and the forms refuse
+    with held as lock:
+        end = time.monotonic() + FIRE_LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                if time.monotonic() > end:
+                    return fire_back()
+                time.sleep(0.5)
+                continue
+            stop_boxes()
+            return fire_back()
+
+
+def fire_back():
+    """fire's work after the boxes are stopped."""
     folder = P(STATE + "/rollback")
     snapshot = os.path.join(folder, "snapshot.tar")
     run(["systemctl", "reset-failed"])
