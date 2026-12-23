@@ -300,6 +300,7 @@ SITES = {
     'phone_task': {'hub_changed': 1, 'no_such_task': 1},
     'prepare_server_agent': {'no_such_agent': 1, 'no_such_server': 1, 'server_no_service': 1, 'server_silent': 1},
     'profile_unknown_file': {'knowledge_unread': 1},
+    'records_packed': {'copy_over_format': 1},     # a packed copy: its zip has no room for the records' gzip member
     'refresh_page': {'knowledge_unread': 1},
     'remove_agent': {'chat_account_from_tool': 1, 'no_such_agent': 1, 'team_changed': 1},
     'remove_server': {'no_such_server': 1, 'team_changed': 1},
@@ -685,7 +686,7 @@ class Places(unittest.TestCase):
                 for function, codes in sorted(SITES.items()) for code, count in sorted(codes.items())
                 if found.get(function, {}).get(code, 0) < count]
         self.assertEqual(lost, [])
-        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 260)
+        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 261)
 
     def test_the_english_of_a_sentence_of_the_table_is_written_nowhere_else_in_hub_py(self):
         """One code for each sentence: a place that writes the sentence by hand again has no code. A new place of one

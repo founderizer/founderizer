@@ -1237,6 +1237,12 @@ EGRESS_PAGE = 200               # rows of each agent on GET /ui/hosts when no ag
 EGRESS_ONE_AGENT = 5000         # rows of the one agent that GET /ui/hosts?agent=<name> names
 EGRESS_AGENT_ROWS = 20000       # rows that the hub keeps for one agent; past it a new one counts as EGRESS_MORE: the
                                 # rows that the hub has stay, so an agent cannot push its own record out with new names
+EGRESS_LOCAL_PORTS = 32768      # from this port on, the ports of the agent's own machine (class "local") are one port,
+                                # 0, in its rows: Linux gives a program that asks for any free port one of 32768 to
+                                # 60999, and no port from 49152 on is registered for a service, so such a port does
+                                # not name one, and each start of a test server on a new one took a row of
+                                # EGRESS_AGENT_ROWS for ever. A port below it names a service and keeps its row, as
+                                # does each port of another machine
 EGRESS_AGENT_NAMES = 50000      # full names that the hub keeps for one agent; past it no new one, and `over` says so
 EGRESS_AGENT_VIAS = 20000       # rows of egress_vias that the hub keeps for one agent; past it no new one (the
                                 # connection still counts in egress_hosts)
@@ -1327,8 +1333,9 @@ def egress_row(r, agents_here):
     # too (a value with '/', '+' or '=' in a label comes escaped); the hub keeps it in lower case
     plain = re.sub(r"\\([0-9]{3})", lambda m: chr(int(m.group(1)) % 256), host)
     host = host.lower() if not secret_hit(host, plain) else EGRESS_HELD   # before the transaction: secret_hit reads
-    return dict(agent=r["agent"], host=host, port=port, verdict=verdict, cls=cls, via=via,
-                **dict(zip(("dns", "conns", "up", "down"), numbers)), first=float(times[0]), last=float(times[1]))
+    return dict(agent=r["agent"], host=host, port=0 if cls == "local" and port >= EGRESS_LOCAL_PORTS else port,
+                verdict=verdict, cls=cls, via=via, **dict(zip(("dns", "conns", "up", "down"), numbers)),
+                first=float(times[0]), last=float(times[1]))
 
 
 def egress_keep(server, gate, rows, other_users, table=False, counted=True):
@@ -1413,7 +1420,9 @@ EGRESS_COLUMNS = ("domain", "port", "verdict", "cls", "dns", "conns", "up", "dow
 def hosts_view(agent=None):
     """GET /ui/hosts: each server's gate as its service last read it, and each agent's rows, the newest first. With an
     agent: that agent's rows only, each with its full names. `names` is counted here, from the kept names of the
-    row's agent and domain, and `over` says that more names came than the hub keeps."""
+    row's agent and domain, and `over` says that more names came than the hub keeps. `more` is the number of rows that
+    the list leaves out, `rest` says how to read them, and `hosts_count` is the number of all rows: a list shorter than
+    its count is the mark by which the owner's tools, those from before it too, say that an answer is not complete."""
     servers = [{"server": r["server"], "gate": json.loads(r["gate"]) if r["gate"] else None,
                 "other_users": r["other_users"], "reported": r["reported"]}
                for r in q("SELECT server,gate,other_users,reported FROM egress_servers ORDER BY server")]
@@ -1440,13 +1449,49 @@ def hosts_view(agent=None):
         for r in rows:
             row = {k: r[k] for k in EGRESS_COLUMNS}
             row.update(names=counted.get(r["domain"], 0), over=1 if r["domain"] in over else 0)
+            if r["cls"] == "local" and r["port"] == 0 and r["domain"] != EGRESS_MORE:
+                row["ports_from"] = EGRESS_LOCAL_PORTS     # all ports of the own machine from this one on (egress_row)
             if agent:
                 row["full_names"] = full.get(r["domain"], [])
             hosts.append(row)
         shown, _, at = name.partition(":deleted:")     # a deleted agent's records, once its name went free
-        out.append(dict({"agent": shown, "hosts": hosts, "more": max(0, total - len(rows))},
-                        **({"deleted": float(at)} if at else {})))
+        rest = ("The hub keeps the older rows, but no read gives them." if agent or at else
+                f"A read with agent={shown} gives its newest {EGRESS_ONE_AGENT} rows.")
+        out.append(dict({"agent": shown, "hosts": hosts, "hosts_count": total, "more": max(0, total - len(rows))},
+                        **({"rest": rest} if total > len(rows) else {}), **({"deleted": float(at)} if at else {})))
     return {"servers": servers, "agents": out, "policy": EGRESS_POLICY}
+
+
+def egress_local_merge(problems):
+    """At the hub's start (migrate): the rows from before EGRESS_LOCAL_PORTS, one for each port of the agent's own
+    machine, go into the row of port 0 that egress_row gives such a connection now. The counts add up and the first and
+    the last time stay, as egress_keep adds a post to a row, and so do the longest label, the flag `over` and the server
+    of the newest row. So an agent at EGRESS_AGENT_ROWS has room for a new name again before the first post.
+
+    One transaction for each agent writes the new rows and takes the old ones out: a hub that stops in the middle has
+    the rows of an agent as they were or merged, never both, and its next start goes on with the others. No mark says
+    that it ran, because an older hub, after a rollback, writes such rows again: the next start of this code merges them
+    too, and a start that finds none writes nothing."""
+    old = " WHERE agent=? AND cls='local' AND port>=?"
+    same = ("DO UPDATE SET conns=conns+excluded.conns, first=MIN(first,excluded.first), last=MAX(last,excluded.last), "
+            "server=CASE WHEN excluded.last>=last THEN excluded.server ELSE server END")
+    try:
+        for r in read_rows("SELECT DISTINCT agent FROM egress_hosts WHERE cls='local' AND port>=?",
+                           (EGRESS_LOCAL_PORTS,)):
+            which = (r["agent"], EGRESS_LOCAL_PORTS)
+            with transaction():
+                DB.execute("INSERT INTO egress_hosts(agent,domain,port,verdict,cls,dns,conns,up,down,first,last,over,"
+                           "longest,server) SELECT agent,domain,0,verdict,cls,dns,conns,up,down,first,last,over,"
+                           f"longest,server FROM egress_hosts{old} ON CONFLICT(agent,domain,port,verdict,cls) {same}, "
+                           "dns=dns+excluded.dns, up=up+excluded.up, down=down+excluded.down, "
+                           "over=MAX(over,excluded.over), longest=MAX(longest,excluded.longest)", which)
+                DB.execute("INSERT INTO egress_vias(agent,domain,port,verdict,cls,via,conns,first,last,server) SELECT "
+                           f"agent,domain,0,verdict,cls,via,conns,first,last,server FROM egress_vias{old} "
+                           f"ON CONFLICT(agent,domain,port,verdict,cls,via) {same}", which)
+                DB.execute("DELETE FROM egress_hosts" + old, which)
+                DB.execute("DELETE FROM egress_vias" + old, which)
+    except Exception as e:      # build_schema raises nothing: the start goes on, and the next one tries again
+        problems.append(f"the merge of the own machine's ports in egress_hosts: {e}")
 
 
 # ---------------------------------------------------------------- the home reading (the session wall, slice 0)

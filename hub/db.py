@@ -755,8 +755,9 @@ CREATE TABLE IF NOT EXISTS mac_setups(server TEXT PRIMARY KEY, agent TEXT NOT NU
 CREATE TABLE IF NOT EXISTS server_keys(server TEXT PRIMARY KEY, sha256 TEXT NOT NULL, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS server_status(server TEXT PRIMARY KEY, data TEXT NOT NULL, reported REAL NOT NULL);
 -- The outgoing gate's records (agent-outgoing-connections-proposal.md, step 1): one row for each agent, registrable
--- domain, port, verdict and kind of address, never one for each connection; the full names under each, up to
--- EGRESS_NAMES_MOST; and each server's gate as its service last read it.
+-- domain, port, verdict and kind of address, never one for each connection (port 0 of the kind `local` is every port
+-- of the agent's own machine from EGRESS_LOCAL_PORTS on); the full names under each, up to EGRESS_NAMES_MOST; and each
+-- server's gate as its service last read it.
 CREATE TABLE IF NOT EXISTS egress_hosts(agent TEXT NOT NULL, domain TEXT NOT NULL, port INTEGER NOT NULL,
   verdict TEXT NOT NULL, cls TEXT NOT NULL, dns INTEGER NOT NULL DEFAULT 0, conns INTEGER NOT NULL DEFAULT 0,
   up INTEGER NOT NULL DEFAULT 0, down INTEGER NOT NULL DEFAULT 0, first REAL NOT NULL, last REAL NOT NULL,

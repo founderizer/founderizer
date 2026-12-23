@@ -22,7 +22,7 @@ import fleet
 from leftovers import scratch_home
 import hub
 import threads
-from test_ui_api import own_files
+from test_ui_api import check_ends, own_files
 
 SESSION = "0b7d5a8e-3c1f-4e2a-9d6b-1f2e3d4c5b6a"
 REASON = "Codex model/list has 0 default models, not one"
@@ -75,6 +75,7 @@ class ScreenFailure(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
+        check_ends()
         hub.DB.close()
         self.tmp.cleanup()
 

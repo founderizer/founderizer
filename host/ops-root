@@ -1198,6 +1198,7 @@ CHECKS = {
     "ufw-state": lambda a: check_ufw_state(a),
     "hide": lambda a: check_hide(a),
     "user-memory": lambda a: check_user_memory(a),
+    "server-upkeep": lambda a: check_upkeep(a),
     "log-ship": lambda a: check_log_ship(a),
     "log-filter": lambda a: no_args(a, "log-filter"),
     "billing-ops": check_billing,
@@ -2668,6 +2669,62 @@ def health_user_caps():
     if len(none) > HEALTH_USERS:
         rows.append(f"  and {len(none) - HEALTH_USERS} more agent users with none")
     return [f"the memory cap of each agent's user (user-memory), {head}:"] + rows
+
+
+# ---- the switch of the server's upkeep
+
+# While a file is at UPKEEP_OFF (hubsetup.UPKEEP_OFF), the upkeep (hubsetup.maintain_machine, which the timer of
+# SSH_UNIT runs) writes no setting on this server and takes back those of its agents' users. It reads only whether a
+# file is there, and a release that does not know the switch goes on as before. Nothing but this form and root's own
+# hand switches it: an agent's helper or manager that does not start never does.
+UPKEEP_OFF = SSH_KEEP + "/off"
+
+
+def check_upkeep(args):
+    if args not in (["off"], ["on"]):
+        raise Refused("server-upkeep takes one word: off or on")
+    return args
+
+
+@form("server-upkeep", help="switch this fleet server's upkeep off or on again: server-upkeep off|on; the word that "
+                            "holds already changes and starts nothing")
+def do_server_upkeep(req, data):
+    if not fleet_machine():
+        raise Refused("this host is no machine of the fleet, so it has no server upkeep to switch")
+    off, what = req["args"] == ["off"], "nothing changed"
+    roots_alone(os.path.dirname(SSH_KEEP), stat.S_ISDIR, what)
+    folder, there = os.path.lexists(P(SSH_KEEP)), os.path.lexists(P(UPKEEP_OFF))
+    if folder:
+        roots_alone(SSH_KEEP, stat.S_ISDIR, what)
+    if there:
+        roots_alone(UPKEEP_OFF, stat.S_ISREG, what)
+    if off and not there:
+        if not folder:      # a server with an SSH file of its own has none before the upkeep's first run
+            os.mkdir(P(SSH_KEEP), 0o755)
+            os.chmod(P(SSH_KEEP), 0o755)        # sudo's umask does not narrow it
+        replace(UPKEEP_OFF, b"", 0o644)
+        said = "Server upkeep is switched off on this server now, for each release that knows this switch."
+    elif there and not off:
+        os.remove(P(UPKEEP_OFF))
+        said = "Server upkeep is switched on on this server now."
+    else:
+        said = ("Server upkeep is switched off on this server already, for each release that knows this switch: "
+                "nothing changed." if off else "Server upkeep was not switched off on this server: nothing changed.")
+    changed = off != there
+    if not os.path.lexists(P(f"{SYSTEMD_UNITS}/{SSH_UNIT}.service")):
+        said += " This server has no upkeep yet; its first run follows the switch, where its release knows it."
+    elif changed:
+        status, out = systemctl("start", "--no-block", SSH_UNIT + ".service", timeout=30)
+        if status == 0:
+            said += (" A run of it was asked for now; if one was going already, the next one follows the switch, "
+                     "where this server's release knows it.")
+        else:       # a systemctl that ran out of time (124) can have asked for the run all the same
+            said += (f" The start of its run could not be confirmed ({clean(out, 200)}). Where its timer is on, that "
+                     "runs it within 15 minutes.")
+    if changed:         # systemd reads a user's memory limit at once, and what its manager has only when that starts
+        said += (" A run that follows the switch changes an agent's memory limit at once, and its other settings "
+                 "when the agent starts again.")
+    return said
 
 
 # ---- the agent's own forms: a host in fix mode only

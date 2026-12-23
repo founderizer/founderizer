@@ -1084,7 +1084,10 @@ host.
   the hub, the rows that wait at a restart of the service, the counts of a gate that ended with no hand-over, the hosts
   of a UID that is no agent's (it counts only as another user), and the addresses that the fallback connected (`via`)
   past 20,000 for one agent, whose connections count under their name only; a part of a report whose answer is lost
-  counts twice.
+  counts twice. The ports of the agent's own machine from 32768 on, which a test server gets by chance when it asks for
+  any free port, are one port in these rows, 0, and the read says so (`ports_from`): a row for each of them filled the
+  20,000 rows that the hub keeps for an agent, and past those a new outside name gets no row of its own. A lower port of
+  the own machine, and each port of another machine, keeps its row.
 - **A new program.** The gate's code is the vault program, so each release brings it with `fleet-vault-program`. At
   the service user's word after that, the installed program takes over as a new process with no cut, as the swap
   proxy does; a program that does not start is not taken, and gets its next try later. At a cold start, the launcher

@@ -23,7 +23,7 @@ import runner_io
 import usage
 from leftovers import scratch_home
 from test_claude_runner import STAND_IN as CLAUDE_STAND_IN, control_helper, until
-from test_ui_api import own_files
+from test_ui_api import check_ends, own_files
 
 
 def setUpModule():
@@ -65,6 +65,7 @@ class Runtime(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
+        check_ends()
         hub.DB.close()
         self.tmp.cleanup()
 

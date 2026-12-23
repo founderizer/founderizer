@@ -2235,8 +2235,9 @@ class UiRoutes:
         manifest and RESTORE.md, in one zip. It is made in a passing folder beside the records (copy_folder), sent
         from there in pieces, and the folder goes when the answer ends, also when the client went: no copy stays on
         the hub's server, and none is whole in its memory. So its size is bounded by the room on that disk and, for a
-        client without X-Fleet-Zip64 (COPY_ZIP64), by the ZIP format that it reads (copy_fits), and not by a number of
-        the hub's own."""
+        client without X-Fleet-Zip64 (COPY_ZIP64), by the ZIP format that it reads, and not by a number of the hub's
+        own. For such a client, records past the format's bound go into the copy as a gzip member (a packed copy,
+        copy_fits)."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
@@ -2256,9 +2257,9 @@ class UiRoutes:
                 with LOCK:
                     # before anything is written: for a client without X-Fleet-Zip64 the format's bound, and the room
                     # on the disk
-                    copy_fits(zip64)
+                    packed = copy_fits(zip64)
                     folder = copy_folder()
-                    read = backup_read(folder, central)
+                    read = backup_read(folder, central, packed)
                 # the records, the sums and the compression: LOCK free
                 path, manifest = backup_packed(read, folder, zip64)
                 del read
@@ -2268,7 +2269,7 @@ class UiRoutes:
                 size, digest = file_digest(path)
                 t0 = now()
                 with LOCK:      # before the first byte goes out: a confirm names this copy only once it is whole
-                    copy_served(digest, size, t0)
+                    copy_served(digest, size, t0, manifest["outputs"]["left"])
                     log("owner", f"took a copy of this fleet ({size} bytes, {len(manifest['files'])} files)")
                 name = f"founderizer-{manifest['fleet_id']}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(t0))}.zip"
                 return self.send_file(200, path, size, "application/zip", headers={

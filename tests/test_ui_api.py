@@ -121,6 +121,14 @@ def quick(db):
     return db
 
 
+def check_ends():
+    """Wait for the end of the check of the database that a pass of the test started (hub.integrity_sweep). It has a
+    thread of its own, which can go on after the pass, and a connection that closes under it crashes the process."""
+    for thread in threading.enumerate():
+        if thread.name == "integrity-check":
+            thread.join(60)
+
+
 # ---- what a test starts or makes outlives no test process (leftovers.py). The test process that HubProcesses kills:
 
 
@@ -826,6 +834,7 @@ class OwnerAPI(unittest.TestCase):
         self.server.server_close()
         self.thread.join(15)
         stuck = (stop.is_alive(), self.thread.is_alive(), self.server.busy)
+        check_ends()
         hub.DB.close()
         self.tmp.cleanup()
         if any(stuck):

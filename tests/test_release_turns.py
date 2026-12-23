@@ -40,7 +40,7 @@ import releases
 import test_releases
 import usage
 from test_releases import manifest
-from test_ui_api import parent_pipe
+from test_ui_api import check_ends, parent_pipe
 
 try:
     from leftovers import ROOT, TEST_DIR
@@ -1845,6 +1845,7 @@ class RollbackReads(HubFixture):
                                   "offline_after": 90, "tick": 5, "hook_wait": 240}), \
                 patch.object(hub.traceback, "print_exc", lambda *a, **k: printed.append(sys.exc_info())):
             hub.tick()
+            check_ends()                    # the pass started it, and what it raises counts too
         self.assertEqual(printed, [], "a sweep raised on the newer data")
 
     def test_the_hub_ticks_and_answers_its_reads_on_the_newer_data(self):

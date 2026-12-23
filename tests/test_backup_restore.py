@@ -441,9 +441,9 @@ class Copy(Fixture):
         at most BACKUP_MANIFEST_MAX of its fleet.json. A fleet could state more in a small copy, and the owner would
         learn it only at the restore, when the old machine is gone. So the backup refuses such a copy at once (413),
         with the limits of the restore, which refuses it too. For a client without X-Fleet-Zip64 (the Mac app of an
-        older release), the copy is the one of before: its restore unpacks at most RESTORE_UNPACK of a copy's files,
-        and records of more than COPY_FORMAT_MAX bytes would need Zip64, which it does not read: refused with its code
-        before anything is written. A client with the header gets neither refusal: the room on the disk of its restore
+        older release), the restore unpacks at most RESTORE_UNPACK of a copy's files, and records of more than
+        COPY_FORMAT_MAX bytes would need Zip64, which it does not read: they go into the copy as a gzip member, which a
+        restore takes (hub.records_packed). A client with the header gets neither: the room on the disk of its restore
         bounds the files (F14 piece 8; Restore's test of the room on its disk). The bugs that it catches: a copy over
         2 GiB sent to the old app, which refuses it each hour; a new client refused for its size."""
         self.work()
@@ -453,8 +453,6 @@ class Copy(Fixture):
         files = sum(entry["bytes"] for entry in json.loads(package.read("fleet.json"))["files"].values())
         self.bundle(data)
         for limit, value, words in (
-                ("COPY_FORMAT_MAX", package.getinfo("fleet.sqlite3").file_size - 1,
-                 r"^Your team's data exceeds 2 GB\. Founderizer can't save that much data in a single backup yet\.$"),
                 ("RESTORE_UNPACK", files // 2, r"^the copy holds [\d,]+ MiB of files, and a restore unpacks at most "
                                                r"[\d,]+ MiB$"),
                 ("BACKUP_ENTRIES_MAX", len(package.infolist()) - 1,
@@ -467,19 +465,23 @@ class Copy(Fixture):
                 code, _headers, body = self.download()
                 self.assertEqual(code, 413)
                 self.assertRegex(json.loads(body)["error"], words)
-                if limit == "COPY_FORMAT_MAX":
-                    self.assertEqual(json.loads(body)["code"], "copy_over_format")
-                    self.assertEqual(self.copy_files(), [])
-                elif limit != "RESTORE_UNPACK":     # the hub's own restore: the room on its disk bounds the files
+                if limit != "RESTORE_UNPACK":       # the hub's own restore: the room on its disk bounds the files
                     with self.assertRaises(hub.Refusal):
                         self.bundle(data)
                 code, _headers, body = self.download(zip64=True)
-                if limit in ("COPY_FORMAT_MAX", "RESTORE_UNPACK"):
+                if limit == "RESTORE_UNPACK":
                     self.assertEqual(code, 200)
                     self.bundle(body)
                 else:
                     self.assertEqual(code, 413)
                     self.assertRegex(json.loads(body)["error"], words)
+        with patch.object(hub, "COPY_FORMAT_MAX", package.getinfo("fleet.sqlite3").file_size - 1):
+            for zip64 in (False, True):
+                with self.subTest("COPY_FORMAT_MAX", zip64=zip64):
+                    code, _headers, body = self.download(zip64=zip64)
+                    self.assertEqual(code, 200)
+                    self.assertEqual(hub.BACKUP_DB_PACKED in zipfile.ZipFile(io.BytesIO(body)).namelist(), not zip64)
+                    self.bundle(body)
         self.assertEqual(self.copy_files(), [])
 
     def test_records_that_need_zip64_are_refused_to_a_client_without_it(self):

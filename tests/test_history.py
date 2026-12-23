@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 
 import hub
 import owner_mcp
-from test_ui_api import OwnerAPI
+from test_ui_api import OwnerAPI, check_ends
 
 MADRID = ZoneInfo("Europe/Madrid")
 TEAM = {"hub": {"machine": "hub", "port": 8765},
@@ -160,6 +160,7 @@ class Base(OwnerAPI):
                                   "attachment_dir": self.tmp.name + "/attachments"}), \
                 patch.object(hub.traceback, "print_exc", lambda *a, **k: printed.append(1)):
             hub.tick()
+            check_ends()                    # the pass started it, and what it raises counts too
         self.assertEqual(printed, [], "a sweep raised")
 
 

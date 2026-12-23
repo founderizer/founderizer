@@ -147,10 +147,11 @@ COPY_DIRECTORY_MAX = 4 * 1024 * 1024            # hub.py BACKUP_DIRECTORY_MAX
 COPY_UNPACK_MAX = 2048 * 1024 * 1024 + 2 * 1024 * 1024    # hub.py RESTORE_UNPACK, and BACKUP_MANIFEST_MAX twice
 # hub.COPY_ZIP64, kept here only so that the tests check this program against the hub's name (test_owner_mcp): no read
 # of this program sends it. It is the request header of a copy (GET /ui/backup) that says that its client reads Zip64,
-# so that the hub sends a copy whose records pass 2 GiB; a hub refuses such records to a client without it
-# (copy_over_format). take_backup never sends the header: the owner restores its copy with the Founderizer app, and
+# so that the hub sends a copy whose records pass 2 GiB; a client without it gets such records in a packed copy, which
+# has no Zip64 (hub.BACKUP_DB_PACKED). take_backup never sends the header: the owner restores its copy with the
+# Founderizer app, and
 # this program comes with the hub's checkout, not with the app, so it cannot know that the app on this Mac reads Zip64
-# (Felix's reader B, T-7364 and T-7426). Its copy of such records gets the hub's copy_over_format, as before, and
+# (Felix's reader B, T-7364 and T-7426). Its copy of such records is a packed one, which every app restores, and
 # copy_fault therefore refuses a Zip64 copy (COPY_NOT_HUBS), as it did before this header.
 COPY_ZIP64 = "X-Fleet-Zip64"
 COPY_WITH_KEY = ("The hub's copy holds a member named owner-access.key or owner-access.pub, which no hub writes: only the "
@@ -2048,6 +2049,7 @@ def hub_meta(data):
 
 # The marks of a page that leaves a part out, as the hub's Release A reads write them: a part that has more
 # (`more`, `runs_more`), a text or a list cut (`text_truncated`), a part left out (`plan_omitted`, `omitted_fields`).
+# The pages hosts and homes write in `more` how many rows of an agent they leave out: a part is left out above 0.
 def left_out(data, depth=0):
     """True when the hub's answer says that it leaves a part out (the marks above), at any depth up to 6."""
     if depth > 6:
@@ -2056,6 +2058,8 @@ def left_out(data, depth=0):
         for key, value in data.items():
             if value is True and (key in ("more", "truncated", "partial", "more_before", "more_after")
                                   or key.endswith(("_more", "_truncated", "_omitted"))):
+                return True
+            if key == "more" and isinstance(value, int) and value > 0:
                 return True
             if key in ("omitted_fields", "omitted_version_fields", "features_omitted", "fields_truncated",
                        "truncated_refs") and value:

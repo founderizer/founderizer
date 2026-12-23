@@ -1128,6 +1128,7 @@ def migrate(schema_stepped=False):
         page_usage_fill()       # the artifacts' kept byte counts, once, for records from before them
     except Exception as e:      # the start goes on; the fill runs again at the next one (its mark was not written)
         problems.append(f"the artifacts' byte counts: {e}")
+    egress_local_merge(problems)        # the outgoing gate's rows of the own machine's ports, from before they were one
     # Not through sql_step and not in SCHEMA: a machine without FTS5 searches with a scan, and must not have that
     # recorded as a refused step, which is what a release reads (memory_search_probe, history_search_probe).
     memory_search_probe()

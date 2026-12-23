@@ -12,6 +12,7 @@ from unittest.mock import patch
 import hub
 from test_manager_switch import FEATURES, ManagerSwitch
 from test_runtime_switch import git
+from test_ui_api import check_ends
 
 
 def load_tests(loader, _tests, _pattern):
@@ -45,6 +46,7 @@ class LiveChanges(ManagerSwitch):
         self.status()
         self.poll()
         hub.tick()
+        check_ends()                                # the pass started it, and its result is one change
         before = hub.CHANGE["state"]
         for _ in range(3):
             self.poll()                         # a helper's poll with the same windows
@@ -80,6 +82,7 @@ class LiveChanges(ManagerSwitch):
         with patch.object(hub, "STARTED", hub.now() - 86400):     # silence counts from the hub's start at the earliest
             hub.touch("vps")
             hub.tick()
+            check_ends()
             before = hub.CHANGE["state"]
             with hub.area("quiet"):                 # time passes: no write says it
                 hub.q("UPDATE agents SET last_seen=? WHERE name='vps'", (hub.now() - 1000,))
@@ -90,6 +93,7 @@ class LiveChanges(ManagerSwitch):
         hub.ins("INSERT INTO tasks(title,owner,requester,state,created) VALUES('T','vps','manager','working',?)",
                 (hub.now(),))
         hub.tick()
+        check_ends()
         before = hub.CHANGE["state"]
         hub.tick()
         hub.tick()

@@ -672,6 +672,12 @@ class Briefing(Reads):
 
     def test_the_pack_holds_both_bounds_by_its_own_measure(self):
         """briefing_pack alone, on values that no fleet makes: every section full of the costliest characters."""
+        def own(value):
+            """`value` with dicts and lists of its own, as json gives it, and the same texts: one copy of `text` in
+            memory, where a round trip through json made some 17,000 of 120 KB each."""
+            if isinstance(value, dict):
+                return {key: own(one) for key, one in value.items()}
+            return [own(one) for one in value] if isinstance(value, list) else value
         text = NASTY * 3000
         item = {"id": 1, "title": text, "why": text, "options": [text] * 50, "details": text, "door_script": text}
         header = {"hub": text, "manager_warning": {"kind": text}, "finished_tasks": 1, "db": "d", "boot": "b",
@@ -684,8 +690,7 @@ class Briefing(Reads):
                                   if name == "health" else {}))
                     for name, _, _ in hub.BRIEFING_SECTIONS}
         for applied in ([], ["clean_hidden"], ["clean_hidden", "include_features", "mcp_pack"]):
-            data = hub.briefing_pack(json.loads(json.dumps(header)), ["f"] * 3000, json.loads(json.dumps(sections)),
-                                     applied)
+            data = hub.briefing_pack(own(header), ["f"] * 3000, own(sections), applied)
             self.assertLessEqual(len(json.dumps(data)), hub.BRIEFING_RAW, applied)
             self.assertLessEqual(double_encoded(data), hub.BRIEFING_DOUBLE, applied)
             self.assertLessEqual(utf8(compact(data)), hub.BRIEFING_RAW, applied)

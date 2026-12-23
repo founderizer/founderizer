@@ -2490,7 +2490,7 @@ def tick():
     step(w1_sent_sweep, t0)     # W1 4: a run's unknown send, which the hub looks for in Sent itself
     step(lead_unread_sweep, t0)         # what a lead left unread, to the manager
     step(allowance_sweep, t0)           # the manager's own allowance, while it can still act on it
-    step(integrity_check, t0, free=True)
+    step(integrity_sweep, t0)           # each six hours, a check of the whole database, in a thread of its own
     step(expire_handovers, t0, when=(HANDOVERS_DUE, (t0 - HANDOVER_UNOPENED,)))
     step(expire_deposits, t0, when=(DEPOSITS_OPEN, ()))     # owner feature central_vault: a copy no vault may take
     step(expire_withdrawals, t0, when=(WITHDRAWALS_OPEN, ()))   # and a withdrawal no vault can take any more

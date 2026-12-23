@@ -955,18 +955,22 @@ class FromNothing(WithServer):
             client.call("decline_secret_request", need=need)
         self.assertIn("already been answered", str(again.exception))
 
-    def test_its_copy_of_records_over_2_gib_is_refused_as_before(self):
-        """take_backup never asks for Zip64 (X-Fleet-Zip64), so a hub refuses it records of more than COPY_FORMAT_MAX
-        with 413 copy_over_format, as it does to an older Mac app, and nothing is kept (F14 piece 8). Here that bound
-        is 1 byte. The bug that it catches: a copy over 2 GiB that the hub counts as kept and the app on the Mac
-        cannot restore."""
+    def test_its_copy_of_records_over_2_gib_is_a_packed_one(self):
+        """take_backup never asks for Zip64 (X-Fleet-Zip64), so a hub gives it records of more than COPY_FORMAT_MAX in a
+        packed copy, as it does to an older Mac app, whose restore takes it (hub.BACKUP_DB_PACKED). Here that bound is 1
+        byte. The bugs that it catches: a Zip64 copy that the hub counts as kept and the app on the Mac cannot restore;
+        a packed copy that this program's own check of the form refuses, so that no owner command can save the records
+        of a large fleet."""
         self.started()
         where = pathlib.Path(tempfile.mkdtemp(prefix="fleet-copy-"))
         self.addCleanup(shutil.rmtree, str(where), True)
-        with patch.object(hub, "COPY_FORMAT_MAX", 1), self.assertRaises(Refused) as caught:
-            self.direct("take_backup", path=str(where))
-        self.assertIn(hub.refusal_words.WORDS["copy_over_format"], str(caught.exception))
-        self.assertEqual(list(where.iterdir()), [])
+        with patch.object(hub, "COPY_FORMAT_MAX", 1):
+            taken = self.direct("take_backup", path=str(where))
+        self.assertEqual([str(one) for one in where.iterdir()], [taken["path"]])
+        self.assertEqual(json.loads(hub.kv_get("backup_makers"))["command"]["sha256"], taken["sha256"])
+        with zipfile.ZipFile(taken["path"]) as zf:
+            self.assertEqual(zf.getinfo(hub.BACKUP_DB_PACKED).file_size,
+                             json.loads(zf.read("fleet.json"))["packed"]["bytes"])
         self.assertEqual(owner_mcp.COPY_ZIP64, hub.COPY_ZIP64)
 
     def test_it_takes_a_backup_to_this_mac_and_tells_the_hub_it_is_saved(self):
@@ -8201,7 +8205,8 @@ class CopyWithAccessKey(unittest.TestCase):
         self.assertEqual((owner_mcp.COPY_ENTRIES_MAX, owner_mcp.COPY_DIRECTORY_MAX),
                          (hub.BACKUP_ENTRIES_MAX, hub.BACKUP_DIRECTORY_MAX))
         # every name that the hub's copy writes now is a plain one, which a check of its names keeps
-        for name in (hub.BACKUP_MANIFEST, "RESTORE.md", hub.BACKUP_DB, hub.CENTRAL_MEMBER, hub.BACKUP_CONFIG + "team.json"):
+        for name in (hub.BACKUP_MANIFEST, "RESTORE.md", hub.BACKUP_DB, hub.BACKUP_DB_PACKED, hub.CENTRAL_MEMBER,
+                     hub.BACKUP_CONFIG + "team.json"):
             self.assertTrue(owner_mcp.copy_member(name.encode()), name)
         source = HERE / "app/Sources/FleetOwnerAPI/OwnerWrites.swift"
         if not source.exists():
@@ -8222,8 +8227,8 @@ class CopyWithAccessKey(unittest.TestCase):
         """A copy that take_backup keeps is one that the owner restores with the Founderizer app, and this program
         comes with the hub's checkout, not with the app: the app on the Mac can be of a release whose restore does not
         read Zip64. So no read of it asks the hub for a Zip64 copy (X-Fleet-Zip64: 1), in any tree. A bug here gets a
-        copy of records over 2 GiB that the hub counts as kept and an older app refuses as "not a copy of a fleet",
-        where the hub without the header answers 413 copy_over_format (Felix's reader B, T-7364 and T-7426)."""
+        copy of records over 2 GiB that the hub counts as kept and an older app refuses as "not a copy of a fleet":
+        without the header the hub sends a packed copy, which has no Zip64 (Felix's reader B, T-7364 and T-7426)."""
         asked = []
 
         def call(method, path, **kw):

@@ -45,7 +45,7 @@ def load_tests(loader, _tests, _pattern):
                                                      Reader, Tripwire, Scripts, NewApp, AppUnitAndSettings, AppRunner,
                                                      AppVhost, ReleaseHelper, ReleaseHealth, Look, LookBoxLive,
                                                      FleetMachine, Health, HealthLive, UserMemory, UserMemoryHealth,
-                                                     LogShip)
+                                                     UpkeepSwitch, LogShip)
                                for name in cls.__dict__ if name.startswith("test_"))
     # The release helper again where tarfile has no data filter, as on Debian 12
     suite.addTests(ReleaseHelperWithoutFilter(name) for name in ReleaseHelper.__dict__ if name.startswith("test_"))
@@ -6261,6 +6261,235 @@ class UserMemory(HostCase):
         self.assertTrue(os.path.isdir(self.tmp + self.path() + "/inside"))
         self.assertEqual(self.get("/elsewhere/kept"), "x")
         self.assertEqual(self.reloads, [])
+
+
+class UpkeepSwitch(HostCase):
+    """The form server-upkeep off|on: one empty file of root's that switches the server's upkeep off
+    (hubsetup.maintain_machine). Every path is under the test's folder, and systemctl is a stand-in."""
+    KEEP = "/usr/local/lib/founderizer-hardening"
+    UNIT = "/etc/systemd/system/founderizer-ssh-hardening"
+    OFF = KEEP + "/off"
+    START = ("start", "--no-block", "founderizer-ssh-hardening.service")
+    KNOWS = "for each release that knows this switch"
+    AGENTS = ("A run that follows the switch changes an agent's memory limit at once, and its other settings when the "
+              "agent starts again.")
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(self.tmp + "/etc/systemd/system")
+        os.chmod(self.tmp + "/usr/local/lib", 0o755)        # whatever the umask of the test's own user
+        self.put("/etc/ops-root/fleet", "")
+        self.asked, self.answer = [], (0, "")
+
+        def systemctl(*words, timeout=900):
+            self.asked.append(words)
+            return self.answer
+        patcher = patch.object(ROOT, "systemctl", systemctl)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def upkeep(self):
+        "This server has the upkeep: its folder and its two unit files are there."
+        os.mkdir(self.tmp + self.KEEP)
+        os.chmod(self.tmp + self.KEEP, 0o755)
+        for kind in (".service", ".timer"):
+            self.put(self.UNIT + kind, "[Unit]\n")
+
+    def tree(self):
+        "{path: (its lstat's mode, its bytes or its link's words)} of all that is on this server but the host's lock."
+        found = {}
+        for folder, dirs, files in os.walk(self.tmp):
+            for name in dirs + files:
+                path = os.path.join(folder, name)
+                bits = os.lstat(path).st_mode
+                body = os.readlink(path) if stat.S_ISLNK(bits) else None
+                if stat.S_ISREG(bits):
+                    with open(path, "rb") as f:
+                        body = f.read()
+                found[path[len(self.tmp):]] = (bits, body)
+        return {path: held for path, held in found.items() if not path.startswith(("/run/", "/run"))}
+
+    def test_the_door_gives_it_to_a_rule_only_server_as_a_rule_that_writes(self):
+        f = ROOT.FORMS["server-upkeep"]
+        self.assertEqual((f["kind"], f["write"], f["window"], f["reboot"]), ("rule", True, None, False))
+
+        def decide(level, *args):
+            return door_targets.decide(
+                {"agents": {"ops-one": {"business": "shop", "servers": {"web-1": level}}},
+                 "hosts": {"web-1": {"business": "fleet", "mode": "rule-only", "kind": "fleet"}}},
+                "ops-one", "web-1", "server-upkeep", list(args))
+        for word in ("off", "on"):
+            d = decide("fix", word)
+            self.assertEqual((d.kind, d.write, d.form, d.args), ("rule", True, "server-upkeep", [word]))
+            self.assertEqual(decide("read", word).kind, "refused")
+        for args in ((), ("off", "on"), ("status",)):       # the door's own table says no: no host is asked
+            self.assertEqual(decide("fix", *args).kind, "refused")
+        self.assertEqual(ROOT.mode(), "rule-only")          # and the host itself runs it there
+        self.assertIn("switched off", self.call("server-upkeep", "off"))
+        with self.assertRaisesRegex(ROOT.Refused, "server-upkeep takes nothing on stdin"):
+            self.call("server-upkeep", "off", data=b"x")
+
+    def test_it_takes_one_word_and_no_other(self):
+        for args in ([], ["off", "on"], ["off", "off"], ["on", ""], [""], ["OFF"], ["off "], ["status"], ["--now"],
+                     ["/etc/passwd"], ["../off"], ["fleet-ada"]):
+            with self.subTest(args=args), self.assertRaisesRegex(ROOT.Refused, "server-upkeep takes one word"):
+                ROOT.check_args("server-upkeep", args)
+        self.assertEqual([ROOT.check_args("server-upkeep", [word]) for word in ("off", "on")], [["off"], ["on"]])
+
+    def test_off_and_on_change_one_empty_file_and_a_repeat_changes_and_starts_nothing(self):
+        self.upkeep()
+        before = self.tree()
+        said = self.call("server-upkeep", "off")
+        self.assertIn(f"switched off on this server now, {self.KNOWS}.", said)
+        self.assertEqual(self.tree(), {**before, self.OFF: (stat.S_IFREG | 0o644, b"")})
+        self.assertEqual(self.asked, [self.START])
+        held = os.lstat(self.tmp + self.OFF)
+        again = self.call("server-upkeep", "off")
+        self.assertIn(f"switched off on this server already, {self.KNOWS}: nothing changed.", again)
+        now = os.lstat(self.tmp + self.OFF)
+        self.assertEqual((now.st_ino, now.st_mtime_ns), (held.st_ino, held.st_mtime_ns))
+        self.assertEqual(self.asked, [self.START])          # so a second `off` reads the state back
+        back = self.call("server-upkeep", "on")
+        self.assertIn("switched on on this server now", back)
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.asked, [self.START] * 2)
+        more = self.call("server-upkeep", "on")
+        self.assertIn("was not switched off on this server: nothing changed", more)
+        self.assertEqual((self.tree(), self.asked), (before, [self.START] * 2))
+        for text in (said, back):
+            self.assertIn("the next one follows the switch, where this server's release knows it.", text)
+        self.words((said, back), (again, more))
+
+    def words(self, changed, same):
+        """Bug that this prevents: the answer said that an agent that runs keeps its settings until its restart, while
+        a run changes its memory limit at once. What a run changes is said after a change of the switch alone."""
+        for text in (*changed, *same):
+            self.assertNotIn("\n", text)
+            self.assertNotIn("keeps its settings", text)
+            self.assertEqual(self.AGENTS in text, text in changed, text)
+            self.assertEqual("memory" in text, text in changed, text)
+
+    def test_the_switch_is_the_file_that_the_upkeep_reads(self):
+        "A release whose upkeep does not know the switch names no file: there the form asks for nothing of it."
+        import hubsetup
+        self.assertEqual(getattr(hubsetup, "UPKEEP_OFF", self.OFF), ROOT.UPKEEP_OFF)
+        self.assertEqual(ROOT.UPKEEP_OFF, self.OFF)
+
+    def test_a_file_that_root_wrote_there_by_hand_is_the_switch_too(self):
+        self.upkeep()
+        self.put(self.OFF, "off since the move\n", 0o600)
+        self.assertIn("nothing changed", self.call("server-upkeep", "off"))
+        self.assertEqual(self.get(self.OFF), "off since the move\n")
+        self.assertIn("switched on on this server now", self.call("server-upkeep", "on"))
+        self.assertFalse(os.path.lexists(self.tmp + self.OFF))
+
+    def test_a_start_that_is_not_confirmed_leaves_the_switch_as_asked_and_promises_no_run(self):
+        """Bug that this prevents: the answer said that the run did not start, while a systemctl that ran out of time
+        can have asked for it, and that the timer runs it, on a server whose timer is off or not there."""
+        self.upkeep()
+        for timer in (True, False):
+            if not timer:
+                os.remove(self.tmp + self.UNIT + ".timer")
+            for self.answer, why in (((1, "Failed to start it:\nno bus\n"), "Failed to start it:?no bus"),
+                                     ((124, "systemctl took longer than 30 seconds"),
+                                      "systemctl took longer than 30 seconds")):
+                for word, there in (("off", True), ("on", False)):
+                    with self.subTest(timer=timer, why=why, word=word):
+                        said = self.call("server-upkeep", word)
+                        self.assertIn(f"The start of its run could not be confirmed ({why}). Where its timer is on, "
+                                      f"that runs it within 15 minutes.", said)
+                        self.assertNotIn("did not start", said)
+                        self.assertNotIn("was asked for", said)
+                        self.words((said,), ())
+                        self.assertEqual(os.path.lexists(self.tmp + self.OFF), there)
+        self.assertEqual(self.asked, [self.START] * 8)
+
+    def test_a_server_with_no_upkeep_yet_gets_the_folder_and_no_start(self):
+        """Bug that this prevents: a server whose SSH file is its owner's own had no such folder until the upkeep's
+        first run there, so a refusal of a missing folder would refuse `off` exactly where it has to come first."""
+        self.assertIn("was not switched off", self.call("server-upkeep", "on"))
+        self.assertFalse(os.path.lexists(self.tmp + self.KEEP))
+        before = self.tree()
+        umask = os.umask(0o077)
+        try:
+            said = self.call("server-upkeep", "off")
+        finally:
+            os.umask(umask)
+        self.assertEqual(self.tree(), {**before, self.KEEP: (stat.S_IFDIR | 0o755, None),
+                                       self.OFF: (stat.S_IFREG | 0o644, b"")})
+        again, back = self.call("server-upkeep", "off"), self.call("server-upkeep", "on")
+        for text in (said, again, back):
+            self.assertIn("This server has no upkeep yet; its first run follows the switch, where its release knows it.",
+                          text)
+        self.words((said, back), (again,))
+        self.assertTrue(os.path.isdir(self.tmp + self.KEEP))
+        self.assertEqual(self.asked, [])
+
+    def test_the_folder_that_off_made_does_not_pass_for_an_approved_ssh_baseline(self):
+        own = "# written by the owner\nPasswordAuthentication yes\n"
+        os.makedirs(self.tmp + "/etc/ssh/sshd_config.d")
+        self.put(ROOT.SSH_BASELINE, own)
+        self.call("server-upkeep", "off")
+        ROOT.install_ssh_timer()
+        self.assertEqual(self.get(ROOT.SSH_BASELINE), own)
+        self.assertEqual(os.listdir(self.tmp + "/etc/ssh/sshd_config.d"), [os.path.basename(ROOT.SSH_BASELINE)])
+        for name in ("baseline", "repair"):
+            self.assertFalse(os.path.lexists(f"{self.tmp}{self.KEEP}/{name}"))
+        self.assertEqual(self.get(self.OFF), "")
+
+    def refused(self, why):
+        "Both words are refused with `why`, and nothing on the server is another than before."
+        before = self.tree()
+        for word in ("off", "on"):
+            with self.subTest(word=word), self.assertRaisesRegex(ROOT.Refused, why):
+                self.call("server-upkeep", word)
+        self.assertEqual((self.tree(), self.asked), (before, []))
+
+    def test_a_host_that_is_no_machine_of_the_fleet_is_refused(self):
+        os.remove(self.tmp + "/etc/ops-root/fleet")
+        for mode in ("rule-only\n", "fix\n"):
+            self.put("/etc/ops-root/mode", mode)
+            self.refused("no machine of the fleet")
+        self.upkeep()
+        self.put(self.OFF, "")
+        self.refused("no machine of the fleet")
+
+    def test_what_is_no_plain_file_of_root_s_at_the_switch_stays(self):
+        self.upkeep()
+        self.put("/etc/kept", "x")
+        at = self.tmp + self.OFF
+        for name, make, away in (
+                ("a link", lambda: os.symlink(self.tmp + "/etc/kept", at), os.remove),
+                ("a link to nothing", lambda: os.symlink("/nowhere", at), os.remove),
+                ("a folder", lambda: os.mkdir(at), os.rmdir),
+                ("a pipe", lambda: os.mkfifo(at), os.remove),
+                ("a file that others can write", lambda: self.put(self.OFF, "", 0o664), os.remove)):
+            with self.subTest(name):
+                make()
+                self.refused("/off is a link or not root's alone, so nothing changed")
+                away(at)
+        self.put(self.OFF, "")
+        real = os.lstat
+
+        def lstat(path, **more):
+            held = real(path, **more)
+            return os.stat_result([*held[:4], held.st_uid + 1, *held[5:10]]) if path == at else held
+        with self.subTest("another user's file"), patch.object(os, "lstat", lstat):
+            self.refused("/off is a link or not root's alone, so nothing changed")
+
+    def test_a_folder_that_is_not_root_s_alone_is_refused(self):
+        keep, lib = self.tmp + self.KEEP, self.tmp + "/usr/local/lib"
+        os.mkdir(self.tmp + "/elsewhere")
+        for name, make, away in (
+                ("a link", lambda: os.symlink(self.tmp + "/elsewhere", keep), os.remove),
+                ("a file", lambda: self.put(self.KEEP, ""), os.remove),
+                ("a folder that others can write", lambda: (os.mkdir(keep), os.chmod(keep, 0o775)), os.rmdir)):
+            with self.subTest(name):
+                make()
+                self.refused("founderizer-hardening is a link or not root's alone, so nothing changed")
+                away(keep)
+        os.chmod(lib, 0o775)
+        self.refused("/usr/local/lib is a link or not root's alone, so nothing changed")
 
 
 class UserMemoryHealth(Health):

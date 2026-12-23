@@ -751,6 +751,7 @@ class Pass(test_ui_api.OwnerAPI):
                 hub.ins("INSERT INTO tasks(title,owner,requester,state,created) VALUES('A task',?,'manager',?,?)",
                         (f"w{i}", "working" if n < 3 else "completed", hub.now()))
         hub.tick()
+        test_ui_api.check_ends()            # its check of the database is no part of the passes after it
 
     def test_each_pass_under_load_holds_the_lock_less_than_50_ms_at_a_time(self):
         """While the owner's app reads the state again at each change, two sessions read their tasks, one writes its
