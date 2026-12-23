@@ -9,6 +9,7 @@ conversations)."""
 import json
 import re
 import threading
+import time
 import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -104,6 +105,7 @@ COMPARE = f"/repos/acme/web/compare/{SHA}...{HEAD}?per_page=1&page=2"
 COMMIT = f"/repos/acme/web/git/commits/{SHA}"
 AT_HEAD = {BRANCH: (200, {"object": {"sha": HEAD}})}
 GITHUB_WORDS = "GitHub's own words"
+GITHUB_TOKENS = hub.github_tokens        # before a test's stand-in takes its place
 # each case: GitHub's answers by path (any other path: 404), the state, and the agent's words around the time
 CASES = {
     "the branch's last commit": ({BRANCH: (200, {"object": {"sha": SHA}})}, "in_branch",
@@ -161,7 +163,7 @@ class HandoffCheck(RepoRefs):
         threading.Thread(target=self.github.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         self.addCleanup(self.github.server_close)
         self.addCleanup(self.github.shutdown)
-        self.addCleanup(self.github.go.set)
+        self.addCleanup(self.readers_end)
         self.tokens = []
         for p in (patch.dict(hub.CFG, {"github_api": f"http://127.0.0.1:{self.github.server_address[1]}"}),
                   patch.object(hub, "github_tokens", side_effect=self.give_token),
@@ -246,6 +248,82 @@ class HandoffCheck(RepoRefs):
                     self.check(route, "not_checked", *NOT_CHECKED)
         self.assertEqual([path for path, _, _ in self.github.seen], [BRANCH, BRANCH])       # no second try
         self.assertFalse(self.github.go.is_set())
+
+    def readers(self):
+        return [t for t in threading.enumerate() if t.name == "handoff-check"]
+
+    def readers_end(self):
+        self.github.go.set()
+        for t in self.readers():
+            t.join(10)
+        self.assertEqual(self.readers(), [])
+
+    def test_after_the_limit_the_reader_makes_no_further_call(self):
+        """Bug: the send went out long ago, and its thread still asks a slow GitHub for the comparison and the commit,
+        or, with the App's own key, for a token."""
+        self.github.answers = AT_HEAD
+        with patch.object(hub, "HANDOFF_WAIT", 0.3):
+            for route in ("message", "steer"):
+                with self.subTest(route=route):
+                    self.github.go.clear()
+                    self.github.seen = []
+                    self.check(route, "not_checked", *NOT_CHECKED)
+                    self.readers_end()
+                    self.assertEqual([path for path, _, _ in self.github.seen], [BRANCH])
+            install = "/repos/acme/web/installation"
+            self.github.answers = {install: (200, {"id": 7})}
+            self.github.go.clear()
+            self.github.seen = []
+            hub.CI_TOKENS.clear()
+            with patch.object(hub, "github_tokens", GITHUB_TOKENS), patch.object(hub, "door_conf", lambda: None), \
+                    patch.object(hub, "github_app", lambda: ("1", "key")), \
+                    patch.object(hub, "github_jwt", lambda *a: "jwt"), \
+                    patch.object(StandIn, "do_POST", StandIn.do_GET, create=True):
+                self.check("steer", "not_checked", *NOT_CHECKED)
+                self.readers_end()
+            self.assertEqual([path for path, _, _ in self.github.seen], [install])
+        # the limit is that thread's alone: the next check reads all it needs
+        self.github.answers = AT_HEAD
+        self.assertEqual(self.sends("steer")[1]["handoff"]["state"], "not_on_github")
+
+    def test_a_github_that_hangs_holds_a_few_threads_and_each_send_goes_out(self):
+        """Bug: each send during an outage leaves one more thread that waits for GitHub."""
+        self.github.answers = CASES["the branch's last commit"][0]
+        self.github.go.clear()
+        with patch.object(hub, "HANDOFF_SLOTS", threading.BoundedSemaphore(2)):
+            with patch.object(hub, "HANDOFF_WAIT", 0.2):
+                for route in ("message", "steer"):
+                    self.check(route, "not_checked", *NOT_CHECKED)
+            self.assertEqual(len(self.readers()), 2)
+            # no slot is free: the answer comes at once, not after the limit, and nothing more is read
+            with patch.object(hub, "HANDOFF_WAIT", 60):
+                for route in ("message", "steer"):
+                    with self.subTest(route=route):
+                        t0 = time.monotonic()
+                        self.check(route, "not_checked", *NOT_CHECKED)
+                        self.assertLess(time.monotonic() - t0, 15)
+            self.assertEqual((len(self.readers()), len(self.github.seen)), (2, 2))
+            self.readers_end()
+            # each slot came back, also from a check that failed and from one that got no thread
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+                for _ in range(3):
+                    self.assertEqual(hub.handoff_check({"repo": "acme/web", "branch": "fix/cart", "sha": SHA},
+                                                       "solo")["state"], "not_checked")
+            self.github.answers = FAULTS["GitHub is down"]
+            for _ in range(3):
+                self.check("steer", "not_checked", *NOT_CHECKED)
+            self.github.answers = CASES["the branch's last commit"][0]
+            self.assertEqual(self.sends("steer")[1]["handoff"]["state"], "in_branch")
+
+    def test_a_steer_refused_for_a_login_in_it_reads_nothing(self):
+        """Bug: a steer that the hub refuses for a login in its text has it look on GitHub first."""
+        self.github.answers = AT_HEAD
+        ref = {"repo": "acme/web", "branch": "fix/cart", "sha": SHA}
+        with patch.object(hub, "secret_hit", lambda *texts: any("hunter2-hunter2" in str(t) for t in texts)):
+            code, answer = self.request(self.url("steer"), self.command(text="Use hunter2-hunter2.", repo_ref=ref))
+            self.assertEqual((code, answer), (422, hub.refusal_words.answer("login_as_text")))
+            self.assertEqual((self.github.seen, self.tokens), ([], []))
+            self.assertEqual(self.sends("steer")[1]["handoff"]["state"], "not_on_github")
 
     def test_a_repeat_gives_the_first_answer_and_reads_nothing(self):
         """Bug: a repeat looks again and says another state than the agent reads, or sends a second message."""

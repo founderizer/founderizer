@@ -335,6 +335,7 @@ class TaskLessMessage(unittest.TestCase):
             f.write(json.dumps({"timestamp": 1.0, "method": "turn/completed",
                                 "params": {"turn": {"id": "u1", "status": "completed"}}}) + "\n")
         helper.tailer.home = home
+        helper.remember_mask(session, {}, window="T-41")        # as the start of that window did
         with patch.object(fleet, "tmux", windows), patch.object(fleet, "http", return_value=(200, {})) as http:
             helper.tailer.scan()
         posts = [c.args[2] for c in http.call_args_list if c.args[:2] == ("POST", "/helper/events/x")]

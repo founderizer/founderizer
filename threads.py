@@ -1608,6 +1608,17 @@ def subagent_reader(path):
     return rows
 
 
+class Withheld:
+    """What a masker gives for a session whose mask can lack one of its tokens (fleet Helper.window_mask), with the
+    reason for the log: the reader sends none of that session's records (Tailer.withhold)."""
+
+    def __init__(self, reason):
+        self.reason = reason
+
+
+WITHHELD_SAID = 600         # seconds between two log lines with the count of one session's withheld records
+
+
 class Feed:
     def __init__(self, window, runtime, root=None, requested=None, runner=False):
         self.name, self.generation, self.attempt, self.session = window[:4]
@@ -1617,6 +1628,9 @@ class Feed:
         self.hub_seq = None     # the last record the hub holds; None until asked
         self.dead = False       # the hub refused this session's records for good
         self.ended = False      # its window is gone and its file was read to the end
+        self.withheld = None    # why its records do not go to the hub (Withheld), for good, or None
+        self.dropped = 0        # the records of it that were dropped, none of which the hub held
+        self.told = None        # (dropped, monotonic time) of the last log line about them
         # A primary task in the runner: its saved rollout is its file, and the runner's own file gives only how the
         # runner ended the session (Tailer.runner_end), one time (closed).
         self.runner, self.closed = runner, False
@@ -1626,11 +1640,12 @@ class Tailer:
     """Read every task session's records and send them to the hub. A failed send is retried next scan."""
 
     def __init__(self, runtime, windows, post, home=None, interval=2, kit=None, requested=None, screen_requested=None,
-                 runner_requested=None, masker=None):
+                 runner_requested=None, masker=None, say=None):
         self.runtime, self.windows, self.post, self.interval = runtime, windows, post, interval
         # T-11478: masker(name, generation, attempt, session) gives the function that masks the own tokens of one
-        # window's session (fleet Helper.window_mask), or None: each value as it is
+        # window's session (fleet Helper.window_mask), or a Withheld; no masker: each value as it is
         self.masker = masker
+        self.say = say or (lambda text: None)               # one line of the helper's log
         self.requested = requested      # the model and effort that this helper passes to new sessions
         self.screen_requested = screen_requested or {}      # the same for screen tasks (owner API 1.11)
         self.runner_requested = runner_requested            # and for an app-server task of the primary runtime
@@ -1639,6 +1654,7 @@ class Tailer:
         self.kit = kit
         self.lock = threading.RLock()
         self.feeds = {}         # (window name, session) -> Feed
+        self.marked = {}        # window name -> how many of its sessions were withheld, also when their feed is gone
 
     def run(self):
         while True:
@@ -1681,6 +1697,8 @@ class Tailer:
                 feed = self.feeds[key]          # the last records of a session that just ended
                 sent = self.send(feed) if feed.ended else self.pump(feed, last=True)
                 if feed.ended and sent:
+                    if feed.dropped:
+                        self.say(f"{feed.name}: its session ended; {feed.dropped} record(s) withheld in all")
                     del self.feeds[key]
 
     def register(self, window, runtime=None):
@@ -1695,7 +1713,8 @@ class Tailer:
 
     def flush(self, name):
         """Send everything for one window now. Returns [{session, last_seq}] of its live sessions, or None if a
-        send failed, also one for a session of the window that ended (it can be an earlier attempt's)."""
+        send failed, also one for a session of the window that ended (it can be an earlier attempt's). last_seq of a
+        session whose records are withheld is the last one that the hub holds: no later one comes."""
         with self.lock:
             try:
                 self.scan()             # also finds a window that the background scan has not seen yet
@@ -1706,7 +1725,8 @@ class Tailer:
                 if not self.pump(feed):
                     return None
                 if not feed.ended:
-                    done.append({"session": feed.session, "last_seq": feed.translator.seq})
+                    done.append({"session": feed.session,
+                                 "last_seq": (feed.hub_seq or 0) if feed.withheld else feed.translator.seq})
             return done
 
     def quiet(self, name, seconds):
@@ -1723,10 +1743,23 @@ class Tailer:
             return True
 
     def mask_of(self, feed):
-        """The mask of a feed's session (masker), or a function that gives each value back as it is."""
-        if self.masker is None:
+        """The mask of a feed's session (masker), or a function that gives each value back as it is. Ask for it only
+        after the read of what it masks: a token is in the mask before the session can write it. A Withheld marks the
+        feed for good, and its rows are read on for the state of the turn alone (send drops the records)."""
+        if self.masker is None or feed.withheld:
             return lambda value: value
-        return self.masker(feed.name, feed.generation, feed.attempt, feed.session)
+        mask = self.masker(feed.name, feed.generation, feed.attempt, feed.session)
+        if isinstance(mask, Withheld):
+            feed.withheld = mask.reason
+            self.marked[feed.name] = self.marked.get(feed.name, 0) + 1
+            return lambda value: value
+        return mask
+
+    def withheld_windows(self):
+        """The names of the windows whose session's records are withheld now. It takes no lock: the main loop asks, and
+        a scan can hold the lock for as long as a post takes."""
+        feeds = [f for f in list(self.feeds.values()) if not f.ended]
+        return {f.name for f in feeds if f.withheld} - {f.name for f in feeds if not f.withheld}
 
     def masked_children(self, feed, children, runtime):
         """The reader of a session's subagents (translator.children) with the mask of the session on its rows, before
@@ -1739,7 +1772,11 @@ class Tailer:
                 rows, offset = children(*args)
                 return self.mask_of(feed)(rows), offset
             return kids
-        return lambda *args: self.mask_of(feed)(children(*args))
+
+        def rows_of(*args):
+            rows = children(*args)
+            return self.mask_of(feed)(rows)         # asked after the read (mask_of)
+        return rows_of
 
     def pump(self, feed, last=False):
         """Read new lines and send them. False when a send failed and must be retried. last: the session is over.
@@ -1769,7 +1806,6 @@ class Tailer:
                 feed, subagent_reader(feed.path) if runtime == "claude" else
                 self.codex.subagent if runtime == "codex" else None, runtime)
         steps, max_steps, skip_steps = 0, 16 if last else 1, 0
-        mask = self.mask_of(feed)
         while steps < max_steps:                # a session that is over is read to its end
             try:
                 with open(feed.path, "rb") as stream:
@@ -1778,7 +1814,9 @@ class Tailer:
             except OSError:
                 if last:
                     feed.ended = True
-                return True
+                    self.say(f"{feed.name}: the last records of its session could not be read")
+                break                           # what was read before waits for the hub all the same
+            mask = self.mask_of(feed)           # after the read (mask_of)
             read_len = len(data)
             consumed = 0
             pos = 0
@@ -1877,6 +1915,8 @@ class Tailer:
             feed.hub_seq = last
         # again on the records: the ones of other roads (runner_end), and a tokens file that the mask found later
         mask = self.mask_of(feed)
+        if feed.withheld:
+            return self.withhold(feed)
         feed.pending = [mask(r) for r in feed.pending if r["seq"] > feed.hub_seq]
         while feed.pending and not feed.dead:
             batch, size = [], 0
@@ -1891,6 +1931,20 @@ class Tailer:
                 return False
             feed.hub_seq = max(feed.hub_seq, last, batch[-1]["seq"])
             feed.pending = [r for r in feed.pending if r["seq"] > feed.hub_seq]
+        return True
+
+    def withhold(self, feed):
+        """Drop the records of a session whose mask can lack one of its tokens (Withheld), also those that waited, and
+        count those that the hub does not hold. The log says the first of them with the reason, and the count again when
+        it grew, at most once in WITHHELD_SAID seconds; scan says the total when the session ended. True: nothing
+        waits."""
+        feed.dropped += sum(r["seq"] > feed.hub_seq for r in feed.pending)
+        feed.pending = []
+        if feed.dropped and (feed.told is None or feed.dropped > feed.told[0] and
+                             time.monotonic() - feed.told[1] >= WITHHELD_SAID):
+            self.say(f"{feed.name}: {feed.dropped} record(s) of its session withheld from the hub"
+                     f"{'' if feed.told else ' from now on'} ({feed.withheld})")
+            feed.told = (feed.dropped, time.monotonic())
         return True
 
     def deliver(self, feed, batch):

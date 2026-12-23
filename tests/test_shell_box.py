@@ -1731,6 +1731,7 @@ class Tools(Fleet):
         held = dict(
             {name: KEY for name in ("sign_in", "hand_over", "create_login", "save_key", "call_api", "request_secret",
                                     "request_takeover", "note_secret", "resolve_outcome", "repo_change", "repo_checks",
+                                    "billing_status",
                                     "repo_files", "repo_pull_request", "repo_read", "repo_search", "drive_move",
                                     "drive_read", "drive_search", "drive_sheet", "drive_write", "gmail_draft",
                                     "gmail_label", "gmail_read", "gmail_search", "gmail_send")},

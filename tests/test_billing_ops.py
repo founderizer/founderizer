@@ -15,7 +15,10 @@ from unittest.mock import patch
 
 import door
 import door_targets
+import hub
 from door_targets import OPS_ROOT as ROOT
+from leftovers import scratch_home
+from test_ui_api import OwnerAPI
 
 HOST, KEY = "app-1", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE"
 STATUS = '{"project":"shop-api","environment":"production","account":"5d2f67e0"}'
@@ -36,6 +39,17 @@ ACCESS = {
 MAIL = {"host": HOST, "unit": "mail-api.service", "environment": "production", "port": 3200, "notices": False,
         "callers": {"status": ["other-one"]}}
 MAIL_STATUS = '{"project":"mail-api","environment":"production","account":"5d2f67e0"}'
+
+
+def setUpModule():
+    scratch_home()
+
+
+def load_tests(loader, _tests, _pattern):
+    """The tests that this file writes, and none that a class takes from test_ui_api.OwnerAPI, HubTool's base."""
+    return unittest.TestSuite(cls(name) for cls in (DoorDecision, TwoProducts, AccessFile, OwnerRoute, HubRoute,
+                                                    HubTool, HostRun)
+                              for name in cls.__dict__ if name.startswith("test_"))
 
 
 def body(**changes):
@@ -557,6 +571,139 @@ class HubRoute(unittest.TestCase):
     def refused(self, d, words):
         self.assertEqual(d.kind, "refused", d.why)
         self.assertIn(words, d.why)
+
+
+class HubTool(OwnerAPI):
+    """billing_status, the hub's tool for HubRoute's route: a task session of a worker or a lead asks, and the hub
+    sends POST /billing/status with its token secret and exactly {agent, args, task}. The agent is the session's own,
+    which the hub authenticated; the task is the session's own; args is the status action with the three keys that
+    the tool takes. Isolated: hub.door_conf and hub.door_call are the test's, and the door behind them is HubRoute's
+    own handler with no socket, so no door, no network and no key is used."""
+    CONF = {"address": "100.64.0.9", "port": 8770, "token": HubRoute.HUB_TOKEN, "record": "record-secret-of-the-test"}
+    ASK = {"project": "shop-api", "environment": "production", "account": "5d2f67e0"}
+
+    def setUp(self):
+        super().setUp()
+        hub.TEAM = {"addresses": {"owner": "127.0.0.1", "hub": "127.0.0.2", "box": "127.0.0.3"},
+                    "agents": {"manager": {"role": "manager", "runtime": "claude", "machine": "hub", "can": []},
+                               "ac-one": {"role": "worker", "runtime": "claude", "machine": "box", "can": ["shell"]},
+                               "far-two": {"role": "worker", "runtime": "claude", "machine": "box", "can": ["shell"]}}}
+        self.sent, self.answer = [], (200, {"ok": True, "kind": "read", "out": '{"ok":true,"state":"active"}', "n": 4})
+
+        def door_call(conf, method, path, secret, body=None, clock=None, timeout=None):
+            self.assertFalse(hub.LOCK._is_owned(), "the door is asked under LOCK")
+            self.sent.append((conf, method, path, secret, copy.deepcopy(body)))
+            return self.answer(body) if callable(self.answer) else self.answer
+        for name, value in (("door_conf", lambda: dict(self.CONF)), ("door_call", door_call)):
+            p = patch.object(hub, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def task(self, owner="ac-one"):
+        """A task of a worker that works, and the context of its session."""
+        text = hub.t_create_task("manager", {"owner": owner, "title": "Read an account", "done_when": "read"})
+        tid = int(text.split()[1][2:].rstrip("."))
+        hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), tid))
+        return ("test-generation", f"T-{tid}", "1")
+
+    def ask(self, who, where, /, **changes):
+        args = dict(self.ASK, **changes)
+        return hub.call_tool(who, "billing_status", {k: v for k, v in args.items() if v is not None}, where)
+
+    def test_a_worker_s_task_session_has_it_and_no_other_session(self):
+        work = self.task()
+        (tool,) = [t for t in hub.tools_for("ac-one", work) if t["name"] == "billing_status"]
+        self.assertEqual(sorted(tool["inputSchema"]["properties"]), ["account", "environment", "project"])
+        self.assertEqual(sorted(tool["inputSchema"]["required"]), ["account", "environment", "project"])
+        self.assertIn("billing_status", hub.CAPABILITY_PACKS["vault_logins"][1])
+        self.assertNotIn("billing_status", hub.CORE_TOOLS)
+        for agent, context in (("manager", None), ("ac-one", ("test-generation", "owner-chat", "1"))):
+            with self.subTest(agent=agent, context=context):
+                self.assertNotIn("billing_status", {t["name"] for t in hub.tools_for(agent, context)})
+                text, err = self.ask(agent, context)
+                self.assertTrue(err, text)
+        with patch.object(hub, "contact_session", return_value=True):   # a task that a person's words drive
+            self.assertNotIn("billing_status", {t["name"] for t in hub.tools_for("ac-one", work)})
+            self.assertTrue(self.ask("ac-one", work)[1])
+        for cut in (hub.SCOPE_TOOLS, hub.APART_TOOLS, hub.STEP_TOOLS, hub.SHELL_OFF_TOOLS, hub.CHAT_TOOLS):
+            self.assertNotIn("billing_status", cut)
+        self.assertEqual(self.sent, [])
+
+    def test_it_sends_the_session_s_own_agent_and_task_and_the_status_action_and_nothing_else(self):
+        work = self.task()
+        text, err = self.ask("ac-one", work)
+        self.assertFalse(err, text)
+        self.assertEqual(text, '{"ok":true,"state":"active"}')
+        self.assertEqual(self.sent, [(self.CONF, "POST", "/billing/status", self.CONF["token"],
+                                      {"agent": "ac-one", "args": ["status", STATUS], "task": work[1]})])
+        # another agent's session names that agent, and its own task
+        other = self.task("far-two")
+        self.assertFalse(self.ask("far-two", other)[1])
+        self.assertEqual(self.sent[1][4], {"agent": "far-two", "args": ["status", STATUS], "task": other[1]})
+        self.assertNotEqual(other[1], work[1])
+
+    def test_no_field_names_another_agent_task_host_or_action(self):
+        work = self.task()
+        for field, value in (("agent", "far-two"), ("target", "web-1"), ("host", "web-1"), ("action", "notice-send"),
+                             ("args", ["notice-send", SEND]), ("call", {"port": 3200}), ("requestedBy", "owner"),
+                             ("task", "T-1"), ("task_id", "T-999999")):
+            with self.subTest(field=field):
+                text, err = self.ask("ac-one", work, **{field: value})
+                self.assertTrue(err, text)
+        for bad in ({"project": None}, {"account": None}, {"environment": None}, {"project": 7},
+                    {"account": ["5d2f67e0"]}, {"environment": {"is": "production"}}, {"project": ""},
+                    {"account": "x" * 200}, {"project": 'shop-api","requestedBy":"owner'}):
+            with self.subTest(bad=bad):
+                text, err = self.ask("ac-one", work, **bad)
+                self.assertTrue(err, text)
+        self.assertEqual(self.sent, [])
+
+    def test_the_door_takes_the_request_and_records_the_agent_and_the_task(self):
+        route = HubRoute("test_only_the_hub_with_its_secret_asks")
+        route.setUp()
+        self.addCleanup(route.doCleanups)
+        self.answer = lambda body: route.post(body, token=self.sent[-1][3])
+        work = self.task()
+        text, err = self.ask("ac-one", work)
+        self.assertFalse(err, text)
+        self.assertEqual(text, '{"ok":true,"state":"active"}')
+        sent = json.dumps(dict(json.loads(STATUS), requestedBy="ac-one"), separators=(",", ":"))
+        self.assertEqual(route.ran, [("ac-one", HOST, "billing-ops", door_targets.billing_call("shop-api", ENTRY),
+                                      ["status", sent])])
+        record = [json.loads(x) for x in open(route.root + door.RECORD_FILE)]
+        self.assertEqual([(r["caller"], r["via"], r["target"], r["outcome"], r["task"]) for r in record],
+                         [("ac-one", "hub", HOST, "done", work[1])])
+        # the other product of the same host, which the owner's entry does not give this agent: the door's refusal
+        text, err = self.ask("ac-one", work, project="mail-api")
+        self.assertTrue(err, text)
+        self.assertIn("ac-one is no caller of billing-ops status for mail-api", text)
+        self.assertEqual(len(route.ran), 1)
+
+    def test_a_refusal_a_failure_and_a_silent_door_are_said_and_nothing_is_guessed(self):
+        work = self.task()
+        for answer, said in (((403, {"ok": False, "kind": "refused", "why": "billing-ops has no entry for project "
+                                     "shop-api", "n": 5}), "The door refused: billing-ops has no entry for project"),
+                             ((403, {"error": "the hub's billing route is the hub's to ask, with its token secret"}),
+                              "The door refused: the hub's billing route"),
+                             ((502, {"ok": False, "kind": "read", "why": "billing-ops took longer than 90 seconds",
+                                     "n": 6}), "The call failed: billing-ops took longer"),
+                             ((None, {"error": "the door does not answer"}), "the door does not answer"),
+                             ((200, {"ok": True, "kind": "read", "n": 7}), "gave no answer"),
+                             ((200, ["not", "an", "object"]), "gave no answer")):
+            with self.subTest(said=said):
+                self.answer = answer
+                text, err = self.ask("ac-one", work)
+                self.assertTrue(err, text)
+                self.assertIn(said, text)
+                self.assertNotIn(self.CONF["token"], text)
+
+    def test_a_fleet_with_no_door_asks_nobody(self):
+        work = self.task()
+        with patch.object(hub, "door_conf", lambda: None):
+            text, err = self.ask("ac-one", work)
+        self.assertTrue(err, text)
+        self.assertIn("no door", text)
+        self.assertEqual(self.sent, [])
 
 
 class HostRun(unittest.TestCase):

@@ -206,7 +206,12 @@ def github_jwt(app_id, path):
     return signed + "." + part(r.stdout)
 
 
+GITHUB_UNTIL = threading.local()    # at: the time.monotonic() from which this thread starts no GitHub call (handoff_check)
+
+
 def github_call(method, path, jwt, body=None):
+    if time.monotonic() >= getattr(GITHUB_UNTIL, "at", float("inf")):
+        raise GitHubError("no time left to ask GitHub")
     headers = {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + jwt,
                "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "founderizer-hub"}
     if body is not None:

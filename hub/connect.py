@@ -3387,7 +3387,8 @@ def steer_ref(t, value):
 
 def steer_handoff_ahead(task_id, body, db, client, session, device):
     """Before LOCK: handoff_check of the commit that a steer hands over, or None for a steer with no commit, one that
-    task_steer_act refuses, which then says why, and a repeat, whose stored answer has it."""
+    command_run (a login in it) or task_steer_act refuses, which then says why, and a repeat, whose stored answer has
+    it."""
     if body.get("repo_ref") is None or db != kv_get("db_id") or \
             read_row("SELECT 1 FROM ui_controls WHERE request_id=?", (body["request_id"],)):
         return None
@@ -3399,7 +3400,7 @@ def steer_handoff_ahead(task_id, body, db, client, session, device):
         ref = steer_ref(t, body["repo_ref"])
     except Refusal:
         return None
-    return handoff_check(ref, t["owner"]) if ref["sha"] else None
+    return handoff_check(ref, t["owner"]) if ref["sha"] and not secret_hit(json.dumps(body)) else None
 
 
 def task_steer_act(task_id, body, client, via=None, connection=None, session=None, *, device, check=None):

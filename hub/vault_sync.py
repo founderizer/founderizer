@@ -654,6 +654,53 @@ def t_door_fleet(agent, a):
     return text
 
 
+# billing_status: the status of one account of an app, which the door asks the app's host for (door.py, POST
+# /billing/status; door_targets.decide_billing_by_hub). The route of an agent with no address of its own on the private
+# network: the door knows every other caller by its address, and this one by the hub's word, which authenticated the
+# agent in its own session. So the hub's word is the session's own agent and the session's own task and nothing that
+# the caller wrote (the owner, T-13691: the authenticated caller, the exact project, the destination host, and no
+# borrowed identity): the tool has no field for an agent, a task, a host, a target or an action. The door decides
+# everything else from the owner's entry of that project (calls.billing-ops): its host, its callers, its environment.
+BILLING_STATUS_KEYS = ("project", "environment", "account")
+BILLING_STATUS_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")    # a name's shape only: the door checks each one
+BILLING_STATUS_WHY = 300        # characters of the door's reason that a refusal gives
+
+
+def t_billing_status(agent, a):
+    """billing_status: one status read of one account, asked of the door for the agent of this task session. Never
+    under LOCK (door_call). No session that a person's words drive has it (tools_for): its caller would be the agent,
+    and its words another's."""
+    task = context_task(getattr(CALL, "context", None))
+    if task is None or contact_session(agent):
+        raise ToolError("You have no tool named billing_status.")
+    values = [a.get(key) for key in BILLING_STATUS_KEYS]
+    if any(not isinstance(v, str) or not BILLING_STATUS_VALUE.fullmatch(v) for v in values):
+        raise ToolError("project, environment and account are each one name of letters, digits, - and _, as the app "
+                        "uses it: the project and its environment as the door's file names them, and the app's own "
+                        "reference of the account, never an address or a provider's id.")
+    conf = door_conf()
+    if conf is None:
+        raise ToolError("This fleet has no door, so nothing was asked: a billing status is read through the door.")
+    status, answer = door_call(conf, "POST", "/billing/status", conf["token"], {
+        "agent": agent,
+        "args": ["status", json.dumps(dict(zip(BILLING_STATUS_KEYS, values)), separators=(",", ":"))],
+        "task": tref(task)})
+    answer = answer if isinstance(answer, dict) else {}
+    if status == 200 and answer.get("ok") is True and isinstance(answer.get("out"), str):
+        return answer["out"]
+    why = next((w for w in (answer.get("why"), answer.get("error")) if isinstance(w, str) and w), None)
+    if status is None:
+        raise ToolError("Nothing was read: the door does not answer. Try once more later, and tell your requester if "
+                        "it stays so.")
+    if why is None:
+        raise ToolError("Nothing was read: the door gave no answer that the hub can read. Tell your requester.")
+    why = why[:BILLING_STATUS_WHY]
+    if status == 403:
+        raise ToolError(f"The door refused: {why}. The owner names each project's status callers in the door's file: "
+                        f"ask your requester, and look for no other way.")
+    raise ToolError(f"The call failed: {why}.")
+
+
 def t_door_gitops(agent, a):
     """door_gitops (the manager, DevOps plan X3): team.json door.gitops[repo] = {sync, agents}. The app writes each of
     these Operators' GitOps target in the door's file, {kind: gitops, sync}: the door reads the repository at HEAD

@@ -534,6 +534,7 @@ HANDOFF_STATES = {
                     "The hub could not check commit {sha} on GitHub, and what you sent went out all the same.")}
 HANDOFF_NO_SHA = "No commit was named, so the hub checked nothing on GitHub."
 HANDOFF_WAIT = 5        # seconds that a send waits for the check, outside LOCK: the app waits 10 for its answer
+HANDOFF_SLOTS = threading.BoundedSemaphore(8)   # the checks at once: a GitHub that hangs keeps a check's thread for longer
 
 
 def handoff_kept(value):
@@ -557,20 +558,28 @@ def handoff_answer(value):
 def handoff_check(ref, agent):
     """{"state", "at"} of a ref that repo_ref_validate passed for `agent`: where its commit is on GitHub now. Never
     under LOCK or in a transaction. The read runs in a thread of its own, which this waits for at most HANDOFF_WAIT
-    seconds, once: no answer by then, a refusal and any other fault are not_checked, and stop no send."""
-    found = {}
+    seconds, once: no answer by then, a refusal and any other fault are not_checked, and stop no send. After that time
+    the thread starts no other GitHub call (GITHUB_UNTIL), and with no free slot of HANDOFF_SLOTS there is no read."""
+    found, until = {}, time.monotonic() + HANDOFF_WAIT
 
     def read():
+        GITHUB_UNTIL.at = until
         try:
             found["state"] = handoff_read(ref, agent)
         except Exception as e:      # noqa: BLE001 -- the sender and the agent read not_checked, never GitHub's words
             print(f"the check of a handed-off commit failed: {type(e).__name__} {getattr(e, 'status', None) or ''}",
                   flush=True)
+        finally:
+            HANDOFF_SLOTS.release()
 
-    with contextlib.suppress(RuntimeError):         # no thread to be had: not checked
+    if HANDOFF_SLOTS.acquire(blocking=False):
         reader = threading.Thread(target=read, name="handoff-check", daemon=True)
-        reader.start()
-        reader.join(HANDOFF_WAIT)
+        try:
+            reader.start()
+        except RuntimeError:        # no thread to be had: not checked
+            HANDOFF_SLOTS.release()
+        else:
+            reader.join(HANDOFF_WAIT)
     return {"state": found.get("state", "not_checked"), "at": now()}
 
 

@@ -1596,9 +1596,9 @@ class HelperSide(unittest.TestCase):
     def test_a_renewed_token_is_masked_in_its_session_s_records(self):
         """T-11478 masks a session's own tokens in its records (Helper.remember_mask, window_mask), the token minted at
         its start among them. A renewal puts a new token in the session's token file, which its tool proxy reads, so
-        the session can show it too: the mask of that session takes it before the file holds it (Helper.mask_mint),
-        and a mask made after a restart of the helper reads the window's token files (window_mints). The mask of
-        another session, which never held the old token, takes nothing."""
+        the session can show it too: the masks of that window take it before the file holds it
+        (Helper.mask_renewed), and a mask made again after a restart of the helper reads the window's mask file and
+        token files (Helper.built_mask). The mask of another window's session takes nothing."""
         catalog, hub, vault, reports = self.minting("https://crm.example/mcp")
         self.on_time()
         helper, said = self.renewing({"T-3": "claude", "T-4": "claude"})
@@ -1607,8 +1607,8 @@ class HelperSide(unittest.TestCase):
                 patch.object(fleet, "do_request", vault):
             minted = fleet.mint_tokens("dev", "T-3", 1, {"FLEET_TOOLS": "sample"}, window="T-3")
             first, session, other = minted["sample"], str(uuid.uuid4()), str(uuid.uuid4())
-            helper.remember_mask(session, {}, None, minted)
-            helper.remember_mask(other, {}, None, {})                   # T-4's session, with no minted token
+            helper.remember_mask(session, {}, "s" * 43, minted, window="T-3")
+            helper.remember_mask(other, {}, "t" * 43, {}, window="T-4")     # with no minted token
             mask = helper.window_mask("T-3", "gen1", 1, session)
             self.assertEqual(mask(f"read {first}"), f"read {label}")
             path = Path(fleet.mint_path("dev", "T-3", "sample"))
@@ -1619,16 +1619,16 @@ class HelperSide(unittest.TestCase):
             self.assertNotEqual(second, first)
             self.assertEqual(mask(f"read {second}"), f"read {label}")
             self.assertEqual(helper.window_mask("T-4", "gen1", 1, other)(second), second)    # not its token
-            # a session that ran before this helper started: its mask reads the window's token file as it is now,
-            # and takes each renewal after that
-            before = str(uuid.uuid4())
-            restarted = helper.window_mask("T-3", "gen1", 1, before)
+            # the helper starts again: the mask that it builds has the tokens of before, and takes each renewal after
+            helper.session_masks.clear()
+            restarted = helper.window_mask("T-3", "gen1", 1, session)
+            self.assertEqual(restarted(first), label)
             self.assertEqual(restarted(second), label)
             due = json.loads(path.read_text())["asks"]
             with patch.object(fleet.time, "time", lambda: due + 1):
                 self.assertEqual(helper.renew_mints(), 1)
             third = json.loads(path.read_text())["token"]
-            self.assertEqual((restarted(third), mask(third)), (label, label))
+            self.assertEqual(restarted(third), label)
         self.assertNotIn("tok_sample", "\n".join(said))
 
 if __name__ == "__main__":
