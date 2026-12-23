@@ -97,6 +97,17 @@ def clip(text, limit):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def full_reset(windows, used, reset):
+    """The reset of a Codex usage limit, from its rate-limit windows (`used`, `reset`: the names of their fields in a
+    rollout or in an app-server update): the latest one of the windows at 100%, or None. **Only a full window gives a
+    limit its reset.** A limit that came while every window was open took the latest reset of those windows, up to a
+    week away, and the hub held the account until then. Now it has no reset, and the hub holds it for its own floor
+    (hub.start_limit)."""
+    resets = [r for r in (when(w.get(reset)) for w in windows
+                          if isinstance(w.get(used), (int, float)) and w[used] >= 100) if r]
+    return max(resets) if resets else None
+
+
 def when(value):
     """Epoch seconds from an ISO time or a number; None when there is none."""
     if isinstance(value, str):
@@ -416,7 +427,7 @@ class Translator:
         self.plan_order = {}    # Claude: a TodoWrite or TaskCreate call -> its place among the session's plan calls
         self.plan_count = 0     # Claude: the places given so far, which only go up (a result takes its call's away)
         self.limit = False      # Codex: inside a stretch where a limit is reached
-        self.reset = None       # Codex: the latest reset time in its rate-limit records
+        self.reset = None       # Codex: the reset of the full window in its newest rate-limit record (full_reset)
         self.commands = {}      # Codex: exec call -> the commands it started, in order
         self.background = {}    # Codex: session id of a command still running -> its call id
         self.turns = set()      # Codex: turns started in this file, copied ones included
@@ -996,8 +1007,7 @@ class Translator:
             limits = payload["rate_limits"]
             windows = [limits[k] for k in ("primary", "secondary") if isinstance(limits.get(k), dict)]
             full = [w for w in windows if isinstance(w.get("used_percent"), (int, float)) and w["used_percent"] >= 100]
-            resets = [r for r in (when(w.get("resets_at")) for w in (full or windows)) if r]
-            self.reset = max(resets) if resets else None
+            self.reset = full_reset(windows, "used_percent", "resets_at")
             reached = bool(limits.get("rate_limit_reached_type")) or bool(full)
             if reached and not self.limit:
                 out.append({"type": "error", "code": "usage_limit", "message": "Codex usage limit reached.",
@@ -1340,13 +1350,13 @@ class Translator:
 
     def app_limits(self, limits):
         """A rolling account update. A window at 100% or a reached type is a usage limit; an update that leaves
-        out both windows and the reached type says nothing about it."""
+        out both windows and the reached type says nothing about it. An update that has a window says anew which reset
+        the limit has, or that it has none (full_reset); one that has none keeps the reset of the update before."""
         limits = limits if isinstance(limits, dict) else {}
         windows = [limits[k] for k in ("primary", "secondary") if isinstance(limits.get(k), dict)]
         full = [w for w in windows if isinstance(w.get("usedPercent"), (int, float)) and w["usedPercent"] >= 100]
-        resets = [r for r in (when(w.get("resetsAt")) for w in (full or windows)) if r]
-        if resets:
-            self.reset = max(resets)
+        if windows:
+            self.reset = full_reset(windows, "usedPercent", "resetsAt")
         if not windows and not limits.get("rateLimitReachedType"):
             return []
         reached = bool(limits.get("rateLimitReachedType")) or bool(full)

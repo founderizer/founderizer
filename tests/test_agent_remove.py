@@ -279,10 +279,11 @@ class Remove(Servers):
         self.assertEqual((status, answer["error"]), (409, "An agent named Scout was in this fleet before, and its "
                                                           "records are still here. Choose another name."))
 
-    def held_by_its_limit(self):
+    def held_by_its_limit(self, known=True):
         """scout and vps spend one provider account, so a usage limit that scout's helper reports holds vps's work
         too, in a row whose cause is scout's row (account_limits). Then the owner deletes scout, which takes scout's
-        row (REMOVED_OWN), and vps's row stays: vps waits for the reset all the same. Returns (vps's row, its task)."""
+        row (REMOVED_OWN), and vps's row stays: vps waits for the reset all the same. `known`: the report gave the
+        reset, and it passes. Returns (vps's row, its task)."""
         later, key = hub.now() + 600, "openai:" + "a" * 32
         for agent, used in (("scout", 100), ("vps", 40)):
             limits = {"collected_at": hub.now(), "source": "test", "plan": "pro", "account_key": key, "error": None,
@@ -293,7 +294,7 @@ class Remove(Servers):
         hub.t_create_task("manager", {"owner": "vps", "title": "Send the note once", "done_when": "outbox has it"})
         tid = hub.q1("SELECT MAX(id) id FROM tasks WHERE owner='vps'")["id"]
         hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now() - 100, tid))
-        status, answer = self.request("/helper/limit/scout", {"resets_at": later}, source=OTHER)
+        status, answer = self.request("/helper/limit/scout", {"resets_at": later if known else None}, source=OTHER)
         self.assertEqual(status, 200, answer)
         held, cause = hub.active_limit("vps"), hub.active_limit("scout")
         self.assertEqual(held["cause"], cause["id"])
@@ -301,7 +302,8 @@ class Remove(Servers):
         self.assertEqual(status, 200, receipt)
         self.assertIsNone(hub.q1("SELECT 1 FROM agent_limits WHERE id=?", (cause["id"],)))
         self.assertEqual(hub.active_limit("vps")["id"], held["id"])
-        hub.q("UPDATE agent_limits SET until=?", (hub.now() - 1,))          # the reset passes
+        if known:
+            hub.q("UPDATE agent_limits SET until=?", (hub.now() - 1,))      # the reset passes
         return held, tid
 
     def resumed(self, held, tid):
@@ -324,6 +326,18 @@ class Remove(Servers):
         self.assertEqual(task, (2, 0))                                      # one new session, and no restart spent
         self.assertEqual(len(resets), 1, resets)
         self.assertIn(f"vps: T-{tid} (new session)", resets[0])
+
+    def test_a_reading_ends_a_hold_with_no_reset_time_whose_reporting_agent_is_deleted(self):
+        """vps's own usage report shows its windows open after the hold began: the hold ends, though the row that
+        reported it is gone. A read of that row failed each report of vps's helper (the reviews of #476)."""
+        held, _ = self.held_by_its_limit(known=False)
+        self.assertEqual((round(held["until"] - held["since"]), held["reset_known"]), (3600, 0))
+        hub.q("UPDATE agent_limits SET since=since-120, until=until-120")
+        limits = dict(json.loads(hub.q1("SELECT data FROM agent_usage WHERE name='vps'")["data"])["limits"],
+                      collected_at=hub.now())
+        with hub.LOCK:                                              # as POST /helper/usage/vps hands it on
+            hub.limit_reading("vps", limits, hub.now())
+        self.assertLessEqual(hub.active_limit("vps")["until"], hub.now())
 
     def test_a_pass_that_ended_its_row_and_failed_before_the_resume_leaves_it_to_the_next(self):
         """A fault in the pass that ends the row (here in its own resume; a fault in an earlier episode of that pass,

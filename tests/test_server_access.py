@@ -41,8 +41,9 @@ STEPS = "1. Open https://keys.example.com/new. 2. Click Create key, and copy it 
 
 
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(cls(name) for cls in (ServerKind, DoorTokens, DoorCalls, PhoneYes, PhoneRecoveryCopy,
-                                                    AppServers, BrowserBoundary, OwnerAccessRotation)
+    return unittest.TestSuite(cls(name) for cls in (ServerKind, DoorTokens, DoorCalls, StoreKeys, PhoneYes,
+                                                    PhoneRecoveryCopy, AppServers, BrowserBoundary,
+                                                    OwnerAccessRotation)
                               for name in cls.__dict__ if name.startswith("test_"))
 
 
@@ -4175,6 +4176,271 @@ class DoorCalls(Access):
         with self.assertRaises(hub.ToolError) as caught:            # still one open card of the server
             self.raise_auto()
         self.assertIn(f"N-{second}", str(caught.exception))
+
+
+class StoreKeys(Access):
+    """Piece H-S of the door's stage B (plan of 21 December 2026, section 1a; B-295): POST /ui/door/store-key keeps
+    the record of a key that the owner's Mac wrote into a cluster's store, in the table store_keys, and GET /ui/door
+    gives the made records to the app. The hub checks forms and holds no owner key: every signature here is none."""
+
+    REF = "bws://00000002-0000-4000-8000-000000000000"
+    REMOTE = "11111111-2222-4333-8444-555555555555"
+    OPEN = "aaaaaaaa-0000-4000-8000-000000000001"
+    RECEIPT = ("ok", "request_id", "client", "replayed", "db")       # of every owner command's answer
+    STORE = {"repo": "acme/gitops", "path": "clusters/prod/store.yaml", "store_kind": "ClusterSecretStore",
+             "store": "bitwarden", "namespace": "billing", "name": "stripe-key-a1b2c3",
+             "provider": "bitwardensecretsmanager", "region": "eu",
+             "organization": "99999999-0000-4000-8000-000000000001",
+             "project": "99999999-0000-4000-8000-000000000002"}
+
+    def setUp(self):
+        super().setUp()
+        team = self.origin_team()
+        team["logins"] = {self.REF: {"kind": "api_key", "env": "STRIPE_SECRET_KEY", "title": "Stripe key"},
+                          "bws://00000003-0000-4000-8000-000000000000": {"kind": "login", "title": "site · user"}}
+        team["door"] = {"address": DOOR, "port": 8766}
+        self.write_team(team)
+
+    def ask(self, by="vps", kind="api_key", **store):
+        """A key request with a store part, as the request side will write it (the next change): until then no tool
+        of the hub writes one, so the test writes the row."""
+        part = {k: v for k, v in dict(self.STORE, **store).items() if v is not None}
+        with hub.LOCK, hub.transaction():
+            return hub.DB.execute(
+                "INSERT INTO needs(id,title,why,todo,raised,by,kind,secret) VALUES(?,?,?,?,?,?,?,?)",
+                (hub.unused_id("needs"), "Enter the API key STRIPE_SECRET_KEY", "billing", "Enter it", hub.now(), by,
+                 "secret", json.dumps({"kind": kind, "env": "STRIPE_SECRET_KEY", "store": part}))).lastrowid
+
+    def step(self, need, step, **more):
+        """One step of the route: its status, and its answer without the fields of every command's receipt."""
+        status, answer = self.owner("/ui/door/store-key", need=need, step=step, **more)
+        return status, {k: v for k, v in answer.items() if k not in self.RECEIPT}
+
+    def said(self, item, at=None, **other):
+        fields = dict({"v": 1, "kind": "store-key", "fleet": hub.fleet_id(), "need": item, "agent": "vps",
+                       "repo": self.STORE["repo"], "store_kind": self.STORE["store_kind"],
+                       "store": self.STORE["store"], "namespace": self.STORE["namespace"],
+                       "name": self.STORE["name"], "remote": self.REMOTE,
+                       "at": round(hub.now()) - 100 if at is None else at}, **other)
+        return json.dumps(fields, sort_keys=True, separators=(",", ":"))
+
+    def make(self, need, statement=None, **more):
+        return self.step(need, "made", **dict({"secret": self.REF, "remote": self.REMOTE,
+                                               "statement": statement or self.said(need),
+                                               "signature": "c2lnbmF0dXJl"}, **more))
+
+    def row(self, need):
+        found = hub.q1("SELECT * FROM store_keys WHERE need=?", (need,))
+        return dict(found) if found else None
+
+    def listed(self):
+        status, view = self.request("/ui/door?db=test-generation", source=OWNER)
+        self.assertEqual(status, 200, view)
+        return view["store_keys"]
+
+    def gitops(self):
+        self.grant(level="fix")
+        hub.t_door_gitops("manager", {"repo": "acme/gitops", "sync": "argocd-sync.yml", "agents": ["vps"],
+                                      "why": "plan X3", "request_id": "store-key-test-1"})
+
+    def test_the_mac_opens_makes_and_updates_the_record_of_a_store_key(self):
+        """The four steps of one Save (StoreKeySteps of the Mac): open writes the row once and tells a second try
+        that another is at work, none takes back only its own open, made keeps the signed record, and updated keeps
+        a newer statement of the same item. GET /ui/door gives the made record in the ten fields that the Mac and
+        the door read, only while the agent holds the repository through the door."""
+        self.gitops()
+        need, other = self.ask(), "aaaaaaaa-0000-4000-8000-000000000002"
+        self.assertEqual(self.listed(), [])
+        self.assertEqual(self.step(need, "open", open_id=self.OPEN), (200, {"need": need, "state": "first"}))
+        self.assertEqual(self.step(need, "open", open_id=self.OPEN), (200, {"need": need, "state": "first"}))
+        self.assertEqual(self.step(need, "open", open_id=other), (200, {"need": need, "state": "creating"}))
+        row = self.row(need)
+        self.assertEqual({k: row[k] for k in ("agent", "repo", "store_kind", "store", "namespace", "name", "state",
+                                              "open_id", "secret", "remote", "statement", "signature", "made")},
+                         {"agent": "vps", "repo": "acme/gitops", "store_kind": "ClusterSecretStore",
+                          "store": "bitwarden", "namespace": "billing", "name": "stripe-key-a1b2c3",
+                          "state": "creating", "open_id": self.OPEN, "secret": None, "remote": None,
+                          "statement": None, "signature": None, "made": None})
+        # none: only the open of this command; another command's row stays, and no state refuses it
+        self.assertEqual(self.step(need, "none", open_id=other), (200, {"need": need, "deleted": False}))
+        self.assertEqual(self.step(need, "none", open_id=self.OPEN), (200, {"need": need, "deleted": True}))
+        self.assertIsNone(self.row(need))
+        self.assertEqual(self.step(need, "none", open_id=self.OPEN), (200, {"need": need, "deleted": False}))
+        self.assertEqual(self.step(need, "open", open_id=other), (200, {"need": need, "state": "first"}))
+        self.assertEqual(self.listed(), [])                     # a row that is not made is no record
+        first = self.said(need)
+        made = {"need": need, "state": "made", "secret": self.REF, "remote": self.REMOTE}
+        self.assertEqual(self.make(need, first), (200, made))
+        self.assertEqual(self.make(need, first), (200, made))   # the same record again changes nothing
+        self.assertEqual(self.step(need, "open", open_id=self.OPEN), (200, made))
+        self.assertEqual(self.step(need, "none", open_id=other), (200, {"need": need, "deleted": False}))
+        record = {"repo": "acme/gitops", "store_kind": "ClusterSecretStore", "store": "bitwarden",
+                  "remote": self.REMOTE, "namespace": "billing", "name": "stripe-key-a1b2c3", "agent": "vps",
+                  "need": need, "statement": first, "signature": "c2lnbmF0dXJl"}
+        self.assertEqual(self.listed(), [record])
+        # updated: with no statement only the time; with a newer statement of the same item, that pair
+        before = self.row(need)["updated"]
+        self.assertEqual(self.step(need, "updated"), (200, dict(made, changed=False)))
+        self.assertGreaterEqual(self.row(need)["updated"], before or 0)
+        newer = self.said(need, at=round(hub.now()) - 50)
+        self.assertEqual(self.step(need, "updated", statement=newer, signature="bmV3ZXI="),
+                         (200, dict(made, changed=True)))
+        self.assertEqual(self.step(need, "updated", statement=newer, signature="bmV3ZXI="),
+                         (200, dict(made, changed=False)))
+        self.assertEqual(self.listed(), [dict(record, statement=newer, signature="bmV3ZXI=")])
+        # the request answered: the record stays, and its open still says made (a second Save reads it)
+        with hub.LOCK, hub.transaction():
+            hub.DB.execute("UPDATE needs SET answer='saved', answered=? WHERE id=?", (hub.now(), need))
+        self.assertEqual(self.step(need, "open", open_id=self.OPEN), (200, made))
+        # an agent that no longer holds the repository through the door has no record at the door
+        self.grant(level=None)
+        self.assertEqual(self.listed(), [])
+        self.assertEqual(self.row(need)["state"], "made")
+        # only the owner's computer
+        self.assertEqual(self.request("/ui/door/store-key", {"request_id": str(uuid.uuid4()), "db": "test-generation",
+                                                             "need": need, "step": "updated"}, source=OTHER)[0], 403)
+
+    def test_a_store_key_call_that_is_not_in_its_form_is_refused_with_400(self):
+        need = self.ask()
+        self.assertEqual(self.step(need, "open", open_id=self.OPEN)[0], 200)
+        good = self.said(need)
+        made = {"secret": self.REF, "remote": self.REMOTE, "statement": good, "signature": "c2lnbmF0dXJl"}
+        for step, body in (
+                ("open", {}), ("open", {"open_id": self.OPEN.upper()}), ("open", {"open_id": "1"}),
+                ("open", {"open_id": self.OPEN, "secret": self.REF}), ("none", {}), ("none", {"open_id": 5}),
+                ("none", {"open_id": self.OPEN, "remote": self.REMOTE}), ("made", {}),
+                ("made", dict(made, open_id=self.OPEN)), ("made", dict(made, secret="STRIPE_SECRET_KEY")),
+                ("made", dict(made, secret=self.REF.upper())), ("made", dict(made, remote="item-1")),
+                ("made", dict(made, signature="not base64!")), ("made", dict(made, signature="c2ln=")),
+                ("made", dict(made, signature="")), ("made", dict(made, signature="c2ln" * 65)),
+                ("made", dict(made, statement=good + " ")), ("made", dict(made, statement=json.dumps(json.loads(good)))),
+                ("made", dict(made, statement=good.replace('"v":1', '"v":2'))),
+                ("made", dict(made, statement=good.replace('"v":1', '"v":true'))),
+                ("made", dict(made, statement=good.replace("store-key", "door-mode"))),
+                ("made", dict(made, statement=good[:-1] + ',"host":"web-1"}')),
+                ("made", dict(made, statement=self.said(need, at=str(round(hub.now()))))),
+                ("made", dict(made, statement=self.said(str(need)))),
+                ("made", dict(made, statement=self.said(need, name="Stripe_Key"))),
+                ("made", dict(made, statement=self.said(need, store_kind="Vault"))),
+                ("made", dict(made, statement=self.said(need, pad="x" * 4096))), ("made", dict(made, statement=None)),
+                ("updated", {"statement": good}), ("updated", {"signature": "c2ln"}),
+                ("updated", {"open_id": self.OPEN}), ("updated", {"statement": good, "signature": "c2ln",
+                                                                  "remote": self.REMOTE}),
+                ("update", {}), (None, {}), ("open", {"open_id": self.OPEN, "host": "web-1"})):
+            with self.subTest(step=step, body=body):
+                status, answer = self.step(need, step, **body)
+                self.assertEqual(status, 400, answer)
+                self.assertNotIn("store_key", answer)
+        for bad in (0, -1, True, "1", 1.5, None, 2 ** 63):
+            with self.subTest(need=bad):
+                self.assertEqual(self.step(bad, "open", open_id=self.OPEN)[0], 400)
+        self.assertEqual(self.row(need)["state"], "creating")
+
+    def refused(self, code, got):
+        status, answer = got
+        self.assertEqual((status, answer.get("store_key")), (409, code), answer)
+        self.assertTrue(answer["error"])
+
+    def test_a_store_key_step_that_does_not_fit_the_records_is_refused_with_its_word(self):
+        """Each 409 of the route has a fixed word for the Mac (store_key) beside its sentence."""
+        need, t = self.ask(), round(hub.now())
+        # no request with a whole store part
+        with hub.LOCK, hub.transaction():
+            plain = hub.DB.execute("INSERT INTO needs(id,title,why,todo,raised,by) VALUES(?,?,?,?,?,?)",
+                                   (hub.unused_id("needs"), "A choice", "a test", "choose", hub.now(),
+                                    "manager")).lastrowid
+        for bad in (plain, 999999, self.ask(kind="login"), self.ask(name="Stripe_Key"), self.ask(region=None),
+                    self.ask(repo="acme"), self.ask(by="owner?")):
+            with self.subTest(need=bad):
+                self.refused("no_request", self.step(bad, "open", open_id=self.OPEN))
+                self.refused("no_request", self.make(bad, self.said(bad)))
+                self.refused("no_request", self.step(bad, "updated"))
+                self.assertEqual(self.step(bad, "none", open_id=self.OPEN), (200, {"need": bad, "deleted": False}))
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM store_keys")["n"], 0)
+        # a request that is answered and has no row takes no open
+        closed = self.ask(name="stripe-key-zzzzzz")
+        with hub.LOCK, hub.transaction():
+            hub.DB.execute("UPDATE needs SET answer='no', answered=? WHERE id=?", (hub.now(), closed))
+        self.refused("closed", self.step(closed, "open", open_id=self.OPEN))
+        # made and updated before their step
+        self.refused("not_open", self.make(need))
+        self.refused("no_request", self.step(need, "updated"))
+        self.assertEqual(self.step(need, "open", open_id=self.OPEN)[0], 200)
+        self.refused("not_open", self.step(need, "updated"))
+        # the statement is of this fleet, this item, its agent, and the request's own place in the store
+        for other in ({"fleet": "0123456789abcdef"}, {"need": need + 1}, {"agent": "lead"}, {"repo": "acme/other"},
+                      {"store_kind": "SecretStore"}, {"store": "vault"}, {"namespace": "default"},
+                      {"name": "stripe-key-b2c3d4"}, {"remote": "11111111-2222-4333-8444-666666666666"}):
+            with self.subTest(other=other):
+                self.refused("not_this_key", self.make(need, self.said(need, **other)))
+        self.refused("future", self.make(need, self.said(need, at=t + 3600)))
+        for ref in ("bws://00000003-0000-4000-8000-000000000000", "bws://00000009-0000-4000-8000-000000000000"):
+            self.refused("no_secret", self.make(need, secret=ref))
+        self.assertEqual(self.row(need)["state"], "creating")
+        self.assertEqual(self.make(need, self.said(need, at=t - 100))[0], 200)
+        # a made row: another item is not this record, and a statement is newer or it is not kept
+        elsewhere = "11111111-2222-4333-8444-666666666666"
+        self.refused("other_item", self.make(need, self.said(need, remote=elsewhere), remote=elsewhere))
+        self.refused("not_open", self.make(need, self.said(need, at=t - 50)))
+        self.refused("other_item", self.step(need, "updated", statement=self.said(need, remote=elsewhere, at=t - 50),
+                                             signature="c2ln"))
+        self.refused("not_this_key", self.step(need, "updated", statement=self.said(need, agent="lead", at=t - 50),
+                                               signature="c2ln"))
+        self.refused("not_newer", self.step(need, "updated", statement=self.said(need, at=t - 100),
+                                            signature="b3RoZXI="))
+        self.refused("not_newer", self.step(need, "updated", statement=self.said(need, at=t - 200),
+                                            signature="c2ln"))
+        self.refused("future", self.step(need, "updated", statement=self.said(need, at=t + 3600), signature="c2ln"))
+        self.assertEqual(self.row(need)["statement"], self.said(need, at=t - 100))
+        # one record for each place in a store, and for each item of the store
+        same_place, same_item = self.ask(), self.ask(name="stripe-key-d4e5f6")
+        for again, statement in ((same_place, self.said(same_place, remote=elsewhere)),
+                                 (same_item, self.said(same_item, name="stripe-key-d4e5f6"))):
+            self.assertEqual(self.step(again, "open", open_id=self.OPEN)[0], 200)
+            self.refused("taken", self.make(again, statement, remote=json.loads(statement)["remote"]))
+            self.assertEqual(self.row(again)["state"], "creating")
+        # the door reads at most 100 records of one repository of an agent (Sam, 21 December 2026): the hub makes
+        # no record past that, so that none is ever cut from a list in silence
+        last = self.ask(name="stripe-key-e5f6g7")
+        self.assertEqual(self.step(last, "open", open_id=self.OPEN)[0], 200)
+        with patch.object(hub, "STORE_KEYS_TARGET", 1):
+            self.refused("full", self.make(last, self.said(last, name="stripe-key-e5f6g7", remote=elsewhere),
+                                           remote=elsewhere))
+        self.assertEqual(self.make(last, self.said(last, name="stripe-key-e5f6g7", remote=elsewhere),
+                                   remote=elsewhere)[0], 200)
+
+    def test_a_phone_signs_no_store_key(self):
+        """Only the Mac holds the owner key that signs the record: the route is none of a device's
+        (api/owner_routes.py), and it refuses a device's call by itself too, with its word."""
+        need = self.ask()
+        with patch.object(hub.Handler, "request_device", lambda handler: "iphone"):
+            self.refused("mac_only", self.step(need, "open", open_id=self.OPEN))
+        self.assertIsNone(self.row(need))
+        from api import owner_routes
+        self.assertEqual([r.device for r in owner_routes.ROUTES if r.path == "/ui/door/store-key"], ["no"])
+
+    def test_an_agent_that_leaves_takes_its_store_records_and_a_renamed_one_signs_again(self):
+        """store_keys.agent is the agent of the owner's signed record. A delete of the agent deletes its rows
+        (hub.AGENT_REMOVAL), so no new agent of the name gets a key by an earlier agent's record. A rename moves the
+        row, and its statement still names the old agent: GET /ui/door leaves the record out until the Mac signs
+        one for the new name (updated)."""
+        self.assertEqual(hub.AGENT_REMOVAL[("store_keys", "agent")], "delete")
+        self.assertIn(("store_keys", "agent"), hub.AGENT_COLUMNS)
+        self.gitops()
+        need = self.ask()
+        self.assertEqual(self.step(need, "open", open_id=self.OPEN)[0], 200)
+        self.assertEqual(self.make(need)[0], 200)
+        self.assertEqual(len(self.listed()), 1)
+        with hub.LOCK, hub.transaction():       # what a rename does with the column (hub.AGENT_COLUMNS)
+            hub.DB.execute("UPDATE store_keys SET agent='ops' WHERE agent='vps'")
+        team = json.loads(json.dumps(hub.TEAM))
+        team["agents"]["ops"] = team["agents"].pop("vps")
+        team["door"]["gitops"]["acme/gitops"]["agents"] = ["ops"]
+        hub.TEAM = team
+        self.assertEqual(self.listed(), [])
+        again = self.said(need, agent="ops", at=round(hub.now()) - 10)
+        self.assertEqual(self.step(need, "updated", statement=again, signature="b3Bz")[1].get("changed"), True)
+        self.assertEqual([(r["agent"], r["statement"]) for r in self.listed()], [("ops", again)])
 
 
 class PhoneYes(Devices):

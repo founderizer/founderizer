@@ -585,6 +585,29 @@ def duty_default_schedule():
     return {"kind": "every", "minutes": DUTY_WATCH_MINUTES}
 
 
+REPOS_NAMED_PER_OWNER = 20      # read repositories of one GitHub owner named one by one, before they are one entry
+
+
+def repo_words(repos):
+    """An agent's repositories in words, sorted, each "owner/name (level)": but more than REPOS_NAMED_PER_OWNER at
+    read of one owner are one entry, with the variable that names them (remediation plan C5.3, 21 Dec: one agent's 179
+    read repositories filled its duty texts). A write or deploy grant keeps its name. Words only: the grants, their
+    checks and FLEET_REPOS stay whole, and nothing here is a pattern."""
+    count = {}
+    for repo, level in repos.items():
+        if level == "read":
+            count[repo.split("/", 1)[0]] = count.get(repo.split("/", 1)[0], 0) + 1
+    out, said = [], set()
+    for repo, level in sorted(repos.items()):
+        owner = repo.split("/", 1)[0]
+        if level != "read" or count[owner] <= REPOS_NAMED_PER_OWNER:
+            out.append(f"{repo} ({level})")
+        elif owner not in said:
+            said.add(owner)
+            out.append(f"{count[owner]} repositories of {owner} (read, named in the variable FLEET_REPOS)")
+    return ", ".join(out)
+
+
 def duty_toolbox(agent):
     """What the holder has, by name and never by value: the facts it needs to build its own mechanism."""
     a = agents().get(agent) or {}
@@ -593,7 +616,7 @@ def duty_toolbox(agent):
         parts.append(can_clause(agent, a["can"], ", ".join))       # D31: an ACP session's words for its boxes
     parts += google_clauses(agent)
     if a.get("repos"):
-        parts.append("GitHub " + ", ".join(f"{r} ({v})" for r, v in sorted(a["repos"].items())))
+        parts.append("GitHub " + repo_words(a["repos"]))
     if a.get("tools"):
         parts.append("tools " + ", ".join(sorted(a["tools"])))
     keys = [name for _, name in session_variables(agent)]       # none for an agent with no vault broker

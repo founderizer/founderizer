@@ -3166,7 +3166,7 @@ MANAGER_OPS = {
         "/ui/owner/enroll", "/ui/owner/key", "/ui/owner/computer",
         "/ui/connect/code", "/ui/connect/settings", "/ui/connect/{}/revoke", "/ui/error-reports", "/ui/github-app",
         "/ui/door", "/ui/door/secrets", "/ui/door/github-app", "/ui/door/repo-app", "/ui/door/repo-reach",
-        "/ui/door/host", "/ui/door/mode",
+        "/ui/door/host", "/ui/door/mode", "/ui/door/store-key",
         # Founderizer Cloud mTLS device certificates (Track B · B1/B2b)
         "/ui/cloud/certs/enroll", "/ui/cloud/certs/revoke",
         # Founderizer Cloud (C2b): a certificate's own renewal, a device paired with its certificate, a launch window

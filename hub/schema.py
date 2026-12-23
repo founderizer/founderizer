@@ -323,7 +323,8 @@ def migrate(schema_stepped=False):
         # account_limits: a hold belongs to one agent, an allowance to one account. `cause` is the id of the row
         # whose session reported the limit (null when this agent reported it itself), so one episode of one account
         # is one row for each agent it holds and one message for the manager. `route` is the route of this agent
-        # that spends from that account, which a derived row cannot read from a task of its own. `account` is the key
+        # that spends from that account, which a derived row cannot read from a task of its own, or "task" for a hold
+        # of its one task and of no route (hold_task). `account` is the key
         # of the account that reached the limit (route_account), so a reading that names another one ends this
         # agent's hold (limit_account); null where nothing named it then.
         "agent_limits": {"cause": "INTEGER", "route": "TEXT", "account": "TEXT"},

@@ -85,8 +85,8 @@ def models(runtime, *names, efforts=("low", "medium", "high")):
 
 
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(cls(name) for cls in (ModelAccounts, AppsRead, CheckReport) for name in cls.__dict__
-                              if name.startswith("test_"))
+    return unittest.TestSuite(cls(name) for cls in (ModelAccounts, AppsRead, CheckReport, RepositoryLine)
+                              for name in cls.__dict__ if name.startswith("test_"))
 
 
 class ModelAccounts(OwnerAPI):
@@ -1144,6 +1144,32 @@ class ModelAccounts(OwnerAPI):
             self.assertEqual(hub.duty_toolbox(name), "What you have: you can use shell, web.")
             self.assertEqual(hub.holdings_start_text(name), HOLDINGS_OF_SHELL_AND_WEB)
 
+    # ---- remediation plan C5.3 (21 Dec): one org's long list of read repositories is one entry, in words only
+    def test_a_duty_toolbox_names_more_than_20_read_repositories_of_one_org_as_one_entry(self):
+        repos = {f"acme/r{i:02}": "read" for i in range(25)}
+        repos.update({"acme/web": "write", "acme/zz-ship": "deploy", "other/lib": "read"})
+        hub.TEAM["agents"]["many-1"] = {"role": "worker", "runtime": "claude", "machine": "app-6",
+                                        "can": ["shell"], "reports_to": "manager", "repos": dict(repos)}
+        toolbox = hub.duty_toolbox("many-1")
+        self.assertEqual(toolbox, "What you have: you can use shell; GitHub 25 repositories of acme (read, named "
+                                  "in the variable FLEET_REPOS), acme/web (write), acme/zz-ship (deploy), "
+                                  "other/lib (read).")
+        self.assertNotIn("acme/r", toolbox)
+        self.assertNotIn("*", toolbox)
+        self.assertEqual(hub.TEAM["agents"]["many-1"]["repos"], repos)        # the grants themselves stay
+        # 20 read repositories of one org stay listed whole
+        twenty = {f"acme/r{i:02}": "read" for i in range(20)}
+        hub.TEAM["agents"]["many-1"]["repos"] = dict(twenty, **{"acme/web": "write"})
+        toolbox = hub.duty_toolbox("many-1")
+        self.assertEqual(toolbox, "What you have: you can use shell; GitHub " + ", ".join(
+            f"{r} ({v})" for r, v in sorted(dict(twenty, **{"acme/web": "write"}).items())) + ".")
+        self.assertNotIn("repositories of", toolbox)
+        # more than 20 write or deploy grants of one org each keep their names
+        for level in ("write", "deploy"):
+            hub.TEAM["agents"]["many-1"]["repos"] = {f"acme/w{i:02}": level for i in range(21)}
+            self.assertEqual(hub.duty_toolbox("many-1"), "What you have: you can use shell; GitHub " +
+                             ", ".join(f"acme/w{i:02} ({level})" for i in range(21)) + ".")
+
     def test_an_acp_session_is_told_what_its_boxes_give_and_how_it_calls_the_fleets_tools(self):
         hub.TEAM["agents"]["grok-1"] = {"role": "worker", "runtime": "grok", "machine": "app-6",
                                         "can": ["web", "shell"], "reports_to": "manager"}
@@ -1575,6 +1601,35 @@ class CheckReport(unittest.TestCase):
         self.assertTrue(life.report(check=8))
         self.assertEqual(([p["check"] for p in posts], order), ([8], []))
         self.assertNotIn("account", [i["kind"] for i in posts[0]["verify"]])
+
+
+class RepositoryLine(unittest.TestCase):
+    """Remediation plan C5.3 (21 Dec): the helper's start line of a task's GitHub repositories names more than 20 read
+    repositories of one org as one entry. Its words only: FLEET_REPOS, the tokens and the checks stay as they are."""
+
+    @staticmethod
+    def line(repos):
+        text = fleet.github_text({"FLEET_REPOS": " ".join(f"{r}:{v}" for r, v in sorted(repos.items()))}, [])
+        return text.lstrip("\n").split(". ", 1)[0] + "."
+
+    def test_more_than_20_read_repositories_of_one_org_are_one_entry_and_each_write_grant_keeps_its_name(self):
+        repos = {f"acme/r{i:02}": "read" for i in range(25)}
+        repos.update({"acme/web": "write", "acme/zz-ship": "deploy", "other/lib": "read"})
+        self.assertEqual(self.line(repos), "Your GitHub repositories (28), by access: deploy: acme/zz-ship; write: "
+                                           "acme/web; read: 25 repositories of acme (named in the variable "
+                                           "FLEET_REPOS), other/lib.")
+
+    def test_more_than_20_write_or_deploy_repositories_of_one_org_keep_their_names(self):
+        for level in ("write", "deploy"):
+            repos = {f"acme/w{i:02}": level for i in range(21)}
+            self.assertEqual(self.line(repos), f"Your GitHub repositories (21), by access: {level}: " +
+                             ", ".join(f"acme/w{i:02}" for i in range(21)) + ".")
+
+    def test_20_read_repositories_of_one_org_stay_listed_whole(self):
+        repos = {f"acme/r{i:02}": "read" for i in range(20)}
+        repos["acme/web"] = "write"
+        self.assertEqual(self.line(repos), "Your GitHub repositories (21), by access: write: acme/web; read: " +
+                         ", ".join(f"acme/r{i:02}" for i in range(20)) + ".")
 
 
 if __name__ == "__main__":

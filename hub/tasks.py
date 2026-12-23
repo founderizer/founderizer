@@ -112,6 +112,7 @@ AGENT_HOLD_SQL = f"ended IS NULL AND {LIMIT_ROUTE_SQL}='primary'"
 # was at 6% (18 November 2026, agent_limits id 1). So active_limit gives the hold of one route, by default the
 # primary one: that hold is the agent's own, and it holds all of its work as before. A hold of the screen route holds
 # only the agent's screen tasks (needs_limit, task_limit), and no app reads it as the agent's.
+# **A hold of one task** (route "task", hold_task) holds that task and no route: no other reader of a hold sees it.
 def active_limit(agent, route="primary"):
     """The open usage-limit hold of one route of this agent, the newest, or None. The primary route's hold is the
     agent's own: it holds all of its work, and the apps show it as the agent's limit. A screen route's hold holds only
@@ -155,19 +156,28 @@ def needs_limit(agent, needs):
     return lim if lim and needs_route(agent, needs, held=True) == "screen" else None
 
 
+def own_limit(task_id):
+    """The open hold of this one task (hold_task), or None. It holds nothing else of its agent."""
+    return db_read_one("SELECT * FROM agent_limits WHERE +task=? AND ended IS NULL AND route='task' ORDER BY id DESC "
+                       "LIMIT 1", (task_id,))
+
+
 def task_limit(t):
-    """The usage-limit hold that keeps task row `t` waiting now, or None (needs_limit). A row read without its needs
-    reads them."""
+    """The usage-limit hold that keeps task row `t` waiting now, or None: its agent's (needs_limit), else its own
+    (own_limit). A row read without its needs reads them."""
     needs = t["needs"] if "needs" in t.keys() else (read_row("SELECT needs FROM tasks WHERE id=?", (t["id"],)) or
                                                     {"needs": None})["needs"]
-    return needs_limit(t["owner"], needs)
+    return needs_limit(t["owner"], needs) or own_limit(t["id"])
 
 
 def limit_words(lim):
-    """Who or what a usage-limit hold holds, in words: the agent for a hold of its own route, and "<agent>'s desktop
-    tasks" for a hold of its screen route, in the app's word for that route (ProviderAccountSection): such a hold is
-    no limit of the agent's own, so no sentence says that the agent is at its usage limit."""
-    return f"{lim['agent']}'s desktop tasks" if limit_route(lim) == "screen" else lim["agent"]
+    """Who or what a usage-limit hold holds, in words: the agent for a hold of its own route, the task for a hold of
+    one task, and "<agent>'s desktop tasks" for a hold of its screen route, in the app's word for that route
+    (ProviderAccountSection): such a hold is no limit of the agent's own, so no sentence says that the agent is at its
+    usage limit."""
+    route = limit_route(lim)
+    return f"{lim['agent']}'s desktop tasks" if route == "screen" else tref(lim["task"]) if route == "task" else \
+        lim["agent"]
 
 
 def limit_until_words(lim):
@@ -175,6 +185,8 @@ def limit_until_words(lim):
     of its screen route, its desktop tasks wait until then (limit_words)."""
     if limit_route(lim) == "screen":
         return f"{limit_words(lim)} wait for the usage limit of their account until {clock(lim['until'])}."
+    if limit_route(lim) == "task":
+        return f"{limit_words(lim)} waits after a usage limit until {clock(lim['until'])}."
     return f"{lim['agent']} is at its usage limit until {clock(lim['until'])}."
 
 
@@ -327,13 +339,13 @@ def limit_reads(read):
     """({(agent, route): its newest open limit}, {(agent, route): when its newest limit that ended ended}) in one read
     of agent_limits (LIMIT_READ), with `read` (q, or read_rows outside the lock): the agents' views and task_since take
     both from the one read of the state (AgentReads). The route is the hold's (limit_route): only the primary route's
-    hold is the agent's own (active_limit). The kept ids of the newest ended holds only while this process installed
-    their triggers (cursor_on)."""
+    hold is the agent's own (active_limit). An open hold of one task (own_limit) stands under (agent, that task's id).
+    The kept ids of the newest ended holds only while this process installed their triggers (cursor_on)."""
     limits, ends = {}, {}
     for r in read(LIMIT_READ if cursor_on() else LIMIT_READ_LIVE):
         key = (r["agent"], r["held_route"])
         if r["ended"] is None:
-            limits.setdefault(key, r)
+            limits.setdefault(key if r["held_route"] != "task" else (r["agent"], r["task"]), r)
         else:
             ends[key] = max(ends.get(key, r["ended"]), r["ended"])
     return limits, ends
@@ -361,7 +373,7 @@ def held_task_limit(t, held, task=True, usage=NOT_READ):
         lim = held.get((t["owner"], "screen"))
         own = usage if usage is NOT_READ else usage.get(t["owner"])
         lim = lim if lim and needs_route(t["owner"], t["needs"], held=True, usage=own) == "screen" else None
-    return limit_view(lim, task)
+    return limit_view(lim or held.get((t["owner"], t["id"])), task)
 
 
 def task_since(parks, reads=None, task_id=None, limits=None):
@@ -437,7 +449,7 @@ def task_since(parks, reads=None, task_id=None, limits=None):
         stall = r["stalled_since"] if r["stalled_since"] is not None else \
             r["nudged_at"] if (r["nudge_level"] or 0) > 0 else None
         ways = routes(r)            # once for each task: without the state's reads, needs_route reads the accounts
-        lim = next((open_limits[(r["owner"], x)] for x in ways if (r["owner"], x) in open_limits), None)
+        lim = next((open_limits[(r["owner"], x)] for x in (*ways, r["id"]) if (r["owner"], x) in open_limits), None)
         if held.get(r["id"]) is not None:
             out[r["id"]] = held[r["id"]]
         elif lim is not None:
@@ -1531,7 +1543,8 @@ def limit_menu_reset(t):
     limit holds its agent, the last thing the attempt did is a usage limit, and the limit that its record started has
     ended, or the record's own reset is past. A menu whose record has not reached the hub yet waits for the hold that
     the record starts, whose reset starts the task again (resume_held). The holds and the ends that count are those
-    of the task's own route (task_route), and the agent's own hold, which holds all of its work."""
+    of the task's own route (task_route) and of the task itself (own_limit), and the agent's own hold, which holds
+    all of its work."""
     if task_limit(t):
         return False
     last = read_row("SELECT type, data, created FROM thread_events WHERE task=? AND attempt=? AND "
@@ -1541,8 +1554,8 @@ def limit_menu_reset(t):
         return False
     resets = data.get("resets_at")
     return bool(isinstance(resets, (int, float)) and resets <= now() or read_row(
-        f"SELECT 1 FROM agent_limits WHERE agent=? AND ended IS NOT NULL AND ended>=? AND {LIMIT_ROUTE_SQL}=? LIMIT 1",
-        (t["owner"], last["created"], task_route(t["id"]))))
+        f"SELECT 1 FROM agent_limits WHERE agent=? AND ended IS NOT NULL AND ended>=? AND ({LIMIT_ROUTE_SQL}=? OR "
+        f"route='task' AND task=?) LIMIT 1", (t["owner"], last["created"], task_route(t["id"]), t["id"])))
 
 
 def carry_steers(t):
@@ -2498,7 +2511,77 @@ def outcome_wait_words(o, t):
 # helper polls, not when the event is written, so by then the row is there whatever order wrote it. The filter has
 # to let this one kind through, and this flag is how it knows it.
 LIMIT_SAY = {"limit": True}
-NO_RESET = ", one hour from now, because no reset time was given"
+LIMIT_HOUR, LIMIT_MOST = 3600, 6 * 3600     # the hold of a usage limit that gave no reset time: its first, its longest
+
+
+def no_reset(seconds):
+    """The words for a hold that ends at the hub's own time, because its report gave no reset."""
+    hours = round(seconds / 3600)
+    return f", {'one hour' if hours == 1 else f'{hours} hours'} from now, because no reset time was given"
+
+
+def limit_floor(agent, task_id, route, account, t0):
+    """(seconds, alone): how long the hub holds a usage limit that this session reported at `t0` with no reset time.
+    One hour. When it came less than an hour after the end of such a hold on this account (of this agent's route,
+    where no account is known), twice the hours of that one, 6 at most.
+
+    `alone`: the last such report of the day on this account came from this same task too, or the hub held this task
+    alone in that day (hold_task). That says something of the task and nothing new of the account, so it holds no
+    other work: one task that fails each time must not keep the others waiting (the reviews of #356 and #476).
+
+    The reported rows (no cause) are the memory, so a restart of the hub forgets nothing. A row whose hold was still
+    open at the time of a later report is of the same hour as that report, and counts for nothing."""
+    rows = q("SELECT agent, task, route, since, ended FROM agent_limits WHERE cause IS NULL AND reset_known=0 AND "
+             f"since>? AND (account=? OR (? IS NULL AND account IS NULL AND agent=? AND {LIMIT_ROUTE_SQL} IN (?,'task'))) "
+             "AND (route IS NOT 'task' OR (agent=? AND task=?)) ORDER BY id DESC",
+             (t0 - 86400, account, account, agent, route, agent, task_id))
+    own = [r for r in rows if (r["agent"], r["task"]) == (agent, task_id)]
+    if own and (own[0] is rows[0] or any(r["route"] == "task" for r in own)):
+        return LIMIT_HOUR, True
+    start, hours = t0, LIMIT_HOUR
+    for r in rows:
+        if r["ended"] is None or r["ended"] > start:
+            continue
+        if start - r["ended"] >= LIMIT_HOUR:
+            break
+        start, hours = r["since"], hours * 2
+    return min(hours, LIMIT_MOST), False
+
+
+def limit_said(agent, task_id, until, known, t0):
+    """Tell the session that reported a usage limit, while it probably still has one turn. Until this was there only
+    the manager was told, so an agent never learned that it had been limited: the next session was told only that the
+    limit had reset, which is why nothing paced itself and no result said where the allowance ran out. end_limits
+    already writes to the worker at the other end of the hold, so this is the same pattern."""
+    emit(agent, "say", f"[hub] You reached your usage limit. The hub holds your work on {tref(task_id)} until "
+         f"{clock(until)}" + ("" if known else no_reset(until - t0)) + "." +
+         ("" if browser_step(task_id) else       # R7b: a step has no report_progress
+          f" Your session can stop at any moment, so the best thing you can do with this turn is one "
+          f"report_progress on {tref(task_id)} saying where you got to and what is left: the session that "
+          f"resumes this task reads it, and whatever else you start now is lost. Say in your result where the "
+          f"allowance ran out.") +
+         " After the reset, check what was already done before you repeat anything (rule 9).",
+         task=task_id, extra=LIMIT_SAY)
+
+
+def hold_task(agent, task_id, account, t0):
+    """Hold one task for an hour, and nothing else: its usage limit came back and no other work met it (limit_floor
+    `alone`). Its row has the route "task", which is no route of the agent's: only task_limit reads it, so the agent's
+    other tasks, its chats and every other agent go on, and what the hub wrote for them reaches them. It ends as every
+    hold does (end_limits). The manager reads it once in a day, because the task can go on so for long."""
+    t, until = q1("SELECT title FROM tasks WHERE id=?", (task_id,)), t0 + LIMIT_HOUR
+    told = q1("SELECT 1 FROM agent_limits WHERE agent=? AND task=? AND route='task' AND since>?",
+              (agent, task_id, t0 - 86400))
+    ins("INSERT INTO agent_limits(agent,since,until,reset_known,task,route,account) VALUES(?,?,?,0,?,'task',?)",
+        (agent, t0, until, task_id, account))
+    limit_said(agent, task_id, until, 0, t0)
+    if agent != manager_name() and not told:
+        emit(manager_name(), "say", f"[hub] {tref(task_id)} ({t['title']}, owner {agent}) reached a usage limit with no "
+             f"reset time again, and no other work on its account did. So the hub holds only this task until "
+             f"{clock(until)}, tries it again then, and does the same each time that it comes back, without a message "
+             f"to you. Everything else on that account goes on. The cause can be in the task itself: read its "
+             f"session's error, and cancel it if it does not get further.", extra=LATER_SAY)
+    log("hub", f"{tref(task_id)} on {agent} alone waits until {clock(until)}: its usage limit came back")
 
 
 def spread_limit(agent, route, cause, until, known, t0):
@@ -2558,7 +2641,7 @@ def spread_limit(agent, route, cause, until, known, t0):
                                f"usage limit" if name != agent else
                                "[hub] Another session of yours on the same provider account reached its usage limit") +
                  f", so the allowance you were spending is gone too. The hub holds your work on "
-                 f"{tref(t['id'])} until {clock(until)}" + ("" if known else NO_RESET) + "." +
+                 f"{tref(t['id'])} until {clock(until)}" + ("" if known else no_reset(until - t0)) + "." +
                  ("" if step else f" The best thing you can do with this turn is one report_progress on "
                                   f"{tref(t['id'])} saying where you got to and what is left: the session that resumes "
                                   f"this task reads it.") +
@@ -2580,45 +2663,45 @@ def held_sentence(rows):
 
 
 def start_limit(agent, resets_at, task_id=None):
-    """A session reported a usage limit. Hold the work of the route that it ran on until the reset, or for one hour
-    without one, and with it the other routes that spend the same provider allowance (spread_limit). The hold of the
-    agent's own route holds all of its work; the hold of its screen route only its screen tasks (needs_limit).
+    """A session reported a usage limit. Hold the work of the route that it ran on until the reset, or without one
+    for the hub's own time (limit_floor), and with it the other routes that spend the same provider allowance
+    (spread_limit). The hold of the agent's own route holds all of its work; the hold of its screen route only its
+    screen tasks (needs_limit). When a hold ends, all the work that it held goes on: no task is tried before the
+    others, because one that fails for a reason of its own would then keep them waiting. And a task whose limit comes
+    back while no other work meets it waits alone (hold_task).
     The manager's own limit is shown to the owner by the manager flag, because the manager cannot act on it."""
     t0 = now()
     if resets_at is not None and resets_at <= t0:
         return
-    until, known = (resets_at, 1) if resets_at else (t0 + 3600, 0)
     route = task_route(task_id)
     lim = active_limit(agent, route)
     if lim:
-        if known and (not lim["reset_known"] or until > lim["until"]):
-            # Every agent this episode holds waits for one reset, so a later and better reset time moves all of
-            # them: the reported row and each row derived from it, whichever of the two this report came in on.
+        if resets_at and resets_at > lim["until"]:
+            # Every agent this episode holds waits for one reset, so a later reset time moves all of them: the
+            # reported row and each row derived from it, whichever of the two this report came in on. An earlier one
+            # changes nothing: a second report never makes a hold shorter.
             root = lim["cause"] or lim["id"]
             q("UPDATE agent_limits SET until=?, reset_known=1 WHERE ended IS NULL AND (id=? OR cause=?)",
-              (until, root, root))
+              (resets_at, root, root))
         return
+    account, until, known, alone = route_account(agent, route), resets_at, 1, False
+    if not resets_at:
+        if task_id and own_limit(task_id):
+            return          # it waits already
+        floor, alone = limit_floor(agent, task_id, route, account, t0)
+        if alone and task_id:
+            return hold_task(agent, task_id, account, t0)
+        until, known = t0 + floor, 0
     # A new hold replaces the old resume of a hold that ended: of this route, and for the agent's own route, which
     # holds all of its work, of every route. A hold of the other route that is still open keeps its own resume.
     q(f"UPDATE agent_limits SET resumed=? WHERE agent=? AND resumed IS NULL AND ended IS NOT NULL AND "
       f"(?='primary' OR {LIMIT_ROUTE_SQL}=?)", (t0, agent, route, route))
     cause = ins("INSERT INTO agent_limits(agent,since,until,reset_known,task,route,account) VALUES(?,?,?,?,?,?,?)",
-                (agent, t0, until, known, task_id, route, route_account(agent, route)))
+                (agent, t0, until, known, task_id, route, account))
     if task_id:
-        # The session that reported it, while it probably still has one turn. Until now only the manager was told,
-        # so an agent never learned that it had been limited: the next session was told only that the limit had
-        # reset, which is why nothing paced itself and no result said where the allowance ran out. end_limits
-        # already writes to the worker at the other end of the hold, so this is the same pattern.
-        emit(agent, "say", f"[hub] You reached your usage limit. The hub holds your work on {tref(task_id)} until "
-             f"{clock(until)}" + ("" if known else NO_RESET) + "." +
-             ("" if browser_step(task_id) else       # R7b: a step has no report_progress
-              f" Your session can stop at any moment, so the best thing you can do with this turn is one "
-              f"report_progress on {tref(task_id)} saying where you got to and what is left: the session that "
-              f"resumes this task reads it, and whatever else you start now is lost. Say in your result where the "
-              f"allowance ran out.") +
-             " After the reset, check what was already done before you repeat anything (rule 9).",
-             task=task_id, extra=LIMIT_SAY)
-    also, why_not = spread_limit(agent, route, cause, until, known, t0)
+        limit_said(agent, task_id, until, known, t0)
+    also, why_not = spread_limit(agent, route, cause, until, known, t0) if not alone else \
+        ([], "the last limit with no reset time on this account came from the same session, which has no task")
     # its desktop tasks spend the account of its own route: the spread held its own route, and so all of its work
     screen = route == "screen" and not any(r["agent"] == agent for r in also)
     also = [r for r in also if r["agent"] != agent]
@@ -2639,7 +2722,7 @@ def start_limit(agent, resets_at, task_id=None):
     if screen:
         # A hold of the screen route is no limit of the agent's own (needs_limit): its other work goes on.
         said = (f"[hub] {who} reached the usage limit of their provider account (reported by {source}). The hub "
-                f"holds them until {clock(until)}" + ("" if known else NO_RESET) +
+                f"holds them until {clock(until)}" + ("" if known else no_reset(until - t0)) +
                 f": {', '.join(held) or 'no open desktop tasks'}.{shared} New desktop tasks for {agent} wait too; its "
                 f"other work {'waits for its own usage limit' if active_limit(agent) else 'goes on'}. There are no "
                 f"nudges or restarts of them until then, and the hub resumes them "
@@ -2647,7 +2730,7 @@ def start_limit(agent, resets_at, task_id=None):
                 f"whose desktop tasks do not spend this allowance.")
     else:
         said = (f"[hub] {agent} reached its usage limit (reported by {source}). "
-                f"The hub holds its work until {clock(until)}" + ("" if known else NO_RESET) +
+                f"The hub holds its work until {clock(until)}" + ("" if known else no_reset(until - t0)) +
                 f": {', '.join(held) or 'no open tasks'}.{shared} New tasks for {agent} wait too. There are no nudges "
                 f"or restarts until then, and the hub resumes the held work one time after the reset. To move an "
                 f"urgent task, cancel it and create it for another worker -- one that does not spend this allowance.")
@@ -2658,8 +2741,10 @@ def start_limit(agent, resets_at, task_id=None):
 
 def limit_reading(agent, reading, t0):
     """A usage limit that came with no reset time ends at the first usage reading that says more (plan C9): one that
-    gives a reset sets it, and one that shows every window open ends the hold now. Without a reading it keeps its
-    hour. The whole episode moves together, as in start_limit.
+    gives a reset sets it, and one that shows every window open ends the hold now. Without a reading it keeps
+    its time. The whole episode moves together, as in start_limit. Open windows end only a hold of the first hour: when
+    the limit came back for another task (limit_floor), they were open and the work met it all the same, so that
+    longer hold keeps its time.
 
     What a reading can say is narrower than that. `reading` is the one of the agent's primary runtime, so it says
     nothing of a hold on the account of its screen runtime (limit_route). A reset counts only while it is still to
@@ -2683,6 +2768,8 @@ def limit_reading(agent, reading, t0):
           (max(resets), root, root))
         log("hub", f"{agent}'s usage limit resets at {clock(max(resets))}, as its reading says")
     elif collected > lim["since"] + READING_AHEAD and all(w.get("used_percent", 0) < 100 for w in windows):
+        if lim["until"] - lim["since"] > LIMIT_HOUR + 1:
+            return
         q("UPDATE agent_limits SET until=? WHERE ended IS NULL AND (id=? OR cause=?)", (t0, root, root))
         log("hub", f"{agent}'s usage reading shows its windows open; its limit ends now")
 
@@ -2809,9 +2896,10 @@ def resume_held(lim, t0, text=None, fresh=False, taken=None):
     An answer task of B5's way up that owes the owner a reply under its card (answer_owes) starts in a new attempt too,
     which reads their message again.
 
-    A hold of the screen route held only the agent's screen tasks, and a task that another hold of its agent still
-    holds (task_limit) waits for the end of that one, which resumes it. `taken`: the tasks that the same pass resumed
-    already (end_limits), which this one adds to: two holds of one agent that end together resume a task once."""
+    A hold of the screen route held only the agent's screen tasks, one of a task (hold_task) only that task, and a
+    task that another hold still holds (task_limit) waits for the end of that one, which resumes it. `taken`: the
+    tasks that the same pass resumed already (end_limits), which this one adds to: two holds of one agent that end
+    together resume a task once."""
     done, screen = [], limit_route(lim) == "screen"
     taken = set() if taken is None else taken
     for t in q("SELECT * FROM tasks WHERE owner=? AND state IN ('working','input-required') ORDER BY id",
@@ -2819,7 +2907,8 @@ def resume_held(lim, t0, text=None, fresh=False, taken=None):
         owes = t["state"] != "working" and answer_owes(answer_card(answer_question_of(t["id"])))
         if t["state"] != "working" and not owes:
             continue
-        if (screen and t["needs"] != "screen") or t["id"] in taken or task_limit(t):
+        if (screen and t["needs"] != "screen") or (limit_route(lim) == "task" and t["id"] != lim["task"]) or \
+                t["id"] in taken or task_limit(t):
             continue            # this hold did not hold it, it resumed already, or another hold holds it still
         if active_hold(t["id"]) or parked(t["id"]) or (turn_state(t["id"], t["attempt"]) or {}).get("running"):
             continue            # a parked task comes back at its own time (reminder_sweep); a running turn needs nothing
@@ -2876,10 +2965,11 @@ def end_limits(t0):
         episode = [lim] + [r for r in q("SELECT * FROM agent_limits WHERE cause=? AND resumed IS NULL AND ended IS NOT "
                                         "NULL ORDER BY id", (lim["cause"] or lim["id"],)) if r["id"] != lim["id"]]
         taken.update(r["id"] for r in episode)
-        told = []
+        told, count = [], 0
         for r in episode:
             done = resume_held(r, t0, taken=resumed)        # the manager's too: its answer tasks (B5's way up)
-            if r["agent"] != manager_name():
+            count += len(done)
+            if r["agent"] != manager_name() and limit_route(r) != "task":       # hold_task said that it tries it again
                 told.append((limit_words(r), done))
             q("UPDATE agent_limits SET resumed=? WHERE id=?", (t0, r["id"]))
         if len(told) == 1 and not lim["cause"]:
@@ -2896,8 +2986,7 @@ def end_limits(t0):
                  f"{'share' if many else 'shares'} has reset. The hub resumed "
                  f"{'their' if many else 'its'} held work one time -- "
                  + "; ".join(f"{a}: {', '.join(d) or 'nothing was waiting'}" for a, d in told) + ".", extra=QUIET_SAY)
-        log("hub", f"{lim['agent']}'s usage limit ended; resumed "
-                   f"{sum(len(d) for _, d in told)} task(s) of {len(told)} agent(s)")
+        log("hub", f"{lim['agent']}'s usage limit ended; resumed {count} task(s) of {len(episode)} agent(s)")
 
 
 # A task carried a pointer to its own reason that its owner could not follow. "Goal: G-1" is an id; no worker and no

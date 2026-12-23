@@ -588,6 +588,7 @@ class Runtime(unittest.TestCase):
         task. The bugs: a reader of the hold that does not look at its route (as active_limit was, by agent) holds
         all of studio's work and shows "Usage limit" on its row; a spread or a resume that does not look at it tells
         or starts studio's own task."""
+        hub.TEAM["agents"]["studio"]["can"].append("screen")
         later, shared = hub.now() + 3600, "openai:" + "a" * 32
         self.reading("vps", shared, 100, later)
         self.reading("studio", "anthropic:" + "b" * 32, 6, later + 86400, labels=("7 days",))
@@ -880,9 +881,206 @@ class Runtime(unittest.TestCase):
         lim = hub.active_limit("vps")
         self.assertAlmostEqual(lim["until"] - lim["since"], 3600, delta=2)
         self.assertEqual(lim["reset_known"], 0)
-        reset = hub.now() + 120
-        self.records(tid, [{"seq": 3, "type": "error", "code": "usage_limit", "resets_at": reset}], agent="vps")
-        self.assertEqual(round(hub.active_limit("vps")["until"]), round(reset))     # a known reset replaces the guess
+        self.hit(tid, hub.now() + 120, agent="vps", seq=3)
+        self.assertEqual(hub.active_limit("vps")["until"], lim["until"])            # a second report shortens no hold
+        reset = hub.now() + 7200
+        self.hit(tid, reset, agent="vps", seq=4)
+        self.assertEqual(round(hub.active_limit("vps")["until"]), round(reset))     # a later one replaces the guess
+
+    # ---- a limit with no reset time (B-499): the hub's own time, which no single task may stretch over the others
+    def pass_time(self, seconds):
+        """The same as `seconds` of waiting: every hold of the record moves that far into the past."""
+        hub.q("UPDATE agent_limits SET since=since-?, until=until-?, ended=ended-?", (seconds, seconds, seconds))
+
+    def expire(self):
+        """Wait until the open hold is over."""
+        self.pass_time(hub.q1("SELECT MAX(until) m FROM agent_limits WHERE ended IS NULL")["m"] - hub.now() + 1)
+        hub.end_limits(hub.now())
+
+    def hold_hours(self, agent="studio"):
+        lim = hub.active_limit(agent)
+        return round((lim["until"] - lim["since"]) / 3600, 1) if lim else None
+
+    def restart(self):
+        """What a restart of the hub leaves: the database, and nothing of the process."""
+        hub.DB.commit()
+        hub.migrate()
+
+    def resumed(self, tid):
+        return hub.q1("SELECT count(*) n FROM events WHERE task=? AND kind IN ('say','task') AND text LIKE '%reset%' "
+                      "AND text NOT LIKE '%no reset time%'", (tid,))["n"]
+
+    def reaches(self, agent, tid):
+        """How many resumes of this task its helper gets at its next poll: what the hub wrote and does not hold."""
+        return sum(e["task"] == f"T-{tid}" and "has reset" in e["text"] for e in self.delivered(agent))
+
+    def test_one_task_that_fails_each_time_never_holds_the_other_tasks_of_its_account(self):
+        """The P0 that closed #356: after a hold with no reset time that change tried one task before all others. A
+        task that failed for a reason of its own (its request was too large) was the first one tried after every
+        hold, so the other tasks of the account waited for ever. Now all of them go on when a hold ends, whatever the
+        failing one does, over a restart of the hub too: the same task's next limit holds that task and nothing else,
+        so what the hub wrote for the others also reaches their helper."""
+        _, bad, theirs = self.shared(used=40)
+        beside = self.task()                                    # a second task of the failing task's own agent
+        self.alive("studio", f"T-{bad}", f"T-{beside}")
+        self.hit(bad, None)
+        self.assertEqual((self.hold_hours("studio"), self.hold_hours("vps")), (1.0, 1.0))
+        self.restart()
+        self.expire()
+        self.assertEqual((hub.active_limit("studio"), hub.active_limit("vps")), (None, None))
+        self.assertEqual([self.resumed(t) for t in (bad, beside, theirs)], [1, 1, 1])               # all, at once
+        # an error of the task's own is no usage limit: it begins no hold, whoever else works on the account
+        self.records(bad, [{"seq": 2, "type": "error", "code": "invalid_request", "message": "Request too large."}])
+        self.assertEqual((hub.active_limit("studio"), hub.active_limit("vps")), (None, None))
+        # When its failure does read as a usage limit, time after time, and even before the helper asks for the resume
+        # of the task beside it: that resume still comes, new work starts, and only the failing task waits its hour.
+        for n in range(3, 8):
+            self.restart()
+            self.hit(bad, None, seq=2 * n)
+            self.assertEqual([self.reaches("studio", bad), self.reaches("studio", beside), self.reaches("vps", theirs)],
+                             [0, 1, 1], n)
+            self.assertEqual((hub.active_limit("studio"), hub.active_limit("vps")), (None, None), n)
+            for agent in ("studio", "vps"):
+                self.assertNotIn("is held until",
+                                 hub.t_create_task("manager", {"owner": agent, "title": "x", "done_when": "y"}))
+            held = hub.task_limit(hub.q1("SELECT * FROM tasks WHERE id=?", (bad,)))
+            self.assertEqual((round(held["until"] - held["since"]), held["task"]), (3600, bad))
+            self.hit(bad, None, seq=2 * n + 1)                              # its hold is open: nothing new
+            self.assertEqual(hub.q1("SELECT count(*) n FROM agent_limits WHERE ended IS NULL")["n"], 1)
+            self.expire()
+            self.assertEqual([self.resumed(t) for t in (bad, beside, theirs)], [n - 1, 1, 1], n)
+            self.assertEqual(self.reaches("studio", bad), n - 1, n)
+        alone = [t for t in self.said("manager") if "the hub holds only this task" in t]
+        self.assertEqual((len(alone), f"T-{bad} (" in alone[0]), (1, True), alone)      # once in the day, by its name
+
+    def test_the_repeated_limit_of_one_task_is_an_hour_whatever_the_others_met(self):
+        """A task whose limit comes back alone waits one hour each time, also when the hold before was a longer one of
+        another task (the review of #476: it took over that task's two hours), and also when another task meets a real
+        limit in between: it knows itself again, and its next one holds nobody else."""
+        _, mine, theirs = self.shared(used=40)
+
+        def alone(tid, agent):
+            lim = hub.task_limit(hub.q1("SELECT * FROM tasks WHERE id=?", (tid,)))
+            return (hub.limit_route(lim), round(lim["until"] - lim["since"]), hub.active_limit("studio"),
+                    hub.active_limit("vps")) == ("task", 3600, None, None) and lim["agent"] == agent
+        self.hit(mine, None)
+        self.expire()
+        self.hit(theirs, None, agent="vps", seq=1)
+        self.assertEqual((self.hold_hours("studio"), self.hold_hours("vps")), (2.0, 2.0))
+        self.expire()
+        self.hit(theirs, None, agent="vps", seq=2)
+        self.assertTrue(alone(theirs, "vps"))
+        # the other task's own limit in that hour is one of the account: it holds both agents, and both tasks go on
+        # once each of their holds is over
+        self.hit(mine, None, seq=2)
+        self.assertEqual((self.hold_hours("studio"), self.hold_hours("vps")), (4.0, 4.0))
+        self.pass_time(3700)
+        hub.end_limits(hub.now())
+        self.assertEqual(self.resumed(theirs), 2)                                   # its own hour is over, theirs not
+        self.expire()
+        self.assertEqual((self.resumed(mine), self.resumed(theirs)), (3, 3))
+        self.hit(theirs, None, agent="vps", seq=3)
+        self.assertTrue(alone(theirs, "vps"))
+
+    def test_the_apps_say_which_task_waits_alone(self):
+        """The apps read a task's wait from `limit` (owner API 1.330) and an agent's from its own: the hold of one task
+        is on that task, with its time, and never on its agent or on the task beside it."""
+        _, bad, _ = self.shared(used=40)
+        beside = self.task()
+        self.alive("studio", f"T-{bad}", f"T-{beside}")
+        self.hit(bad, None)
+        self.expire()
+        self.hit(bad, None, seq=2)
+        held, _ = hub.limit_reads(hub.q)
+        rows = {t: hub.q1("SELECT * FROM tasks WHERE id=?", (t,)) for t in (bad, beside)}
+        view = hub.held_task_limit(rows[bad], held)
+        self.assertEqual((view["task"], round(view["until"] - view["since"]), view["reset_known"]), (bad, 3600, False))
+        self.assertIsNone(hub.held_task_limit(rows[beside], held))
+        self.assertEqual(hub.AgentReads().limits, {})
+        self.assertEqual(hub.task_since({}, limits=hub.limit_reads(hub.q))[bad], view["since"])
+        with self.assertRaisesRegex(hub.ToolError, f"T-{bad} waits after a usage limit until .* continues by itself"):
+            hub.t_restart_task("manager", {"task_id": f"T-{bad}", "reason": "it stopped", "expected_attempt":
+                                                 rows[bad]["attempt"], "request_id": "restart-alone-1"})
+
+    def test_a_session_whose_limit_menu_stands_starts_again_when_its_own_hold_ends(self):
+        """No line can be typed into the runtime's usage-limit menu, so such a session starts again after the hold
+        (runtime gaps C1), also after a hold of that task alone."""
+        _, bad, _ = self.shared(used=40)
+        self.hit(bad, None)
+        self.expire()
+        self.hit(bad, None, seq=2)
+        t = hub.q1("SELECT * FROM tasks WHERE id=?", (bad,))
+        self.assertFalse(hub.limit_menu_reset(t))
+        hub.q("DELETE FROM agent_limits WHERE route IS NOT 'task'")         # only its own hold can say it
+        self.expire()
+        self.assertTrue(hub.limit_menu_reset(t))
+
+    def test_an_open_reading_ends_the_repeated_hold_of_a_session_with_no_task(self):
+        """The manager's session, and an owner chat's, report a limit with no task: nothing can wait alone for it but
+        the agent, an hour, without the others of its account. The helper can send such a record twice (helper_limit):
+        the next reading that shows the windows open ends that second hold too."""
+        later, _, _ = self.shared(used=40)
+        for n in range(2):
+            hub.start_limit("studio", None)
+            self.assertEqual((self.hold_hours("studio"), self.hold_hours("vps")), (1.0, None if n else 1.0))
+            self.pass_time(120)
+            hub.limit_reading("studio", {"collected_at": hub.now(), "error": None, "windows": [
+                {"used_percent": 40, "resets_at": later}]}, hub.now())
+            hub.end_limits(hub.now())
+            self.assertEqual((hub.active_limit("studio"), hub.active_limit("vps")), (None, None), n)
+
+    def test_a_limit_that_comes_back_for_another_task_is_held_longer_up_to_six_hours(self):
+        """Another task that meets the limit less than an hour after a hold ended says that the account is still used
+        up: 1, 2, 4 and then 6 hours, which a restart keeps, and an hour without a limit forgets."""
+        _, mine, theirs = self.shared(used=40)
+        for n, (tid, agent, hours) in enumerate(((mine, "studio", 1), (theirs, "vps", 2), (mine, "studio", 4),
+                                                 (theirs, "vps", 6), (mine, "studio", 6)), 1):
+            self.hit(tid, None, agent=agent, seq=n)
+            self.assertEqual((self.hold_hours("studio"), self.hold_hours("vps")), (hours, hours), n)
+            self.assertEqual(hub.active_limit(agent)["cause"], None)
+            words = "one hour" if hours == 1 else f"{hours} hours"
+            self.assertIn(f", {words} from now, because no reset time was given", self.said("manager")[-1])
+            self.restart()
+            self.expire()
+        self.pass_time(3700)
+        self.hit(theirs, None, agent="vps", seq=9)
+        self.assertEqual((self.hold_hours("studio"), self.hold_hours("vps")), (1.0, 1.0))
+
+    def test_two_reports_of_one_limit_are_one_limit(self):
+        """Two tasks that meet the same limit in the same hour are no sign that it came back: each on a route that no
+        hold of the other one reached (their accounts were not known to be one yet), or on the same route."""
+        _, mine, theirs = self.shared(used=40)
+        beside = self.task()
+        self.hit(mine, None)
+        self.hit(beside, None, seq=1)                       # the hold is open: nothing new
+        self.assertEqual(hub.q1("SELECT count(*) n FROM agent_limits WHERE cause IS NULL")["n"], 1)
+        self.assertEqual(self.hold_hours("studio"), 1.0)
+        hub.q("DELETE FROM agent_limits WHERE agent='vps'")
+        self.hit(theirs, None, agent="vps")
+        self.assertEqual((self.hold_hours("studio"), self.hold_hours("vps")), (1.0, 1.0))
+
+    def test_an_open_reading_ends_only_the_first_hold_with_no_reset_time(self):
+        """A reading with every window open ends the first hold at once. When the limit came back after it, the windows
+        were open and the work met the limit all the same: the next hold keeps its time, or each reading would end it
+        and the work would meet the limit again, minute after minute. A reset in a reading still counts."""
+        later, mine, theirs = self.shared(used=40)
+
+        def read(used, reset):
+            hub.limit_reading("studio", {"collected_at": hub.now(), "error": None, "windows": [
+                {"used_percent": used, "resets_at": reset}]}, hub.now())
+        for n, (tid, agent) in enumerate(((mine, "studio"), (theirs, "vps")), 1):
+            self.hit(tid, None, agent=agent, seq=n)
+            self.pass_time(120)
+            until = hub.active_limit("studio")["until"]
+            read(40, later)
+            if n == 1:
+                self.assertLessEqual(hub.active_limit("studio")["until"], hub.now())
+                hub.end_limits(hub.now())
+                self.assertEqual((hub.active_limit("studio"), hub.active_limit("vps")), (None, None))
+        self.assertEqual((hub.active_limit("studio")["until"], hub.active_limit("vps")["until"]), (until, until))
+        read(100, until - 600)                              # full, with its reset: that is the time, for all of them
+        self.assertEqual((round(hub.active_limit("vps")["until"]), hub.active_limit("vps")["reset_known"]),
+                         (round(until - 600), 1))
 
     def test_only_a_reading_from_after_the_limit_ends_a_hold_that_has_no_reset_time(self):
         """Plan C9: a hold with no reset time ends at the first usage reading that says more (limit_reading). The

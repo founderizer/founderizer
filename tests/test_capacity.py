@@ -15,6 +15,7 @@ import uuid
 
 import fleet
 import hub
+import usage
 from test_ui_api import PATIENCE, OwnerAPI
 
 LOGIN_A = "bws://11111111-2222-4333-8444-55555555555b"
@@ -733,6 +734,31 @@ class Capacity(OwnerAPI):
         hub.q("UPDATE agents SET last_seen=? WHERE name='big'", (hub.now() - 600,))
         self.assertEqual(hub.capacity_view(["big"])["agents"][0]["routes"][0]["state"], "offline")
         self.assertEqual(hub.capacity_view(["pma"])["agents"][0]["routes"][0]["state"], "unknown")    # never seen
+
+    def test_a_stale_screen_reading_of_an_agent_with_no_screen_is_no_route(self):
+        """An agent that lost its screen keeps the last reading of it, and that named a route on an account that the
+        agent no longer spends: the account's limit held the agent's screen route, and the account's own list named
+        it. A route needs the screen itself, and the helper's next report takes the old reading out."""
+        later = hub.now() + 86400
+        for name in hub.agents():
+            hub.touch(name)
+        old = self.limits(SHARED, 30, later, age=39 * 86400)
+        self.reading("big", self.limits(SHARED, 30, later))
+        self.reading("deva", self.limits(DEVA, 1, later), old)
+        self.assertEqual([r[0] for r in hub.usage_routes("deva")], ["primary"])
+        self.assertEqual(hub.account_groups()[SHARED]["routes"], [("big", "primary")])
+        hub.start_limit("big", later, self.create("manager", "big"))
+        self.assertEqual([r["agent"] for r in hub.q("SELECT agent FROM agent_limits")], ["big"])        # nobody else
+        fresh = dict(self.limits(DEVA, 2, later), source=usage.LIMIT_SOURCES["codex"])
+        code, answer = self.request("/helper/usage/deva", {"tokens": None, "limits": fresh})
+        self.assertEqual(code, 200, answer)
+        self.assertNotIn("screen", json.loads(hub.q1("SELECT data FROM agent_usage WHERE name='deva'")["data"]))
+        self.reading("deva", self.limits(DEVA, 1, later), old)
+        hub.TEAM["agents"]["deva"]["can"] = ["shell", "screen"]                     # it may use a screen: a route
+        self.assertEqual([r[0] for r in hub.usage_routes("deva")], ["primary", "screen"])
+        code, answer = self.request("/helper/usage/deva", {"tokens": None, "limits": fresh})
+        self.assertEqual(code, 200, answer)
+        self.assertIn("screen", json.loads(hub.q1("SELECT data FROM agent_usage WHERE name='deva'")["data"]))
 
     def test_a_hold_limits_the_account_that_hit_it_and_holds_the_agents_work(self):
         """A hold limits the account that reached the limit, and holds the work of each route that spends it. seo's

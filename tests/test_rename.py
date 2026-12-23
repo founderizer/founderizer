@@ -659,6 +659,7 @@ class Columns(unittest.TestCase):
         ("sqlite_sequence", "name"): "a table with AUTOINCREMENT, in SQLite's own count of its ids: state_changes, the "
                                      "journal of the owner's state, which a rename resets (hub.apply_team)",
         ("pages", "name"): "an artifact's folder name under pages/ (artifacts stage 1)",
+        ("store_keys", "name"): "the name of a Secret in a cluster's store (the door's stage B, piece H-S)",
         ("pages", "made_by"): "the person id (people.id, NO_PERSON, or NULL) whose session made an artifact",
         ("page_versions", "made_by"): "the person id (people.id, NO_PERSON, or NULL) whose session wrote a version",
         ("page_lists", "name"): "a declared list name inside an artifact's page.json",

@@ -877,6 +877,19 @@ CREATE TABLE IF NOT EXISTS pings(id INTEGER PRIMARY KEY, device TEXT NOT NULL, k
 CREATE TABLE IF NOT EXISTS resource_grants(id INTEGER PRIMARY KEY, ts REAL NOT NULL, resource TEXT NOT NULL,
   agent TEXT NOT NULL, level TEXT, by TEXT NOT NULL, revision TEXT);
 CREATE INDEX IF NOT EXISTS resource_grant_of ON resource_grants(resource, id);
+-- The door's stage B, piece H-S (plan of 21 December 2026, 1a): the owner's record of a key that his Mac wrote into
+-- a cluster's store, one row for the Needs-you item that asked for it (POST /ui/door/store-key, store_key_step).
+-- agent, repo, store_kind, store, namespace and name are the request's own, copied at the step open and never
+-- changed by the route. state: creating (open_id is the command that opened it) or made; secret (the key's reference),
+-- remote (the store's item), statement and signature (the owner's signed record, which the door checks) are null
+-- until made. One made row for each place in a store and for each item of a store. An agent's delete deletes its
+-- rows (AGENT_REMOVAL).
+CREATE TABLE IF NOT EXISTS store_keys(need INTEGER PRIMARY KEY, agent TEXT NOT NULL, repo TEXT NOT NULL,
+  store_kind TEXT NOT NULL, store TEXT NOT NULL, namespace TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL,
+  open_id TEXT NOT NULL, secret TEXT, remote TEXT, statement TEXT, signature TEXT, opened REAL NOT NULL, made REAL,
+  updated REAL);
+CREATE UNIQUE INDEX IF NOT EXISTS store_key_place ON store_keys(repo, namespace, name) WHERE state='made';
+CREATE UNIQUE INDEX IF NOT EXISTS store_key_remote ON store_keys(remote) WHERE state='made';
 -- D143 (customer-keyed-tools design v5, 4): the owner's yes for one customer action of an agent, as resource_grants
 -- keeps a grant: the action's hash that the owner's Give press bound (NULL: taken back), who gave it, and the revision
 -- of the owner's files then. Nothing goes into team.json. An action is active while its hash equals the newest row's

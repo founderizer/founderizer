@@ -4,7 +4,7 @@
 
 import contextlib, diagnostics, fcntl, functools, google, hashlib, ipaddress, json, lifecycle, os, platform, re
 import refusal_words, releases, secrets, shutil, sqlite3, threading, time, urllib.error, urllib.parse, urllib.request
-import math, uuid, zlib
+import base64, math, uuid, zlib
 
 
 # ---------------------------------------------------------------- the door and server access (DevOps plan C4)
@@ -455,7 +455,10 @@ def door_view():
             # and the manager, which holds them in a fleet with no DevOps agent. The app takes a server only when its
             # own Tailscale and the server itself say the same, and an agent only when its server says that it runs
             # alone there: the hub proposes, and names no host and no caller to the door.
-            "fleet": fleet_view(TEAM)}
+            "fleet": fleet_view(TEAM),
+            # the door's stage B, piece H-S: the owner's signed records of the keys in a cluster's store, which the
+            # app writes into each agent's GitOps target of the door's file
+            "store_keys": store_key_records(door.get("gitops") or {}, holders)}
 
 
 def door_agent_id(agent):
@@ -2262,6 +2265,221 @@ def door_mode_set(body):
     log("owner", f"signed mode of {host} carried to the door: {said['mode']} (the door checks the signature)")
     door_auto_told(host, said["mode"], closed)
     return {"host": host, "mode": said["mode"], "at": said["at"], "changed": True}
+
+
+# The door's stage B, piece H-S (plan of 21 December 2026, section 1a): the record of a key that the owner's Mac wrote
+# into a cluster's store. The forms are the Mac's own (StoreForm, app/Sources/FleetCore/StoreKeys.swift) and the door's.
+STORE_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+STORE_SECRET = re.compile(r"bws://" + STORE_UUID.pattern)       # a reference of the fleet's list, in lower case
+STORE_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?![.]{1,2}$)[A-Za-z0-9._-]{1,100}")
+STORE_PATH = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.(?:yaml|yml|json)")
+STORE_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")       # a store's name and a namespace
+STORE_SECRET_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?-[a-z0-9]{6}")     # the stem, a dash, 6 characters
+STORE_AGENT = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+STORE_KINDS = ("ClusterSecretStore", "SecretStore")
+STORE_PROVIDER = "bitwardensecretsmanager"
+STORE_REGIONS = ("us", "eu")
+STORE_STATEMENT_MAX = 4096      # characters of a store-key statement, one line
+STORE_SIGNATURE_MAX = 256       # characters of its signature: padded standard base64 of a DER signature
+STORE_KEYS_TARGET = 100         # made records of one agent's GitOps repository, at most: the door reads no more
+STORE_KEY_STEPS = {"open": {"open_id"}, "none": {"open_id"}, "made": {"secret", "remote", "statement", "signature"},
+                   "updated": {"statement", "signature"}}
+STORE_KEY_PLACE = ("repo", "store_kind", "store", "namespace", "name")      # where the key is, of a row and a statement
+STORE_KEY_RECORD = ("repo", "store_kind", "store", "remote", "namespace", "name", "agent", "need", "statement",
+                    "signature")        # one record of GET /ui/door store_keys, as StoreKeyRecord of the Mac reads it
+
+
+def store_place_form(got):
+    """Whether repo, store_kind, store, namespace and name of a dict are in their forms."""
+    return all(isinstance(got.get(k), str) for k in STORE_KEY_PLACE) and \
+        bool(STORE_REPO.fullmatch(got["repo"])) and got["store_kind"] in STORE_KINDS and \
+        bool(STORE_LABEL.fullmatch(got["store"])) and bool(STORE_LABEL.fullmatch(got["namespace"])) and \
+        bool(STORE_SECRET_NAME.fullmatch(got["name"]))
+
+
+def store_signature_form(signature):
+    """Whether this is a signature in its form: padded standard base64, as the Mac's StoreForm.signature takes it."""
+    if not isinstance(signature, str) or not 0 < len(signature) <= STORE_SIGNATURE_MAX or \
+            not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", signature):
+        return False
+    try:
+        return base64.b64encode(base64.b64decode(signature, validate=True)).decode() == signature
+    except ValueError:
+        return False
+
+
+def store_key_form(statement):
+    """A store-key statement as a dict, or None: {v: 1, kind: "store-key", fleet, need, agent, repo, store_kind,
+    store, namespace, name, remote, at} in its canonical form (OwnerStatement.storeKey of the Mac), one line of at
+    most STORE_STATEMENT_MAX characters, each field in its form. The form and nothing more: the hub holds no owner
+    key and checks no signature, as for a door mode (door_mode_form); the Mac's door round and the door do."""
+    if not isinstance(statement, str) or not 0 < len(statement) <= STORE_STATEMENT_MAX or \
+            "\n" in statement or "\r" in statement:
+        return None
+    try:
+        said = json.loads(statement)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(said, dict) or \
+            set(said) != {"v", "kind", "fleet", "need", "agent", "remote", "at"} | set(STORE_KEY_PLACE) or \
+            json.dumps(said, sort_keys=True, separators=(",", ":"), ensure_ascii=False) != statement:
+        return None
+    if type(said["v"]) is not int or said["v"] != 1 or said["kind"] != "store-key" or \
+            not isinstance(said["fleet"], str) or type(said["need"]) is not int or not 0 < said["need"] < 2 ** 63 or \
+            not isinstance(said["agent"], str) or not STORE_AGENT.fullmatch(said["agent"]) or \
+            not isinstance(said["remote"], str) or not STORE_UUID.fullmatch(said["remote"]) or \
+            type(said["at"]) is not int or not store_place_form(said):
+        return None
+    return said
+
+
+def store_key_part(item):
+    """What a store-key row takes from a Needs-you item, or None: {agent, repo, store_kind, store, namespace, name}
+    of a request for an API key (need_secret) whose store part is whole, each of its ten fields in its form
+    (StoreKeyTarget of the Mac), and that an agent raised. The request side writes that part; no item has one before
+    it."""
+    spec = need_secret(item) if item is not None else None
+    store = spec.get("store") if spec else None
+    if not isinstance(store, dict) or spec.get("kind") != "api_key" or \
+            not isinstance(item["by"], str) or not STORE_AGENT.fullmatch(item["by"]):
+        return None
+    if not store_place_form(store) or not isinstance(store.get("path"), str) or len(store["path"]) > 200 or \
+            ".." in store["path"] or not STORE_PATH.fullmatch(store["path"]) or \
+            store.get("provider") != STORE_PROVIDER or store.get("region") not in STORE_REGIONS or \
+            not all(isinstance(store.get(k), str) and STORE_UUID.fullmatch(store[k])
+                    for k in ("organization", "project")):
+        return None
+    return dict({k: store[k] for k in STORE_KEY_PLACE}, agent=item["by"])
+
+
+def store_refusal(code, words):
+    """A 409 of POST /ui/door/store-key: its sentence, and store_key, the fixed word that the Mac reads."""
+    e = Refusal(409, words)
+    e.extra = {"store_key": code}
+    return e
+
+
+def store_key_fits(row, said, remote):
+    """Refuse a statement that is not of this row: this fleet, the row's item, its agent and its place in the store
+    (not_this_key), the item `remote` of the store, and a time that is not from the future (future)."""
+    if said["fleet"] != fleet_id() or said["need"] != row["need"] or said["agent"] != row["agent"] or \
+            any(said[k] != row[k] for k in STORE_KEY_PLACE) or said["remote"] != remote:
+        raise store_refusal("not_this_key", "the statement is not of this key: it names this fleet, the request's "
+                                            "item and its agent, and the request's own repository, store, namespace, "
+                                            "name and the store's item")
+    if said["at"] > now() + DOOR_MODE_AHEAD:
+        raise store_refusal("future", "the statement's time is in the future by the hub's clock: check this Mac's "
+                                      "clock, and sign it again")
+
+
+def store_key_step(body):
+    """POST /ui/door/store-key (the door's stage B, piece H-S): one step of the owner's Save of a key for a cluster's
+    store, on the row of its Needs-you item in store_keys. The Mac writes the store first and the hub last, so:
+    open: the row in `creating` with the command's open_id, once (first); a second command learns that one is at work
+        (creating), or what was made (made, with secret and remote).
+    none: the command takes back its own open, and nothing else; it is never refused for the row's state.
+    made: the owner's signed record of a row in `creating`: the key's reference, the store's item and the statement.
+    updated: a later Save of a made row; with a statement, a newer one of the same item.
+    The hub checks forms (store_key_form) and holds no owner key: it does not check the signature and does not say
+    that it did. Called with LOCK held."""
+    need, step = body["need"], body["step"]
+    row = q1("SELECT * FROM store_keys WHERE need=?", (need,))
+    made = {"need": need, "state": "made", "secret": row["secret"], "remote": row["remote"]} \
+        if row and row["state"] == "made" else None
+    if step == "none":
+        with transaction():
+            gone = DB.execute("DELETE FROM store_keys WHERE need=? AND state='creating' AND open_id=?",
+                              (need, body["open_id"])).rowcount
+        return {"need": need, "deleted": gone > 0}
+    item = q1("SELECT * FROM needs WHERE id=?", (need,)) if row is None else None
+    part = store_key_part(item) if row is None else None
+    if row is None and (part is None or step == "updated"):
+        raise store_refusal("no_request", "this Needs-you item has no record of a key in a store" if part else
+                            "this Needs-you item is no request for a key with a store")
+    if step == "open":
+        if made:
+            return made
+        if row:
+            return {"need": need, "state": "first" if row["open_id"] == body["open_id"] else "creating"}
+        keys = item.keys()
+        if item["answered"] is not None or ("replaced_by" in keys and item["replaced_by"] is not None):
+            raise store_refusal("closed", "this request is closed and has no key in a store: a new request takes a "
+                                          "new key")
+        with transaction():
+            DB.execute("INSERT INTO store_keys(need,agent,repo,store_kind,store,namespace,name,state,open_id,opened) "
+                       "VALUES(?,?,?,?,?,?,?,'creating',?,?)",
+                       (need, part["agent"], *(part[k] for k in STORE_KEY_PLACE), body["open_id"], now()))
+        return {"need": need, "state": "first"}
+    if row is None or (step == "updated" and not made):
+        raise store_refusal("not_open", "this key has no record yet: the step made comes first" if step == "updated"
+                            else "no Save of this key is open: the step open comes first")
+    said = store_key_form(body["statement"]) if body.get("statement") is not None else None
+    if step == "made":
+        secret, remote = body["secret"], body["remote"]
+        if made:
+            if (secret, remote) != (row["secret"], row["remote"]):
+                raise store_refusal("other_item", "this key has a record already, of another item of the store or "
+                                                  "another reference")
+            if (body["statement"], body["signature"]) == (row["statement"], row["signature"]):
+                return made
+            raise store_refusal("not_open", "this key has its record already: a newer statement of it goes with the "
+                                            "step updated")
+        store_key_fits(row, said, remote)
+        if (logins().get(secret) or {}).get("kind") != "api_key":
+            raise store_refusal("no_secret", "the reference is no API key of the fleet's list: the vault step comes "
+                                             "before this one")
+        if q1("SELECT need FROM store_keys WHERE state='made' AND need<>? AND "
+              "(remote=? OR (repo=? AND namespace=? AND name=?))",
+              (need, remote, row["repo"], row["namespace"], row["name"])):
+            raise store_refusal("taken", "another key's record holds this item of the store, or this name in this "
+                                         "namespace of the repository")
+        if q1("SELECT COUNT(*) n FROM store_keys WHERE state='made' AND agent=? AND repo=?",
+              (row["agent"], row["repo"]))["n"] >= STORE_KEYS_TARGET:
+            raise store_refusal("full", f"{row['agent']} has {STORE_KEYS_TARGET} keys in the stores of {row['repo']} "
+                                        f"already, and the door reads no more for one repository of an agent")
+        with transaction():
+            DB.execute("UPDATE store_keys SET state='made', secret=?, remote=?, statement=?, signature=?, made=?, "
+                       "updated=? WHERE need=? AND state='creating'",
+                       (secret, remote, body["statement"], body["signature"], now(), now(), need))
+        log("owner", f"store key of N-{need} recorded: {row['namespace']}/{row['name']} of {row['repo']} for "
+                     f"{row['agent']} (the door checks the signature)")
+        return {"need": need, "state": "made", "secret": secret, "remote": remote}
+    # updated, on a made row
+    if said is None:
+        with transaction():
+            DB.execute("UPDATE store_keys SET updated=? WHERE need=?", (now(), need))
+        return dict(made, changed=False)
+    if said["remote"] != row["remote"]:
+        raise store_refusal("other_item", "the statement is of another item of the store than this key's record")
+    store_key_fits(row, said, row["remote"])
+    if (body["statement"], body["signature"]) == (row["statement"], row["signature"]):
+        return dict(made, changed=False)
+    kept = store_key_form(row["statement"])
+    if kept and said["at"] <= kept["at"]:
+        e = store_refusal("not_newer", "the hub keeps a statement of this key that is as new as this one or newer: "
+                                       "sign it again with a later time")
+        e.extra["at"] = kept["at"]
+        raise e
+    with transaction():
+        DB.execute("UPDATE store_keys SET statement=?, signature=?, updated=? WHERE need=?",
+                   (body["statement"], body["signature"], now(), need))
+    return dict(made, changed=True)
+
+
+def store_key_records(gitops, holders):
+    """GET /ui/door store_keys: the made rows as records of STORE_KEY_RECORD, the newest statement first (then by
+    item), so that the order is fixed. Only a row whose agent holds
+    the row's repository as a GitOps target of the door now (door.gitops, door_holders), and whose statement still
+    reads as that row's: after a rename the statement names the old agent, and the record is out until the Mac signs
+    one for the new name (the step updated). Called with LOCK held."""
+    found = []
+    for row in read_rows("SELECT * FROM store_keys WHERE state='made' ORDER BY need"):
+        said = store_key_form(row["statement"])
+        if row["agent"] in holders and row["agent"] in (gitops.get(row["repo"]) or {}).get("agents", ()) and \
+                said and said["agent"] == row["agent"] and said["need"] == row["need"] and \
+                said["remote"] == row["remote"] and all(said[k] == row[k] for k in STORE_KEY_PLACE):
+            found.append((-said["at"], row["need"], {k: row[k] for k in STORE_KEY_RECORD}))
+    return [record for _, _, record in sorted(found, key=lambda one: one[:2])]
 
 
 def door_auto_close_rows(host, mode, t0, but=None):

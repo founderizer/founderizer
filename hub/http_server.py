@@ -1705,6 +1705,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 limited = active_limit(agent)          # the manager's own limit holds its signals too
                 # the hold of its screen route holds only its screen tasks' events (needs_limit)
                 screen_limited = active_limit(agent, "screen")
+                waits_alone = {r["task"] for r in q("SELECT task FROM agent_limits WHERE +agent=? AND ended IS NULL AND "
+                                                    "route='task'", (agent,))}      # own_limit: that task's events only
                 shared = os_user_held(agent)           # one OS user for each agent: no session of it starts
                 held = manager_held(agent)             # owner feature runtime_switch: until its new session runs
                 pending = (worker or answers) and settings_pending(agent)   # owner API 1.9: wait for the new settings
@@ -1725,7 +1727,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                     # about to go quiet, and held until the reset it arrives stale and says nothing.
                     if shared and r["kind"] in OS_USER_HELD_EVENTS:
                         continue        # it shares its OS user with another agent: the event waits in the hub
-                    if (limited or screen_limited and t and t["owner"] == agent and
+                    if (limited or r["task"] in waits_alone or screen_limited and t and t["owner"] == agent and
                             needs_route(agent, t["needs"], held=True) == "screen") and \
                             r["kind"] in ("task", "say", "chat") and not extra.get("limit"):
                         continue        # held until the usage limit resets; the read receipt stays open
@@ -2078,6 +2080,9 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                     record_session_tokens(agent, prev["tokens"].pop("by_session", None) or [], prev["runtime"])
                 old = q1("SELECT data FROM agent_usage WHERE name=?", (agent,))
                 old = json.loads(old["data"]) if old else {}
+                if not screen_capable(agents()[agent]):     # the last reading of a screen that it no longer has
+                    data.pop("screen", None)
+                    old.pop("screen", None)
                 for key in ("tokens", "limits"):
                     prior, new = old.get(key), data[key]
                     if prior and (new is None or (new.get("collected_at") or 0) < (prior.get("collected_at") or 0)):
@@ -2362,6 +2367,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_door_host()
         if parts == ["ui", "door", "mode"]:          # owner feature door_mode_set: his signed mode of one server
             return self.ui_door_mode()
+        if parts == ["ui", "door", "store-key"]:     # the door's stage B, piece H-S: a key in a cluster's store
+            return self.ui_door_store_key()
         if parts == ["door", "sealed", "fresh"]:   # R06: a new copy of each value that the door kept from before
             return self.door_route(lambda: door_fresh(self.client_address[0], self.form().get("logins")))
         if len(parts) == 3 and parts[:2] == ["door", "sealed"] and re.fullmatch(r"[1-9][0-9]{0,17}", parts[2]):

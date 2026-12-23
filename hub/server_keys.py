@@ -364,6 +364,7 @@ AGENT_COLUMNS = (
     ("needs", "sign_in_agent"),    # F6, piece 1: the agent whose runtime's sign-in an item asks for (need_sign_in)
     ("link_codes", "agent"),                # Telegram (CHAT-APPS.md 19.4): the agent whose bot a person's invite opens
     ("action_yes", "agent"), ("action_yes", "by"),     # D143: the owner's yes for a customer action of the agent
+    ("store_keys", "agent"),    # the door's stage B: the agent of a key in a cluster's store (store_key_records)
     ("profile_orders", "agent"),            # F15 piece 2: the orders that put its profile in order with no card
     ("acts", "agent"),                      # P1 T1: whose act waits for a person (p1-today.md section 4)
     ("mail_choices", "agent"),              # P2 piece 2: the agent whose emails a person's choice is for
@@ -1219,6 +1220,9 @@ AGENT_REMOVAL = {
     ("resource_grants", "agent"): "delete", ("person_agents", "agent"): "delete", ("person_scopes", "agent"): "delete",
     ("role_sets", "agent"): "delete",       # a role's set (Founderizer for Teams, design 3), as a person's list
     ("sealed", "recipient"): "delete",
+    # the door's stage B, piece H-S: the owner's signed records of its keys in a cluster's store, so that a new agent
+    # of the name gets no key by an earlier agent's record
+    ("store_keys", "agent"): "delete",
     ("session_tokens", "agent"): "spent", ("model_changes", "agent"): "spent", ("triggers", "agent"): "spent",
     ("token_slots", "agent"): "spent",      # the lane "Tokens by day and model": its sessions' slots, with them
     ("calls", "agent"): "spent", ("server_jobs", "agent"): "spent", ("attachments", "agent"): "spent",

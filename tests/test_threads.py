@@ -649,6 +649,10 @@ class Translation(unittest.TestCase):
     def test_codex_usage_limit_error_event(self):
         out, _ = translate("codex", [CODEX[10], {"type": "event_msg", "payload": {"type": "error",
             "message": "You've hit your usage limit. Try again later.", "codex_error_info": "usage_limit_exceeded"}}])
+        # its only window is at 40%, so that window's reset is no reset of this limit
+        self.assertEqual((out[0]["code"], out[0]["resets_at"]), ("usage_limit", None))
+        out, _ = translate("codex", [CODEX[11], {"type": "event_msg", "payload": {"type": "error",
+            "message": "You've hit your usage limit. Try again later.", "codex_error_info": "usage_limit_exceeded"}}])
         self.assertEqual((out[0]["code"], out[0]["resets_at"]), ("usage_limit", 1792154554.0))
 
     def test_a_codex_turn_that_its_error_ended_is_no_normal_end(self):
@@ -658,7 +662,7 @@ class Translation(unittest.TestCase):
             "error": {"message": "Your workspace is out of credits.", "codex_error_info": "usage_limit_exceeded"}}}])
         self.assertEqual([(r["type"], r.get("code"), r.get("stop_reason")) for r in out],
                          [("error", "usage_limit", None), ("result", None, "error")])
-        self.assertEqual(out[0]["resets_at"], 1792154554.0)
+        self.assertIsNone(out[0]["resets_at"])          # its only window is at 40%
         out, _ = translate("codex", [{"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t2",
             "error": {"message": "stream disconnected", "codex_error_info": "response_stream_disconnected"}}}])
         self.assertEqual([(r["type"], r.get("code"), r.get("stop_reason")) for r in out],
@@ -685,6 +689,56 @@ class Translation(unittest.TestCase):
         self.assertEqual([(r["type"], r.get("code"), r.get("stop_reason")) for r in out],
                          [("error", "usage_limit", None), ("result", None, "error"),
                           ("error", "usage_limit", None), ("result", None, "error")])
+
+    def test_a_codex_limit_takes_its_reset_only_from_a_window_at_100(self):
+        """Codex can say usage_limit while no window is full. The limit then took the latest reset of its open windows,
+        here the weekly one 51 hours away, and the hub held the whole account until then. Only a full window gives a
+        limit its reset."""
+        week = {"used_percent": 16.0, "window_minutes": 10080, "resets_at": 1797895266}
+
+        def count(primary, reached="primary", secondary=week):
+            return {"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+                "primary": primary, "secondary": secondary, "rate_limit_reached_type": reached}}}
+
+        def resets(*rows):
+            return [r["resets_at"] for r in translate("codex", rows)[0] if r.get("code") == "usage_limit"]
+        hours = {"used_percent": 100.0, "window_minutes": 300, "resets_at": 1797725000}
+        self.assertEqual(resets(count(dict(hours, used_percent=37.0))), [None])     # not the week's
+        self.assertEqual(resets(count(hours)), [1797725000.0])                      # its own, not the later one
+        self.assertEqual(resets(count(hours, None, dict(week, used_percent=100.0))), [1797895266.0])    # both are full
+        self.assertEqual(resets(count({"used_percent": 100.0, "window_minutes": 300})), [None])     # it gives no reset
+        # the reset of a window that was full does not stay for a later limit that comes with every window open
+        ended = {"type": "event_msg", "payload": {"type": "task_complete", "error": {
+            "message": "You've hit your usage limit.", "codex_error_info": "usage_limit_exceeded"}}}
+        self.assertEqual(resets(count(hours), count(dict(hours, used_percent=20.0), None), ended), [1797725000.0, None])
+
+    def test_a_codex_app_limit_takes_its_reset_only_from_a_window_at_100(self):
+        """The same for the app-server's updates, which a screen task's record file holds."""
+        week = {"usedPercent": 16, "windowDurationMins": 10080, "resetsAt": 1797895266}
+
+        def limits(percent, reached=None):
+            hours = {"usedPercent": percent, "windowDurationMins": 300, "resetsAt": 1797725000}
+            return app("account/rateLimits/updated", rateLimits={"limitId": "codex", "primary": hours,
+                                                                 "secondary": week, "rateLimitReachedType": reached})
+
+        def no_window(reached=None):
+            return app("account/rateLimits/updated", rateLimits={"limitId": "codex", "primary": None, "secondary": None,
+                                                                 "rateLimitReachedType": reached})
+        error = app("error", threadId="thr-1", turnId="turn-2", willRetry=False, error={
+            "message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"})
+
+        def resets(*rows):
+            return [r["resets_at"] for r in translate("codex_app", rows)[0] if r.get("code") == "usage_limit"]
+        self.assertEqual(resets(limits(40, "rate_limit_reached")), [None])
+        self.assertEqual(resets(limits(40), error), [None])
+        self.assertEqual(resets(limits(100)), [1797725000.0])
+        for rows, reset in (([limits(100), limits(10)], None),                  # its windows are open again
+                            ([limits(100), no_window()], 1797725000.0),         # an update with no window says nothing
+                            ([limits(100), no_window("rate_limit_reached")], 1797725000.0)):    # of the reset either
+            tr = threads.Translator("codex_app")
+            for row in rows:
+                tr.records(row)
+            self.assertEqual(tr.reset, reset)
 
     def test_codex_app_notifications_become_acp_records(self):
         """A screen task's record file (Codex app-server v2 shapes): each started call is open until its item completes."""

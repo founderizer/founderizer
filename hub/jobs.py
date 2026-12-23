@@ -2643,6 +2643,12 @@ def signed_out_name(prior, reading):
         reading["account_email"] = prior.get("account_email")
 
 
+def screen_capable(a):
+    """Whether this agent (its settings) can have a screen route: a screen runtime of its own, or the screen
+    capability. A stored screen reading of an agent that has neither is of a screen that it no longer has."""
+    return bool(a.get("screen_command") or "screen" in (a.get("can") or []))
+
+
 def usage_routes(name):
     """[(route, runtime, limits)] of one agent: its primary runtime, and the Codex screen runtime when it has one."""
     a = agents().get(name) or {}
@@ -2651,7 +2657,7 @@ def usage_routes(name):
     row = read_row("SELECT data FROM agent_usage WHERE name=?", (name,))
     data = json.loads(row["data"]) if row else {}
     routes = [("primary", a.get("runtime"), data.get("limits"))]
-    if a.get("screen_command") or "screen" in data:
+    if a.get("screen_command") or ("screen" in data and screen_capable(a)):
         routes.append(("screen", APP_SERVER_RUNTIME, (data.get("screen") or {}).get("limits")))
     return routes
 

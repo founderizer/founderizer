@@ -4202,6 +4202,28 @@ def gh_token_partial(values):
     return isinstance(tokens, dict) and any(t != values.get("GH_TOKEN") for t in tokens.values())
 
 
+REPOS_NAMED_PER_OWNER = 20      # read repositories of one GitHub owner named one by one, before they are one entry
+
+
+def repo_names(names, access):
+    """The repositories of one access level in a start text, in their order: but more than REPOS_NAMED_PER_OWNER at
+    read of one owner are one entry, with the variable that names them (remediation plan C5.3, 21 Dec; the hub's
+    repo_words says the same in a duty's text). A write or deploy grant keeps its name. Words only: FLEET_REPOS,
+    the tokens and cmd_repo's check stay whole."""
+    count = {}
+    for name in names:
+        count[name.split("/", 1)[0]] = count.get(name.split("/", 1)[0], 0) + 1
+    out, said = [], set()
+    for name in names:
+        owner = name.split("/", 1)[0]
+        if access != "read" or count[owner] <= REPOS_NAMED_PER_OWNER:
+            out.append(name)
+        elif owner not in said:
+            said.add(owner)
+            out.append(f"{count[owner]} repositories of {owner} (named in the variable FLEET_REPOS)")
+    return ", ".join(out)
+
+
 def github_text(values, tools):
     """The part of a task's start text for its GitHub repositories and tools (owner feature integrations), and on a Mac
     the line of its box (MAC_BOX_WORDS, mac_task_box): the same words for every task there."""
@@ -4213,7 +4235,7 @@ def github_text(values, tools):
         # command), so the start's cached part stays the same from one task to the next (AUTONOMY.md P9.2).
         command = shlex.join([sys.executable, os.path.join(KIT, "fleet.py"), "repo"]) + " <owner/name>"
         text += (f"Your GitHub repositories ({len(repos)}), by access: " + "; ".join(
-            f"{access}: " + ", ".join(r for r, a in repos if a == access)
+            f"{access}: " + repo_names([r for r, a in repos if a == access], access)
             for access in reversed(REPO_ACCESS) if any(a == access for _, a in repos)) + ". ")
     if repos and values.get("FLEET_WORK"):
         text += ("None of them is on this machine for this task until you ask for it. Before you work in one, run "

@@ -1685,6 +1685,47 @@ class UiTeamRoutes:
             return {"host": host, "statement": statement, "signature": signature}
         return self.ui_command("door/mode", read, door_mode_set)
 
+    def ui_door_store_key(self):
+        """POST /ui/door/store-key (the door's stage B, piece H-S): one step of the owner's Save of a key for a
+        cluster's store: open, none, made or updated, on the row of the request's Needs-you item (store_key_step).
+        Only the owner key of his Mac signs the record, so a phone's call is refused here, as a server's mode is."""
+        phone = self.request_device()
+
+        def read(data):
+            if phone is not None:
+                raise store_refusal("mac_only", "A key for a cluster's store needs the signature of the owner key on "
+                                                "the Mac. Save it in Founderizer on the Mac.")
+            need, step = data.get("need"), data.get("step")
+            if not isinstance(step, str) or step not in STORE_KEY_STEPS:
+                raise ValueError("step is open, none, made or updated")
+            fields = STORE_KEY_STEPS[step]
+            extra = sorted(set(data) - {"request_id", "db", "need", "step"} - fields)
+            if extra:
+                raise ValueError(f"unknown field {extra[0]} for the step {step}")
+            if type(need) is not int or not 0 < need < 2 ** 63:
+                raise ValueError("need is the id of the request's Needs-you item, a whole number above 0")
+            body = dict({"need": need, "step": step}, **{k: data.get(k) for k in fields})
+            if "open_id" in fields and not (isinstance(body["open_id"], str)
+                                            and STORE_UUID.fullmatch(body["open_id"])):
+                raise ValueError("open_id is a UUID in lower case, new for each open")
+            if "statement" not in fields or \
+                    (step == "updated" and body["statement"] is None and body["signature"] is None):
+                return body
+            if step == "made":
+                if not isinstance(body["secret"], str) or not STORE_SECRET.fullmatch(body["secret"]):
+                    raise ValueError("secret is the key's reference in the fleet's list of keys and logins")
+                if not isinstance(body["remote"], str) or not STORE_UUID.fullmatch(body["remote"]):
+                    raise ValueError("remote is the id of the store's item, a UUID in lower case")
+            if store_key_form(body["statement"]) is None:
+                raise ValueError("the statement is not a store-key statement in its canonical form: {v: 1, kind: "
+                                 "\"store-key\", fleet, need, agent, repo, store_kind, store, namespace, name, "
+                                 "remote, at}, one line")
+            if not store_signature_form(body["signature"]):
+                raise ValueError(f"signature is the padded base64 of the statement's DER signature, at most "
+                                 f"{STORE_SIGNATURE_MAX} characters")
+            return body
+        return self.ui_command("door/store-key", read, store_key_step)
+
     def ui_door_github_app(self):
         """POST /ui/door/github-app (owner feature door_setup): the ID of a GitHub App that the app made with GitHub's
         manifest flow, and the account it was made in. The door holds its key."""
