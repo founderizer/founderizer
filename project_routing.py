@@ -197,8 +197,9 @@ REFUSAL_JOBS = ("wrong-project refusal",)
 # Checking a result is not starting an action (steer M-152703). A repository's check (a run, an alert, a record read)
 # needs "read" on the repository that its access names, and no level alone proves more than its token
 # reads (hub/github.py GITHUB_ACCESS, github_permissions): a check that reads GitHub Actions runs (RUN_CHECKS) holds
-# only where the App's installation holds Actions, and a token of no level reads a provider's alerts, so a
-# vulnerability check by a repository grant alone (ALERT_CHECKS) is never a full pass (the hub's holds: None). A
+# only where the App's installation holds Actions. A token of no level reads a provider's alerts, so the read of
+# "vulnerabilities" is of the npm packages that the repository's lock file pins, and no others, in GitHub's public
+# advisory list (readiness_npm_read), and the grant alone still routes nothing: each agent's own recorded read does. A
 # read-only backup that saw a verified build may report it; a rerun or a release is the action. Taking the job's
 # work is the action, and ACTION_LEVEL says the repository level
 # that it needs: a vulnerability fix is a push (write); a release or a CI repair is a push or a workflow dispatch or
@@ -215,7 +216,6 @@ REPO_CHECKS = ("repository record match", "deploy/release", "build/CI health", "
                "wrong-project refusal")
 ACTION_LEVEL = {"vulnerabilities": "write", "deploy/release": "deploy", "build/CI health": "deploy"}
 RUN_CHECKS = ("build/CI health", "deploy/release")
-ALERT_CHECKS = ("vulnerabilities",)
 
 
 def job_level(job, action=False):

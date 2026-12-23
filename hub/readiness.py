@@ -30,9 +30,10 @@
 # word, the hub's own check or an imported file above all, certifies nothing. Else it is "onboarded, blocked".
 #
 # An agent's own read is written only by the tool's action "record" (readiness_record_read): the row's responsible or
-# backup agent, one of the project's agents, asks, and the hub makes the read itself at that moment with a read token of
-# that agent's own grant, and stamps it with its own clock. A caller's words, evidence or time are no read. Only the jobs
-# of READINESS_HUB_READS have such a read; every other job stays uncertified until its own proof is plugged in.
+# backup agent asks, one of the project's agents or one that holds the row's access by team.json, and the hub makes the
+# read itself at that moment with a read token of that agent's own grant, and stamps it with its own clock. A caller's
+# words, evidence or time are no read. Only the jobs of READINESS_HUB_READS have such a read; every other job stays
+# uncertified until its own proof is plugged in.
 #
 # A build read is bound to its target: the workflow that the row named, its id and the commit that it built. It counts
 # only while that is still the target (readiness_target_problem): the row names the same workflow, the hub's newest
@@ -52,7 +53,8 @@
 # (readiness_denials:<project>), whose agent a rename moves and a removal clears (readiness_history_agents). No card,
 # reminder or scheduled job: a recheck is a call of the tool.
 
-import csv, datetime, hashlib, io, json, re, urllib.error, urllib.parse, urllib.request
+import base64, csv, datetime, hashlib, http.client, io, json, re, time
+import urllib.error, urllib.parse, urllib.request
 import project_routing
 
 READINESS_TOOLS = ("readiness",)
@@ -289,10 +291,9 @@ def readiness_holds(agent, access, job="", action=False, project="", environment
     ships nothing)? False for a name that is no agent of this fleet, or for an agent without a grant, or with a grant
     below that level, to a repository that the access names; True when it holds each of them at that level; None when
     the access names no repository, or names one that the hub does not know beside the ones it knows (a mixed target),
-    or for an action that no repository grant authorizes (DNS, billing, mail), or for a check that no grant proves: a
-    vulnerability check (provider alerts), or a check of runs where the App's installation is not known to hold Actions
-    (readiness_actions): the hub cannot verify it, and the row
-    is "diagnostic", or the candidate is passed over, and no work is routed on it. A job that no repository grant
+    or for an action that no repository grant authorizes (DNS, billing, mail), or for a check of runs where the App's
+    installation is not known to hold Actions (readiness_actions): the hub cannot verify it, and the row is
+    "diagnostic", or the candidate is passed over, and no work is routed on it. A job that no repository grant
     proves (project_routing.job_level is None: support inbox, billing, mail, backup, monitoring, DNS, any other) is
     readiness_service_holds' answer for this project and environment, never the repository grant's."""
     known = agents()
@@ -308,8 +309,7 @@ def readiness_holds(agent, access, job="", action=False, project="", environment
     held = {str(r).lower(): str(lv) for r, lv in ((known.get(agent) or {}).get("repos") or {}).items()}
     if not all(r in held and project_routing.level_covers(held[r], job, action) for r in named):
         return False
-    if not action and (job in project_routing.ALERT_CHECKS or
-                       (job in project_routing.RUN_CHECKS and not all(readiness_actions(r) for r in named))):
+    if not action and job in project_routing.RUN_CHECKS and not all(readiness_actions(r) for r in named):
         return None
     return True
 
@@ -1090,7 +1090,7 @@ def readiness_words(project, at=None):
         return f"{project}: no readiness record"
     if not waiting:
         return f"{project}: ready"
-    named = "; ".join(f"{job} ({env}): {why}" if env else f"{job}: {why}" for env, job, why in
+    named = "; ".join(f"{job}{readiness_read_name(job)}{f' ({env})' if env else ''}: {why}" for env, job, why in
                       waiting[:READINESS_WORDS_MOST])
     more = f"; and {len(waiting) - READINESS_WORDS_MOST} more" if len(waiting) > READINESS_WORDS_MOST else ""
     return f"{project}: onboarded, blocked ({len(waiting)} rows: {named}{more})"
@@ -1261,7 +1261,7 @@ def readiness_say(project, route, first, t0):
     if not waiting:
         text = f"[hub] The project {project} ({where}) {what}, and every row of it is ready."
     else:
-        named = "; ".join(f"{job} ({env}): {why}" if env else f"{job}: {why}"
+        named = "; ".join(f"{job}{readiness_read_name(job)}{f' ({env})' if env else ''}: {why}"
                           for env, job, why in waiting[:READINESS_SAY_MOST])
         more = f"; and {len(waiting) - READINESS_SAY_MOST} more" if len(waiting) > READINESS_SAY_MOST else ""
         text = (f"[hub] The project {project} ({where}) {what}. It is onboarded, blocked: {len(waiting)} of its rows "
@@ -1718,8 +1718,9 @@ def readiness_import_words(answer):
     lines += [f"column {written!r} read as {column!r}" for written, column in answer["renamed"]]
     for line, env, job, verdict, why in answer["verdicts"]:
         said = f"refused: {why}" if verdict == "refused" else readiness_status_words(verdict, why)
-        lines.append(f"line {line}: {env} / {job}: {said}")
-    lines += [f"no row for the job {job!r} in {env} (n/a with a reason counts)" for env, job in answer["missing"]]
+        lines.append(f"line {line}: {env} / {job}{readiness_read_name(job)}: {said}")
+    lines += [f"no row for the job {job!r}{readiness_read_name(job)} in {env} (n/a with a reason counts)"
+              for env, job in answer["missing"]]
     return "\n".join(lines)
 
 
@@ -1733,7 +1734,10 @@ def readiness_recheck(project, t0=None):
 
 # ---- an agent's own read, made by the hub
 
-READINESS_HUB_READS = ("repository record match", "build/CI health")   # jobs whose read the hub makes itself
+READINESS_VULN_JOB = "vulnerabilities"
+READINESS_NPM_READ = "npm packages of this lock file"       # what the hub reads for that job, and all that it reads
+# jobs whose read the hub makes itself
+READINESS_HUB_READS = ("repository record match", "build/CI health", READINESS_VULN_JOB)
 # the build workflow that a build/CI health row names, as its team wrote it in the row's evidence or access:
 # "workflow:<file>" (ci.yml, or .github/workflows/ci.yml) or "workflow:<id>". A repository's newest run of any kind is
 # no build (an audit, a health recovery, a skipped deploy): the hub reads only this workflow's runs
@@ -1744,20 +1748,36 @@ READINESS_REPO_WORKFLOW_WORD = re.compile(r"(?<![A-Za-z0-9_-])workflow:([A-Za-z0
 READINESS_RECORD_ARGS = ("action", "project", "environment", "job")      # record takes nothing else: no claim
 
 
-def readiness_github_get(token, path):
-    """One GET of GitHub's API with this token: (HTTP status, the answer's JSON), (status, None) for an answer that is
-    no JSON object, (None, None) when GitHub cannot be reached. Outside LOCK. It never sends the token elsewhere."""
+def readiness_github_get(token, path, most=4 * 1024 * 1024, end=None):
+    """One GET of GitHub's API with this token: (HTTP status, the answer's JSON, its Link header), (status, None, "")
+    for an HTTP error, (None, None, "") when GitHub cannot be reached or its answer is no JSON or ends before its
+    Content-Length. ValueError for an answer longer than `most` bytes, and when `end` (a time.monotonic()) passes before
+    its last part is here. Outside LOCK. It never sends the token elsewhere."""
     headers = {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + token,
                "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "founderizer-hub"}
     req = urllib.request.Request((CFG.get("github_api") or GITHUB_API) + path, headers=headers)
+    left = 20 if end is None else min(20, end - time.monotonic())
+    raw, late, part = bytearray(), left <= 0, True
     try:
-        with GITHUB_OPENER.open(req, timeout=20) as r:
-            status, body = r.status, json.loads(r.read(4 * 1024 * 1024) or b"{}")
+        if not late:
+            with GITHUB_OPENER.open(req, timeout=left) as r:
+                status, link = r.status, ", ".join(r.headers.get_all("Link") or ())
+                while part and not late and len(raw) <= most:
+                    part = r.read1(min(1 << 16, most + 1 - len(raw)))
+                    raw += part
+                    late = end is not None and time.monotonic() > end
+                if not part and len(raw) < int(r.headers.get("Content-Length") or 0):
+                    raise http.client.IncompleteRead(bytes(raw))        # what came of it can be JSON all the same
+        body = None if late or len(raw) > most else json.loads(raw or b"{}")
     except urllib.error.HTTPError as e:
-        return (READINESS_RATE_LIMITED if readiness_rate_limited(e) else e.code), None
-    except (urllib.error.URLError, OSError, ValueError):
-        return None, None
-    return status, (body if isinstance(body, dict) else None)
+        return (READINESS_RATE_LIMITED if readiness_rate_limited(e) else e.code), None, ""
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        return None, None, ""
+    if late:
+        raise ValueError("GitHub's answers took longer than Founderizer waits for one read")
+    if len(raw) > most:
+        raise ValueError(f"an answer of GitHub is longer than the {most >> 20} MB that Founderizer reads")
+    return status, body, link
 
 
 READINESS_RATE_LIMITED = 429        # GitHub's limit, also when it answers 403 for it: no answer about access
@@ -1817,30 +1837,347 @@ def readiness_workflow_words(row):
     return [(r, w) for r, w in pairs if w], plain - {""}
 
 
+# ---- the read of the npm packages of one lock file (the job "vulnerabilities"), in GitHub's public advisory list
+#
+# It needs no permission beyond the read of the contents (Dependabot's alerts would need one that no agent's token
+# holds). It says what GitHub's list holds of the packages that one lock file pins, and no more: the hub's words name it
+# so beside the job (readiness_read_name), each recorded read says so (READINESS_NPM_CLAIM), and an answer with no read
+# says that they were not checked (readiness_not_checked). The hub reads one small form and refuses every other by the
+# name of what it met: one lock file of npm (version 3) at the repository's root and the one package.json beside it,
+# with no workspace, link or folder. A lock file of version 2 pins packages in a second list too ("dependencies", for
+# npm 6): one that has it is refused. Other files, tools and scripts can bring in packages that the hub does not see.
+# READINESS_FILE_KINDS refuses many of those files too: that is a help, and proves nothing about the files that pass.
+
+READINESS_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
+READINESS_NPM_CLAIM = ("Only the packages that this lock file pins were checked, not what other files, tools or "
+                       "scripts bring in")
+# the paths of the files that may stand beside npm's: sources, styles, pages, pictures, fonts and Markdown, some files
+# by their whole names, and GitHub's own YAML files. Every other kind is refused, as many of those list packages of
+# another system. A file of these kinds can name packages too (a tool's config.js, a source that Deno runs): it passes
+READINESS_FILE_KINDS = re.compile(
+    r"(\.github/)?([^./][^/]*/)*("
+    r"(?!(package|jspm|deps)\.)[^./][^/]*\.([cm]?[jt]s|[jt]sx|css|s[ac]ss|less|html?|png|jpe?g|gif|webp|avif|ico|svg|"
+    r"woff2?|ttf|otf|eot|md)|"
+    r"LICEN[CS]E|COPYING|NOTICE|CODEOWNERS|\.gitignore|\.gitattributes|\.gitkeep|\.editorconfig|\.nvmrc|"
+    r"tsconfig(\.[a-z0-9-]+)*\.json)|"
+    r"\.github/((workflows|ISSUE_TEMPLATE)/[^/]+|actions/([^/]+/)+action|dependabot|release|FUNDING)\.ya?ml", re.I)
+READINESS_NPM_NAME = r"(?:@[A-Za-z0-9~-][A-Za-z0-9._~-]{0,213}/)?[A-Za-z0-9~-][A-Za-z0-9._~-]{0,213}"
+READINESS_NPM_VERSION = r"[0-9]{1,15}\.[0-9]{1,15}\.[0-9]{1,15}(?:-[0-9A-Za-z.-]+)?"
+# a lock file's key of an installed package
+READINESS_NPM_KEY = re.compile(rf"(?:node_modules/{READINESS_NPM_NAME}/)*node_modules/({READINESS_NPM_NAME})")
+# the ranges of package.json that the hub reads: a version, ^ or ~ before one, or *, and npm's alias of another package
+READINESS_NPM_RANGE = re.compile(rf"(?:npm:({READINESS_NPM_NAME})@)?(?:\*|([\^~]?)({READINESS_NPM_VERSION}))")
+# what an installed package and a peer may declare: any range or tag of npm's registry, also of an alias. An address, a
+# folder and a file (npm takes ".", ".." and "lib.tgz" for these) are none
+READINESS_NPM_NEED = re.compile(rf"(?:npm:({READINESS_NPM_NAME})(?:@|\Z))?(?!\.|.*\.(?:tgz|tar.?gz|tar)\Z)[^:/\\]*",
+                                re.I | re.S)
+READINESS_ADVISORIES = ("reviewed", "malware")      # the kinds of advisories that name packages: the hub asks for both
+READINESS_GHSA = re.compile(r"GHSA(-[0-9a-z]{4}){3}")
+# one link of a Link header, with its relations, in quotes or not, and no other parameter
+READINESS_LINK = re.compile(r'\s*<([^<>\s]*)>\s*;\s*rel\s*=\s*(?:"([^"\\]*)"|([A-Za-z0-9.-]+))\s*(?:,|\Z)', re.I)
+READINESS_CURSOR = re.compile(r"[A-Za-z0-9%=_.~-]+")
+READINESS_NPM_KINDS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+READINESS_READ_SECONDS = 60                 # the whole read: a tool's call waits 120 seconds
+READINESS_ANSWER_MOST = 8 * 1024 * 1024     # bytes of a tree, a lock file (in base64) or a page of advisories
+# packages, and pages of the answer to one question: more is no read, never a part
+READINESS_PACKAGES_MOST = 5000
+READINESS_PAGES_MOST = 10
+READINESS_BATCH = 100                       # packages of one question, and the characters of their names in its address
+READINESS_BATCH_CHARS = 6000
+READINESS_IDS_SAID = 50                     # advisories that the evidence names; it always gives their number
+
+
+def readiness_read_name(job):
+    """What the hub's words put after the name of a job: what its read is, where the job's name says more than that."""
+    return f", read as {READINESS_NPM_READ}" if job == READINESS_VULN_JOB else ""
+
+
+def readiness_not_checked(job):
+    """What an answer that records no read of this job says before its reason."""
+    return f", the {READINESS_NPM_READ} were not checked" if job == READINESS_VULN_JOB else ""
+
+
+def readiness_path_word(path):
+    """A path of a repository in the hub's words: its printable characters, at most 120."""
+    return "".join(c for c in str(path) if c.isprintable())[:120]
+
+
+def readiness_npm_files(tree):
+    """(the lock file's name, its blob, the blob of package.json) of a commit's whole tree, as GitHub answers it with
+    recursive=1. ValueError when it is not whole, when one file of it is of no kind of READINESS_FILE_KINDS, and when it
+    has not exactly one lock file, and package.json beside it, at its root."""
+    entries = tree.get("tree") if isinstance(tree, dict) else None
+    if not isinstance(entries, list) or tree.get("truncated") is not False:
+        raise ValueError("GitHub gave only a part of the list of its files")
+    files = {}
+    for entry in entries:
+        path, kind = (entry.get("path"), entry.get("type")) if isinstance(entry, dict) else (None, None)
+        if not isinstance(path, str) or kind not in ("blob", "tree", "commit"):
+            raise ValueError("GitHub gave a list of its files that Founderizer cannot read")
+        if kind == "tree":
+            continue
+        said = readiness_path_word(path)
+        if kind == "commit" or entry.get("mode") not in ("100644", "100755"):
+            raise ValueError(f"{said} is a submodule or a symbolic link, whose files Founderizer does not see")
+        if "node_modules" in path.split("/"):
+            raise ValueError(f"{said} is a file of an installed package, which no lock file pins")
+        if path in (*READINESS_LOCKS, "package.json"):
+            files[path] = str(entry.get("sha") or "")
+        elif not READINESS_FILE_KINDS.fullmatch(path):
+            raise ValueError(f"{said} can declare packages that Founderizer does not read: it reads npm's files in "
+                             "the top folder only, and passes only a few kinds of files beside them")
+    locks = [name for name in READINESS_LOCKS if name in files]
+    if len(locks) != 1 or "package.json" not in files:
+        raise ValueError(f"its top folder has {' and '.join(sorted(files)) or 'no file of npm'}, and Founderizer reads "
+                         "one npm lock file with its package.json there, so nothing was checked")
+    return locks[0], files[locks[0]], files["package.json"]
+
+
+def readiness_npm_declares(where, entry):
+    """What package.json, or the root's entry of its lock file, declares: {kind: {name: range}} of READINESS_NPM_KINDS.
+    As npm has it, a name that is optional too is only optional. ValueError for workspaces, for another package manager
+    (jspm's keys too), for a dependency at no range of versions of npm's registry that the hub reads, and for an
+    override with another package, an address or a folder."""
+    if any(map(entry.get, ("workspaces", "jspm", "registry"))) or \
+            not str(entry.get("packageManager") or "npm@").startswith("npm@"):
+        raise ValueError(f"{where} names workspaces, or another package manager than npm")
+    said = {}
+    for kind in READINESS_NPM_KINDS:
+        said[kind] = {} if entry.get(kind) is None else entry[kind]
+        if not isinstance(said[kind], dict):
+            raise ValueError(f"{where} has {kind} that Founderizer cannot read")
+        for name, wanted in said[kind].items():
+            # a peer can be at any range, which is not compared
+            if not isinstance(wanted, str) or not re.fullmatch(READINESS_NPM_NAME, name) or not (
+                    READINESS_NPM_NEED if kind == "peerDependencies" else READINESS_NPM_RANGE).fullmatch(wanted):
+                raise ValueError(f"{where} declares {readiness_path_word(name)} as {readiness_path_word(wanted)}: "
+                                 "Founderizer reads only 1.2.3, ^1.2.3, ~1.2.3 and * of npm's registry")
+    overrides = [entry.get("overrides") or {}]
+    while overrides:
+        wanted = overrides.pop()
+        if isinstance(wanted, dict):
+            overrides.extend(wanted.values())
+            continue
+        wanted = str(wanted)
+        # "$name" is what package.json declares for that name
+        meant = [said[k][wanted[1:]] for k in said if wanted[:1] == "$" and wanted[1:] in said[k]] or [wanted]
+        forms = [READINESS_NPM_NEED.fullmatch(m) for m in meant]
+        if not all(f and not f[1] for f in forms):
+            raise ValueError(f"{where} overrides a package with {readiness_path_word(wanted)}, and Founderizer reads "
+                             "only versions of the same package there")
+    said["dependencies"] = {n: w for n, w in said["dependencies"].items() if n not in said["optionalDependencies"]}
+    return said
+
+
+def readiness_npm_same(name, wanted, found):
+    """True when `wanted`, which a peer or an installed package's dependency `name` declares, is of npm's registry
+    (READINESS_NPM_NEED), and the entry `found` of a lock file, where there is one, is of the package that it means."""
+    form = isinstance(wanted, str) and READINESS_NPM_NEED.fullmatch(wanted)
+    return bool(form) and (found is None or found.get("name", name) == (form[1] or name))
+
+
+def readiness_npm_fits(name, wanted, found):
+    """True when the entry `found` of a lock file is a version that npm takes for the dependency `name` at the range
+    `wanted` (READINESS_NPM_RANGE). A pre-release fits only as the very version that the range names."""
+    (alias, sign, least), version = READINESS_NPM_RANGE.fullmatch(wanted).groups(), str(found.get("version"))
+    if found.get("name", name) != (alias or name):
+        return False
+    if version == least:
+        return True
+    if "-" in version or not re.fullmatch(READINESS_NPM_VERSION, version) or least and not sign:
+        return False
+    if least is None:
+        return True
+    low, have = ([int(n) for n in v.split("-")[0].split(".")] for v in (least, version))
+    same = 2 if sign == "~" else next((i for i, n in enumerate(low, 1) if n), 3)      # ^ holds the first number not 0
+    return have >= low and have[:same] == low[:same]
+
+
+def readiness_npm_lock(where, lock, package):
+    """{(name, version)} of each package that an npm lock file pins, with the package.json beside it (the JSON of both).
+    ValueError for a form other than lockfileVersion 3 or with a second list ("dependencies"), for an entry that is no
+    installed package (a workspace, a link, a folder) or no exact version of npm's registry, and when the lock is not
+    whole: it declares other dependencies than package.json, pins one at a version outside its range, or has, for a
+    dependency of an installed package, no entry by npm's lookup or that of another package. Only an optional or peer
+    one may have none."""
+    packages = lock.get("packages") if isinstance(lock, dict) else None
+    if not isinstance(packages, dict) or lock.get("lockfileVersion") != 3 or "dependencies" in lock or \
+            "" not in packages or not all(isinstance(e, dict) for e in packages.values()):
+        raise ValueError(f"{where} is no npm lock file of version 3 with one list of packages")
+    if not isinstance(package, dict):
+        raise ValueError("package.json is no JSON object")
+    declares, pinned = readiness_npm_declares("package.json", package), set()
+    if readiness_npm_declares(where, packages[""]) != declares:
+        raise ValueError(f"{where} is out of step with package.json")
+    for kind in READINESS_NPM_KINDS:
+        for name, wanted in declares[kind].items():
+            found, peer = packages.get(f"node_modules/{name}"), kind == "peerDependencies"
+            if found is None and (peer or kind == "optionalDependencies"):
+                continue
+            if found is None or not (readiness_npm_same if peer else readiness_npm_fits)(name, wanted, found):
+                raise ValueError(f"{where} does not pin {name} {wanted}, which package.json declares")
+    for key, entry in packages.items():
+        if not key:
+            continue
+        said, installed, version = readiness_path_word(key), READINESS_NPM_KEY.fullmatch(key), entry.get("version")
+        if not installed or entry.get("link"):
+            raise ValueError(f"{where} holds {said}, a workspace, a link or a folder, which Founderizer does not read")
+        name = entry.get("name", installed[1])
+        if not isinstance(name, str) or not re.fullmatch(READINESS_NPM_NAME, name) or \
+                not isinstance(version, str) or not re.fullmatch(READINESS_NPM_VERSION, version):
+            raise ValueError(f"{where} pins no exact version of {said}")
+        # npm leaves out the address of some packages of its registry, and never that of another source
+        if entry.get("resolved") not in (
+                None, f"https://registry.npmjs.org/{name}/-/{name.rpartition('/')[2]}-{version}.tgz"):
+            raise ValueError(f"{where} takes {said} from another place than {name}@{version} of npm's registry")
+        kinds = [entry.get(k) or {} for k in ("dependencies", "optionalDependencies", "peerDependencies")]
+        if not all(isinstance(k, dict) for k in kinds) or entry.get("hasShrinkwrap"):
+            raise ValueError(f"{where} holds {said} with dependencies that Founderizer cannot read")
+        for need, wanted in (pair for kind in kinds for pair in kind.items()):
+            inside = key
+            while inside and f"{inside}/node_modules/{need}" not in packages:
+                inside = inside.rpartition("node_modules/")[0].rstrip("/")
+            found = packages.get(f"{inside}/node_modules/{need}".lstrip("/"))
+            # its package is compared, and its range is not: overrides can pin another version here
+            if not re.fullmatch(READINESS_NPM_NAME, need) or not readiness_npm_same(need, wanted, found) or \
+                    found is None and need in kinds[0] and need not in kinds[1]:
+                raise ValueError(f"{where} does not pin {readiness_path_word(need)} {readiness_path_word(wanted)}, "
+                                 f"which {said} declares")
+        pinned.add((name, version))
+    return pinned
+
+
+def readiness_batches(packages):
+    """The packages, sorted, as the "name@version,..." of each question to the advisory list, encoded for its address."""
+    batch, size = [], 0
+    for name, version in sorted(packages):
+        word = urllib.parse.quote(f"{name}@{version}", safe="")
+        if len(word) > READINESS_BATCH_CHARS:
+            raise ValueError(f"the version of {readiness_path_word(name)} is too long to ask about")
+        if batch and (len(batch) >= READINESS_BATCH or size + len(word) > READINESS_BATCH_CHARS):
+            yield "%2C".join(batch)
+            batch, size = [], 0
+        batch.append(word)
+        size += len(word) + 3
+    if batch:
+        yield "%2C".join(batch)
+
+
+def readiness_next_page(link):
+    """The cursor ("after", as its address gives it) of the next page that a Link header names, None when it names none.
+    ValueError for a header that is not read to its end: a page that is not seen is never taken for no page."""
+    at, following = 0, []
+    while at < len(link):
+        one = READINESS_LINK.match(link, at)
+        relations = (one.group(2) or one.group(3) or "").lower().split() if one else []
+        if not relations:
+            raise ValueError("GitHub's advisory list named its pages in a form that Founderizer cannot read")
+        at = one.end()
+        if "next" in relations:
+            query = one.group(1).partition("#")[0].partition("?")[2]
+            following.append([p[len("after="):] for p in query.split("&") if p.startswith("after=")])
+    if not following:
+        return None
+    if len(following) != 1 or len(following[0]) != 1 or not READINESS_CURSOR.fullmatch(following[0][0]):
+        raise ValueError("GitHub's advisory list named a next page that Founderizer cannot ask for")
+    return following[0][0]
+
+
+def readiness_advisories(get, packages):
+    """{kind: ids, sorted} of GitHub's advisories that stand (not withdrawn) for these npm packages, of each kind of
+    READINESS_ADVISORIES: each batch and each page of its answer, else ValueError. get: a path -> (status, JSON, Link
+    header)."""
+    found = {kind: set() for kind in READINESS_ADVISORIES}
+    for kind, affects in ((k, b) for b in readiness_batches(packages) for k in READINESS_ADVISORIES):
+        path, after, asked = f"/advisories?ecosystem=npm&type={kind}&per_page=100&affects={affects}", "", set()
+        for _page in range(READINESS_PAGES_MOST):
+            status, listed, link = get(path + (f"&after={after}" if after else ""))
+            if status != 200 or not isinstance(listed, list):
+                raise ValueError(f"GitHub answered {status or 'nothing'} to a question to its advisory list")
+            for one in listed:
+                ghsa = one.get("ghsa_id") if isinstance(one, dict) and one.get("type") == kind else None
+                if not isinstance(ghsa, str) or not READINESS_GHSA.fullmatch(ghsa):
+                    raise ValueError(f"GitHub's advisory list gave an entry with no id or that is not {kind}")
+                if not one.get("withdrawn_at"):
+                    found[kind].add(ghsa)
+            after = readiness_next_page(link)
+            if after is None:
+                break
+            if after in asked:
+                raise ValueError("GitHub's advisory list named a page twice")
+            asked.add(after)
+        else:
+            raise ValueError(f"GitHub's advisory list has more than {READINESS_PAGES_MOST} pages for one question")
+    return {kind: sorted(ids) for kind, ids in found.items()}
+
+
+def readiness_npm_read(get, name, sha):
+    """GitHub's advisories of the npm packages that the lock file of the repository (`name`, quoted) pins at this
+    commit: (the lock file's name, words). The words are "212 packages, 2 reviewed advisories (GHSA-..., GHSA-...), 0
+    malware advisories" and READINESS_NPM_CLAIM. An advisory is a result, never a failed read: the work on it is what
+    the row routes. ValueError with why it is no read: the form is another, or a part of the packages or the answers
+    was not seen."""
+    status, tree, _link = get(f"/repos/{name}/git/trees/{sha}?recursive=1")
+    if status != 200:
+        raise ValueError(f"GitHub answered {status or 'nothing'} to the read of its files")
+    lock, *blobs = readiness_npm_files(tree)
+    said = []
+    for path, blob in zip((lock, "package.json"), blobs):
+        status, body, _link = get(f"/repos/{name}/git/blobs/{urllib.parse.quote(blob, safe='')}")
+        if status != 200 or not isinstance(body, dict) or body.get("encoding") != "base64":
+            raise ValueError(f"GitHub answered {status or 'nothing'} with no text to the read of {path}")
+        try:
+            said.append(json.loads(base64.b64decode(body.get("content")).decode()))
+        except (ValueError, TypeError, RecursionError):
+            raise ValueError(f"{path} is no JSON") from None
+    packages = readiness_npm_lock(lock, *said)
+    if not packages:
+        raise ValueError(f"{lock} pins no package, so nothing was checked")
+    if len(packages) > READINESS_PACKAGES_MOST:
+        raise ValueError(f"it pins {len(packages)} packages, more than the {READINESS_PACKAGES_MOST} that Founderizer "
+                         "reads")
+    words = [f"{len(packages)} package{'' if len(packages) == 1 else 's'}"]
+    for kind, ids in readiness_advisories(get, packages).items():
+        more = f" and {len(ids) - READINESS_IDS_SAID} more" if len(ids) > READINESS_IDS_SAID else ""
+        words.append(f"{len(ids)} {kind} advisor{'y' if len(ids) == 1 else 'ies'}"
+                     + (f" ({', '.join(ids[:READINESS_IDS_SAID])}{more})" if ids else ""))
+    return lock, f"{', '.join(words)}. {READINESS_NPM_CLAIM}"
+
+
 def readiness_hub_read(agent, repo, job, workflow=None, seen=None):
     """The read of `job` on `repo` that the hub makes now with a read token of the agent's own grant (ci_token: the
     door's route on a hub with a door). "repository record match" is the access read: GitHub's answer 200 for the
     repository, by its name, and never build health. "build/CI health" reads the row's own build workflow (`workflow`,
     readiness_build_workflow): the default branch's head now, then that workflow's newest run on the default branch of
     any status, which counts only when it is completed with the conclusion success at that head (a run of another
-    workflow, a run at an older commit, a running, queued, skipped or cancelled one is no read). Returns the read's
-    evidence in words, with the workflow's id, the run's id and the commit; ValueError with why it is no read. `seen`, a
-    dict, gets what the read saw, for readiness_target_observe, a failed read's too: "at" (the hub's clock before the
-    first call), "transport" (True when a call met no answer or a 5xx), "head" (branch, sha), "flow" (workflow, id),
-    "build" (the workflow's newest run on the branch; run None when GitHub answered 200 and listed none) and, for a read that counts, "target" ({"workflow",
-    "workflow_id", "sha", "run"}). Outside LOCK."""
+    workflow, a run at an older commit, a running, queued, skipped or cancelled one is no read). "vulnerabilities" reads
+    the npm packages that the lock file of the default branch's head pins now and GitHub's advisories of them, and no
+    more (readiness_npm_read). Returns the read's evidence in words, with the commit and, for a build, the workflow's id
+    and the run's id; ValueError with why it is no read. `seen`, a dict, gets what the read saw, for
+    readiness_target_observe, a failed read's too: "at" (the hub's clock before the first call), "transport" (True when
+    a call met no answer or a 5xx), "head" (branch, sha), "flow" (workflow, id), "build" (the workflow's newest run on
+    the branch; run None when GitHub answered 200 and listed none) and, for a read that counts, "target" ({"workflow",
+    "workflow_id", "sha", "run"}). Its "end" (a time.monotonic()), when the caller gives one, is the time at which the
+    read of "vulnerabilities" stops as no read. Outside LOCK."""
     seen = {} if seen is None else seen
     seen.update(at=readiness_clock(), transport=False)
+    end = seen.setdefault("end", time.monotonic() + READINESS_READ_SECONDS) if job == READINESS_VULN_JOB else None
 
-    def get(path):
-        status, body = readiness_github_get(token, path)
+    def answer(path):
+        status, body, link = readiness_github_get(token, path, READINESS_ANSWER_MOST, end)
         if status is None or status >= 500:
             seen["transport"] = True
-        elif status in READINESS_DENIED and "denied" not in seen:
+        elif status in READINESS_DENIED and "denied" not in seen and \
+                (job != READINESS_VULN_JOB or path == f"/repos/{name}"):
             # GitHub's definitive answer: the agent's grant reaches the repository (its first call) or the row's
-            # workflow (a later one) no longer. A limit (READINESS_RATE_LIMITED), a 5xx or no answer is none
+            # workflow (a later one) no longer. A limit (READINESS_RATE_LIMITED), a 5xx or no answer is none, and
+            # neither is an error of a file or of the public advisory list
             seen["denied"] = ("repository" if path == f"/repos/{name}" else "workflow", status)
-        return status, body
+        return status, body, link
+
+    def get(path):
+        status, body, _link = answer(path)
+        return status, (body if isinstance(body, dict) else None)
 
     try:
         token = ci_token(agent, repo)
@@ -1854,7 +2191,7 @@ def readiness_hub_read(agent, repo, job, workflow=None, seen=None):
         raise ValueError(f"GitHub answered for {repo} with another name")
     if job == READINESS_REPO_JOB:
         return f"hub read with {agent}'s grant: GitHub answered 200 for {repo}"
-    if not isinstance(workflow, str) or not workflow:
+    if job == READINESS_BUILD_JOB and (not isinstance(workflow, str) or not workflow):
         raise ValueError(f"name the build workflow of {repo} on the row (workflow:<file or id>): the newest run of "
                          "any workflow is no build")
     branch = info.get("default_branch")
@@ -1865,6 +2202,13 @@ def readiness_hub_read(agent, repo, job, workflow=None, seen=None):
     if status != 200 or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError(f"GitHub answered {status or 'nothing'} with no head commit to the read of {repo}'s {branch}")
     seen["head"] = (branch, sha)
+    if job == READINESS_VULN_JOB:
+        try:
+            lock, found = readiness_npm_read(answer, name, sha)
+        except ValueError as e:
+            raise ValueError(f"{repo} on {branch} at {sha}: {e}") from None
+        return (f"hub read with {agent}'s grant of the {READINESS_NPM_READ}: {lock} of {repo} on {branch} at {sha}: "
+                f"{found}")
     flow = urllib.parse.quote(workflow, safe="")
     status, info = get(f"/repos/{name}/actions/workflows/{flow}")
     wid = (info or {}).get("id")
@@ -1909,9 +2253,10 @@ def readiness_hub_read(agent, repo, job, workflow=None, seen=None):
 def readiness_record_read(agent, project, environment, job, t0=None):
     """The tool's action "record": the agent's own read of one row, made now by the hub (readiness_hub_read) and kept
     in readiness_agent_reads with the hub's clock and the read's evidence. Refused (ValueError, with why) when the
-    project has no record, the row is not there, the agent is not one of the project's agents or not the row's
-    responsible or backup agent, the job has no read that the hub makes (READINESS_HUB_READS), the row is not a full
-    pass, team.json gives the agent no read of the repositories that its access names, or the read fails. A refused or
+    project has no record, the row is not there, the agent is not the row's responsible or backup agent, or is none of
+    the project's agents and team.json does not give it the row's access (readiness_holds), the job has no read that
+    the hub makes (READINESS_HUB_READS), the row is not a full pass, team.json gives the agent no read of the
+    repositories that its access names, or the read fails. A refused or
     failed read writes no read and leaves an earlier read as it was; what GitHub answered to a build read, a failed
     one's too, is the hub's newest reading of the build target (readiness_target_observe), which can hold the earlier
     reads (readiness_target_problem). A build read keeps its target. A row whose scope maps several repositories
@@ -1923,9 +2268,14 @@ def readiness_record_read(agent, project, environment, job, t0=None):
     row = next((r for r in readiness_rows(project) if (r["environment"], r["job"]) == (environment, job)), None)
     if row is None:
         raise ValueError(f"{project} has no row for {job} in {environment}")
-    if agent not in readiness_team(meta.get("agents")):
-        raise ValueError(f"{agent} is not one of the agents of {project}")
     stored = readiness_stored_row(row)
+    if agent not in readiness_team(meta.get("agents")) and not (
+            agent in readiness_row_agents(stored) and
+            readiness_holds(agent, row.get("effective access", ""), job, project=project,
+                            environment=environment) is True):
+        # a lead's word on the row and team.json's grant together let an agent outside the project read; neither does
+        raise ValueError(f"{agent} is not one of the agents of {project}, and the row does not name it with an access "
+                         "that it holds")
     if agent not in readiness_row_agents(stored):
         raise ValueError(f"{agent} is neither the responsible nor the backup agent of this row")
     if job not in READINESS_HUB_READS:
@@ -1959,10 +2309,10 @@ def readiness_record_read(agent, project, environment, job, t0=None):
     if readiness_holds(agent, access, job, project=project, environment=environment) is not True:
         raise ValueError(f"the team record gives {agent} no read of {', '.join(repos)} that Founderizer can verify for "
                          f"{job}")
-    done, failed = [], []
+    done, failed, end = [], [], time.monotonic() + READINESS_READ_SECONDS
     since = readiness_denials(project)["seq"]       # a denial after it ends each pending read that it names
     for repo in repos:
-        seen, reading = {}, None
+        seen, reading = {"end": end}, None
         try:
             evidence = readiness_hub_read(agent, repo, job, workflows.get(repo), seen)
             # this repository's own time, when its read succeeded: a later repository's read never makes it younger
@@ -1971,7 +2321,7 @@ def readiness_record_read(agent, project, environment, job, t0=None):
         except ValueError as e:
             if len(repos) == 1:
                 raise
-            failed.append(f"{repo}: {e}")
+            failed.append(f"{repo}{readiness_not_checked(job)}: {e}")
         finally:
             if job == READINESS_BUILD_JOB and seen.get("head"):
                 with LOCK, transaction():       # what GitHub answered holds a moved target, a failed read's too
@@ -1991,11 +2341,14 @@ def readiness_record_read(agent, project, environment, job, t0=None):
                 readiness_row_repos(row, readiness_meta(project)) != (repos, None):
             # a remap of the row's scope during the read is a change of the row too: a read of A is no read of B
             raise ValueError("the row changed during the read: record it again")
+        if readiness_holds(agent, access, job, project=project, environment=environment) is not True:
+            raise ValueError(f"the team record took the access of {agent} away during the read")
         # GitHub's denial to another read of the agent's, while this one waited, ends what it names: an earlier
         # success is never written after a later denial (T-14394 finding 3)
         late = [d for d in done if readiness_denied_since(project, since, agent, d[0], job, d[3])]
         done = [d for d in done if d not in late]
-        failed += [f"{d[0]}: GitHub denied another read of yours of it while this one ran" for d in late]
+        failed += [f"{d[0]}{readiness_not_checked(job)}: GitHub denied another read of yours of it while this one ran"
+                   for d in late]
         for repo, evidence, at, target in done:
             readiness_read_put(project, environment, job, agent, at, t0 or now(), evidence, target, repo)
     if not done:
@@ -2046,7 +2399,7 @@ def t_readiness(agent, a):
         except ReadinessPartRead as e:
             raise ToolError(f"Only part of your read is recorded: {e}.\n" + readiness_words(project)) from None
         except ValueError as e:
-            raise ToolError(f"No read was recorded: {e}.") from None
+            raise ToolError(f"No read was recorded{readiness_not_checked(job)}: {e}.") from None
         return f"Your read is recorded: {readiness_stamp(readiness_clock())} {evidence}.\n" + readiness_words(project)
     if role_of(agent) not in ("manager", "lead"):
         raise ToolError("Only the manager and the leads keep readiness records.")
