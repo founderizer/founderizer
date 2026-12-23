@@ -4184,42 +4184,90 @@ def chat_seen_row(key, what, value):
 
 def chat_sent_what(cid, source):
     """The name of a chat session's mark (SEEN_KEY) for the newest message in C-<cid> that it sent for the owner's
-    message `source`, or was told of (chat_sent_before)."""
+    message `source`, or was told of (chat_sent_words)."""
     return f"{conversation_seen_what(cid)}:M-{source['event_id']}"
 
 
-def chat_sent_before(key, cid, source):
-    """The ids of the messages that went in C-<cid> for the owner's message `source` from an earlier session of this
-    chat, and that the session `key` was not told of. A chat whose turn ended between its send and its reply reads the
-    owner's message again in its next session (t_read_messages), which knows nothing of the send. The conversation's
-    own mark does not show this: a send for another message of the owner's moves it past them. One that failed or
-    expired reached nobody, so it is none of them."""
-    return [r["id"] for r in read_rows(
-        "SELECT m.id FROM conversation_messages m LEFT JOIN chat_out o ON o.id=m.outbound WHERE m.conversation=? AND "
-        "m.who='agent' AND m.owner_request=? AND m.id>? AND COALESCE(o.state,'') NOT IN ('failed','expired') "
-        "ORDER BY m.id", (cid, source["request_id"], conversation_mark(key, chat_sent_what(cid, source)) or 0))]
+def chat_sent_how(outbound):
+    """How a message of a conversation went, from its item `outbound` and each Send again of it (chat_out.again_of):
+    "sent" (gone, or on its way), "unknown" (the chat app did not confirm it), "part" (it failed after a part of it
+    went: chat_out.parts), or None when no part of it reached anybody."""
+    items = read_rows("WITH RECURSIVE sends(id) AS (SELECT ? UNION SELECT o.id FROM chat_out o JOIN sends s ON "
+                      "o.again_of=s.id) SELECT state, parts FROM chat_out WHERE id IN (SELECT id FROM sends)",
+                      (outbound,))
+    states = {r["state"] for r in items}
+    if not items or states - {"failed", "expired", "unknown"}:
+        return "sent"
+    return "unknown" if "unknown" in states else "part" if any(r["parts"] for r in items) else None
+
+
+def chat_sent_same(text, files):
+    """What two sends of a chat are compared by: the words as the agent gave them, whatever the spaces and line ends
+    between them, and the content of the files, so that a file that was sent up twice is the same one."""
+    held = {r["id"]: r["sha256"] for r in read_rows(
+        f"SELECT id, sha256 FROM attachments WHERE id IN ({','.join('?' * len(files))})", tuple(files))} if files else {}
+    return " ".join(unicodedata.normalize("NFC", text).split()), sorted(held.get(n) or f"A-{n}" for n in files)
+
+
+def chat_sent_before(cid, source):
+    """The messages that went in C-<cid> for the owner's message `source`, oldest first, from any session of this
+    chat: {id, how (chat_sent_how), same (chat_sent_same)}. A chat whose turn ended between its send and its reply
+    reads the owner's message again in its next session (t_read_messages), which knows nothing of the send, and an
+    answer can be lost inside one session. conversation_messages.text holds the agent's own words: the first line of
+    an AI assistant (conversation_line) is an item of its own, and guard refuses a text with a login whole. One that
+    reached nobody is none of them."""
+    rows = [(r, chat_sent_how(r["outbound"])) for r in read_rows(
+        "SELECT m.id, m.text, m.outbound, o.files FROM conversation_messages m LEFT JOIN chat_out o ON o.id=m.outbound "
+        "WHERE m.conversation=? AND m.who='agent' AND m.owner_request=? ORDER BY m.id", (cid, source["request_id"]))]
+    return [{"id": r["id"], "how": how, "same": chat_sent_same(r["text"], json.loads(r["files"] or "[]"))}
+            for r, how in rows if how]
+
+
+def chat_sent_again_words(conv, was, source):
+    """The refusal of a send whose words and files went already for the same message of the owner's, as `was` of
+    chat_sent_before: at each call, and with no order to call again. The chat's instructions let it say "sent" only
+    after "Sent as" (fleet.chat_send_words), so this says what to tell the owner. It gives no word of the person or of
+    the message, and begins as chat_unread_words does."""
+    cm = cm_ref(was["id"])
+    went, tell = {
+        "sent": (f"are already sent as {cm}", f"that it is sent, as {cm}"),
+        "unknown": (f"already went as {cm}, but the chat app did not confirm that all of it arrived",
+                    f"that it went as {cm} and that you cannot confirm that it arrived"),
+        "part": (f"already went as {cm}, but only in part: the rest failed",
+                 f"that only a part of it went, as {cm}")}[was["how"]]
+    return (f"[conversation C-{conv['id']}] Not sent again: for this message of the owner's (M-{source['event_id']}) the "
+            f"same words {went}. Do not send them again: each such call gets this answer. Tell the owner {tell}. If "
+            f"the owner wants it sent once more, they say so in a new message.")
 
 
 def chat_sent_words(sent, source):
-    """The hub's line on the messages of chat_sent_before: their numbers, and no word of the person or of them."""
-    one = len(sent) == 1
-    return (f"An earlier session of this chat already sent {', '.join(cm_ref(n) for n in sent)} there for this same "
-            f"message of the owner's (M-{source['event_id']}). If {'it says' if one else 'one of them says'} the same, "
-            f"do not send it again: tell the owner that it is sent. Only for another message that the owner asked for "
-            f"there, call message_contact again with a new request_id.")
+    """The hub's line on the messages `sent` of chat_sent_before, which went with other words or files than this call:
+    their numbers, and no word of the person or of them."""
+    def named(how):
+        return ", ".join(cm_ref(r["id"]) for r in sent if r["how"] == how)
+    went = [f"{named(how)} {words}" for how, words in (
+        ("sent", "went there already"),
+        ("unknown", "went there already, but the chat app did not confirm that all of it arrived"),
+        ("part", "went there only in part, because the rest failed: tell the owner that")) if named(how)]
+    return (f"For this same message of the owner's (M-{source['event_id']}), with other words or files than this call: "
+            f"{'; '.join(went)}. Only if this call is a further message that the owner asked for there, call "
+            f"message_contact again with a new request_id. If it is not, send nothing more: tell the owner what went, "
+            f"and what you cannot confirm.")
 
 
-def chat_unread_words(conv, person, unread, more):
+def chat_unread_words(conv, person, unread, more, line=""):
     """The refusal of a chat's send over messages that this chat has not read: how many and the time of the latest,
     with none of their words, names or files, since a person's words never reach the session that has the owner's. It
-    asks for no other text: the owner said what to send. It begins with the head of the conversation, by which a
-    removal finds it (removed_other_work_rows)."""
+    asks for no other text: the owner said what to send. With `line` (chat_sent_words) that line alone says when to
+    call again, because an order to send the same text would stand against it. It begins with the head of the
+    conversation, by which a removal finds it (removed_other_work_rows)."""
     n = len(unread) + more
     return (f"[conversation C-{conv['id']}] Not sent: {n} message{'s' if n > 1 else ''} of your conversation with "
             f"P-{person['id']} {'are' if n > 1 else 'is'} new to this chat, the latest of "
-            f"{conversation_time(unread[-1]['created'])}. This chat does not show what they say. The owner's "
-            f"instruction stands as given: to send it, call message_contact again with the same text and a new "
-            f"request_id. Do not change the text because of this notice.")
+            f"{conversation_time(unread[-1]['created'])}. This chat does not show what they say." +
+            (f"\n{line}" if line else
+             " The owner's instruction stands as given: to send it, call message_contact again with the same text and "
+             "a new request_id. Do not change the text because of this notice."))
 
 
 def t_message_contact(agent, a):
@@ -4242,8 +4290,9 @@ def t_message_contact(agent, a):
     read (owner_message, chat_send_check), and every check of the person, their conversation and the apps holds as in a
     task. Such a chat is told how many messages it has not read, and never what they say (chat_unread_words). One
     message of the owner's can ask for several sends, each with its own request_id, whose receipt binds that message,
-    the person, the text and the files. When an earlier session of the chat sent there for the same message, the send
-    is refused once with the numbers of those messages, also when nothing is unread (chat_sent_before)."""
+    the person, the text and the files. The hub compares each send with those that went there for the same message
+    (chat_sent_before): the same words and files are refused at each call, and other ones once in a session that did
+    not send or read of them, also when nothing is unread."""
     in_chat = chat_context(agent)
     if in_chat:
         chat_send_fields(a)
@@ -4395,18 +4444,24 @@ def t_message_contact(agent, a):
         own = bool(conv) and conversation_context(agent) and here["id"] == conv["id"]
         told = 0            # how many messages of other sessions a session whose Shell box is off is told of
         if conv and in_chat:
+            sent, same = chat_sent_before(conv["id"], source), chat_sent_same(text, ids)
+            again = [r for r in sent if r["same"] == same]
+            if again:           # it changes no mark, so it is not kept: the hub reads what went at each call
+                raise ToolError(chat_sent_again_words(conv, min(again, key=lambda r: (
+                    ("sent", "unknown", "part").index(r["how"]), -r["id"])), source))
             unread, more = conversation_since(conv["id"], conversation_mark(key, what),
                                               narrowed=person_scope(person["id"], agent) is not None)
-            sent = chat_sent_before(key, conv["id"], source)
+            told_of = conversation_mark(key, chat_sent_what(conv["id"], source)) or 0
+            sent = [r for r in sent if r["id"] > told_of]
             if unread or sent:
                 line = chat_sent_words(sent, source) if sent else ""
-                said = chat_unread_words(conv, person, unread, more) + (f"\n{line}" if line else "") if unread else \
+                said = chat_unread_words(conv, person, unread, more, line) if unread else \
                     f"[conversation C-{conv['id']}] Not sent: {line[0].lower()}{line[1:]}"
                 with transaction():
                     if unread:
                         chat_seen_row(key, what, unread[-1]["id"])      # what was counted, and nothing after it
                     if sent:
-                        chat_seen_row(key, chat_sent_what(conv["id"], source), sent[-1])
+                        chat_seen_row(key, chat_sent_what(conv["id"], source), sent[-1]["id"])
                     keep_refusal(command, said, now())
                 conversation_head(conv["id"])
                 raise ToolError(said)

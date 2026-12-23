@@ -3451,7 +3451,7 @@ class ChatSend(Base):
         self.assertRegex(text, r"^Sent as CM-[0-9]+ to ")
         return text
 
-    def refused(self, why, asked, *args, **more):
+    def refused_call(self, why, asked, *args, **more):
         """The call is refused with these words, and nothing was sent and no task made."""
         before = self.records()
         text, error = self.send(asked, *args, **more)
@@ -3779,71 +3779,206 @@ class ChatSend(Base):
         self.warned(asked, 1)
         self.sent(asked)
         first, self.credential = self.credential, self.new_chat()
-        self.warned(asked, 2)                                   # the new session read neither Pat's words nor the send
+        text = "And the seal list too."
+        self.warned(asked, 2, text=text)                        # the new session read neither Pat's words nor the send
         self.assertEqual([k for k in self.marks() if first[:32] in k], [])      # the ended session's mark is gone
-        self.sent(asked)
+        self.sent(asked, text=text)
 
     # ---- a chat that starts again between its send and its reply to the owner
-    def told_before(self, asked, first, *args, **more):
-        """The send is refused with the hub's line on what an earlier session sent (its answers `first`), which names
-        those messages and gives no word of the person or of a message."""
-        text = self.refused("earlier session of this chat already sent ", asked, *args, **more).lower()
-        line = text[text.index("an earlier session"):]
-        cms = [re.match(r"Sent as (CM-[0-9]+) to ", one).group(1).lower() for one in first]
-        self.assertIn(f"already sent {', '.join(cms)} there for this same message of the owner's "
-                      f"(m-{asked['event_id']}).", line)
-        self.assertIn("do not send it again: tell the owner that it is sent.", line)
-        self.assertNotIn("\n", line)
-        for word in ("walrus", "seal", "pat", "kim"):
-            self.assertNotIn(word, line)
+    FURTHER = "And the seal list too."
+
+    def restart(self):
+        """The chat's turn ended and a new session of it reads the owner's messages again."""
+        self.credential = self.new_chat()
+
+    def cm(self, answer):
+        return re.match(r"Sent as (CM-[0-9]+) to ", answer).group(1)
+
+    def refused(self, why, asked, *args, **more):
+        """refused_call, and what holds for each notice that has a line on a message that went: it tells the chat to
+        send no text again, and it gives no word of the person or of a message."""
+        text = self.refused_call(why, asked, *args, **more)
+        if re.search(r"\bCM-[0-9]+", text):
+            for order in ("same text", "to send it", "stands as given", "Do not change the text"):
+                self.assertNotIn(order, text)
+            if "call message_contact again" in text:
+                self.assertIn("Only if this call is a further message that the owner asked for there, call "
+                              "message_contact again with a new request_id. If it is not, send nothing more: ", text)
+            for word in ("walrus", "seal", "pat", "kim"):
+                self.assertNotIn(word, text.lower())
         return text
 
-    def test_a_chat_that_starts_again_is_told_what_it_sent_for_the_same_owner_message(self):
+    def same(self, asked, first, *args, how="is sent, as", times=3, **more):
+        """Each call with the words of the answer `first` is refused, however often the chat calls, with no order to
+        call again; it moves no mark and keeps no command."""
+        kept = "SELECT COUNT(*) AS n FROM tool_commands"
+        before = self.marks(), hub.q1(kept)["n"]
+        for _ in range(times):
+            text = self.refused("] Not sent again: for this message of the owner's "
+                                f"(M-{asked['event_id']}) the same words ", asked, *args, **more)
+            self.assertIn(self.cm(first), text)
+            self.assertIn(f"{how} {self.cm(first)}", text)
+            self.assertIn("Do not send them again", text)
+            self.assertIn("If the owner wants it sent once more, they say so in a new message.", text)
+            self.assertNotIn("call message_contact", text)
+        self.assertEqual((self.marks(), hub.q1(kept)["n"]), before)
+        return text
+
+    def other(self, asked, went, *args, **more):
+        """The send with other words is refused with the line on the messages `went`."""
+        more.setdefault("text", self.FURTHER)
+        text = self.refused("or this same message of the owner's (M-", asked, *args, **more)
+        self.assertIn(f"(M-{asked['event_id']}), with other words or files than this call: "
+                      f"{', '.join(self.cm(one) for one in went)} went there already", text)
+        return text
+
+    def ends(self, state, parts=0):
+        """The newest item to a person ends as the bridge reports it."""
+        item = hub.q1("SELECT MAX(id) AS id FROM chat_out WHERE kind='message'")["id"]
+        self.out()
+        code, data = self.bridge(f"/bridge/out/{item}", {"state": state, "parts": parts, "error": "refused",
+                                                         "platform_ids": [f"p{item}-{n}" for n in range(parts)]})
+        self.assertEqual(code, 200, data)
+        return item
+
+    def test_the_same_words_are_never_sent_twice_after_a_restart(self):
         asked = self.asks()
-        self.assertNotIn("earlier session", self.warned(asked, 1))
+        self.assertNotIn("CM-", self.warned(asked, 1))
         first = self.sent(asked)                                # and the turn ends before tell_owner
-        self.credential = self.new_chat()
+        self.restart()
         hub.CALL.credential = self.credential
         text, error = hub.call_tool("studio", "read_messages", {}, test_chat_apps.CHAT)
         self.assertFalse(error, text)
         self.assertIn(asked["request_id"], text)                # the owner's message comes again
+        self.same(asked, first, times=5)                        # also while messages are unread
         rid = str(uuid.uuid4())
-        text = self.told_before(asked, [first], request_id=rid)
-        self.assertIn("] not sent: 2 messages of your conversation with ", text)
-        self.assertEqual(self.told_before(asked, [first], request_id=rid), text)        # a repeat of the call too
-        second = self.sent(asked, text="And the seal list too.")        # another message of the same owner message
-        self.sent(asked, text="And the otter list.")            # and this session's own sends are no news to it
-        self.credential = self.new_chat()
-        third = hub.q1("SELECT MAX(id) AS n FROM conversation_messages WHERE who='agent'")["n"]
-        self.told_before(asked, [first, second, f"Sent as {hub.cm_ref(third)} to "])
+        self.assertEqual(self.same(asked, first, times=1, request_id=rid),
+                         self.same(asked, first, times=1, request_id=rid))
+        self.same(asked, first, text="  The walrus\nlist  is ready. ")          # the words, whatever the spaces
+        self.says(PAT, "One more thing")
+        self.same(asked, first)
+        self.restart()
+        self.same(asked, first)
+        again = self.asks("Tell Pat once more that the walrus list is ready.")  # a new message of the owner's
+        self.warned(again, 3)
+        self.assertNotEqual(self.sent(again), first)
 
-    def test_a_chat_that_starts_again_is_told_also_when_nothing_is_unread(self):
-        """Its send for another message of the owner's read the conversation first, and that notice, which is about
-        the other message, names no earlier send."""
+    def test_the_same_words_are_never_sent_twice_when_nothing_is_unread(self):
+        """The new session's send for another message of the owner's read the conversation first, and that notice, which
+        is about the other message, names no earlier send."""
         asked = self.asks("Tell Kim that the walrus list is ready.")
         first = self.sent(asked, "Kim")
-        self.credential = self.new_chat()
+        self.restart()
         other = self.asks("Tell Kim that the seal list is ready.")
-        self.assertNotIn("earlier session", self.warned(other, 1, "Kim"))
-        self.sent(other, "Kim", text="The seal list is ready.")
-        text = self.told_before(asked, [first], "Kim")
-        self.assertRegex(text, r"^\[conversation c-[0-9]+\] not sent: an earlier session ")
+        self.assertNotIn("CM-", self.warned(other, 1, "Kim", text=self.FURTHER))
+        self.sent(other, "Kim", text=self.FURTHER)
+        self.same(asked, first, "Kim")
+        text = self.other(asked, [first], "Kim", text="One more thing.")
+        self.assertRegex(text, r"^\[conversation C-[0-9]+\] Not sent: for this same message ")
         self.sent(asked, "Kim", text="One more thing.")         # refused once
+        self.same(asked, first, "Kim")
 
-    def test_a_send_that_failed_is_not_told_as_sent_to_the_next_session(self):
-        for state, told in (("failed", False), ("expired", False), ("unknown", True), ("read", True)):
-            with self.subTest(state=state):
+    def test_the_same_words_with_a_new_request_id_are_refused_in_the_same_session(self):
+        """An answer that was lost: a repeat with its own request_id gets its receipt, and a new one sends nothing."""
+        asked, rid = self.asks("Tell Kim that the walrus list is ready."), str(uuid.uuid4())
+        first = self.sent(asked, "Kim", request_id=rid)
+        self.same(asked, first, "Kim")
+        self.assertEqual(self.sent(asked, "Kim", request_id=rid), first)
+        self.warned(asked, 1)                                   # another person's conversation has its own
+        self.sent(asked)
+
+    def test_two_messages_of_one_owner_message_both_go(self):
+        asked = self.asks("Tell Kim that the walrus list is ready, and then the seal list.")
+        first = self.sent(asked, "Kim")
+        second = self.sent(asked, "Kim", text=self.FURTHER)     # in one session, at once
+        self.same(asked, first, "Kim")
+        self.same(asked, second, "Kim", text=self.FURTHER)
+        self.restart()                                          # and a restart between the second and a third
+        rid, third = str(uuid.uuid4()), "And the otter list."
+        text = self.other(asked, [first, second], "Kim", text=third, request_id=rid)
+        self.assertRegex(text, r"^\[conversation C-[0-9]+\] Not sent: 2 messages of your conversation with ")
+        self.assertEqual(self.other(asked, [first, second], "Kim", text=third, request_id=rid), text)   # a repeat too
+        last = self.sent(asked, "Kim", text=third)              # refused once
+        for one, words in ((first, "The walrus list is ready."), (second, self.FURTHER), (last, third)):
+            self.same(asked, one, "Kim", text=words)
+        self.assertEqual([i["text"] for i in self.out() if i["account"] == "discord-studio"][1:],
+                         ["The walrus list is ready.", self.FURTHER, third])
+
+    def test_a_send_that_failed_in_part_is_named_and_its_words_go_only_for_a_new_owner_message(self):
+        asked, long = self.asks("Tell Kim all of it."), "The walrus list is ready. " * 100
+        first = self.sent(asked, "Kim", text=long)
+        self.ends("failed", parts=1)
+        for _ in range(2):                                      # in its own session, and in the next one
+            text = self.same(asked, first, "Kim", text=long, how="only a part of it went, as")
+            self.assertIn("but only in part: the rest failed", text)
+            self.restart()
+        text = self.refused("went there only in part, because the rest failed: tell the owner that.", asked, "Kim",
+                            text=self.FURTHER)
+        self.assertIn(f": {self.cm(first)} went there only in part", text)
+        second = self.sent(asked, "Kim", text=self.FURTHER)
+        self.restart()                                          # each one with what became of it
+        text = self.refused("only in part", asked, "Kim", text="And the otter list.")
+        self.assertIn(f"{self.cm(second)} went there already; {self.cm(first)} went there only in part", text)
+        again = self.asks("Tell Kim all of it once more.")
+        self.sent(again, "Kim", text=long)
+
+    def test_a_send_that_reached_nobody_bars_nothing_and_one_in_doubt_does(self):
+        for state, parts, how in (("failed", 0, None), ("expired", None, None), ("unknown", 0, "unknown"),
+                                  ("unknown", 1, "unknown"), ("queued", None, "sent"), ("sending", None, "sent"),
+                                  ("read", 1, "sent")):
+            with self.subTest(state=state, parts=parts):
                 asked = self.asks("Tell Kim that the walrus list is ready.")
                 first = self.send(asked, "Kim")[0]
                 if first.startswith("["):                       # the rounds after the first: a new session
                     first = self.sent(asked, "Kim")
-                hub.q("UPDATE chat_out SET state=? WHERE id=(SELECT MAX(id) FROM chat_out WHERE kind='message')",
-                      (state,))
-                self.credential = self.new_chat()
-                if told:
-                    self.told_before(asked, [first], "Kim")
+                hub.q("UPDATE chat_out SET state=?, parts=? WHERE id=(SELECT MAX(id) FROM chat_out WHERE "
+                      "kind='message')", (state, parts))
+                if how is None:
+                    self.sent(asked, "Kim")                     # in the same session, and it reaches nobody either
+                    hub.q("UPDATE chat_out SET state=?, parts=? WHERE id=(SELECT MAX(id) FROM chat_out WHERE "
+                          "kind='message')", (state, parts))
+                    self.restart()
+                    self.assertNotIn("CM-", self.warned(asked, hub.q1(
+                        "SELECT COUNT(*) AS n FROM conversation_messages WHERE who='agent'")["n"], "Kim"))
+                    self.sent(asked, "Kim")
+                elif how == "unknown":
+                    text = self.same(asked, first, "Kim", how="it went as")
+                    self.assertIn("you cannot confirm that it arrived", text)
+                    self.restart()
+                    self.refused("went there already, but the chat app did not confirm that all of it arrived", asked,
+                                 "Kim", text=self.FURTHER)
                 else:
-                    self.assertNotIn("earlier session", self.refused("Not sent: ", asked, "Kim"))
+                    self.same(asked, first, "Kim")
+                self.restart()
+
+    def test_a_send_again_of_the_owner_decides_what_went(self):
+        """POST /ui/outbound/<id>/again makes a new item, and conversation_messages.outbound keeps the first one."""
+        def again(item):
+            code, data = self.request(f"/ui/outbound/{item}/again",
+                                      {"request_id": str(uuid.uuid4()), "db": "test-generation"})
+            self.assertEqual(code, 200, data)
+        asked = self.asks("Tell Kim that the walrus list is ready.")
+        first = self.sent(asked, "Kim")
+        again(self.ends("failed", parts=1))
+        self.same(asked, first, "Kim")                          # on its way whole
+        again(self.ends("failed"))
+        self.ends("failed")
+        self.same(asked, first, "Kim", how="only a part of it went, as")        # the part of the first try stays
+        other = self.asks("Tell Kim that the seal list is ready.")
+        second = self.sent(other, "Kim", text=self.FURTHER)
+        again(self.ends("failed"))
+        self.same(other, second, "Kim", text=self.FURTHER)      # nothing went at first, and all of it now
+
+    def test_the_files_are_a_part_of_what_is_compared(self):
+        if hub.shell_off("studio"):
+            return                                              # its chat may send none
+        here = self.normal_task()[1]
+        plan, copy = (self.upload(here, "Plan.pdf", test_chat_apps.PDF_FILE) for _ in range(2))
+        asked = self.asks("Send Kim the plan.")
+        first = self.sent(asked, "Kim", files=[f"A-{plan}"])
+        self.same(asked, first, "Kim", files=[f"A-{plan}"])
+        self.same(asked, first, "Kim", files=[f"A-{copy}"])     # the same file, sent up again
+        self.sent(asked, "Kim")                                 # the words with no file are another message
 
     def test_a_chat_reads_no_mark_of_a_task_and_leaves_none_to_it(self):
         tid, here = self.normal_task()
@@ -3879,7 +4014,7 @@ class ChatSend(Base):
         hub.q("DELETE FROM person_scopes")
         self.sent(asked, text="A second line.")
         self.credential = self.new_chat()
-        self.warned(asked, 3)                                   # Pat's first words, before the list, and two sends
+        self.warned(asked, 3, text="A third line.")             # Pat's first words, before the list, and two sends
 
     # ---- the words of a person start nothing
     def test_a_persons_message_cannot_be_named_as_the_owners(self):
