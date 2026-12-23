@@ -15,9 +15,10 @@ gives.
     commit:<owner/repo> a commit that the door makes on a repository the access file gives the agent
     deploy:<owner/repo> that repository's documented deploy
     gitops:<owner/repo> the GitOps repository: a read at HEAD through a filter, a listing and a search of what that
-                        read gives, commits of the listed forms, a sync, a cordon and an uncordon of a node, and a
-                        restart of a deployment of the namespace monitoring, each through its own fixed workflow of
-                        the repository; for one repository only, workflow files on a new branch of the door, with a
+                        read gives, commits of the listed forms, a sync, a cordon and an uncordon of a node, a
+                        restart of a deployment of the namespace monitoring, and the form of each Application's
+                        source with its fix and its apply (decide_sources), each run through its own fixed
+                        workflow of the repository; for one repository only, workflow files on a new branch of the door, with a
                         pull request that a person merges
     door:self           the door's own server: fixed reads that the door runs as its own user (DOOR_SELF_READS)
 
@@ -2368,7 +2369,16 @@ def quantity(text):
 # ---------------------------------------------------------------- the GitOps repository
 
 def gitops_path_refused(path, access):
-    if re.search(r"(^|/)Secrets/", path) or path.startswith("_config/") or "/_config/" in path:
+    if path.startswith("_config/") or "/_config/" in path:
+        return f"{path} is a secret path of the GitOps repository"
+    return source_path_refused(path, access)
+
+
+def source_path_refused(path, access):
+    """Why a read of the sources gives no name of this path, and a fix of one writes no such file, or None:
+    gitops_path_refused without its rule on _config, where a repository can keep its Applications. Such a read gives
+    the form of a source alone (door_render.source_report), and the box, not the agent, writes the fix."""
+    if re.search(r"(^|/)Secrets/", path):
         return f"{path} is a secret path of the GitOps repository"
     if any(glob_match(path, p) for p in (access.get("exposure") or [])):
         return f"{path} is in the exposure register"
@@ -2401,7 +2411,8 @@ def read_text(path, data):
 # What each form of the GitOps repository takes: the answer to any other word, help too
 GITOPS_FORMS = ('the GitOps repository takes read <path>, list [<folder>], find "<words>" [<folder>] (words of more '
                 'than one part in quotes), push and rollback with a commit as content, sync <app> [prune], '
-                'cordon <node> and uncordon <node>, and restart <deployment> of the namespace monitoring; and in '
+                'cordon <node> and uncordon <node>, restart <deployment> of the namespace monitoring, and '
+                'sources, sources fix <app>... and sources apply <app>; and in '
                 'one repository only, workflow-pr with whole workflow files as content, for a pull request from a '
                 'new branch of the door')
 # What list and find of the GitOps repository take (the owner's yes of 25 November 2026: a search over the files that
@@ -2473,8 +2484,30 @@ RESTART_INPUT = "deployment"            # its one input
 DEPLOYMENT_NAME = NODE_NAME             # a DNS-1123 label, as a node's name
 RESTART_FORM = (f"restart takes one argument, the name of a deployment of the namespace {RESTART_NAMESPACE}: "
                 "lower-case letters, digits and -, at most 63, with a letter or a digit at each end")
+# ---------------------------------------------------------------- the type of an Application's source
+#
+# 22 December 2026, for the owner's key records: one passes only where every source of every Application names its type
+# (door_render.plain_files), because Argo CD can give a source with a path alone to a plugin, which gets the whole
+# repository. That rule stays. An agent that holds the GitOps target gets there with three calls and no text of its own:
+#   sources             the form of each source at HEAD, the rule that it breaks, and each file that stops a key record
+#                       in another way. No value of an option, no address and no line of a file.
+#   sources fix <app>   the render box writes the one field that names the type Argo CD chooses for that folder today,
+#                       and the door commits it. The box refuses a source where that is not certain, and the door reads
+#                       the bytes again itself: all lines of HEAD in their order, and beside them only SOURCE_ADDED.
+#   sources apply <app> git is not the cluster: an Application is applied by its own people. One fixed workflow file of
+#                       the repository, which a person commits, brings that one field to the live Application. It asks
+#                       the cluster which tool it uses for the source, and refuses a plugin, and a field that differs
+#                       from the live one in anything else.
+# From the fix until its apply has passed, no key record passes in that repository (sources_due of door.py): the
+# cluster can still render the folder in the old way.
+SOURCE_WORKFLOW = "door-apply-source.yml"
+SOURCE_INPUT = "application"            # its one input
+SOURCES_MOST = 40                       # Applications of one fix
+SOURCES_FORM = (f"sources takes nothing, for a read; fix and 1 to {SOURCES_MOST} names of Applications, each once; or "
+                "apply and one name. It takes no content")
+SOURCE_ADDED = re.compile(r" *(?:directory:|include: '\*'|helm:|releaseName: '[a-z0-9][a-z0-9.-]{0,52}')")
 # the fixed workflow file of each call that dispatches one: what a github target never runs as its own workflow
-FIXED_WORKFLOWS = dict(NODE_WORKFLOWS, restart=RESTART_WORKFLOW)
+FIXED_WORKFLOWS = dict(NODE_WORKFLOWS, restart=RESTART_WORKFLOW, sources=SOURCE_WORKFLOW)
 
 
 def gitattributes_refused(files):
@@ -2894,7 +2927,7 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
     [<folder>] in their text; commit an image tag or digest, a replica count or a restart annotation as rule calls;
     rollback to the last good digest after a schema check; sync through the listed caller workflow; cordon or
     uncordon <node> through its own file of NODE_WORKFLOWS; restart <deployment> of the namespace monitoring through
-    RESTART_WORKFLOW. Other manifests are the agent's own call."""
+    RESTART_WORKFLOW; sources, its fix and its apply (decide_sources). Other manifests are the agent's own call."""
     entry = repo_entry(me, repo, ("gitops",))
     if entry is None:
         return refused(f"the door gives this agent nothing on {repo}", route="holder")
@@ -2963,6 +2996,8 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
                                f"{RESTART_WORKFLOW}", target=target, window="deploy",
                         plan={"repo": repo, "workflow": RESTART_WORKFLOW, "inputs": {RESTART_INPUT: args[0]},
                               "wait": True})
+    if op == "sources":
+        return decide_sources(access, entry, repo, target, args, content, lookups)
     if op not in ("push", "rollback"):
         return refused(GITOPS_FORMS, target=target)
     files, message = commit_files(content)
@@ -3015,9 +3050,118 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
         why = (paths_clash(d.plan["files"]) or head_refused(d.plan["files"], lookups) or
                gitattributes_refused(d.plan["files"])) \
             if d.kind != "refused" and isinstance(d.plan, dict) and d.plan.get("files") else None
+        due = sources_due(lookups) if d.kind == "refused" and "an external-secrets kind" in d.why else []
+        if due and (lookups.get("store_keys") or (lambda: []))():
+            d.why += (f". The owner's key records of {repo} wait until sources apply has passed for "
+                      f"{', '.join(due[:10])}")
         return refused(why, target=target) if why else d
     except (KeyError, TypeError, AttributeError, ValueError, RecursionError):
         return refused("the door could not read the render of this commit", target=target, route="again")
+
+
+def sources_due(lookups):
+    "The Applications whose source a fix typed in git, and that no apply has brought to the cluster since."
+    return sorted((lookups.get("sources_due") or (lambda: []))())
+
+
+def only_typed(old, new):
+    "True when new is old with each of its lines in order, and beside them only lines that name a source's type."
+    rows, n = old.split("\n"), 0
+    for row in new.split("\n"):
+        if n < len(rows) and row == rows[n]:
+            n += 1
+        elif not SOURCE_ADDED.fullmatch(row):
+            return False
+    return n == len(rows)
+
+
+def decide_sources(access, entry, repo, target, args, content, lookups):
+    """The three calls on the sources of the Applications (above SOURCE_WORKFLOW): the read, the fix, a commit that
+    the render box writes and the door checks as any commit, and the apply, one run of the fixed workflow."""
+    names = args[1:]
+    if content is not None or args and (args[0] not in ("fix", "apply") or len(set(names)) != len(names) or
+                                        not 1 <= len(names) <= (SOURCES_MOST if args[0] == "fix" else 1) or
+                                        not all(APP_NAME.fullmatch(name) for name in names)):
+        return refused(SOURCES_FORM, target=target)
+    if args[:1] == ["apply"]:
+        return Decision("own", f"an apply of the source's type of the Application {names[0]} through {SOURCE_WORKFLOW}",
+                        target=target, window="deploy",
+                        plan={"repo": repo, "workflow": SOURCE_WORKFLOW, "inputs": {SOURCE_INPUT: names[0]},
+                              "wait": True, "source": names[0]})
+    if not lookups.get("sources") or not lookups.get("render"):
+        return refused("the door has no render box here, so it reads no source of an Application", target=target,
+                       route="again")
+    report = lookups["sources"](names)
+    if not isinstance(report, dict) or not report.get("ok"):
+        why = (report.get("why") or report.get("skip")) if isinstance(report, dict) else "the box gave no report"
+        return refused(f"the door could not read the sources of the Applications: {why}", target=target, route="again")
+    try:
+        if not args:
+            said = {key: report[key] for key in ("applications", "stops", "stops_left", "any_file_rule")}
+            said["wait_for_apply"] = sources_due(lookups)
+            return Decision("read", "a read of the form of each Application's source at HEAD", target=target,
+                            write=False, plan={"repo": repo, "text": json.dumps(said, indent=1)})
+        return sources_fix(access, entry, repo, target, names, report, lookups)
+    except (KeyError, TypeError, AttributeError, ValueError, RecursionError):
+        return refused("the door could not read the sources of the Applications", target=target, route="again")
+
+
+def sources_fix(access, entry, repo, target, names, report, lookups):
+    """The decision on a commit that names the type of these Applications' sources: all of them, or none. The files
+    come from the box (report.fixed), and the door trusts none of them: it reads each at HEAD itself, and the commit
+    passes the rules of every GitOps commit but the ones on _config and on a changed source."""
+    not_done = [f"{name}: no file of the repository holds an Application of this name that the door reads"
+                for name in report["missing"]] + [f"{one['name']}: {one['rule']}" for one in report["unfixed"]]
+    if not_done:
+        return refused("the door names no type of these sources, so it commits nothing: " + "; ".join(not_done),
+                       target=target)
+    files = [(path, base64.b64decode(data), "100644") for path, data in sorted(report["fixed"].items())]
+    if not files:
+        return refused("the fix changes no file", target=target)
+    for path, data, _mode in files:
+        shut = source_path_refused(path, access)
+        if shut:
+            return refused("a file of these Applications is in a place that the door gives no agent, so it does not "
+                           "write it", target=target)
+        if never_path(path) or path.casefold() == DOOR_DECLARATION or not path.lower().endswith((".yaml", ".yml")):
+            return refused(f"{path} is under the commit rules", target=target)
+        old = lookups["base_file"](path)
+        if old is None or not only_typed(old.decode("utf-8"), data.decode("utf-8")):
+            return refused(f"the fix of {path} changes more than the type of a source", target=target)
+    why = paths_clash(files) or head_refused(files, lookups) or tag_text_refusal(files)
+    if why:
+        return refused(why, target=target)
+    plan = {"repo": repo, "files": files, "branch": entry.get("branch"), "checks": True, "sources": list(names),
+            "message": f"Name the type of the Argo CD source of {', '.join(names)}"}
+    set_parent(plan, lookups)
+    if plan.get("parent") != report.get("head"):
+        return refused("the branch moved while the door read it", target=target, route="again")
+    render = lookups["render"](files)
+    if not isinstance(render, dict) or not render.get("ok"):
+        return refused("the door could not render this commit: " +
+                       str((render.get("why") or render.get("skip")) if isinstance(render, dict) else "no report"),
+                       target=target, route="again")
+    why = tag_scan_refusal(render) or declared_refusal(render, files)
+    if why:
+        return refused(why, target=target)
+    for uid, unit in sorted(render["units"].items()):
+        # a unit that the box cannot read at HEAD either is no news, but where it holds a file of the commit nobody
+        # sees what it makes of the file
+        if unit.get("broke") or unit.get("changed") or not unit.get("ok") and \
+                any(uid in (render["files"][path].get("units") or []) for path, _data, _mode in files):
+            return refused(f"{unit_name(unit)} renders in another way after the fix, or the door cannot read that it "
+                           f"does not", target=target)
+    d = Decision("own", f"the type of the source of {', '.join(names)} in git, which changes nothing that a cluster "
+                        f"without a plugin applies; sources apply <app> then brings it to the cluster",
+                 target=target, window="deploy", plan=plan)
+    d = with_generated(with_owner(d, render, files, plan, target), render, lookups, files, plan, target)
+    why = (paths_clash(d.plan["files"]) or head_refused(d.plan["files"], lookups) or
+           gitattributes_refused(d.plan["files"])) if d.kind != "refused" else None
+    if why:
+        return refused(why, target=target)
+    if d.kind != "refused":     # the agent sent no bytes, so the call hash covers each byte that the door commits
+        d.hash_content = b"".join(path.encode() + b"\0" + (data or b"") + b"\0" for path, data, _mode in d.plan["files"])
+    return d
 
 
 # ---------------------------------------------------------------- the files that a repository generates (X3)
@@ -4532,7 +4676,9 @@ def store_key_records(lookups, target):
 
     def records():
         if not once:
-            found = (lookups.get("store_keys") or (lambda: []))()
+            # a source that a fix typed in git and no apply brought to the cluster: the cluster can still give the
+            # folder to a plugin (SOURCE_WORKFLOW)
+            found = [] if sources_due(lookups) else (lookups.get("store_keys") or (lambda: []))()
             repo = target.partition(":")[2]
             once.append([r for r in found if isinstance(r, dict) and r.get("repo") == repo]
                         if isinstance(found, list) else [])

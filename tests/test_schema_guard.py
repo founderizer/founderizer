@@ -43,6 +43,7 @@ from unittest.mock import patch
 import fleet
 import hub
 import lifecycle
+import query_plans
 import releases
 from test_ui_api import parent_pipe
 from leftovers import ROOT
@@ -314,6 +315,48 @@ class StartingHub(unittest.TestCase):
         health = get(base + "/ui/health?db=a-fleet")[1]
         self.assertEqual(health["hub"]["schema"], [])
         self.assertEqual([w for w in health["warnings"] if w["kind"] == "schema"], [])
+
+    def made_reads(self, path, *repos):
+        """What door_made says of each of `repos` on the records at `path`, and the plan of the statement that it ran
+        itself, with its own values: a copy of its words here could drift from them."""
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        kept = query_plans.Kept(db)
+        with patch.object(hub, "DB", kept):
+            says = [hub.door_made(repo) for repo in repos]
+        self.assertEqual(len(kept.ran), len(repos))
+        return says, [query_plans.plan_lines(db, sql, args) for sql, args in kept.ran]
+
+    def test_a_start_gives_older_records_the_index_of_the_repositories_that_the_door_made(self):
+        """DR-1 of the review of 22 December 2026: door_made read the door's whole record, 603,000 lines on the first
+        fleet, once for each repository of a capacity read and with LOCK held. The records here have the column `made`
+        and 300,000 lines, and no index: the hub's own start makes it, and door_made's own statement searches it."""
+        path = fleet_database(self.root / "older.db")
+        db = sqlite3.connect(path)
+        for column in ("made", "call", "task"):             # as an earlier release's migrate() added them
+            db.execute(f"ALTER TABLE door_record ADD COLUMN {column} TEXT")
+        db.execute("WITH RECURSIVE line(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM line WHERE n<300000) "
+                   "INSERT INTO door_record(n,ts,caller,target,action,kind,outcome) "
+                   "SELECT n, n, 'worker', 'vps', 'run', 'read', 'done' FROM line")
+        db.executemany("INSERT INTO door_record(n,ts,caller,action,kind,outcome,made) VALUES(?,?,'worker','create',"
+                       "'write',?,?)", [(300001, 300001, "done", "Acme/NewApp"), (300002, 300002, "failed", "acme/no")])
+        db.commit()
+        db.close()
+        repos = ("acme/newapp", "acme/no", "acme/other")
+        says, plans = self.made_reads(path, *repos)
+        self.assertEqual((says, plans), ([True, False, False], [["SCAN door_record"]] * 3))     # the fault
+        _, base = self.start(path)
+        self.assertEqual(get(base + "/ui/health?db=a-fleet")[1]["hub"]["schema"], [])           # no step refused
+        says, plans = self.made_reads(path, *repos)
+        self.assertEqual(says, [True, False, False])
+        self.assertEqual(plans, [["SEARCH door_record USING INDEX door_record_made (<expr>=?)"]] * 3)
+
+    def test_a_start_on_new_records_makes_that_index_too(self):
+        path = self.root / "new.db"
+        self.start(path)
+        self.assertEqual(self.made_reads(path, "acme/newapp"),
+                         ([False], [["SEARCH door_record USING INDEX door_record_made (<expr>=?)"]]))
 
 
 # ---------------------------------------------------------------- the whole update run

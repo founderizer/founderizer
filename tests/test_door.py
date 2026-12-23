@@ -142,7 +142,7 @@ def load_tests(loader, _tests, _pattern):
                                                     SecretReferences, SecretReferencePath, StoreFacts, StoreKeyPass,
                                                     StoreKeyRendered, StoreKeyRecords, RepoReach, LongLines,
                                                     ErrorLines, YamlTags, RenderBoxUnit, RenderBoxLive, FolderWrites,
-                                                    GitHubTree, WorkflowForm, WorkflowFormRun)
+                                                    GitHubTree, WorkflowForm, WorkflowFormRun, Sources)
                               for name in cls.__dict__ if name.startswith("test_"))
 
 
@@ -15700,3 +15700,434 @@ class WorkflowFormRun(DoorCase):
                 if not ok:
                     self.assertEqual(self.writes(), [])
                     self.assertEqual(self.made, [])
+
+
+def block_yaml(text):
+    """One document of plain block-style YAML as the box's parser reads it, or None: a stand-in for helm on a machine
+    that has none. It reads maps, lists, plain and quoted words, and {} and []; any other form is None, as a template
+    is for the real one."""
+    lines = [(len(x) - len(x.lstrip(" ")), x.strip()) for x in text.split("\n")
+             if x.strip() and not x.lstrip().startswith("#")]
+
+    def scalar(s):
+        words = {"true": True, "false": False, "null": None, "{}": {}, "[]": []}
+        if s in words:
+            return words[s]
+        if s[0] == "'" and s[-1] == "'" and len(s) > 1:
+            return s[1:-1].replace("''", "'")
+        if s[0] == '"':
+            return json.loads(s)
+        if s[0] in "{}[]&*!|>%@`'#":
+            raise ValueError(s)
+        return int(s) if s.isdigit() else s
+
+    def node(n, indent):
+        if lines[n][1].startswith("- "):
+            out = []
+            while n < len(lines) and lines[n][0] == indent and lines[n][1].startswith("- "):
+                rest = lines[n][1][1:]
+                inner = indent + 1 + len(rest) - len(rest.lstrip())
+                rest = rest.strip()
+                if rest.startswith("- ") or re.match(r"[\w./-]+:(?: |$)", rest):
+                    lines[n] = (inner, rest)
+                    value, n = node(n, inner)
+                else:
+                    value, n = scalar(rest), n + 1
+                out.append(value)
+            return out, n
+        out = {}
+        while n < len(lines) and lines[n][0] == indent and not lines[n][1].startswith("- "):
+            m = re.fullmatch(r"([\w./-]+):(?: +(.*))?", lines[n][1])
+            if not m or m.group(1) in out:
+                raise ValueError(lines[n][1])
+            n += 1
+            if m.group(2):
+                out[m.group(1)] = scalar(m.group(2))
+            elif n < len(lines) and (lines[n][0] > indent or lines[n][0] == indent and lines[n][1].startswith("- ")):
+                out[m.group(1)], n = node(n, lines[n][0])
+            else:
+                out[m.group(1)] = None
+        return out, n
+    try:
+        value, end = node(0, lines[0][0])
+    except (ValueError, IndexError):
+        return None
+    return value if end == len(lines) and isinstance(value, dict) else None
+
+
+def argo_app(name, source, kind="Application", more=""):
+    "The file of one Application, whose source is these lines (each at the indent of a field of spec)."
+    return (f"# {name}, by hand\napiVersion: argoproj.io/v1alpha1\nkind: {kind}\nmetadata:\n  name: {name}\n"
+            f"  namespace: argocd\nspec:\n  project: default\n{source}  destination:\n    namespace: core\n{more}")
+
+
+HERE_URL = "ssh://git@github.com/one-org/cluster.git"
+SITE = f"  source:\n    repoURL: {HERE_URL}\n    targetRevision: master\n    path: apps/site\n"
+SITE_PATH, OPERATOR_PATH = "_config/live/site.yaml", "_config/live/operator.yaml"
+JOBS_PATH, PAIR_PATH, FLAT_PATH = "_config/live/jobs.yaml", "_config/live/pair.yaml", "_config/live/flat.yaml"
+JOBS = f"""apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: jobs
+  namespace: argocd
+spec:
+  generators:
+    - list:
+        elements:
+          - env: dev
+  template:
+    metadata:
+      name: 'jobs-{{{{env}}}}'
+    spec:
+      project: default
+      source:
+        repoURL: {HERE_URL}
+        targetRevision: HEAD
+        path: apps/jobs
+      destination:
+        namespace: jobs
+"""
+PLAIN_MAP = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: one\ndata:\n  mode: plain\n"
+# A cluster repository as it is before the fix: five Applications whose source names no type in a form that Argo CD
+# keeps, one with a type, and one with a chart's inline values
+UNTYPED = {
+    SITE_PATH: argo_app("site", SITE),
+    OPERATOR_PATH: argo_app("operator", SITE.replace("apps/site", "charts/operator")),
+    JOBS_PATH: JOBS,
+    PAIR_PATH: argo_app("pair", f"  sources:\n    - path: apps/left\n      repoURL: {HERE_URL}\n"
+                                f"    - repoURL: {HERE_URL}\n      path: apps/right\n      targetRevision: master\n"),
+    FLAT_PATH: argo_app("flat", SITE.replace("apps/site", "apps/flat") + "    directory:\n      recurse: false\n"),
+    "_config/live/core.yaml": argo_app("core", SITE.replace("apps/site", "apps/core/app") +
+                                       "    directory:\n      recurse: true\n"),
+    "_config/live/web.yaml": argo_app("web", SITE.replace("apps/site", "charts/web") +
+                                      "    helm:\n      values: 'password: inline-word'\n"),
+    "charts/operator/Chart.yaml": "apiVersion: v2\nname: operator\nversion: 0.1.0\n",
+    "charts/web/Chart.yaml": "apiVersion: v2\nname: web\nversion: 0.1.0\n",
+    "apps/site/map.yaml": PLAIN_MAP, "apps/jobs/map.yaml": PLAIN_MAP, "apps/left/map.yaml": PLAIN_MAP,
+    "apps/right/map.yaml": PLAIN_MAP, "apps/flat/map.yaml": PLAIN_MAP, "apps/core/app/map.yaml": PLAIN_MAP,
+}
+UNTYPED_NAMES = ("site", "operator", "jobs", "pair", "flat")
+TYPE_LINES = "directory:\n{0}  include: '*'\n"
+
+
+class Sources(DoorCase):
+    """sources, sources fix <app>... and sources apply <app> of a GitOps target (22 December 2026): the way for the
+    owner's key records into a repository whose Applications name a path alone, with the rule of plain_files as it is.
+    No helm: block_yaml is the box's parser here, a shell line that writes the release's name is its helm, and a
+    program that fails is its kustomize."""
+    API = "https://api.github.com/repos/one-org/cluster"
+    DISPATCH = f"{API}/actions/workflows/door-apply-source.yml/dispatches"
+
+    def setUp(self):
+        super().setUp()
+        github_stubs(self)
+        self.tree, self.links, self.plans = {}, {}, []
+        for thing, name, value in (
+                (door_render, "parse", lambda runner, texts: [block_yaml(text) for text in texts]),
+                (door_render, "yaml_tags", lambda runner, tree, paths: {
+                    p: {"tags": []} for p in paths if p.lower().endswith(door_render.YAML_NAMES)}),
+                (door, "store_keys", lambda access, agent, repo: [dict(KEY_RECORD)]),
+                (door, "RUN_POLL", 0)):
+            patcher = patch.object(thing, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.door.raw = lambda method, url, headers, limit, timeout=120: (200, tarball(self.tree, self.links))
+        # helm template <release> ...: a chart whose one object has the name of its release, so a new name shows
+        chart = "printf 'apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: %s\\n' \"$2\""
+        self.tools = {"helm": ["/bin/sh", "-c", chart, "helm"], "kustomize": ["/bin/false"]}
+        self.box_asked = []
+
+        def box(header, blobs):
+            self.box_asked.append(header)
+            out = io.BytesIO()
+            door_render.serve(io.BytesIO(json.dumps(header).encode() + b"\n" + b"".join(blobs)), out, self.tools,
+                              check=False)
+            return json.loads(out.getvalue())
+        self.door.box = box
+
+        def commit(hub, plan):          # the commit is made: it is the tree at the head from now on
+            self.plans.append(plan)
+            self.head(dict(self.tree, **{path: data.decode() for path, data, _mode in plan["files"]}))
+            hub.commit_sha, hub.commit_branch = "c2", "master"
+            return "committed c2"
+        patcher = patch.object(door.GitHub, "commit", commit)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.head(UNTYPED)
+
+    def head(self, tree):
+        self.tree = dict(tree)
+        for path, text in tree.items():
+            data = text if isinstance(text, bytes) else text.encode()
+            self.answers[("GET", f"{self.API}/contents/{path}?ref=master")] = (
+                200, {"encoding": "base64", "content": base64.b64encode(data).decode()})
+
+    def sources(self, *args, content=None):
+        return self.call(ONE, GITOPS, "sources", *args, content=content)
+
+    def read(self):
+        got = self.sources()
+        self.assertEqual((got["ok"], got["kind"]), (True, "read"), got)
+        return json.loads(got["out"]), got["out"]
+
+    def key(self):
+        return self.call(ONE, GITOPS, "push", content=change((KEY_YAML_PATH, KEY_YAML)))
+
+    def test_the_read_names_each_source_and_its_rule_and_no_value_and_no_address(self):
+        """No agent holds a read of _config, and one that did would see a chart's inline values. The bugs: a value, an
+        address or a line of a file in the answer, an Application that is missing in it, and a rule that is named for
+        a source that has its type, or not named for one that has none."""
+        said, text = self.read()
+        by_name = {one["name"]: one for one in said["applications"]}
+        self.assertEqual(sorted(by_name), sorted(UNTYPED_NAMES + ("core", "web")))
+        for name, one in by_name.items():
+            self.assertEqual([view.get("rule") for view in one["sources"]],
+                             [door_render.NO_TYPE if name in UNTYPED_NAMES else None] * (2 if name == "pair" else 1))
+        self.assertEqual(by_name["site"], {"file": SITE_PATH, "kind": "Application", "name": "site", "sources": [
+            {"repository": "this", "revision": "this", "path": "apps/site", "rule": door_render.NO_TYPE}]})
+        self.assertEqual(by_name["core"]["sources"][0]["directory"], {"recurse": True})
+        self.assertEqual(by_name["web"]["sources"][0]["helm"], ["values"])
+        self.assertEqual(by_name["jobs"]["kind"], "ApplicationSet")
+        self.assertEqual((said["stops"], said["any_file_rule"], said["wait_for_apply"]), ([], None, []))
+        for word in ("inline-word", "github.com", "ssh:", "by hand", "namespace: core"):
+            self.assertNotIn(word, text)
+        self.assertEqual(self.plans, [])
+
+    def test_the_read_names_each_other_file_that_stops_a_key_record_with_its_size_and_no_word_of_it(self):
+        """One YAML or JSON file that the box cannot read, or that is over its limit, stops every key record, and until
+        now nothing said which one. A file in a place that the door gives no agent is counted with no name."""
+        big = "# " + "x" * door_render.READ_MAX + "\nkind: ConfigMap\n"
+        self.head(dict(UNTYPED, **{
+            "notes/big.yaml": big, "notes/raw.yaml": b"kind: \xff\xfe\n",
+            "charts/web/templates/any.yaml": "kind: {{ .Values.secret-word }}\n",
+            "apps/legacy/raw.yaml": b"kind: \xff\xfe\n", "apps/core/Secrets/raw.json": b"\xff",
+            "_config/live/broken.yaml": "kind: Application\napiVersion: argoproj.io/v1alpha1\nspec: {{ x }}\n"}))
+        said, text = self.read()
+        stops = {one["path"]: one for one in said["stops"]}
+        self.assertEqual(set(stops), {"notes/big.yaml", "notes/raw.yaml", "charts/web/templates/any.yaml",
+                                      "_config/live/broken.yaml", None})
+        self.assertEqual(stops["notes/big.yaml"]["size"], len(big))
+        self.assertIn("1024 KiB", stops["notes/big.yaml"]["rule"])
+        self.assertIn("UTF-8", stops["notes/raw.yaml"]["rule"])
+        self.assertIn("can make an ExternalSecret", stops["charts/web/templates/any.yaml"]["rule"])
+        self.assertEqual(stops["_config/live/broken.yaml"]["rule"], door_render.UNREAD)
+        self.assertEqual(len([one for one in said["stops"] if one["path"] is None]), 2)
+        for word in ("secret-word", "legacy", "Secrets", "xxxx"):
+            self.assertNotIn(word, text)
+        # the rule of the key records is as it was: such a tree gives no list of its ExternalSecrets
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "raw.yaml"), "wb") as f:
+                f.write(b"\xff")
+            self.assertIsNone(door_render.head_secrets(None, folder))
+            os.remove(os.path.join(folder, "raw.yaml"))
+            self.assertEqual(door_render.head_secrets(None, folder), [])
+
+    def test_a_fix_adds_the_one_field_to_each_source_and_changes_no_other_byte(self):
+        """A plain folder, a chart, the item of a list, a folder with recurse: false (which Argo CD takes out of the
+        source) and the template of an ApplicationSet. The bugs: a line of HEAD that is lost or moved, a field at the
+        wrong source of a list, and a release name that is not the Application's."""
+        got = self.sources("fix", *UNTYPED_NAMES)
+        self.assertEqual((got["ok"], got["kind"]), (True, "own"), got)
+        want = {
+            SITE_PATH: UNTYPED[SITE_PATH].replace("path: apps/site\n", "path: apps/site\n    " +
+                                                  TYPE_LINES.format("    ")),
+            OPERATOR_PATH: UNTYPED[OPERATOR_PATH].replace(
+                "path: charts/operator\n", "path: charts/operator\n    helm:\n      releaseName: 'operator'\n"),
+            JOBS_PATH: JOBS.replace("path: apps/jobs\n", "path: apps/jobs\n        " + TYPE_LINES.format(" " * 8)),
+            PAIR_PATH: UNTYPED[PAIR_PATH].replace("- path: apps/left\n", "- path: apps/left\n      " +
+                                                  TYPE_LINES.format(" " * 6))
+                                         .replace("  path: apps/right\n", "  path: apps/right\n      " +
+                                                  TYPE_LINES.format(" " * 6)),
+            FLAT_PATH: UNTYPED[FLAT_PATH].replace("recurse: false\n", "recurse: false\n      include: '*'\n"),
+        }
+        self.assertEqual({path: (data.decode(), mode) for path, data, mode in self.plans[0]["files"]},
+                         {path: (text, "100644") for path, text in want.items()})
+        self.assertEqual((self.plans[0]["parent"], len(self.plans)), (HEAD_SHA, 1))
+        said, _text = self.read()
+        self.assertFalse([view for one in said["applications"] for view in one["sources"] if "rule" in view])
+        self.assertEqual(said["wait_for_apply"], sorted(UNTYPED_NAMES))
+        # the call's hash covers the bytes that the door wrote: the agent sent none
+        first = self.door.record.after(0)[-2]["sha256"]
+        self.head(dict(UNTYPED, **{SITE_PATH: UNTYPED[SITE_PATH].replace("by hand", "by a person")}))
+        self.sources("fix", *UNTYPED_NAMES)
+        self.assertNotEqual(self.door.record.after(0)[-1]["sha256"], first)
+
+    def test_a_key_record_passes_only_after_each_fix_and_its_apply(self):
+        """The whole way, and the hole in it: git names the type, and the cluster still has the old source, which a
+        plugin could take. So a record waits for the run that brings the type to the cluster, and a failed run changes
+        nothing. The rule of plain_files is what refuses before the fix."""
+        got = self.key()
+        self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
+        self.assertIn("an external-secrets kind", got["why"])
+        self.assertNotIn("sources apply", got["why"])
+        self.assertTrue(self.sources("fix", *UNTYPED_NAMES)["ok"])
+        self.answers[("POST", self.DISPATCH)] = (200, {"workflow_run_id": 4242})
+        run, passed = f"{self.API}/actions/runs/4242", self.answers[("GET", f"{self.API}/actions/runs/4242")]
+        for n, name in enumerate(UNTYPED_NAMES):
+            got = self.key()
+            self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
+            self.assertIn(f"wait until sources apply has passed for {', '.join(sorted(UNTYPED_NAMES[n:]))}", got["why"])
+            if name == "operator":      # a run that failed, as one that finds a plugin does
+                self.answers[("GET", run)] = (200, {"status": "completed", "conclusion": "failure", "html_url": "x"})
+                self.answers[("GET", run + "/jobs?per_page=50")] = (200, {"jobs": []})
+                self.assertFalse(self.sources("apply", name)["ok"])
+                self.assertIn(name, self.read()[0]["wait_for_apply"])
+                self.answers[("GET", run)] = passed
+            self.assertTrue(self.sources("apply", name)["ok"])
+        got = self.key()
+        self.assertEqual((got["ok"], got["kind"]), (True, "own"), got)
+        self.assertIn("the owner's key record N-12", self.door.record.after(0)[-1]["why"])
+
+    def test_a_restart_of_the_door_between_a_fix_and_its_commit_holds_the_key_records(self):
+        """The bug: a hold that lives in the memory of the process alone, or that is written after the commit. All the
+        sources get their type first, so the hold is the one thing left that can stop the record."""
+        self.assertTrue(self.sources("fix", *UNTYPED_NAMES)["ok"])
+        for name in UNTYPED_NAMES:
+            self.door.sources_due("one-org/cluster", done=name)
+        typed = self.tree
+        self.assertTrue(self.key()["ok"])
+        self.head(dict(typed, **{SITE_PATH: UNTYPED[SITE_PATH]}))
+        with patch.object(door.GitHub, "commit", side_effect=door_providers.Stop("GitHub does not answer")):
+            self.assertFalse(self.sources("fix", "site")["ok"])
+        self.head(dict(typed, **{SITE_PATH: UNTYPED[SITE_PATH].replace(     # the commit was made all the same
+            "path: apps/site\n", "path: apps/site\n    " + TYPE_LINES.format("    "))}))
+        old = self.door
+        self.door = door.Door(conf={"address": "127.0.0.1"}, http=old.http, ssh=old.ssh,
+                              clock=lambda: self.clock_at)
+        self.door.back, self.door.raw, self.door.box = old.back, old.raw, old.box
+        self.assertEqual(self.door.sources_due("One-Org/cluster"), ["site"])
+        got = self.key()
+        self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
+        self.assertIn("wait until sources apply has passed for site", got["why"])
+
+    def test_an_apply_dispatches_its_one_workflow_with_the_application_alone(self):
+        self.answers[("POST", self.DISPATCH)] = (200, {"workflow_run_id": 4242})
+        self.calls.clear()
+        got = self.sources("apply", "site")
+        self.assertEqual((got["ok"], got["kind"]), (True, "own"), got)
+        self.assertEqual([(u, d) for m, u, d in self.calls if m == "POST" and "/dispatches" in u],
+                         [(self.DISPATCH, {"ref": "master", "inputs": {"application": "site"},
+                                           "return_run_details": True})])
+        d = door_targets.decide(ACCESS, "ops-one", GITOPS, "sources", ["apply", "site"], None, {})
+        self.assertEqual((d.window, d.plan["wait"], d.write), ("deploy", True, True))
+        listed = copy.deepcopy(ACCESS)
+        for name in ("door-apply-source.yml", "Door-Apply-Source.yml"):
+            listed["workflows"]["one-org/cluster"]["health"].append(name)
+            d = door_targets.decide(listed, "ops-one", "github:one-org", "workflow",
+                                    ["cluster", name, "application=site"], None, {})
+            self.assertEqual(d.kind, "refused", d)
+            self.assertIn("only the call sources apply of a GitOps target dispatches it", d.why)
+
+    def test_the_calls_take_names_alone(self):
+        for args in (["fix"], ["apply"], ["apply", "site", "pair"], ["fix", "site", "site"], ["fix", "Site"],
+                     ["fix", "../site"], ["apply", "site;id"], ["apply", "--all"], ["push", "site"], ["site"],
+                     ["fix", *(f"a{n}" for n in range(door_targets.SOURCES_MOST + 1))]):
+            with self.subTest(args=args):
+                got = self.sources(*args)
+                self.assertEqual((got["kind"], got["why"]), ("refused", door_targets.SOURCES_FORM))
+        for args in ([], ["fix", "site"], ["apply", "site"]):
+            self.assertEqual(self.sources(*args, content=b"{}")["why"], door_targets.SOURCES_FORM)
+            d = door_targets.decide(ACCESS, "ops-two", GITOPS, "sources", args, None, {})
+            self.assertEqual((d.kind, d.plan), ("refused", None))
+        self.assertEqual(self.box_asked, [])
+        self.door.box = None
+        for args in ([], ["fix", "site"]):
+            got = self.sources(*args)
+            self.assertEqual((got["kind"], got["route"]), ("refused", "again"), got)
+
+    def test_a_fix_refuses_each_source_whose_type_or_folder_is_not_certain(self):
+        """Each is a source where the new field could change what the cluster applies, or that the door does not know.
+        The fix is all or nothing: core, whose type is there, or one of these, leaves the other names alone too."""
+        site, no = UNTYPED[SITE_PATH], None
+        cases = (
+            ("a Kustomize folder", {"apps/site/kustomization.yaml": "resources:\n  - map.yaml\n"}, "Kustomize folder"),
+            ("a chart by another file name", {"apps/site/MyChart.yaml": "name: x\n"}, "release name"),
+            ("two charts", {"apps/site/Chart.yaml": "name: x\n", "apps/site/OldChart.yaml": "name: x\n"},
+             "release name"),
+            ("a file that changes the source in the cluster", {"apps/site/.argocd-source.yaml": "helm: {}\n"},
+             ".argocd-source"),
+            ("a path that is a template", {SITE_PATH: site.replace("apps/site", "apps/{{x}}")}, "template"),
+            ("no path", {SITE_PATH: site.replace("    path: apps/site\n", "")}, "missing"),
+            ("a path out of the repository", {SITE_PATH: site.replace("apps/site", "../site")}, "no path of the"),
+            ("a path that is a file", {SITE_PATH: site.replace("apps/site", "apps/site/map.yaml")}, "is a file"),
+            ("a plugin", {SITE_PATH: site.replace("    path: apps/site\n", "    path: apps/site\n    plugin:\n"
+                                                  "      name: x\n")}, "names a plugin"),
+            ("another repository", {SITE_PATH: site.replace("one-org/cluster", "one-org/other")},
+             "another repository"),
+            ("a repository on another host", {SITE_PATH: site.replace("github.com", "github.example.com")},
+             "another repository"),
+            ("another branch", {SITE_PATH: site.replace("Revision: master", "Revision: dev")}, "another branch"),
+            ("another field", {SITE_PATH: site.replace("    path:", "    ref: x\n    path:")}, "another field"),
+            ("a directory field of another form", {SITE_PATH: site.replace("    path: apps/site\n",
+             "    path: apps/site\n    directory:\n      jsonnet: {}\n")}, "directory field"),
+            ("the same object twice", {SITE_PATH: site + "---\n" + site}, "more than one object"),
+            ("an object in a list", {SITE_PATH: "apiVersion: v1\nkind: List\nitems:\n" + "".join(
+                ("  - " if n == 0 else "    ") + line + "\n"
+                for n, line in enumerate(site.split("\n")[1:-1]))}, "in a list"),
+            ("a line end of another kind", {SITE_PATH: site.replace("# site, by hand\n", "# site, by hand\r\n")},
+             "line end"),
+            ("a templatePatch", {JOBS_PATH: JOBS + "  templatePatch: x\n"}, "templatePatch", "jobs"),
+            ("a chart of an ApplicationSet", {"apps/jobs/Chart.yaml": "name: x\n"}, "release name", "jobs"),
+            ("an unread Application in another file", {
+                "_config/live/x.yaml": "apiVersion: argoproj.io/v1alpha1\nkind: Application\nspec: {{ x }}\n"},
+             door_render.UNREAD),
+            ("a second object of the name that cannot have it", {
+                "_config/live/y.yaml": site.replace("apps/site", "../site")}, "more than one object"),
+            ("the name in the folder of another cluster too", {"_config/other/site.yaml": site},
+             "more than one object"),
+            ("the name in another namespace too, with its type there", {"_config/live/y.yaml": site.replace(
+                "path: apps/site\n", "path: apps/site\n    " + TYPE_LINES.format("    "))}, "more than one object"),
+            ("a set of the same name", {"_config/live/y.yaml": JOBS.replace("name: jobs", "name: site", 1)},
+             "more than one object"),
+            ("a source with its type", {}, "already names its type", "core"),
+            ("no such Application", {}, "no file of the repository holds", "nothing"),
+            ("a file that the door gives no agent", {SITE_PATH: no, "apps/legacy/site.yaml": site}, "gives no agent"),
+            ("a Kustomize folder that renders the file", {
+                "_config/live/kustomization.yaml": "resources:\n  - site.yaml\n"}, "after the fix"),
+        )
+        for what, more, words, *name in cases:
+            with self.subTest(what=what):
+                self.head({path: text for path, text in dict(UNTYPED, **more).items() if text is not None})
+                got = self.sources("fix", *(name or ["site"]), "pair")
+                self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
+                self.assertIn(words, got["why"])
+        self.head({path: text for path, text in UNTYPED.items() if path != "apps/site/map.yaml"})
+        self.links = {"apps/site": "left"}
+        self.assertIn("goes through a link", self.sources("fix", "site")["why"])
+        self.assertEqual((self.plans, self.door.sources_due("one-org/cluster")), ([], []))
+        self.links = {}                 # a folder that git does not hold is a plain folder with no file
+        self.assertTrue(self.sources("fix", "site")["ok"])
+
+    def test_the_door_trusts_no_byte_of_the_box(self):
+        """The render box reads what others wrote, so the door checks its answer against HEAD itself: each line of HEAD
+        in its order, and beside them only the lines of a type."""
+        box = self.door.box
+        good = UNTYPED[SITE_PATH].replace("path: apps/site\n", "path: apps/site\n    " + TYPE_LINES.format("    "))
+        for what, path, text in (
+                ("another line", SITE_PATH, good + "  syncPolicy: {}\n"),
+                ("a line that is gone", SITE_PATH, good.replace("  project: default\n", "")),
+                ("a changed line", SITE_PATH, good.replace("apps/site", "apps/core/app")),
+                ("another include", SITE_PATH, good.replace("'*'", "'x'")),
+                ("a second word on the line", SITE_PATH, good.replace("include: '*'", "include: '*' # x")),
+                ("a new file", "_config/live/new.yaml", good),
+                ("a file of the rules", ".github/workflows/x.yaml", good),
+                ("no manifest", "README.md", good)):
+            with self.subTest(what=what):
+                def lies(header, blobs, path=path, text=text):
+                    report = box(header, blobs)
+                    if header["op"] == "sources":
+                        report["fixed"] = {path: base64.b64encode(text.encode()).decode()}
+                    return report
+                self.door.box = lies
+                got = self.sources("fix", "site")
+                self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
+        self.assertEqual(self.plans, [])
+        self.assertTrue(door_targets.only_typed(UNTYPED[SITE_PATH], good))
+        self.assertFalse(door_targets.only_typed(good, UNTYPED[SITE_PATH]))
+
+    def test_no_other_call_writes_an_application_file(self):
+        got = self.call(ONE, GITOPS, "push", content=change((SITE_PATH, UNTYPED[SITE_PATH] + "# x\n")))
+        self.assertEqual((got["kind"], got["why"]),
+                         ("refused", f"{SITE_PATH} is a secret path of the GitOps repository"))
+        got = self.call(ONE, GITOPS, "read", SITE_PATH)
+        self.assertEqual(got["kind"], "refused", got)

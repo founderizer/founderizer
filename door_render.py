@@ -19,6 +19,7 @@ outside the box (boxed), and a caller that gets no render keeps the rules that n
 """
 import base64
 import collections
+import copy
 import hashlib
 import io
 import json
@@ -622,9 +623,10 @@ HELM_KEYS = {"valueFiles", "values", "valuesObject", "parameters", "fileParamete
              "ignoreMissingValueFiles", "passCredentials", "version"}
 
 
-def application_texts(tree):
+def application_texts(tree, skipped=None):
     """([the text of each document of a tree that may hold an Application], [its file], the first file that may hold
-    one and that no reader splits or None)."""
+    one and that no reader splits or None). skipped: a list that takes each such file instead, so that the reading
+    goes on (source_report, which names them all)."""
     texts, where = [], []
     for folder, dirs, names in os.walk(tree):
         dirs[:] = [d for d in dirs if d != ".git" and not os.path.islink(os.path.join(folder, d))]
@@ -639,7 +641,9 @@ def application_texts(tree):
                 docs = split_docs(data.decode("utf-8"))
             except (UnicodeDecodeError, Failed):
                 if APP_KIND.search(data.decode("utf-8", "replace")):
-                    return [], [], rel
+                    if skipped is None:
+                        return [], [], rel
+                    skipped.append(rel)
                 continue
             docs = [d for d in docs if "argoproj.io" in d]
             texts.extend(docs)
@@ -647,10 +651,10 @@ def application_texts(tree):
     return texts, where, None
 
 
-def applications(runner, found_texts):
+def applications(runner, found_texts, skipped=None):
     """([(an Application or an ApplicationSet that a file of a tree holds, that file)], the first file with one that
     the parser cannot read or None). They say with which values a cluster renders a chart, so one that is not read
-    leaves every unit unknown."""
+    leaves every unit unknown. skipped: as application_texts."""
     texts, where, bad = found_texts
     if bad:
         return [], bad
@@ -658,7 +662,9 @@ def applications(runner, found_texts):
     for doc, text, rel in zip(read_yaml(runner, texts), texts, where):
         if doc is None:
             if APP_KIND.search(text):
-                return [], rel
+                if skipped is None:
+                    return [], rel
+                skipped.append(rel)
             continue
         found.extend((o, rel) for o in objects(doc) if o.get("kind") in ("Application", "ApplicationSet"))
     return found, None
@@ -1279,7 +1285,20 @@ def selects(directory, rel):
     return True
 
 
-def plain_files(apps, links, paths):
+# Why no file of the repository is plain, one name for each rule of plain_files: the words of a read of the sources
+# (source_report), which so says what must change before a key record of the owner's passes.
+UNREAD = "the file holds an Application that the parser cannot read"
+LOOSE = ("a templatePatch, a generator with a template of its own or a source hydrator can change the source in the "
+         "cluster")
+VALUES_NAME = "the name of a values file is a template or no text, so only the cluster knows the file"
+NO_PATH = "the path of the source is a template, missing or no path of the repository, so only the cluster knows it"
+PLUGIN = "the source names a plugin, and Argo CD gives a plugin the whole repository"
+NO_TYPE = ("the source names no type in a form that Argo CD keeps, so the cluster chooses the tool, and can choose a "
+           "plugin")
+TOP_FOLDER = "the source gives the whole repository to Helm or Kustomize"
+
+
+def plain_files(apps, links, paths, why=None):
     """{path: True when a cluster applies this file of the commit as it is}: an Application or an ApplicationSet of
     the tree after the commit applies its folder as a source that names the directory type itself (directory_mode:
     a plain directory source) and that takes this file for certain (its name, its folder or recurse: true, and the
@@ -1314,12 +1333,19 @@ def plain_files(apps, links, paths):
     any_file's: door_targets asks for all three.
     The assumption that stays, which no reading of the repository can lift: an Application that the repository does
     not hold (one of another repository, or one that a person made in the cluster) can apply the folder in its own
-    way. The door reads no cluster, so it sees none of them."""
+    way. The door reads no cluster, so it sees none of them.
+    why: a list that takes, for each place that leaves no file plain, {app: the object or None, file, i: which of
+    sources(app) or None, rule: one of the words above}. It changes nothing in what this function says."""
     moved, plain, valued = set(), [], set()
+
+    def note(rule, app, rel, i=None):
+        if why is not None:
+            why.append({"app": app, "file": rel, "i": i, "rule": rule})
     for n, (found, unread) in enumerate(apps):
         if unread:
             moved.add("*")
-        for app, _rel in found:
+            note(UNREAD, None, unread)
+        for app, rel in found:
             spec = app.get("spec") if isinstance(app.get("spec"), dict) else {}
             loose = app.get("kind") == "ApplicationSet"
             if loose:
@@ -1328,6 +1354,7 @@ def plain_files(apps, links, paths):
                 spec = template.get("spec") if isinstance(template.get("spec"), dict) else {}
             if loose or "sourceHydrator" in spec:
                 moved.add("*")
+                note(LOOSE, app, rel)
                 continue
             # sources() gives spec.source first, when it is an object. Beside a spec.sources that Argo CD can use
             # (all but none, null and an empty list) it is ignored there: it proves no file plain, and only vetoes, as
@@ -1342,6 +1369,7 @@ def plain_files(apps, links, paths):
                 for value in named_values(source):
                     if not isinstance(value, str) or "{{" in value:
                         moved.add("*")
+                        note(VALUES_NAME, app, rel, i)
                     elif value.startswith("$"):
                         valued.add(inside("", value[1:].partition("/")[2]))
                 chart = source.get("chart")
@@ -1363,13 +1391,17 @@ def plain_files(apps, links, paths):
                     # a path that only a cluster knows: a source of any folder, whatever type it names, also the
                     # directory type, whose filter the door cannot lay on a folder that it does not know
                     moved.add("*")
+                    note(NO_PATH, app, rel, i)
                 elif directory_mode(source):
                     if "chart" not in source and n == len(apps) - 1 and not (single and several):
                         plain.append((root, source["directory"]))
                 elif tool_named(source):                # Helm or Kustomize by the source's word: its own folder's
                     moved.add(root)
+                    if root == "":                      # reached(): the top folder's covers every file
+                        note(TOP_FOLDER, app, rel, i)
                 else:           # no type that Argo CD keeps: the cluster can discover a plugin, which gets every file
                     moved.add("*")
+                    note(PLUGIN if "plugin" in source else NO_TYPE, app, rel, i)
 
     def reached(root, at):
         return root in ("*", "") or at == root or at.startswith(root + "/")
@@ -1538,8 +1570,14 @@ def any_file(trees, apps, links, lost, kustomize=()):
     read (renders_applications: an app of apps, whose value files no list of the box holds). Where it is False, a
     file of another name than a manifest's that no unit reads and no source takes as its values is read by no tool of
     a cluster (door_targets: check 1 of the rule of references to Secrets)."""
+    return any_file_rule(trees, apps, links, lost, kustomize) is not None
+
+
+def any_file_rule(trees, apps, links, lost, kustomize=()):
+    """The first of the reasons of any_file, as (the reason, its file or folder where there is one), or None for a
+    tree with none of them."""
     for found, unread in apps:
-        for app, _rel in found:
+        for app, rel in found:
             spec = app.get("spec") if isinstance(app.get("spec"), dict) else {}
             every = [s for _n, _ns, s, _e, _p in sources(app)]
             if app.get("kind") == "ApplicationSet" and (spec.get("templatePatch") or
@@ -1547,21 +1585,28 @@ def any_file(trees, apps, links, lost, kustomize=()):
                     any("plugin" in s or isinstance(s.get("directory"), dict) and
                         "disableExtensionFilter" in s["directory"] or lost and outside_files(s) or
                         "kustomize" in s and names_files(s["kustomize"]) for s in every):
-                return True
+                return ("an Application or an ApplicationSet can read a file that the door cannot follow (a plugin, a "
+                        "templatePatch, a git files generator, a folder with no filter of endings, a values file "
+                        "outside its folder, or Kustomize options that name a file)", rel)
         if unread:
-            return True
-    if any(link.lower().endswith(MANIFEST_NAMES) and not names.lower().endswith(MANIFEST_NAMES)
-           for link, names in links):
-        return True
+            return UNREAD, unread
+    for link, names in links:
+        if link.lower().endswith(MANIFEST_NAMES) and not names.lower().endswith(MANIFEST_NAMES):
+            return "a link with a manifest's name leads to a file of another name", link
     for one in kustomize:
-        if any(isinstance(doc, dict) and any(key in doc for key in KUSTOMIZE_CONFIGS) for doc in one.docs.values()):
-            return True
+        for root, doc in one.docs.items():
+            if isinstance(doc, dict) and any(key in doc for key in KUSTOMIZE_CONFIGS):
+                return "a kustomization has generators, transformers or configurations", root
     for tree in trees:
         for folder, dirs, names in os.walk(tree):
             dirs[:] = [d for d in dirs if d != ".git" and not os.path.islink(os.path.join(folder, d))]
-            if any(name.lower().endswith((".jsonnet", ".libsonnet")) or ARGOCD_SOURCE.fullmatch(name) for name in names):
-                return True
-    return any(renders_applications(tree, one) for tree, one in zip(trees, list(kustomize) or [None] * len(trees)))
+            for name in names:
+                if name.lower().endswith((".jsonnet", ".libsonnet")) or ARGOCD_SOURCE.fullmatch(name):
+                    return ("a jsonnet file or an .argocd-source file",
+                            os.path.relpath(os.path.join(folder, name), tree).replace(os.sep, "/"))
+    if any(renders_applications(tree, one) for tree, one in zip(trees, list(kustomize) or [None] * len(trees))):
+        return "a chart or a Kustomize folder can make an Application, which the door does not read", None
+    return None
 
 
 # The YAML tags of a commit's files (the coordinator of the DevOps plan, 16 November 2026): a tag outside YAML's core
@@ -1744,14 +1789,16 @@ def secret_named(o):
     return [version.rpartition("/")[0].lower(), namespace, name]
 
 
-def head_secrets(runner, tree):
+def head_secrets(runner, tree, stops=None):
     """[[group, namespace, name]] of each ExternalSecret in the .yaml, .yml and .json files of a whole tree, sorted, or
     None when a file of them can hold one that the box does not read: a file over READ_MAX, one that is no UTF-8, a
     file with a document that the parser does not read as an object and whose text can make one (makes_secret, on
     the whole file), an object that can be any (secret_named), and a YAML object with no kind beside a line that
     starts with a template. A JSON file is read as JSON with each key once. A link that leaves the tree is no file
     of it. door_targets gives a key record's new object its pass only where none of them has its group, namespace
-    (or none) and name."""
+    (or none) and name.
+    stops: a list that takes (the file, why) of each file that makes it None, so that the reading goes on and names
+    them all (source_report); the answer is None all the same."""
     import door_targets
     root, streams, docs = os.path.realpath(tree), [], []
 
@@ -1760,6 +1807,13 @@ def head_secrets(runner, tree):
         if len(found) != len(pairs):
             raise ValueError("a key twice")
         return found
+
+    def stopped(rel, rule):
+        "True when this file ends the reading: with a list of stops, the file goes there and the reading goes on."
+        if stops is None:
+            return True
+        stops.append((rel, rule))
+        return False
     for folder, dirs, names in os.walk(tree):
         dirs[:] = sorted(d for d in dirs if d != ".git" and not os.path.islink(os.path.join(folder, d)))
         for name in sorted(names):
@@ -1768,48 +1822,297 @@ def head_secrets(runner, tree):
             real = os.path.realpath(os.path.join(folder, name))
             if not real.startswith(root + os.sep) or not os.path.isfile(real):
                 continue
+            rel = os.path.relpath(os.path.join(folder, name), tree).replace(os.sep, "/")
             if os.path.getsize(real) > READ_MAX:
-                return None
+                if stopped(rel, f"the file is over {READ_MAX // 1024} KiB"):
+                    return None
+                continue
             with open(real, "rb") as f:
                 data = f.read()
             try:
                 text = data.decode("utf-8")
             except UnicodeDecodeError:
-                return None
+                if stopped(rel, "the file is no UTF-8 text"):
+                    return None
+                continue
             if name.lower().endswith(".json"):
                 try:
-                    docs.append((text, json.loads(text, object_pairs_hook=once), False))
+                    docs.append((rel, text, json.loads(text, object_pairs_hook=once), False))
                 except (ValueError, RecursionError):
-                    docs.append((text, None, False))
+                    docs.append((rel, text, None, False))
                 continue
             parts = file_docs(data)
             if parts is None:
-                docs.append((text, None, True))         # a stream that no reader splits: read as one text
+                docs.append((rel, text, None, True))    # a stream that no reader splits: read as one text
             else:
-                streams.append((text, parts))
-    read_yaml(runner, [part for _text, parts in streams for part in parts])     # one run of helm for the tree
-    for text, parts in streams:
+                streams.append((rel, text, parts))
+    read_yaml(runner, [part for _rel, _text, parts in streams for part in parts])   # one run of helm for the tree
+    for rel, text, parts in streams:
         objects_read = read_yaml(runner, parts)
         if any(doc is None for doc in objects_read):
             # A chart's template is judged whole: a line of a template alone between two marks is no object, and
             # no kind either, in a file whose other documents name theirs.
-            docs.append((text, None, True))
-        docs += [(part, doc, True) for part, doc in zip(parts, objects_read) if doc is not None]
+            docs.append((rel, text, None, True))
+        docs += [(rel, part, doc, True) for part, doc in zip(parts, objects_read) if doc is not None]
     found = set()
-    for text, doc, yaml_name in docs:
+    for rel, text, doc, yaml_name in docs:
         if not isinstance(doc, dict):
-            if makes_secret(text, yaml_name):
+            if makes_secret(text, yaml_name) and \
+                    stopped(rel, "the parser does not read the file, and its text can make an ExternalSecret"):
                 return None
             continue
         if yaml_name and "kind" not in doc and TEMPLATE_LINE.search(text):
-            return None
+            if stopped(rel, "an object of the file has no kind beside a line that starts with a template"):
+                return None
+            continue
         for o in door_targets.listed_objects(doc):
             named = secret_named(o)
             if named is False:
-                return None
-            if named:
+                if stopped(rel, "an object of the file has a kind, a namespace or a name that the door cannot read, "
+                                "so it can be any ExternalSecret"):
+                    return None
+            elif named:
                 found.add(tuple(named))
-    return [list(key) for key in sorted(found)]
+    return None if stops else [list(key) for key in sorted(found)]
+
+
+# ---------------------------------------------------------------- the sources of the Applications (door_targets.decide_sources)
+#
+# 22 December 2026. A key record of the owner's passes only in a tree where every source of every Application names its
+# type (plain_files), and a cluster's Applications often name a path alone. The box reads which ones do not, and types
+# them itself: the caller gives names of Applications and no text, and the box adds to a source the one field that
+# makes Argo CD keep the tool that it chooses today for that folder when no plugin takes it. Read at Argo CD v3.2.0
+# (reposerver/repository/repository.go GetAppSourceType, util/app/discovery/discovery.go): with no type named, a
+# plugin that a cluster discovers comes first; then the names of the folder's own files, where one that ends in
+# Chart.yaml is Helm's and one of KUSTOMIZATIONS is Kustomize's; and with neither, the folder is a plain directory. An
+# include of '*' takes each file that no include takes (glob.Match with no separator), and a release name that is the
+# Application's own name is the one that Argo CD gives a chart with none. So nothing that the cluster applies changes,
+# unless a plugin takes the folder today: that no file of the repository can say, and the call that brings the change
+# to the cluster asks the cluster itself (door_targets.SOURCE_WORKFLOW).
+# What the read gives is the form of each source: its path, the names of its options, and which rule stops the pass.
+# Never the value of an option (a chart's inline values can hold a secret), an address of a repository, or another
+# line of a file.
+
+SOURCE_TEXT = re.compile(r"[A-Za-z0-9._{}/*?,@+ -]{0,300}")     # a path, a name or a glob as the read may print it
+SOURCE_NAME = re.compile(r"[a-z0-9][a-z0-9.-]{0,52}")           # a release's name: Helm takes 53 characters
+KUSTOMIZE_KEYS = {"namePrefix", "nameSuffix", "images", "replicas", "commonLabels", "commonAnnotations",
+                  "commonAnnotationsEnvsubst", "forceCommonLabels", "forceCommonAnnotations", "namespace", "patches",
+                  "components", "version", "labelWithoutSelector", "labelIncludeTemplates", "kubeVersion",
+                  "apiVersions", "ignoreMissingComponents"}
+SOURCE_OPTIONS = {"helm": HELM_KEYS, "kustomize": KUSTOMIZE_KEYS, "plugin": {"name", "env", "parameters"}}
+SOURCE_FIELDS = {"repoURL", "path", "targetRevision", "directory"}      # all that a source may hold to be typed
+STOPS_MOST = 500                    # files that one read of the sources names
+EDITS_MOST = 200                    # places of a file where the new lines are tried
+
+
+class Held(Exception):
+    "A source that the box does not type: its words say why."
+
+
+def said_text(value):
+    "A path, a name or a glob of a source as the read prints it, or words for another one."
+    return value if isinstance(value, str) and SOURCE_TEXT.fullmatch(value) else "another text"
+
+
+def same(a, b):
+    "True for two documents that are the same, where 1 and true are not."
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def source_view(source, repo, revisions):
+    "The form of one source of an Application, with no value of an option and no address of a repository."
+    import door_targets
+    view = {"repository": "this" if door_targets.same_repository(source.get("repoURL"), repo) else "another",
+            "revision": "this" if (source.get("targetRevision") or "") in revisions else "another"}
+    if "path" in source:
+        view["path"] = said_text(source["path"])
+    for key in ("chart", "ref"):
+        if key in source:
+            view[key] = True
+    if "directory" in source:
+        directory = source["directory"]
+        view["directory"] = {
+            key: value if isinstance(value, bool) else said_text(value) if key in ("include", "exclude") else "set"
+            for key, value in directory.items() if key in ("recurse", "include", "exclude", "jsonnet",
+                                                           "disableExtensionFilter")} \
+            if isinstance(directory, dict) else "another form"
+    for tool, known in SOURCE_OPTIONS.items():
+        if tool in source:
+            options = source[tool]
+            view[tool] = sorted({key if key in known else "another option" for key in options}) \
+                if isinstance(options, dict) else "another form"
+    return view
+
+
+def source_type(tree, app, source, repo, revisions):
+    """Type one source of an Application in place, as Argo CD types it today with no plugin: (the field after which
+    the new lines go, those lines). Held where the source or its folder says anything else than that."""
+    import door_targets
+    if set(source) - SOURCE_FIELDS:
+        raise Held("the source has another field than repoURL, path, targetRevision and directory")
+    if not door_targets.same_repository(source.get("repoURL"), repo) or \
+            (source.get("targetRevision") or "") not in revisions:
+        raise Held("the source is of another repository or another branch, whose folder the door does not read")
+    root = inside("", source["path"])
+    parts = root.split("/") if root else []
+    if any(os.path.islink(os.path.join(tree, *parts[:n])) for n in range(1, len(parts) + 1)):
+        raise Held("the path of the source goes through a link")
+    full = os.path.join(tree, *parts)
+    if os.path.lexists(full) and not os.path.isdir(full):
+        raise Held("the path of the source is a file")
+    names = os.listdir(full) if os.path.isdir(full) else []
+    if any(ARGOCD_SOURCE.fullmatch(name) for name in names):
+        raise Held("the folder holds an .argocd-source file, which changes the source in the cluster")
+    if any(name in KUSTOMIZATIONS for name in names):
+        raise Held("the folder is a Kustomize folder, and no option of Kustomize keeps its type and changes nothing")
+    charts = [name for name in names if name.endswith("Chart.yaml")]
+    if charts:
+        name = app["metadata"]["name"]
+        if charts != ["Chart.yaml"] or "directory" in source or app.get("kind") != "Application" or \
+                not SOURCE_NAME.fullmatch(name):
+            raise Held("the folder holds a chart whose release name is not surely the Application's own name")
+        source["helm"] = {"releaseName": name}
+        return "path", ["helm:", f"  releaseName: '{name}'"]
+    if "directory" not in source:
+        source["directory"] = {"include": "*"}
+        return "path", ["directory:", "  include: '*'"]
+    directory = source["directory"]
+    if isinstance(directory, dict) and set(directory) == {"recurse"} and directory["recurse"] is False:
+        directory["include"] = "*"
+        return "recurse", ["include: '*'"]
+    raise Held("the directory field of the source has a form that the door does not extend")
+
+
+def typed_text(runner, text, docs, key, lines):
+    """The text with these lines after the one line of the field `key`, at its indent, that makes its documents read
+    as docs: the parser says which place is the right one. Held when no place is."""
+    rows, tried = text.split("\n"), []
+    for n, row in enumerate(rows):
+        at = re.match(r"( *(?:- +)*)" + key + r":(?=[ \t]|$)", row)
+        if at:
+            pad = " " * len(at.group(1))
+            tried.append("\n".join(rows[:n + 1] + [pad + line for line in lines] + rows[n + 1:]))
+    if len(tried) > EDITS_MOST:
+        raise Held(f"the file has more than {EDITS_MOST} places where the field can stand")
+    split = [split_docs(one) for one in tried]
+    read_yaml(runner, [doc for one in split for doc in one])        # one run of helm for all the places
+    for one, parts in zip(tried, split):
+        if same(read_yaml(runner, parts), docs):
+            return one
+    raise Held(f"the file does not write the field {key} of the source on a line of its own")
+
+
+def typed_sources(runner, tree, links, found, name, header, texts):
+    """Give each source of the Applications and ApplicationSets of this name its type, in the text of their files:
+    texts, {path: text}, takes each file that changes. Held, or Failed, when one of them cannot have it, and the
+    caller then drops every change of this name."""
+    if sum(isinstance(app.get("metadata"), dict) and app["metadata"].get("name") == name for app, _rel in found) > 1:
+        raise Held("the repository holds more than one object of this name, and an apply brings one to the cluster")
+    changed = False
+    for app, rel in found:
+        if not isinstance(app.get("metadata"), dict) or app["metadata"].get("name") != name:
+            continue
+        why = []
+        plain_files([([(app, rel)], None)], links, [], why=why)
+        if not why:
+            continue
+        other = next((one["rule"] for one in why if one["rule"] != NO_TYPE), None)
+        if other:
+            raise Held(other)
+        if not rel.lower().endswith((".yaml", ".yml")):
+            raise Held("the file is no YAML file")
+        text = texts.get(rel)
+        if text is None:
+            data = read(tree, rel)
+            text = None if data is None else data.decode("utf-8")
+        if text is None or "\r" in text:
+            raise Held("the file is too big, or its lines end in another way than a plain line end")
+        docs = read_yaml(runner, split_docs(text))
+        at = [n for n, doc in enumerate(docs) if doc is not None and same(doc, app)]
+        if None in docs or len(at) != 1:
+            raise Held("the parser does not read each document of the file, or the file holds the object in a list "
+                       "or twice")
+        for i in sorted({one["i"] for one in why}):
+            docs = copy.deepcopy(docs)
+            key, lines = source_type(tree, docs[at[0]], sources(docs[at[0]])[i][2], header["repo"],
+                                     header["revisions"])
+            text = typed_text(runner, text, docs, key, lines)
+        left = []
+        plain_files([([(docs[at[0]], rel)], None)], links, [], why=left)
+        if left:
+            raise Held(left[0]["rule"])
+        texts[rel] = text
+        changed = True
+    if not changed:
+        raise Held("each source already names its type")
+
+
+def source_report(runner, tree, links, header, exposure, held):
+    """The report of one read of the sources at HEAD: {applications, stops, any_file_rule, fixed, unfixed, missing}.
+    applications: each Application and ApplicationSet with its file, kind, name, the form of each source
+    (source_view) and the rule of plain_files that the source, or the object, breaks. stops: each other file that
+    stops every key record, as {path, size, rule}, with no path for one that the door gives no agent
+    (door_targets.source_path_refused). any_file_rule: the first reason of any_file, or None. fixed: {path: the bytes
+    of the file with each source of the names of header.fix typed}; unfixed: [{name, rule}] and missing: the names
+    that no file has. held: any_file_rule's answer."""
+    import door_targets
+    repo, revisions = header.get("repo"), header.get("revisions")
+    names = header.get("fix") or []
+    if not isinstance(repo, str) or not isinstance(revisions, list) or not isinstance(names, list) or \
+            not all(isinstance(one, str) for one in revisions + names):
+        raise Failed("a read of the sources names its repository, its revisions and its Applications")
+    skipped = []
+    found, _none = applications(runner, application_texts(tree, skipped), skipped)
+
+    def shown(path):
+        return None if path is None or door_targets.source_path_refused(path, {"exposure": exposure}) else path
+    why = []
+    plain_files([(found, None)], links, [], why=why)
+    listed = []
+    for app, rel in found:
+        meta = app.get("metadata") if isinstance(app.get("metadata"), dict) else {}
+        rules = {one["i"]: one["rule"] for one in reversed(why) if one["app"] is app}
+        views = []
+        for i, (_name, _namespace, source, _every, _patched) in enumerate(sources(app)):
+            view = source_view(source, repo, revisions)
+            if i in rules:
+                view["rule"] = rules[i]
+            views.append(view)
+        listed.append(dict({"file": shown(rel), "kind": app["kind"], "name": said_text(meta.get("name")),
+                            "sources": views}, **({"rule": rules[None]} if None in rules else {})))
+    stops = [(rel, UNREAD) for rel in dict.fromkeys(skipped)]
+    try:
+        head_secrets(runner, tree, stops)
+    except (Failed, Late, OSError):
+        stops.append((None, "the box could not read every YAML and JSON file of the repository in its time"))
+    named = {}
+    for rel, rule in stops:
+        size = None if rel is None else os.path.getsize(os.path.realpath(os.path.join(tree, *rel.split("/"))))
+        named.setdefault(rel, {"path": shown(rel), "size": size, "rule": rule})
+    texts, unfixed, missing = {}, [], []
+    known = {app["metadata"].get("name") for app, _rel in found
+             if isinstance(app.get("metadata"), dict) and isinstance(app["metadata"].get("name"), str)}
+    for name in names:
+        if name not in known:
+            missing.append(name)
+            continue
+        tried = dict(texts)
+        try:
+            if skipped:
+                raise Held(f"another file of the repository stops it: {UNREAD}")
+            typed_sources(runner, tree, links, found, name, header, tried)
+        except (Held, Failed) as e:
+            unfixed.append({"name": name, "rule": str(e)})
+            continue
+        texts = tried
+    report = {"v": 1, "ok": True, "applications": listed, "stops": list(named.values())[:STOPS_MOST],
+              "stops_left": max(0, len(named) - STOPS_MOST),
+              "any_file_rule": None if held is None else {"rule": held[0], "path": shown(held[1])},
+              "fixed": {rel: base64.b64encode(text.encode()).decode() for rel, text in texts.items()},
+              "unfixed": unfixed, "missing": missing}
+    if len(json.dumps(report)) > ANSWER_MAX:
+        raise Failed("the sources of the repository are more than the door reads at a time")
+    return report
 
 
 def answer(header, tar, blobs, tools, scratch, log=False):
@@ -1821,7 +2124,8 @@ def answer(header, tar, blobs, tools, scratch, log=False):
     HEAD and after the commit as the parser reads them (read_file), and whether a plain directory source applies it
     as it is (plain_files). Or {ok: False, skip} when no render can
     be made of this repository here, whatever the commit, and {ok: False, why} when the render of this commit
-    failed: the first keeps the rules that need no render, and the second refuses the commit."""
+    failed: the first keeps the rules that need no render, and the second refuses the commit.
+    The op sources asks for no commit: its report is source_report's."""
     if tools is None:
         return {"v": 1, "ok": False, "skip": "the pinned helm and kustomize are not on the door yet"}
     if len(tar) > TAR_MAX:
@@ -1914,6 +2218,9 @@ def answer(header, tar, blobs, tools, scratch, log=False):
                     wanted.setdefault(("helm", root), set()).add(path)
         # a chart whose value sets the box cannot give can take files that no unit names (any_file)
         lost = any(inputs(n, "helm", root)[1] for n in (0, 1) for root in charts)
+        if header.get("op") == "sources":       # a read of the tree at HEAD, with no commit
+            return source_report(runner, before, links, header, exposure,
+                                 any_file_rule(trees, apps, links, lost, kustomize))
         if len(wanted) > UNITS_MOST:
             raise Failed(f"the commit touches more than {UNITS_MOST} charts and Kustomize folders: commit fewer at "
                          f"a time")
@@ -1997,7 +2304,7 @@ def take(stream):
         if len(data) != size:
             raise ValueError("the request ended early")
         return data
-    if header.get("op") != "render":
+    if header.get("op") not in ("render", "sources"):
         return header, b"", []
     size = header.get("tar")
     if not isinstance(size, int) or not 0 <= size <= TAR_MAX + 1 or not isinstance(header.get("files"), list):

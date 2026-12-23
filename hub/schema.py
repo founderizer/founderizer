@@ -1040,6 +1040,9 @@ def migrate(schema_stepped=False):
         # label
         "CREATE INDEX IF NOT EXISTS tool_commands_start_task ON tool_commands(agent, json_extract(receipt, '$.task')) "
         "WHERE tool='start_task'",
+        # the repositories that the door made, in the words of door_made's read, which the capacity reads ask once for
+        # each repository under LOCK: with no index each ask read the door's whole record. A migrated column, so here
+        "CREATE INDEX IF NOT EXISTS door_record_made ON door_record(lower(made)) WHERE made IS NOT NULL",
     ]:
         sql_step(statement, problems)
     chat_stop_uid_migrate(problems)

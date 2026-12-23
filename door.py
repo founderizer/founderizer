@@ -128,6 +128,7 @@ VAULT_KEY = STATE + "/vault.key"            # the door's own age identity (its r
 SSH_KEY = STATE + "/ssh/id_ed25519"         # the door's SSH key to the second sshd of each host
 AWS_TOKEN_FILE = "/opt/machine-id/jwt_svid"  # the door's own Teleport bot writes its JWT-SVID here (plan 5.4)
 RENDERED_FILE = STATE + "/rendered.json"    # the GitOps repositories whose commits this door has rendered
+SOURCES_FILE = STATE + "/sources.json"      # the Applications whose source a fix typed, until their apply passed
 APPROVALS_FILE = STATE + "/approvals.json"  # the owner's signed yeses for exact calls that are his, from the hub
 APPROVED_FILE = STATE + "/approved.json"    # the yeses that were used: each lets its one call through once
 APPROVAL_DAYS = 7                           # a signed yes older than this lets nothing through
@@ -2286,6 +2287,8 @@ class Door:
             return form.workflow_pull_request(plan)
         hub = GitHub(self, access, plan["repo"])
         if "files" in plan:
+            if plan.get("sources"):         # before the commit: a door that stops between them holds the key records
+                self.sources_due(plan["repo"], add=plan["sources"])
             out = hub.commit(plan)
             self.keep_objects(plan, out)
             if plan.get("checks"):          # a GitOps commit: the agent learns how its checks ended, at once
@@ -2312,8 +2315,22 @@ class Door:
             out = hub.dispatch(plan["workflow"], plan["inputs"], wait=bool(plan.get("wait")))
             if plan.get("pruned"):          # the run passed: what it pruned is no longer waiting
                 self.prune_done(plan["repo"], plan["pruned"])
+            if plan.get("source"):          # the run passed: the live Application has the type that git has
+                self.sources_due(plan["repo"], done=plan["source"])
             return out
         raise Refused("the door cannot run this")
+
+    def sources_due(self, repo, add=(), done=None):
+        """The Applications of this repository whose source a fix typed in git (door_targets.sources_fix) and no apply
+        has brought to the cluster since: no key record of the owner's passes there while one is left."""
+        with self.lock:
+            held = read_json(SOURCES_FILE, {})
+            mine = held.setdefault(repo.lower(), {})
+            if add or done in mine:
+                mine.update({name: round(now()) for name in add})
+                mine.pop(done, None)
+                write_json(SOURCES_FILE, held, sync=True)
+            return sorted(mine)
 
     def keep_objects(self, plan, out):
         """What a GitOps commit through the door removed and added (door_targets.commit_objects), once it is made. A
@@ -2448,7 +2465,7 @@ class Door:
                 return once["default_tree"]
             facts.update(default_head=default_head, default_tree=default_tree, action_release=hub.action_release)
             # the owner's key records of this agent for this repository, each checked (store_keys)
-            facts.update(store_keys=lambda: store_keys(access, agent, repo))
+            facts.update(store_keys=lambda: store_keys(access, agent, repo), sources_due=lambda: self.sources_due(repo))
             facts.update(prune_listing=listing, removed_object=lambda key: self.removed_object(repo, key),
                          made_object=lambda key: self.made(target, "object:" + key),
                          # a repository that generates files, for a commit that no render writes them for (X3)
@@ -2459,6 +2476,11 @@ class Door:
         # no longer say what a commit does.
         if kind == "gitops" and (box or self.rendered(repo)):
             facts["render"] = lambda files: self.render(hub, head_sha(), files, box or box_call)
+
+            def sources(names):     # each name of the branch that the door reads: a source of it is of this tree
+                here = [branch_name()] + (["HEAD", ""] if branch_name() == hub.branch() else [])
+                return self.render(hub, head_sha(), [], box or box_call, op="sources", fix=names, revisions=here)
+            facts["sources"] = sources
         return facts
 
     def rendered(self, repo, keep=False):
@@ -2470,13 +2492,14 @@ class Door:
                 write_json(RENDERED_FILE, dict(known, **{repo.lower(): round(now())}))
             return repo.lower() in known
 
-    def render(self, hub, head, files, box):
+    def render(self, hub, head, files, box, op="render", **more):
         """The render of one GitOps commit (door_render.answer). The door gets the tarball of the commit at the head of
         the branch that the decision read (head), and gives it to the box with the commit's files. The report names
         that commit (head): each file at HEAD comes from it, and the door makes its commit on it, so what the door
         rendered is what the commit changes. A report with `skip` says that this repository cannot be rendered here (no
         programs yet, a tarball over the cap), and its commits keep the rules that need no render: but not once the door
-        has rendered the repository, because an agent can make a repository grow. Then it is a refusal."""
+        has rendered the repository, because an agent can make a repository grow. Then it is a refusal. op and more: a
+        read of the sources (door_render.source_report), with what its request says."""
         status, tar = self.raw("GET", f"{GitHub.API}/repos/{hub.repo}/tarball/{head}", {
             "Authorization": "Bearer " + hub.token(), "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28"}, door_render.TAR_MAX + 1)
@@ -2485,7 +2508,7 @@ class Door:
         if len(tar) > door_render.TAR_MAX:
             report = {"v": 1, "ok": False, "skip": f"its tarball is over {door_render.TAR_MAX // 2 ** 20} MiB"}
         else:
-            header = {"v": 1, "op": "render", "repo": hub.repo, "tar": len(tar),
+            header = {"v": 1, "op": op, "repo": hub.repo, **more, "tar": len(tar),
                       "exposure": [p for p in self.access().get("exposure") or [] if isinstance(p, str)],
                       "files": [{"path": path, "size": None if data is None else len(data), "mode": mode}
                                 for path, data, mode in files]}
