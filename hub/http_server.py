@@ -1276,6 +1276,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_mobile_ended(query)
         if len(parts) == 4 and parts[:3] == ["ui", "mobile", "asks"]:  # owner feature ask_follow_ups: an ask's card
             return self.ui_ask(parts[3], query)
+        if len(parts) == 4 and parts[:3] == ["ui", "mobile", "requests"]:     # phone_answer_receipts: did it arrive
+            return self.ui_mobile_request(parts[3], query)
         if parts == ["ui", "owner", "devices"]:
             return self.ui_owner_devices(query)
         if parts == ["ui", "connect"]:                 # the connected apps (the MCP address build spec, section 3)

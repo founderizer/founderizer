@@ -1841,7 +1841,8 @@ class DraftEmail(Proposal):
 
         def phone(rid):
             return hub.phone_submit({"request_id": rid, "db": hub.kv_get("db_id"), "choice": 0},
-                                    "founderizer-ios/1/test", need_id=nid, address="100.64.0.9", device="phone-1")
+                                    "founderizer-ios/1/test", need_id=nid, address="100.64.0.9", device="phone-1",
+                                    device_key="a" * 64)    # the enrolled key below, which the route checked
 
         hub.q("INSERT INTO owner_devices(device,sha256,created) VALUES('phone-1',?,?)", ("a" * 64, hub.now()))
         with mock.patch.dict(hub.TEAM, {"owner_devices": {"phone-1": {"label": "Phone", "address": "100.64.0.9"}}}):

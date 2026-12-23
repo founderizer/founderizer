@@ -236,10 +236,39 @@ def migrate(schema_stepped=False):
     for table in ("attachments", "ui_requests"):
         try:
             names = {r["name"] for r in q(f"PRAGMA table_info({table})")}
-        except sqlite3.Error:
+        except sqlite3.Error as e:
+            if table == "ui_requests":      # the step below cannot know whether it ran: it waits for the next start
+                problems.append(f"PRAGMA table_info(ui_requests): {e}")
             continue
         if names and "device" not in names:
             placeless.append(table)
+        if table == "ui_requests" and names and "pressed" not in names:
+            # phone_answer_receipts: before it, a new key of a name (enroll_device) left that name on the old key's
+            # answers, so a device's answer of before it can be an earlier setup's. Its first migration does once
+            # what setup_ended does since: every device's answer of before it loses its place (NO_OWNER_PLACE). No row
+            # shows which setup sent it: the old hub checked an answer's key before it waited for LOCK, and took its
+            # time after, so one of the old key could be written after the name's new enrolment (Hugo's point 1 and
+            # Vera's N2, T-14018 and T-14019). Each keeps its request_id; a row of no device (NULL, NO_OWNER_PLACE,
+            # OWNER_COMPUTER_PLACE: the Mac, a connected app) and a row that answers no card (a message) stay. The
+            # push registrations of before it end too (PUSH_CLAIM_ENDED). It runs before the pressed column comes
+            # (below), so a stop between the two runs it again, and once that column is there, never. A table with
+            # no device column yet has no device's row (placeless, below), but its push claims end all the same; this
+            # step alone adds the column, never the loop below (Hugo, T-14065).
+            # The two updates and the column are one transaction (Hugo, T-14054): sql_step goes on after an error, so
+            # a column added after a failed update would mark the step done for ever. On an error nothing of it stays,
+            # the loop below never adds the column, and the next start runs it again.
+            try:
+                with transaction():
+                    if not DB.in_transaction:
+                        DB.execute("BEGIN")
+                    if "device" in names:
+                        DB.execute(f"UPDATE ui_requests SET device='{NO_OWNER_PLACE}' WHERE need_id IS NOT NULL AND "
+                                   f"device IS NOT NULL AND device NOT IN ('{NO_OWNER_PLACE}','{OWNER_COMPUTER_PLACE}')")
+                    DB.execute(f"UPDATE ui_controls SET body='{PUSH_CLAIM_ENDED}' "
+                               "WHERE route GLOB 'owner/devices/*/push'")
+                    DB.execute("ALTER TABLE ui_requests ADD COLUMN pressed TEXT")
+            except sqlite3.Error as e:
+                problems.append(f"the first step of phone_answer_receipts: {e}")
     for table, columns in {
         "tasks": {"attempt": "INTEGER DEFAULT 1", "case_id": "TEXT", "checked_at": "REAL", "live_path": "TEXT",
                   "stalled_since": "REAL", "stalled_reason": "TEXT", "stall_told": "INTEGER DEFAULT 0",
@@ -407,6 +436,7 @@ def migrate(schema_stepped=False):
                         # both: it goes on with the item that takes that question to the owner.
                         "question": "INTEGER", "need": "INTEGER"},       # and `device`: placeless, below
         "ui_requests": {"recipient": "TEXT NOT NULL DEFAULT 'manager'", "replaces_request_id": "TEXT",
+                        # (and `pressed`, phone_answer_receipts: the first step of it, above, alone adds it)
                         "origin": "TEXT",           # owner feature chat_apps: the chat app message, as JSON
                         "edits": "TEXT",            # edit_in_place: each edit of this message, as JSON
                         "connection": "INTEGER",    # the connected app that sent it (capp_connections.id)
@@ -586,6 +616,9 @@ def migrate(schema_stepped=False):
         # Telegram (CHAT-APPS.md 19): an invite code is for one person, and its link names the bot of one agent
         "link_codes": {"person": "INTEGER", "agent": "TEXT"},
         "owner_device_push": {"seal": "TEXT",       # sealed_push: the phone's own key for what a ping says, base64
+                              # 1: the app gives back what a ping showed with each press (phone_answer_receipts), so
+                              # its pings may carry buttons; NULL for an app from before, whose pings carry none
+                              "receipts": "INTEGER",
                               "badge": "INTEGER"},  # the icon's number that Apple took last for this token (badge_look)
         # plan V12: the phone's own key that the recovery code is sealed to, and its HMAC of the QR's one-time value
         "owner_device_signing": {"recovery_key": "TEXT", "recovery_binding": "TEXT"},
@@ -603,7 +636,13 @@ def migrate(schema_stepped=False):
         "duty_cases": {"opened_in": "INTEGER", "holder": "TEXT"},
         # the joined duty's holder at the join (t_open_case): an older row has NULL (repeat_hand)
         "duty_joins": {"holder": "TEXT"},
-        "owner_devices": {"kind": "TEXT"},      # owner API 1.149: the kind of app that took the device's key
+        "owner_devices": {"kind": "TEXT",       # owner API 1.149: the kind of app that took the device's key
+                          # 1: its app gives back what a ping showed with each press (phone_answer_receipts), as its
+                          # last push registration said; kept when Apple ends the push token (phone_device_receipts)
+                          "receipts": "INTEGER"},
+        # phone_answer_receipts: a ping's own random word, which its sealed part carries and a press gives back; the
+        # card's version that its last send said, and 1 when that send carried buttons (send_ping)
+        "pings": {"token": "TEXT", "version": "TEXT", "buttons": "INTEGER"},
         # the handover design of 12 November 2026: the reporter's own short words for the report's reader
         # (report_words), and when the customer saw the defect, a UTC day or minute (report_seen); since 19 November
         # 2026 the customer's email as the ticket gives it (report_email), and the words for the customer of the close

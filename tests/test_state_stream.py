@@ -185,6 +185,21 @@ class CursorReads(CursorFixture):
         self.assertEqual(values, self.request('/ui/mobile')[1]['needs'])
         self.assertLess(len(json.dumps(delta, separators=(',', ':')).encode()), 4096)
 
+    def test_a_phones_delta_gives_an_open_cards_decision_version_as_its_full_read(self):
+        """phone_answer_receipts: a phone that follows the delta keeps each open card's version as GET /ui/mobile
+        gives it, and a change of what the card asks moves it, so a press from before that change is refused. Bug:
+        the delta drops the version, and the phone presses with none, or with the version of before."""
+        need = self.need()
+        before = self.state('?view=mobile&since=0')
+        old = next(n['version'] for n in before['needs'] if n['id'] == need)
+        with hub.transaction():
+            hub.DB.execute("UPDATE needs SET title='Choose another label' WHERE id=?", (need,))
+        delta = self.state(f"?view=mobile&since={before['seq']}&db={before['db']}")
+        values = [change['value'] for change in delta['changes'] if change['kind'] == 'needs']
+        self.assertEqual(values, self.request('/ui/mobile')[1]['needs'])
+        self.assertNotEqual(values[0]['version'], old)
+        self.assertEqual(values[0]['version'], hub.decision_version(hub.q1('SELECT * FROM needs WHERE id=?', (need,))))
+
     def test_registering_a_login_replaces_previously_cached_unmasked_text(self):
         from test_state_read import register
         tid = self.insert_task()

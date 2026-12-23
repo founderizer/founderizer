@@ -539,6 +539,7 @@ def owner_message_rows(request_id, kind, need, value, client, recipient, replace
                        "connection,hand,session,device,voice) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (request_id, kind, need["id"], value, event_id, t0, client, recipient,
                         connection["id"] if connection else None, hand, session, place, voice))
+            phone_press_rows(request_id)        # phone_answer_receipts: what the phone pressed, with its row
             DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)", (t0, "owner", f"UI {kind} {request_id} "
                        f"accepted as the answer of N-{need['id']} in C-{need['conversation']}"
                        + request_hand_words(hand, session)))
@@ -592,6 +593,8 @@ def owner_message_rows(request_id, kind, need, value, client, recipient, replace
                 # 2026: the card showed the words that he corrected, and not the new ones)
                 (correction_head(replaces) if replaces else ask) if need is None else None, voice,
                 json.dumps(repo_ref) if repo_ref and need is None else None))
+    if need is not None:
+        phone_press_rows(request_id)            # phone_answer_receipts: what the phone pressed, with its row
     for f in [f["id"] for f in files] + (skill_gives(skills) if need is None else []):
         DB.execute("UPDATE attachments SET message=? WHERE id=?", (request_id, f))
     DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)", (t0, "owner", f"UI {kind} {request_id} accepted as "
@@ -630,6 +633,7 @@ def join_answer_rows(request_id, kind, need, value, chosen, client, recipient, t
                "session,device) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                (request_id, kind, need["id"], words, event_id, t0, client, recipient,
                 connection["id"] if connection else None, hand, session, place))
+    phone_press_rows(request_id)                # phone_answer_receipts: what the phone pressed, with its row
     DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)", (t0, "owner", f"UI {kind} {request_id} accepted as the "
                f"answer of N-{need['id']}" + request_hand_words(hand, session)))
     return event_id

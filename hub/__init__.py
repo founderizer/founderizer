@@ -49,6 +49,7 @@ PARTS = (
     "auth",
     "ui_features",
     "needs_you",
+    "phone_answers",
     "faults",
     "scrub",
     "schema",

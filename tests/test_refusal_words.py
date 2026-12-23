@@ -72,6 +72,11 @@ OLD = {
     "server_no_service": "Founderizer can't manage {server} because this server was connected without a connection "
                          "code.",
     "request_answered": "This request has already been answered.",
+    "fleet_mismatch": "this answer is for another fleet; open the current question",
+    "need_changed": "the question changed since it was shown; open the current question",
+    "need_expired": "the notice of this question is too old for an answer; open the current question",
+    "need_not_on_phone": "this question is answered in the app, not from a notice; open the current question",
+    "press_fields_missing": "this press did not say what it was shown; open the current question",
     "no_such_need": "Founderizer couldn't find this card in Needs you.",
     "card_changed": "This card has changed. Open it again to see the latest details.",
     "card_words_from_tool": "AI and other programs can only submit the answer the owner selected on this card. Send "

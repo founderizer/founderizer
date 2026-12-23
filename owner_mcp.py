@@ -645,6 +645,8 @@ NOT_TOOLS = {
                               "never as a field",
     "/ui/mcp/connect": "an MCP server's OAuth client, and a browser flow of the owner's own",
     "/ui/mcp/finish": "the authorization code of that flow",
+    "/ui/mobile/requests/{}": "a phone's read of whether its own press arrived: only the device that sent the press "
+                              "reads its receipt, and no tool of this server presses a card for a phone",
     "/ui/secrets/add": "the value of a login; for a new login or API key the app's program has save_secret, which "
                        "takes the value from a file or a pipe on this Mac, or has the app read the clipboard, and "
                        "never as a field",

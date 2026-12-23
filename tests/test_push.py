@@ -37,6 +37,11 @@ def member_tokens():
         return json.load(f)
 
 
+def collapse_of(nid):
+    """Apple's collapse id of this hub's ping for item nid, in the test records (generation test-generation)."""
+    return hub.ping_collapse(hub.kv_get("fleet_id"), "test-generation", nid)
+
+
 def load_tests(loader, _tests, _pattern):
     """Only this file's checks: the harness comes from test_mobile, whose own tests stay in their own file."""
     suite = unittest.TestSuite()
@@ -251,9 +256,14 @@ class Sender(PushCase):
         """What the phone's extension shows: the sealed part, opened with the phone's own key."""
         return json.loads(push.open_sealed(KEY, base64.b64decode(payload["sealed"])))
 
+    def said(self, payload):
+        """The sealed part without what it says of the decision (version, ping, ping_token, expires), which
+        test_phone_answer_receipts holds."""
+        return {k: v for k, v in self.opened(payload).items() if k not in ("version", "ping", "ping_token", "expires")}
+
     def test_the_ping_goes_through_our_side_with_the_entitlement_and_no_word_of_the_item(self):
         """A fleet that holds an entitlement still sends it as the bearer, as before Founderizer was free."""
-        self.give(self.enrolled(), seal=SEAL)
+        self.give(self.enrolled(), seal=SEAL, receipts=True)   # an app with buttons (phone_answer_receipts)
         nid = self.raise_item(options=["Pay €12 now", "Not this year"])
         t0 = hub.now()
         ping = self.sent()
@@ -263,7 +273,8 @@ class Sender(PushCase):
         self.assertEqual(got["path"], "/api/push")
         self.assertEqual(got["headers"]["authorization"], "Bearer " + ENTITLEMENT)
         body = got["body"]
-        self.assertEqual((body["token"], body["environment"], body["collapse"]), (TOKEN, "production", f"need-{nid}"))
+        self.assertEqual((body["token"], body["environment"], body["collapse"]),
+                         (TOKEN, "production", collapse_of(nid)))
         self.assertAlmostEqual(body["expires"], t0 + hub.PUSH_KEEP, delta=5)
         payload = body["payload"]
         self.assertEqual({k: v for k, v in payload.items() if k != "sealed"}, {
@@ -272,9 +283,9 @@ class Sender(PushCase):
                     "badge": 1}})
         for word in ("domain", "€12", "year", "Manager", "card"):      # nothing of the item, readable or not
             self.assertNotIn(word, got["raw"])
-        self.assertEqual(self.opened(payload), {"need": nid, "db": "test-generation", "title": "Manager",
-                                                "body": "Pay for the domain?",
-                                                "options": ["Pay €12 now", "Not this year"]})
+        self.assertEqual(self.said(payload), {"need": nid, "db": "test-generation", "title": "Manager",
+                                              "body": "Pay for the domain?",
+                                              "options": ["Pay €12 now", "Not this year"]})
 
     def test_a_phone_without_a_key_gets_the_banner_alone(self):
         self.give(self.enrolled())
@@ -332,12 +343,89 @@ class Sender(PushCase):
         self.assertEqual(self.opened(hub.ping_payload(dict(card, door_auto=None), "g", SEAL))["options"],
                          ["Set back to Auto", "Keep Full access"])
 
+    def collapse_again(self):
+        """The last ping queued again and sent: the collapse id that our side got for it."""
+        hub.q("UPDATE pings SET state='queued' WHERE id=(SELECT MAX(id) FROM pings)")
+        self.sent()
+        return self.side.got[-1]["body"]["collapse"]
+
+    def opaque(self, collapse, *raw):
+        """Apple's collapse id of an owner ping names nothing: 32 hexadecimal characters, inside Apple's 64 bytes, and
+        none of the fleet id or the generation that made it."""
+        self.assertRegex(collapse, r"\A[0-9a-f]{32}\Z")
+        self.assertLessEqual(len(collapse.encode()), 64)
+        for one in raw:
+            self.assertNotIn(one, collapse)
+
+    def test_two_fleets_with_the_same_item_number_give_the_phone_two_collapse_ids(self):
+        """Apple joins the alerts of one phone that have the same collapse id. Bug: the id was need-<number>, so a
+        phone of two fleets showed one alert for two fleets' items of the same number."""
+        self.give(self.enrolled(), seal=SEAL)
+        hub.kv_set("fleet_id", "0123456789abcdef")
+        nid = self.raise_item()
+        self.sent()
+        first = self.side.got[-1]["body"]["collapse"]
+        hub.kv_set("fleet_id", "fedcba9876543210")         # another fleet's hub, with the same records and number
+        other = self.collapse_again()
+        self.assertNotEqual(first, other)
+        self.opaque(first, "0123456789abcdef", "test-generation", f"need-{nid}")
+        self.opaque(other, "fedcba9876543210", "test-generation", f"need-{nid}")
+
+    def test_the_same_item_sent_again_keeps_its_collapse_id(self):
+        """A ping that goes again for the same item takes the place of the one before it, as need-<number> did, and
+        another item of the same records is another alert."""
+        self.give(self.enrolled(), seal=SEAL)
+        hub.kv_set("fleet_id", "0123456789abcdef")
+        nid = self.raise_item()
+        self.sent()
+        first = self.side.got[-1]["body"]["collapse"]
+        self.assertEqual([self.collapse_again(), self.collapse_again()], [first, first])
+        self.raise_item(title="Renew the certificate?")
+        self.sent()
+        self.assertNotEqual(self.side.got[-1]["body"]["collapse"], first)
+        self.opaque(first, "0123456789abcdef", "test-generation", f"need-{nid}")
+
+    def test_a_restored_copy_with_the_same_item_number_gives_another_collapse_id(self):
+        """A restore keeps the fleet id and the item numbers and makes a new generation (kv db_id): its ping of the
+        same number is another alert. Bug: need-<number> was the same before and after the restore."""
+        self.give(self.enrolled(), seal=SEAL)
+        hub.kv_set("fleet_id", "0123456789abcdef")
+        nid = self.raise_item()
+        self.sent()
+        before = self.side.got[-1]["body"]["collapse"]
+        hub.kv_set("db_id", "0a1b2c3d4e5f")                 # what a restore does (http_server's start)
+        hub.q("UPDATE pings SET db='0a1b2c3d4e5f' WHERE id=(SELECT MAX(id) FROM pings)")
+        after = self.collapse_again()
+        self.assertEqual(self.side.got[-1]["body"]["payload"]["db"], "0a1b2c3d4e5f")
+        self.assertNotEqual(before, after)
+        self.opaque(before, "0123456789abcdef", "test-generation", f"need-{nid}")
+        self.opaque(after, "0123456789abcdef", "0a1b2c3d4e5f", f"need-{nid}")
+
+    def test_the_collapse_id_fits_apples_64_bytes_for_any_fleet_id(self):
+        """Apple refuses a collapse id over 64 bytes. A hub with no fleet id, a cloud hub's id from hub.json, and a
+        long one give 32 characters each, and different ones."""
+        self.give(self.enrolled(), seal=SEAL)
+        nid = self.raise_item()
+        self.sent()
+        got = [self.side.got[-1]["body"]["collapse"]]
+        for fleet in ("c" * 36, "é" * 200):
+            hub.kv_set("fleet_id", fleet)
+            got.append(self.collapse_again())
+        for one in got:
+            self.opaque(one, "test-generation", f"need-{nid}", "c" * 36)
+        self.assertEqual(len(set(got)), 3)
+        for fleet, generation, need in ((None, None, 0), ("x" * 4096, "y" * 4096, 10 ** 30), ("", "", -1)):
+            self.opaque(hub.ping_collapse(fleet, generation, need))
+        # JSON keeps the three apart: no two inputs that run into each other as text give one id
+        self.assertNotEqual(hub.ping_collapse("ab", "c", 1), hub.ping_collapse("a", "bc", 1))
+        self.assertNotEqual(hub.ping_collapse(None, "g", 1), hub.ping_collapse("null", "g", 1))
+
     def test_the_managers_reply_under_a_card_rings_as_a_reply_with_no_button(self):
         """Needs clarification (owner API 1.272; the area's review of 20 November 2026): the ring of the manager's reply
         says that it replied, and its first words, and has no options, so that no press on the lock screen answers the
         card and closes it before the owner has read the reply. Bug: the reply rang with the card's own ping, whose
         buttons answer the card and which said nothing of a reply."""
-        self.give(self.enrolled(), seal=SEAL)
+        self.give(self.enrolled(), seal=SEAL, receipts=True)   # an app with buttons (phone_answer_receipts)
         hub.TEAM["agents"]["manager"]["title"] = "Customer Support"        # F16: the reply says the name, not the role
         nid = self.raise_item(options=["Pay €12 now", "Not this year"])
         self.sent()
@@ -346,13 +434,36 @@ class Sender(PushCase):
         hub.t_discuss_need("manager", {"need": f"N-{nid}", "text": "Not this year: nothing is paid until March."})
         ping = self.sent()
         got = self.side.got[1]["body"]
-        self.assertEqual((ping["kind"], ping["state"], got["collapse"]), ("talk", "sent", f"need-{nid}"))
-        self.assertEqual(self.opened(got["payload"]), {"need": nid, "db": "test-generation",
-                                                       "title": "Manager replied about: Pay for the domain?",
-                                                       "body": "Not this year: nothing is paid until March."})
+        self.assertEqual((ping["kind"], ping["state"], got["collapse"]), ("talk", "sent", collapse_of(nid)))
+        self.assertEqual(self.said(got["payload"]), {"need": nid, "db": "test-generation",
+                                                     "title": "Manager replied about: Pay for the domain?",
+                                                     "body": "Not this year: nothing is paid until March."})
+
+    def test_the_sealed_part_of_each_owner_ping_says_which_hub_sent_it(self):
+        """A phone of two hubs opens both hubs' pings with one seal key, so the sealed part of a card's ping and of a
+        reply's ping names the hub (its fleet id, which a wipe of the records keeps), and the open part does not. A
+        hub with no fleet id sends no `hub`. Bug: nothing in a ping says whose it is, and its buttons answer the hub
+        that the phone shows."""
+        self.give(self.enrolled(), seal=SEAL)
+        nid = self.raise_item(options=["Pay €12 now", "Not this year"])
+        self.sent()
+        self.assertNotIn("hub", self.opened(self.side.got[0]["body"]["payload"]))     # no fleet id yet
+        hub.kv_set("fleet_id", "0123456789abcdef")
+        card = self.side.got[0]["body"]["payload"]
+        need = hub.q1("SELECT * FROM needs WHERE id=?", (nid,))
+        for payload in (hub.ping_payload(need, "test-generation", SEAL),
+                        hub.ping_payload(need, "test-generation", SEAL, reply={"who": "manager", "text": "Soon."})):
+            self.assertEqual(self.opened(payload)["hub"], "0123456789abcdef")
+            self.assertEqual(set(payload), set(card))                   # the open part is as before
+            self.assertNotIn("0123456789abcdef", json.dumps({k: v for k, v in payload.items() if k != "sealed"}))
+        self.assertNotIn("sealed", hub.ping_payload(need, "test-generation"))     # a phone with no key: no part
+        hub.need_talk_said({"need": nid, "text": "Which one costs less?"})
+        hub.t_discuss_need("manager", {"need": f"N-{nid}", "text": "Not this year: nothing is paid until March."})
+        self.sent()
+        self.assertEqual(self.opened(self.side.got[1]["body"]["payload"])["hub"], "0123456789abcdef")
 
     def test_an_option_that_does_not_fit_a_button_opens_the_app(self):
-        self.give(self.enrolled(), seal=SEAL)
+        self.give(self.enrolled(), seal=SEAL, receipts=True)   # an app with buttons (phone_answer_receipts)
         fits = "Stop the task and keep what it has written so far."
         self.assertEqual(len(fits), hub.PUSH_BUTTON)
         self.raise_item(options=[fits, "Wait"])
@@ -404,7 +515,7 @@ class Sender(PushCase):
         hub.t_withdraw_need("manager", {"need": f"N-{closed}", "why": "DataFast is out of the site."})
         ping = self.sent()
         self.assertEqual((ping["kind"], ping["state"]), ("talk", "sent"))
-        self.assertEqual(self.opened(self.side.got[-1]["body"]["payload"]),
+        self.assertEqual(self.said(self.side.got[-1]["body"]["payload"]),
                          {"need": closed, "db": "test-generation", "body": "DataFast is out of the site.",
                           "title": "Manager replied about: Pay for the DataFast key?"})
 
@@ -437,7 +548,8 @@ class Sender(PushCase):
                          ("application/json", "founderizer-hub"))
         body = got["body"]
         self.assertEqual(sorted(body), ["collapse", "environment", "expires", "payload", "token"])
-        self.assertEqual((body["token"], body["environment"], body["collapse"]), (TOKEN, "production", f"need-{nid}"))
+        self.assertEqual((body["token"], body["environment"], body["collapse"]),
+                         (TOKEN, "production", collapse_of(nid)))
         self.assertAlmostEqual(body["expires"], t0 + hub.PUSH_KEEP, delta=5)
         self.assertEqual(body["payload"]["aps"]["alert"], {"title": "Needs you"})     # the one banner the route takes
         self.assertEqual(self.opened(body["payload"])["body"], "Pay for the domain?")
@@ -563,7 +675,7 @@ class Sender(PushCase):
                 self.assertEqual([(p["item"], p["state"], p["status"]) for p in self.pings()[-2:]],
                                  [(first, "sent", 200), (second, "sent", 200)])
                 self.assertEqual([one["body"]["collapse"] for one in self.side.got[before:]],
-                                 [f"need-{first}", f"need-{first}", f"need-{second}"])
+                                 [collapse_of(first), collapse_of(first), collapse_of(second)])
                 one, again = self.side.got[before]["body"], self.side.got[before + 1]["body"]
                 self.assertEqual({k: v for k, v in one.items() if k != "expires"},
                                  {k: v for k, v in again.items() if k != "expires"})           # as it was

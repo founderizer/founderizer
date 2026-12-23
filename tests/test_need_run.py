@@ -165,6 +165,23 @@ class Ran(RunCase):
         self.assertEqual(again["event_id"], first["event_id"])
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM events WHERE agent='manager' AND kind='say'")["n"], 1)
 
+    def test_a_run_names_no_phone_decision_so_a_changed_result_gets_no_receipt(self):
+        """Owner feature phone_answer_receipts (Hugo's point 3, T-13766): Run is the Mac's, and its press carries none
+        of the phone's decision fields: a `ran` with fleet, version, ping or action is a 400 that applies nothing, so a
+        retry with another exit status and output never gets a receipt. Bug: such a press was recorded, and its retry
+        with exit status 1 got the first 200 back as the same press."""
+        version = hub.decision_version(self.row())
+        body = {"request_id": str(uuid.uuid4()), "db": "test-generation", "fleet": None, "version": version}
+        for ran in ({"status": 0, "output": "ok\n"}, {"status": 1, "output": "failed\n"}):
+            with self.subTest(ran=ran):
+                code, got = self.request("/ui/needs/1", dict(body, ran=ran))
+                self.assertEqual(code, 400, got)
+                self.assertNotIn("receipt", got)
+        self.assertIsNone(self.row()["answer"])
+        self.assertIsNone(hub.q1("SELECT 1 FROM ui_requests WHERE need_id=1"))
+        code, got = self.run_answer()               # the Mac's press as it is sent, with none of them, still answers
+        self.assertEqual(code, 200, got)
+
     def test_an_answered_item_takes_no_second_run(self):
         self.assertEqual(self.run_answer()[0], 200)
         self.assertEqual(self.run_answer()[0], 409)
@@ -172,7 +189,8 @@ class Ran(RunCase):
     def test_only_the_mac_app_sends_a_run(self):
         app = "founderizer-swift/1/test"
         data = {"request_id": str(uuid.uuid4()), "db": "test-generation", "ran": {"status": 0, "output": ""}}
-        with patch.object(hub, "owner_device_at", lambda address: "iphone" if address == "100.64.0.99" else None):
+        with patch.object(hub, "owner_device_at", lambda address: "iphone" if address == "100.64.0.99" else None), \
+                patch.object(hub, "phone_key_refused", lambda device, device_key, where: None):    # no key here
             code, body = hub.phone_submit(data, app, need_id=1, address="100.64.0.99", device="iphone")
         self.assertEqual(code, 409, body)
         self.assertIn("on the Mac", body["error"])

@@ -1597,8 +1597,10 @@ class Resources(OwnerAPI):
         mail = self.give_card(title="Let Lead answer support@shop.test", why="It answers that mail.", options=None,
                               needs_access="gmail:support@shop.test", needs_level="send", needs_agent="lead")
         before = self.commits()
+        # a stand-in device with no enrolled key: the key that the route checked is not this test's (phone_key_refused)
         with patch.object(hub, "owner_device_at", lambda address: "phone" if address == "100.64.0.9" else None), \
-                patch.object(hub, "owner_device_class", lambda device: "iPhone" if device == "phone" else None):
+                patch.object(hub, "owner_device_class", lambda device: "iPhone" if device == "phone" else None), \
+                patch.object(hub, "phone_key_refused", lambda device, device_key, where: None):
             for card in (nid, mail):        # a repository, and a mailbox (F6 piece 2)
                 code, said = hub.phone_submit(self.command(choice=0), "a phone", card, address="100.64.0.9",
                                               device="phone")
@@ -1649,6 +1651,32 @@ class Resources(OwnerAPI):
         self.assertEqual(self.commits(), before + 1)
         self.assertEqual(tuple(hub.q1("SELECT hand, device FROM ui_requests WHERE request_id=?",
                                       (press["request_id"],))), ("device", "pc"))
+
+    def test_a_press_of_give_that_waited_while_the_pc_took_a_new_key_gives_nothing(self):
+        """The PC's Give passes the route's check of its key, and the name takes a new key before the turn that gives
+        (Hugo's point 1, T-13970): it gives nothing and writes no answer. Bug: the Give's turn checked the name and its
+        address alone, so the old key's press made the grant."""
+        self.reaches("acme/web")
+        nid = self.give_card()
+        hub.save_owner_device({"device": "pc", "label": "PC", "address": "127.0.0.6", "base_sha256": None})
+        key = hub.enroll_device("pc", hub.new_device_code("pc")["code"], kind="windows")["key"]
+        before = self.commits()
+        real = hub.need_gives
+
+        def between(need_id):           # after the route's check, before the turn of the hub's writes (kit_lock)
+            hub.need_gives = real
+            hub.enroll_device("pc", hub.new_device_code("pc")["code"], kind="windows")
+            return real(need_id)
+        hub.need_gives = between
+        try:
+            code, said = self.request(f"/ui/needs/{nid}", self.command(choice=0), {
+                "Content-Type": "application/json", "X-Fleet-Client": "founderizer-windows/1/test",
+                "Authorization": "Bearer " + key, "X-Test-Source": "127.0.0.6"})
+        finally:
+            hub.need_gives = real
+        self.assertEqual((code, said.get("code")), (403, "not_owner_device"), said)
+        self.assertNotIn("acme/web", self.committed()["agents"]["dev"].get("repos") or {})
+        self.assertEqual(hub.q1("SELECT answer FROM needs WHERE id=?", (nid,))["answer"], None)
 
     def test_give_on_a_card_gives_one_mailbox_drive_or_mcp_server_and_takes_none_away(self):
         """F6 piece 2: Give on a card for a mailbox gives that level of that mailbox to that agent at the owner's press,
@@ -1862,7 +1890,8 @@ class Resources(OwnerAPI):
             with patch.object(hub, "owner_device_at", lambda address: {"100.64.0.9": "phone", "100.64.0.8": "pc"}.get(
                     address)), patch.object(hub, "owner_device_class", lambda device: {"phone": "iPhone",
                                                                                        "pc": "Windows"}.get(device)), \
-                    patch.object(hub, "central_read", lambda t0=None: self.fail("a press that gives nothing read it")):
+                    patch.object(hub, "central_read", lambda t0=None: self.fail("a press that gives nothing read it")), \
+                    patch.object(hub, "phone_key_refused", lambda device, device_key, where: None):    # no key here
                 for address, error in (("100.64.0.9", hub.NEED_GIVE_KEY_WHERE),
                                        ("100.64.0.8", hub.NEED_GIVE_KEY_UNSIGNED)):
                     with self.subTest(address=address):

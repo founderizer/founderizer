@@ -91,6 +91,12 @@ WORDS = {
                          "code.",
     # an owner request (a Needs-you item)
     "request_answered": "This request has already been answered.",
+    # a phone's press that names what it was shown (owner feature phone_answer_receipts): it opens the current question
+    "fleet_mismatch": "this answer is for another fleet; open the current question",
+    "need_changed": "the question changed since it was shown; open the current question",
+    "need_expired": "the notice of this question is too old for an answer; open the current question",
+    "need_not_on_phone": "this question is answered in the app, not from a notice; open the current question",
+    "press_fields_missing": "this press did not say what it was shown; open the current question",
     "no_such_need": "Founderizer couldn't find this card in Needs you.",
     "card_changed": "This card has changed. Open it again to see the latest details.",
     # an AI session's words to a card that has its own answers (hub.request_hand "tool")

@@ -1555,6 +1555,18 @@ class Devices(test_ui_api.OwnerAPI):
         state = {t["id"]: t for t in self.call("/ui/state")[1]["tasks"]}
         self.assertEqual(state[parked]["parked_until"], heads[parked]["parked_until"])
 
+    def test_the_mobile_read_says_which_hub_it_is(self):
+        """The phone records each saved hub's fleet id at each read, the `hub` of that hub's pings, so that it answers a
+        ping at the hub that sent it. A hub with no fleet id gives none. Bug: the read says nothing of whose it is."""
+        status, state = self.call("/ui/mobile")
+        self.assertEqual(status, 200)
+        self.assertNotIn("fleet_id", state)
+        tag = hub.phone_mobile({}, None)[2]["ETag"]
+        hub.kv_set("fleet_id", "0123456789abcdef")
+        status, state = self.call("/ui/mobile")
+        self.assertEqual((status, state["fleet_id"]), (200, "0123456789abcdef"))
+        self.assertNotEqual(hub.phone_mobile({}, None)[2]["ETag"], tag)    # a phone that read before reads it again
+
     def test_a_registered_login_never_leaves_in_a_mobile_read(self):
         password, salt = "SyntheticPassword123", "synthetic-salt"
         hub.ins("INSERT INTO secrets(salt,hash,len) VALUES(?,?,?)",

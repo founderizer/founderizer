@@ -432,11 +432,18 @@ class UiRoutes:
     def ui_owner_device_push(self, device):
         """POST /ui/owner/devices/<device>/push (owner feature push): the phone's push token, from that phone itself,
         and its own key for what a ping says (sealed_push). The owner's Mac has no push token, and one device never
-        sets another's. The hub keeps the key once, with the token: the command's record keeps only its SHA-256."""
+        sets another's. The hub keeps the key once, with the token: the command's record keeps only its SHA-256.
+        Under LOCK, before it writes, the key that the route checked must still be the name's (phone_key_refused): a
+        registration that waited while the name took a new key (enroll_device) would put its token, its seal and its
+        receipts over the new setup's (Hugo's point 1, T-14001). The Refusal drops command_run's claim. The same check
+        runs under LOCK before the request_id's receipt is read (current), so a repeat that waited while the name took a
+        new key gets 403 and not the first result; and a claim of an ended setup (PUSH_CLAIM_ENDED) gets 403, also from
+        the new setup with the same body (Hugo's point 2, T-14019)."""
         given = {}
+        route = f"owner/devices/{device}/push"
 
         def read(data):
-            self.only(data, ("token", "environment", "seal"))
+            self.only(data, ("token", "environment", "seal", "receipts"))
             if self.request_device() != device:
                 raise Refusal(403, "a device gives its own push token, from its own address")
             token, environment, seal = data.get("token"), data.get("environment"), data.get("seal")
@@ -444,15 +451,28 @@ class UiRoutes:
                 raise ValueError("token must be the device token that Apple gave the app, in lowercase hexadecimal")
             if environment not in PUSH_ENVIRONMENTS:
                 raise ValueError("environment must be production or development")
+            given["key"] = self.ui_device_key()         # the key that ui_allowed checked, as phone_submit holds it
             body = {"device": device, "token": token, "environment": environment}
+            if "receipts" in data and not isinstance(data["receipts"], bool):    # 1 == True; null is no boolean
+                raise ValueError("receipts is true for an app that gives back what a ping showed with each press")
+            if data.get("receipts"):            # owner feature phone_answer_receipts: its pings may carry buttons
+                body["receipts"] = True
             if seal is not None:
                 push.seal_key(seal)
                 given["seal"] = seal
                 body["seal"] = hashlib.sha256(seal.encode()).hexdigest()
             return body
-        return self.ui_command(f"owner/devices/{device}/push", read,
-                               lambda body: save_push_token(device, body["token"], body["environment"],
-                                                            given.get("seal")))
+        def current(old=None):
+            where = "cloud-unix" if getattr(self, "cloud_socket", False) else self.client_address[0]
+            if self.ui_device != device or phone_key_refused(device, given.get("key"), where) or \
+                    (old is not None and old["route"] == route and old["body"] == PUSH_CLAIM_ENDED):
+                raise Refusal(403, code="not_owner_device", names={"address": where})
+
+        def save(body):
+            current()
+            return save_push_token(device, body["token"], body["environment"], given.get("seal"),
+                                   body.get("receipts", False))
+        return self.ui_command(route, read, save, before=current)
 
     def ui_owner_enroll(self):
         """POST /ui/owner/enroll: the device takes its key with the one-time code that the owner read on the Mac. It
@@ -516,6 +536,23 @@ class UiRoutes:
             return self.json(409, refusal_words.answer("hub_changed"))
         return self.json(*ask_card(first))
 
+    def ui_device_key(self):
+        """After ui_allowed said yes for an enrolled device (ui_device): the SHA-256 of the key that device_allowed
+        checked, which the request's replay, write and receipt read hold that name's enrolment to under LOCK
+        (phone_key_refused); None for the owner's computer."""
+        token = self.bearer() if self.ui_device is not None else None
+        return hashlib.sha256(token.encode()).hexdigest() if token else None
+
+    def ui_mobile_request(self, request_id, query):
+        """GET /ui/mobile/requests/<request_id>?db=<generation> (owner feature phone_answer_receipts): whether the
+        answer of this request arrived, for a phone whose response was lost (phone_receipt_read). Under /ui/mobile, so
+        a phone's credential reaches it (DEVICE_PATHS); a read of another generation is 409."""
+        if not self.ui_allowed():
+            return
+        if query.get("db") != kv_get("db_id"):
+            return self.json(409, refusal_words.answer("hub_changed"))
+        return self.json(*phone_receipt_read(request_id, self.ui_device, device_key=self.ui_device_key()))
+
     def ui_mobile_task(self, task_id, query):
         """GET /ui/mobile/task/<id>: one task in full, with its notes after the cursor, its holds and its outcomes
         (phone_task)."""
@@ -559,6 +596,13 @@ class UiRoutes:
         # repeat
         place = owner_place(self.ui_device)
         with LOCK:
+            # the key that ui_allowed checked must still be the name's, before the write and before a repeat: an
+            # upload that waited while the name took a new key (enroll_device) would leave the old setup's file, or
+            # its receipt, to the new one (phone_key_refused; Vera's B1, T-14018)
+            moved = phone_key_refused(self.ui_device, self.ui_device_key(),
+                                      "cloud-unix" if getattr(self, "cloud_socket", False) else self.client_address[0])
+            if moved:
+                return self.json(*moved)
             try:
                 with write_tx():
                     row_id = DB.execute("INSERT INTO attachments(id,request_id,name,mime,size,sha256,created,client,"
@@ -2556,7 +2600,7 @@ class UiRoutes:
         return self.json(200, scrub(answer), {"Cache-Control": "no-store"})
 
     def ui_command(self, route, read, act, limit=65536, keep=None, outside=None, kit=False, unlocked=False,
-                   receipt=None, ready=None, public=None, check_stored_db=False):
+                   receipt=None, ready=None, public=None, check_stored_db=False, before=None):
         """Owner task controls. The same UUID, generation and client rules as owner messages.
         An exact repeat returns the first result; a refused command leaves no record. keep(result): what the hub keeps
         of a result that must not be stored whole (a link code); a repeat returns that.
@@ -2627,7 +2671,7 @@ class UiRoutes:
             return self.json(e.status, refusal_body(e))
         return self.json(*command_run(route, request_id, client, data.get("db"), body, act, keep, outside,
                                       kit=kit, unlocked=unlocked, session=session, public=public,
-                                      check_stored_db=check_stored_db,
+                                      check_stored_db=check_stored_db, before=before,
                                       hand=request_hand(client, self.ui_device, None, None,
                                                       session), receipt=receipt, compact=compact, auto=auto))
 
@@ -2740,7 +2784,8 @@ class UiRoutes:
                                                        getattr(self, "_cloud_cert", None)) else None
         return self.json(*phone_submit(data, self.headers.get("X-Fleet-Client", "").strip(), need_id,
                                        None if cloud_tbs else self.client_address[0], session=session,
-                                       device=self.ui_device, cloud_tbs=cloud_tbs))
+                                       device=self.ui_device, cloud_tbs=cloud_tbs,
+                                       device_key=self.ui_device_key()))
 
     def ui_chat_apps(self, query):
         """GET /ui/chat-apps: Pause all, when the bridge last called, and each account."""

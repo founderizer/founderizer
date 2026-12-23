@@ -731,7 +731,10 @@ def cursor_value(kind, key, task_before, befores, mobile, limits=None, pages=Fal
     if kind == "needs":
         if row["answer"] is not None and (mobile or 0 <= row["id"] < befores.get(kind, 0)):
             return None
-        return need_view(row, pictured=pictured)
+        view = need_view(row, pictured=pictured)
+        # the phone's open card carries its decision version, as GET /ui/mobile gives it (phone_answer_receipts):
+        # a change of what the card means changes it in the delta too, and an earlier press of it is refused
+        return dict(view, version=decision_version(row)) if mobile else view
     if kind == "responsibilities":
         duty = duty_view(row)
         if befores:
@@ -2456,7 +2459,7 @@ def command_kept(route, request_id, client, keep, result):
 
 def command_run(route, request_id, client, db, body, act, keep=None, outside=None, kit=False, unlocked=False,
                 hand=None, session=None, receipt=None, compact=False, auto=False,
-                public=None, check_stored_db=False):
+                public=None, check_stored_db=False, before=None):
     """The receipt logic of one owner command (Handler.ui_command), after its caller checked who calls, the request's
     shape, its request_id (a UUID, lowercase) and its client, and read its body: (status, answer). An exact repeat
     returns the first result; a refused command leaves no record. keep(result): what the hub keeps of a result that
@@ -2466,6 +2469,10 @@ def command_run(route, request_id, client, db, body, act, keep=None, outside=Non
     or a function of the body that says it, when the act lets the git work of its commit_kit_file run without LOCK
     (Handler.ui_command says when); it is a kit command too. hand, session: request_hand of the command and its
     X-Fleet-Session, which its receipt keeps (ui_controls); a caller that gives no hand gets the one of its label.
+
+    before(old): under LOCK, before the receipt of the request_id is read (old: its ui_controls row, or None), a check
+    whose Refusal answers the call, a repeat too, and touches no row (ui_owner_device_push: the key that the route
+    checked must still be the name's, and a claim of an ended setup is no one's to repeat).
 
     public filters fresh and repeated Stop receipts. check_stored_db rejects a completed Stop claim from an
     earlier generation even when the caller supplied the current db.
@@ -2490,6 +2497,11 @@ def command_run(route, request_id, client, db, body, act, keep=None, outside=Non
             if db != kv_get("db_id"):
                 return 409, refusal_words.answer("hub_changed_sending")
             old = q1("SELECT * FROM ui_controls WHERE request_id=?", (request_id,))
+            if before is not None:
+                try:
+                    before(old)
+                except Refusal as e:
+                    return e.status, refusal_body(e)
             if old:
                 if (old["route"], old["body"], old["client"]) != (route, canonical, client) and not (
                         auto and receipt and receipt.revised and receipt_revision_only(old, route, client, hand, body)):
@@ -3643,21 +3655,31 @@ def job_message(data, client, request_id, session):
     return (200, job_answer(request_id, first, None, False, client, recipient))
 
 
-def phone_submit(data, client, need_id=None, address=None, connection=None, session=None, *, device, cloud_tbs=None):
+def phone_submit(data, client, need_id=None, address=None, connection=None, session=None, *, device, cloud_tbs=None,
+                 device_key=None):
     """POST /ui/messages and /ui/needs/<id> after the route's checks: the answer of phone_submit_once. A press that
     sends the email of its card comes back with no answer yet, once its checks passed and its record is written: the
     email goes out here, with no lock (need_draft_send), and the same press again waits for its end and then gets its
     answer."""
-    while True:
-        got = phone_submit_once(data, client, need_id, address, connection, session, device=device, cloud_tbs=cloud_tbs)
-        if not isinstance(got, dict):
-            return got
-        if "wait" not in got:
-            return need_draft_send(got["need"], got["event"])
-        got["wait"].wait()
+    # phone_answer_receipts: the press that this request makes, which the write of its answer row keeps (PHONE_PRESS):
+    # a copy of its body as it came, whose phone_pressed that write makes under LOCK
+    PHONE_PRESS.now = (str(data.get("request_id")).lower(), json.loads(json.dumps(data))) \
+        if isinstance(data, dict) and phone_decided(data) else None
+    try:
+        while True:
+            got = phone_submit_once(data, client, need_id, address, connection, session, device=device,
+                                    cloud_tbs=cloud_tbs, device_key=device_key)
+            if not isinstance(got, dict):
+                return phone_receipted(data, need_id, got)
+            if "wait" not in got:
+                return phone_receipted(data, need_id, need_draft_send(got["need"], got["event"]))
+            got["wait"].wait()
+    finally:
+        PHONE_PRESS.now = None
 
 
-def phone_submit_once(data, client, need_id=None, address=None, connection=None, session=None, *, device, cloud_tbs=None):
+def phone_submit_once(data, client, need_id=None, address=None, connection=None, session=None, *, device, cloud_tbs=None,
+                      device_key=None):
     """POST /ui/messages and /ui/needs/<id> after the route's checks (ui_allowed, the body's type and size):
     (status, answer), or a dict for phone_submit, which sends the email of a card. data: the JSON body; client: its
     X-Fleet-Client, stripped; address: the source address of the request, or None for a caller that is no device; its
@@ -3673,7 +3695,10 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
     owner removed in the meantime as the owner's computer, whose press gives, makes a team plan or counts as the Mac's
     yes. Each decision below takes this one. It is also the request's place (owner_place), which the row keeps
     (ui_requests.device) and which the message's files and the message that it corrects or edits must have (UI-API.md
-    1.351)."""
+    1.351). device_key: the SHA-256 of the key that the route checked for that device (Handler.ui_device_key), None
+    for no device: each replay and each write under LOCK holds the device to it (phone_key_refused), so a press that
+    waited while the owner gave the name a new key writes nothing and replays nothing (Hugo's point 1, T-13970). A
+    device with no key given is refused there."""
     if not client or len(client) > 128:
         return (400, {"error": "X-Fleet-Client is required (at most 128 characters)"})
     hand = request_hand(client, device, connection, None, session)
@@ -3821,6 +3846,9 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
         value = value.strip()
         if secret_hit(value):
             return (422, refusal_words.answer("login_as_text"))
+    shape = phone_decision_shape(data, need_id, choice)     # owner feature phone_answer_receipts
+    if shape:
+        return (400, {"error": shape})
     kind = "answer" if need_id is not None else "message"
     recipient = data.get("recipient", manager_name())
     replaces = data.get("replaces_request_id")
@@ -3850,6 +3878,10 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
     # other write of team.json comes between the grant's read and its commit, and no other answer of the item between
     # the grant and this one: its act cannot run without LOCK (kit_turn), because the press checked that the item is
     # open. A grant that fails writes no answer, and the manager hears every grant
+    with LOCK:      # a press that names what the phone was shown is checked before any of it applies, a Give too
+        stale = phone_fields_missing(data, need_id, device) or phone_decision_refusal(data, need_id, device, client, device_key)
+    if stale:
+        return stale
     ahead = None                        # the phone whose yes was checked before LOCK
     if yes is not None and (address or cloud_tbs is not None) and not getattr(GIVE_TURN, "on", False):
         # its signature's two checks run here, before LOCK (OpenSSL takes about 15 ms), and their answer is kept for
@@ -3869,9 +3901,13 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
         try:
             with kit_lock():
                 return phone_submit_once(data, client, need_id, address, connection, session, device=device,
-                                         cloud_tbs=cloud_tbs)
+                                         cloud_tbs=cloud_tbs, device_key=device_key)
         finally:
             GIVE_TURN.on, GIVE_TURN.vault = False, None
+    if need_id is not None and choice == 0 and getattr(GIVE_TURN, "on", False):
+        moved = phone_key_refused(device, device_key, "cloud-unix" if cloud_tbs is not None else address)
+        if moved:                       # under kit_lock: a key that the owner replaced gives nothing
+            return moved
     gave = need_give_press(need_id, request_id, data.get("db"), connection, address,
                            yes is not None or signed is not None, device, hand, cloud_tbs=cloud_tbs) \
         if need_id is not None and choice == 0 and getattr(GIVE_TURN, "on", False) else None
@@ -3895,7 +3931,8 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
         repo_ref = dict(repo_ref, check=handoff_check(repo_ref, recipient))
     with LOCK:
         if data.get("db") != kv_get("db_id"):
-            return (409, refusal_words.answer("hub_changed_sending"))
+            return phone_decision_refusal(data, need_id, device, client, device_key) or \
+                (409, refusal_words.answer("hub_changed_sending"))
         if recipient not in agents():       # a delete or a rename took the name while this message waited for it
             return (400, {"error": "recipient must name a configured agent"})
         if cloud_tbs is not None:
@@ -3905,6 +3942,9 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
             # a device that the owner removed while this request waited: what it sent changes nothing, as its next
             # request is refused (ui_allowed)
             return (403, refusal_words.answer("not_owner_device", address=address))
+        moved = phone_key_refused(device, device_key, "cloud-unix" if cloud_tbs is not None else address)
+        if moved:       # the name's key changed while this request waited: the write and the replay below are not its
+            return moved
         need = None
         if need_id is not None:
             need = DB.execute("SELECT * FROM needs WHERE id=?", (need_id,)).fetchone()
@@ -3931,6 +3971,10 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
             # and the files, and not the statement, which it neither keeps nor serves again
             replay = DB.execute("SELECT 1 FROM ui_requests WHERE request_id=? AND need_id=?",
                                 (request_id, need_id)).fetchone()
+            # again, in the hold that applies it, the enrollment's need of the fields too
+            stale = phone_fields_missing(data, need_id, device) or phone_decision_refusal(data, need_id, device, client, device_key)
+            if stale:
+                return stale
             if yes is not None and not replay:
                 if choice == 1 and host:        # door-modes step 4: Full access on <host>, his signed mode of it
                     wrong = door_mode_statement(need, yes)
@@ -4036,7 +4080,17 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
             # before ui_requests.device (NO_OWNER_PLACE) still gets its stored answer after the release
             stored = message_skills_read(old["skills"])
             went = need_proposal_exec(need) if need is not None else {}     # and the email of a card with the same text
+            # (phone_answer_receipts: and the press that named its decision, or none, as the row keeps it)
+            # an answer to a card is its own place's alone, as its receipt is (phone_receipt_read): a place that
+            # setup_ended cleared, or another place, gets no replay of it; a chat message keeps the check of the
+            # label alone (Hugo's point 2, T-13970). The owner's computer and a connected app (device None) keep
+            # the replay of a row of no place (NO_OWNER_PLACE: one of before ui_requests.device, or an older hub's
+            # after a rollback, also as SQL NULL: Hugo, T-14042), as the comment above says (Vera's N3, T-14000); a
+            # phone never gets it
             if (old["kind"], old["need_id"], old["text"], old["client"], old["recipient"], old["replaces_request_id"]) != (kind, need_id, said, client, recipient, replaces) or had != sorted(files + gives) or \
+                    old["pressed"] != phone_pressed(data) or \
+                    (need is not None and old["device"] != owner_place(device) and
+                     not (device is None and old["device"] in (NO_OWNER_PLACE, None))) or \
                     went.get("given", need_draft_given_hash(proposal_text)) != need_draft_given_hash(proposal_text):
                 return (409, refusal_words.answer("command_reused_content"))
             read_at = DB.execute("SELECT read_at FROM events WHERE id=?", (old["event_id"],)).fetchone()[0]

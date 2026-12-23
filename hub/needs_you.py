@@ -2403,7 +2403,8 @@ def mobile_state(generation, at=None, pages=False, pictured=True):
     asked = ask_names(tasks + recent)
     # the discussions and the earlier versions of all the items, read once (owner API 1.316: versions)
     needs_read = need_reads()
-    needs = [need_view(r, needs_read, pictured=pictured)
+    # owner feature phone_answer_receipts: each open card's decision version, which a press gives back
+    needs = [dict(need_view(r, needs_read, pictured=pictured), version=decision_version(r))
              for r in q("SELECT * FROM needs WHERE answer IS NULL ORDER BY id")]
     # D-7 item 2: an answered request card stays in its chat, folded to two lines, so the phone reads the newest
     # answered items too, oldest first. `needs` stays the open ones, which every phone already reads.
@@ -2411,7 +2412,7 @@ def mobile_state(generation, at=None, pages=False, pictured=True):
         "SELECT * FROM needs WHERE answer IS NOT NULL ORDER BY id DESC LIMIT ?", (MOBILE_ANSWERED,))]
     stops = chat_stops_newest()             # owner feature chat_stop: one read for all the agents
     waiting = chat_read_waiting(n for n, c in agents().items() if owner_chat(c, n) and agent_active(n))
-    return {"schema_version": 1, "db": generation, "time": now() if at is None else at,
+    answer = {"schema_version": 1, "db": generation, "time": now() if at is None else at,
             "manager_flag": manager_flag_shown(), "manager_warning": manager_warning(),
             "ui_features": app_features(pages),
             "agents": [mobile_agent(name, config, stops, waiting) for name, config in agents().items()],
@@ -2422,6 +2423,12 @@ def mobile_state(generation, at=None, pages=False, pictured=True):
             "chat_apps": {"paused": chat_paused()},
             "counts": {"tasks_open": len(tasks), "needs_open": sum(1 for n in needs if n.get("later_until") is None),
                        **row_counts()}}
+    # which hub this is, the `hub` of its pings' sealed part, so that a phone of two hubs records it
+    # for each hub that it saved and answers a ping at the hub that sent it. None while the hub has no fleet id.
+    fleet = kv_get("fleet_id")
+    if fleet:
+        answer["fleet_id"] = fleet
+    return answer
 
 
 def row_counts():

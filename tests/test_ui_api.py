@@ -604,6 +604,7 @@ TEMPLATE_MODULES = frozenset({
     "test_need_run", "test_needs_options", "test_offline", "test_older_rows", "test_older_tasks", "test_os_users",
     "test_outputs", "test_owner_key", "test_owner_key_rig", "test_owner_mcp", "test_page_kit", "test_page_routes",
     "test_page_store", "test_page_tools", "test_people", "test_people_apart", "test_person_scope",
+    "test_phone_answer_receipts",
     "test_provider_switch", "test_push", "test_question_chain", "test_raw_sweep", "test_read_checks",
     "test_refusal_words", "test_release_turns", "test_releases", "test_rename", "test_report_up", "test_resources",
     "test_responsibilities", "test_restart_task", "test_runtime_switch", "test_secret_notes", "test_send_rules",

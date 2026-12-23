@@ -289,10 +289,12 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "company_large",     # piece 4 of the company's logo (the Teams coordinator's D149 and D150): this hub's
                                     # POST /ui/company takes png128, the large logo beside the small one (UI-API.md
                                     # 1.398). Always listed, also with no Teams: the route itself says teams_off
-               "kept_logins"]       # design B1 of backlog item 25 (Miguel's card N-509, "Keep them, and show them in
+               "kept_logins",       # design B1 of backlog item 25 (Miguel's card N-509, "Keep them, and show them in
                                     # Secrets"): GET /ui/vault/kept, the secrets that a restore of an older copy kept
                                     # out of removal, and their Put back and Delete for good
                                     # (api/changes/kept_logins.md)
+               "phone_answer_receipts"]     # plan A-604, section 3: a phone's press names what it was shown and is
+                                    # checked at the hub, with one receipt (api/changes/phone_answer_receipts.md)
 # The junction: each lane adds its own feature name here, and /ui/state and /ui/mobile both answer with this one list.
 # Two names are not here because they are not always true: central_vault, which ui_features() adds only while the
 # central vault answers (central_ok), and contact_roles, only while the fleet setting contacts.v2 is on: the app

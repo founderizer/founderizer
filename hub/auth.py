@@ -590,6 +590,9 @@ def message_hand(hand, session):
 # lets nothing act.
 NO_OWNER_PLACE = "?"
 OWNER_COMPUTER_PLACE = "@computer"
+# The body of a push registration's claim (ui_controls) whose device setup ended (setup_ended, and the first migration
+# of phone_answer_receipts): its request_id stays taken, and a repeat of it gets 403 (ui_owner_device_push).
+PUSH_CLAIM_ENDED = '{"setup_ended": true}'
 
 
 def owner_place(device):
@@ -600,18 +603,36 @@ def owner_place(device):
 
 
 def place_cleared(device):
-    """Inside the caller's transaction: the files that no message took and the owner requests of the place `device`
-    lose it (NO_OWNER_PLACE). A device's place is its name, and a new device of the same kind gets the name again
+    """Inside the caller's transaction: the setup of the place `device` ends (setup_ended), and its cloud
+    certificates with it. A device's place is its name, and a new device of the same kind gets the name again
     ("iphone", "pc"), so a name that leaves a device (save_owner_device) and a name that the hub gives a device
     (enroll_new_device, a new one in save_owner_device) clears it: each one alone misses a removal or an addition
     through git, a restore or a reload of team.json, a stop between team.json's commit and these rows, and a request
     that passed ui_allowed before the removal (the review of 24 November 2026, rounds 3 and 4)."""
     in_transaction("place_cleared")
-    DB.execute("UPDATE attachments SET device=? WHERE device=? AND message IS NULL", (NO_OWNER_PLACE, device))
     # Track B · B1 (S-R1): also revoke any active cloud mTLS certs bound to this device name so an old phone's
     # cert can never reactivate if a new phone later receives the reused device name.
     cloud_cert_revoke_device_rows(device)
+    setup_ended(device)
+
+
+def setup_ended(device):
+    """Inside the caller's transaction: what the hub gave an earlier setup of the device name `device` acts for no
+    later one. Its owner requests lose the place (NO_OWNER_PLACE), and keep their request_id, so a press of an old
+    request_id is still that answer's replay or a refusal (phone_replay), and the receipt read (phone_receipt_read)
+    gives the new setup `none`; and its pings lose their random word and their buttons, so a notice of before is
+    need_expired and its card stays open, and a ping that is still queued gets a new word when it goes (send_ping).
+    A new key of the same name (enroll_device) and a name that leaves or reaches a device (place_cleared) end it: the
+    name stays, so each check by name (phone_decision_refusal) would take the old setup's rows (Vera's N1 and Hugo's
+    points 1 and 2, T-13924 and T-13925). Its files that no message took lose the place too, so the new setup's
+    message or answer that names one by its label gets 409 (owner_upload_rows), and its push registrations keep
+    their request_id but no body (PUSH_CLAIM_ENDED), so a repeat of one gets 403 and not the old setup's result, also
+    from the new setup with the same body (ui_owner_device_push; Vera's B1 and Hugo's point 2, T-14018 and T-14019)."""
+    in_transaction("setup_ended")
+    DB.execute("UPDATE attachments SET device=? WHERE device=? AND message IS NULL", (NO_OWNER_PLACE, device))
     DB.execute("UPDATE ui_requests SET device=? WHERE device=?", (NO_OWNER_PLACE, device))
+    DB.execute("UPDATE ui_controls SET body=? WHERE route=?", (PUSH_CLAIM_ENDED, f"owner/devices/{device}/push"))
+    DB.execute("UPDATE pings SET token=NULL, buttons=NULL WHERE device=?", (device,))
 
 
 def owner_device_key(device):
@@ -865,9 +886,12 @@ def enroll_device(device, code, signing=None, kind="iphone", address=None, code_
                 DB.execute("UPDATE owner_device_codes SET used=?, device=? WHERE id=?", (t0, device, row["id"]))
                 DB.execute("INSERT INTO owner_devices(device,sha256,created,last_seen,kind) VALUES(?,?,?,NULL,?) "
                            "ON CONFLICT(device) DO UPDATE SET sha256=excluded.sha256, created=excluded.created, "
-                           "last_seen=NULL, kind=excluded.kind", (device, hashlib.sha256(key.encode()).hexdigest(), t0,
-                                                                  kind))
+                           "last_seen=NULL, kind=excluded.kind, receipts=NULL",    # a new app says it again
+                           (device, hashlib.sha256(key.encode()).hexdigest(), t0, kind))
+                # and on its push token, which the enrollment keeps until the new app registers (Vera's M3, T-13765)
+                DB.execute("UPDATE owner_device_push SET receipts=NULL WHERE device=?", (device,))
                 DB.execute("DELETE FROM owner_device_tries WHERE device=?", (device,))
+                setup_ended(device)         # the old key's answers and notices are not the new key's
                 if signing:
                     DB.execute("INSERT INTO owner_device_signing(device,key,binding,created,recovery_key,"
                                "recovery_binding) VALUES(?,?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET "
@@ -1823,7 +1847,9 @@ def cloud_pair_device(device, label, kind, issued, request=None):
         with transaction():
             DB.execute("INSERT INTO owner_devices(device,sha256,created,last_seen,kind) VALUES(?,?,?,NULL,?) "
                        "ON CONFLICT(device) DO UPDATE SET sha256=excluded.sha256, created=excluded.created, "
-                       "last_seen=NULL, kind=excluded.kind", (device, hashlib.sha256(key.encode()).hexdigest(), t0, kind))
+                       "last_seen=NULL, kind=excluded.kind, receipts=NULL",        # a new app says it again
+                       (device, hashlib.sha256(key.encode()).hexdigest(), t0, kind))
+            DB.execute("UPDATE owner_device_push SET receipts=NULL WHERE device=?", (device,))   # Vera's M3
             cloud_cert_row(issued["tbs_sha256"], device, "device", issued["cn"], issued["not_after"], t0)
             DB.execute("DELETE FROM cloud_pairs WHERE created<?", (t0 - CLOUD_PAIR_KEEP,))
             if request is not None:
@@ -1857,6 +1883,9 @@ def cloud_pair_again(request_id, asked):
         raise Refusal(409, f"the device {device} of this pairing is gone or in use already: pair with a new "
                            f"request_id", extra={"code": "pair_used"})
     key = secrets.token_urlsafe(32)
+    # no setup_ended here: only a device that never called the hub (last_seen NULL, above) gets a new key this way,
+    # so no answer, push claim or upload of its own setup exists yet. A change that lets a device that called take
+    # this path must end its setup as enroll_device does (Vera's note 3, T-14116)
     with transaction():
         DB.execute("UPDATE owner_devices SET sha256=? WHERE device=?", (hashlib.sha256(key.encode()).hexdigest(),
                                                                        device))
@@ -2507,15 +2536,18 @@ def owner_seen_present(address, t0=None):
         PRESENT[address] = (now() if t0 is None else t0) + PRESENCE_HOLD
 
 
-def save_push_token(device, token, environment, seal=None):
+def save_push_token(device, token, environment, seal=None, receipts=False):
     """POST /ui/owner/devices/<device>/push: the token that Apple gave this phone, which the app sends at each start,
     and the phone's own key that seals what a ping says (sealed_push; an app from before it sends none). A new token
     replaces the old one with its key, and removing the device removes both. The icon's number that Apple took for
-    the old token is not known for a new one (badge_look)."""
-    q("INSERT INTO owner_device_push(device,token,environment,updated,seal) VALUES(?,?,?,?,?) ON CONFLICT(device) DO "
-      "UPDATE SET token=excluded.token, environment=excluded.environment, updated=excluded.updated, seal=excluded.seal, "
+    the old token is not known for a new one (badge_look). `receipts`: the app gives back what a ping showed with each
+    press (owner feature phone_answer_receipts), so its pings may carry buttons; each start says it again."""
+    q("INSERT INTO owner_device_push(device,token,environment,updated,seal,receipts) VALUES(?,?,?,?,?,?) "
+      "ON CONFLICT(device) DO UPDATE SET token=excluded.token, environment=excluded.environment, "
+      "updated=excluded.updated, seal=excluded.seal, receipts=excluded.receipts, "
       "badge=CASE WHEN owner_device_push.token=excluded.token THEN owner_device_push.badge END",
-      (device, token, environment, now(), seal))
+      (device, token, environment, now(), seal, 1 if receipts else None))
+    phone_device_receipts(device, receipts)     # and on the enrollment, which a token's end leaves alone
     BADGE_TRIED.pop(device, None)       # the app started again: one more try of a number that did not get through
     log("owner", f"the owner device {device} gave its push token ({environment})")      # never the token itself
     return {"device": device, "push": True, "environment": environment}
@@ -2547,8 +2579,8 @@ def queue_pings(kind, item):
     t0, generation = now(), kv_get("db_id")
     with transaction():
         for device in devices:
-            DB.execute("INSERT INTO pings(device,kind,item,db,state,created) VALUES(?,?,?,?,'queued',?)",
-                       (device, kind, item, generation, t0))
+            DB.execute("INSERT INTO pings(device,kind,item,db,state,created,token) VALUES(?,?,?,?,'queued',?,?)",
+                       (device, kind, item, generation, t0, ping_token()))
     PING_WAKE.set()
 
 
@@ -2614,7 +2646,7 @@ def push_words(text):
     return text if len(text) <= PUSH_TEXT else text[:PUSH_TEXT - 1].rstrip() + "…"
 
 
-def ping_payload(need, generation, seal=None, badge=None, reply=None):
+def ping_payload(need, generation, seal=None, badge=None, reply=None, ping=None, buttons=True):
     """What a ping carries for one Needs-you item. **Sealed** (the owner, 3 November 2026): our side and Apple carry
     the item's number, the hub's generation and a sealed part, and no word of the item. The banner that they see,
     "Needs you", is all that a phone shows when it cannot open that part; a device that gave no key, an app from
@@ -2630,45 +2662,45 @@ def ping_payload(need, generation, seal=None, badge=None, reply=None):
 
     `reply`: the manager's reply under the card (ping_reply, a row of need_talk). Its sealed part says "<Role> replied
     about: <title>", as the Mac's notice says it, over the reply's first words, **and has no options**: a press would
-    answer the card and close it before he has read the reply, and a tap opens the card, where the reply stands."""
+    answer the card and close it before he has read the reply, and a tap opens the card, where the reply stands.
+
+    The sealed part of both forms says which hub sent it, `hub`, this fleet's id (kv fleet_id), which a wipe of the
+    records does not change: a phone of two hubs shares one seal key between them, and it answers the hub that sent
+    the ping, not the hub that it shows. Sealed, so that our side and Apple cannot change where the answer goes. A hub
+    with no fleet id sends no `hub`.
+
+    `ping`: the row of the ping (send_ping). Its sealed part then says the card's decision version, the ping's id and
+    the end of its window (phone_ping_said), which a press from it gives back (owner feature phone_answer_receipts).
+    `buttons`: whether the phone gives them back (owner_device_push.receipts): an app from before cannot, and its
+    ping carries no options, so that a press from a notice never answers a card that changed since it was shown."""
     payload = {"need": need["id"], "db": generation,
                "aps": {"alert": {"title": PUSH_BANNER}, "sound": "default", "thread-id": "needs"}}
     if badge is not None:
         payload["aps"]["badge"] = badge
     if not seal:
         return payload
+    decided = phone_ping_said(need, ping) if ping is not None else {}
     if reply:
         said = {"need": need["id"], "db": generation, "body": push_words(reply["text"]),
                 "title": push_words(f"{shown_role(reply['who']) or PUSH_BANNER} replied about: {need_title(need)}")}
-        return sealed_ping(payload, said, seal)
-    said = {"need": need["id"], "db": generation, "title": shown_role(need["by"]) or PUSH_BANNER,
-            "body": push_words(need_title(need))}
-    options = need_options(need)
-    # the lane "Give on a card": no buttons for an item that carries its grant, whose Give the phone does not press;
-    # the lane "Give on the iPhone" (owner API 1.247): none for the door's card of a run either, whose Run it once
-    # signs a root script that a ping does not show (the owner's "Show the script" of 19 November 2026) and whose Full
-    # access only the Mac signs: a tap opens the card, which shows the script. It replaces the `no_button` of 1.245.
-    door_run = "door_host" in need.keys() and need["door_host"]
-    # owner API 1.285: and none for an item with pictures. A button on a notice shows words alone, and the owner must
-    # not choose an ad that they did not see: a tap opens the card, which shows the pictures.
-    pictured = "pictures" in need.keys() and need["pictures"]
-    # and none for a GitHub App card or an Add device card, whose first option starts on the Mac (a GitHub page, the
-    # Add device picture): a press of it on the lock screen closed the card and started nothing; nor for the card
-    # "Set <server> back to Auto?", whose first option only the owner key on the Mac signs (a phone's press is a 409)
-    on_mac = any(k in need.keys() and need[k] for k in ("github_app", "add_device", "door_auto"))
-    # owner API 1.404: and none for a card with steps, whose options are step 1's: a press of one that goes on would be
-    # refused, and a tap opens the card at its first question
-    stepped = "step_list" in need.keys() and need["step_list"]
-    # owner API 1.432: and none for a card with a draft email, whose "Send it" sends a text that a notice does not show
-    if 2 <= len(options) <= NEED_OPTIONS_MAX and all(len(o) <= PUSH_BUTTON for o in options) \
-            and scrub(options) == options and need_give_view(need) is None and not door_run and not pictured \
-            and not on_mac and not stepped and not need_proposal_draft(need):
+        return sealed_ping(payload, dict(said, **decided), seal)
+    said = dict({"need": need["id"], "db": generation, "title": shown_role(need["by"]) or PUSH_BANNER,
+                 "body": push_words(need_title(need))}, **decided)
+    # which cards a ping may carry buttons for: ping_buttons, whose answer send_ping keeps on the ping's row, and which
+    # a press from the ping meets again at the hub (phone_decision_refusal)
+    # a list: the options that the sender screened already (send_ping), carried as they are
+    options = buttons if isinstance(buttons, list) else ping_buttons(need, seal, reply, buttons)
+    if options:
         said["options"] = options         # the phone's notification content extension draws one button for each
     return sealed_ping(payload, said, seal)
 
 
 def sealed_ping(payload, said, seal):
-    """`payload` with `said` sealed with the phone's own key (seal), which its notification service extension opens."""
+    """`payload` with `said` sealed with the phone's own key (seal), which its notification service extension opens,
+    and with `hub` (this fleet's id) in `said` when the hub has one (ping_payload)."""
+    hub = kv_get("fleet_id")
+    if hub:
+        said = dict(said, hub=hub)
     sealed = push.seal(push.seal_key(seal), json.dumps(said, ensure_ascii=False, separators=(",", ":")).encode())
     payload["sealed"] = base64.b64encode(sealed).decode()
     payload["aps"]["mutable-content"] = 1
@@ -2770,6 +2802,24 @@ def owner_pings_now():
                                  f"device NOT IN ({','.join('?' * len(held))})", tuple(held))["n"]
 
 
+PING_COLLAPSE_LABEL = b"founderizer owner ping collapse v1"
+
+
+def ping_collapse(fleet, generation, need):
+    """Apple's collapse id of an owner ping (`collapse` of the push route, which our side puts in apns-collapse-id
+    unchanged): one notification for each Needs-you item of one fleet's records, so a ping that goes again, or a reply
+    under the same card, takes the place of the one before it on the phone. Apple joins the alerts of one phone that
+    have the same id, so the id is of this fleet (kv fleet_id, kept by a wipe and by a restore), of these records (the
+    generation, kv db_id, new at each wipe and each restore) and of the item: two fleets, or a restored copy, with the
+    same item number on one phone never take each other's place. It names none of them: 32 hexadecimal characters of
+    SHA-256 over a label of its own and the three, as JSON, so that no two inputs run into each other. It is no secret
+    and needs none: our side and Apple see the item number and the generation in the ping already, and the fleet id is
+    sixteen random hex characters. A hub with no fleet id yet takes null for it, and its generation still keeps it
+    apart. Its 32 bytes are well inside Apple's 64."""
+    said = json.dumps([fleet, generation, need], separators=(",", ":")).encode()
+    return hashlib.sha256(PING_COLLAPSE_LABEL + b"\0" + said).hexdigest()[:32]
+
+
 def send_ping():
     """Sends the oldest queued ping, through our side (push.py): with this fleet's entitlement as the bearer when it
     holds one, and with no Authorization header when it does not, because our side's route asks for no account. False
@@ -2830,6 +2880,31 @@ def send_ping():
         need = None if badge or nid is None else q1("SELECT * FROM needs WHERE id=?", (nid,))
         device = q1("SELECT * FROM owner_device_push WHERE device=?", (row["device"],))
         generation, channel, entitlement = kv_get("db_id"), release_channel(), entitlement_token()
+        if not badge and need is not None and device:
+            # phone_answer_receipts: what this send offers, on the row, in the hold that sends it: its random word (a
+            # row of before has none), the card's version that its sealed part says, and whether it carries buttons;
+            # a press from it is held to them (phone_decision_refusal). A send again says them again, and gets a new
+            # word when it offers another version or other buttons than the send before it, which a proxy's 502 may
+            # have delivered: that notice's word then passes no check of this offer (Hugo's point 2, T-13766). Its
+            # buttons need receipts both on the token and on the enrollment, which a new enrollment clears (Vera's M3)
+            enrolled = q1("SELECT receipts FROM owner_devices WHERE device=?", (row["device"],))
+            receipts = device["receipts"] and enrolled is not None and enrolled["receipts"]
+            # a send that comes after its window (a hub that was down) offers no buttons, which no press could use
+            # (Hugo, T-14054): it is a notice only
+            receipts = receipts and now() < row["created"] + PHONE_PRESS_WINDOW
+            # a door call's Yes counts from a phone only with its own signing key, which the Mac certified
+            # (phone_signed, in phone_submit): a phone with none gets a plain notice that opens the card, and keeps
+            # the buttons of every other card (the owner's AI session, M-155765)
+            if receipts and "door_call" in need.keys() and need["door_call"]:
+                receipts = q1("SELECT 1 FROM owner_device_signing WHERE device=? AND statement IS NOT NULL",
+                              (row["device"],)) is not None
+            version = decision_version(need)
+            buttons = 1 if ping_buttons(need, device["seal"], reply, receipts) else 0
+            same = row["token"] and row["version"] == version and row["buttons"] == buttons
+            row = dict(row, token=row["token"] if same else ping_token(), version=version, buttons=buttons)
+            device = dict(device, receipts=receipts)
+            q("UPDATE pings SET token=?, version=?, buttons=? WHERE id=?",
+              (row["token"], row["version"], row["buttons"], row["id"]))
         count = owner_count()
         if not badge:       # last, in the hold that made the row 'sending': owner_pings_now counts it from now on
             PING_FLIGHT["n"] += 1
@@ -2856,11 +2931,46 @@ def send_ping():
             # A ping that our side held back has its line in `error` while it is queued again, and keeps the day from
             # its making; a first try gets a day from now, as always.
             expires = (row["created"] if row["error"] else now()) + PUSH_KEEP
+            # buttons only of the offer that the hold saved on the row (its token is that offer's: a later screening
+            # may drop them but never add them), and only while a press from them still counts, read again after the
+            # payload is made, as its words wait for the lock (Hugo, T-14070 and T-14093). A notice past the window
+            # is made again as a plain notice, with a plain notice's day; a press of the row's offer is refused by the
+            # window all the same (phone_decision_refusal)
+            deadline = row["created"] + PHONE_PRESS_WINDOW
+            offer = bool(device["receipts"]) and "buttons" in row.keys() and bool(row["buttons"]) and now() < deadline
+            # the payload's screening, once: when it drops the offer's buttons inside the window, the row takes a plain
+            # offer of a new word before the notice goes, so that a resend that may carry them again (a proxy's 502)
+            # never shares the word of this plain notice (Hugo, T-14095)
+            options = ping_buttons(need, device["seal"], reply, offer) if offer else None
+            if offer and not options:
+                offer, plain = False, ping_token()
+                with LOCK:
+                    if q1("SELECT 1 FROM pings WHERE id=? AND token=? AND version=? AND buttons=1",
+                          (row["id"], row["token"], row["version"])):
+                        q("UPDATE pings SET token=?, buttons=0 WHERE id=?", (plain, row["id"]))
+                row = dict(row, token=plain, buttons=0)
+            payload = ping_payload(need, generation, device["seal"], count, reply, ping=row, buttons=options or [])
+            if offer and now() >= deadline:
+                offer = False
+                payload = ping_payload(need, generation, device["seal"], count, reply, ping=row, buttons=False)
+            if offer:                       # Apple keeps a notice with buttons no longer than that window
+                expires = min(expires, deadline)
+            # the row still holds the offer that this notice carries, and its buttons are still inside their window:
+            # a new setup of the device (setup_ended), a plain offer that could not be saved or a window that ended
+            # while the lock was awaited ends it, and the ping is queued again, to be made of what the row holds then.
+            # Read under the lock, and the call to our side after it, outside (Hugo, T-14106 and T-14115)
+            collapse = ping_collapse(kv_get("fleet_id"), generation, need["id"])
+            with LOCK:
+                if not q1("SELECT 1 FROM pings WHERE id=? AND state='sending' AND token IS ? AND version IS ? AND "
+                          "buttons IS ?", (row["id"], row["token"], row["version"], row["buttons"])) or \
+                        (offer and now() >= deadline):
+                    q("UPDATE pings SET state='queued' WHERE id=? AND state='sending'", (row["id"],))
+                    return True
             refused = None
             try:
-                status, reason = push.send(channel, entitlement, device["token"],
-                                           ping_payload(need, generation, device["seal"], count, reply),
-                                           device["environment"], collapse=f"need-{need['id']}", expires=expires)
+                status, reason = push.send(channel, entitlement, device["token"], payload,
+                                           device["environment"], expires=expires,
+                                           collapse=collapse)
                 got = push.outcome(status, reason, environment=device["environment"])
             except push.PushError as e:
                 refused, got = e, push.outcome(error=e, environment=device["environment"])

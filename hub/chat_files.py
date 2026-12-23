@@ -2869,7 +2869,11 @@ PROPOSAL_NOT_DRAWN = ("The owner's apps do not draw a proposal box yet. Nothing 
 #   - the owner's apps have their layout for it (lanes/area-needs-you-and-the-manager.md) and say NEED_DRAFT_DRAWN;
 #   - a live check that Gmail keeps the hub's Message-ID, which lanes/p1-t6.md holds open: the hub finds a lost send in
 #     Sent by it, and without it an email that went reads as one that did not go;
-#   - the Door area reads the piece that turns it on, by its hash, before it ships.
+#   - the Door area reads the piece that turns it on, by its hash, before it ships;
+#   - phone_answer_receipts (Hugo's point 4, T-13766): the pending send keeps its press (phone_pressed) and its
+#     request id, and the settlement writes that press, also at startup recovery, where no thread of phone_submit
+#     holds PHONE_PRESS: today a claimed send settled there keeps no press, and an exact retry gets 409. The request
+#     id is held while the send is pending too, as a collision fallback changes it and the receipt reads the first.
 NEED_PROPOSAL_SENDS = False
 NEED_DRAFT_DRAWN = "need_proposal_send"     # the name in APP_DRAWS of an app that shows the whole email
 NEED_PROPOSAL_HELD = ("Not done: the hub does not send a draft email from a card now. Put the email's sender, "
