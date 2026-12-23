@@ -3675,6 +3675,19 @@ class ChatSend(Base):
         self.assertTrue(error)
         self.assertIn("STOP: stale or invalid owner chat", text)
         self.assertEqual(self.records(), before)
+        # call_tool's fence stopped that call. The handler has its own, before a send and before a kept answer
+        call = {"person": "Kim", "text": "Hi", "request_id": str(uuid.uuid4()), "in_reply_to": asked["request_id"]}
+        stale = ("old-generation", "owner-chat", "1")
+        for case in ("a send", "a repeat of a call that went"):
+            with self.subTest(case):
+                hub.CALL.credential, before = self.credential, self.records()
+                with patch.object(hub.CALL, "context", stale, create=True):
+                    with self.assertRaisesRegex(hub.ToolError, "STOP: stale or invalid owner chat"):
+                        hub.t_message_contact("studio", dict(call))
+                self.assertEqual(self.records(), before)
+            text, error = hub.call_tool("studio", "message_contact", dict(call), test_chat_apps.CHAT)
+            self.assertFalse(error, text)
+        hub.q("DELETE FROM kv WHERE k LIKE 'seen:chat%'")       # the marks of the send above
         old, other = self.credential, self.new_chat("vps")
         self.credential = self.new_chat()
         for credential in ("", "f" * 64, old, other):            # none, unknown, ended, another agent's
@@ -3769,6 +3782,68 @@ class ChatSend(Base):
         self.warned(asked, 2)                                   # the new session read neither Pat's words nor the send
         self.assertEqual([k for k in self.marks() if first[:32] in k], [])      # the ended session's mark is gone
         self.sent(asked)
+
+    # ---- a chat that starts again between its send and its reply to the owner
+    def told_before(self, asked, first, *args, **more):
+        """The send is refused with the hub's line on what an earlier session sent (its answers `first`), which names
+        those messages and gives no word of the person or of a message."""
+        text = self.refused("earlier session of this chat already sent ", asked, *args, **more).lower()
+        line = text[text.index("an earlier session"):]
+        cms = [re.match(r"Sent as (CM-[0-9]+) to ", one).group(1).lower() for one in first]
+        self.assertIn(f"already sent {', '.join(cms)} there for this same message of the owner's "
+                      f"(m-{asked['event_id']}).", line)
+        self.assertIn("do not send it again: tell the owner that it is sent.", line)
+        self.assertNotIn("\n", line)
+        for word in ("walrus", "seal", "pat", "kim"):
+            self.assertNotIn(word, line)
+        return text
+
+    def test_a_chat_that_starts_again_is_told_what_it_sent_for_the_same_owner_message(self):
+        asked = self.asks()
+        self.assertNotIn("earlier session", self.warned(asked, 1))
+        first = self.sent(asked)                                # and the turn ends before tell_owner
+        self.credential = self.new_chat()
+        hub.CALL.credential = self.credential
+        text, error = hub.call_tool("studio", "read_messages", {}, test_chat_apps.CHAT)
+        self.assertFalse(error, text)
+        self.assertIn(asked["request_id"], text)                # the owner's message comes again
+        rid = str(uuid.uuid4())
+        text = self.told_before(asked, [first], request_id=rid)
+        self.assertIn("] not sent: 2 messages of your conversation with ", text)
+        self.assertEqual(self.told_before(asked, [first], request_id=rid), text)        # a repeat of the call too
+        second = self.sent(asked, text="And the seal list too.")        # another message of the same owner message
+        self.sent(asked, text="And the otter list.")            # and this session's own sends are no news to it
+        self.credential = self.new_chat()
+        third = hub.q1("SELECT MAX(id) AS n FROM conversation_messages WHERE who='agent'")["n"]
+        self.told_before(asked, [first, second, f"Sent as {hub.cm_ref(third)} to "])
+
+    def test_a_chat_that_starts_again_is_told_also_when_nothing_is_unread(self):
+        """Its send for another message of the owner's read the conversation first, and that notice, which is about
+        the other message, names no earlier send."""
+        asked = self.asks("Tell Kim that the walrus list is ready.")
+        first = self.sent(asked, "Kim")
+        self.credential = self.new_chat()
+        other = self.asks("Tell Kim that the seal list is ready.")
+        self.assertNotIn("earlier session", self.warned(other, 1, "Kim"))
+        self.sent(other, "Kim", text="The seal list is ready.")
+        text = self.told_before(asked, [first], "Kim")
+        self.assertRegex(text, r"^\[conversation c-[0-9]+\] not sent: an earlier session ")
+        self.sent(asked, "Kim", text="One more thing.")         # refused once
+
+    def test_a_send_that_failed_is_not_told_as_sent_to_the_next_session(self):
+        for state, told in (("failed", False), ("expired", False), ("unknown", True), ("read", True)):
+            with self.subTest(state=state):
+                asked = self.asks("Tell Kim that the walrus list is ready.")
+                first = self.send(asked, "Kim")[0]
+                if first.startswith("["):                       # the rounds after the first: a new session
+                    first = self.sent(asked, "Kim")
+                hub.q("UPDATE chat_out SET state=? WHERE id=(SELECT MAX(id) FROM chat_out WHERE kind='message')",
+                      (state,))
+                self.credential = self.new_chat()
+                if told:
+                    self.told_before(asked, [first], "Kim")
+                else:
+                    self.assertNotIn("earlier session", self.refused("Not sent: ", asked, "Kim"))
 
     def test_a_chat_reads_no_mark_of_a_task_and_leaves_none_to_it(self):
         tid, here = self.normal_task()

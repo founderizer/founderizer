@@ -4182,6 +4182,33 @@ def chat_seen_row(key, what, value):
             DB.execute("DELETE FROM kv WHERE k=?", (r["k"],))
 
 
+def chat_sent_what(cid, source):
+    """The name of a chat session's mark (SEEN_KEY) for the newest message in C-<cid> that it sent for the owner's
+    message `source`, or was told of (chat_sent_before)."""
+    return f"{conversation_seen_what(cid)}:M-{source['event_id']}"
+
+
+def chat_sent_before(key, cid, source):
+    """The ids of the messages that went in C-<cid> for the owner's message `source` from an earlier session of this
+    chat, and that the session `key` was not told of. A chat whose turn ended between its send and its reply reads the
+    owner's message again in its next session (t_read_messages), which knows nothing of the send. The conversation's
+    own mark does not show this: a send for another message of the owner's moves it past them. One that failed or
+    expired reached nobody, so it is none of them."""
+    return [r["id"] for r in read_rows(
+        "SELECT m.id FROM conversation_messages m LEFT JOIN chat_out o ON o.id=m.outbound WHERE m.conversation=? AND "
+        "m.who='agent' AND m.owner_request=? AND m.id>? AND COALESCE(o.state,'') NOT IN ('failed','expired') "
+        "ORDER BY m.id", (cid, source["request_id"], conversation_mark(key, chat_sent_what(cid, source)) or 0))]
+
+
+def chat_sent_words(sent, source):
+    """The hub's line on the messages of chat_sent_before: their numbers, and no word of the person or of them."""
+    one = len(sent) == 1
+    return (f"An earlier session of this chat already sent {', '.join(cm_ref(n) for n in sent)} there for this same "
+            f"message of the owner's (M-{source['event_id']}). If {'it says' if one else 'one of them says'} the same, "
+            f"do not send it again: tell the owner that it is sent. Only for another message that the owner asked for "
+            f"there, call message_contact again with a new request_id.")
+
+
 def chat_unread_words(conv, person, unread, more):
     """The refusal of a chat's send over messages that this chat has not read: how many and the time of the latest,
     with none of their words, names or files, since a person's words never reach the session that has the owner's. It
@@ -4215,7 +4242,8 @@ def t_message_contact(agent, a):
     read (owner_message, chat_send_check), and every check of the person, their conversation and the apps holds as in a
     task. Such a chat is told how many messages it has not read, and never what they say (chat_unread_words). One
     message of the owner's can ask for several sends, each with its own request_id, whose receipt binds that message,
-    the person, the text and the files."""
+    the person, the text and the files. When an earlier session of the chat sent there for the same message, the send
+    is refused once with the numbers of those messages, also when nothing is unread (chat_sent_before)."""
     in_chat = chat_context(agent)
     if in_chat:
         chat_send_fields(a)
@@ -4369,10 +4397,16 @@ def t_message_contact(agent, a):
         if conv and in_chat:
             unread, more = conversation_since(conv["id"], conversation_mark(key, what),
                                               narrowed=person_scope(person["id"], agent) is not None)
-            if unread:
-                said = chat_unread_words(conv, person, unread, more)
+            sent = chat_sent_before(key, conv["id"], source)
+            if unread or sent:
+                line = chat_sent_words(sent, source) if sent else ""
+                said = chat_unread_words(conv, person, unread, more) + (f"\n{line}" if line else "") if unread else \
+                    f"[conversation C-{conv['id']}] Not sent: {line[0].lower()}{line[1:]}"
                 with transaction():
-                    chat_seen_row(key, what, unread[-1]["id"])      # what was counted, and nothing after it
+                    if unread:
+                        chat_seen_row(key, what, unread[-1]["id"])      # what was counted, and nothing after it
+                    if sent:
+                        chat_seen_row(key, chat_sent_what(conv["id"], source), sent[-1])
                     keep_refusal(command, said, now())
                 conversation_head(conv["id"])
                 raise ToolError(said)
@@ -4444,6 +4478,7 @@ def t_message_contact(agent, a):
                              source["request_id"] if in_chat else None)).lastrowid
             if in_chat:
                 chat_seen_row(key, conversation_seen_what(conv["id"]), cm)
+                chat_seen_row(key, chat_sent_what(conv["id"], source), cm)
             elif key is not None and not own:       # its own message: read (conversation_since)
                 seen_row(key, conversation_seen_what(conv["id"]), cm)
             if waiting:
