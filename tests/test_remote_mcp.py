@@ -192,7 +192,7 @@ OLD_BROWSER_FILES = ("fleet.py", "threads.py", "usage.py", "acp_programs.py", "r
 
 
 class OldBrowserCopy(unittest.TestCase):
-    def load(self, remote_mcp_text=None):
+    def load(self, remote_mcp_text=None, gh_command_text=None):
         """`import lifecycle, fleet` in a folder of OLD_BROWSER_FILES (and its team.json, as the helper writes it), as a
         browser unit loads fleet.py there: the status, and which of the three names lifecycle has, or the error."""
         folder = Path(tempfile.mkdtemp(prefix="fleet-old-browser-copy-"))
@@ -203,6 +203,8 @@ class OldBrowserCopy(unittest.TestCase):
         (folder / "team.json").write_text('{"agents":{},"hub":""}\n')
         if remote_mcp_text is not None:
             (folder / "remote_mcp.py").write_text(remote_mcp_text)
+        if gh_command_text is not None:
+            (folder / "gh_command.py").write_text(gh_command_text)
         probe = ("import lifecycle, fleet; print(sorted(name for name in ('LOCAL_NAME_ENDINGS', 'mcp_address', "
                  "'mcp_remote') if hasattr(lifecycle, name)))")
         done = subprocess.run([sys.executable, "-E", "-s", "-B", "-c", probe], cwd=folder, capture_output=True,
@@ -226,6 +228,17 @@ class OldBrowserCopy(unittest.TestCase):
         code, _, said = self.load("LOCAL_NAME_ENDINGS = ()\n")
         self.assertNotEqual(code, 0)
         self.assertIn("cannot import name", said)
+
+    def test_a_browser_copy_without_gh_command_loads_and_any_other_fault_of_it_stops_the_load(self):
+        """No root helper copies gh_command.py, so fleet.py loads without it (a plain import would stop each browser
+        unit of each server); a broken one, or one that lacks a name, stops the load with its reason."""
+        self.assertEqual(self.load()[0], 0)
+        for text, why in (("import a_module_that_no_python_has\n", "No module named 'a_module_that_no_python_has'"),
+                          ("def cmd_gh(:\n", "SyntaxError"), ("GH = 1\n", "cannot import name")):
+            with self.subTest(text=text):
+                code, _, said = self.load(gh_command_text=text)
+                self.assertNotEqual(code, 0)
+                self.assertIn(why, said)
 
 
 KEY = "example-key-" + "0a1b2c3d" * 3             # a made-up key

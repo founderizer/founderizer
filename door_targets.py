@@ -2417,7 +2417,7 @@ def read_text(path, data):
 GITOPS_FORMS = ('the GitOps repository takes read <path>, list [<folder>], find "<words>" [<folder>] (words of more '
                 'than one part in quotes), push and rollback with a commit as content, sync <app> [prune], '
                 'cordon <node> and uncordon <node>, restart <deployment> of the namespace monitoring, and '
-                'sources, sources fix <app>... and sources apply <app>; and in '
+                'sources, sources fix <app>..., sources apply <app> and sources retire <file>; and in '
                 'one repository only, workflow-pr with whole workflow files as content, for a pull request from a '
                 'new branch of the door')
 # What list and find of the GitOps repository take (the owner's yes of 25 November 2026: a search over the files that
@@ -2503,13 +2503,25 @@ RESTART_FORM = (f"restart takes one argument, the name of a deployment of the na
 #                       the repository, which a person commits, brings that one field to the live Application. It asks
 #                       the cluster which tool it uses for the source, and refuses a plugin, and a field that differs
 #                       from the live one in anything else.
+#   sources retire <file>  an old Argo CD file that no cluster applies stops the key records as a live one does, and a
+#                       fix of it would be wrong: an apply of a name in it brings an old Application back. This gives
+#                       one such file the name <file>.retired, with the same bytes, which Argo CD and the rule read as
+#                       no manifest. The door reads git and not the cluster, so it is the owner's card each time
+#                       (sources_retire). It makes no secret in the file safe.
 # From the fix until its apply has passed, no key record passes in that repository (sources_due of door.py): the
 # cluster can still render the folder in the old way.
 SOURCE_WORKFLOW = "door-apply-source.yml"
 SOURCE_INPUT = "application"            # its one input
 SOURCES_MOST = 40                       # Applications of one fix
-SOURCES_FORM = (f"sources takes nothing, for a read; fix and 1 to {SOURCES_MOST} names of Applications, each once; or "
-                "apply and one name. It takes no content")
+SOURCES_FORM = (f"sources takes nothing, for a read; fix and 1 to {SOURCES_MOST} names of Applications, each once; "
+                "apply and one name; or retire and one file. It takes no content")
+# What retire reaches: a .yaml, .yml or .json file below _config/, by its one plain path, and never one of the folder
+# whose files a cluster runs, which this table names for each repository by the SHA-256 of its owner/repo in lower
+# case (as WORKFLOW_FORM_REPOS). A repository that is not in it has no such form: the door cannot tell its old files.
+LIVE_FOLDERS = {"48479bb9e49516f760d0de2a660c277a154cb5ec21ecc5b365b77d21ea391e4a": "_config/hetzner"}
+RETIRE_PATH = re.compile(r"_config/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:yaml|yml|json)")
+RETIRED = ".retired"
+RETIRED_SHOWN = 10                      # names of Applications in the words of its card
 SOURCE_ADDED = re.compile(r" *(?:directory:|include: '\*'|helm:|releaseName: '[a-z0-9][a-z0-9.-]{0,52}')")
 # the fixed workflow file of each call that dispatches one: what a github target never runs as its own workflow
 FIXED_WORKFLOWS = dict(NODE_WORKFLOWS, restart=RESTART_WORKFLOW, sources=SOURCE_WORKFLOW)
@@ -3081,13 +3093,19 @@ def only_typed(old, new):
 
 
 def decide_sources(access, entry, repo, target, args, content, lookups):
-    """The three calls on the sources of the Applications (above SOURCE_WORKFLOW): the read, the fix, a commit that
-    the render box writes and the door checks as any commit, and the apply, one run of the fixed workflow."""
+    """The four calls on the sources of the Applications (above SOURCE_WORKFLOW): the read, the fix, a commit that
+    the render box writes and the door checks as any commit, the apply, one run of the fixed workflow, and the new
+    name of an old file."""
     names = args[1:]
-    if content is not None or args and (args[0] not in ("fix", "apply") or len(set(names)) != len(names) or
+    if content is not None or args and (args[0] not in ("fix", "apply", "retire") or len(set(names)) != len(names) or
                                         not 1 <= len(names) <= (SOURCES_MOST if args[0] == "fix" else 1) or
-                                        not all(APP_NAME.fullmatch(name) for name in names)):
+                                        args[0] != "retire" and not all(APP_NAME.fullmatch(name) for name in names)):
         return refused(SOURCES_FORM, target=target)
+    if args[:1] == ["retire"]:
+        try:
+            return sources_retire(access, entry, repo, target, names[0], lookups)
+        except (KeyError, TypeError, AttributeError, ValueError, RecursionError):
+            return refused("the door could not read what reads this file", target=target, route="again")
     if args[:1] == ["apply"]:
         return Decision("own", f"an apply of the source's type of the Application {names[0]} through {SOURCE_WORKFLOW}",
                         target=target, window="deploy",
@@ -3169,6 +3187,81 @@ def sources_fix(access, entry, repo, target, names, report, lookups):
     return d
 
 
+def sources_retire(access, entry, repo, target, path, lookups):
+    """The decision on a commit that gives one old Argo CD file the name <file>.retired, with the same bytes: always the
+    owner's (kind full), for this path and these bytes, because no read of git says that no cluster runs what the file
+    holds. Whatever git does say against it is refused with no card. The words of the card name the file and its
+    Applications, and never a line of it: such a file can hold a Secret. No object of the file is kept as removed by
+    this commit (commit_objects), so a later prune of one stays the owner's."""
+    live, new = LIVE_FOLDERS.get(hashlib.sha256(repo.casefold().encode()).hexdigest()), path + RETIRED
+    if not live:
+        return refused(f"the door's code names no folder of the live Applications of {repo}, so it retires no file "
+                       f"there", target=target)
+    if not RETIRE_PATH.fullmatch(path) or len(new) > PATH_MOST:
+        return refused("retire takes the path of one .yaml, .yml or .json file below _config/", target=target)
+    if path.casefold().startswith(live.casefold() + "/"):
+        return refused(f"{path} is in {live}, the folder of the live Applications", target=target)
+    if source_path_refused(path, access) or source_path_refused(new, access):
+        return refused("the file is in a place that the door gives no agent, so it does not write it", target=target)
+    if never_path(path) or never_path(new):
+        return refused(f"{path} is under the commit rules", target=target)
+    if not lookups.get("retire") or not lookups.get("head_tree"):
+        return refused("the door has no render box here, so it cannot tell what reads the file", target=target,
+                       route="again")
+    kinds = lookups["head_tree"]()
+    if kinds.get(path) != "file":
+        return refused(f"{path} is no file at the head of the branch", target=target)
+    if new.casefold() in {known.casefold() for known in kinds}:
+        return refused(f"{new} is there already, so the door writes nothing: a person looks at the two files",
+                       target=target)
+    old = lookups["base_file"](path)
+    if old is None:
+        return refused(f"the door cannot read the bytes of {path} at the head of the branch", target=target)
+    files = [(path, None, "100644"), (new, old, "100644")]
+    why = paths_clash(files) or head_refused(files, lookups)
+    if why:
+        return refused(why, target=target)
+    plan = {"repo": repo, "files": files, "branch": entry.get("branch"), "checks": True,
+            "message": f"Retire {path}: the same bytes under the name {new}"}
+    set_parent(plan, lookups)
+    report = lookups["retire"](files)
+    if not isinstance(report, dict) or not report.get("ok"):
+        why = (report.get("why") or report.get("skip")) if isinstance(report, dict) else "the box gave no report"
+        return refused(f"the door could not read what reads {path}: {why}", target=target, route="again")
+    if plan.get("parent") != report.get("head"):
+        return refused("the branch moved while the door read it", target=target, route="again")
+    if "held" in report:
+        return refused(f"{path} keeps its name: {report['held']}", target=target)
+    why = tag_scan_refusal(report) or declared_refusal(report, files)
+    if why:
+        return refused(why, target=target)
+    names, twice = report["retired"], report["retired_twice"]
+
+    def shown(names):
+        return ", ".join(names[:RETIRED_SHOWN]) + (
+            f" and {len(names) - RETIRED_SHOWN} more" if len(names) > RETIRED_SHOWN else "")
+    both = f" Another file of the repository holds {len(twice)} of these names too: {shown(twice)}. The cluster may " \
+           f"still have such a name, as that other file gives it." if twice else ""
+    d = Decision("full", f"the new name {new} for {path}, with the same bytes (SHA-256 "
+                         f"{hashlib.sha256(old).hexdigest()}), so that Argo CD and the rule of the key records read it "
+                         f"no more. It holds {len(names)} Application{'s' if len(names) != 1 else ''}: "
+                         f"{shown(names)}. The door reads git and not the cluster: this is right only when the cluster "
+                         f"has none of these Applications any more, because key records can pass after it.{both} It "
+                         f"looks for no workflow or script that names the file. It makes no "
+                         f"secret safe: one that the file holds is as open as before, until its key is changed",
+                 target=target, window="deploy", plan=plan)
+    if owner_change(report, files):         # with_owner shows lines of the file, which this card never does
+        d.why += f"; and the commit changes what {DOOR_DECLARATION} gives the owner"
+    d = with_generated(d, report, lookups, files, plan, target, lines=False)     # a generator can read the file too
+    why = (paths_clash(d.plan["files"]) or head_refused(d.plan["files"], lookups) or
+           gitattributes_refused(d.plan["files"])) if d.kind != "refused" else None
+    if why:
+        return refused(why, target=target)
+    if d.kind != "refused":     # the agent sent no bytes: the owner's yes is to each byte that the door commits
+        d.hash_content = b"".join(p.encode() + b"\0" + (data or b"") + b"\0" for p, data, _mode in d.plan["files"])
+    return d
+
+
 # ---------------------------------------------------------------- the files that a repository generates (X3)
 #
 # A GitOps repository can name, in DOOR_DECLARATION at HEAD, files that its own generator writes from the rest of the
@@ -3196,10 +3289,10 @@ def declared_refusal(report, files):
     return None
 
 
-def with_generated(d, report, lookups, files, plan, target):
+def with_generated(d, report, lookups, files, plan, target, lines=True):
     """The decision on a GitOps commit with the files that its repository generates. d: the decision on the commit's
     own files. Each written file joins the commit, and its bytes join what the call hash covers, so that the owner's yes
-    is to those bytes too."""
+    is to those bytes too. lines: False where the card shows no line of a file (sources_retire), only how many."""
     if d.kind == "refused":
         return d
     if report is None:
@@ -3221,10 +3314,11 @@ def with_generated(d, report, lookups, files, plan, target):
                            f"fails the repository's checks", target=target)
         written.append((g["path"], base64.b64decode(g["content"]), "100644"))
         if g["status"] != "removes":
-            lines = " | ".join(line.strip()[:GEN_LINE] for line in g["added"])
+            said = "; it gains: " + " | ".join(line.strip()[:GEN_LINE] for line in g["added"])
             more = g["gained"] - len(g["added"])
-            changes.append(f"{g['path']} gains {g['gained']} lines and loses {g['removed']}; it gains: {lines}"
-                           + (f" | and {more} lines more" if more > 0 else "") if g["gained"] else
+            said += f" | and {more} lines more" if more > 0 else ""
+            changes.append(f"{g['path']} gains {g['gained']} lines and loses {g['removed']}{said if lines else ''}"
+                           if g["gained"] else
                            f"{g['path']} loses {g['removed']} lines, and lines of it move")
     if not written:
         return d
@@ -4825,18 +4919,25 @@ def secret_rule(before, after, where, named=True, pool=None, words=None, card_at
     return None, cards
 
 
+# GitHub's SSH where port 22 is closed: its one other host, at this port, for this user, with owner/name after it
+GITHUB_443 = re.compile(r"ssh://git@ssh\.github\.com:443/([^/:\s?#]+/[^/:\s?#]+?)(?:\.git)?")
+
+
 def same_repository(url, repo):
     """True when an Application's repoURL names this repository (owner/name on GitHub), in any of git's forms. The
     host is GitHub's own and stands first, after an optional scheme of git's network (https, http, ssh, git) and
     user: another host with the same owner and name (or one such as evilgithub.com, github.com.example.com,
     example.com/github.com, file://github.com or evil.com\\@github.com) is another repository, whose chart the door
-    never read."""
+    never read. No address with a port is this repository but GITHUB_443."""
     if not isinstance(url, str):
         return False
     u = url.strip()
     if not u or not u.isascii() or "\\" in u or "?" in u or "#" in u or \
             any(ord(c) < 0x21 or ord(c) == 0x7f for c in u):
         return False
+    found = GITHUB_443.fullmatch(u)
+    if found:
+        return found.group(1).lower() == repo.lower()
     if "://" in u:
         try:
             parts = urllib.parse.urlsplit(u)

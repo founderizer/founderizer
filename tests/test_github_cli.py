@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """The GitHub CLI of the task sessions (fleet.ensure_gh, 10 November 2026): the helper puts the pinned gh in
 ~/.local/bin of its own OS user, from GitHub's release archive, held to the archive's SHA-256 and to its program's,
-with no root; and its gh shim (fleet.ensure_gh_shim, 5 December 2026), which runs `fleet.py gh` as plain gh. Temporary
+with no root; and its gh shim (fleet.ensure_gh_shim, 5 December 2026), which runs gh_command.py as plain gh. Temporary
 folders, archives and stand-in programs made here only: no download, no real ~/.local/bin, no hub."""
+import ast
 import hashlib
 import inspect
 import io
@@ -22,6 +23,7 @@ import zipfile
 from unittest.mock import patch
 
 import fleet
+import gh_command
 from leftovers import scratch_home
 from release_server import vendor_programs
 
@@ -462,7 +464,7 @@ class GitHubCLI(unittest.TestCase):
 
     def test_the_helper_puts_its_gh_shim_in_a_folder_of_its_own_once(self):
         """The helper's gh shim (fleet.ensure_gh_shim), written at each start of the helper: a program in
-        ~/.local/bin/fleet-gh that runs this checkout's `fleet.py gh` with every word, written whole at mode 755 and
+        ~/.local/bin/fleet-gh that runs this checkout's gh_command.py with every word, written whole at mode 755 and
         left as it is at the next start. Its folder is its own, so only a session whose PATH names it
         (integration_env) runs it as plain gh, and no Mac box writes it (MAC_NO_WRITE holds ~/.local/bin)."""
         shim = os.path.join(self.bin, "fleet-gh", "gh")
@@ -473,8 +475,11 @@ class GitHubCLI(unittest.TestCase):
         finally:
             os.umask(mask)
         with open(shim) as f:
-            self.assertEqual(f.read(), "#!/bin/sh\nexec " + shlex.join(
-                [sys.executable, os.path.join(fleet.KIT, "fleet.py"), "gh"]) + ' "$@"\n')
+            text = f.read()
+        small, whole = os.path.join(fleet.KIT, "gh_command.py"), os.path.join(fleet.KIT, "fleet.py")
+        self.assertEqual(text, f"#!/bin/sh\n[ -f {shlex.quote(small)} ] && exec "
+                         + shlex.join([sys.executable, "-I", "-S", small]) + ' "$@"\nexec '
+                         + shlex.join([sys.executable, whole, "gh"]) + ' "$@"\n')
         self.assertEqual(os.stat(shim).st_mode & 0o777, 0o755)
         before = os.stat(shim)
         self.assertFalse(fleet.ensure_gh_shim())                # the next start writes nothing
@@ -488,7 +493,7 @@ class GitHubCLI(unittest.TestCase):
         self.assertLess(source.index("ensure_ops()"), source.index("ensure_gh_shim()"))
 
     def test_plain_gh_through_the_shim_runs_the_real_gh_with_the_renewed_token_and_never_itself(self):
-        """A session whose PATH has the shim's folder first runs plain gh: the shim runs `fleet.py gh` (fleet.cmd_gh),
+        """A session whose PATH has the shim's folder first runs plain gh: the shim runs gh_command.py (cmd_gh),
         which passes over the shim's folder and every gh that is the shim itself (a link to it in another folder),
         runs the next gh with the renewed token of the repository that the call is for, and gives it a PATH without
         the shim's folder. With no gh but the shim, it says so and ends: it never runs itself again, which a wait
@@ -521,6 +526,94 @@ class GitHubCLI(unittest.TestCase):
                               timeout=60)
         self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
         self.assertIn("gh is not on this machine's PATH", done.stderr)
+
+    def test_the_shim_starts_the_small_file_alone_and_fleet_py_only_in_a_release_without_it(self):
+        """Python compiles its main file at each start, so each gh through fleet.py took 81 MB. The shim starts
+        gh_command.py: with a space in its path and no fleet.py beside it, it still runs gh. That file imports only
+        these small modules of the standard library, never fleet.py or lifecycle.py, and no variable of Python's and no
+        module of the folder that a session works in changes it. After a step back to a release without the file, the
+        same shim runs that release's `fleet.py gh`."""
+        kit = os.path.join(self.root, "a kit")
+        os.makedirs(kit)
+        shutil.copy(os.path.join(fleet.KIT, "gh_command.py"), kit)
+        with patch.object(fleet, "KIT", kit):
+            self.assertTrue(fleet.ensure_gh_shim())
+        with open(self.target, "w") as f:
+            f.write('#!/bin/sh\necho "$GH_TOKEN|$*"\n')
+        os.chmod(self.target, 0o755)
+        with open(os.path.join(self.empty, "json.py"), "w") as f:
+            f.write("raise SystemExit('a module of the working folder ran')\n")
+        tokens = {"acme/web": "ghs_" + "b" * 36}
+        env = {"HOME": self.home, "PATH": os.pathsep.join([fleet.gh_shim_folder(), self.bin, "/usr/bin", "/bin"]),
+               "FLEET_GIT_TOKENS": json.dumps(tokens), "PYTHONPATH": self.empty}
+
+        def run():
+            done = subprocess.run(["gh", "run", "list", "-R", "acme/web", "--jq", "a b"], env=env, cwd=self.empty,
+                                  capture_output=True, text=True, timeout=60)
+            return done.returncode, done.stdout.strip(), done.stderr
+        self.assertEqual(run(), (0, f"{tokens['acme/web']}|run list -R acme/web --jq a b", ""))
+        with open(os.path.join(kit, "gh_command.py")) as f:
+            tree = ast.parse(f.read())
+        names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names} | \
+            {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+        self.assertEqual(names, {"json", "os", "re", "shutil", "subprocess", "sys"})
+        os.remove(os.path.join(kit, "gh_command.py"))
+        with open(os.path.join(kit, "fleet.py"), "w") as f:
+            f.write("import sys\nprint('fleet.py', *sys.argv[1:])\n")
+        env.pop("PYTHONPATH")
+        self.assertEqual(run(), (0, "fleet.py gh run list -R acme/web --jq a b", ""))
+
+    def test_the_small_file_and_fleet_py_gh_answer_the_same_with_the_words_from_before_the_move(self):
+        """An old shim runs `fleet.py gh` in a new tree until the helper's next start, and a session without the shim
+        runs it by its start text: both ways give the same status, output and words, which are those of cmd_gh when
+        fleet.py held it. One copy of the rules serves both, and its one constant that lifecycle.py also holds is the
+        same there."""
+        self.assertIs(fleet.session_tokens, gh_command.session_tokens)
+        self.assertIs(fleet.cmd_gh, gh_command.cmd_gh)
+        self.assertEqual((gh_command.GITHUB_TOKEN.pattern, gh_command.GITHUB_TOKEN.flags),
+                         (fleet.GITHUB_TOKEN.pattern, fleet.GITHUB_TOKEN.flags))
+        self.assertIn("gh_command.py", fleet.PROTECTED)
+        os.makedirs(self.bin)
+        with open(self.target, "w") as f:
+            f.write('#!/bin/sh\necho "$GH_TOKEN|$*"\nexit 4\n')
+        os.chmod(self.target, 0o755)
+        web, first, renewed = "ghs_" + "b" * 36, "ghs_" + "a" * 36, "ghs_" + "d" * 36
+        for name, text in (("held", json.dumps({"tokens": {"acme/web": renewed}, "first": renewed})),
+                           ("broken", '{"tokens": '), ("list", "[]"), ("closed", "{}")):
+            with open(os.path.join(self.root, name), "w") as f:
+                f.write(text)
+        os.chmod(os.path.join(self.root, "closed"), 0)
+        path = os.pathsep.join([self.bin, "/usr/bin", "/bin"])
+        start = {"HOME": self.home, "PATH": path, "GH_TOKEN": first, "FLEET_GIT_TOKENS": json.dumps({"acme/web": web})}
+        call, other = ["run", "list", "-R", "acme/web"], ["run", "list", "-R", "other/repo"]
+        none = ("fleet.py gh: this session holds no token for other/repo (its repositories are in FLEET_REPOS), so gh "
+                "runs with GH_TOKEN as it is.\n")
+
+        def file(name):
+            return {"FLEET_GIT_TOKENS_FILE": os.path.join(self.root, name)}
+        cases = [("the renewed file", file("held"), call, renewed, ""),
+                 ("no repository", file("held"), ["api", "graphql"], renewed, ""),
+                 *((name, file(name), call, web, "") for name in ("missing", "broken", "list", "closed")),
+                 ("another repository", file("held"), other, first, none),
+                 ("tokens that are no JSON", {"FLEET_GIT_TOKENS": "{"}, other, first, ""),
+                 ("no tokens", {"FLEET_GIT_TOKENS": ""}, call, first, ""),
+                 ("a value that is no token", {"FLEET_GIT_TOKENS": '{"other/repo": "a b"}'}, other, first, none)]
+        small = [sys.executable, "-I", "-S", os.path.join(fleet.KIT, "gh_command.py")]
+        whole = [sys.executable, os.path.join(fleet.KIT, "fleet.py"), "gh"]
+
+        def run(program, words, env):
+            done = subprocess.run([*program, *words], env=env, cwd=self.empty, capture_output=True, text=True,
+                                  timeout=60)
+            return done.returncode, done.stdout, done.stderr
+        for name, extra, words, token, said in cases:
+            for program in (small, whole):
+                with self.subTest(case=name, program=program[-1]):
+                    self.assertEqual(run(program, words, dict(start, **extra)),
+                                     (4, f"{token}|{' '.join(words)}\n", said))
+        for program in (small, whole):
+            with self.subTest(case="no gh", program=program[-1]):
+                self.assertEqual(run(program, call, dict(start, PATH=self.empty)),
+                                 (1, "", "fleet: gh is not on this machine's PATH\n"))
 
     def start(self, window):
         """integration_env of a task start of dev, whose two repositories GitHub gives two tokens (the hub sends the

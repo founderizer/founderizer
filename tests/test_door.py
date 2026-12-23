@@ -142,7 +142,8 @@ def load_tests(loader, _tests, _pattern):
                                                     SecretReferences, SecretReferencePath, StoreFacts, StoreKeyPass,
                                                     StoreKeyRendered, StoreKeyRecords, RepoReach, LongLines,
                                                     ErrorLines, YamlTags, RenderBoxUnit, RenderBoxLive, FolderWrites,
-                                                    GitHubTree, WorkflowForm, WorkflowFormRun, Sources)
+                                                    GitHubTree, WorkflowForm, WorkflowFormRun, Sources,
+                                                    RetiredFiles)
                               for name in cls.__dict__ if name.startswith("test_"))
 
 
@@ -11273,6 +11274,9 @@ class SignedRenderDoor(RenderDoor):
     def setUp(self):
         super().setUp()
         self.tools = dict(self.tools, ruby=[sys.executable, "-I"])
+        self.owner_signs()
+
+    def owner_signs(self):
         from test_vault_central import OWNER_C, owner_sign
         self.sign = owner_sign
         data = json.loads(json.dumps(ACCESS))
@@ -15894,7 +15898,8 @@ class Sources(DoorCase):
 
         def commit(hub, plan):          # the commit is made: it is the tree at the head from now on
             self.plans.append(plan)
-            self.head(dict(self.tree, **{path: data.decode() for path, data, _mode in plan["files"]}))
+            self.head(dict(self.tree, **{path: data if data is None else data.decode()
+                                         for path, data, _mode in plan["files"]}))
             hub.commit_sha, hub.commit_branch = "c2", "master"
             return "committed c2"
         patcher = patch.object(door.GitHub, "commit", commit)
@@ -15903,8 +15908,11 @@ class Sources(DoorCase):
         self.head(UNTYPED)
 
     def head(self, tree):
-        self.tree = dict(tree)
-        for path, text in tree.items():
+        "The tree at the head from now on: these files and no other one. None: the file is gone."
+        for path in self.tree:
+            self.answers.pop(("GET", f"{self.API}/contents/{path}?ref=master"), None)
+        self.tree = {path: text for path, text in tree.items() if text is not None}
+        for path, text in self.tree.items():
             data = text if isinstance(text, bytes) else text.encode()
             self.answers[("GET", f"{self.API}/contents/{path}?ref=master")] = (
                 200, {"encoding": "base64", "content": base64.b64encode(data).decode()})
@@ -15998,6 +16006,91 @@ class Sources(DoorCase):
         self.head(dict(UNTYPED, **{SITE_PATH: UNTYPED[SITE_PATH].replace("by hand", "by a person")}))
         self.sources("fix", *UNTYPED_NAMES)
         self.assertNotEqual(self.door.record.after(0)[-1]["sha256"], first)
+
+    def test_github_s_ssh_address_on_port_443_is_this_repository_and_no_look_alike_is(self):
+        """The Applications of a cluster that reaches GitHub over port 443 name ssh.github.com, GitHub's own second
+        address of its SSH. The bug: that address was another repository, so the door typed none of those sources.
+        Only that one form counts: each address that differs from it in one part is another repository still."""
+        at_443 = "ssh://git@ssh.github.com:443/one-org/cluster"
+        for url, same in ((at_443 + ".git", True), (at_443, True),
+                          ("ssh://git@ssh.github.com:443/One-Org/Cluster.git", True),
+                          # another repository of GitHub, another path
+                          ("ssh://git@ssh.github.com:443/one-org/other.git", False),
+                          ("ssh://git@ssh.github.com:443/other-org/cluster.git", False),
+                          ("ssh://git@ssh.github.com:443/x/one-org/cluster.git", False),
+                          ("ssh://git@ssh.github.com:443//one-org/cluster.git", False),
+                          ("ssh://git@ssh.github.com:443/one-org/cluster.git/../other.git", False),
+                          (at_443 + ".git/", False), (at_443 + ".git.git", False), (at_443 + "%2egit", False),
+                          (at_443 + ".git?x", False), (at_443 + ".git#x", False), (at_443 + ".git\nx", False),
+                          # another port, and none
+                          ("ssh://git@ssh.github.com/one-org/cluster.git", False),
+                          ("ssh://git@ssh.github.com:/one-org/cluster.git", False),
+                          ("ssh://git@ssh.github.com:22/one-org/cluster.git", False),
+                          ("ssh://git@ssh.github.com:4430/one-org/cluster.git", False),
+                          ("ssh://git@ssh.github.com:0443/one-org/cluster.git", False),
+                          ("ssh://git@github.com:443/one-org/cluster.git", False),
+                          # another host
+                          ("ssh://git@ssh.github.com.example.com:443/one-org/cluster.git", False),
+                          ("ssh://git@evil.ssh.github.com:443/one-org/cluster.git", False),
+                          ("ssh://git@evilssh.github.com:443/one-org/cluster.git", False),
+                          ("ssh://git@sshxgithub.com:443/one-org/cluster.git", False),
+                          ("ssh://git@ssh.githubxcom:443/one-org/cluster.git", False),
+                          ("ssh://git@example.com:443/ssh.github.com/one-org/cluster.git", False),
+                          ("ssh://git@ssh.github.com:443@example.com/one-org/cluster.git", False),
+                          ("ssh://git@example.com@ssh.github.com:443/one-org/cluster.git", False),
+                          ("ssh://git@example.com\\@ssh.github.com:443/one-org/cluster.git", False),
+                          # another user, and none
+                          ("ssh://root@ssh.github.com:443/one-org/cluster.git", False),
+                          ("ssh://git:x@ssh.github.com:443/one-org/cluster.git", False),
+                          ("ssh://ssh.github.com:443/one-org/cluster.git", False),
+                          # another scheme, and none
+                          ("https://git@ssh.github.com:443/one-org/cluster.git", False),
+                          ("https://ssh.github.com:443/one-org/cluster.git", False),
+                          ("git://git@ssh.github.com:443/one-org/cluster.git", False),
+                          ("xssh://git@ssh.github.com:443/one-org/cluster.git", False),
+                          ("git@ssh.github.com:443/one-org/cluster.git", False),
+                          ("git@ssh.github.com:one-org/cluster.git", False),
+                          ("ssh.github.com:443/one-org/cluster.git", False)):
+            with self.subTest(url=url):
+                self.assertEqual(door_targets.same_repository(url, "one-org/cluster"), same)
+        # a chart at that address that the door rendered whole decides its Application's values, as one at github.com
+        # does; one at another port is a chart that the door never read (no helm here: the report is written out)
+        app = ["argocd/stack.yaml", "Application", "stack", "argocd"]
+        report = {"units": {"helm:charts/stack": {"kind": "helm", "ok": True, "root": "charts/stack", "apps": [app]}}}
+        decided = door_targets.rendered_by(report, "one-org/cluster")
+        for url, same in ((HERE_URL, True), (at_443 + ".git", True), (at_443.replace(":443", ":22"), False)):
+            with self.subTest(rendered=url):
+                self.assertEqual(decided({"repoURL": url, "path": "charts/stack"}, app), same)
+        self.assertFalse(decided({"repoURL": at_443, "path": "charts/stack", "targetRevision": "v1"}, app))
+
+    def test_a_source_at_github_s_ssh_address_on_port_443_gets_its_type_and_a_look_alike_gets_none(self):
+        """The Applications of a cluster can name GitHub's SSH on port 443. The bug: the read called them another
+        repository, and the fix refused each one. The address stays as it is, and the read still prints none."""
+        at_443 = "ssh://git@ssh.github.com:443/one-org/cluster.git"
+        tree = {path: text.replace(HERE_URL, at_443) for path, text in UNTYPED.items()}
+        self.head(tree)
+        said, text = self.read()
+        self.assertEqual({view["repository"] for one in said["applications"] for view in one["sources"]}, {"this"})
+        self.assertNotIn("github.com", text)
+        got = self.sources("fix", *UNTYPED_NAMES)
+        self.assertEqual((got["ok"], got["kind"]), (True, "own"), got)
+        self.assertEqual({path for path, _data, _mode in self.plans[0]["files"]},
+                         {SITE_PATH, OPERATOR_PATH, JOBS_PATH, PAIR_PATH, FLAT_PATH})
+        self.assertEqual(self.tree[SITE_PATH], tree[SITE_PATH].replace(
+            "path: apps/site\n", "path: apps/site\n    " + TYPE_LINES.format("    ")))
+        said, _text = self.read()
+        self.assertFalse([view for one in said["applications"] for view in one["sources"] if "rule" in view])
+        self.assertEqual(said["wait_for_apply"], sorted(UNTYPED_NAMES))
+        for url in (at_443.replace(":443", ":22"), at_443.replace(".com", ".com.example.com"),
+                    at_443.replace("git@", "root@"), at_443.replace("ssh:", "https:")):
+            with self.subTest(url=url):
+                self.head(dict(UNTYPED, **{SITE_PATH: UNTYPED[SITE_PATH].replace(HERE_URL, url)}))
+                site = next(one for one in self.read()[0]["applications"] if one["name"] == "site")
+                self.assertEqual(site["sources"][0]["repository"], "another")
+                got = self.sources("fix", "site")
+                self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
+                self.assertIn("another repository", got["why"])
+        self.assertEqual(len(self.plans), 1)
 
     def test_a_key_record_passes_only_after_each_fix_and_its_apply(self):
         """The whole way, and the hole in it: git names the type, and the cluster still has the old source, which a
@@ -16178,3 +16271,368 @@ class Sources(DoorCase):
                          ("refused", f"{SITE_PATH} is a secret path of the GitOps repository"))
         got = self.call(ONE, GITOPS, "read", SITE_PATH)
         self.assertEqual(got["kind"], "refused", got)
+
+
+OLD_PATH, RETIRED_PATH = "_config/old/backup.yaml", "_config/old/backup.yaml.retired"
+# an old copy of two live Applications that nothing reads, with a Secret, a carriage return and no line end
+OLD = (argo_app("gone-a", SITE.replace("apps/site", "apps/gone-a")) + "---\n" +
+       argo_app("gone-b", SITE.replace("apps/site", "charts/gone-b")) + "---\n"
+       "apiVersion: v1\nkind: Secret\nmetadata:\n  name: old-key\nstringData:\n  word: inline-word\n"
+       "# kept: \u00e9 \r\n# end")
+
+
+class RetiredFiles(Sources):
+    """sources retire <file> (23 December 2026): an old Argo CD file outside the live folder stops every key record of
+    the owner's, since its Applications name no type. The door gives it the name <file>.retired with the same bytes, on
+    the owner's card for that one file and those bytes. (load_tests takes the tests of this class alone.)"""
+    github_commit = staticmethod(door.GitHub.commit)        # before the stand-in of Sources
+    yes, owner_signs = SignedRenderDoor.yes, SignedRenderDoor.owner_signs
+
+    def setUp(self):
+        super().setUp()
+        # create: the first run of these tests was on a door that has no such form
+        patcher = patch.object(door_targets, "LIVE_FOLDERS",
+                               {hashlib.sha256(b"one-org/cluster").hexdigest(): "_config/live"}, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.owner_signs()
+        self.old = dict(UNTYPED, **{OLD_PATH: OLD})
+
+    def retire(self, path=OLD_PATH):
+        return self.sources("retire", path)
+
+    def card(self, path=OLD_PATH):
+        "The refusal that only the owner's yes to this exact call lifts."
+        got = self.retire(path)
+        self.assertEqual((got["ok"], got["kind"], got.get("route")), (False, "refused", "yes"), got)
+        return got
+
+    def test_the_owners_yes_gives_the_file_its_new_name_and_a_key_record_then_passes(self):
+        """The whole way. The bugs: a rename with no card, a card that shows a value or a line of the file, a byte of
+        the file that changes, another file in the commit, and an old file that still stops the key records."""
+        self.head(self.old)
+        self.assertTrue(self.sources("fix", *UNTYPED_NAMES)["ok"])
+        for name in UNTYPED_NAMES:
+            self.door.sources_due("one-org/cluster", done=name)
+        before = self.tree
+        self.assertIn("an external-secrets kind", self.key()["why"])        # the old file alone stops it
+        got = self.card()
+        for words in (OLD_PATH, RETIRED_PATH, hashlib.sha256(OLD.encode()).hexdigest(),
+                      "2 Applications: gone-a, gone-b", "git and not the cluster", "makes no secret safe",
+                      "the cluster has none of these Applications any more", "no workflow or script"):
+            self.assertIn(words, got["why"])
+        for words in ("inline-word", "old-key", "github.com", "by hand", "kept:"):
+            self.assertNotIn(words, json.dumps(got))
+        self.assertEqual(len(self.plans), 1)                                # the fix, and no commit without the yes
+        self.yes(got["call"])
+        got = self.retire()
+        self.assertEqual((got["ok"], got["kind"]), (True, "approved"), got)
+        self.assertEqual((self.plans[1]["files"], self.plans[1]["parent"]), (
+            [(OLD_PATH, None, "100644"), (RETIRED_PATH, OLD.encode(), "100644")], HEAD_SHA))
+        self.assertEqual(self.tree, dict({p: t for p, t in before.items() if p != OLD_PATH}, **{RETIRED_PATH: OLD}))
+        said, _text = self.read()
+        self.assertFalse({"gone-a", "gone-b"} & {one["name"] for one in said["applications"]})
+        self.assertEqual((said["stops"], said["any_file_rule"], said["wait_for_apply"]), ([], None, []))
+        got = self.key()
+        self.assertEqual((got["ok"], got["kind"]), (True, "own"), got)
+        self.assertEqual(self.call(ONE, GITOPS, "read", RETIRED_PATH)["kind"], "refused")   # as every file of _config
+        self.assertEqual(self.call(ONE, GITOPS, "push", content=change((RETIRED_PATH, "x\n")))["kind"], "refused")
+        self.head(before)
+        self.card()                                                         # his yes was for one commit
+
+    def test_the_owners_yes_is_to_one_file_and_its_bytes(self):
+        """The bug: a yes to one card that lets another file, or other bytes, through. A change elsewhere in git asks
+        for no second card: the door made each of its checks again on the new head."""
+        self.head(self.old)
+        call = self.card()["call"]
+        self.yes(call)
+        copy_path = "_config/old/copy.yaml"
+        for what, more, path in (
+                ("one letter of a value", {OLD_PATH: OLD.replace("inline-word", "inline-ward")}, OLD_PATH),
+                ("a line end", {OLD_PATH: OLD + "\n"}, OLD_PATH),
+                ("a carriage return", {OLD_PATH: OLD.replace("\r", "")}, OLD_PATH),
+                ("the same bytes in another file", {copy_path: OLD}, copy_path)):
+            with self.subTest(what=what):
+                self.head(dict(self.old, **more))
+                self.assertNotEqual(self.card(path)["call"], call)
+        self.assertEqual(self.plans, [])
+        self.head(dict(self.old, **{"README.md": "news\n"}))
+        got = self.retire()
+        self.assertEqual((got["ok"], got["kind"]), (True, "approved"), got)
+
+    def test_a_file_that_something_reads_or_that_is_no_old_file_keeps_its_name(self):
+        """No card can come of these, so nobody is asked to say yes to one. The bugs: a live file that leaves git's
+        count, a file at the new name that is written over, and a folder, a chart or a link that loses its file."""
+        self.head(self.old)
+        self.card()                     # none of the cases below is refused for another reason than its own
+        site = SITE.replace("apps/site", "{0}")
+        at = "_config/live/more.yaml"
+        values = ("  sources:\n    - repoURL: https://charts.example.com\n      chart: store\n      helm:\n"
+                  "        valueFiles:\n          - {0}\n" + f"    - repoURL: {HERE_URL}\n      ref: here\n")
+        below, live, here = "below _config/", "folder of the live Applications", "is there already"
+        reads, unknown, changes = "the folder that holds it", "only a cluster knows", "changes an Application"
+        child = {"boot/child.yaml": argo_app("child", SITE)}
+        change_path = ("patches:\n  - target:\n      kind: Application\n    patch: '[{\"op\": \"replace\", "
+                       "\"path\": \"/spec/source/path\", \"value\": \"_config/old\"}]'\n")
+        cases = (
+            ("the new name is there", {RETIRED_PATH: "x"}, here),
+            ("the new name is there in other letters", {"_config/old/Backup.yaml.RETIRED": "x"}, here),
+            ("the new name is a folder", {RETIRED_PATH + "/x": "x"}, here),
+            ("a live file", {}, live, SITE_PATH),
+            ("the live folder in other letters", {"_config/LIVE/site.yaml": OLD}, live, "_config/LIVE/site.yaml"),
+            ("a file outside the place of the Applications", {"apps/old/backup.yaml": OLD}, below,
+             "apps/old/backup.yaml"),
+            ("a file of another ending", {"_config/old/backup.txt": OLD}, below, "_config/old/backup.txt"),
+            ("a file that has the new name already", {RETIRED_PATH: OLD}, below, RETIRED_PATH),
+            ("a way round to a live file", {}, below, "_config/old/../live/site.yaml"),
+            ("an empty part", {}, below, "_config//old/backup.yaml"),
+            ("a part of one dot", {}, below, "_config/./old/backup.yaml"),
+            ("a line end in the path", {}, below, OLD_PATH + "\n"),
+            ("a path from the root", {}, below, "/" + OLD_PATH),
+            ("a secret folder", {"_config/Secrets/backup.yaml": OLD}, "gives no agent", "_config/Secrets/backup.yaml"),
+            ("no such file", {}, "is no file at the head", "_config/old/none.yaml"),
+            ("the file in other letters", {}, "is no file at the head", "_config/old/Backup.yaml"),
+            ("a folder", {"_config/old/dir.yaml/x": "x"}, "is no file at the head", "_config/old/dir.yaml"),
+            ("a file with no Application", {OLD_PATH: PLAIN_MAP}, "holds no Application"),
+            ("an Application that the parser does not read", {
+                OLD_PATH: OLD + "\n---\napiVersion: argoproj.io/v1alpha1\nkind: Application\nspec: {{ x }}\n"},
+             door_render.UNREAD),
+            ("an Application that takes its folder", {at: argo_app("all", site.format("_config/old"))}, reads),
+            ("one that takes a folder above it", {at: argo_app("all", site.format("_config"))}, reads),
+            ("one that takes the whole repository", {at: argo_app("all", site.format("."))}, reads),
+            ("one that takes its folder by another way", {
+                at: argo_app("all", site.format("apps/../_config/old/"))}, reads),
+            ("one that names the file as its folder", {at: argo_app("all", site.format(OLD_PATH))}, reads),
+            ("a folder that a template names", {at: argo_app("all", site.format("apps/{{x}}"))}, unknown),
+            ("a folder that a template names, with a .. after it", {
+                at: argo_app("all", site.format("apps/{{x}}/../site"))}, unknown),
+            ("a source with no folder", {at: argo_app("all", site.replace("    path: {0}\n", ""))}, unknown),
+            ("one source that is a reference alone", {
+                at: argo_app("all", site.replace("path: {0}", "ref: here"))}, unknown),
+            ("a chart with no name beside its folder", {
+                at: argo_app("all", site.format("_config/old") + "    chart: ''\n")}, reads),
+            ("a set whose generator has a template of its own", {at: JOBS.replace(
+                "- env: dev\n", "- env: dev\n        template:\n          spec:\n            source:\n"
+                                "              path: _config/old\n")}, "a generator with a template of its own"),
+            ("a source hydrator", {at: argo_app(
+                "all", f"  sourceHydrator:\n    drySource:\n      repoURL: {HERE_URL}\n      path: _config/old\n")},
+             "a source hydrator"),
+            ("a chart elsewhere that takes it as values", {at: argo_app("all", values.format("$here/" + OLD_PATH))},
+             "as its values"),
+            ("one that takes each file of the folder as values", {
+                at: argo_app("all", values.format("$here/_config/old/{{x}}.yaml"))}, "as its values"),
+            ("one that takes the files of a pattern", {
+                at: argo_app("all", values.format("$here/_config/**/backup.yaml"))}, "as its values"),
+            ("one that takes a file that a template names", {
+                at: argo_app("all", values.format("$here/apps/{{x}}.yaml"))}, unknown),
+            ("one that takes a file that a variable of the build names", {
+                at: argo_app("all", values.format("$here/_config/old/$ARGOCD_APP_NAME.yaml"))}, unknown),
+            ("one whose values file begins with such a variable", {
+                at: argo_app("all", values.format("$ARGOCD_APP_NAME/../_config/old/backup.yaml"))}, unknown),
+            ("a chart with a file parameter that such a variable names", {at: argo_app(
+                "all", SITE + "    helm:\n      fileParameters:\n        - name: x\n"
+                              "          path: /_config/old/$ARGOCD_APP_NAME.yaml\n")}, unknown),
+            ("one whose values name is no path that the door reads", {at: argo_app(
+                "all", SITE + "    helm:\n      valueFiles:\n        - x://../../../_config/old/backup.yaml\n")},
+             unknown),
+            ("a chart of the repository that takes it as values", {"_config/live/web.yaml": argo_app(
+                "web", SITE.replace("apps/site", "charts/web") +
+                "    helm:\n      valueFiles:\n        - ../../_config/old/backup.yaml\n")},
+             "a chart or a Kustomize folder"),
+            ("a chart around it", {"_config/old/Chart.yaml": "name: x\n"}, "a chart or a Kustomize folder"),
+            ("a kustomization that names it", {
+                "apps/flat/kustomization.yaml": "resources:\n  - ../../_config/old/backup.yaml\n"},
+             "a chart or a Kustomize folder"),
+            ("a kustomization that changes an Application", dict(child, **{
+                "boot/kustomization.yaml": "resources:\n  - child.yaml\n" + change_path}), changes),
+            ("a component that changes one", dict(child, **{
+                "boot/kustomization.yaml": "resources:\n  - child.yaml\ncomponents:\n  - ../part\n",
+                "part/kustomization.yaml": "apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\n" +
+                                           change_path}), changes),
+            ("an Application whose own options change one", dict(child, **{
+                "boot/kustomization.yaml": "resources:\n  - child.yaml\n",
+                at: argo_app("all", site.format("boot") + "    kustomize:\n" + "".join(
+                    f"      {line}\n" for line in change_path.splitlines()))}), changes),
+            ("a component from outside the repository", dict(child, **{
+                "boot/kustomization.yaml": "resources:\n  - child.yaml\ncomponents:\n"
+                                           "  - https://github.com/one-org/parts//app?ref=main\n"}), changes),
+            ("a kustomization that no parser reads", {"boot/kustomization.yaml": "resources: {{ all }}\n"},
+             "a kustomization that the door cannot read"),
+            ("a plugin somewhere", {at: argo_app("all", site.format("apps/flat") + "    plugin:\n      name: x\n")},
+             "can read a file that the door cannot follow"),
+            ("a file that the repository generates", {".founderizer/door.json": json.dumps({"generated": [
+                {"path": OLD_PATH, "run": ["ruby", "tools/gen.py"], "rules": []}]})},
+             "is named in .founderizer/door.json"),
+        )
+        for what, more, words, *path in cases:
+            with self.subTest(what=what):
+                self.head(dict(self.old, **more))
+                got = self.retire(*path)
+                self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
+                self.assertNotEqual(got.get("route"), "yes")
+                self.assertIn(words, got["why"])
+                self.assertNotIn("inline-word", got["why"])
+        self.head(self.old)
+        # the box makes no link to a folder above itself, and the text of a link through another names a wrong place
+        for links in ({"_config/live/old.yaml": "../old/backup.yaml"}, {"apps/flat/old": "../../_config/old"},
+                      {"_config/live/all": ".."}, {"all": "."},
+                      {"apps/a": "../_config/live", "apps/b": "a/../old"}):
+            with self.subTest(links=links):
+                self.links = links
+                self.assertIn("a link of the repository leads to it", self.retire()["why"])
+        # an Application that a kustomization changes, and that it takes through a link
+        inner = {"part/kustomization.yaml": "resources:\n  - child.yaml\n", "part/child.yaml": argo_app("child", SITE)}
+        own = "    kustomize:\n" + "".join(f"      {line}\n" for line in change_path.splitlines())
+        for what, more, links in (
+                ("its file", {"boot/kustomization.yaml": "resources:\n  - child.yaml\n" + change_path},
+                 {"boot/child.yaml": "../" + SITE_PATH}),
+                ("its folder", dict(inner, **{"boot/kustomization.yaml": "resources:\n  - inner\n" + change_path}),
+                 {"boot/inner": "../part"}),
+                ("the folder of the source", dict(inner, **{at: argo_app("all", site.format("boot") + own)}),
+                 {"boot": "part"})):
+            with self.subTest(what=what):
+                self.head(dict(self.old, **more))
+                self.links = links
+                self.assertIn(changes, self.retire()["why"])
+        self.head(self.old)
+        self.links = {}
+        with patch.object(door_targets, "LIVE_FOLDERS", {}, create=True):
+            self.assertIn("names no folder of the live Applications", self.retire()["why"])
+        d = door_targets.decide(ACCESS, "ops-two", GITOPS, "sources", ["retire", OLD_PATH], None, {})
+        self.assertEqual((d.kind, d.plan), ("refused", None))
+        self.door.box = None
+        self.assertEqual(self.retire()["route"], "again")
+        self.assertEqual(self.plans, [])
+
+    def test_what_does_not_read_the_file_stops_no_card(self):
+        """The bug: a refusal with no reason, which leaves an old file in the way of every key record."""
+        at, child = "_config/live/more.yaml", {"boot/child.yaml": argo_app("child", SITE)}
+        patches = "patches:\n  - patch: '[{\"op\": \"remove\", \"path\": \"/data\"}]'\n"
+        for what, more, links in (
+                ("a kustomization that takes an Application as it is", dict(child, **{
+                    "boot/kustomization.yaml": "namespace: argocd\nresources:\n  - child.yaml\n"}), {}),
+                ("one that changes another object", dict(child, **{
+                    "apps/flat/kustomization.yaml": "resources:\n  - map.yaml\n" + patches}), {}),
+                ("a chart of a helm repository with a file of its own at the same path", {at: argo_app(
+                    "all", f"  source:\n    repoURL: https://charts.example.com\n    chart: store\n    helm:\n"
+                           f"      valueFiles:\n        - {OLD_PATH}\n")}, {}),
+                ("values at an address", {at: argo_app(
+                    "all", SITE + "    helm:\n      valueFiles:\n        - https://example.com/x.yaml\n")}, {}),
+                ("a link to another folder", {}, {"apps/other": "flat", "apps/gone": "../_config/none"}),
+                # the card asks that the cluster has none of these, so what they would read holds nothing
+                ("an old set whose folder a template names", {
+                    OLD_PATH: JOBS.replace("path: apps/jobs", "path: 'apps/{{env}}'")}, {}),
+                ("an old Application with a plugin", {
+                    OLD_PATH: argo_app("gone-a", SITE + "    plugin:\n      name: x\n")}, {}),
+                ("an old Application that takes the folder of its own file", {
+                    OLD_PATH: argo_app("gone-a", SITE.replace("apps/site", "_config/old"))}, {})):
+            with self.subTest(what=what):
+                self.head(dict(self.old, **more))
+                self.links = links
+                self.card()
+
+    def test_the_card_names_each_application_that_another_file_holds_too(self):
+        """An old file can be a copy that holds live Applications too. The bug: a card that is right only when the
+        cluster has none of its names, for a file whose name `site` the cluster rightly has from the live file."""
+        self.head(self.old)
+        self.assertNotIn("Another file", self.card()["why"])
+        self.head(dict(self.old, **{OLD_PATH: OLD + "\n---\n" + argo_app("site", SITE.replace("apps/site", "x"))}))
+        why = self.card()["why"]
+        for words in ("3 Applications: gone-a, gone-b, site.", "holds 1 of these names too: site. The cluster may "
+                      "still have such a name, as that other file gives it."):
+            self.assertIn(words, why)
+
+    def test_a_file_that_github_refuses_for_a_secret_stays_as_it_is(self):
+        """GitHub can refuse the bytes of a file for a secret that it knows. That is the end of it: the door makes no
+        commit, moves no branch, and has no second way. The bug that this names: a commit that takes the old file away
+        while the new one is refused, or one that names the old bytes by their hash and so shows GitHub none."""
+        self.head(self.old)
+        self.yes(self.card()["call"])
+        git, blobs = f"{self.API}/git", self.answers[("POST", f"{self.API}/git/blobs")]
+        self.answers[("POST", f"{git}/blobs")] = (409, {"message": "a secret is in the content"})
+        self.calls.clear()
+        with patch.object(door.GitHub, "commit", self.github_commit):
+            got = self.retire()
+        self.assertEqual((got["ok"], got["kind"]), (False, "approved"), got)
+        self.assertIn("GitHub answered 409 for a blob", json.dumps(got))
+        self.assertEqual([(m, u) for m, u, _body in self.calls if m != "GET" and u.startswith(git)],
+                         [("POST", f"{git}/blobs")])
+        self.card()                                                         # his yes was used, and no second try runs
+        self.answers[("POST", f"{git}/blobs")] = blobs
+        self.yes(self.card()["call"], need=10)
+        self.calls.clear()
+        with patch.object(door.GitHub, "commit", self.github_commit):
+            got = self.retire()
+        self.assertEqual((got["ok"], got["kind"]), (True, "approved"), got)
+        sent = {u: body for m, u, body in self.calls if m == "POST" and u.startswith(git)}
+        self.assertEqual(base64.b64decode(sent[f"{git}/blobs"]["content"]), OLD.encode())
+        self.assertEqual([(e["path"], e["sha"]) for e in sent[f"{git}/trees"]["tree"]],
+                         [(OLD_PATH, None), (RETIRED_PATH, "b1")])
+        self.assertEqual(sent[f"{git}/commits"]["parents"], [HEAD_SHA])
+
+    def test_a_declaration_adds_its_files_and_no_line_of_the_old_one_to_the_card(self):
+        """The repository's declaration gives the owner the old file, and its generator lists the files of _config. The
+        words of an owner's file are its lines, which this card never shows; the written list goes with the commit."""
+        rows = "".join(f"- {path}\n" for path in sorted(p for p in self.old if p.startswith("_config/")))
+        script = ("import glob\nwith open('list.yaml', 'w') as f:\n"
+                  "    f.writelines(f'- {p}\\n' for p in sorted(glob.glob('_config/*/*.yaml')))\n")
+        self.tools["ruby"] = [sys.executable, "-I"]
+        declared = {"generated": [{"path": "list.yaml", "run": ["ruby", "tools/list.py"], "rules": []}],
+                    "owner": [OLD_PATH]}
+        self.head(dict(self.old, **{"list.yaml": rows, "tools/list.py": script,
+                                    ".founderizer/door.json": json.dumps(declared)}))
+        got = self.card()
+        self.assertIn("changes what .founderizer/door.json gives the owner", got["why"])
+        for words in ("inline-word", "old-key", "github.com", "by hand"):
+            self.assertNotIn(words, json.dumps(got))
+        self.yes(got["call"])
+        self.assertEqual(self.retire()["kind"], "approved")
+        self.assertEqual([path for path, _data, _mode in self.plans[0]["files"]], [OLD_PATH, RETIRED_PATH, "list.yaml"])
+        self.assertEqual(self.plans[0]["files"][2][1].decode(), rows.replace(f"- {OLD_PATH}\n", ""))
+
+    def test_a_line_that_a_generator_takes_from_the_file_is_not_on_the_card(self):
+        """The card of another commit shows the lines that a generated file gains. The bug: a generator that reads the
+        file under its new name puts a value of it on the owner's card. The yes is to those bytes all the same."""
+        script = ("import glob\nwith open('list.yaml', 'w') as f:\n"
+                  "    f.writelines(f'- {p}\\n' for p in sorted(glob.glob('_config/*/*.yaml')))\n"
+                  "    for p in glob.glob('_config/*/*.retired'):\n"
+                  "        f.writelines(line for line in open(p) if 'inline-word' in line)\n")
+        self.tools["ruby"] = [sys.executable, "-I"]
+        tree = dict(self.old, **{
+            "list.yaml": "".join(f"- {path}\n" for path in sorted(p for p in self.old if p.startswith("_config/"))),
+            "tools/list.py": script, ".founderizer/door.json": json.dumps(
+                {"generated": [{"path": "list.yaml", "run": ["ruby", "tools/list.py"], "rules": []}]})})
+        self.head(tree)
+        got = self.card()
+        self.assertIn("list.yaml gains 1 lines and loses 1", got["why"])
+        self.assertNotIn("inline-word", json.dumps(got))
+        self.yes(got["call"])
+        self.head(dict(tree, **{"tools/list.py": script.replace("line for line", "line * 2 for line")}))
+        self.assertNotEqual(self.card()["call"], got["call"])
+        self.head(tree)
+        self.assertEqual(self.retire()["kind"], "approved")
+        self.assertIn(b"  word: inline-word\n", self.plans[0]["files"][2][1])
+
+    def test_a_generator_that_fails_says_no_word_of_the_file(self):
+        """The box gives the file that helm names at the start of its error. The bug: a generator that fails with such
+        words, made of what it read in the file under its new name."""
+        script = ("import glob, sys\nwith open('list.yaml', 'w') as f:\n    f.write('- x\\n')\n"
+                  "for p in glob.glob('_config/*/*.retired'):\n    for line in open(p):\n"
+                  "        if line.startswith('  word: '):\n"
+                  "            sys.exit('Error: template: ' + line.split()[1] + '.yaml:1: no')\n")
+        self.tools["ruby"] = [sys.executable, "-I"]
+        self.head(dict(self.old, **{"list.yaml": "- x\n", "tools/list.py": script,
+                                    ".founderizer/door.json": json.dumps({"generated": [
+                                        {"path": "list.yaml", "run": ["ruby", "tools/list.py"], "rules": []}]})}))
+        got = self.retire()
+        self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
+        self.assertIn("could not write list.yaml again (ruby failed)", got["why"])
+        self.assertNotIn("inline-word", json.dumps(got))
+
+    def test_the_call_takes_one_file_and_no_content(self):
+        for args in (["retire"], ["retire", OLD_PATH, "_config/old/copy.yaml"], ["retire", OLD_PATH, OLD_PATH]):
+            with self.subTest(args=args):
+                self.assertEqual(self.sources(*args)["why"], door_targets.SOURCES_FORM)
+        self.assertEqual(self.sources("retire", OLD_PATH, content=b"{}")["why"], door_targets.SOURCES_FORM)
+        self.assertIn("retire and one file", door_targets.SOURCES_FORM)
+        self.assertEqual(self.box_asked, [])

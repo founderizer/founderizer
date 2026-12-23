@@ -1060,6 +1060,58 @@ class HelperSide(unittest.TestCase):
             with self.subTest(file=name):
                 self.assertEqual(ask("get", web, both, self.tmp / name), f"username=x-access-token\npassword={WRITE}\n")
 
+    def test_the_shell_answers_store_and_erase_itself_and_get_goes_to_the_helper(self):
+        """git runs its credential helper twice for each network command: `get`, then `store`, or `erase` after a
+        refusal. Both only had to read their input and end with 0, and each took a start of Python with fleet.py. In
+        both strings of the helper (a session's variables and a task worktree's file) the shell now does that, with no
+        program at all: a stand-in for Python leaves a mark, and only `get`, and an action that no git sends today,
+        reach it, with the same words as before. More input than a pipe holds is read to its end, so git's write
+        never fails, and nothing of it is said. Run by /bin/sh, and by bash as sh where it is there."""
+        mark, python = self.tmp / "started", self.tmp / "a python"
+        python.write_text(f'#!/bin/sh\necho "$@" >> {shlex.quote(str(mark))}\ncat\nexit 3\n')
+        python.chmod(0o755)
+        script = os.path.join(fleet.KIT, "fleet.py")
+        with patch.object(fleet.sys, "executable", str(python)), \
+                patch.object(fleet, "task_credentials_file", return_value="/x/a window's file"):
+            strings = {f"{script} git-credential": fleet.git_credentials()["GIT_CONFIG_VALUE_1"],
+                       f"{script} git-credential --credentials /x/a window's file":
+                           fleet.worktree_credential_helper("place")}
+        asked = f"protocol=https\nhost=github.com\npath=acme/web.git\nusername=x\\y\npassword={WRITE}"
+        shells = [["/bin/sh"], *([["bash", "--posix"]] if shutil.which("bash") else [])]
+        for words, helper in strings.items():
+            self.assertEqual(helper[:1], "!")
+            for shell in shells:
+                def run(action, text):
+                    mark.unlink(missing_ok=True)
+                    with open(self.tmp / "said", "w+") as said:         # a file: what it says never fills a pipe
+                        p = subprocess.Popen([*shell, "-c", f"{helper[1:]} {action}"], stdin=subprocess.PIPE,
+                                             stdout=said, stderr=said, text=True)
+                        p.stdin.write(text)             # a helper that does not read it breaks this pipe
+                        p.stdin.close()
+                        code = p.wait(60)
+                        said.seek(0)
+                        return code, said.read(), mark.read_text() if mark.exists() else ""
+                for action in ("store", "erase"):
+                    for text in ("", asked, asked + "\n\n", (asked + "\n") * 1500):
+                        with self.subTest(words=words, shell=shell, action=action, size=len(text)):
+                            self.assertEqual(run(action, text), (0, "", ""))
+                for action in ("get", "capability"):
+                    with self.subTest(words=words, shell=shell, action=action):
+                        self.assertEqual(run(action, asked), (3, asked, f"{words} {action}\n"))
+
+    def test_git_itself_stores_and_erases_with_no_word(self):
+        """git's own calls of both, through the settings that a session gets: status 0 and nothing said, and the token
+        is still given after them."""
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
+                   FLEET_GIT_TOKENS=json.dumps({"acme/web": WRITE}), **fleet.git_credentials())
+        env.pop("FLEET_GIT_TOKENS_FILE", None)
+        asked = f"protocol=https\nhost=github.com\npath=acme/web.git\nusername=x-access-token\npassword={WRITE}\n\n"
+        for action, text, out in (("approve", asked, ""), ("reject", asked, ""),
+                                  ("fill", "url=https://github.com/acme/web.git\n\n", asked[:-1])):
+            done = subprocess.run(["git", "credential", action], input=text, env=env, capture_output=True, text=True,
+                                  timeout=60)
+            self.assertEqual((done.returncode, done.stdout, done.stderr), (0, out, ""), action)
+
     def test_a_start_writes_its_tokens_into_a_file_that_the_helper_renews_before_they_end(self):
         """A session that works past its hour, or that a reminder or an answer wakes in its window, keeps the
         environment of its start: until 20 November 2026 its git push then failed, and agents asked for a restart.

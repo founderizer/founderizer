@@ -2556,6 +2556,7 @@ class Door:
                 here = [branch_name()] + (["HEAD", ""] if branch_name() == hub.branch() else [])
                 return self.render(hub, head_sha(), [], box or box_call, op="sources", fix=names, revisions=here)
             facts["sources"] = sources
+            facts["retire"] = lambda files: self.render(hub, head_sha(), files, box or box_call, op="retire")
         return facts
 
     def rendered(self, repo, keep=False):
@@ -2574,7 +2575,8 @@ class Door:
         rendered is what the commit changes. A report with `skip` says that this repository cannot be rendered here (no
         programs yet, a tarball over the cap), and its commits keep the rules that need no render: but not once the door
         has rendered the repository, because an agent can make a repository grow. Then it is a refusal. op and more: a
-        read of the sources (door_render.source_report), with what its request says."""
+        read of the sources (door_render.source_report), with what its request says, or the commit that gives an old
+        Argo CD file its new name (door_render.retired)."""
         status, tar = self.raw("GET", f"{GitHub.API}/repos/{hub.repo}/tarball/{head}", {
             "Authorization": "Bearer " + hub.token(), "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28"}, door_render.TAR_MAX + 1)

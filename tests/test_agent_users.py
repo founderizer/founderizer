@@ -284,7 +284,10 @@ class Helper(unittest.TestCase):
         agent's browser units and browser-control run fleet.py from that copy. A module that fleet.py, or a file that
         it imports, imports at its start and that the list leaves out stops each of them at import: no browser and no
         screen for any agent of that server. Believable bug: a new import at the top of one of them and no word in
-        the list (R18's runner_io, until 3 December 2026)."""
+        the list (R18's runner_io, until 3 December 2026). One module is left out on purpose: gh_command, whose import
+        in fleet.py is guarded, because the browser runs no gh and a change of the root helper needs a root step on
+        each server. That the copy loads without it is test_remote_mcp.OldBrowserCopy's."""
+        left_out = {"gh_command.py"}
         listed = re.search(r'\nfiles="([a-z_. ]+)"\n', hubsetup.browser_runtime_script()).group(1).split()
         local = {path.stem for path in Path(ROOT).glob("*.py")}
         needed, todo = set(), ["fleet"]
@@ -303,7 +306,7 @@ class Helper(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module.split(".")[0] in local:
                     todo.append(node.module.split(".")[0])
                 nodes += ast.iter_child_nodes(node)
-        self.assertLessEqual({f"{name}.py" for name in needed}, set(listed))
+        self.assertEqual({f"{name}.py" for name in needed} - set(listed), left_out)
 
     def test_it_needs_root_and_does_nothing_without_it(self):
         code, said = self.run_helper("fleet-writer", root=False)

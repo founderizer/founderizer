@@ -163,6 +163,10 @@ REFUSED_PROGRAMS = {
     "julia", "swipl", "visudo", "ops-root", "tailscale",
     "busctl", "gdbus", "dbus-send", "systemctl", "systemd-analyze",
     "varlinkctl", "systemd-sysext", "systemd-confext", "portablectl"}
+# Those of them that ask the host's service manager, which no box reaches: exec's refusal names what works instead.
+SERVICE_PROGRAMS = {"systemctl", "systemd-run", "systemd-analyze", "busctl", "gdbus", "dbus-send", "varlinkctl"}
+SERVICE_FORMS, SERVICE_READS = ("restart", "reload", "enable", "daemon-reload"), \
+    ("status", "active", "enabled", "show", "units", "timers", "failed", "blame", "journal")
 REFUSED_ARGS = {"-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls", "--exec"}
 # Paths that no file install writes and that an exec command sees read-only: this file and its own, ops-agent's
 # files, the second sshd, the login files and the preload list (DevOps plan, "The host login"). And the door's own
@@ -196,8 +200,9 @@ PROTECTED += RUNTIME_ETC
 # line and its release helper by app-new, and the rest by the run form, with the owner's yes. The box writes only
 # BOX_WRITES, so this list is its second line; each box first makes an absent one (hold_root_runs). Unlike PROTECTED,
 # an exec command names them, and same, covers and drop take them. No setting that a root daemon or root boot code
-# loads is the box's or the file form's to write (BOX_WRITES): each goes by a form of its own, outside the box, with
-# its checks (ufw-state, vhost-new), or by the run form. The lines here for nginx's and ufw's files are a second line
+# loads is the box's to write, nor, in /etc, the file form's (BOX_WRITES): each goes by a form of its own, outside the
+# box, with its checks (ufw-state, vhost-new), or by the run form. Outside /etc and /run the file form refuses what
+# this list and FILE_REFUSED name, and no more. The lines here for nginx's and ufw's files are a second line
 # beside "/" read-only: no written folder holds one of them (BOX_RULE_FILES, round 6).
 ROOT_RUNS = (
     "/etc/systemd/system/", "/etc/systemd/system.control/", "/etc/systemd/system.attached/", "/etc/systemd/user/",
@@ -260,7 +265,22 @@ PYTHON_ETC = re.compile(r"/etc/python3(?:\.[0-9]+)?(?:/.*)?")
 # Additional paths that no file install writes and that the box sees read-only: dpkg's whole database, whose status,
 # updates and triggers say which scripts of info/ the next package run runs. exec runs no `dpkg --configure`: those
 # scripts load what the box writes (nginx's settings under `nginx -t`), so a package run that stopped is the run form's.
-FILE_REFUSED = ("/var/lib/dpkg/", "/var/lib/dpkg/info/")
+# Then the folders under /run that a root program reads settings from: cloud-init, systemd's credentials, netplan,
+# polkit, depmod and the system bus. The file form writes nothing in /run at all (file_refused); they are named for
+# the names that no new app takes (check_new_app_name). They are here and not in ROOT_RUNS because no hold may make
+# one: its program acts on its folder, or wants it with another mode. The container engines' own folders and programs,
+# and Tailscale's state, which their root daemons load. The work folders of certbot and of Ubuntu Pro's client, which
+# a later run of theirs as root loads. And the system's journal, on disk and in /run, which journald writes and the
+# log shipper sends: the box reads it, and journal-vacuum makes it smaller.
+FILE_REFUSED = ("/var/lib/dpkg/", "/var/lib/dpkg/info/",
+                "/run/cloud-init/", "/run/credstore/", "/run/credstore.encrypted/", "/run/netplan/", "/run/polkit-1/",
+                "/run/depmod.d/", "/run/dbus-1/",
+                "/var/lib/docker/", "/var/lib/containerd/", "/var/lib/containers/", "/var/lib/lxc/", "/var/lib/lxd/",
+                "/var/lib/incus/", "/var/snap/lxd/", "/var/lib/cni/", "/var/lib/kubelet/", "/var/lib/rancher/",
+                "/var/lib/buildkit/", "/run/docker/", "/run/containerd/", "/run/podman/", "/run/containers/",
+                "/run/runc/", "/run/crun/", "/run/k3s/", "/opt/containerd/", "/opt/cni/", "/opt/nri/",
+                "/var/lib/tailscale/", "/var/lib/letsencrypt/", "/var/lib/ubuntu-advantage/",
+                "/var/log/journal/", "/run/log/journal/")
 # The app trees and secret paths of every host, beside the host's own list (HIDDEN_FILE). The door's keys and state
 # are in it (its code is under /opt), and the keys and the store of the central vault on a hub's server.
 HIDDEN = ("/var/www", "/srv", "/opt", "/home", "/root", "/etc/letsencrypt", "/etc/ssl/private", "/etc/credstore",
@@ -610,6 +630,9 @@ def check_exec(args):
     if not args:
         raise Refused("exec needs a command")
     program = os.path.basename(args[0])
+    if program in SERVICE_PROGRAMS:
+        raise Refused(f"{program} asks the host's service manager, which neither exec nor a script reaches: the forms "
+                      f"{', '.join(SERVICE_FORMS)} change a unit, and the reads {', '.join(SERVICE_READS)} show it")
     if program in REFUSED_PROGRAMS or re.fullmatch(r"(python|perl|ruby|php|lua|pypy|node)[0-9.]*", program):
         raise Refused(f"{program} is a shell, an interpreter or a program that runs others, which exec never runs: the "
                       f"script form runs a bash script in the same box")
@@ -723,8 +746,21 @@ def root_run_places():
 
 
 def file_refused(path):
-    """True when the path, or where it really leads, is in FILE_REFUSED: no file install writes it."""
-    return listed({norm_abs(path), real(path)}, FILE_REFUSED)
+    """True when the path, or where it really leads, is in FILE_REFUSED, anywhere in /run, where root programs look for
+    settings and which each boot empties, or in a container engine's own store: no file install writes it."""
+    names = {norm_abs(path), real(path)}
+    return listed(names, FILE_REFUSED) or any(
+        name.startswith(("/run/", "/var/run/")) or engine_store(name) for name in names)
+
+
+def engine_store(path):
+    """True when a folder above the path is a container engine's own store, wherever it is (a data folder on another
+    disk): it holds a folder, or a link to one, for each name of one set of LOOK_ENGINES."""
+    while path.strip("/"):
+        path = os.path.dirname(path)
+        if any(all(os.path.isdir(P(os.path.join(path, name))) for name in engine) for engine in LOOK_ENGINES):
+            return True
+    return False
 
 
 def etc_writable(path):
@@ -741,6 +777,10 @@ def etc_writable(path):
 
 
 def root_runs_said(path):
+    if file_refused(path) and not root_runs(path):
+        return (f"{path} is in a place that a root program reads its settings from or keeps for itself (all of /run, a "
+                f"container engine's folder, the system's journal and the like): no file install writes it. The run "
+                f"form, with the owner's yes, can")
     return (f"{path} is in a place where root runs what it finds: no file install writes it. In /etc a file install "
             f"writes only ufw's and iptables' rule files, never ufw.conf. ufw's state comes by ufw-state, an "
             f"app's vhost by vhost-new, an app's unit by unit-new, and the rest by the run form, with the owner's "
@@ -1190,7 +1230,7 @@ CHECKS = {
     "place": lambda a: check_place(a),
     "app-new": lambda a: check_app_new(a),
     "app-check": lambda a: [check_app_name(one(a, "app-check", "the app's name"))],
-    "unit-new": lambda a: [check_app_name(one(a, "unit-new", "the app's name"))],
+    "unit-new": lambda a: [check_new_app_name(one(a, "unit-new", "the app's name"))],
     "env-new": lambda a: check_env(a, "env-new"),
     "env-add": lambda a: check_env(a, "env-add"),
     "runner-new": lambda a: [check_app_name(one(a, "runner-new", "the app's name"))],
@@ -2780,14 +2820,16 @@ def root_own_tree(path):
 
 def box_root_own_entries(name):
     """(written, kept) of one folder of BOX_ROOT_OWN: each folder or plain file directly in it that leads nowhere else
-    and that is root's own all the way down, and each other such folder or file, which gets a read-only line."""
+    and that is root's own all the way down, and each other such folder or file, which gets a read-only line. One of
+    FILE_REFUSED (the journal) is in neither: box() gives it its read-only line."""
     written, kept = [], []
     with contextlib.suppress(OSError):
         for child in sorted(os.listdir(P(name))):
             path = name + "/" + child
             with contextlib.suppress(OSError):
                 mode = os.lstat(P(path)).st_mode
-                if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) or real(path) != path or LOOK_NEVER.search(path):
+                if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) or real(path) != path or LOOK_NEVER.search(path) \
+                        or listed({path}, FILE_REFUSED):
                     continue
                 (written if root_own_tree(path) else kept).append(path)
     return written, kept
@@ -2929,6 +2971,7 @@ def do_exec(req, data):
     if os.path.basename(args[0]) in TIMED_PROGRAMS:
         said = arm_timer() + "\n"
     status, out = run(box(BOX_UNITS[0] + str(os.getpid())) + ["--", *args], timeout=BOX_SECONDS + 30)
+    failed_by_fire(said, out)
     return said + checked((status, out), out or "done")
 
 
@@ -2970,6 +3013,8 @@ def run_script(name, req, data, boxed):
     finally:
         with contextlib.suppress(OSError):
             os.remove(P(path))
+    if boxed:
+        failed_by_fire(said, out)
     if status != 0:
         raise Failed(said + (out.strip() or f"the script ended with status {status}"))
     return said + (out or "done")
@@ -5458,10 +5503,24 @@ def check_app_name(name):
     return name
 
 
+def check_new_app_name(name):
+    """check_app_name for the forms that make an app or its unit: none of the folders that systemd would make for the
+    unit and give to the app's user (UNIT_DIRS) is a place that root runs or reads from, lies in one or holds one. An
+    app that is there keeps its name in every other form."""
+    check_app_name(name)
+    held = PROTECTED + ROOT_RUNS + FILE_REFUSED + (BACKUPS + "/",)
+    for top in UNIT_DIRS.values():
+        path = f"{top}/{name}"
+        if listed({path, real(path)}, held) or any(place.startswith(path + "/") for place in held):
+            raise Refused(f"{name} is no name for an app: its unit could own {path}, where a root program keeps its "
+                          f"own files. Take another name")
+    return name
+
+
 def check_app_new(args):
     if len(args) != 3:
         raise Refused("app-new takes the app's name, its loopback port and its health path")
-    name, port, health = check_app_name(args[0]), args[1], args[2]
+    name, port, health = check_new_app_name(args[0]), args[1], args[2]
     if not re.fullmatch(r"[1-9][0-9]{3,4}", port) or int(port) > 65535:
         raise Refused("the port is a number from 1000 to 65535")
     if not re.fullmatch(r"/[A-Za-z0-9._~/-]{0,100}", health) or "//" in health or "/." in health:
@@ -7032,7 +7091,9 @@ def arm_timer():
 
 def cancel_timer():
     """The countdown ends and its change stays. With no snapshot left, the answer says so: a fire or a boot may have
-    put the files back before this cancel came."""
+    put the files back before this cancel came. A fire that runs is past a cancel, which would take the snapshot from
+    under it: refused. The door sends a cancel right after each script and run, while the fire waits for the lock."""
+    refuse_while_fire("no cancel counts")
     systemctl("stop", TIMER_UNIT + ".timer")
     waited = os.path.isdir(P(STATE + "/rollback"))
     shutil.rmtree(P(STATE + "/rollback"), ignore_errors=True)
@@ -7044,29 +7105,59 @@ FIRE_LOCK_WAIT = BOX_SECONDS + 60      # how long a fire waits for the host's lo
 FIRING = STATE + "/firing"             # a fire's mark, made before its stop: then a form asks systemd (refuse_while_fire)
 
 
-def rollback_running():
-    """True while the rollback timer's own service runs (a fire): its state, as systemd says it."""
-    state = systemctl("is-active", TIMER_UNIT + ".service")[1].strip()
-    return state in ("active", "activating", "deactivating", "reloading", "refreshing")
-
-
-def refuse_while_fire():
+def refuse_while_fire(held="no box starts"):
     """Under the host's lock, before a box: no box starts while a fire puts files back, also when the fire did not get
-    the lock within FIRE_LOCK_WAIT (T-8660 B4). The unit's state decides; the fire's mark only says when to ask, and
-    it comes before the fire's stop, so a box that started before it is stopped, or holds the lock that the fire waits
-    for. A mark that no fire still runs for (a killed fire) goes."""
+    the lock within FIRE_LOCK_WAIT (T-8660 B4). The state of the timer's own service decides; the fire's mark only says
+    when to ask, and it comes before the fire's stop, so a box that started before it is stopped, or holds the lock
+    that the fire waits for. Only systemd's word that the service ended lets a box start: no answer, or another state,
+    refuses it. A mark that no fire still runs for (a killed fire) goes, and no box starts beside one that stays, as
+    failed_by_fire reads it. A cancel of the countdown asks the same (cancel_timer); `held` is the refusal's word for
+    what waits."""
     if not os.path.lexists(P(FIRING)):
         return
-    if not rollback_running():
-        with contextlib.suppress(OSError):
-            os.remove(P(FIRING))
-        return
-    raise Refused("the rollback timer is putting the firewall, the network and sshd back now, and no box starts "
-                  "before it ends: try again in a few minutes")
+    said = systemctl("is-active", TIMER_UNIT + ".service", timeout=30)[1].strip().splitlines()
+    state = said[-1].strip() if said else ""
+    if state in ("active", "activating", "deactivating", "reloading", "refreshing"):
+        raise Refused("the rollback timer is putting the firewall, the network and sshd back now, and "
+                      f"{held} before it ends: try again in a few minutes")
+    if state not in ("inactive", "failed"):
+        raise Refused(f"a rollback began, and systemd does not say that the rollback timer's service ended "
+                      f"({state[:200] or 'no answer'}), so {held}: try again in a few minutes")
+    try:
+        os.remove(P(FIRING))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise Refused(f"the mark of an ended rollback does not go, and {held} beside it: {e}") from None
+
+
+def failed_by_fire(said, out):
+    """After a box, still under the host's lock: Failed when a fire began while it ran, whatever its status. The fire
+    stops each box, and systemd-run gives 0 for a service that a stop ended, as a program does that catches the stop.
+    No mark was there before the box (refuse_while_fire), and a fire's mark stays until it had the lock. It knows only
+    a fire that could make its mark: one that could not (a full disk) says so in its journal and goes on."""
+    if os.path.lexists(P(FIRING)):
+        raise Failed(said + (out.rstrip() + "\n" if out.strip() else "") +
+                     "the rollback timer fired while this ran, so it counts as failed: it can have been stopped half "
+                     "way, and the firewall, the network and sshd go back to the timer's first arm. Look at what it "
+                     "changed or copied before you send it again")
+
+
+def fire_says(line):
+    """One line in the journal of the fire's service. A journal that is away, whose stream then takes nothing, stops no
+    rollback: the way back to the host comes first."""
+    with contextlib.suppress(OSError, ValueError):
+        print(line, flush=True)
+
+
+STOP_SECONDS = 60       # a box ends 5 s after its stop (TimeoutStopSec), and a stop that hangs holds no restore
 
 
 def stop_boxes():
-    systemctl("stop", *[u + "*.service" for u in BOX_UNITS])     # bounded by their TimeoutStopSec and SIGKILL
+    """Stop each box. A stop that failed is in the journal of the fire's service, and the fire goes on."""
+    status, out = systemctl("stop", *[u + "*.service" for u in BOX_UNITS], timeout=STOP_SECONDS)
+    if status != 0:
+        fire_says(f"a stop of the boxes failed, and the rollback goes on: {out.strip()[-500:] or f'status {status}'}")
 
 
 def fire(lock_held=False):
@@ -7081,16 +7172,23 @@ def fire(lock_held=False):
     (BOX_UNITS), so the form that waits on it ends; then the fire takes the host's lock (at_boot holds it already),
     stops the boxes again (one whose form went away) and holds the lock to its end, so no queued exec or script starts
     a box meanwhile. A form that holds the lock past FIRE_LOCK_WAIT is no box form (a box ends within BOX_SECONDS): a
-    run or a package form, which is root outside the box. The fire then goes on without the lock, and an exec or a
-    script that comes meanwhile is refused (refuse_while_fire)."""
-    with contextlib.suppress(OSError):
+    run or a package form, which is root outside the box. The fire then stops the boxes again and goes on without the
+    lock, and an exec or a script that comes meanwhile is refused (refuse_while_fire). One that it stopped answers
+    failed, by the same mark (failed_by_fire). An error of the mark is in the journal and stops no fire."""
+    try:
         os.makedirs(os.path.dirname(P(FIRING)), mode=0o700, exist_ok=True)
         open(P(FIRING), "w").close()
+    except OSError as e:
+        fire_says(f"the rollback's mark could not be made, so an exec or a script that it stops can answer done: {e}")
     try:
         return fire_locked(lock_held)
     finally:
-        with contextlib.suppress(OSError):
+        try:
             os.remove(P(FIRING))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            fire_says(f"the rollback's mark could not be removed, so no exec or script starts: {e}")
 
 
 def fire_locked(lock_held):
@@ -7109,6 +7207,7 @@ def fire_locked(lock_held):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 if time.monotonic() > end:
+                    stop_boxes()        # one that asked before this fire's mark and started after the first stop
                     return fire_back()
                 time.sleep(0.5)
                 continue
@@ -7178,7 +7277,7 @@ def restore(snapshot):
                 prune(path, kinds)
     status, out = run(["tar", "-C", P("/") or "/", "-xpf", snapshot])
     if status != 0:
-        print("the rollback's tar could not put every file back: " + out.strip()[-1000:])
+        fire_says("the rollback's tar could not put every file back: " + out.strip()[-1000:])
     return status == 0
 
 

@@ -40,8 +40,8 @@ SEED = bytes(range(32))         # the test's own release key; never the product'
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite(cls(name) for cls in (Files, ModeAndLock, ScriptForms, BoxRoutes, BoxRound4,
-                                                     BoxRound5, BoxRound6, BoxRound7, Runners, PristineRunners,
-                                                     Accounts, SshdFolder, SshdCalls, SelfUpdate,
+                                                     BoxRound5, BoxRound6, BoxRound7, BoxRound8, Runners,
+                                                     PristineRunners, Accounts, SshdFolder, SshdCalls, SelfUpdate,
                                                      Reader, Tripwire, Scripts, NewApp, AppUnitAndSettings, AppRunner,
                                                      AppVhost, ReleaseHelper, ReleaseHealth, Look, LookBoxLive,
                                                      FleetMachine, Health, HealthLive, UserMemory, UserMemoryHealth,
@@ -1432,6 +1432,9 @@ class BoxRound6(BoxRound5):
         folders = [w for w in ROOT.BOX_WRITES if w.endswith("/") and w not in ROOT.BOX_RULE_FILES]
         for path in ROOT.PROTECTED + ROOT.ROOT_RUNS + ROOT.FILE_REFUSED + ROOT.HIDDEN:
             for folder in folders:
+                if (path, folder) == ("/var/log/journal/", "/var/log/"):
+                    self.assertIn(folder, ROOT.BOX_ROOT_OWN)    # the box writes no name in /var/log itself (round 7)
+                    continue
                 with self.subTest(path=path, folder=folder):
                     self.assertFalse(path.rstrip("/").startswith(folder), path)
         self.assertEqual(ROOT.BOX_RULE_FILES, {"/etc/ufw/": ".rules"})
@@ -1576,9 +1579,9 @@ class BoxRound7(BoxRound6):
                 patch.object(ROOT, "root_own", lambda path, own=ROOT.root_own: own(path) and path != "/var/log/app"):
             written, kept = self.lines("ReadWritePaths"), self.lines("ReadOnlyPaths")
         self.assertTrue(os.path.isdir(app))
-        self.assertEqual(written, ["/var/log/apt", "/var/log/dpkg.log", "/var/log/journal", "/var/log/nginx",
-                                   "/var/log/private"])
-        self.assertEqual(kept, ["/var/log/app", "/var/log/deep", "/var/log/shared", "/var/log/wtmp"])
+        self.assertEqual(written, ["/var/log/apt", "/var/log/dpkg.log", "/var/log/nginx", "/var/log/private"])
+        self.assertEqual(kept, ["/var/log/app", "/var/log/deep", "/var/log/journal", "/var/log/shared",
+                                "/var/log/wtmp"])               # the journal: round 8
         self.assertIn("ReadOnlyPaths=-/", self.props())     # so /var/log itself: no new name, no rename there
 
     def test_an_entry_of_another_account_or_with_a_default_acl_is_read_only_in_the_box(self):
@@ -1586,7 +1589,7 @@ class BoxRound7(BoxRound6):
         passes another's write to what the box makes there, over its UMask."""
         os.makedirs(self.tmp + "/var/log/app")
         self.assertEqual(self.lines("ReadWritePaths"), [])
-        self.assertEqual(self.lines("ReadOnlyPaths"), ["/var/log/app", "/var/log/nginx"])
+        self.assertEqual(self.lines("ReadOnlyPaths"), ["/var/log/app", "/var/log/journal", "/var/log/nginx"])
         with patch.object(ROOT, "ROOT_UID", os.geteuid()):
             self.assertEqual(self.lines("ReadWritePaths"), ["/var/log/app", "/var/log/nginx"])
             acl = (2).to_bytes(4, "little") + b"".join(
@@ -1598,7 +1601,7 @@ class BoxRound7(BoxRound6):
             except (OSError, AttributeError) as e:
                 self.skipTest(f"no POSIX ACL here: {e}")
             self.assertEqual(self.lines("ReadWritePaths"), ["/var/log/nginx"])
-            self.assertEqual(self.lines("ReadOnlyPaths"), ["/var/log/app"])
+            self.assertEqual(self.lines("ReadOnlyPaths"), ["/var/log/app", "/var/log/journal"])
 
     def test_a_tree_too_big_to_read_is_read_only(self):
         for n in range(3):
@@ -1606,7 +1609,8 @@ class BoxRound7(BoxRound6):
         with patch.object(ROOT, "ROOT_UID", os.geteuid()):
             self.assertEqual(self.lines("ReadWritePaths"), ["/var/log/nginx"])
             with patch.object(ROOT, "BOX_TREE_MAX", 2):
-                self.assertEqual((self.lines("ReadWritePaths"), self.lines("ReadOnlyPaths")), ([], ["/var/log/nginx"]))
+                self.assertEqual((self.lines("ReadWritePaths"), self.lines("ReadOnlyPaths")),
+                                 ([], ["/var/log/journal", "/var/log/nginx"]))
 
     def test_no_line_writes_var_log_itself_or_anything_but_its_direct_entries(self):
         """The class rule of round 7: a rename in a folder needs that folder written. The box writes no folder of
@@ -3819,7 +3823,7 @@ class Look(HostCase):
         seen = []
         with patch.object(ROOT, "restore", lambda snapshot: seen.append(self.gate_taken()) or True), \
                 patch.object(ROOT, "run", lambda argv, **kw: (0, "")), \
-                patch.object(ROOT, "systemctl", lambda *words: (0, "")), \
+                patch.object(ROOT, "systemctl", lambda *words, **kw: (0, "")), \
                 patch.object(ROOT, "restart", lambda *units: None), \
                 patch.object(ROOT, "tree_state", lambda path: None):
             self.assertTrue(ROOT.fire())
@@ -5065,6 +5069,339 @@ echo end
                     os.remove("/etc/mysql/debian.cnf")
             shutil.rmtree("/opt/iil_shared", ignore_errors=True)
             shutil.rmtree("/srv/iil/certs50k", ignore_errors=True)
+
+
+class BoxRound8(BoxRound7):
+    """The eighth round (T-15399, T-15435). In /etc the file form writes only named places; elsewhere it works by a list
+    of refused ones, and some folders that a root program reads its settings from were not on it: those under /run, and
+    the container engines' own. An app could also have the name of such a folder, which systemd then gives to the
+    app's user. So the list has them, the file form writes nothing in /run, and no new app takes such a name. With it:
+    the box does not write the system's journal, and a fire that did not get the host's lock stops the boxes again.
+    Then what a rollback's test on a VM showed (T-15405, T-15398): a box that a fire stopped answered "done", and the
+    errors around a fire (its stop, its mark, systemd's answer) said nothing."""
+    PLACES = ("/run/cloud-init/", "/run/credstore/", "/run/credstore.encrypted/", "/run/netplan/", "/run/polkit-1/",
+              "/run/depmod.d/", "/run/dbus-1/", "/var/lib/docker/", "/var/lib/containerd/", "/var/lib/containers/",
+              "/var/lib/lxc/", "/var/lib/lxd/", "/var/lib/incus/", "/var/snap/lxd/", "/var/lib/cni/",
+              "/var/lib/kubelet/", "/var/lib/rancher/", "/var/lib/buildkit/", "/run/docker/", "/run/containerd/",
+              "/run/podman/", "/run/containers/", "/run/runc/", "/run/crun/", "/run/k3s/", "/opt/containerd/",
+              "/opt/cni/", "/opt/nri/", "/var/lib/tailscale/", "/var/lib/letsencrypt/", "/var/lib/ubuntu-advantage/",
+              "/var/log/journal/", "/run/log/journal/")
+
+    def refused(self, path):
+        with self.assertRaisesRegex(ROOT.Refused, "no file install writes it"):
+            ROOT.check_args("file", [path, "0644", "root"])
+        with self.assertRaisesRegex(ROOT.Refused, "no file install writes it"):
+            self.install(path)
+        self.assertFalse(os.path.lexists(self.tmp + path))
+
+    def test_no_file_install_writes_a_place_outside_etc_that_a_root_program_reads(self):
+        for place in self.PLACES:
+            for path in (place + "x.conf", place + "deep/er/x.conf"):
+                with self.subTest(path=path):
+                    self.refused(path)
+        # by a folder that leads there, too
+        os.makedirs(self.tmp + "/srv/shop")
+        os.makedirs(self.tmp + "/var/lib/docker", exist_ok=True)
+        os.symlink(self.tmp + "/var/lib/docker", self.tmp + "/srv/shop/data")
+        with self.assertRaisesRegex(ROOT.Refused, "no file install writes it"):
+            self.install("/srv/shop/data/x.conf")
+        self.assertFalse(os.path.lexists(self.tmp + "/var/lib/docker/x.conf"))
+        # control: an app's own folders stay the file form's
+        for path in ("/var/lib/shop/x.conf", "/var/www/shop/shared/x.conf", "/opt/shop/x.conf", "/var/log/shop/x"):
+            with self.subTest(still=path):
+                self.assertIn("installed", self.install(path))
+
+    def test_no_file_install_writes_in_run_at_all(self):
+        for path in ("/run/shop/x.conf", "/run/x.conf", "/var/run/shop/x.conf"):
+            with self.subTest(path=path):
+                self.refused(path)
+        os.makedirs(self.tmp + "/srv/shop")
+        os.makedirs(self.tmp + "/run/shop", exist_ok=True)
+        os.symlink(self.tmp + "/run/shop", self.tmp + "/srv/shop/run")
+        with self.assertRaisesRegex(ROOT.Refused, "no file install writes it"):
+            self.install("/srv/shop/run/x.conf")
+        self.assertIn("installed", self.install("/srv/runs/x.conf"))        # control
+
+    def test_no_file_install_writes_a_container_engine_s_store_wherever_it_is(self):
+        """A data folder on another disk has no name of a list: what it holds tells it, as for a look (LOOK_ENGINES)."""
+        for name in ("containers", "image", "network", "volumes", "plugins", "runtimes"):
+            os.makedirs(self.tmp + "/mnt/disk/docker/" + name)
+        os.makedirs(self.tmp + "/mnt/disk/ctr/io.containerd.content.v1.content")
+        for path in ("/mnt/disk/docker/containers/x/x.json", "/mnt/disk/docker/x.json", "/mnt/disk/ctr/x.json"):
+            with self.subTest(path=path):
+                self.refused(path)
+        for path in ("/mnt/disk/x.conf", "/mnt/disk/shop/containers/x.conf"):       # control: beside a store
+            with self.subTest(still=path):
+                self.assertIn("installed", self.install(path))
+
+    def test_only_folders_make_a_container_engine_s_store(self):
+        """A plain file with the name of a store's folder says nothing. A link to a folder does: a store whose volumes
+        are on another disk is one."""
+        os.makedirs(self.tmp + "/mnt/disk/files")
+        self.put("/mnt/disk/files/io.containerd.content.v1.content", "a file\n")
+        self.assertIn("installed", self.install("/mnt/disk/files/x.conf"))
+        os.makedirs(self.tmp + "/mnt/big/content")
+        os.makedirs(self.tmp + "/mnt/disk/linked")
+        os.symlink(self.tmp + "/mnt/big/content", self.tmp + "/mnt/disk/linked/io.containerd.content.v1.content")
+        self.refused("/mnt/disk/linked/x.conf")
+
+    def test_no_box_makes_one_of_these_places(self):
+        """hold_root_runs makes the absent places of ROOT_RUNS. Not these: cloud-init acts on its folder, journald keeps
+        its journal on disk from the moment that /var/log/journal is there, and /run/credstore is 0700."""
+        for folder in ("/run/log", "/var/lib", "/var/log", "/var/snap", "/opt"):
+            os.makedirs(self.tmp + folder, exist_ok=True)
+        with patch.object(ROOT, "ROOT_UID", os.geteuid()):
+            ROOT.hold_root_runs()
+        for place in self.PLACES:
+            with self.subTest(place=place):
+                self.assertIn(place, ROOT.FILE_REFUSED)
+                self.assertFalse(os.path.lexists(self.tmp + place.rstrip("/")))
+
+    def test_no_new_app_has_a_name_whose_folder_is_a_held_place(self):
+        """systemd makes /var/lib/<app>, /var/cache/<app>, /var/log/<app> and /run/<app> for a unit that asks for it,
+        and gives it to the app's user."""
+        names = {"cloud-init", "credstore", "netplan", "polkit-1", "dbus-1", "docker", "containerd", "containers",
+                 "kubelet", "tailscale", "letsencrypt", "ubuntu-advantage", "cloud", "apt", "snapd", "systemd", "udev",
+                 "journal", "log", "ops-root", "ops-backups"}
+        for place in ROOT.PROTECTED + ROOT.ROOT_RUNS + ROOT.FILE_REFUSED:       # and each that a list names later
+            for top in ROOT.UNIT_DIRS.values():
+                if place.startswith(top + "/"):
+                    names.add(place[len(top) + 1:].split("/")[0])
+        for name in sorted(n for n in names if ROOT.APP_NAME.fullmatch(n)):
+            for op, args in (("app-new", [name, "8080", "/health"]), ("unit-new", [name])):
+                with self.subTest(op=op, name=name), self.assertRaisesRegex(ROOT.Refused, "is no name for an app"):
+                    ROOT.check_args(op, args)
+        for name in ("shop", "cloudy", "docker-ui", "my-journal"):              # control
+            with self.subTest(still=name):
+                self.assertEqual(ROOT.check_args("app-new", [name, "8080", "/health"]), [name, "8080", "/health"])
+                self.assertEqual(ROOT.check_args("unit-new", [name]), [name])
+        for op, args in (("app-check", ["netplan"]), ("env-new", ["netplan", "A_KEY", "random"]),
+                         ("vhost-new", ["netplan"]), ("runner-new", ["netplan"])):     # an app that is there stays
+            with self.subTest(op=op):
+                self.assertEqual(ROOT.check_args(op, args), args)
+
+    def test_the_box_reads_the_system_s_journal_and_never_writes_it(self):
+        self.var_log()
+        with patch.object(ROOT, "ROOT_UID", os.geteuid()):
+            written, kept = self.lines("ReadWritePaths"), self.lines("ReadOnlyPaths")
+        self.assertFalse([p for p in written if p.startswith("/var/log/journal")], written)
+        self.assertIn("/var/log/journal", kept)
+        self.assertIn("/var/log/apt", written)              # control: another log of root's stays written
+
+    def test_a_fire_that_did_not_get_the_host_lock_stops_the_boxes_again_after_its_wait(self):
+        clock, stops, restored = [1000.0], [], []
+        with ROOT.lock_file(ROOT.LOCK_FILE) as held, \
+                patch.object(ROOT.time, "monotonic", lambda: clock[0]), \
+                patch.object(ROOT.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)), \
+                patch.object(ROOT, "stop_boxes", lambda: stops.append(clock[0])):
+            fcntl.flock(held, fcntl.LOCK_EX)
+            whole, _ = self.fire_with(lambda steps: restored.append(len(stops)) or True)
+        self.assertTrue(whole)
+        self.assertEqual(restored, [2])                     # both before a file goes back
+        self.assertEqual(stops[0], 1000.0)
+        self.assertGreater(stops[1] - 1000.0, ROOT.FIRE_LOCK_WAIT)
+
+    def send_box(self, op):
+        if op == "exec":
+            return self.call("exec", "cp", "/tmp/r", "/etc/iptables/rules.v4")
+        return self.call(op, data=b"echo 1\n", sha256=hashlib.sha256(b"echo 1\n").hexdigest())
+
+    def test_an_exec_and_a_script_that_a_rollback_stops_answer_failed(self):
+        """systemd-run --wait gives 0 for a service that a stop ended, so the status alone reads as success."""
+        self.put("/etc/ops-root/mode", "fix\n")
+        fires, answer = [True], [0, ""]
+
+        def run(argv, **kw):
+            if "--property" not in argv:
+                return 0, ""
+            if fires[0]:
+                self.put(ROOT.FIRING, "")       # a fire makes its mark before it stops a box
+            return tuple(answer)
+        with patch.object(ROOT, "run", run), patch.object(ROOT, "arm_timer", lambda: "armed"):
+            for op, front in (("exec", ""), ("script", "armed\n")):
+                for answer[:] in ([0, ""], [0, "half of it\n"], [1, "half of it\n"], [143, ""]):
+                    with self.subTest(op=op, answer=tuple(answer)):
+                        with contextlib.suppress(FileNotFoundError):
+                            os.remove(self.tmp + ROOT.FIRING)
+                        with self.assertRaises(ROOT.Failed) as failed:
+                            self.send_box(op)
+                        said = str(failed.exception)
+                        self.assertTrue(said.startswith(front + answer[1] + "the rollback timer fired while"), said)
+                        self.assertNotIn("done", said)
+            os.remove(self.tmp + ROOT.FIRING)
+            fires[0], answer[:] = False, [0, ""]                        # control: no fire, so its own answer
+            self.assertEqual((self.send_box("exec"), self.send_box("script")), ("done", "armed\ndone"))
+
+    def test_the_mark_of_a_fire_is_there_at_each_of_its_stops(self):
+        """What makes a stopped exec or script answer failed: the mark, which it looks for once its box ended."""
+        marks = []
+        with patch.object(ROOT, "stop_boxes", lambda: marks.append(os.path.lexists(self.tmp + ROOT.FIRING))):
+            self.fire_with(lambda steps: True)
+        self.assertEqual(marks, [True, True])
+
+    def test_no_box_starts_while_systemd_does_not_say_that_the_rollback_ended(self):
+        self.put("/etc/ops-root/mode", "fix\n")
+        state, boxes = [0, ""], []
+
+        def run(argv, **kw):
+            if "is-active" in argv:
+                return tuple(state)
+            if "--property" in argv:
+                boxes.append(argv)
+            return 0, "ok\n"
+        with patch.object(ROOT, "run", run), patch.object(ROOT, "arm_timer", lambda: "armed"):
+            for state[:] in ([124, "systemctl took longer than 30 seconds"], [127, "systemctl is not on this host"],
+                             [1, "Failed to connect to bus: No such file or directory\n"], [1, ""], [4, "unknown\n"],
+                             [3, "maintenance\n"]):
+                for op in ("exec", "script"):
+                    with self.subTest(op=op, state=tuple(state)):
+                        self.put(ROOT.FIRING, "")
+                        with self.assertRaisesRegex(ROOT.Refused, "does not say that the rollback"):
+                            self.send_box(op)
+                        self.assertEqual(boxes, [])
+                        self.assertTrue(os.path.lexists(self.tmp + ROOT.FIRING))
+                        boxes.clear()
+            for state[:] in ([3, "inactive\n"], [3, "failed\n"], [3, "Warning: a unit changed\ninactive\n"]):
+                with self.subTest(ended=tuple(state)):                  # control: the rollback ended
+                    self.put(ROOT.FIRING, "")
+                    self.assertEqual(self.send_box("exec"), "ok\n")
+                    self.assertFalse(os.path.lexists(self.tmp + ROOT.FIRING))
+
+    def test_no_box_starts_beside_an_old_mark_that_does_not_go(self):
+        """With the mark still there, each later answer would be failed, whatever the box did."""
+        self.put("/etc/ops-root/mode", "fix\n")
+        os.makedirs(self.tmp + ROOT.FIRING)                 # os.remove removes no folder
+        boxes = []
+
+        def run(argv, **kw):
+            if "--property" in argv:
+                boxes.append(argv)
+            return (3, "inactive\n") if "is-active" in argv else (0, "ok\n")
+        with patch.object(ROOT, "run", run), patch.object(ROOT, "arm_timer", lambda: "armed"):
+            for op in ("exec", "script"):
+                with self.subTest(op=op):
+                    with self.assertRaisesRegex(ROOT.Refused, "mark of an ended rollback"):
+                        self.send_box(op)
+                    self.assertEqual(boxes, [])
+                    boxes.clear()
+
+    def test_no_cancel_takes_the_snapshot_from_a_rollback_that_runs(self):
+        """The door cancels the countdown right after each script and run, also one that the fire stopped, and the fire
+        can still wait for the host's lock then: the files that it puts back stay."""
+        snapshot, state = ROOT.STATE + "/rollback/snapshot.tar", [0, ""]
+        with patch.object(ROOT, "run", lambda argv, **kw: tuple(state) if "is-active" in argv else (0, "")):
+            for state[:] in ([0, "active\n"], [3, "activating\n"], [3, "deactivating\n"],
+                             [124, "systemctl took longer than 30 seconds"]):
+                with self.subTest(state=tuple(state)):
+                    os.makedirs(self.tmp + ROOT.STATE + "/rollback", exist_ok=True)
+                    self.put(ROOT.FIRING, "")
+                    self.put(snapshot, "the files at the arm")
+                    with self.assertRaisesRegex(ROOT.Refused, "no cancel counts"):
+                        self.call("timer", "cancel")
+                    self.assertEqual(self.get(snapshot), "the files at the arm")
+            state[:] = [3, "inactive\n"]                # control: an old mark of a rollback that ended
+            os.makedirs(self.tmp + ROOT.STATE + "/rollback", exist_ok=True)
+            self.put(ROOT.FIRING, "")
+            self.put(snapshot, "the files at the arm")
+            self.assertEqual(self.call("timer", "cancel"), "the rollback timer is off")
+            self.assertFalse(os.path.exists(self.tmp + ROOT.STATE + "/rollback"))
+
+    def test_a_fire_says_which_stop_of_the_boxes_failed_and_puts_the_files_back(self):
+        stops, restored, real, said = [], [], ROOT.systemctl, io.StringIO()
+
+        def systemctl(*words, timeout=900):
+            if words[:1] == ("stop",) and "ops-root-exec-*.service" in words:
+                stops.append(timeout)
+                return 124, "systemctl took too long"
+            return real(*words, timeout=timeout)
+        with contextlib.redirect_stdout(said):
+            self.assertTrue(self.fire_with(lambda steps: True)[0])
+            self.assertEqual(said.getvalue(), "")           # control: a stop that worked says nothing
+            with patch.object(ROOT, "systemctl", systemctl):
+                whole, _ = self.fire_with(lambda steps: restored.append(len(stops)) or True)
+        self.assertTrue(whole)
+        self.assertEqual(restored, [2])                     # the second stop is tried after the first one failed
+        self.assertLessEqual(max(stops), 60)                # a limit of its own: a stop that hangs holds no restore
+        self.assertEqual(said.getvalue().count("systemctl took too long"), 2)
+
+    def test_a_fire_says_that_its_mark_could_not_be_made_or_removed_and_puts_the_files_back(self):
+        os.makedirs(self.tmp + ROOT.FIRING)                 # neither open nor os.remove takes a folder
+        restored, said = [], io.StringIO()
+        with contextlib.redirect_stdout(said):
+            whole, _ = self.fire_with(lambda steps: restored.append(1) or True)
+        self.assertEqual((whole, restored), (True, [1]))
+        self.assertRegex(said.getvalue(), "mark could not be made(.|\n)*mark could not be removed")
+
+    def test_a_journal_that_is_away_stops_no_rollback(self):
+        """Each line that a fire says can fail, as when journald died and closed the stream. The files go back all the
+        same, once, and the fire ends as it does with a journal."""
+        tried, mark, real = [], self.tmp + ROOT.FIRING, ROOT.systemctl
+
+        class Away(io.StringIO):
+            def write(self, text):
+                tried.append(text)
+                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+        class AwayAtFlush(io.StringIO):
+            def flush(self):
+                tried.append(self.getvalue())
+                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+        def no_stop(*words, timeout=900):
+            if words[:1] == ("stop",) and "ops-root-exec-*.service" in words:
+                return 124, "systemctl took too long"
+            return real(*words, timeout=timeout)
+        for stream in (Away, AwayAtFlush):
+            for case, line in (("stop", "a stop of the boxes failed"), ("made", "mark could not be made"),
+                               ("removed", "mark could not be removed")):
+                restored = []
+
+                def restore(steps, case=case, restored=restored):
+                    restored.append(1)
+                    if case == "removed":               # os.remove removes no folder
+                        os.remove(mark)
+                        os.makedirs(mark)
+                    return True
+                tried.clear()
+                if case == "made":
+                    os.makedirs(mark)
+                with self.subTest(stream=stream.__name__, case=case):
+                    with contextlib.redirect_stdout(stream()), \
+                            patch.object(ROOT, "systemctl", no_stop if case == "stop" else real):
+                        whole, _ = self.fire_with(restore)
+                    self.assertEqual((whole, restored), (True, [1]))
+                    self.assertIn(line, "".join(tried))         # control: the line was tried
+                if os.path.isdir(mark):
+                    os.rmdir(mark)
+
+    def test_a_journal_that_is_away_stops_no_step_after_a_restore_that_failed(self):
+        """tar's own error is a line too, and the restarts of sshd and the firewall come after it."""
+        class Away(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+        os.makedirs(self.tmp + ROOT.STATE + "/rollback")
+        self.put(ROOT.STATE + "/rollback/snapshot.tar", "")
+        with contextlib.redirect_stdout(Away()), \
+                patch.object(ROOT, "run", lambda argv, **kw: (2, "tar: Cannot open: No space left on device\n")):
+            self.assertIs(ROOT.restore(self.tmp + ROOT.STATE + "/rollback/snapshot.tar"), False)
+
+    def test_exec_s_refusal_of_a_service_manager_s_program_names_the_forms_and_the_reads(self):
+        """The script form has no socket either, so systemctl fails there too: its name was the wrong hint."""
+        for program in ("systemctl", "/usr/bin/systemctl", "busctl", "gdbus", "dbus-send", "systemd-analyze",
+                        "systemd-run", "varlinkctl"):
+            with self.subTest(program=program):
+                with self.assertRaises(ROOT.Refused) as refused:
+                    ROOT.check_args("exec", [program, "status", "nginx"])
+                said = str(refused.exception)
+                self.assertNotIn("the script form runs", said)
+                for name in ("restart", "reload", "enable", "daemon-reload", "status", "active", "units", "timers",
+                             "failed"):
+                    self.assertRegex(said, rf"(?<![\w-]){name}(?![\w-])")
+        for name in ROOT.SERVICE_FORMS:
+            self.assertIn(name, ROOT.FORMS)
+        for name in ROOT.SERVICE_READS:
+            self.assertIn(name, READ.READS)
+        self.assertLessEqual(ROOT.SERVICE_PROGRAMS, ROOT.REFUSED_PROGRAMS)
 
 
 class Runners(HostCase):
@@ -6966,9 +7303,9 @@ class NewApp(AppShape):
             self.call("app-new", "nginx", "8080", "/health")
         with self.assertRaisesRegex(ROOT.Refused, r"^cron.service exists already"):
             self.call("app-new", "cron", "8080", "/health")
-        os.makedirs(self.tmp + "/var/lib/dpkg")
-        with self.assertRaisesRegex(ROOT.Refused, r"^/var/lib/dpkg exists already"):
-            self.call("app-new", "dpkg", "8080", "/health")
+        os.makedirs(self.tmp + "/var/lib/vendor")
+        with self.assertRaisesRegex(ROOT.Refused, r"^/var/lib/vendor exists already"):
+            self.call("app-new", "vendor", "8080", "/health")
 
     def test_app_new_that_stops_half_way_leaves_nothing(self):
         self.failing = "visudo"

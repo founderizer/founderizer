@@ -4646,12 +4646,13 @@ START_LEFT_OUT = ("hub",)
 # did not load (hook_clean.py's hidden.py), with this machine's Python, and runs none of them: a hook runs at each tool
 # call and a runner for a whole task, and their code reads and writes the machine. The helper starts the two hooks
 # (fleet.clean_hook, fleet.hosts_hook), the runners of a session (fleet.acp_command, fleet.session_command,
-# fleet.locked_codex_command), the chat bridge (fleet.cmd_service), the door's `ops` command (fleet.ensure_ops) and
-# `lifecycle.py mcp-start` (fleet.program_start); the server service starts `fleet.py` in an agent's checkout of the
+# fleet.locked_codex_command), the chat bridge (fleet.cmd_service), the door's `ops` command (fleet.ensure_ops), a
+# session's gh (fleet.ensure_gh_shim) and `lifecycle.py mcp-start` (fleet.program_start); the server service starts `fleet.py` in an agent's checkout of the
 # same release (its key, its service, a pinned install) and home_reading.py as each agent's user. test_signed_code reads
 # fleet.py and server.py and fails for a file that one of them starts by its path and that is in neither list.
-START_FILES = {"helper": ("acp_runner.py", "channels.py", "claude_runner.py", "hook_clean.py", "hook_hosts.py",
-                          "lifecycle.py", "locked_runner.py", "ops.py", "screen_runner.py", "tool_proxy.py"),
+START_FILES = {"helper": ("acp_runner.py", "channels.py", "claude_runner.py", "gh_command.py", "hook_clean.py",
+                          "hook_hosts.py", "lifecycle.py", "locked_runner.py", "ops.py", "screen_runner.py",
+                          "tool_proxy.py"),
                "server": ("fleet.py", "home_reading.py")}
 # Each file that a program names by its path and does not start, and why, for that test.
 START_NOT_STARTED = {"vault.py": "read and hashed, never started: the vault broker runs a root-owned copy of its own, "

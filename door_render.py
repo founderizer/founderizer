@@ -271,9 +271,10 @@ def safe(path):
     return parts if parts and not any(p in ("", ".", "..") or "\0" in p or "\\" in p for p in parts) else None
 
 
-def unpack(raw, into):
+def unpack(raw, into, ends=None):
     """The repository's tarball, as GitHub packs it (one top folder), into a folder: files, folders, and the links
-    that stay in the tree. Returns [(the path of a link, the path that it names)] for the links that it kept."""
+    that stay in the tree. Returns [(the path of a link, the path that it names)] for the links that it kept. ends, a
+    list, gets the path where each link really ends, also of a link to a folder above itself, which is not kept."""
     count = size = 0
     links = []
     try:
@@ -314,6 +315,8 @@ def unpack(raw, into):
             else:
                 os.symlink(target, dest)
                 kept.append(("/".join(parts), "" if names == "." else names))
+        for link, _names in kept if ends is not None else ():
+            ends.append(os.path.relpath(os.path.realpath(os.path.join(into, *link.split("/"))), root))
         # A link can name a path through another link, so the text of its target does not say where it ends. Each
         # link that ends outside the tree, or at a folder above itself, goes; and again, until none is left.
         while True:
@@ -2047,6 +2050,120 @@ def typed_sources(runner, tree, links, found, name, header, texts):
         raise Held("each source already names its type")
 
 
+# The keys of a kustomization that change no source of an Application that it takes. Every other key counts as one that
+# can: patches, replacements, vars, labels (whose fields name any place), and each key that the box does not know.
+KUSTOMIZE_LEAVES = {"apiVersion", "kind", "metadata", "resources", "bases", "components", "namespace", "namePrefix",
+                    "nameSuffix", "commonLabels", "commonAnnotations", "images", "replicas", "configMapGenerator",
+                    "secretGenerator", "generatorOptions", "sortOptions", "buildMetadata"}
+
+
+def changes_application(kustomize, folder, files, patched=False):
+    """True when a build of this Kustomize folder takes one of these files, which hold Applications, and can change what
+    it takes: by a key of a kustomization that it reads, by a component from outside the repository, or by the patches
+    of the source that names the folder (patched). The object in the file is then not the one that a cluster gets."""
+    root = os.path.realpath(kustomize.tree)
+
+    def real(at):
+        at = os.path.relpath(os.path.realpath(os.path.join(root, *at.split("/"))), root)
+        return "" if at == "." else at
+    folder = None if folder is None else real(folder)
+    if folder not in kustomize.files:
+        return False
+    folders, taken = kustomize.reach(folder)
+    for at in () if patched else folders:
+        doc = kustomize.docs.get(at)
+        parts = doc.get("components") or [] if isinstance(doc, dict) else []
+        if isinstance(doc, dict) and set(doc) - KUSTOMIZE_LEAVES or not isinstance(parts, list) or \
+                any(inside(at, part) not in kustomize.files for part in parts):
+            patched = True
+    # reach follows no link to a folder, so such a folder counts as one with an Application
+    return patched and (any(real(at) in files for at in taken) or any(real(at) != at for at in folders))
+
+
+def retired(own, apps, ends, path, wanted, held, kustomize):
+    """(names, twice): the names (said_text) of the Applications and ApplicationSets that the file at `path` holds at
+    HEAD, and those of them that another file holds too, for a commit that gives the file a name which Argo CD reads as
+    no manifest (door_targets.sources_retire). Held where it holds none, and where anything of the repository can read
+    it at its path: the commit would take it from that reader. The box follows git alone, and what the cluster runs is
+    the owner's to know. own: the objects of the file, whose card asks that the cluster has none of them, so what they
+    would read holds nothing; apps: those of each other file; ends: where each link of HEAD ends (unpack); wanted: the
+    charts and Kustomize folders that read the file; held: any_file_rule's answer; kustomize: the Kustomize folders of
+    HEAD."""
+    if held:
+        raise Held(held[0])
+    if wanted:
+        raise Held("a chart or a Kustomize folder of the repository reads it")
+    if any(end in (".", path) or path.startswith(end + "/") for end in ends):
+        raise Held("a link of the repository leads to it")
+    if not all(isinstance(doc, dict) for doc in kustomize.docs.values()):
+        raise Held("the repository has a kustomization that the door cannot read")
+    files = {rel for _app, rel in apps[0][0]}
+    changed = "changes an Application, so the door cannot tell what that one reads"
+    if any(kustomize.unit(folder) and changes_application(kustomize, folder, files) for folder in kustomize.files):
+        raise Held(f"a kustomization of the repository {changed}")
+
+    def called(app):
+        return app.get("kind"), (app.get("metadata") if isinstance(app.get("metadata"), dict) else {}).get("name")
+    for app, _rel in apps[0][0]:
+        name = said_text(called(app)[1])
+        # what plain_files reads as a source of any folder; a templatePatch is any_file_rule's
+        spec = app.get("spec") if isinstance(app.get("spec"), dict) else {}
+        loose = False
+        if app.get("kind") == "ApplicationSet":
+            template = spec.get("template") if isinstance(spec.get("template"), dict) else {}
+            loose = generator_template(spec.get("generators"))
+            spec = template.get("spec") if isinstance(template.get("spec"), dict) else {}
+        if loose or "sourceHydrator" in spec:
+            raise Held(f"{name} can read any folder: {LOOSE}")
+        for i, (_name, _namespace, source, every, _patched) in enumerate(sources(app)):
+            # a template counts in the path as it is written: inside() takes its part away with a .. after it
+            raw, chart, ref = source.get("path"), source.get("chart"), source.get("ref")
+            folder = None if isinstance(raw, str) and "{{" in raw else inside("", raw)
+            remote = isinstance(chart, str) and chart and "{{" not in chart         # a chart of a helm repository
+            options = source.get("kustomize")
+            if isinstance(options, dict) and options.get("patches") and \
+                    changes_application(kustomize, folder, files, patched=True):
+                raise Held(f"{name} {changed}")
+            for value in named_values(source):
+                if not isinstance(value, str):
+                    raise Held(f"{name} takes values from a file that only a cluster knows")
+                if remote and not value.startswith("$") and "{{" not in value:
+                    continue            # a file of that chart's own archive
+                mark, _, rest = value[1:].partition("/")
+                base = ""
+                if not value.startswith("$") or not any(one.get("ref") == mark for one in every):
+                    base, rest = folder or "", value
+                if "$" in rest:                     # a variable of the build, such as $ARGOCD_APP_NAME
+                    raise Held(f"{name} takes values from a file that only a cluster knows")
+                # a pattern or a template counts as each file below the folder before its first such character
+                plain = re.split(r"[*?\[{\\]", rest, maxsplit=1)
+                at = inside(base, posixpath.dirname(plain[0]) if len(plain) > 1 else rest)
+                if at is None and not re.match(r"(?i)https?://", value):
+                    raise Held(f"{name} takes values from a file that only a cluster knows")
+                if at == path or len(plain) > 1 and (".." in plain[1] or at is not None and
+                                                     (at == "" or path.startswith(at + "/"))):
+                    raise Held(f"{name} takes it as its values")
+                if "{{" in value:
+                    raise Held(f"{name} takes values from a file that only a cluster knows")
+            # the two sources of no folder, as plain_files knows them: a chart of a helm repository, and a reference
+            # alone among several sources
+            if remote:
+                continue
+            single = i == 0 and isinstance(spec.get("source"), dict)
+            if not single and "path" not in source and "chart" not in source and isinstance(ref, str) and ref and \
+                    "{{" not in ref and not any(key in source for key in SOURCE_TOOLS):
+                continue
+            if folder is None:
+                raise Held(f"the source of {name} is a folder that only a cluster knows")
+            if folder in ("", path) or path.startswith(folder + "/"):
+                raise Held(f"the source of {name} is the folder that holds it")
+    if not own:
+        raise Held("it holds no Application, so it stops no key record by one")
+    others = [called(app) for app, _rel in apps[0][0]]
+    return [said_text(called(app)[1]) for app, _rel in own], \
+        [said_text(called(app)[1]) for app, _rel in own if called(app) in others]
+
+
 def source_report(runner, tree, links, header, exposure, held):
     """The report of one read of the sources at HEAD: {applications, stops, any_file_rule, fixed, unfixed, missing}.
     applications: each Application and ApplicationSet with its file, kind, name, the form of each source
@@ -2125,18 +2242,23 @@ def answer(header, tar, blobs, tools, scratch, log=False):
     as it is (plain_files). Or {ok: False, skip} when no render can
     be made of this repository here, whatever the commit, and {ok: False, why} when the render of this commit
     failed: the first keeps the rules that need no render, and the second refuses the commit.
-    The op sources asks for no commit: its report is source_report's."""
+    The op sources asks for no commit: its report is source_report's. The op retire is the commit that gives one file
+    a new name (its delete, then the new file): its report is a commit's, with the names of the file's Applications
+    (retired), or {ok, held: why the file keeps its name}. It renders no unit, because a unit that reads the file is
+    such a why."""
     if tools is None:
         return {"v": 1, "ok": False, "skip": "the pinned helm and kustomize are not on the door yet"}
     if len(tar) > TAR_MAX:
         return {"v": 1, "ok": False, "skip": f"the repository's tarball is over {TAR_MAX // 2 ** 20} MiB"}
     runner = Runner(tools, scratch, log=log)
+    runner.quiet = header.get("op") == "retire"     # a program that fails on such a file can say a word of it
     exposure = [p for p in header.get("exposure") or [] if isinstance(p, str)] \
         if isinstance(header.get("exposure"), list) else []
     before, after = os.path.join(scratch, "before"), os.path.join(scratch, "after")
     os.makedirs(before)
     try:
-        links = unpack(tar, before)
+        ends = [] if header.get("op") == "retire" else None
+        links = unpack(tar, before, ends)
         copy_tree(before, after)
         commit = []
         for entry, data in zip(header.get("files") or [], blobs):
@@ -2174,6 +2296,11 @@ def answer(header, tar, blobs, tools, scratch, log=False):
         apps = [applications(runner, found_texts) for found_texts in app_texts]
         for path, mark in plain_files(apps, links, commit).items():
             files[path]["plain"] = mark
+        own = []
+        if header.get("op") == "retire":    # what the old file holds is what no cluster has: it reads nothing
+            (found, unread), after_it = apps
+            own = [one for one in found if one[1] == commit[0]]
+            apps = [([one for one in found if one[1] != commit[0]], unread), after_it]
 
         def inputs(n, kind, root):
             """(the value sets that tree n gives a unit, None), or (None, why the door cannot give the unit what a
@@ -2221,6 +2348,12 @@ def answer(header, tar, blobs, tools, scratch, log=False):
         if header.get("op") == "sources":       # a read of the tree at HEAD, with no commit
             return source_report(runner, before, links, header, exposure,
                                  any_file_rule(trees, apps, links, lost, kustomize))
+        if header.get("op") == "retire":
+            try:
+                names = retired(own, apps, ends, commit[0], wanted,
+                                any_file_rule(trees, apps, links, lost, kustomize), kustomize[0])
+            except Held as e:
+                return {"v": 1, "ok": True, "held": str(e)}
         if len(wanted) > UNITS_MOST:
             raise Failed(f"the commit touches more than {UNITS_MOST} charts and Kustomize folders: commit fewer at "
                          f"a time")
@@ -2260,6 +2393,8 @@ def answer(header, tar, blobs, tools, scratch, log=False):
                   "apps": None if apps[0][1] else app_roots(apps[0][0]),
                   "values": None if apps[0][1] else chart_values(apps[0][0], exposure),
                   "any_file": any_file(trees, apps, links, lost, kustomize), "head_secrets": None}
+        if header.get("op") == "retire":
+            report["retired"], report["retired_twice"] = names
         # last, so that a tree that takes too long to read costs the commit only the key records' pass
         if any(files[path].get("plain") is True and SECRET_WORD.encode() in (read(after, path) or b"").lower()
                for path in commit):
@@ -2304,7 +2439,7 @@ def take(stream):
         if len(data) != size:
             raise ValueError("the request ended early")
         return data
-    if header.get("op") not in ("render", "sources"):
+    if header.get("op") not in ("render", "sources", "retire"):
         return header, b"", []
     size = header.get("tar")
     if not isinstance(size, int) or not 0 <= size <= TAR_MAX + 1 or not isinstance(header.get("files"), list):
