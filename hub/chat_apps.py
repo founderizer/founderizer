@@ -4649,7 +4649,8 @@ def wait_next(asker):
 
 def end_waits(task_id):
     """A task that ended: a waited message that its session held will get no answer, and each asker is told once;
-    the waits of its own messages end with it."""
+    the waits of its own messages end with it, and a message of a person that it never read goes back into its
+    conversation."""
     for m in q("SELECT m.* FROM agent_messages m JOIN events e ON e.id=m.event_id WHERE e.task=? AND m.waits=1 AND "
                "m.wait_end IS NULL", (task_id,)):
         wait_over(m, f"{tref(task_id)} ended", f"AM-{m['id']} will get no answer: {tref(task_id)} ended first. Go on "
@@ -4678,6 +4679,8 @@ def end_waits(task_id):
         question_needs_close("task=? AND answer IS NULL AND assumed IS NULL", (task_id,), "Closed: the work that asked "
                              "it ended before an answer came, so nothing waits for it.", now())
     answer_ended(task_id)               # B5's way up: an answer task's end declines; an asker's end cancels its own
+    with transaction():                 # a person's message that it got and never read, before the result's line
+        conversation_back_rows(task_id, now())
     conversation_result(task_id)        # AUTONOMY.md P2: a task that a conversation opened tells it its result
     secret_waits_end(task_id)           # owner feature secret_requests: its waits on the owner's secrets end with it
     chat_result(task_id)                # and one that an owner chat opened (start_task) tells that chat

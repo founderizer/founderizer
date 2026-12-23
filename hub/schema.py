@@ -377,8 +377,9 @@ def migrate(schema_stepped=False):
                                   "forwarded": "INTEGER", "quotes": "INTEGER",
                                   # P1 T2 (p1-today.md section 4, rule 6; design 10's two columns): "act" on the row of
                                   # a person's press of an agent's option, whose text is the option's label, and
-                                  # keeper_text the hub's line that the agent reads of it (act_press_take); NULL on
-                                  # each other row. Design 10's prepared message takes "page". Plain nullable columns
+                                  # keeper_text the hub's line that the agent reads of it (act_press_take), also of a
+                                  # message that a task gave back (conversation_back_line); NULL on each other row.
+                                  # Design 10's prepared message takes "page". Plain nullable columns
                                   "hand": "TEXT", "keeper_text": "TEXT",
                                   # board item B-412, an agent's message_contact in an owner's chat only: the
                                   # ui_requests row of the owner's message that asked for it (such a send has no

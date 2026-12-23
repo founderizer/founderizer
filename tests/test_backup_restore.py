@@ -442,7 +442,7 @@ class Copy(Fixture):
         learn it only at the restore, when the old machine is gone. So the backup refuses such a copy at once (413),
         with the limits of the restore, which refuses it too. For a client without X-Fleet-Zip64 (the Mac app of an
         older release), the restore unpacks at most RESTORE_UNPACK of a copy's files, and records of more than
-        COPY_FORMAT_MAX bytes would need Zip64, which it does not read: they go into the copy as a gzip member, which a
+        COPY_FORMAT_MAX bytes would need Zip64, which it does not read: they go into it as a packed member, which a
         restore takes (hub.records_packed). A client with the header gets neither: the room on the disk of its restore
         bounds the files (F14 piece 8; Restore's test of the room on its disk). The bugs that it catches: a copy over
         2 GiB sent to the old app, which refuses it each hour; a new client refused for its size."""

@@ -4,7 +4,12 @@
 
 import contextlib, diagnostics, fcntl, functools, google, hashlib, ipaddress, json, lifecycle, os, platform, re
 import refusal_words, releases, secrets, shutil, sqlite3, threading, time, urllib.error, urllib.parse, urllib.request
-import base64, math, uuid, zlib
+import base64, collections, concurrent.futures, math, uuid, zlib
+
+try:
+    import lzma
+except ImportError:         # a Python that was built without it: records_form
+    lzma = None
 
 
 # ---------------------------------------------------------------- the door and server access (DevOps plan C4)
@@ -3429,18 +3434,29 @@ COPY_UNPACK_ZIP64 = 64 * 1024 * 1024 * 1024
 # Zip64 (backup_packed).
 COPY_FORMAT_MAX = 2 ** 31 - 1
 COPY_ZIP64 = "X-Fleet-Zip64"        # its value "1"; the hub updates by itself, an app only with the owner's yes
-# **A packed copy**: the records are one gzip member of the zip (BACKUP_DB_PACKED, records_packed), whose size needs no
-# Zip64. An installed Mac app makes the daily copy by itself, and it changes only with its next update: a fleet that
-# grew past COPY_FORMAT_MAX had no new copy until then, and nobody saw the reason. fleet.json names that member under
-# `packed` and not in `files`, where such an app refuses a name that it does not know. Its BACKUP_DB, which each app and
-# each older hub look for, is a database with no record: its `kv` is a view of a table that is not there, whose name is
-# BACKUP_POINTER. So an older hub, which asks `kv` for the fleet's id, refuses the copy (422) with those words in its
-# answer, and writes nothing.
-BACKUP_DB_PACKED = f"records/{BACKUP_DB}.gz"
-BACKUP_POINTER = f"{BACKUP_DB_PACKED}, which only a newer hub reads: update this hub, then restore this copy again"
+# **A packed copy**: the records are one packed member of the zip (records_packed), whose size needs no Zip64. An
+# installed Mac app makes the daily copy by itself, and it changes only with its next update: a fleet that grew past
+# COPY_FORMAT_MAX had no new copy until then, and nobody saw the reason. fleet.json names that member under `packed` and
+# not in `files`, where such an app refuses a name that it does not know. Its BACKUP_DB, which each app and each older
+# hub look for, is a database with no record: its `kv` is a view of a table that is not there, whose name is the
+# member's with BACKUP_POINTER. So an older hub, which asks `kv` for the fleet's id, refuses the copy (422) with those
+# words in its answer, and writes nothing.
+# The member has xz's form (XzPacker), and gzip's where this hub's Python has no lzma (records_form). A restore takes
+# both: the packed copies of the first releases that made them (23 December 2026) have gzip's.
+BACKUP_DB_PACKED = f"records/{BACKUP_DB}.xz"
+BACKUP_DB_GZIP = f"records/{BACKUP_DB}.gz"
+BACKUP_POINTER = "which only a newer hub reads: update this hub, then restore this copy again"
 BACKUP_POINTER_MAX = 64 * 1024      # a larger BACKUP_DB of a packed copy is refused at a restore (packed_stated)
-# kv: {bytes, db, at} of the last records that a packed copy could not hold (records_packed), and the seconds for which
-# copy_too_large answers with it: an app asks each hour after a failure, and each try costs the hub minutes of packing
+# How xz packs records: LZMA2's settings, with a preset for the rest. A fleet's records say much again from far back: xz
+# finds it 4 MiB back, and gzip 32 KiB. Of one real fleet's 3.8 GB the member had 21 % with xz, and 32 % with gzip.
+# depth 1 is the quickest search: depth 4 takes half as much time again for a member 7 % smaller, and the client waits.
+COPY_XZ = {"preset": 1, "dict_size": 4 * 1024 * 1024, "depth": 1}
+COPY_BLOCK = 8 * 1024 * 1024        # the bytes of the records in one .xz file of the member (XzPacker)
+COPY_PACKERS = 2                    # the threads that pack them; each needs 32 MiB for these settings
+COPY_XZ_MEMORY = 16 * 1024 * 1024   # what a restore takes at most to unpack one (XzMember): these settings need 5 MiB
+# kv: {bytes, db, at, packing} of the last records that a packed copy could not hold (records_packed), and the seconds
+# for which copy_too_large answers with it: an app asks each hour after a failure, and each try costs the hub minutes of
+# packing
 COPY_OVER = "backup_over"
 COPY_OVER_HOLD = 24 * 3600
 # The configuration members and the central vault's store, which a restore reads into memory (bundle_read): each no
@@ -3448,7 +3464,7 @@ COPY_OVER_HOLD = 24 * 3600
 RESTORE_MEMORY = 2048 * 1024 * 1024
 COPY_PART = "founderizer-copy-"     # the passing folder of one copy, beside the records; a start removes what is left
 COPY_RECORDS = "records"            # the names of its files: fixed, and nothing of a request is in them
-COPY_GZIP = "records.gz"
+COPY_PACKED = "records.packed"
 COPY_ZIP = "copy.zip"
 COPY_PIECE = 1024 * 1024            # what a copy reads, packs or sums at a time
 COPY_SEND_PIECE = 16 * COPY_PIECE   # what one sendfile of a copy's answer sends at most (send_file)
@@ -3787,10 +3803,11 @@ def packed_notes(manifest):
     For any other copy, the name BACKUP_DB and no words."""
     if "packed" not in manifest:
         return BACKUP_DB, "", "", ""
-    left = manifest["outputs"]["left"]
-    return (BACKUP_DB_PACKED, f"""
+    name, left = manifest["packed"]["name"], manifest["outputs"]["left"]
+    unpacks = "`gunzip`" if name == BACKUP_DB_GZIP else "`xz -d`, which a Linux server has and a Mac has not,"
+    return (name, f"""
   This copy has the form for an older Founderizer app, which reads no records of more than 2 GB. So the hub
-  packed them. `gunzip` makes the database of this file.
+  packed them. {unpacks} makes the database of this file.
 - `{BACKUP_DB}`: no records. It is here because that app looks for this name.""", f"""\
 **The files that your agents delivered** ({left:,}). None is in this copy, because that older app refuses a copy with
 such a file at the restore. After a restore on a new machine they are gone, and the fleet says so of each. A copy
@@ -3798,7 +3815,8 @@ that a newer Founderizer app saves holds the newest of them.
 
 """ if left else "", """
    The hub must be of the release that made this copy, or of a later one, as a hub that you install today is. An older
-   one refuses the copy, says that it needs an update, and changes nothing.""")
+   one can refuse the copy. It then changes nothing, and its answer can read as if the copy was damaged. Update that
+   hub, then restore this copy again.""")
 
 
 def restore_notes(manifest):
@@ -3945,21 +3963,22 @@ def copy_leftovers_gone(db_path):
 
 
 def copy_fits(zip64=False):
-    """Before a copy writes anything (ui_backup, under LOCK): whether it is a packed copy (BACKUP_DB_PACKED), for
+    """Before a copy writes anything (ui_backup, under LOCK): whether it is a packed copy (records_packed), for
     backup_read, or a Refusal when the records cannot go into one copy now. Records of more than COPY_FORMAT_MAX bytes
     need Zip64: a client without COPY_ZIP64 (zip64 false) does not read it and gets a packed copy, but not while
-    copy_too_large says that such a copy cannot hold them (413, copy_over_format). So does one whose records are at most
-    BACKUP_OUTPUTS_SPARE under that bound: the owner's files and the vault's member beside them can pass what it unpacks
+    copy_too_large says that such a copy cannot hold them, and not of records that no restore takes back
+    (COPY_UNPACK_ZIP64, packed_stated): 413, copy_over_format. It gets one for records just under COPY_FORMAT_MAX too,
+    by at most BACKUP_OUTPUTS_SPARE: the owner's files and the vault's member beside them can pass what it unpacks
     (RESTORE_UNPACK), and the hub packed such a copy for minutes and refused it, at each try. The hub's disk needs room
     for two files beside each other for a moment, and COPY_RESERVE beside them, because a full disk stops the hub itself
     (507, copy_no_room, with what is free and what the copy needs, its files and that reserve, as the Mac app writes a
     size: so the words never say that the disk has more than the copy needs). The two are the records' file and the zip,
-    at most two times the records and the tasks' files. In a packed copy they are the records' file and its gzip member,
+    at most two times the records and the tasks' files. In a packed copy they are the records' file and its member,
     of at most RESTORE_UNPACK, and then, with the records' file gone, that member and the zip, which is never more. A
     disk whose room the system does not say is not refused."""
     records = q1("PRAGMA page_count")[0] * q1("PRAGMA page_size")[0]
     packed = records > COPY_FORMAT_MAX - BACKUP_OUTPUTS_SPARE and not zip64
-    if packed and copy_too_large(records):
+    if packed and (records > COPY_UNPACK_ZIP64 or copy_too_large(records)):
         raise Refusal(413, code="copy_over_format")
     beside = min(records, RESTORE_UNPACK) if packed else records + min(
         q1("SELECT COALESCE(SUM(size), 0) FROM task_output_files WHERE lost IS NULL")[0], BACKUP_OUTPUTS_BYTES)    # R15
@@ -3973,15 +3992,23 @@ def copy_fits(zip64=False):
 def copy_too_large(records):
     """Whether copy_fits refuses a packed copy of `records` bytes with no try: at least as many as the last that one
     could not hold (records_packed keeps them in COPY_OVER), of this database and in the last COPY_OVER_HOLD seconds.
-    After that time one more copy is tried, because records of the same size can pack smaller. A time ahead of the
-    hub's clock and a value of another form (a restored or hand-edited database) count for nothing."""
+    After that time one more copy is tried, because records of the same size can pack smaller. So is one at once after
+    a release that packs in another way or gives the member more room (copy_packing): the hub kept what the release
+    before could not do. A time ahead of the hub's clock and a value of another form (a restored or hand-edited
+    database, or a release that kept no `packing`) count for nothing."""
     try:
         last = json.loads(kv_get(COPY_OVER) or "{}")
     except (ValueError, RecursionError):
         return False
     at = stored_time(last.get("at")) if isinstance(last, dict) else None
     return at is not None and 0 <= now() - at < COPY_OVER_HOLD and last.get("db") == kv_get("db_id") and \
-        type(last.get("bytes")) is int and records >= last["bytes"]
+        last.get("packing") == copy_packing() and type(last.get("bytes")) is int and records >= last["bytes"]
+
+
+def copy_packing():
+    """How this hub packs the records of a packed copy, and the most bytes that their member may have: the words by
+    which copy_too_large knows its own refusal from one of another release."""
+    return f"{records_form()[0]} {COPY_XZ} {COPY_BLOCK} {RESTORE_UNPACK - BACKUP_OUTPUTS_SPARE}"
 
 
 def records_pinned():
@@ -4281,20 +4308,21 @@ def backup_packed(read, folder, zip64=False):
         if lost:
             facts = dict(facts, outputs={"files": len(stored), "bytes": sum(size for _, _, size in stored),
                                          "left": facts["outputs"]["left"] + lost})
-        member, gz = central_member(export), None
+        member, small = central_member(export), None
         if "packed" in facts:
-            gz = os.path.join(folder, COPY_GZIP)
-            facts = dict(facts, packed=records_packed(records, gz, sum(map(len, config.values())) + len(member or b"")))
+            small = os.path.join(folder, COPY_PACKED)
+            facts = dict(facts, packed=records_packed(records, small,
+                                                      sum(map(len, config.values())) + len(member or b"")))
         size, digest = file_digest(records)
         manifest = copy_manifest(facts, (size, digest), config, member, stored)
         notes = restore_notes(manifest).encode()
         packed = os.path.join(folder, COPY_ZIP)
 
         def pack(out, large):
-            # The zip's own level counts only for a member that is opened by its name, the gzip member: its bytes do not
+            # The zip's own level counts only for a member that is opened by its name, the packed one: its bytes do not
             # get smaller again, and level 0 costs a twentieth of the time of the default. A ZipInfo has its own level.
             with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, allowZip64=zip64,
-                                 compresslevel=0 if gz else None) as zf:
+                                 compresslevel=0 if small else None) as zf:
                 for name, data in [(BACKUP_MANIFEST, manifest_bytes(manifest)), ("RESTORE.md", notes),
                                    (BACKUP_DB, None),
                                    *((BACKUP_CONFIG + path, data) for path, data in config.items()),
@@ -4310,8 +4338,8 @@ def backup_packed(read, folder, zip64=False):
                     with open(records, "rb") as source, zf.open(info, "w", force_zip64=large and zip64) as entry:
                         for piece in iter(lambda: source.read(COPY_PIECE), b""):
                             entry.write(piece)
-                if gz:
-                    with open(gz, "rb") as source, zf.open(BACKUP_DB_PACKED, "w") as entry:
+                if small:
+                    with open(small, "rb") as source, zf.open(facts["packed"]["name"], "w") as entry:
                         shutil.copyfileobj(source, entry, COPY_PIECE)
                 for path, sha, _size in stored:     # R15: each in pieces from the store, never whole in memory
                     info = zipfile.ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
@@ -4339,27 +4367,29 @@ def backup_packed(read, folder, zip64=False):
                 out.truncate()
                 pack(out, True)
         os.remove(records)
-        if gz:
-            os.remove(gz)
+        if small:
+            os.remove(small)
         return packed, manifest
     finally:
         blob_let_go([sha for _, sha, _ in read[2].get(BACKUP_STORED, [])])
 
 
 def records_packed(records, into, others):
-    """`packed` of a packed copy's fleet.json. The records' file at `records` becomes the gzip member of that copy, in
-    the new file `into` (O_EXCL, O_NOFOLLOW, mode 600), and then the copy's BACKUP_DB takes its place there, the
-    database with no record (BACKUP_POINTER). One read of the records sums them and packs them, because the client waits
-    600 seconds for its first byte. gzip's header holds no name and no time, so equal records give equal bytes. The
-    records go once the member is on the disk (fsync), so the two are beside each other only until then (copy_fits).
+    """`packed` of a packed copy's fleet.json. The records' file at `records` becomes the packed member of that copy
+    (records_form), in the new file `into` (O_EXCL, O_NOFOLLOW, mode 600), and then the copy's BACKUP_DB takes its place
+    there, the database with no record (BACKUP_POINTER). One read of the records sums them and packs them, because the
+    client waits 600 seconds for its first byte. The member holds no name and no time, so equal records give equal
+    bytes. The records go once the member is on the disk (fsync), so the two are beside each other only until then
+    (copy_fits).
 
     The member has the room that `others` leaves of what the client unpacks (RESTORE_UNPACK), less BACKUP_OUTPUTS_SPARE:
-    the bytes of the owner's files and of the central vault's member. Records that need more are refused at that byte
-    (copy_over_format), before any zip, and their size is kept for copy_too_large."""
+    the bytes of the owner's files and of the central vault's member. Records that need more are refused with the part
+    of the member that passes it (copy_over_format), before that part reaches the disk and before any zip, and their
+    size is kept for copy_too_large."""
     most = RESTORE_UNPACK - BACKUP_OUTPUTS_SPARE - others
-    sums, sizes = (hashlib.sha256(), hashlib.sha256()), [0, 0]      # of the records, and of their gzip member
-    squeeze, piece = zlib.compressobj(wbits=31), True               # 31: gzip's own form
-    with open(records, "rb") as source, \
+    sums, sizes = (hashlib.sha256(), hashlib.sha256()), [0, 0]      # of the records, and of their packed member
+    (name, packer), piece = records_form(), True
+    with open(records, "rb") as source, packer() as squeeze, \
             os.fdopen(os.open(into, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as out:
         while piece:
             piece = source.read(COPY_PIECE)
@@ -4368,16 +4398,68 @@ def records_packed(records, into, others):
                 sums[n].update(part)
                 sizes[n] += len(part)
             if sizes[1] > most:
-                kv_set(COPY_OVER, json.dumps({"bytes": os.path.getsize(records), "db": kv_get("db_id"), "at": now()}))
+                kv_set(COPY_OVER, json.dumps({"bytes": os.path.getsize(records), "db": kv_get("db_id"), "at": now(),
+                                              "packing": copy_packing()}))
                 raise Refusal(413, code="copy_over_format")
             out.write(parts[1])
         out.flush()
         os.fsync(out.fileno())
     os.remove(records)
     with contextlib.closing(sqlite3.connect(records)) as pointer:
-        pointer.execute(f'CREATE VIEW kv AS SELECT * FROM "{BACKUP_POINTER}"')
+        pointer.execute(f'CREATE VIEW kv AS SELECT * FROM "{name}, {BACKUP_POINTER}"')
     whole, member = ({"bytes": size, "sha256": one.hexdigest()} for size, one in zip(sizes, sums))
-    return {"name": BACKUP_DB_PACKED, **member, "records": whole}
+    return {"name": name, **member, "records": whole}
+
+
+def records_form():
+    """(the name of the member with a packed copy's records, what makes its packer) of this hub. A packer takes the
+    records as zlib's compressobj does. gzip's form is for a Python that was built without lzma: such a hub makes the
+    packed copies that each hub made before, until its records outgrow them."""
+    if lzma is None:
+        return BACKUP_DB_GZIP, lambda: contextlib.nullcontext(zlib.compressobj(wbits=31))      # 31: gzip's own form
+    return BACKUP_DB_PACKED, XzPacker
+
+
+class XzPacker:
+    """The packer of xz's form: `compress(piece)` takes the next bytes of the records and gives what is packed of them
+    so far, and `flush()` gives the rest. Each COPY_BLOCK bytes of the records become one whole .xz file, and the files
+    are one after the other in the order of the records, which `xz -d` reads as one. So COPY_PACKERS threads pack at the
+    same time, each its own block, with Python's interpreter free for the hub's other threads: for 10 GB of records, one
+    thread alone needs some nine of the ten minutes that the client waits. Of the records, at most COPY_PACKERS + 1
+    blocks are in memory. An error of a thread comes out of the next call here, so no copy has a part missing."""
+
+    def __init__(self):
+        self.pool = concurrent.futures.ThreadPoolExecutor(COPY_PACKERS, "copy-packer")
+        self.block, self.size, self.going = [], 0, collections.deque()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_error):
+        self.pool.shutdown()
+
+    def compress(self, piece):
+        self.block.append(piece)
+        self.size += len(piece)
+        if self.size < COPY_BLOCK:
+            return b""
+        self.start()
+        return self.going.popleft().result() if len(self.going) > COPY_PACKERS else b""
+
+    def flush(self):
+        if self.block:
+            self.start()
+        return b"".join([one.result() for one in self.going])
+
+    def start(self):
+        self.going.append(self.pool.submit(xz_file, self.block))
+        self.block, self.size = [], 0
+
+
+def xz_file(pieces):
+    """These bytes of the records as one .xz file."""
+    squeeze = lzma.LZMACompressor(filters=[{"id": lzma.FILTER_LZMA2, **COPY_XZ}])
+    return b"".join([*map(squeeze.compress, pieces), squeeze.flush()])
 
 
 def manifest_bytes(manifest):
@@ -4441,7 +4523,7 @@ def read_bundle(path, records_into):
     every member is read and its SHA-256 is compared with the manifest's. records is `records_into`, the file into
     which the records were unpacked in pieces, with a running SHA-256 and no further than the size that the manifest
     states and one byte, so no copy is whole in the hub's memory (the analysis of the owner's question "why is there a
-    backup limit?", 22 November 2026). A refusal removes that file. The records of a packed copy come from its gzip
+    backup limit?", 22 November 2026). A refusal removes that file. The records of a packed copy come from its packed
     member (packed_stated, packed_unpacked), and everything here is about those. central is the central vault's sealed
     store (CENTRAL_MEMBER) as the copy carries it, or None: it is never a file a restore writes, and the hub never opens
     it.
@@ -4613,45 +4695,54 @@ def records_unpacked(entry, into, most):
 
 def packed_stated(manifest, stated, zf):
     """`packed` of the fleet.json of the copy `zf`, whose `files` state these sizes (stated), or None for a copy without
-    that key, whose records are its BACKUP_DB. With the key, the records are in the gzip member and nowhere else, so any
-    form of it but the one of records_packed is refused before a byte is unpacked, and never read as no key: another
+    that key, whose records are its BACKUP_DB. With the key, the records are in the packed member and nowhere else, so
+    any form of it but the one of records_packed is refused before a byte is unpacked, and never read as no key: another
     hub would then restore another fleet from the same copy. The zip holds the member once, with the size that `packed`
-    states, and BACKUP_DB is no larger than a database with no record (BACKUP_POINTER_MAX)."""
+    states, and BACKUP_DB is no larger than a database with no record (BACKUP_POINTER_MAX). The two sizes stay inside
+    what a hub makes, whatever the room on the disk: a member of at most RESTORE_UNPACK bytes, and records of at most
+    COPY_UNPACK_ZIP64.
+
+    The member's name says its form: xz's, or gzip's, which the packed copies of the first releases have."""
     if "packed" not in manifest:
         return None
     says = manifest["packed"]
     whole = says.get("records") if isinstance(says, dict) else None
+    name = BACKUP_DB_GZIP if isinstance(says, dict) and says.get("name") == BACKUP_DB_GZIP else BACKUP_DB_PACKED
     if not isinstance(whole, dict) or set(says) != {"name", "bytes", "sha256", "records"} or \
-            set(whole) != {"bytes", "sha256"} or says["name"] != BACKUP_DB_PACKED or \
-            any(type(one["bytes"]) is not int or one["bytes"] < 1 or not isinstance(one["sha256"], str) or
-                not BLOB_SHA.fullmatch(one["sha256"]) for one in (says, whole)) or \
-            [info.file_size for info in zf.infolist() if info.filename == BACKUP_DB_PACKED] != [says["bytes"]] or \
+            set(whole) != {"bytes", "sha256"} or says["name"] != name or \
+            any(type(one["bytes"]) is not int or not 1 <= one["bytes"] <= most or not isinstance(one["sha256"], str) or
+                not BLOB_SHA.fullmatch(one["sha256"])
+                for one, most in ((says, RESTORE_UNPACK), (whole, COPY_UNPACK_ZIP64))) or \
+            [info.file_size for info in zf.infolist() if info.filename == name] != [says["bytes"]] or \
             stated[BACKUP_DB] > BACKUP_POINTER_MAX:
-        raise Refusal(422, f"{BACKUP_DB_PACKED} in this copy is not the file its own manifest describes")
+        raise Refusal(422, f"{name} in this copy is not the file its own manifest describes")
+    if name == BACKUP_DB_PACKED and lzma is None:
+        raise Refusal(422, f"Founderizer cannot unpack {name} of this copy on this server, because the Python here has "
+                           f"no lzma module. Restore the copy on a server whose Python has it")
     return says
 
 
 def packed_unpacked(zf, packed, into):
-    """The size of the records of a packed copy, unpacked from its gzip member (packed: packed_stated) into the file
+    """The size of the records of a packed copy, unpacked from its packed member (packed: packed_stated) into the file
     `into`. That file holds the copy's BACKUP_DB until then, which must have no fleet id: an older hub reads that one,
     so a copy with a fleet in each would put another fleet onto an older hub than onto this one. No further than the
-    size that `packed` states for the records and one byte (records_unpacked), and one whole gzip member
+    size that `packed` states for the records and one byte (records_unpacked), and one whole member in its form
     (GzipMember.whole) with the sizes and the SHA-256 of `packed`, its own and the records'."""
     import zipfile
+    name, whole = packed["name"], packed["records"]
     with contextlib.suppress(sqlite3.Error), records_opened(into) as pointer:
         if pointer.execute("SELECT 1 FROM kv WHERE k='fleet_id'").fetchone():
-            raise Refusal(422, f"this copy carries the records of a fleet in {BACKUP_DB} and in {BACKUP_DB_PACKED}")
-    whole = packed["records"]
+            raise Refusal(422, f"this copy carries the records of a fleet in {BACKUP_DB} and in {name}")
     try:
-        with zf.open(BACKUP_DB_PACKED) as entry:
-            member = GzipMember(entry)
+        with zf.open(name) as entry:
+            member = (GzipMember if name == BACKUP_DB_GZIP else XzMember)(entry)
             size, digest = records_unpacked(member, into, whole["bytes"])
             ended = member.whole()
     except (zipfile.BadZipFile, zlib.error, EOFError, ValueError):
         raise Refusal(422, "this file is not a copy of a fleet") from None
     if not ended or (size, digest) != (whole["bytes"], whole["sha256"]) or \
             (member.size, member.sha256.hexdigest()) != (packed["bytes"], packed["sha256"]):
-        raise Refusal(422, f"{BACKUP_DB_PACKED} in this copy is not the file its own manifest describes")
+        raise Refusal(422, f"{name} in this copy is not the file its own manifest describes")
     return size
 
 
@@ -4681,8 +4772,46 @@ class GzipMember:
         return part
 
     def whole(self):
-        """Whether the member ended, with zlib's check of its sum and its size, at the last byte of `entry`."""
+        """Whether the member ended, with its own check of its sum and its size, at the last byte of `entry`."""
         return self.inflate.eof and not self.inflate.unused_data and not self.packed()
+
+
+class XzMember(GzipMember):
+    """The same of the member in xz's form: whole .xz files, one directly after the other to the last byte of `entry`
+    (XzPacker). The form also allows zeros after a file, and no hub writes them: they are refused here, as any other
+    bytes. A file whose head asks for more than COPY_XZ_MEMORY to unpack it is refused before it gets that memory. So is
+    a member of more files than the largest copy has blocks: an empty file costs 32 bytes, and the hub a little time."""
+
+    def __init__(self, entry):
+        super().__init__(entry)
+        self.files = 0
+        self.next(b"")
+
+    def next(self, left):
+        """The next .xz file of the member, whose first bytes are `left`."""
+        self.files += 1
+        if self.files > COPY_UNPACK_ZIP64 // COPY_BLOCK:
+            raise ValueError("more .xz files than a copy has")
+        self.inflate, self.left = lzma.LZMADecompressor(lzma.FORMAT_XZ, COPY_XZ_MEMORY), left
+
+    def read(self, n):
+        part = b""
+        try:
+            while not part:
+                if self.inflate.eof:
+                    left = self.inflate.unused_data or self.packed()
+                    if not left:
+                        break                       # the member's end
+                    self.next(left)
+                piece = b""                         # what lzma holds of the input or the output still
+                if self.inflate.needs_input:
+                    piece, self.left = self.left or self.packed(), b""
+                    if not piece:
+                        break                       # `entry` ends before it
+                part = self.inflate.decompress(piece, n)
+        except lzma.LZMAError as e:
+            raise ValueError(f"not whole .xz files: {e}") from None
+        return part
 
 
 def restore_room(folder, need):

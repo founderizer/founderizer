@@ -42,6 +42,7 @@ def setUpModule():
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite(ApiHelper(name) for name in ApiHelper.__dict__ if name.startswith("test_"))
     suite.addTests(loader.loadTestsFromTestCase(Reports))
+    suite.addTests(loader.loadTestsFromTestCase(StandIn))
     return suite
 
 
@@ -110,10 +111,17 @@ class Vault:
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.bind(path)
         self.sock.listen(8)
-        threading.Thread(target=self.serve, daemon=True).start()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
 
     def close(self):
+        # On Linux a close alone leaves the accept() of serve() running, and it then takes the connections of a later
+        # test's socket that gets the same descriptor number: the shutdown ends it. On macOS a shutdown of a listener
+        # is an error, and the close is enough.
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
         self.sock.close()
+        self.thread.join(10)
         with self.lock:
             for child, _, _ in self.children:
                 child.kill()
@@ -600,6 +608,19 @@ class ApiHelper(Capacity):
                          ([f"{ref}: request job {job}: outcome not known",
                            f"{ref}: stop confirmed: no session was running; the vault ended 1 request(s)"],
                           [f"{ref}: request job {second}: HTTP 200"]))
+
+
+class StandIn(unittest.TestCase):
+    def test_a_closed_vault_takes_no_connection_of_a_later_test(self):
+        """Its thread ends with it. A thread that went on in accept() answered in place of a later test's vault, and
+        that test failed with an answer of another test (the merge queue's run of 23 December 2026)."""
+        folder = Path(tempfile.mkdtemp(prefix="fa-"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        vault = Vault(str(folder / "v.sock"))
+        self.assertTrue(vault.thread.is_alive())
+        vault.close()
+        self.assertFalse(vault.thread.is_alive())
+        vault.close()                                       # a test that closed it, and then its cleanup
 
 
 class Reports(unittest.TestCase):

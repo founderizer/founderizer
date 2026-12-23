@@ -2218,9 +2218,9 @@ def person_scope_rows(p, scopes, t0):
     lose their mark, so that the next window reads them (narrowed_adopted). A first list collects the open work that the
     conversation opened earlier, which ui_person ends right after the commit, and gives the open conversation task its
     person, so that its result (the locked window's reply) and its records stay the narrowed pair's (section 5); it
-    reads the hub's lines that nobody read and the open conversation task's filed lines, and ends with the open work
-    an open conversation task that holds no message of the person. A list back to All takes a given-back message out
-    of a task that ended.
+    reads the hub's lines that nobody read and the open conversation task's filed lines (another person's answer
+    among them goes back into their own conversation), and ends with the open work an open conversation task that
+    holds no message of the person. A list back to All takes a given-back message out of a task that ended.
     Returns (those task rows, the ids of the conversations whose kept tokens go, the log lines that ui_person writes
     after the commit)."""
     in_transaction("person_scope_rows")
@@ -2274,7 +2274,11 @@ def person_scope_rows(p, scopes, t0):
             DB.execute(f"UPDATE conversation_messages SET read_at=? WHERE {lines}", (t0, *convs))
             # (not the owner's steer of that task, which is his guidance: the locked window reads it, and his app
             # shows it read only once a session read it). An agent's message that this reads for nobody is told to
-            # its sender in one line, as end_waits tells it when a task ends first, with no word of the message
+            # its sender in one line, as end_waits tells it when a task ends first, with no word of the message. The
+            # answer of another person goes back into their own conversation, as when a task ends first
+            for t in read_rows(f"SELECT id FROM tasks WHERE source_conversation IN ({marks}) AND source_message IS NOT "
+                               f"NULL AND {OPEN_TASK}", tuple(convs)):
+                conversation_back_rows(t["id"], t0)
             filed = (f"kind='say' AND read_at IS NULL AND task IN (SELECT id FROM tasks WHERE source_conversation IN "
                      f"({marks}) AND source_message IS NOT NULL AND {OPEN_TASK}) AND id NOT IN (SELECT event_id FROM "
                      f"steers WHERE event_id IS NOT NULL)")
@@ -3238,9 +3242,11 @@ QUOTED_WAIT_ANY = ("SELECT m.id FROM conversation_messages m WHERE m.conversatio
 QUOTED_ITEM = ("SELECT n.*, m.id AS line FROM conversation_messages m JOIN needs n ON n.id=m.need WHERE m.conversation=? "
                "AND m.who='action' AND m.id<=? AND m.id>=? ORDER BY m.id DESC LIMIT 1")
 # an earlier reply with words to the same message that reached a task or the conversation's session (a reply in a
-# pause reached neither): between the quoted message and this one
+# pause reached neither), or that came back from a task into a pause (conversation_back_rows: its row has the hub's
+# line, keeper_text, and neither of the two): between the quoted message and this one
 QUOTE_USED = ("SELECT 1 FROM conversation_messages p WHERE p.conversation=? AND p.id>? AND p.id<? AND p.who='person' AND "
-              "p.quotes=? AND p.text<>'' AND p.forwarded IS NULL AND (p.task IS NOT NULL OR p.event IS NOT NULL) LIMIT 1")
+              "p.quotes=? AND p.text<>'' AND p.forwarded IS NULL AND (p.task IS NOT NULL OR p.event IS NOT NULL OR "
+              "p.keeper_text IS NOT NULL) LIMIT 1")
 # the newest row of a conversation from before the last CHAT_QUOTE_DAYS days, read from the newest row back, so that
 # only those days' rows are walked: its unconfirmed sends after it count while nothing is open there
 QUOTED_RECENT = "SELECT id FROM conversation_messages WHERE conversation=? AND created<=? ORDER BY id DESC LIMIT 1"
@@ -3351,7 +3357,8 @@ def quote_used(conv, quotes, cm):
     conversation's session, quotes the same message (QUOTE_USED): such a message was the answer, whatever it
     answered (P2 piece 7). One message gets one answer, so a second reply to it answers nothing, also where the hub
     keeps no record of what the first one answered: a wait that ended before acts (P1 T1) has no act, and the next
-    wait before it would take the reply. A reply in a pause reached nothing, and uses up nothing."""
+    wait before it would take the reply. A reply in a pause reached nothing, and uses up nothing; one that a task
+    gave back in a pause was the answer to that task's wait (conversation_back_rows)."""
     return DB.execute(QUOTE_USED, (conv["id"], quotes, cm, quotes)).fetchone() is not None
 
 
@@ -3419,10 +3426,12 @@ def cm_press_line(row):
     the agent's message that offered it), for a reader that gives a session the row whole: on a line of its own after
     the label's quoted JSON line, outside the person's words, as conversation_files_line gives what came with words.
     So words that a person types in the same form stay inside their quotes, and only the hub's own line stands
-    outside them. "" for every other row; a short reader (a recap, the history) gives the label under the press's
-    mark alone (cm_context)."""
+    outside them. The same for a message that a task gave back: the hub's line says which question it answered, and that
+    it is not new (conversation_back_line). "" for every other row; a short reader (a recap, the history) gives the
+    label under the press's mark alone (cm_context)."""
     keys = row.keys()
-    return f"\n{row['keeper_text']}" if "hand" in keys and row["hand"] == "act" and row["keeper_text"] else ""
+    return f"\n{row['keeper_text']}" if "keeper_text" in keys and row["keeper_text"] and row["hand"] in ("act", None) \
+        else ""
 
 
 def conversation_time(t0):
@@ -3722,13 +3731,16 @@ def conversation_read(agent):
                  + (f" AND {seen}" if seen else "")
                  + " ORDER BY id", (conv["id"], *seen_args))
         works = conversation_works(person, agent)
-        # a line of the hub that came while the agent could not chat has no task yet (conversation_post_rows)
-        waited = [r["id"] for r in rows if r["who"] == "action" and r["event"] and not is_conversation_task(
-            read_row("SELECT source_message FROM tasks WHERE id=?", (r["task"],)))] if works else []
+        # a line of the hub that came while the agent could not chat has no task yet (conversation_post_rows), nor has a
+        # message that a task gave back then (conversation_back_rows)
+        waited = [r["id"] for r in rows if r["event"] and (
+            r["task"] is None if r["who"] == "person" else r["who"] == "action" and not is_conversation_task(
+                read_row("SELECT source_message FROM tasks WHERE id=?", (r["task"],))))] if works else []
         if waited and conversation_refusal(agent, person) is None:
             with transaction():
                 for cm in waited:
                     conversation_task_rows(conv, person, cm, now())
+                    history_rewrite("conversation", cm, cm_ref(cm))     # its copy there names the task too
         t = conversation_task(conv["id"]) if works else None
         says = q("SELECT * FROM events WHERE agent=? AND task=? AND kind='say' AND read_at IS NULL ORDER BY id",
                  (agent, t["id"])) if t else []

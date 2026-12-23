@@ -3524,6 +3524,10 @@ def main():
         settle_ended_sessions()     # T-12849: the credentials of the sessions that ended before this start
     except Exception:           # a fault of it stops no start: the tick's step ends them at its next pass
         print_fault()
+    try:
+        settle_messages_back()      # the people's messages that a stop of the hub kept with a task that is over
+    except Exception:           # a fault of it stops no start: the next one looks again
+        print_fault()
     # The heartbeat starts here and not at the first complete pass (tick_heartbeat), so that a hub whose very first
     # pass raises -- a bad row is there before the timers are -- is visible on the owner's screen after TICK_WARN
     # instead of for ever reading as a hub that has not ticked yet. A process with no timers thread (every test)

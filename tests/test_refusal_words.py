@@ -300,7 +300,7 @@ SITES = {
     'phone_task': {'hub_changed': 1, 'no_such_task': 1},
     'prepare_server_agent': {'no_such_agent': 1, 'no_such_server': 1, 'server_no_service': 1, 'server_silent': 1},
     'profile_unknown_file': {'knowledge_unread': 1},
-    'records_packed': {'copy_over_format': 1},     # a packed copy: its zip has no room for the records' gzip member
+    'records_packed': {'copy_over_format': 1},     # a packed copy: its zip has no room for the records' packed member
     'refresh_page': {'knowledge_unread': 1},
     'remove_agent': {'chat_account_from_tool': 1, 'no_such_agent': 1, 'team_changed': 1},
     'remove_server': {'no_such_server': 1, 'team_changed': 1},

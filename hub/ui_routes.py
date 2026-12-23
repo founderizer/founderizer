@@ -2236,7 +2236,7 @@ class UiRoutes:
         from there in pieces, and the folder goes when the answer ends, also when the client went: no copy stays on
         the hub's server, and none is whole in its memory. So its size is bounded by the room on that disk and, for a
         client without X-Fleet-Zip64 (COPY_ZIP64), by the ZIP format that it reads, and not by a number of the hub's
-        own. For such a client, records past the format's bound go into the copy as a gzip member (a packed copy,
+        own. For such a client, records past the format's bound go into the copy as one packed member (a packed copy,
         copy_fits)."""
         if not self.ui_allowed():
             return
