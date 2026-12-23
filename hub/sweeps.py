@@ -2167,8 +2167,11 @@ def stop_finished_sessions(t0):
                 q("UPDATE tasks SET stop_sent=1 WHERE id=?", (t["id"],))
                 kv_set(f"listed:{t['owner']}:{tref(t['id'])}", None)      # its window's listings end with it
                 kv_set(f"packs:{t['owner']}:{tref(t['id'])}", None)       # and the packs that its sessions turned on
+                # T-16018, canceled: no result of its turn counts any more, so its session ends at once and not at the
+                # end of that turn, as a delivered task's does (Helper.closing). An older helper reads no such word
                 emit(t["owner"], "stop", f"close the session of {tref(t['id'])}", task=t["id"],
                      extra={"generation": kv_get("db_id"), "needs": t["needs"],
+                            **({"canceled": True} if t["state"] == "canceled" else {}),
                             **({"browser_step": True} if browser_step(t["id"]) else {})})       # R7b
 
 

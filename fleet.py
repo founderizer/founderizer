@@ -198,9 +198,9 @@ class Rows(list):
 
 
 class Unfinished:
-    """A stop of a browser or screen task that did not end yet (Helper.hold_stop). at: its first try. work: {pid: args}
-    of the programs that it has seen, kept until it ends, also over a new start in its window. sessions: those whose
-    last read it holds back. superseded: a new start came in its window meanwhile."""
+    """A stop of a browser, screen or canceled task that did not end yet (Helper.hold_stop). at: its first try. work:
+    {pid: args} of the programs that it has seen, kept until it ends, also over a new start in its window. sessions:
+    those whose last read it holds back. superseded: a new start came in its window meanwhile."""
 
     def __init__(self, work=()):
         self.at, self.work = time.monotonic(), dict(work)
@@ -12057,8 +12057,8 @@ class Helper:
         person's words there. Each step waits on an event, never on a clock:
         - Their windows end first: C-<id> of each of their conversations, T-<id> of each of their tasks, and each
           window that runs one of the event's sessions, never another window. A conversation window closes here. A
-          task window closes at its task's stop, which the removal causes (the hub's tick), because the stop reads a
-          desktop task's processes before it closes the window: on a Mac a child of its window can be found only
+          task window closes at its task's stop, which the removal causes (the hub's tick), because the stop reads
+          the canceled task's processes before it closes the window: on a Mac a child of its window can be found only
           then. While one is open, the event stays pending (Refused), and the helper keeps in memory the sessions
           that those windows run, also one whose records had not reached the hub yet (a helper that starts again
           meanwhile knows only the event's).
@@ -14650,13 +14650,16 @@ class Helper:
             # Owner API 1.12: for a browser or screen task this acknowledgement frees the machine's desktop for the
             # next one, so nothing that the task started may still run: the cleanup of a confirmed Stop, with the
             # task's processes taken before the window closes (a macOS child whose environment is hidden loses its
-            # parent link when its window closes).
-            desktop, generation = extra.get("needs") in ("browser", "screen"), str(extra.get("generation") or "")
-            if task in self.look_sure() and self.closing(task):
+            # parent link when its window closes). A canceled task (T-16018, the hub's own word: the session's records
+            # cannot tell it from a delivered one) ends the same way, and at once: nothing waits for its turn, which can
+            # hang, and its program can live on with no runner and no window.
+            canceled, generation = extra.get("canceled") is True, str(extra.get("generation") or "")
+            whole = canceled or extra.get("needs") in ("browser", "screen")
+            if task in self.look_sure() and not canceled and self.closing(task):
                 raise Refused(f"{task}: its turn after the delivery runs; the window closes at its end")
             # T-15840: the last records of its session are read once nothing of the task runs (hold_stop, end_stop); a
             # step that fails on the way leaves them held, and the event comes again
-            stop = self.hold_stop(task, generation) if desktop and generation else None
+            stop = self.hold_stop(task, generation) if whole and generation else None
             if task in self.look_sure():
                 tmux("kill-window", "-t", f"={self.session}:={task}", check=True)
                 self.say(f"{task}: finished, session closed")
@@ -17020,8 +17023,8 @@ class Helper:
         """{pid: args} of the task's processes: the session's descendants (by parent links, so also platform
         binaries on macOS, whose environment is hidden), every process whose environment names the task (also
         re-parented ones on Linux), and still-running processes of an earlier snapshot. A paused session keeps
-        its own runtime. T-15840, sure: the stop of a browser or screen task, which must know them all. It raises Silent
-        when a process could not be read, ps failed, tmux gave no list, or the window is there and its own process is
+        its own runtime. T-15840, sure: the stop that must know them all (hold_stop). It raises Silent when a process
+        could not be read, ps failed, tmux gave no list, or the window is there and its own process is
         not known. A process whose environment this user may not read is one of the task's when its parent is
         (Rows.hidden); of any other such process nothing is known, as before. A child of a program of the earlier
         snapshot is one of the task's too: the window that would show it can be gone."""
@@ -17086,8 +17089,8 @@ class Helper:
 
     def quiesce(self, window, generation, keep_runtime, also=None, stop=None):
         """End every process of this task (TERM, then KILL), except a paused session's own runtime.
-        Returns (quiet, ended, survivors). A confirmed hold needs quiet. stop: the stop of a browser or screen task
-        (hold_stop), whose looks are stop_work's."""
+        Returns (quiet, ended, survivors). A confirmed hold needs quiet. stop: the stop of a browser, screen or
+        canceled task (hold_stop), whose looks are stop_work's."""
         ended, work = 0, {}
         for _ in range(3):
             work = self.stop_work(window, generation, stop) if stop else \
@@ -17099,11 +17102,11 @@ class Helper:
         return False, ended, ", ".join(f"{pid} {args[:60]}" for pid, args in list(work.items())[:5])
 
     def hold_stop(self, task, generation):
-        """T-15840: the first part of the stop of a browser or screen task, before its window closes. The record reader
-        holds back the last read of its sessions (threads.Tailer.hold), so that it comes after everything of the task
-        is dead, and the programs of the task are listed, all of them (stop_work). That list is kept until the stop
-        ends (end_stop), and each try adds to it. Raises Silent, with nothing closed, when the list is not sure.
-        Returns the stop."""
+        """T-15840: the first part of the stop of a browser, screen or canceled task, before its window closes. The
+        record reader holds back the last read of its sessions (threads.Tailer.hold), so that it comes after everything
+        of the task is dead, and the programs of the task are listed, all of them (stop_work). That list is kept until
+        the stop ends (end_stop), and each try adds to it. Raises Silent, with nothing closed, when the list is not
+        sure. Returns the stop."""
         windows = [w for w in self.task_windows() if w[0] == task]
         stops = self.__dict__.setdefault("stops", {})
         stop = stops.get(task)
