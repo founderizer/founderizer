@@ -442,8 +442,9 @@ class Moves(Servers):
 
     def test_move_clears_stale_signin_usage_checks_last_seen_and_account_refused(self):
         """Wave 21-B Point 2: move_agent clears signin_jobs (and LIVE_LOGINS), agents.last_seen, agent_usage,
-        machine_checks (and CHECK_MARKS), and account_refused for the moved agent only, while preserving
-        agent_limits (which belong to the provider account); a refused move or same-server retry clears nothing."""
+        machine_checks (and CHECK_MARKS), account_refused and signin_ends_told for the moved agent only, while
+        preserving agent_limits (which belong to the provider account); a refused move or same-server retry clears
+        nothing."""
         t0 = hub.now()
         self.joined("mac2", "mac", source=MAC2)
         # Seed stale per-machine records (plus provider-account agent_limits) for both scout (moves) and desk (stays).
@@ -465,6 +466,7 @@ class Moves(Servers):
             hub.kv_set(hub.CHECK_MARKS[0] + str(open_cid), "1")
             hub.kv_set(hub.ACCOUNT_REFUSED + name, json.dumps({"at": t0 - 5, "code": "oauth_org_not_allowed",
                                                                "runtime": runtime}))
+            hub.kv_set(hub.SIGNIN_ENDS_TOLD + name, json.dumps([[int(t0) + 60, int(t0) + 60, 1, t0]]))
             ids[name] = (lid, cid, open_cid)
         self.addCleanup(lambda: [hub.LIVE_LOGINS.pop(lid, None) for lid, _, _ in ids.values()])
 
@@ -476,6 +478,7 @@ class Moves(Servers):
         self.assertIsNotNone(hub.q1("SELECT 1 FROM agent_limits WHERE agent='scout'"))
         self.assertEqual(len(hub.q("SELECT 1 FROM machine_checks WHERE agent='scout'")), 2)
         self.assertIsNotNone(hub.kv_get(hub.ACCOUNT_REFUSED + "scout"))
+        self.assertIsNotNone(hub.kv_get(hub.SIGNIN_ENDS_TOLD + "scout"))
 
         # Moving scout from box to mac2 clears the 5 per-machine records for scout, preserves agent_limits,
         # and touches nothing of desk.
@@ -494,6 +497,8 @@ class Moves(Servers):
         self.assertIsNone(hub.kv_get(hub.CHECK_MARKS[0] + str(scout_cid)))
         self.assertIsNone(hub.kv_get(hub.CHECK_MARKS[0] + str(scout_open_cid)))
         self.assertIsNone(hub.kv_get(hub.ACCOUNT_REFUSED + "scout"))
+        # the words of the date of its old sign-in: a mark near the new sign-in's date would hold a word of that one back
+        self.assertIsNone(hub.kv_get(hub.SIGNIN_ENDS_TOLD + "scout"))
 
         # desk stays untouched.
         self.assertIsNotNone(hub.q1("SELECT 1 FROM signin_jobs WHERE agent='desk'"))
@@ -506,6 +511,7 @@ class Moves(Servers):
         self.assertEqual(hub.kv_get(hub.CHECK_MARKS[0] + str(desk_cid)), "1")
         self.assertEqual(hub.kv_get(hub.CHECK_MARKS[0] + str(desk_open_cid)), "1")
         self.assertIsNotNone(hub.kv_get(hub.ACCOUNT_REFUSED + "desk"))
+        self.assertIsNotNone(hub.kv_get(hub.SIGNIN_ENDS_TOLD + "desk"))
 
         # A same-server retry after a failed install does not wipe new records on mac2.
         self.assertEqual(self.service(f"/server/mac2/jobs/{receipt['job']}",

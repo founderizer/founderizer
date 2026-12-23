@@ -1868,6 +1868,148 @@ def signed_in_again(name, conf, told, t0):
     log("hub", f"{name} is signed in again; its line was told")
 
 
+# How many days before the date of a sign-in the manager hears that it ends (signin_ends_sweep). They count from the
+# date itself: each of the eight agents whose sign-in ended between 30 November and 22 December 2026 worked on for 0.4
+# to 7.8 hours after it.
+SIGNIN_ENDS_DAYS = (7, 1)
+SIGNIN_ENDS_EVERY = 60          # seconds between two passes of signin_ends_sweep
+# Two dates nearer than this, in seconds, are the date of one sign-in (signin_ends_next). A new sign-in moves the date
+# by weeks, and Claude Code's own refresh by a moment, as far as the hub has seen; nobody could read in its program that
+# a refresh never moves it by hours. So a date that moves in steps below SIGNIN_ENDS_STEP stays the date of one sign-in,
+# however far it comes. Only a new sign-in that the hub saw end after the word makes a date from SIGNIN_ENDS_SAME on
+# another one.
+SIGNIN_ENDS_SAME = 3600
+SIGNIN_ENDS_STEP = 2 * 86400
+SIGNIN_ENDS_TOLD = "signin_ends_told:"      # kv, with an agent's name after it (AGENT_KV): signin_ends_told
+# The names of the owner's step on the agent's page of the Mac app (signin_ends_words), in each language of the app
+# (app/Localization/shipped): the page's part, the button and its row.
+SIGNIN_ENDS_NAMES = {"en": ("Runs on", "Switch account", "Account"),
+                     "es": ("Se ejecuta en", "Cambiar de cuenta", "Cuenta")}
+
+
+def signin_ends_sweep(t0):
+    """The sign-in of an active agent, the manager too, ends at a date that its machine's reading gives
+    (signin_ends_said): the manager hears it once 7 days before that date and once 1 day before it (SIGNIN_ENDS_DAYS).
+    A date that is less than a day away at its first reading gets the last word alone, and from the date on
+    signed_out_sweep speaks. Until December 2026 the hub kept the date and told nobody, and eight agents stopped within
+    hours after theirs.
+
+    - One word for one sign-in: the agents of one OS user share it (sign_in_agents). The newest reading of them all
+      gives its date, because after a new sign-in the others say the old date until their next report. The reading of
+      a machine that is silent gives none: nobody can sign in there meanwhile, and its next report is told.
+    - Each of them keeps the sign-ins that were told, with the last word of each (SIGNIN_ENDS_TOLD), also one in setup
+      or on another runtime, and one that joins them later: so nothing is told twice when another of them becomes the
+      active one, when one gets a new name or leaves, or when two of them say two dates in turn. A new sign-in has a new
+      date, and that one is told again. For a date that moves by itself, signin_ends_next says what is told.
+    - No word while a sign-in of it runs, while the hub reads one of them signed out or its account refused
+      (signed_out_sweep tells that), and while the reading is from before the newest sign-in. No mark is made then
+      either, so the next pass looks again and nothing is lost. A sign-in dated after now() proves nothing: the clock
+      was set back since."""
+    if 0 <= t0 - float(kv_get("signin_ends_sweep_at") or 0) < SIGNIN_ENDS_EVERY:
+        return
+    kv_set("signin_ends_sweep_at", t0)
+    for name in agents():
+        own = sign_in_runtimes(name)[0]     # none for an agent on a model server of the owner's
+        if not own or not agent_active(name):
+            continue
+        # its own date and marks first, which end most looks: each reading is a whole report, read from its JSON
+        runtime = own[0]
+        date, marks = signin_ends_said(name, runtime)[0], signin_ends_told([name], t0)
+        if not date or not marks and not date - max(SIGNIN_ENDS_DAYS) * 86400 <= t0 < date:
+            continue
+        signed = newest_sign_in(name, runtime)
+        signed = signed if signed <= now() else 0
+        if signin_ends_next(marks, date, signed, t0) == (None, marks):
+            continue
+        shared = sign_in_agents(name)
+        read_at, ends = max((at, date) for date, at in (signin_ends_said(n, runtime) for n in shared) if date)
+        names = [n for n in shared if agent_active(n) and sign_in_runtimes(n)[0] == own]        # `name` first
+        if open_login(name) or any(needs_sign_in(n) for n in names) or read_at < signed:
+            continue
+        days, marks = signin_ends_next(signin_ends_told(shared, t0), ends, signed, t0)
+        told = json.dumps(marks)
+        if not days and (not marks or all(kv_get(SIGNIN_ENDS_TOLD + n) == told for n in shared)):
+            continue
+        with transaction():         # the word and its marks together: a stop of the hub loses none and doubles none
+            if days:
+                emit(manager_name(), "say", signin_ends_words(names, runtime, ends, days))
+            for n in shared:
+                kv_set(SIGNIN_ENDS_TOLD + n, told)
+        if days:
+            log("hub", f"told the manager that the {runtime_label(runtime)} sign-in of {', '.join(names)} ends at "
+                       f"{readback_time(ends)}")
+
+
+def signin_ends_told(names, t0):
+    """The marks of these agents, in order: each sign-in that the manager heard of (signin_ends_sweep), as (its earliest
+    date, its latest date, the last word of SIGNIN_ENDS_DAYS, when that word was said). One stays until
+    SIGNIN_ENDS_STEP after its latest date: a sign-in can work on after its date, and a refresh can move the date then.
+    A mark that cannot be read counts as none: one word too many is better than none."""
+    marks = set()
+    for name in names:
+        try:
+            marks.update([(int(first), int(last), int(days), float(at)) for first, last, days, at in
+                          json.loads(kv_get(SIGNIN_ENDS_TOLD + name) or "[]")])
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return sorted(mark for mark in marks if mark[1] + SIGNIN_ENDS_STEP > t0)
+
+
+def signin_ends_next(marks, ends, signed, t0):
+    """What the manager hears at t0 of a sign-in that ends then: (the word of SIGNIN_ENDS_DAYS that is due, or None; the
+    marks (signin_ends_told) with that sign-in in them). `signed` is when its newest sign-in ended done, or 0.
+
+    - Its own mark is the nearest one whose dates are less than SIGNIN_ENDS_STEP away, and it takes each date along. One
+      from before a new sign-in is its own only when that left the date where it was (SIGNIN_ENDS_SAME): else both words
+      begin afresh. With no mark of its own the manager never heard of it.
+    - The first word comes once for a mark, however far its date moves. The last word comes again once it is
+      SIGNIN_ENDS_STEP old: the date that it gave is over then, and the sign-in still ends within a day. So no moved
+      date ends without a last word in the three days before it, and it brings one every two days at most."""
+    def away(mark):
+        first, last, _, at = mark
+        return max(first - ends, ends - last, 0) if signed <= at else max(abs(first - ends), abs(ends - last))
+    days = min((d for d in SIGNIN_ENDS_DAYS if ends - d * 86400 <= t0 < ends), default=None)
+    own = min((mark for mark in marks if away(mark) < (SIGNIN_ENDS_STEP if signed <= mark[3] else SIGNIN_ENDS_SAME)),
+              key=lambda mark: (away(mark), mark[2], -mark[3]), default=None)
+    first, last, said, at = own or (ends, ends, None, t0)
+    over = said == min(SIGNIN_ENDS_DAYS) and t0 - at >= SIGNIN_ENDS_STEP
+    if days and own and not (days < said or days == said and over):
+        days = None
+    if days or own:
+        new = (min(first, ends), max(last, ends), days or said, t0 if days else at)
+        marks = sorted({mark for mark in marks if mark != own} | {new})
+    return days, marks
+
+
+def signin_ends_words(names, runtime, ends, days):
+    """signin_ends_sweep's word of the sign-in of these agents. Only the owner moves the date while the sign-in holds:
+    with Switch account on the agent's page in the Mac app, and the same account. The PC's app has no such step yet
+    (app/windows/PARITY.md, machine_signin). The hub's own card of a sign-in is for an agent that is signed out
+    (need_sign_in), so this item is the manager's own, and the step here is in words that the checks of a card take
+    (card_reason). The owner's Mac has a sentence of its own in it: beside it, card_route reads an agent's name such
+    as Release as work for that Mac. The page is the one of the first agent, whose machine reports now: the hub starts
+    no sign-in of an agent that is silent (start_machine_login)."""
+    who, any_of, role, computer = " and ".join(names), " or ".join(names), shown_role(names[0]), owner_computer()
+    part, button, row = SIGNIN_ENDS_NAMES.get(owner_app_language(), SIGNIN_ENDS_NAMES["en"])
+    ask = (f"Unless a Needs-you item for this is open, raise one in your own words, with reason person, that time and "
+           f"this step: \"Open Founderizer on your Mac. Open {role}, then {part}, and press {button} beside {row}. "
+           f"Sign in there with the same account.\" Say in it that the step needs a time when no turn of {any_of} "
+           f"runs: the switch signs out first, and no session works until the new sign-in is made. Leave sign_in out, "
+           f"write \"{runtime_label(runtime)} sign-in\" in the title and the text, and keep the step's own words: the "
+           f"hub refuses \"sign-in to {runtime_label(runtime)}\", \"log in to {runtime_label(runtime)}\", "
+           f"\"sign-in at a time\" and \"sign {role} in\"."
+           if computer["kind"] == "mac" else
+           f"The owner's computer is a {computer['label']}, and only Founderizer on a Mac can do that yet: raise no "
+           f"item for it, and tell the owner with message_owner.")
+    if days != min(SIGNIN_ENDS_DAYS):
+        ask += " The hub says this once more a day before that time, unless a new sign-in moved it."
+    return (f"[hub] The {runtime_label(runtime)} sign-in of {' and '.join(agent_with_title(n) for n in names)} on "
+            f"{agents()[names[0]].get('machine')} ends at {readback_time(ends)}, in less than "
+            f"{'a day' if days == 1 else f'{days} days'}. Within hours after that no session of {any_of} can work. "
+            f"Only the owner can sign {who} in again, and one new sign-in before that time moves the date"
+            f"{' for all of them' if names[1:] else ''}. {ask}")
+
+
 def agent_with_title(name):
     """An agent as the hub's words to other agents name it: its name, and its role in brackets when it has one."""
     title = " ".join(str((agents().get(name) or {}).get("title") or "").split())
@@ -2536,6 +2678,7 @@ def tick():
     step(session_end_sweep, t0, when=(SESSIONS_LIVE, ()))     # T-12849: a credential ends with its session
     step(offline_sweep, t0)
     step(signed_out_sweep, t0)          # the owner, 16 November 2026: the line knows when an agent cannot work
+    step(signin_ends_sweep, t0)         # and the manager hears before it that an agent's sign-in ends
     step(trigger_sweep, t0)
     step(report_notices, t0)            # support plan F4: the covered tickets that waited for a place
     # and the questions about a report that waited for one

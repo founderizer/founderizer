@@ -412,6 +412,7 @@ AGENT_KV = ("account_refused:",     # account_refused, 23 November 2026
             "profile_changed:",     # when the owner's save or a pressed plan last changed its profile (PROFILE_CHANGED)
             "default_browser:", "browser_closed_told:",     # build plan 04: BROWSER_DEFAULT and BROWSER_CLOSED_TOLD
             "sign_in_unread:",      # F6, piece 1: its runtimes of a card refused for want of a reading (SIGN_IN_UNREAD)
+            "signin_ends_told:",    # the words that the manager had of the end of its sign-in (SIGNIN_ENDS_TOLD)
             "first_agent:",         # P5 piece J: the fleet's first agent (FIRST_AGENT)
             "helper_prints:", "helper_prints_said:",    # the fingerprint route's hour and its log marks (Vault)
             "door_agent:",          # which agent an entry of the door's file is (DOOR_AGENT)
@@ -1032,8 +1033,10 @@ def move_agent(agent, body, by="owner"):
                        "WHERE agent=? AND state='requested'", (t0, CHECK_REPLACED, agent))
             DB.execute("DELETE FROM agent_usage WHERE name=?", (agent,))
             DB.execute("UPDATE agents SET last_seen=NULL WHERE name=?", (agent,))
-            DB.execute("DELETE FROM kv WHERE k IN (?,?,?,?)", (f"default_vault:{agent}", SERVICE_USER + agent,
-                                                                CALLER_USER + agent, ACCOUNT_REFUSED + agent))
+            # SIGNIN_ENDS_TOLD: its sign-in on the new server is another one, and the manager heard nothing of its date
+            DB.execute("DELETE FROM kv WHERE k IN (?,?,?,?,?)", (f"default_vault:{agent}", SERVICE_USER + agent,
+                                                                  CALLER_USER + agent, ACCOUNT_REFUSED + agent,
+                                                                  SIGNIN_ENDS_TOLD + agent))
             # build plan 04 (S3b): its new server's defaults are read again, as at a runtime switch; his removal stays
             DB.execute("DELETE FROM kv WHERE k=? AND v<>'2'", (f"default_desktop:{agent}",))
             if not linux:                       # only the Mac's own default applies there

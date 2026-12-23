@@ -2982,8 +2982,7 @@ def signin_ends_kept(value):
     """{"signin_ends": seconds} of a runtime in a machine's reading, or {} for none: the date of its Claude sign-in
     (lifecycle.signin_ends), a whole number within SIGNIN_ENDS_RANGE of now. Anything else is no date and refuses
     nothing of the report: text, a bool, a number of milliseconds, a date years away. The hub keeps a number here and
-    nothing more: /ui/machines gives it, and the manager will hear of it once a client can act on it (the design's
-    piece 3)."""
+    nothing more: /ui/machines gives it, and the manager hears of it before it comes (signin_ends_sweep)."""
     if isinstance(value, float) and math.isfinite(value):
         value = int(value)
     # in whole numbers: a huge one less the float of now() is an OverflowError, which would lose the whole report
