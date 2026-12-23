@@ -177,12 +177,12 @@ class PageRoutes(PageCase):
                      f"/ui/pages/PG-{pid}/rows?db={DB}", f"/ui/pages/PG-{pid}/wait?db={DB}&wait=0"):
             code, _, body = self.json_call(path, token=None)
             self.assertEqual(code, 409, (path, body))
-            self.assertEqual(body["error"], "this hub keeps no key of the owner's computer", path)
+            self.assertEqual(body["error"], "Founderizer has no saved key for the owner's computer.", path)
         code, _, body = self.json_call(
             f"/ui/pages/PG-{pid}/rows", body={"db": DB, "list": "notes", "op": "put", "key": "k1", "value": "hi"},
             token=None, headers={"X-Fleet-Client": "founderizer-swift/0.1"})
         self.assertEqual(code, 409)
-        self.assertEqual(body["error"], "this hub keeps no key of the owner's computer")
+        self.assertEqual(body["error"], "Founderizer has no saved key for the owner's computer.")
 
         # 2. Keyed hub, but computer does not draw 'pages' yet (dormant)
         self.keyed(KEY)
@@ -298,6 +298,9 @@ class PageRoutes(PageCase):
         for bad in ("missing.js", "../etc/passwd", "AGENTS.md"):
             code, _, _ = self.json_call(f"/ui/pages/PG-{pid1}/files/{bad}?db={DB}")
             self.assertEqual(code, 404, bad)
+        # The words name the file as the file and the page as the page
+        _, _, said = self.json_call(f"/ui/pages/PG-{pid1}/files/missing.js?db={DB}")
+        self.assertEqual(said["error"], f"File missing.js is missing from PG-{pid1}.")
 
     def test_row_writes_hand_enforcement_rate_limit_quiet_and_twin_wait(self):
         """POST /ui/pages/PG-<id>/rows accepts only hand 'app' or 'device', refuses tool/job/other with 403, enforces

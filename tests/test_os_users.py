@@ -105,21 +105,21 @@ class Rule(unittest.TestCase):
         self.assertIsNone(hub.agent_os_user(t, "manager"))                                # no server yet
 
     def test_each_breach_is_refused_and_own_users_pass(self):
-        refused(self, team(mini=("mac", "macuser", ["desk", "coder"])), "would run as one user account on mini",
+        refused(self, team(mini=("mac", "macuser", ["desk", "coder"])), "would share an account on mini",
                 shared_ok=set())
         t = team()
         t["addresses"]["old"] = "127.0.2.1"
         for name in ("one", "two"):
             t["agents"][name] = {"role": "worker", "runtime": "codex", "machine": "old", "can": []}
-        refused(self, t, "would run as one user account on old", shared_ok=set())
+        refused(self, t, "would share an account on old", shared_ok=set())
         t = team(box=("linux", "fleet", ["scout", "writer"]))
         t["agents"]["writer"]["user"] = "fleet-scout"
-        refused(self, t, "would run as one user account on box", shared_ok=set())
-        refused(self, team(box=("linux", "fleet-scout", ["scout"])), "the user of the server service",
+        refused(self, t, "would share an account on box", shared_ok=set())
+        refused(self, team(box=("linux", "fleet-scout", ["scout"])), "would use the account that manages box",
                 shared_ok=set())
         t = team()
         t["agents"]["helper"] = {"role": "worker", "runtime": "codex", "machine": "hub", "can": []}
-        refused(self, t, "the hub's own server", shared_ok=set())
+        refused(self, t, "would run on the Founderizer server hub", shared_ok=set())
         hub.validate_team(team(box=("linux", "fleet", ["scout", "writer", "coder"])), shared_ok=set())
         t = team()
         t["agents"]["manager"]["machine"] = "hub"                    # hub.sh's default: the manager beside the hub
@@ -150,11 +150,11 @@ class Rule(unittest.TestCase):
         hub.validate_team(moved)                                     # a move off the Mac
         more = copy.deepcopy(running)
         more["agents"]["new"] = dict(running["agents"]["desk"])
-        refused(self, more, "would run as one user account on mini")
+        refused(self, more, "would share an account on mini")
         self.assertIsNone(hub.team_problem(more))                    # the file is not broken: the hub holds them
         renamed = hub.renamed_team(running, "coder", "nova")
         hub.validate_team(renamed, shared_ok=hub.renamed_breaches("coder", "nova"))
-        refused(self, renamed, "would run as one user account on mini")       # without the rename's own reference
+        refused(self, renamed, "would share an account on mini")       # without the rename's own reference
 
     def test_a_pair_that_goes_together_to_another_user_account_is_new(self):
         """A pair of the running team passes only on the user name that it shares: two agents of an old machine, whose
@@ -167,13 +167,13 @@ class Rule(unittest.TestCase):
         hub.TEAM = copy.deepcopy(running)
         moved = copy.deepcopy(running)
         moved["agents"]["one"]["machine"] = moved["agents"]["two"]["machine"] = "mini"
-        refused(self, moved, "would run as one user account on mini")
+        refused(self, moved, "would share an account on mini")
         linux = copy.deepcopy(running)
         linux["servers"]["box"] = {"kind": "linux", "user": "fleet"}
         linux["addresses"]["box"] = "127.0.2.2"
         for name in ("desk", "coder"):
             linux["agents"][name].update(machine="box", user="fleet-desk")
-        refused(self, linux, "would run as one user account on box")
+        refused(self, linux, "would share an account on box")
         hub.validate_team(hub.renamed_machine_team(running, "mini", "mini-2"))
 
     def test_a_file_of_another_shape_gets_the_words_of_its_shape(self):
@@ -234,7 +234,7 @@ class Routes(Servers):
         before = self.head()
         status, answer = self.add_agent("mini", "second")
         self.assertEqual(status, 409, answer)
-        self.assertIn("A Mac runs one agent", answer["error"])
+        self.assertIn("A Mac can run only one agent", answer["error"])
         self.assertEqual(self.head(), before)                        # nothing was written
         self.assertNotIn("second", hub.agents())
 
@@ -248,7 +248,7 @@ class Routes(Servers):
                                       features=[hub.INSTALL_KEY])[0], 200)
         status, answer = self.add_agent("box", "second", "codex")
         self.assertEqual(status, 409, answer)
-        self.assertIn("runs as the user of the server service on box", answer["error"])
+        self.assertIn("uses the account that manages box", answer["error"])
         self.assertIn("agent_not_ready", self.servers()[1]["box"]["why"])
 
     def test_a_server_whose_reading_names_the_other_system_takes_none(self):
@@ -256,7 +256,7 @@ class Routes(Servers):
         self.assertEqual(self.reading("box", source=OTHER, os_name="macOS 15.6")[0], 200)
         status, answer = self.add_agent("box", "scout", "codex")
         self.assertEqual(status, 409, answer)
-        self.assertIn("joined as a Linux server, and its own reading says macOS", answer["error"])
+        self.assertIn("connected as a Linux server, but its current status identifies it as macOS", answer["error"])
         self.assertEqual(self.servers()[1]["box"]["why"], [])       # no new code: the app shows nothing new
 
     def test_the_existing_machine_route_is_ready_nowhere(self):
@@ -277,7 +277,7 @@ class Routes(Servers):
         git("reset", "-q", "--hard", "HEAD~1", cwd=self.kit)
         status, answer = self.owner("/ui/team/reload", revision=rev)
         self.assertEqual(status, 422, answer)
-        self.assertIn("would run as one user account on mac-studio", answer["error"])
+        self.assertIn("would share an account on mac-studio", answer["error"])
 
     def test_a_restore_keeps_the_copys_own_pairs(self):
         copy_team = team(mini=("mac", "macuser", ["desk", "coder"]))
@@ -341,7 +341,7 @@ class Moves(Servers):
         self.write_can("desk", ["shell", "web", "browser", "screen"])
         status, answer = self.move("desk", "box")
         self.assertEqual(status, 409, answer)
-        self.assertIn("uses a Mac's browser and screen", answer["error"])
+        self.assertIn("uses a Mac’s web browser and screen", answer["error"])
         self.write_can("desk", ["shell", "web", "browser"])
         status, answer = self.move("desk", "box")           # box has sent no room yet: not the words of a full server
         self.assertEqual((status, answer.get("code"), answer.get("names")),
@@ -397,7 +397,7 @@ class Moves(Servers):
     def test_no_move_onto_a_mac_that_runs_an_agent(self):
         status, answer = self.move("scout", "mini")
         self.assertEqual(status, 409, answer)
-        self.assertIn("A Mac runs one agent", answer["error"])
+        self.assertIn("A Mac can run only one agent", answer["error"])
 
     def test_a_move_takes_a_default_browser_with_it_and_reads_the_defaults_again(self):
         """Build plan 04 (D1, S3b): a browser that the Linux default gave never blocks a move; the move keeps the
@@ -599,12 +599,12 @@ class Moves(Servers):
         self.shape("each")
         status, answer = self.move("manager", "box")
         self.assertEqual(status, 409, answer)
-        self.assertIn("runs alone on its server, and Scout runs on box.", answer["error"])
+        self.assertIn("needs its own server. Scout already runs on box.", answer["error"])
         self.assertNotIn("manager_alone", self.servers()[1]["box"]["why"])
         self.write_can("manager", machine="box")        # a fleet from before the rule, by hand
         status, answer = self.move("desk", "box")
         self.assertEqual(status, 409, answer)
-        self.assertIn("runs alone on its server, so no other agent runs on box beside it.", answer["error"])
+        self.assertIn("needs its own server. You can’t add another agent to box.", answer["error"])
         self.assertEqual(hub.agents()["desk"]["machine"], "mini")
         # the app offers no Add agent there: the servers view gives the manager's server its own code (owner API 1.336)
         box = self.servers()[1]["box"]
@@ -630,7 +630,7 @@ class Moves(Servers):
         self.write_can("desk", user="fleet-" + "x" * 30)             # not a user name that Linux takes
         status, answer = self.move("desk", "box")
         self.assertEqual(status, 409, answer)
-        self.assertIn("too long for a user account of its own", answer["error"])
+        self.assertIn("is too long to create a separate account on box", answer["error"])
 
 
 class Held(Servers):
@@ -1086,7 +1086,7 @@ class Held(Servers):
                 patch.object(hub, "mac_setup_set", lambda *a, **k: None):
             hub.mac_setup_add(row, hub.now())
         self.assertEqual(len(stopped), 1, stopped)
-        self.assertIn("A Mac runs one agent", stopped[0])
+        self.assertIn("A Mac can run only one agent", stopped[0])
         self.assertNotIn("web", hub.agents())
 
     def test_a_manager_of_the_hubs_own_user_is_warned_and_told_again_while_nobody_acts_on_it(self):

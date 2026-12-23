@@ -588,6 +588,7 @@ def need_give_press(need_id, request_id, db, connection, address, signed, device
     stale = need_give_stale(need, give)
     if stale:
         refused.append(stale)
+    before = readiness_holders_before(repos)
     try:
         if refused:
             result = None
@@ -655,6 +656,12 @@ def need_give_press(need_id, request_id, db, connection, address, signed, device
              (f" The fleet's GitHub App does not reach {', '.join(sorted(pages))} yet: tell the owner in one line "
               f"that they add it at {pages[sorted(pages)[0]]}." if pages else "") +
              door_round_next(door_lacks(agent, gave)))
+        for repo in recorded:           # the repeat of a press that stopped after its commit: the grant is new here
+            before.get(repo, {}).pop(agent, None)
+        try:                            # route "import" of a project's readiness record (G-19 step 5): checks only read
+            readiness_granted(before)
+        except Exception:
+            print_fault()
     return {"repos": list(gave)}
 
 

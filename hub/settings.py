@@ -10,7 +10,7 @@ import unicodedata, urllib.error, urllib.parse, urllib.request
 
 def setting_bool(value):
     if not isinstance(value, bool):
-        raise ValueError("must be true or false")
+        raise ValueError("Choose Yes or No.")
     return value
 
 
@@ -18,7 +18,7 @@ def setting_int(low, high):
     """The check of a setting that is a whole number from low to high."""
     def check(value):
         if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
-            raise ValueError(f"must be a whole number from {low} to {high}")
+            raise ValueError(f"Enter a whole number from {low} to {high}.")
         return value
     return check
 
@@ -32,8 +32,8 @@ def reboot_times_check(value):
     operator's to say (the times of the hosts this hub did not make): the hub only keeps one for each server."""
     if not isinstance(value, list) or len(value) > REBOOT_TIMES_MAX or len(set(map(str, value))) != len(value) or \
             not all(isinstance(t, str) and REBOOT_TIME.fullmatch(t) for t in value):
-        raise ValueError(f'must be a list of up to {REBOOT_TIMES_MAX} different "HH:MM" times in UTC, for example '
-                         f'["00:04", "00:12"]')
+        raise ValueError(f"Enter up to {REBOOT_TIMES_MAX} different times in UTC. Use the 24-hour format, such as "
+                         "00:04 or 00:12.")
     return list(value)
 
 
@@ -55,7 +55,7 @@ LANGUAGE_NAMES = {
 def language_check(value):
     """owner.language and owner.app_language: a language as a BCP 47 tag of at most 35 characters."""
     if not isinstance(value, str) or len(value) > 35 or not LANGUAGE_TAG.fullmatch(value):
-        raise ValueError('must be a language tag (BCP 47) of at most 35 characters, for example "es" or "es-ES"')
+        raise ValueError("Enter a language code of up to 35 characters, such as “es” or “es-ES”.")
     return value
 
 
@@ -75,11 +75,12 @@ def name_check(value):
     a mark), spaces and . ' ’ -, with its spaces made one; "" is no name, which the owner chose (the Mac gives its
     account's name only to a fleet that has none set)."""
     if not isinstance(value, str):
-        raise ValueError('must be a name, for example "Alex", or "" for none')
+        raise ValueError("Enter a name, such as Alex, or leave it blank.")
     value = " ".join(unicodedata.normalize("NFC", "".join(c for c in value if ord(c) not in OWNER_NAME_FORMS)).split())
     if len(value) > OWNER_NAME_MAX or not all(c in OWNER_NAME_SIGNS or unicodedata.category(c)[0] in "LM" and
                                               ord(c) not in OWNER_NAME_HIDDEN for c in value):
-        raise ValueError("must be a name of at most 40 letters, spaces and . ' -, or \"\" for none")
+        raise ValueError("Enter a name of up to 40 characters or leave it blank. Use only letters, spaces, periods, "
+                         "apostrophes and hyphens.")
     return value
 
 
@@ -251,24 +252,25 @@ def default_model_check(runtime, chosen):
     model, or of any model where the list marks none (Claude)."""
     label = runtime_label(runtime)
     if not runtime_fact(runtime, "model_flags"):
-        raise Refusal(409, f"{label} takes no model or effort from Founderizer.")
+        raise Refusal(409, f"You can’t choose the model or effort level for {label} in Founderizer.")
     readings = [(name, r) for name, r in model_readings() if name == runtime]
     options = model_choices(readings).get(runtime) or []
     if not options:
-        raise Refusal(409, f"No server reports the models of {label} yet. Check a server that runs it first.")
+        raise Refusal(409, f"No server has reported which models are available for {label} yet. Check the status of a "
+                           "server that uses it first.")
     named = {o["model"]: o for o in options}
     model, effort = chosen.get("model"), chosen.get("effort")
     other = any(r.get("other_names") is True for _, r in readings) and re.fullmatch(r"claude-[a-z0-9.-]+", model or "")
     if model is not None and model not in named and not other:
-        raise Refusal(409, f"{model} is not a model of {label} on any server. Its servers offer "
+        raise Refusal(409, f"The model {model} isn’t available for {label} on any server. Available models: "
                            f"{', '.join(named)}.")
     if effort is None:
         return
     entry = named.get(model) if model is not None else next((o for o in options if o["default"]), None)
     efforts = entry["efforts"] if entry else sorted({e for o in options for e in o["efforts"]})
     if effort not in efforts:
-        raise Refusal(409, f"{effort} is not an effort of {model or 'the default model of ' + label}. It takes "
-                           f"{', '.join(efforts) or 'none'}.")
+        raise Refusal(409, f"The effort level {effort} isn’t available for {model or 'the default model of ' + label}. "
+                           f"Choose from {', '.join(efforts) or 'none'}.")
 
 
 def runtime_facts_changes(facts):
@@ -278,12 +280,13 @@ def runtime_facts_changes(facts):
         raise ValueError("runtime_facts must map a runtime to the facts it changes")
     for name, changes in facts.items():
         if name not in RUNTIMES:
-            raise ValueError(f"no runtime {str(name)[:40]!r}; the runtimes are {', '.join(RUNTIMES)}")
+            raise ValueError(f"{str(name)[:40]!r} isn’t an available AI. Choose from {', '.join(RUNTIMES)}.")
         if not isinstance(changes, dict) or not changes:
             raise ValueError(f"runtime_facts {name} must map one fact or more to a value, or to null for the table's")
         for fact, value in changes.items():
             if fact not in EDITABLE_FACTS:
-                raise ValueError(f"no fact {str(fact)[:40]!r} the owner sets; they are {', '.join(EDITABLE_FACTS)}")
+                raise ValueError(f"The owner can’t change {str(fact)[:40]!r}. The available settings are "
+                                 f"{', '.join(EDITABLE_FACTS)}.")
             if value is not None:
                 try:
                     changes[fact] = EDITABLE_FACTS[fact](value)
@@ -454,16 +457,15 @@ def os_user_rule(team, shared_ok):
     for token in new[:1]:
         if token[0] == "pair":
             x, y = sorted(token[1], key=list(agents).index)
-            raise ValueError(f"{shown_role(x)} and {shown_role(y)} would run as one user account on "
-                             f"{agents[x]['machine']}, so each could read the other's key and act as it: a Mac runs one "
-                             f"agent, and on a Linux server each agent has its own user.")
+            raise ValueError(f"{shown_role(x)} and {shown_role(y)} would share an account on {agents[x]['machine']}. "
+                             "Each could read the other’s key and act on its behalf. A Mac can run only one agent. On "
+                             "Linux, each agent needs its own account.")
         kind, name = token
         if kind == "service":
-            raise ValueError(f"{shown_role(name)} would run as the user of the server service on "
-                             f"{agents[name]['machine']}, which can become every agent there: each agent has its own "
-                             f"user.")
-        raise ValueError(f"{shown_role(name)} would run on the hub's own server {agents[name]['machine']}, whose vault "
-                         f"holds every login: no agent but the manager runs there.")
+            raise ValueError(f"{shown_role(name)} would use the account that manages {agents[name]['machine']}. That "
+                             "account can act on behalf of any agent on the server. Give each agent its own account.")
+        raise ValueError(f"{shown_role(name)} would run on the Founderizer server {agents[name]['machine']}, which "
+                         "stores all saved logins. Only the manager can run there.")
 
 
 SERVICE_USER = "service_user:"      # kv: an agent that its server service reported running as the service's own user
@@ -480,25 +482,26 @@ def placement_refusal(team, server, agent, here):
     recorded = ((team.get("servers") or {}).get(server) or {}).get("kind")
     read = server_kind(server_reading(server, []))
     if recorded and read and recorded != read:
-        return (f"{server} joined as {'a Mac' if recorded == 'mac' else 'a Linux server'}, and its own reading says "
-                f"{'macOS' if read == 'mac' else 'Linux'}: it takes no agent until it joins again as what it is.")
+        return (f"{server} connected as {'a Mac' if recorded == 'mac' else 'a Linux server'}, but its current status "
+                f"identifies it as {'macOS' if read == 'mac' else 'Linux'}. Reconnect it with the correct computer "
+                "type before assigning an agent.")
     others = [n for n in here if n != agent]
     if not others:
         return None
     mgr = next((n for n in [agent] + others if ((team.get("agents") or {}).get(n) or {}).get("role") == "manager"),
                None)
     if mgr is not None and not manager_beside_ok(team, server):
-        return (f"{shown_role(mgr)} runs alone on its server, so no other agent runs on {server} beside it."
+        return (f"{shown_role(mgr)} needs its own server. You can’t add another agent to {server}."
                 if mgr != agent else
-                f"{shown_role(agent)} runs alone on its server, and {shown_role(others[0])} runs on {server}.")
+                f"{shown_role(agent)} needs its own server. {shown_role(others[0])} already runs on {server}.")
     if (recorded or read) == "mac":
-        return (f"A Mac runs one agent, and {shown_role(others[0])} runs on {server}: a second agent there would run "
-                f"as the same user account and could act as it.")
+        return (f"A Mac can run only one agent. {shown_role(others[0])} already runs on {server}. A second agent would "
+                "share the same account and could act on behalf of the first.")
     service = service_user_agents(others)
     if service:
-        return (f"{shown_role(service[0])} runs as the user of the server service on {server}, which can become any "
-                f"agent there, so {server} takes no second agent until {shown_role(service[0])} moves to a server of "
-                f"its own.")
+        return (f"{shown_role(service[0])} uses the account that manages {server}. That account can act on behalf of "
+                f"any agent on the server. You can’t add another agent to {server} until you move "
+                f"{shown_role(service[0])} to a separate server.")
     return None
 
 
@@ -548,16 +551,16 @@ def move_refusal(team, agent, a, server, read=True):
     if server_kind_of(team, server) != "linux":
         return None
     if "screen" in (a.get("can") or []):        # a browser of its own it has there (build plan 04, S3)
-        return (f"{shown_role(agent)} uses a Mac's browser and screen, which a Linux server does not have: turn them "
-                f"off in its settings, or move it to an empty Mac.")
+        return (f"{shown_role(agent)} uses a Mac’s web browser and screen. These features aren’t available on a Linux "
+                "server. Turn them off in the agent’s settings or move the agent to a Mac with no other agents.")
     if not AGENT_OS_USER.fullmatch(a.get("user") or f"fleet-{agent}"):
-        return (f"{shown_role(agent)}'s name is too long for a user account of its own on {server}: give it a name of "
-                f"at most 26 characters first.")
+        return (f"The name of {shown_role(agent)} is too long to create a separate account on {server}. Shorten it to "
+                "26 characters or fewer.")
     if here and read and INSTALL_KEY not in server_features(server):
-        return f"{server} runs an older Founderizer that cannot take a second agent: update Founderizer there first."
+        return f"{server} uses an older version of Founderizer. Update Founderizer on that server before adding a second agent."
     if here and not_shareable(team, here):
-        return (f"{', '.join(shown_role(n) for n in not_shareable(team, here))} on {server} cannot share it yet: an "
-                f"agent beside another needs its own agent key and a vault that serves both.")
+        return (f"{', '.join(shown_role(n) for n in not_shareable(team, here))} on {server} can't share this server "
+                "yet. Each agent needs its own key, and Secrets must be available to both agents.")
     return None
 
 
@@ -856,7 +859,7 @@ def os_user_hold_reason(agent):
 
 def os_user_held_words(agent):
     """The one line of a held task, which the app draws as the orange line of its thread (stalled_reason)."""
-    return f"Waits until {shown_role(agent)} runs in a user account of its own."
+    return f"Waiting for {shown_role(agent)} to have its own user account."
 
 
 def manager_hub_user(team=None):
@@ -1226,20 +1229,22 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
         try:
             ipaddress.ip_address(ip)
         except (ValueError, TypeError):
-            raise ValueError(f"the address of {machine} is not an IP address")
+            raise ValueError(f"Enter a valid network address for {machine}, such as 192.168.1.10.")
     access = team.get("access", {})
     if not isinstance(access, dict):
-        raise ValueError("access must map machines to their SSH user, SSH port and Screen Sharing")
+        raise ValueError("For each computer, enter the username for remote access, the connection number and whether "
+                         "to share the screen.")
     for machine, ways in access.items():
         if machine not in addresses or not isinstance(ways, dict) or set(ways) - {"ssh_user", "ssh_port", "screen_sharing"}:
-            raise ValueError(f"access for {machine} must name a machine and only ssh_user, ssh_port and screen_sharing")
+            raise ValueError(f"For {machine}, choose a computer. Enter only the username for remote access, the "
+                             "connection number and whether to share the screen.")
         if "ssh_user" in ways and not (isinstance(ways["ssh_user"], str) and SSH_USER.match(ways["ssh_user"])):
-            raise ValueError(f"access for {machine} has an invalid ssh_user")
+            raise ValueError(f"Check the username for remote access to {machine}.")
         port = ways.get("ssh_port", 22)
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-            raise ValueError(f"access for {machine} has an invalid ssh_port")
+            raise ValueError(f"Check the connection number for {machine}.")
         if not isinstance(ways.get("screen_sharing", False), bool):
-            raise ValueError(f"access for {machine} has an invalid screen_sharing")
+            raise ValueError(f"Check the screen sharing setting for {machine}.")
     servers = team.get("servers", {})          # owner feature servers: the facts of each server that joined
     if not isinstance(servers, dict) or not all(
             m in addresses and m != "owner" and isinstance(s, dict) and
@@ -1258,24 +1263,28 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
         raise ValueError(f"owner_devices must map up to {OWNER_DEVICE_LIMIT} device names to a label and an address")
     for device, entry in devices.items():
         if not ENTRY_ID.fullmatch(device) or not isinstance(entry, dict) or set(entry) != {"label", "address"}:
-            raise ValueError(f"owner device {device} must have a name of 2 to 31 characters, a label and an address")
+            raise ValueError(f"For the owner’s device {device}, enter a name with 2 to 31 characters, a label and an "
+                             "address.")
         label = entry["label"]
         if not isinstance(label, str) or not 1 <= len(label) <= 40 or label.strip() != label or "\n" in label:
-            raise ValueError(f"owner device {device}: label must be 1 to 40 characters on one line")
+            raise ValueError(f"For the owner’s device {device}, enter a label on one line, using 1 to 40 characters.")
         if entry["address"] == CLOUD_DEVICE_ADDRESS:
             continue                # a cloud hub's device has no address: its certificate is the device (C-M4); on
             #                         every hub, as the owner's word above (C2b-M2), and that word alone, never ""
         try:
             ipaddress.ip_address(entry["address"])
         except (ValueError, TypeError):
-            raise ValueError(f"the address of owner device {device} is not an IP address")
+            raise ValueError(f"Enter a valid network address for the owner's device ({device}), such as 192.168.1.10.")
         if entry["address"] in addresses.values():
-            raise ValueError(f"owner device {device} has the address of a machine; a device has its own address")
+            raise ValueError(f"The owner’s device {device} uses the same address as a computer. Give the device a "
+                             "different address.")
         if any(other != device and e.get("address") == entry["address"] for other, e in devices.items()):
-            raise ValueError(f"owner device {device} shares its address with another device")
+            raise ValueError(f"Another device already uses the address of the owner’s device {device}. Choose a "
+                             "different address.")
     servers = team.get("mcp", {})           # owner feature mcp: the owner's own MCP servers
     if not isinstance(servers, dict) or len(servers) > MCP_LIMIT:
-        raise ValueError(f"mcp must map up to {MCP_LIMIT} MCP server names to their server")
+        raise ValueError(f"You can add up to {MCP_LIMIT} connected tools. Give each tool a name and a connection "
+                         "address.")
     names = TAILNET_NAMES.get("names") or ()
     own = str(names[0]).rstrip(".").lower() if names else None
     kept = TEAM.get("mcp") if kept is None else kept
@@ -1291,8 +1300,7 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
         # full DNS name, no port or 443, any path. An owner's own MCP server on the hub machine (another port, the
         # short name) stays an MCP server like any other.
         if own and capp_public_url(entry.get("url"), own):
-            raise ValueError(f"the MCP server {server}: its url is this hub's own public MCP address, which is the "
-                             f"owner's and no agent's")
+            raise ValueError(f"The web address for {server} is reserved for the owner. Agents can’t use it.")
     catalog = tool_catalog(team)
     if "google" in team:        # owner API 1.13: the daily email limit of one agent
         conf = team["google"]
@@ -1314,7 +1322,7 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
             try:
                 check(settings[key])
             except ValueError as e:
-                raise ValueError(f"settings {key} {e}") from None
+                raise ValueError(f"Settings for {key}: {e}") from None
     if "reviews.required" in settings:          # not in SETTINGS, so no owner route shows it (hub/tasks.py, T-12930)
         try:
             reviews_check(settings["reviews.required"])
@@ -1339,17 +1347,17 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
     managers = 0
     for name, a in team["agents"].items():
         if not AGENT_NAME.match(name) or name in RESERVED_AGENT_NAMES or not isinstance(a, dict):
-            raise ValueError(f"invalid agent name {name!r}" +
-                             (": the owner and the hub keep that name" if name in RESERVED_AGENT_NAMES else ""))
+            raise ValueError(f"Check the agent name {name!r}" +
+                             (": the owner and the hub keep that name" if name in RESERVED_AGENT_NAMES else "") + ".")
         if a.get("role") not in ("manager", "lead", "worker") or a.get("runtime") not in RUNTIMES:
             known = sorted(RUNTIMES)
-            raise ValueError(f"agent {name} needs role manager, lead or worker and runtime "
-                             f"{', '.join(known[:-1])} or {known[-1]}")
+            raise ValueError(f"For agent {name}, choose a role of manager, team lead or worker. Then choose "
+                             f"{', '.join(known[:-1])} or {known[-1]} as the AI.")
         if a["role"] == "manager" and not runtime_fact(a["runtime"], "manager"):
-            raise ValueError(f"the manager runs {' or '.join(sorted(runtimes_with('manager')))}: a "
-                             f"{runtime_label(a['runtime'])} agent has no persistent session yet")
+            raise ValueError(f"The manager uses {' or '.join(sorted(runtimes_with('manager')))}. Agents that use "
+                             f"{runtime_label(a['runtime'])} can’t keep a session open between tasks yet.")
         if a.get("machine") not in addresses:
-            raise ValueError(f"agent {name} has no machine address")
+            raise ValueError(f"Enter the address of the computer for agent {name}.")
         # owner feature manager_server: a new fleet's manager, before the owner gives it its server, and nobody else
         if "placed" in a and (a["placed"] is not False or a["role"] != "manager"
                               or a["machine"] != hub_conf.get("machine")):
@@ -1366,38 +1374,40 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
         # (fleet.py verify, an installer) there is no "now", and the rule says nothing.
         running = TEAM.get("agents") or {}
         if a.get("vault") == "file" and running and (running.get(name) or {}).get("vault") != "file":
-            raise ValueError(f"agent {name}: vault file is gone, because Founderizer has no Bitwarden backend any "
-                             f"more: its vault is broker or none")
+            raise ValueError(f"{name} can no longer use Bitwarden through Founderizer. Choose Secrets or turn off "
+                             "access to saved keys and logins.")
         if "vault_create" in a and (a["vault_create"] is not True or a["role"] not in ("worker", "lead")):
             raise ValueError(f"agent {name}: vault_create is true for a worker or a lead, or absent")
         if "reviewer" in a and a["reviewer"] is not True:
             raise ValueError(f"agent {name}: reviewer is true, or absent")
         if not isinstance(a.get("active", True), bool) or (a["role"] == "manager" and a.get("active") is False):
-            raise ValueError(f"agent {name}: active must be true or false, and the manager is always active")
+            raise ValueError(f"Set agent {name} to active or inactive. The manager must always be active.")
         if a.get("model") is not None and not (isinstance(a["model"], str) and MODEL_NAME.fullmatch(a["model"])):
-            raise ValueError(f"agent {name}: model must be 1 to 120 characters of A-Z a-z 0-9 . _ : / - [ ]")
+            raise ValueError(f"For agent {name}, enter a model name with 1 to 120 characters. Use letters A–Z or a–z, "
+                             "digits or these symbols: . _ : / - [ ]")
         if a.get("effort") is not None and not (isinstance(a["effort"], str) and EFFORT_NAME.fullmatch(a["effort"])):
-            raise ValueError(f"agent {name}: effort must be 1 to 20 letters a-z")
+            raise ValueError(f"For agent {name}, enter an effort level using 1 to 20 lowercase letters from a to z.")
         if a.get("vault") == "broker" and not AGE_RECIPIENT.fullmatch(str(a.get("vault_recipient"))):
             raise ValueError(f"agent {name}: a vault broker needs vault_recipient, its broker's public handover key")
         if "title" in a and not (isinstance(a["title"], str) and 1 <= len(a["title"].strip()) <= 60 and "\n" not in a["title"]):
-            raise ValueError(f"agent {name}: title must be one line of 1 to 60 characters")
+            raise ValueError(f"Enter a title for agent {name} on one line, using 1 to 60 characters.")
         if "spelling" in a and not spelling_fits(name, a["spelling"]):     # owner feature agent_spelling
-            raise ValueError(f"agent {name}: spelling must be its name with the capitals that the owner typed, such as "
-                             f"{shown_name(name)}, or absent")
+            raise ValueError(f"For agent {name}, use the same capitalization the owner entered, as in "
+                             f"{shown_name(name)}, or leave the name blank.")
         if WEB_HOSTS in a:      # the host list: only where a session can be held to it, and absent for none
             try:
                 lifecycle.web_hosts(a[WEB_HOSTS])
             except ValueError as e:
                 raise ValueError(f"agent {name}: web_hosts must be {e}, or absent") from None
             if web_hosts_refusal(a):
-                raise ValueError(f"agent {name} {web_hosts_refusal(a)}")
+                raise ValueError(f"Agent {name} {web_hosts_refusal(a)}")
         tags = a.get("expertise", [])
         if not isinstance(tags, list) or len(tags) > 8 or len(set(map(str, tags))) != len(tags) or \
                 not all(isinstance(x, str) and TAG.fullmatch(x) for x in tags):
-            raise ValueError(f"agent {name}: expertise must be up to 8 different tags of 1 to 30 characters a-z 0-9 -")
+            raise ValueError(f"For agent {name}, add up to 8 different skill tags. Use 1 to 30 characters per tag, "
+                             "with lowercase letters a–z, digits or hyphens.")
         if a.get("account") is not None and a["account"] not in (team.get("accounts") or {}):
-            raise ValueError(f"agent {name}: account must be an ID in accounts")
+            raise ValueError(f"Choose an existing account for agent {name}.")
         agent_account_rule(team, name, a)       # the AI providers build: its program and its Linux server
         stored = a.get("runtime_policies", {})          # owner feature runtime_switch / runtime_switch_multi
         if not isinstance(stored, dict) or set(stored) - set(RUNTIMES) or a["runtime"] in stored or not all(
@@ -1425,7 +1435,7 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
         screen = a.get("screen")
         if screen is not None:
             if not a.get("screen_command"):
-                raise ValueError(f"agent {name}: screen settings need a screen runtime (screen_command)")
+                raise ValueError(f"Choose an AI for screen access before changing the screen settings for agent {name}.")
             if not isinstance(screen, dict) or set(screen) - {"model", "effort"} or \
                     (screen.get("model") is not None and not (isinstance(screen["model"], str)
                                                               and MODEL_NAME.fullmatch(screen["model"]))) or \
@@ -1435,14 +1445,16 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
         repos, tools = a.get("repos", {}), a.get("tools", [])      # owner feature integrations
         if not isinstance(repos, dict) or len(repos) > REPOS_MOST or not all(
                 isinstance(r, str) and REPO_NAME.fullmatch(r) and v in REPO_ACCESS for r, v in repos.items()):
-            raise ValueError(f"agent {name}: repos must map up to {REPOS_MOST} GitHub repositories (owner/name in "
-                             f"lower case) to {', '.join(REPO_ACCESS)}")
+            raise ValueError(f"For {name}, choose up to {REPOS_MOST} GitHub projects. Enter each as owner/project in "
+                             f"lowercase and select an access level from {', '.join(REPO_ACCESS)}.")
         if not isinstance(tools, list) or not all(isinstance(t, str) and (t in catalog or t in carried)
                                                   for t in tools) or len(set(tools)) != len(tools):
-            raise ValueError(f"agent {name}: tools must be different names of the catalog and of the owner's MCP "
-                             f"servers: {', '.join(list(catalog) + sorted(carried - set(catalog)))}")
+            raise ValueError(f"For agent {name}, choose different tools from the tool directory or the owner’s "
+                             "connected tools. Available tools: "
+                             f"{', '.join(list(catalog) + sorted(carried - set(catalog)))}.")
         if a["role"] == "manager" and (repos or tools):
-            raise ValueError("the manager has no repos or tools: they reach task sessions only")
+            raise ValueError("The manager can’t access GitHub projects or connected tools. These are available only to "
+                             "agents working on tasks.")
         if "tool_reads" in a:               # tool:<name>:read (team_changes TOOL_READ): never while its wall is shut
             reads = a["tool_reads"]
             if not tool_read_open() or a["role"] not in ("worker", "lead") or not isinstance(reads, list) or \
@@ -1475,13 +1487,13 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
                                  f"in lower case and 1 to {DRIVE_FOLDERS_MOST} Drive folder IDs, each with a level "
                                  f"(read, write or write_shared)")
             if whole and whole.get("account") != df["account"]:
-                raise ValueError(f"agent {name}: drive_folders must be of the account of its whole Drive, "
-                                 f"{whole.get('account')}: an agent has the Drive of one account")
+                raise ValueError(f"Agent {name} can use Google Drive with only one account. Choose folders from "
+                                 f"{whole.get('account')}.")
             low = sorted(i for i, v in df["folders"].items()
                          if whole and levels.index(v) <= levels.index(whole.get("level")))
             if low:
-                raise ValueError(f"agent {name}: a folder's level must be higher than the whole Drive's "
-                                 f"({whole.get('level')}), which already gives {', '.join(low)}")
+                raise ValueError(f"Agent {name} already has access to all of Google Drive at the {whole.get('level')} "
+                                 f"level, which allows {', '.join(low)}. Choose a higher access level for this folder.")
         if "user" in a and not (isinstance(a["user"], str) and AGENT_OS_USER.fullmatch(a["user"])
                                 and a["role"] in ("worker", "lead")):
             raise ValueError(f"agent {name}: user is the OS user a worker or a lead keeps after a rename, fleet-<the "
@@ -1508,8 +1520,8 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
     if hub_conf.get("shared") is True:
         for name, a in team["agents"].items():
             if name in HUB_OWN_NAMES and a["machine"] == hub_conf["machine"] and a.get("placed") is not False:
-                raise ValueError(f"agent {name}: the hub uses the name {name} itself on its own server, which takes "
-                                 f"agents: the agent has another name or another server")
+                raise ValueError(f"Rename {name} or choose another server. Founderizer already uses the name {name} on "
+                                 "this server.")
     # One OS user for each agent (os_user_rule): the breaches of the reference team pass, and no new one. In a running
     # hub that is the team it runs; outside one (fleet.py verify, hubsetup.py, an installer) the file itself.
     os_user_rule(team, shared_ok if shared_ok is not None else
@@ -1521,11 +1533,14 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
     for name, a in team["agents"].items():
         other = placed.setdefault(addresses[a["machine"]], a["machine"])
         if other != a["machine"]:
-            raise ValueError(f"machines {other} and {a['machine']} have one address; give it one machine name")
+            raise ValueError(f"Computers {other} and {a['machine']} have the same address. Use one name for that "
+                             "address.")
         if addresses[a["machine"]] == addresses["owner"]:
-            raise ValueError(f"agent {name} would be on the owner's address, which the owner's routes trust")
+            raise ValueError(f"Agent {name} would use the owner’s address. Choose a different address to prevent the "
+                             "agent from getting owner access.")
         if addresses[a["machine"]] in {d.get("address") for d in devices.values()}:
-            raise ValueError(f"agent {name} would be on an owner device's address, which the owner's routes trust")
+            raise ValueError(f"Agent {name} would use the address of one of the owner’s devices. Choose a different "
+                             "address to prevent the agent from getting owner access.")
     labels = team.get("accounts", {})
     if not isinstance(labels, dict) or len(labels) > 64:
         raise ValueError("accounts must map up to 64 account IDs to {provider, title}")
@@ -1533,8 +1548,9 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
         if not ENTRY_ID.fullmatch(aid) or not isinstance(acc, dict) or set(acc) - set(ACCOUNT_FIELDS) or \
                 not (isinstance(acc.get("provider"), str) and TAG.fullmatch(acc["provider"])) or \
                 not (isinstance(acc.get("title", ""), str) and len(acc.get("title", "")) <= 60 and "\n" not in acc.get("title", "")):
-            raise ValueError(f"account {aid!r} needs an ID of 2 to 31 characters a-z 0-9 - that starts with a letter, a "
-                             f"provider of 1 to 30 characters a-z 0-9 -, and a title of at most 60 characters")
+            raise ValueError(f"For account {aid!r}, enter an ID with 2 to 31 characters, starting with a letter. Use 1 "
+                             "to 30 characters for the provider. Both can contain lowercase letters a–z, digits and "
+                             "hyphens. The title can have up to 60 characters.")
         account_rule(team, aid, acc)            # the AI providers build: an account with a key or an address
     catalog = team.get("logins", {})
     if not isinstance(catalog, dict) or len(catalog) > CATALOG_MOST:
@@ -1545,20 +1561,20 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
                 or set(entry) - {"title", "kind", "env", "site", "sites", "form", "table", "note", "note_by"} \
                 or not (isinstance(entry["title"], str) and "\n" not in entry["title"]
                         and 1 <= len(entry["title"].strip()) <= 60):
-            raise ValueError(f"login {ref!r} needs a bws://<uuid> reference in lower case and a title of one line of "
-                             f"1 to 60 characters")
+            raise ValueError(f"For {ref!r}, choose a valid saved login and enter a title of 1 to 60 characters on one "
+                             "line.")
         if "site" in entry and not (login_site(entry["site"])
                                     or (entry.get("kind") == "api_key" and lifecycle.key_sites(entry["site"]))):
-            raise ValueError(f"login {ref!r}: site is the https address where it is used, with a host")
+            raise ValueError(f"For login {ref!r}, enter the full website address, starting with https://.")
         if "sites" in entry and (entry.get("kind") != "api_key" or not isinstance(entry["sites"], list)
                                  or not lifecycle.key_sites(entry)):
-            raise ValueError(f"login {ref!r}: sites is a list of 1 to {lifecycle.KEY_SITES_MOST} https origins for an "
-                             f"API key")
+            raise ValueError(f"For login {ref!r}, enter 1 to {lifecycle.KEY_SITES_MOST} secure website addresses for "
+                             "the access key. Each address must start with https://.")
         if ("note" in entry) != ("note_by" in entry) or ("note" in entry and (
                 not note_stored(entry["note"]) or entry["note_by"] not in SECRET_NOTE_BY)):
-            raise ValueError(f"login {ref!r}: note is one plain line of 1 to {SECRET_NOTE_MAX} characters, as the hub "
-                             f"writes it (no double quotation mark, bracket or control character), and note_by is "
-                             f"who wrote it: {' or '.join(SECRET_NOTE_BY)}")
+            raise ValueError(f"For {ref!r}, write a note of 1 to {SECRET_NOTE_MAX} characters on one line. Avoid "
+                             "double quotes, brackets and hidden characters. Choose the author from "
+                             f"{' or '.join(SECRET_NOTE_BY)}.")
         if "form" in entry and (not lifecycle.key_form(entry["form"]) or entry.get("kind") != "api_key"):
             # the form's shape only (key_form): a later release that refuses one more header name never makes a
             # stored team.json fail to load; POST /ui/team/logins keeps the whole rule
@@ -1577,14 +1593,14 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
         grants = a.get("secrets", {})
         if not isinstance(grants, dict) or len(grants) > 256 or not all(
                 ref in catalog and grant in ("use", "read") for ref, grant in grants.items()):
-            raise ValueError(f"agent {name}: secrets must map secrets of the catalog (logins) to use or read")
+            raise ValueError(f"For agent {name}, choose saved items from Secrets and allow the agent to use them or "
+                             "see their values.")
         names = [catalog[ref].get("env") for ref, grant in grants.items() if grant == "read"]
         if None in names:
-            raise ValueError(f"agent {name}: only an API key can be read")
+            raise ValueError(f"Agent {name} can only see the value of an access key.")
         twice = sorted(n for n in set(names) if names.count(n) > 1)
         if twice:           # a vault that gets one name two times gives the agent none of its keys (vault.py read)
-            raise ValueError(f"agent {name}: it reads two keys named {twice[0]}, and a session has one value for one "
-                             f"name")
+            raise ValueError(f"Agent {name} has two keys named {twice[0]}. Give each key a different name.")
     # "projects" is gone (the owner's decision of 18 October 2026). A team.json that a running fleet still has one
     # in is read as it is: the key is not checked, not written and not read anywhere. The same holds for "targets"
     # and an agent's "targets" since Targets left the hub (the owner, 24 October 2026).
@@ -1599,7 +1615,7 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
     manager = next(n for n, a in team["agents"].items() if a["role"] == "manager")
     for name, a in team["agents"].items():
         if a.get("reviewer") is True and (a["role"] != "worker" or (a.get("reports_to") or manager) != manager):
-            raise ValueError(f"agent {name} is a reviewer, so it must be a worker that reports to {manager}")
+            raise ValueError(f"Agent {name} is a reviewer. It must be a worker who reports to {manager}.")
     return team
 
 
@@ -1637,29 +1653,29 @@ def validate_chat_apps(team):
         raise ValueError("chat_apps must map up to 16 account IDs to {app, label, agents, unknown, enabled}")
     for aid, acc in conf.items():
         if not (isinstance(aid, str) and CHAT_ACCOUNT.fullmatch(aid)) or not isinstance(acc, dict):
-            raise ValueError(f"chat app account {aid!r} needs an ID of 1 to 40 characters a-z 0-9 - that starts with a "
-                             f"letter or a digit")
+            raise ValueError(f"For chat account {aid!r}, enter an ID with 1 to 40 characters. Start with a lowercase "
+                             "letter or digit. Use only lowercase letters a–z, digits and hyphens.")
         if "default" in acc:
-            raise ValueError(f"chat app account {aid}: default is gone; an account has exactly one agent")
+            raise ValueError(f"Assign chat account {aid} to one agent. Default agents are no longer supported.")
         extra = sorted(set(acc) - {"app", "label", "agents", "unknown", "enabled"})
         if extra:
-            raise ValueError(f"chat app account {aid}: unknown field {extra[0]}")
+            raise ValueError(f"Chat account {aid} has an unrecognized setting: {extra[0]}.")
         if acc.get("app") not in CHAT_APP_NAMES:
-            raise ValueError(f"chat app account {aid}: app must be discord, telegram or whatsapp")
+            raise ValueError(f"For chat account {aid}, choose Discord, Telegram or WhatsApp.")
         label = acc.get("label")
         if not (isinstance(label, str) and 1 <= len(label.strip()) and len(label) <= 40 and "\n" not in label
                 and "\r" not in label):
-            raise ValueError(f"chat app account {aid}: label must be one line of 1 to 40 characters")
+            raise ValueError(f"Enter a label for chat account {aid} on one line, using 1 to 40 characters.")
         names = acc.get("agents")
         if not isinstance(names, list) or len(names) != 1 or not isinstance(names[0], str) or \
                 names[0] not in team["agents"]:
-            raise ValueError(f"chat app account {aid}: agents must be exactly one configured agent (each WhatsApp "
-                             f"number and each Discord bot belongs to one agent)")
+            raise ValueError(f"Assign chat account {aid} to one existing agent. Each WhatsApp number and Discord bot "
+                             "can belong to only one agent.")
         if acc.get("unknown") != "ignore":
-            raise ValueError(f"chat app account {aid}: unknown must be ignore. A sender who is not the owner and is "
-                             f"not a person on the People page gets no answer; add the person first.")
+            raise ValueError(f"Chat account {aid} can reply only to the owner and people listed in People. Add the "
+                             "person to People first.")
         if not isinstance(acc.get("enabled", True), bool):
-            raise ValueError(f"chat app account {aid}: enabled must be true or false")
+            raise ValueError(f"Choose whether to enable or disable chat account {aid}.")
 
 
 def check_lines(lines):
@@ -1669,15 +1685,16 @@ def check_lines(lines):
     for name, (role, up) in lines.items():
         if role == "manager":
             if up not in (None, ""):
-                raise ValueError("the manager reports to nobody")
+                raise ValueError("The manager doesn’t report to anyone.")
             continue
         up = up or manager
         if up == name or up not in lines or lines[up][0] not in ("manager", "lead"):
-            raise ValueError(f"{name} must report to the manager or a lead")
+            raise ValueError(f"{name} must report to the manager or a team lead.")
         seen, at = {name}, up
         while at != manager:
             if at in seen:
-                raise ValueError(f"the reporting line of {name} is a loop")
+                raise ValueError(f"The reporting structure makes {name} report back to itself. Choose a different "
+                                 "supervisor.")
             seen.add(at)
             at = lines[at][1] or manager
 
@@ -1702,7 +1719,7 @@ def cannot_act(agent):
 def cannot_act_words(agent):
     """Why `agent` cannot act for its team, in a refusal's words: "<agent> is in setup", or "<agent>'s Shell box is
     off"."""
-    return f"{agent} is in setup" if not agent_active(agent) else f"{agent}'s Shell box is off"
+    return f"{agent} is being set up" if not agent_active(agent) else f"Computer access is off for {agent}"
 
 
 def task_giver(name):
@@ -1739,10 +1756,10 @@ def reload_team(revision, hand=None):
     October 2026, on the code branch, reloads as before."""
     code, _, err = git_kit("fetch", "-q", "origin", timeout=60)
     if code != 0:
-        raise Refusal(502, "the hub could not fetch its repository: " + err[-200:])
+        raise Refusal(502, "Founderizer couldn’t download the latest project changes. Details: " + err[-200:])
     code, full, _ = git_kit("rev-parse", "--verify", "--quiet", revision + "^{commit}")
     if code != 0 or not REVISION.match(full):
-        raise Refusal(404, "unknown revision")
+        raise Refusal(404, "Unknown version")
     code, text, _ = git_kit("show", f"{full}:team.json")
     if code != 0:
         raise Refusal(422, "team.json is missing at that revision")
@@ -1758,24 +1775,24 @@ def reload_team(revision, hand=None):
         groups.setdefault(new["addresses"][a["machine"]], []).append(name)
     missing = [code for names in groups.values() if len(names) > 1 for code in placement_missing(names, new)]
     if missing:
-        raise Conflict("these agents cannot share a server yet", missing=missing)
+        raise Conflict("These agents can’t share a server yet.", missing=missing)
     code, head, _ = git_kit("rev-parse", "HEAD")
     if code != 0 or git_kit("merge-base", "--is-ancestor", head, full)[0] != 0:
-        raise Refusal(409, "that revision is not a fast-forward of the hub checkout")
+        raise Refusal(409, "This version would overwrite changes in Founderizer.")
     branch = config_ref()
     if git_kit("merge-base", "--is-ancestor", full, f"origin/{branch}")[0] != 0:
-        raise Refusal(409, f"that revision is not on origin/{branch}, the hub's configuration ref")
+        raise Refusal(409, f"This version isn’t available from the settings source Founderizer uses ({branch}).")
     if branch == CONFIG_BRANCH:
         outside = outside_commits(head, full)
         if outside is None:
-            raise KitFault(502, f"git could not list the commits from {head[:12]} to {full[:12]}. Nothing was changed")
+            raise KitFault(502, f"Couldn’t load the changes from {head[:12]} to {full[:12]}. Nothing changed.")
         if outside:
-            raise Refusal(409, f"{full[:12]} holds commits that this hub did not make ({commits_words(outside)}). A "
-                               f"reload takes in only the hub's own commits, and the hub puts its own files back "
-                               f"over another writer's commits by itself, with a commit of its own. Nothing was "
-                               f"changed")
+            raise Refusal(409, f"{full[:12]} contains changes made outside Founderizer ({commits_words(outside)}). "
+                               "Founderizer can only reload its own changes and will automatically restore its files. "
+                               "Nothing changed this time.")
     if git_kit("status", "--porcelain", "--untracked-files=no")[1]:
-        raise Refusal(409, "the hub checkout has local changes")
+        raise Refusal(409, "The Founderizer files on this computer have changes that haven’t been saved to the shared "
+                           "project.")
     old_agents, old_addresses = agents(), TEAM.get("addresses", {})
 
     def shape(team_agents, addresses, name):
@@ -1789,7 +1806,7 @@ def reload_team(revision, hand=None):
     busy = [n for n in removed + changed if q1("SELECT id FROM tasks WHERE owner=? AND state NOT IN "
                                                "('completed','failed','rejected','canceled') LIMIT 1", (n,))]
     if busy:
-        raise Refusal(409, "agents with open tasks cannot be removed or changed: " + ", ".join(busy))
+        raise Refusal(409, "Finish the open tasks before changing or removing these agents: " + ", ".join(busy) + ".")
     readiness_grants_ahead(new)     # as each save of team.json (kit_commit): refused before anything changes
     if added:                       # D143: no yes of an earlier agent of an added name, before the checkout moves
         with transaction():
@@ -1921,7 +1938,7 @@ def team_view(rev):
     """The reporting lines at a revision, for the owner's editor."""
     data = git_blob(rev, "team.json") if rev else None
     if data is None:
-        raise Refusal(503, "the hub cannot read team.json")
+        raise Refusal(503, "Founderizer can’t read your team settings.")
     team = json.loads(data)
     lines = [{"agent": n, "role": a.get("role"), "reports_to": None if a.get("role") == "manager" else
               (a.get("reports_to") if a.get("reports_to") in team["agents"] else
@@ -1971,22 +1988,22 @@ def save_lines(base, lines):
     old = {l["agent"]: l for l in old_lines}
     new = {l["agent"]: l for l in lines}
     if set(new) != set(old) or len(new) != len(lines):
-        raise Refusal(400, "give exactly one line for every agent: " + ", ".join(old))
+        raise Refusal(400, "Enter one line for each agent: " + ", ".join(old) + ".")
     manager = next(n for n, l in old.items() if l["role"] == "manager")
     if new[manager]["role"] != "manager" or new[manager]["reports_to"] is not None or \
             any(l["role"] == "manager" for n, l in new.items() if n != manager):
-        raise Refusal(400, f"{manager} stays the manager and reports to nobody")
+        raise Refusal(400, f"{manager} must remain the manager and can’t report to anyone.")
     try:
         check_lines({n: (l["role"], l["reports_to"]) for n, l in new.items()})
     except ValueError as e:
         raise Refusal(400, str(e)) from None
     if not LEADS_READY and any(l["role"] == "lead" for l in new.values()):
-        raise Refusal(409, "Leads are not available yet; keep it a worker.")
+        raise Refusal(409, "The team lead role isn’t available yet. Keep this agent as a worker.")
     moved = [n for n in new if new[n]["role"] != old[n]["role"]]
     busy = {n: q1(f"SELECT COUNT(*) c FROM tasks WHERE owner=? AND {OPEN_TASK}", (n,))["c"] for n in moved}
     busy = {n: c for n, c in busy.items() if c}
     if busy:
-        raise Conflict("an agent with open tasks cannot change its role", open_tasks=busy)
+        raise Conflict("Finish the agent’s open tasks before changing its role.", open_tasks=busy)
     changed = [{"agent": n, "before": {"role": old[n]["role"], "reports_to": old[n]["reports_to"]},
                 "after": {"role": new[n]["role"], "reports_to": new[n]["reports_to"]}}
                for n in old if (old[n]["role"], old[n]["reports_to"]) != (new[n]["role"], new[n]["reports_to"])]
@@ -2272,10 +2289,11 @@ def save_vault(agent, body):
     if body["base_sha256"] != current:
         raise Conflict(code="team_changed", sha256=current)
     if a.get("role") not in ("worker", "lead"):
-        raise Refusal(400, "the fleet manager's vault is set at installation")
+        raise Refusal(400, "Founderizer sets up Secrets for the team manager during installation.")
     old, new = a.get("vault", "none"), body["vault"]
     if old == "file":
-        raise Conflict(f"{shown_role(agent)} uses the vault files of its server; Founderizer does not change that.")
+        raise Conflict(f"{shown_role(agent)} uses the secrets saved on its server. Founderizer won't change this "
+                       "setting.")
     open_tasks = [r["id"] for r in q(f"SELECT id FROM tasks WHERE owner=? AND {OPEN_TASK} ORDER BY id", (agent,))]
     receipt = {"agent": agent, "revision": rev, "sha256": current, "changed": [], "updates_requested": [],
                "settings_pending": settings_pending(agent), "activation": None, "open_tasks": open_tasks}
@@ -2286,7 +2304,7 @@ def save_vault(agent, body):
     if new == "broker":
         grant = vault_grant(agent, team)
         if not grant["ready"]:
-            raise Conflict(f"{shown_role(agent)} cannot get broker access yet.", missing=grant["missing"])
+            raise Conflict(f"{shown_role(agent)} can’t use the shared connection yet.", missing=grant["missing"])
         a["vault"], a["vault_recipient"] = "broker", key
     else:
         a["vault"] = "none"
@@ -2564,7 +2582,7 @@ def save_vault_create(agent, body):
         return receipt
     if new:
         if a.get("role") not in ("worker", "lead"):
-            raise Refusal(400, "only a worker or a lead can make logins")
+            raise Refusal(400, "Only workers and team leads can create logins.")
         missing = create_missing(agent, team)
         if missing:
             raise Conflict(f"{shown_role(agent)} cannot create logins yet.", missing=missing)
@@ -2639,14 +2657,14 @@ def save_reviewer(agent, body):
     if new:
         manager = next(n for n, x in team["agents"].items() if x.get("role") == "manager")
         if a.get("role") != "worker" or (a.get("reports_to") or manager) != manager:
-            raise Refusal(400, f"only a worker that reports to {manager} can be a reviewer")
+            raise Refusal(400, f"Only a worker who reports to {manager} can be a reviewer.")
         # Release's decision (2): an agent of the same OS user reads and writes its files, its runtime's settings
         # and its key (a legacy fleet; os_user_rule refuses a new pair)
         shared = sorted({n for t in os_user_breaches(team) if t[0] == "pair" and agent in t[1] for n in t[1]}
                         - {agent})
         if shared:
-            raise Conflict(f"{agent} runs as one OS user with {', '.join(shared)}, which reads and writes its files: "
-                           f"give {agent} an OS user of its own first.")
+            raise Conflict(f"{agent} shares a computer account with {', '.join(shared)}, which can read and change its "
+                           f"files. Give {agent} a separate account first.")
         work = reviewer_open_work(agent)
         if work:
             raise Conflict(f"{agent} has work of other agents open, and the mark stops only what comes after it: "
@@ -2951,7 +2969,7 @@ def reviewer_setup(role, say, since=None, ask=None):
     of this run prints the read-back after that write first (need 5). Refusal with the reason; returns the
     configuration commit of the read-back after."""
     if role not in REVIEWER_ROLES:
-        raise Refusal(400, f"{role} is no role of DUTY.md's table: {', '.join(REVIEWER_ROLES)}")
+        raise Refusal(400, f"{role} isn’t a recognized role. Choose from {', '.join(REVIEWER_ROLES)}.")
     program, sections = reviewer_mcp_name(role), reviewer_profile()
 
     def now_team():
@@ -2985,7 +3003,7 @@ def reviewer_steps(role, program, sections, say, wrote, now_team, ask=None):
     try:            # the server's name and entry before any write, so that no run stops after the mark (step 3)
         mcp_server(program, entry, new=True)
     except ValueError as e:
-        raise Refusal(400, f"{e}. Nothing changed") from None
+        raise Refusal(400, f"{e}. Nothing changed.") from None
     team, sha = now_team()
     refused = reviewer_agent_refusals(team, role)
     if refused:
@@ -2997,7 +3015,7 @@ def reviewer_steps(role, program, sections, say, wrote, now_team, ask=None):
         team, sha = now_team()
     refused = reviewer_list_refusals(team, role)
     if refused:
-        raise Refusal(409, "; ".join(refused) + ". The owner settles each one, then this command runs again")
+        raise Refusal(409, "; ".join(refused) + ". The owner must resolve each item before you try again.")
     can = list(team["agents"][role]["can"])     # a list: reviewer_agent_refusals
     if can:
         wrote(1, save_agent_settings(role, {"base_sha256": sha, "can": []}),
@@ -3018,7 +3036,7 @@ def reviewer_steps(role, program, sections, say, wrote, now_team, ask=None):
     try:
         old = kit_file(kit_revision(fresh=True), f"profiles/{role}.md")
     except KitUnread:
-        raise Refusal(503, f"the hub cannot read the profile of {role} now: run this command again") from None
+        raise Refusal(503, f"Founderizer can’t load the profile for {role} right now. Try again.") from None
     wrote(4, save_profile(role, hashlib.sha256(old).hexdigest() if old is not None else None, sections),
           f"the profile of {role} is the published one, SHA-256 "
           f"{hashlib.sha256(render_profile(role, sections).encode()).hexdigest()}")
@@ -3058,18 +3076,18 @@ def reviewer_key(role, team, say, ask):
     known = q1("SELECT source, created FROM agent_keys WHERE agent=?", (role,))
     if not known and team["agents"][role].get("active", True) is not False:
         log("hub", f"{REVIEWER_KEY_BY} gave {role} no agent key: it is active (a first key only for an agent in setup)")
-        raise Refusal(409, f"{role} is active and has no agent key: the reviewer setup gives a first key only to an "
-                           f"agent in setup (not active). Nothing of its key changed")
+        raise Refusal(409, f"{role} is active but has no agent key. You can give a reviewer its first key only during "
+                           "setup, before you activate it. No key was changed.")
     answer = ask(role, "check" if known else "new") if ask else "- no part of root answers for the key in this run"
     if not isinstance(answer, str) or not re.fullmatch(r"[0-9a-f]{64}", answer):
         why = readback_text(answer[2:] if isinstance(answer, str) and answer.startswith("- ") else
                             "root gave no SHA-256 in time" if answer is None else "root gave no SHA-256", 300)
         log("hub", f"{REVIEWER_KEY_BY} gave {role} no agent key: {why}")    # K7: a fault in the record, no question
         if known:
-            raise Refusal(409, f"{role} has an agent key already (source {readback_text(known['source'], 20)}, since "
-                               f"{readback_time(known['created'])}), and root gave no SHA-256 of its key file: {why}. "
-                               f"Only the owner replaces a key. Nothing of its key changed")
-        raise Refusal(409, f"the agent key of {role} was not made: {why}. The hub registered no key")
+            raise Refusal(409, f"{role} already has an agent key from {readback_text(known['source'], 20)} since "
+                               f"{readback_time(known['created'])}. Founderizer couldn't verify the key file ({why}). "
+                               "Only the owner can replace the key. The key hasn't changed.")
+        raise Refusal(409, f"Founderizer couldn’t create the agent key for {role}. Details: {why}. No key was saved.")
     try:
         new = first_agent_key(role, (team.get("hub") or {}).get("machine"), answer)
     except Refusal as e:            # K7; its words name the agent and the machine, never a hash
@@ -3147,7 +3165,7 @@ def reviewer_commits(say, since, rev):
     code, out, err = git_kit("log", "--first-parent", f"--max-count={most + 1}", "--format=%H%x1f%P%x1f%s",
                              f"{since}..{rev}" if after else rev, errors="surrogateescape")
     if code != 0:
-        raise Refusal(503, f"git gave no config commits: {readback_text(err, 200)}")
+        raise Refusal(503, f"No settings history was found. Details: {readback_text(err, 200)}.")
     rows = [line.split("\x1f", 2) for line in out.split("\n") if line.count("\x1f") >= 2]
     if after:
         say(f"config commits since the last read-back ({since[:12]}): {min(len(rows), most)}" +
@@ -3194,7 +3212,7 @@ def reviewer_readback(say, since=None):
     read-back."""
     t, rev = readback_text, kit_revision(fresh=True)
     if not rev:
-        raise Refusal(503, "the hub cannot read its configuration commit")
+        raise Refusal(503, "Founderizer can’t read the saved version of its settings.")
     team, sha, _ = team_view(rev)
     agents_ = team["agents"]
     manager = next(n for n, x in agents_.items() if x.get("role") == "manager")
@@ -3379,8 +3397,8 @@ def reviewer_setup_main(argv):
             raise Refusal(400, f"python3 -m hub {REVIEWER_SETUP_FLAG} <role> <commit or ->, or "
                                f"{REVIEWER_READBACK_FLAG} <commit or ->: hubsetup.py runs it")
         if setup and argv[1] not in REVIEWER_ROLES:
-            raise Refusal(400, f"{readback_text(argv[1], 40)} is no role of DUTY.md's table: "
-                               f"{', '.join(REVIEWER_ROLES)}. Nothing changed")
+            raise Refusal(400, f"{readback_text(argv[1], 40)} isn’t a recognized role. Choose from "
+                               f"{', '.join(REVIEWER_ROLES)}. Nothing changed.")
         reviewer_hub_open(write=setup)
         tip = reviewer_setup(argv[1], say, since, ask) if setup else reviewer_readback(say, since)
     except (Refusal, KitUnread, ValueError, OSError, sqlite3.Error) as e:
@@ -3491,15 +3509,15 @@ def save_access(body):
     addresses = team.get("addresses") or {}
     if machine not in addresses:
         known = ", ".join(sorted(m for m in addresses if m != "owner"))
-        raise Refusal(404, f"this fleet has no server {machine}" + (f" (it has {known})" if known else ""))
+        raise Refusal(404, f"Your team has no server named {machine}" + (f" (it has {known})" if known else "") + ".")
     if machine == "owner":
-        raise Refusal(409, "Your Mac connects to the fleet; the fleet does not reach it.")
+        raise Refusal(409, "Your Mac connects to Founderizer. Founderizer can’t start a connection to your Mac.")
     ways = dict(team.get("access") or {})
     old = ways.get(machine)
     entry = None if deleting else {"ssh_user": body["ssh_user"], "ssh_port": body["ssh_port"],
                                    "screen_sharing": body["screen_sharing"]}
     if deleting and old is None:
-        raise Refusal(404, f"the fleet has no connection to {machine} on record")
+        raise Refusal(404, f"Your team has no saved connection to {machine}.")
     if entry == old:
         return {"machine": machine, "revision": rev, "sha256": current, "changed": False, "deleted": False,
                 "access": old}
@@ -3509,9 +3527,8 @@ def save_access(body):
         reading = machine_readiness(candidate).get(machine) or {}
         if "ssh_user_not_allowed" in ((reading.get("add_agent") or {}).get("missing") or []):
             worker = reading.get("worker_user")
-            raise Conflict(f"the agents of {machine} run as {worker}, so the fleet can reach it as root or as "
-                           f"{worker} and not as {body['ssh_user']}: that record would leave {machine} marked "
-                           f"ssh_user_not_allowed, which is worse than no record at all",
+            raise Conflict(f"The agents on {machine} use the account {worker}. Connect as {worker}. "
+                           f"Using {body['ssh_user']} would block access to {machine}.",
                            machine=machine, worker_user=worker)
     if deleting:
         del ways[machine]

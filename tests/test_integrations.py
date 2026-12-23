@@ -216,18 +216,19 @@ class HubSide(OwnerAPI):
         hub.validate_team(team(repos={"acme/web": "write", "acme/.github": "read"}, tools=["github"]))
         # 500: GitHub's most for one App token (hub.REPOS_MOST); 64 until 9 November 2026
         hub.validate_team(team(repos={f"acme/r{i}": "read" for i in range(500)}))
-        refused = [({"repos": {"Acme/Web": "write"}}, "repos must map"), ({"repos": {"acme/web": "admin"}}, "repos must map"),
-                   ({"repos": {"acme": "read"}}, "repos must map"), ({"repos": {"acme/..": "read"}}, "repos must map"),
-                   ({"repos": {f"acme/r{i}": "read" for i in range(501)}}, "repos must map up to 500 GitHub"),
-                   ({"repos": ["acme/web"]}, "repos must map"), ({"tools": ["nope"]}, "tools must be"),
-                   ({"tools": ["github", "github"]}, "tools must be"), ({"tools": "github"}, "tools must be"),
-                   ({"tools": [["github"]]}, "tools must be")]
+        repos, tools = "GitHub projects. Enter each as owner/project", "choose different tools from the tool directory"
+        refused = [({"repos": {"Acme/Web": "write"}}, repos), ({"repos": {"acme/web": "admin"}}, repos),
+                   ({"repos": {"acme": "read"}}, repos), ({"repos": {"acme/..": "read"}}, repos),
+                   ({"repos": {f"acme/r{i}": "read" for i in range(501)}}, "choose up to 500 GitHub projects"),
+                   ({"repos": ["acme/web"]}, repos), ({"tools": ["nope"]}, tools),
+                   ({"tools": ["github", "github"]}, tools), ({"tools": "github"}, tools),
+                   ({"tools": [["github"]]}, tools)]
         for fields, words in refused:
             with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, words):
                 hub.validate_team(team(**fields))
         t = json.loads(json.dumps(TEAM))
         t["agents"]["manager"]["repos"] = {"acme/web": "read"}
-        with self.assertRaisesRegex(ValueError, "the manager has no repos or tools"):
+        with self.assertRaisesRegex(ValueError, "The manager can’t access GitHub projects or connected tools"):
             hub.validate_team(t)
 
     # ---- owner routes
@@ -277,9 +278,9 @@ class HubSide(OwnerAPI):
         self.assertEqual((code, data["changed"]), (200, True))
         self.assertFalse(any("repos" in a for a in self.origin_team()["agents"].values()))
 
-        for fields, status, words in (({"repo": "acme/web", "access": {"manager": "read"}}, 400, "the manager has no repos"),
+        for fields, status, words in (({"repo": "acme/web", "access": {"manager": "read"}}, 400, "The manager can’t access"),
                                       ({"repo": "acme/web", "access": {"ghost": "read"}}, 400, "no such agent: ghost"),
-                                      ({"repo": "acme", "access": {}}, 400, "owner/name"),
+                                      ({"repo": "acme", "access": {}}, 400, "format owner/project"),
                                       ({"repo": "acme/web", "access": {"dev": "admin"}}, 400,
                                        '"read", "write" or "deploy"'),
                                       ({"repo": "acme/web", "access": {}, "extra": 1}, 400, "unknown field extra")):
@@ -315,7 +316,7 @@ class HubSide(OwnerAPI):
         self.assertEqual(("repos" in team["agents"]["dev"], team["agents"]["ops"]["repos"]), (False, {"acme/web": "write"}))
         for fields, words in (({"agent": "dev", "level": "read", "access": {}}, "not both"),
                               ({"agent": "dev"}, "not both"), ({"level": "read"}, "not both"),
-                              ({"agent": "dev", "level": "admin"}, "level one of"),
+                              ({"agent": "dev", "level": "admin"}, "choose an access level from"),
                               ({"agent": "ghost", "level": "read"}, "no such agent: ghost")):
             with self.subTest(fields=fields):
                 code, data = self.save("/ui/team/repos", repo=["acme/web"], **fields)
@@ -417,8 +418,9 @@ class HubSide(OwnerAPI):
                       "more. 150 of these 150 projects are onboarded, blocked", records[0])
         code, data = self.save("/ui/team/repos", repo=names, access={"dev": "read"})
         self.assertEqual((code, data["changed"]), (200, False))
-        for repo, words in ((["acme/a", "Acme/A"], "different ones"), ([], "a list of up to 500"),
-                            ([f"acme/r{i}" for i in range(501)], "a list of up to 500"), (["acme"], "owner/name")):
+        listed = "list up to 500 different projects"
+        for repo, words in ((["acme/a", "Acme/A"], listed), ([], listed),
+                            ([f"acme/r{i}" for i in range(501)], listed), (["acme"], "format owner/project")):
             with self.subTest(repo=repo[:3]):
                 code, data = self.save("/ui/team/repos", repo=repo, access={"dev": "read"})
                 self.assertEqual(code, 400, data)
@@ -435,7 +437,7 @@ class HubSide(OwnerAPI):
         self.assertNotIn("tools", team["agents"]["dev"])
         self.assertEqual(self.request("/ui/team?db=test-generation")[1]["lines"][2]["tools"], ["github"])
         for fields, words in (({"tool": "nope", "agents": []}, "tool must be one of the catalog"),
-                              ({"tool": "github", "agents": ["manager"]}, "the manager has no repos or tools"),
+                              ({"tool": "github", "agents": ["manager"]}, "The manager can’t access GitHub projects"),
                               ({"tool": "github", "agents": ["dev", "dev"]}, "different agent names")):
             with self.subTest(fields=fields):
                 code, data = self.save("/ui/team/tools", **fields)

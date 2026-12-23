@@ -151,7 +151,7 @@ class Isolation(test_agent_auth.Routes):
         self.assertNotIn("41 EUR", text)
         self.assertNotIn("pricing.md", text)
         self.assertEqual(self.blob("solo", self.sha, SOLO, KEYS["solo"]),
-                         (403, b'{"error": "this is no file that the hub gives this agent"}'))
+                         (403, b'{"error": "This agent can\'t access this file through Founderizer."}'))
         self.assertEqual(self.blob("solo", "0" * 64, SOLO, KEYS["solo"])[0], 403)     # one answer for none and no
         # the agent that its profile grants reads it both ways; another's key from its machine reads nothing
         text, error = hub.call_tool("alpha", "read_knowledge", {"path": "knowledge/owner/pricing.md"}, theirs)
@@ -512,6 +512,20 @@ class Isolation(test_agent_auth.Routes):
             urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30)
         with refused.exception as answer:
             self.assertEqual((answer.code, json.loads(answer.read())["auth"]), (403, "key_required"))
+
+    def test_a_refused_file_and_a_missing_one_answer_with_the_same_sentence(self):
+        """A file that the agent may not read, a name that no file has, and a file that the agent may read but whose
+        bytes are gone: the words do not say which it is."""
+        tid = self.task("solo")
+        hub.commit_outputs("solo", hub.q1("SELECT * FROM tasks WHERE id=?", (tid,)),
+                           {f"outputs/T-{tid}/contract.md": OUTPUT})
+        sha = hashlib.sha256(OUTPUT).hexdigest()
+        self.assertEqual(self.blob("solo", sha, SOLO, KEYS["solo"]), (200, OUTPUT))
+        os.unlink(hub.blob_path(sha))
+        said = {name: self.blob("solo", name, SOLO, KEYS["solo"]) for name in (self.sha, "0" * 64, sha)}
+        self.assertEqual([status for status, _ in said.values()], [403, 403, 404])
+        self.assertEqual({json.loads(body)["error"] for _, body in said.values()},
+                         {"This agent can't access this file through Founderizer."})
 
 
 if __name__ == "__main__":

@@ -1758,6 +1758,10 @@ class TeamChanges(Remove):
         self.assertEqual((nova["google"], nova["repos"], nova["tools"]),
                          ({"drive": {"account": mail, "level": "read"}, "gmail": {"account": mail, "level": "send"}},
                           {"acme/web": "deploy"}, ["crm"]))
+        # route "import" of the project's readiness record (G-19 step 5): the press opens it for the new agent
+        self.assertEqual({(r["environment"], r["responsible"]) for r in hub.readiness_stored("acme/web")
+                          if r["job"] == hub.READINESS_REPO_JOB}, {("acme/web", "nova")})
+        self.assertEqual(len(hub.readiness_stored("acme/web")), len(hub.READINESS_JOBS))
         self.assertEqual(git("--git-dir", str(self.root / "origin.git"), "rev-list", "--count", f"{before}..main"), "1")
         commit = self.commits_of(card["id"])[0]
         given = [(f"gmail:{mail}", "send", "owner", commit), (f"drive:{mail}", "read", "owner", commit),
@@ -1773,7 +1777,10 @@ class TeamChanges(Remove):
         self.assertIn(hub.DEPLOY_APP_NOTE[1:], made)       # deploy also needs the owner's step on GitHub
         status, answer = self.owner("/ui/resources/take", resource=f"gmail:{mail}", agent="nova")
         self.assertEqual(status, 200, answer)
+        said = "SELECT COUNT(*) n FROM events WHERE agent='manager' AND text LIKE '%readiness record%'"
+        self.assertEqual(hub.q1(said)["n"], 1)
         hub.team_plans_pressed()            # the steps after the commit once more, as after a stop
+        self.assertEqual((hub.q1(said)["n"], len(hub.readiness_stored("acme/web"))), (1, len(hub.READINESS_JOBS)))
         self.assertEqual([tuple(r) for r in hub.q(rows)],
                          given + [(f"gmail:{mail}", None, "owner", answer["revision"])])
         self.assertEqual(hub.action_yes_hash("nova", "order_status"), "b" * 64)

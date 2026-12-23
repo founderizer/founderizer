@@ -29,8 +29,8 @@ KID = "0b2c3d4e-1111-4222-8333-444444444444"
 KEY_ARGS = {"request_id": KID, "label": "Shop API key", "username": "shop-key-1",
             "url": "https://shop.example.com/settings/keys", "selector": "#api-key"}
 NO_GRANT = "This login is not in your profile"
-OLD_BROKER = ("this vault broker does not compare a login that a task made with its own record of the logins that it "
-              "made; update it before it opens one without the owner's grant")
+OLD_BROKER = ("Update Secrets before you let tasks use saved logins without the owner's approval. This version can't "
+              "verify which logins it created.")
 
 
 def setUpModule():
@@ -188,7 +188,7 @@ class CreateLogin(Capacity):
                 ("seo", {"vault_create": True, "model": None}, 400, "vault_create is set in a command of its own"),
                 ("seo", {"vault_create": True, "vault": "broker"}, 400, "vault_create is set in a command of its own"),
                 ("nobody", {"vault_create": True}, 404, "Couldn't find this agent."),
-                ("manager", {"vault_create": True}, 400, "only a worker or a lead can make logins"),
+                ("manager", {"vault_create": True}, 400, "Only workers and team leads can create logins."),
                 ("big", {"vault_create": True}, 409, "Big cannot create logins yet."),
                 ("deva", {"vault_create": True}, 409, "Deva cannot create logins yet.")):
             with self.subTest(agent=agent, fields=fields):
@@ -455,7 +455,7 @@ class CreateLogin(Capacity):
         self.sign_in_job(used.upper().replace("BWS", "bws"), self.other)
         for known in (LOGIN_A, LOGIN_B, label["login"], protected, used):
             code, data = self.created(job, known)
-            self.assertEqual((code, data["error"]), (409, "the hub already knows this login, so this job did not make it"))
+            self.assertEqual((code, data["error"]), (409, "This account already exists in Founderizer. This task didn’t create it."))
         # While git gives no answer for a profile, which may list the reference, the report waits (503): a failed read is
         # never a profile with no login, so a known login is never taken as made (a finding of the area "Hub core")
         def unread(agent, rev=None, strict=False):

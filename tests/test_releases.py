@@ -2977,7 +2977,7 @@ class HubRoutes(OwnerAPI):
             self.assertEqual((hub.entitlement_token(), hub.teams_on()), (held, True))
         status, answer = self.press("entitlement", token=self.token(until=2100000001))     # the owner's route
         self.assertEqual(status, 409, answer)
-        self.assertIn("this token is not that licence", json.dumps(answer))
+        self.assertIn("This license doesn't match your team's Founderizer Business license", json.dumps(answer))
         self.assertEqual((hub.entitlement_token(), hub.teams_on()), (renewed, True))
 
     def test_a_fleet_with_no_licence_makes_no_licence_call(self):

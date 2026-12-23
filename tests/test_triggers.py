@@ -630,7 +630,7 @@ class Checks(OwnerAPI):
             (self.kit / "checks" / f"fill_{i:02d}.py").write_bytes(b"#" * 60000)
         self.save_kit("a large catalog")
         self.assertEqual(self.request("/ui/checks?db=test-generation"),
-                         (413, {"error": "the check catalog is larger than 2 MiB; remove or shorten files in checks/"}))
+                         (413, {"error": "The checks exceed the 2 MiB limit. Remove or shorten some files in the checks folder."}))
 
     def test_a_check_is_pinned_to_exact_bytes_of_the_hub_history(self):
         trigger = self.create()["trigger"]

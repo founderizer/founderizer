@@ -448,7 +448,7 @@ class Grants(VaultAccess):
         twice["agents"]["alpha"]["secrets"] = {KEY: "read", NEW: "use"}
         hub.validate_team(twice)
         twice["agents"]["alpha"]["secrets"][NEW] = "read"           # two values for one variable name
-        with self.assertRaisesRegex(ValueError, "agent alpha: it reads two keys named OPENAI_API_KEY"):
+        with self.assertRaisesRegex(ValueError, "Agent alpha has two keys named OPENAI_API_KEY"):
             hub.validate_team(twice)
 
     def second_key(self):
@@ -562,7 +562,7 @@ class Grants(VaultAccess):
         self.assertEqual(self.add(login=other, title="GITHUB_PAT", kind="api_key", env="GITHUB_PAT")[0], 200)
         team = json.loads(json.dumps(hub.TEAM))
         team["agents"]["alpha"]["secrets"] = {KEY: "read", NEW: "read", other: "read"}
-        self.assertIn("it reads two keys named OPENAI_API_KEY", hub.team_problem(team))
+        self.assertIn("Agent alpha has two keys named OPENAI_API_KEY", hub.team_problem(team))
         with patch.object(hub, "TEAM", team):
             self.assertEqual(hub.read_twice(team, "alpha", KEY), [NEW])
             self.assertEqual(hub.read_twice(team, "alpha", other), [])

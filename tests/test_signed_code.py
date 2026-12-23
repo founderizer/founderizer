@@ -1955,7 +1955,7 @@ class HubMovers(OwnerAPI):
         with self.assertRaises(hub.Refusal) as caught:
             hub.reload_team(four)
         self.assertEqual(caught.exception.status, 409)
-        self.assertIn("holds commits that this hub did not make", str(caught.exception))
+        self.assertIn("contains changes made outside Founderizer", str(caught.exception))
         self.assertEqual(self.head(), self.three)
         hub.kit_mark_own(four)
         self.assertEqual(hub.reload_team(four)["revision"], four)
@@ -2144,14 +2144,14 @@ class HandoverRecipients(VaultBroker):
 
     def test_a_key_the_hub_names_in_place_of_the_pinned_one_is_refused(self):
         hub.TEAM["agents"]["studio"]["vault_recipient"] = AGENT_KEY         # a forged team.json
-        self.refused("has no vault broker with a pinned handover key")    # the hub's own rule refuses it first
+        self.refused("have Secrets set up with a verified transfer key")    # the hub's own rule refuses it first
         self.assertIsNone(hub.handover_key("studio"))
         with self.broken_in_hub():
             self.refused("the owner's pin names another key")
 
     def test_a_machine_with_no_pin_of_the_owner_gets_nothing(self):
         hub.kv_set("owner_pin:studio", None)
-        self.refused("has no vault broker with a pinned handover key")
+        self.refused("have Secrets set up with a verified transfer key")
         with self.broken_in_hub():
             self.refused("the owner has signed no pin")
 
@@ -2197,13 +2197,13 @@ class HandoverRecipients(VaultBroker):
         self.store_reads.clear()
         kept(91 * day)
         self.assertIn("is more than 90 days old, so nothing can be locked for it", hub.handover_unpinned("studio"))
-        self.refused("has no vault broker with a pinned handover key")        # the hub's own rule refuses it first
+        self.refused("have Secrets set up with a verified transfer key")        # the hub's own rule refuses it first
         with self.broken_in_hub():
             self.refused("the owner's pin of the receiving machine's key is more than 90 days old, so the login is not "
                          "handed over")
         kept(-2 * day)
         self.assertIn("is dated after now, so nothing can be locked for it", hub.handover_unpinned("studio"))
-        self.refused("has no vault broker with a pinned handover key")
+        self.refused("have Secrets set up with a verified transfer key")
         with self.broken_in_hub():
             self.refused("the owner's pin of the receiving machine's key is dated after now, so the login is not handed "
                          "over")

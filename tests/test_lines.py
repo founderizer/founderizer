@@ -104,7 +104,7 @@ class Lines(OwnerAPI):
         with patch("hub.LEADS_READY", False):
             code, result = self.save(self.team()["sha256"], self.lines(vps={"role": "lead"}))
         self.assertEqual(code, 409)
-        self.assertEqual("Leads are not available yet; keep it a worker.", result["error"])
+        self.assertEqual("The team lead role isn’t available yet. Keep this agent as a worker.", result["error"])
 
     @patch("hub.LEADS_READY", True)
     def test_a_lead_gets_a_team_and_nobody_skips_a_level(self):

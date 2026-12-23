@@ -76,7 +76,7 @@ class UiTeamRoutes:
         def read(data):
             rev = data.get("revision")
             if not isinstance(rev, str) or not REVISION.match(rev.lower()):
-                raise ValueError("revision must be a commit id")
+                raise ValueError("Choose a valid saved version.")
             return {"revision": rev.lower()}
 
         hand = self.owner_hand()        # Door's read of the binding rows, S3: the new team's hosts as each write's
@@ -280,7 +280,7 @@ class UiTeamRoutes:
                 if data["vault"] not in ("broker", "none"):
                     raise ValueError("vault must be broker or none")
                 if set(data) - {"request_id", "db", "base_sha256", "vault"}:
-                    raise ValueError("vault is set in a command of its own")
+                    raise ValueError("Set up Secrets separately.")
             if "runtime" in data:           # owner feature runtime_switch / runtime_switch_multi
                 if data["runtime"] not in RUNTIMES:
                     raise ValueError(f"runtime must be one of {', '.join(sorted(RUNTIMES))}")
@@ -343,8 +343,7 @@ class UiTeamRoutes:
             if "reviewer" in data:
                 body["reviewer"] = data["reviewer"]
             if len(body) == 2:
-                raise ValueError("give active, model, effort, can, title, expertise, account, screen, web_hosts, vault, "
-                                 "runtime, vault_create or reviewer")
+                raise ValueError("Choose at least one agent setting to change.")
             return body
 
         def act(body):
@@ -433,7 +432,7 @@ class UiTeamRoutes:
     @staticmethod
     def login_reference(value):
         if not isinstance(value, str) or not BWS_REF.fullmatch(value):
-            raise ValueError("login must be a bws://<uuid> reference")
+            raise ValueError("Choose a saved login from Secrets.")
         return value.lower()
 
     def ui_team_login(self):
@@ -486,8 +485,8 @@ class UiTeamRoutes:
             if not names or len(names) > REPOS_MOST or not all(
                     isinstance(r, str) and REPO_NAME.fullmatch(r.strip().lower()) for r in names) or \
                     len({r.strip().lower() for r in names}) != len(names):
-                raise ValueError(f"repo must be a GitHub repository as owner/name, or a list of up to {REPOS_MOST} "
-                                 f"different ones")
+                raise ValueError(f"Enter a GitHub project in the format owner/project, or list up to {REPOS_MOST} "
+                                 "different projects.")
             repo = [r.strip().lower() for r in names] if isinstance(repo, list) else repo
             if "agent" in data or "level" in data:      # owner feature repo_picker: one agent, the others stay
                 agent, level = data.get("agent"), data.get("level")
@@ -496,8 +495,8 @@ class UiTeamRoutes:
                 if not isinstance(agent, str) or not AGENT_NAME.match(agent) or (level is not None and
                                                                                  level not in REPO_ACCESS):
                     named = ", ".join(f'"{x}"' for x in REPO_ACCESS)
-                    raise ValueError(f"agent must be an agent name, and level one of {named}, or null, which takes "
-                                     f"the repositories away from it")
+                    raise ValueError(f"Enter an agent’s name and choose an access level from {named}. Leave the level "
+                                     "blank to remove access to the projects.")
                 return {"base_sha256": base, "repo": repo if isinstance(repo, list) else repo.strip().lower(),
                         "agent": agent, "level": level}
             if not isinstance(access, dict) or not all(isinstance(n, str) and AGENT_NAME.match(n) and v in REPO_ACCESS
@@ -605,7 +604,7 @@ class UiTeamRoutes:
         """The name of one owner MCP server with auth oauth, as the applied team.json has it now."""
         name = data.get("name")
         if not isinstance(name, str) or not MCP_NAME.fullmatch(name):
-            raise ValueError("name must be the name of an MCP server of team.json")
+            raise ValueError("Choose a tool connected to your team.")
         entry = ((team or TEAM).get("mcp") or {}).get(name)
         if not isinstance(entry, dict):
             raise Refusal(404, f"no MCP server {name}")
@@ -785,7 +784,7 @@ class UiTeamRoutes:
             self.only(data, ("name",))
             name = data.get("name")
             if not isinstance(name, str) or not MCP_NAME.fullmatch(name):
-                raise ValueError("name must be the name of an MCP server of team.json")
+                raise ValueError("Choose a tool connected to your team.")
             return {"name": name}
 
         def act(body, _vault=None):
@@ -822,7 +821,7 @@ class UiTeamRoutes:
             who = data.get("agent")
             if who is not None:
                 if not isinstance(who, str) or who not in agents():
-                    raise ValueError("agent must be the name of an agent of team.json")
+                    raise ValueError("Choose an agent on your team.")
                 if agents()[who].get("role") not in ("worker", "lead"):
                     raise ValueError("agent must be a worker or a lead: an MCP server reaches task sessions only")
             entry = data.get("server")
@@ -1336,7 +1335,7 @@ class UiTeamRoutes:
         so that the hub blocks and masks its values in texts from the start. No value, salt or label comes in."""
         def read(data):
             if set(data) - {"request_id", "db", "login", "fingerprints"}:
-                raise ValueError("send only login and fingerprints")
+                raise ValueError("Send only the sign-in and verification details.")
             if not fingerprint_items(data.get("fingerprints")):
                 raise ValueError("fingerprints: one to three items, at most one password and two totp, each "
                                  "{kind, hash (64 lowercase hex), len (8 or more)}")
@@ -1497,7 +1496,7 @@ class UiTeamRoutes:
             if extra:
                 raise ValueError(f"unknown field {extra[0]}")
             if not isinstance(data.get("agent"), str) or not AGENT_NAME.match(data["agent"]):
-                raise ValueError("agent must be an agent name")
+                raise ValueError("Enter an agent’s name.")
             if "grant" not in data or data["grant"] not in ("use", "read", None):
                 raise ValueError("grant must be use, read or null")
             return {"login": self.login_reference(data.get("login")), "agent": data["agent"], "grant": data["grant"]}
@@ -1605,7 +1604,7 @@ class UiTeamRoutes:
             if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9]{1,100}", code):
                 raise ValueError("code is GitHub's one-time code of the manifest flow")
             if not isinstance(repo, str) or not GITHUB_FULL_NAME.fullmatch(repo.lower()):
-                raise ValueError("repo is the repository's owner/name")
+                raise ValueError("Enter the GitHub project in the format owner/project.")
             for old in [k for k, (_, at) in REPO_APP_PENDING.items() if at < now() - 3600]:
                 REPO_APP_PENDING.pop(old, None)     # GitHub's code is dead an hour after the press
             REPO_APP_PENDING[data["request_id"]] = (code, now())
@@ -1632,8 +1631,8 @@ class UiTeamRoutes:
                     raise ValueError("each key of known is an App's id")
                 if not isinstance(ids, list) or not 1 <= len(ids) <= DOOR_REACH_KNOWN_MOST or \
                         not all(github_repo_id(k) for k in ids) or len(set(ids)) != len(ids) or repo_id in ids:
-                    raise ValueError(f"each App of known has a list of 1 to {DOOR_REACH_KNOWN_MOST} ids of other "
-                                     f"repositories, each one once")
+                    raise ValueError(f"For each app, choose 1 to {DOOR_REACH_KNOWN_MOST} other projects. Select each "
+                                     "project only once.")
             return {"repo_id": repo_id, "known": known}
         return self.ui_command("door/repo-reach", read, door_repo_reach_answer, outside=door_repo_reach_send)
 
@@ -1767,7 +1766,7 @@ class UiTeamRoutes:
                 raise ValueError("a replace needs statement, the owner's replace statement in its canonical form, and "
                                  "signature, the base64 of its signature")
             if statement is not None and not central_replaces():
-                raise Refusal(409, "the central vault's program does not replace a value yet")
+                raise Refusal(409, "This version of Secrets can’t replace a saved value yet.")
             copy.update(text=text, statement=statement, signature=signature)
             return dict({"login": self.login_reference(data.get("login")),
                          "sha256": hashlib.sha256(text.encode()).hexdigest()},
@@ -1858,9 +1857,9 @@ class UiTeamRoutes:
                 raise ValueError(f"unknown field {extra[0]}")
             said = self.signed_statement(data, ("client-add", "client-end"))
             if not central_ok():                # a vault that does not answer is a 503, as each statement of central_call
-                raise Refusal(503, "no central vault answers on this hub")
+                raise Refusal(503, "Founderizer can’t connect to Secrets.")
             if not central_takes_lists():
-                raise Refusal(409, "the central vault's program takes no list of devices yet")
+                raise Refusal(409, "This version of Secrets can’t accept a device list yet.")
             return said
         return self.ui_command("vault/client", read, client_statement_taken, outside=central_statement)
 
@@ -1925,7 +1924,7 @@ class UiTeamRoutes:
             clean, with_text = owner_read_flag(query, "clean_hidden"), owner_read_flag(query, "include_text", True)
             one = query.get("agent")
             if one is not None and not AGENT_NAME.match(one):
-                raise Refusal(400, "agent must be an agent's name")
+                raise Refusal(400, "Enter an agent’s name.")
             if one is not None and one not in agents():
                 raise Refusal(404, code="no_such_agent")
         except Refusal as e:
@@ -2042,7 +2041,7 @@ class UiTeamRoutes:
                 raise ValueError(f"resource must be <kind>:<what>, with a kind of "
                                  f"{', '.join(sorted(RESOURCE_LEVELS))}")
             if not isinstance(agent, str) or not AGENT_NAME.match(agent):
-                raise ValueError("agent must be an agent name")
+                raise ValueError("Enter an agent’s name.")
             return {"resource": rid.strip().lower(), "agent": agent}
         return self.ui_command("resources/take", read, take_resource, kit=True)
 
@@ -2068,7 +2067,7 @@ class UiTeamRoutes:
             self.only(data, ("revision",))
             revision = data.get("revision")
             if isinstance(revision, bool) or not isinstance(revision, int) or not 1 <= revision < 2 ** 53:
-                raise ValueError("revision must be the whole number of a version of the notes, from 1")
+                raise ValueError("Enter the notes version number. Use a whole number starting at 1.")
             return {"agent": agent, "revision": revision}
         return self.ui_command(f"notes/{agent}/restore", read,
                                lambda body: notes_restore(agent, body["revision"], now()))
@@ -2111,7 +2110,7 @@ class UiTeamRoutes:
             self.only(data, ("agent", "name"))
             agent, name = data.get("agent"), data.get("name")
             if not isinstance(agent, str) or not AGENT_NAME.match(agent):
-                raise ValueError("agent must be an agent name")
+                raise ValueError("Enter an agent’s name.")
             if not isinstance(name, str) or not re.fullmatch(SKILL_NAME, name):
                 raise ValueError("name must be a skill's name: a-z, 0-9 and -, with a letter or a digit first")
             return {"agent": agent, "name": name}
@@ -2337,7 +2336,7 @@ class UiTeamRoutes:
             if action not in DUTY_ACTIONS:
                 raise ValueError("action must be pause, resume, retire or reopen")
             if not isinstance(note, str) or len(note) > 2000:
-                raise ValueError("note must be text of at most 2000 characters")
+                raise ValueError("Keep the note to 2,000 characters or fewer.")
             return {"responsibility": duty_id, "action": action, "note": note.strip(),
                     "base_revision": base_revision(data)}
 
@@ -2516,9 +2515,9 @@ class UiTeamRoutes:
                     raise ValueError("title must be one line of 1 to 120 characters, or absent")
                 row = q1("SELECT * FROM attachments WHERE id=?", (aid,))
                 if not row:
-                    raise Refusal(404, f"A-{aid} is not a file you attached")
+                    raise Refusal(404, f"You didn't attach the file A-{aid}.")
                 if row["kept"]:
-                    raise Refusal(409, f"A-{aid} is already kept as {row['knowledge']}")
+                    raise Refusal(409, f"A-{aid} is already saved as {row['knowledge']}.")
                 path, made["content"], title = attachment_knowledge(row, data.get("title"))
                 check([made["content"].decode("utf-8", "replace")])
                 return {"attachment": aid, "path": path, "title": title,
@@ -2545,9 +2544,9 @@ class UiTeamRoutes:
                 # between the two the sweep may have taken it, or another command may have kept it.
                 row = q1("SELECT * FROM attachments WHERE id=?", (body["attachment"],))
                 if not row:
-                    raise Refusal(404, f"A-{body['attachment']} is not a file you attached")
+                    raise Refusal(404, f"You didn't attach the file A-{body['attachment']}.")
                 if row["kept"]:
-                    raise Refusal(409, f"A-{body['attachment']} is already kept as {row['knowledge']}")
+                    raise Refusal(409, f"A-{body['attachment']} is already saved as {row['knowledge']}.")
             added = knowledge_add(body["path"], made["content"], body.get("attachment"))
             if body.get("attachment"):
                 # The row that stays is the keeping: ATTACH_GOING lets no kept row go, and the file half of the sweep
@@ -2698,8 +2697,8 @@ class UiTeamRoutes:
             if not (isinstance(base, str) and re.fullmatch(r"[0-9a-f]{64}", base)):
                 raise ValueError("base_sha256 must be the SHA-256 of team.json")
             if not (isinstance(name, str) and AGENT_NAME.fullmatch(name)) or name in RESERVED_AGENT_NAMES:
-                raise ValueError("name must be 2 to 31 characters a-z 0-9 -, starting with a letter, and not owner "
-                                 "or hub")
+                raise ValueError("Use 2 to 31 characters. Start with a lowercase letter and use only a–z, 0–9 and "
+                                 "hyphens. Avoid “owner” and other names reserved by Founderizer.")
             return {"agent": agent, "base_sha256": base, "name": name, "spelling": spelling_read(data, name)}
         return self.ui_command(f"team/agents/{agent}/rename", read, lambda body: rename_agent(agent, body), kit=True)
 
@@ -2738,7 +2737,7 @@ class UiTeamRoutes:
             if not (isinstance(server, str) and SERVER_NAME.fullmatch(server)):
                 raise ValueError("server must be the name of a server")
             if runtime is not None and runtime not in SWITCH_RUNTIMES:
-                raise ValueError("runtime must be codex or claude")
+                raise ValueError("Choose ChatGPT or Claude.")
             if "share_hub" in data and data["share_hub"] is not True:
                 raise ValueError("share_hub must be true, or absent")
             return {"agent": agent, "base_sha256": base, "server": server, "runtime": runtime,

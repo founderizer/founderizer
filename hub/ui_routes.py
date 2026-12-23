@@ -98,12 +98,12 @@ def task_list_rows(query, limit):
     if "state" in query:
         states = set(query["state"].split(","))
         if states - set(TERMINAL) - {"submitted", "working", "input-required", "auth-required"}:
-            raise Refusal(400, "state must list task states separated by commas")
+            raise Refusal(400, "Separate task statuses with commas.")
         terms.append("t.state IN (" + ",".join("?" for _ in states) + ")")
         args.extend(states)
     for name in ("held", "resumable"):
         if name in query and query[name] not in ("true", "false"):
-            raise Refusal(400, f"{name} must be true or false")
+            raise Refusal(400, f"Choose whether to enable {name}.")
     if "held" in query:
         terms.append("h.id IS NOT NULL" if query["held"] == "true" else "h.id IS NULL")
     elif query.get("resumable") == "true":
@@ -115,7 +115,7 @@ def task_list_rows(query, limit):
     activity = "COALESCE(h.confirmed,h.created,t.last_activity,t.created)"
     if "day" in query:
         if "since" in query:
-            raise Refusal(400, "Choose day or since.")
+            raise Refusal(400, "Choose a day or a start date.")
         zone = goal_settings()[2]
         try:
             day = query["day"]
@@ -126,14 +126,14 @@ def task_list_rows(query, limit):
                 if date.isoformat() != day:
                     raise ValueError()
         except ValueError:
-            raise Refusal(400, "day must be today or YYYY-MM-DD") from None
+            raise Refusal(400, "Choose today or enter a date in YYYY-MM-DD format.") from None
         start = datetime.datetime.combine(date, datetime.time(), zone)
         end = (start + datetime.timedelta(days=1)).timestamp() if date != datetime.date.max else start.timestamp() + 86400
         terms.append(activity + ">=? AND " + activity + "<?")
         args.extend((start.timestamp(), end))
     if "since" in query:
         if not SQLITE_NUMBER.fullmatch(query["since"]) or not math.isfinite(float(query["since"])):
-            raise Refusal(400, "since must be a finite epoch time")
+            raise Refusal(400, "Enter a valid start date and time.")
         terms.append(activity + ">=?")
         args.append(float(query["since"]))
     before = owner_read_number(query, "before", 1, OWNER_READ_MAX) if "before" in query else None
@@ -182,17 +182,17 @@ class UiRoutes:
         if cloud_mode():
             return self.json(*cloud_root_step_refusal())
         if not address_of("owner"):
-            return self.json(503, {"error": "owner address is not configured"})
+            return self.json(503, {"error": "The owner’s connection address hasn’t been set up yet."})
         if self.headers.get_all("Origin"):
-            return self.json(403, {"error": "browser origins are not accepted"})
+            return self.json(403, {"error": "Open Founderizer to do this. This action isn’t available in a web browser."})
         if not self.allowed("owner", address_only=True):        # the one route that takes the address alone
             return
         if owner_key_path() is None:
-            return self.json(409, {"error": "this hub keeps no key of the owner's computer"})
+            return self.json(409, {"error": "Founderizer has no saved key for the owner's computer."})
         if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
             return self.json(415, {"error": "application/json required"})
         if len(self.body()) > 4096:
-            return self.json(413, {"error": "request is too large"})
+            return self.json(413, {"error": "There’s too much to send at once. Try sending less at a time."})
         data = self.form()
         extra = sorted(set(data) - {"sha256", "proof"})
         if extra:
@@ -205,7 +205,7 @@ class UiRoutes:
                 path, expires = owner_key_proof()
             except OSError as e:
                 log("hub", f"the one-time value of a key registration could not be written: {type(e).__name__}")
-                return self.json(500, {"error": "the hub could not write the one-time value on its server"})
+                return self.json(500, {"error": "Founderizer couldn’t save the one-time value on its server."})
             return self.json(200, {"registered": False, "proof_file": path, "expires": expires},
                              {"Cache-Control": "no-store"})
         if not isinstance(digest, str) or not OWNER_KEY_SHA.fullmatch(digest):
@@ -218,7 +218,7 @@ class UiRoutes:
             since = keep_owner_key(digest)
         except OSError as e:
             log("hub", f"the key of the owner's computer could not be kept: {type(e).__name__}")
-            return self.json(500, {"error": "the hub could not keep the key on its server"})
+            return self.json(500, {"error": "Founderizer couldn’t save the key on its server."})
         return self.json(200, {"registered": True, "since": since}, {"Cache-Control": "no-store"})
 
     def ui_owner_computer(self):
@@ -230,29 +230,29 @@ class UiRoutes:
         if not self.ui_allowed():
             return
         if owner_key() is None:     # also a hub with no folder for the key (owner_key_path)
-            return self.json(409, {"error": "this hub keeps no key of the owner's computer"})
+            return self.json(409, {"error": "Founderizer has no saved key for the owner's computer."})
         if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
             return self.json(415, {"error": "application/json required"})
         if len(self.body()) > 4096:
-            return self.json(413, {"error": "request is too large"})
+            return self.json(413, {"error": "There’s too much to send at once. Try sending less at a time."})
         data = self.form()
         extra = sorted(set(data) - {"kind", "can"})
         if extra:
             return self.json(400, {"error": f"unknown field {extra[0]}"})
         kind = data.get("kind")
         if not isinstance(kind, str) or kind not in OWNER_KINDS:
-            return self.json(400, {"error": "kind must be mac or windows"})
+            return self.json(400, {"error": "Choose Mac or Windows."})
         if not isinstance(data.get("can"), list):
-            return self.json(400, {"error": "can must be a list of names"})
+            return self.json(400, {"error": "Enter a list of names."})
         can = can_names(data["can"])
         try:
             wrote = keep_owner_computer(hashlib.sha256((self.bearer() or "").encode()).hexdigest(), kind, can)
         except OSError as e:
             log("hub", f"what the owner's computer is could not be kept: {type(e).__name__}")
-            return self.json(500, {"error": "the hub could not save the kind of the owner's computer"})
+            return self.json(500, {"error": "Founderizer couldn’t save the owner’s computer type."})
         if wrote is None:           # another key came since this call's check: that key's rule answers
             if self.owner_key_allowed():
-                self.json(409, {"error": "the key's file changed during this call; send it again"})
+                self.json(409, {"error": "The key file changed during the request. Send it again."})
             return
         if wrote:
             log("owner", f"the owner's computer says that it is a {OWNER_KINDS[kind]}, and that its app can do: "
@@ -294,7 +294,7 @@ class UiRoutes:
                 raise Refusal(409, CAPP_NOT_HERE)
             self.only(data, ("level",))
             if data.get("level") not in oauth_server.LEVELS:
-                raise ValueError("level must be read or act")
+                raise ValueError("Choose View only or Allow actions.")
             owners_own_hand(self, CONNECT_CODE_HAND, "POST /ui/connect/code")     # before the feature turns on
             return {"level": data["level"]}
         return self.ui_command("connect/code", read, lambda body: capp_new_code(body["level"]), keep=hide_device_code)
@@ -306,7 +306,7 @@ class UiRoutes:
                 raise Refusal(409, CAPP_NOT_HERE)
             self.only(data, ())
             if not re.fullmatch(r"[1-9][0-9]{0,17}", connection):
-                raise ValueError("the connection is its number")
+                raise ValueError("Enter the connection number.")
             return {"connection": int(connection)}
         return self.ui_command(f"connect/{connection}/revoke", read,
                                lambda body: capp_owner_revoke(body["connection"]))
@@ -318,7 +318,7 @@ class UiRoutes:
                 raise Refusal(409, CAPP_NOT_HERE)
             self.only(data, ("on",))
             if not isinstance(data.get("on"), bool):
-                raise ValueError("on must be true or false")
+                raise ValueError("Choose whether to turn this setting on or off.")
             return {"on": data["on"]}
         # a stop ends the connections before its commit: no new one may come between the two
         return self.ui_command("connect/settings", read, lambda body: save_connect(body["on"]), kit=True)
@@ -329,7 +329,8 @@ class UiRoutes:
             base = self.integration_base(data, ("device", "label", "address", "delete"))
             device = data.get("device")
             if not isinstance(device, str) or not ENTRY_ID.fullmatch(device):
-                raise ValueError("device must be a name of 2 to 31 characters: a-z, 0-9 and -")
+                raise ValueError("Use 2 to 31 characters for the device name. Use only lowercase letters a–z, numbers "
+                                 "0–9 and hyphens.")
             if data.get("delete") not in (None, True):
                 raise ValueError("delete must be true or absent")
             if data.get("delete"):
@@ -337,9 +338,9 @@ class UiRoutes:
             owners_own_hand(self, OWNER_DEVICE_HAND, "POST /ui/owner/devices")
             label, address = data.get("label"), data.get("address")
             if not isinstance(label, str) or not 1 <= len(label.strip()) <= 40 or "\n" in label:
-                raise ValueError("label must be 1 to 40 characters on one line")
+                raise ValueError("Enter a label of 1 to 40 characters on one line.")
             if not isinstance(address, str) or not address.strip():
-                raise ValueError("address must be the device's own address on the private network")
+                raise ValueError("Enter this device’s address on your private network.")
             return {"base_sha256": base, "device": device, "label": label.strip(), "address": address.strip()}
         return self.ui_command("owner/devices", read, save_owner_device, kit=True)
 
@@ -357,7 +358,8 @@ class UiRoutes:
         def read(data):
             self.only(data, ())
             if not ENTRY_ID.fullmatch(device):
-                raise ValueError("device must be a name of 2 to 31 characters: a-z, 0-9 and -")
+                raise ValueError("Use 2 to 31 characters for the device name. Use only lowercase letters a–z, numbers "
+                                 "0–9 and hyphens.")
             owners_own_hand(self, OWNER_DEVICE_HAND, "POST /ui/owner/devices/<device>/code")
             return {"device": device}
         return self.ui_command(f"owner/devices/{device}/code", read, lambda body: new_device_code(device),
@@ -370,10 +372,11 @@ class UiRoutes:
         def read(data):
             self.only(data, ("statement", "signature"))
             if not ENTRY_ID.fullmatch(device):
-                raise ValueError("device must be a name of 2 to 31 characters: a-z, 0-9 and -")
+                raise ValueError("Use 2 to 31 characters for the device name. Use only lowercase letters a–z, numbers "
+                                 "0–9 and hyphens.")
             if not isinstance(data.get("statement"), str) or not isinstance(data.get("signature"), str) or \
                     len(data["statement"]) > 2048 or len(data["signature"]) > 512:
-                raise ValueError("statement and signature are the owner's certificate of the phone's key")
+                raise ValueError("The owner needs to confirm this phone’s security key.")
             return {"statement": data["statement"], "signature": data["signature"]}
         return self.ui_command(f"owner/devices/{device}/certify", read,
                                lambda body: certify_device(device, body["statement"], body["signature"]))
@@ -384,14 +387,15 @@ class UiRoutes:
         def read(data):
             self.only(data, ("sealed",))
             if not ENTRY_ID.fullmatch(device):
-                raise ValueError("device must be a name of 2 to 31 characters: a-z, 0-9 and -")
+                raise ValueError("Use 2 to 31 characters for the device name. Use only lowercase letters a–z, numbers "
+                                 "0–9 and hyphens.")
             sealed = data.get("sealed")
             try:
                 raw = base64.b64decode(sealed, validate=True) if isinstance(sealed, str) else b""
             except ValueError:
                 raw = b""
             if not 65 + 12 + 16 < len(raw) <= 1024:
-                raise ValueError("sealed is the sealed copy of the recovery code, in base64")
+                raise ValueError("Use the protected copy of your recovery code.")
             if secret_hit(sealed):          # command_run reads the body for a login, and the body has no box
                 raise Refusal(422, code="login_as_text")
             boxes.append(sealed)
@@ -450,7 +454,7 @@ class UiRoutes:
             if not isinstance(token, str) or not push.DEVICE_TOKEN.fullmatch(token):
                 raise ValueError("token must be the device token that Apple gave the app, in lowercase hexadecimal")
             if environment not in PUSH_ENVIRONMENTS:
-                raise ValueError("environment must be production or development")
+                raise ValueError("Choose Production or Development.")
             given["key"] = self.ui_device_key()         # the key that ui_allowed checked, as phone_submit holds it
             body = {"device": device, "token": token, "environment": environment}
             if "receipts" in data and not isinstance(data["receipts"], bool):    # 1 == True; null is no boolean
@@ -480,7 +484,7 @@ class UiRoutes:
         a device's address the code is that device's own or the open code for a new phone (enroll_device); from an
         address that no device has, only the open code for a new phone (enroll_new_device)."""
         if self.headers.get_all("Origin"):
-            return self.json(403, {"error": "browser origins are not accepted"})
+            return self.json(403, {"error": "Open Founderizer to do this. This action isn’t available in a web browser."})
         device = self.request_device()
         if device is None and not q1("SELECT 1 FROM owner_device_codes WHERE device=? AND used IS NULL AND expires>?",
                                      (NEW_DEVICE, now())):
@@ -488,7 +492,7 @@ class UiRoutes:
         if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
             return self.json(415, {"error": "application/json required"})
         if len(self.body()) > 4096:
-            return self.json(413, {"error": "request is too large"})
+            return self.json(413, {"error": "There’s too much to send at once. Try sending less at a time."})
         try:
             signing = device_signing(self.form())      # checked first, so that a wrong one burns no code
             kind = device_kind(self.form())             # and so is the kind of app (owner API 1.149)
@@ -630,7 +634,7 @@ class UiRoutes:
         if query.get("db") != kv_get("db_id"):
             return self.json(409, refusal_words.answer("hub_changed"))
         if not re.fullmatch(r"[1-9][0-9]*", attachment_id):
-            return self.json(400, {"error": "invalid attachment id"})
+            return self.json(400, {"error": "Choose a valid attachment."})
         row = q1("SELECT * FROM attachments WHERE id=?", (int(attachment_id),))
         # the device that ui_allowed checked: kv_get and q1 wait for LOCK, and a device that the owner removed in
         # that wait would read as the owner's computer, which opens every file
@@ -643,10 +647,10 @@ class UiRoutes:
             #                     (owner API 1.223) a steer's file is in the steers of GET /ui/state, and (owner API
             #                     1.285) the picture of an item is in that item's `pictures`
         if not row:
-            return self.json(404, {"error": "no such attachment"})
+            return self.json(404, {"error": "Couldn’t find this attachment."})
         data = attachment_bytes(row)
         if data is None:
-            return self.json(410, {"error": "the file is no longer on the hub"})
+            return self.json(410, {"error": "This file is no longer available in Founderizer."})
         # owner API 1.361: the name that an app saves, and text served as text that nothing runs
         return self.send(200, data, attachment_served_type(row["mime"]),
                          {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
@@ -675,21 +679,21 @@ class UiRoutes:
             if extra:
                 raise ValueError(f"unknown field {extra[0]}")
             if not isinstance(data.get("keep"), bool):
-                raise ValueError("keep must be true (keep this file past the ninety days) or false (let it go)")
+                raise ValueError("Choose whether to keep this file after 90 days or let it expire.")
             if not re.fullmatch(r"[1-9][0-9]{0,17}", attachment_id):
-                raise ValueError("the path names one file you attached, for example /ui/attachments/3/keep")
+                raise ValueError("Choose one of the files you attached.")
             return {"attachment": int(attachment_id), "keep": data["keep"]}
 
         def act(body):
             aid, keep = body["attachment"], body["keep"]
             row = q1("SELECT * FROM attachments WHERE id=?", (aid,))
             if not row:
-                raise Refusal(404, f"A-{aid} is not a file you attached")
+                raise Refusal(404, f"You didn't attach the file A-{aid}.")
             if bool(row["kept"]) == keep:
-                raise Refusal(409, f"A-{aid} is already kept as {row['knowledge']}" if row["knowledge"] else
-                              f"A-{aid} is {'already kept' if keep else 'not kept'}")
+                raise Refusal(409, f"A-{aid} is already saved as {row['knowledge']}." if row["knowledge"] else
+                              f'A-{aid} is {"already marked to keep" if keep else "not marked to keep"}.')
             if keep and not attachment_on_disk(row):
-                raise Refusal(410, f"A-{aid} is no longer on the hub")
+                raise Refusal(410, f"A-{aid} is no longer available in Founderizer.")
             with transaction():
                 DB.execute("UPDATE attachments SET kept=? WHERE id=?", (now() if keep else None, aid))
             log("owner", f"A-{aid} is {'kept past the ninety days' if keep else 'no longer kept'}")
@@ -842,7 +846,7 @@ class UiRoutes:
         is above 0, so that a cursor of another database never reads as one of this (feature ui_state_stream)."""
         raw = query.get("since", "")
         if not raw.isascii() or not raw.isdigit() or len(raw) > 19 or int(raw) > 2**63 - 1:
-            self.json(400, {"error": "since must be a nonnegative SQLite sequence number"})
+            self.json(400, {"error": "Enter a whole number of 0 or more for the starting point."})
             return False
         if int(raw) > 0 and not query.get("db"):
             self.json(400, {"error": "db is required with a since above 0"})
@@ -888,7 +892,7 @@ class UiRoutes:
         if not self.ui_allowed() or not self.cursor_valid(query):
             return
         if not cursor_on():
-            return self.json(503, {"error": "state cursor unavailable"})
+            return self.json(503, {"error": "Founderizer can’t find where the last update stopped."})
         self.draws_heard()
         key = ("owner",) if self.ui_device is None else ("device", self.ui_device)
         self.stream_ended = False
@@ -920,12 +924,13 @@ class UiRoutes:
                     STREAMS.pop(key, None)
 
     def stream_frames(self, query):
-        """The frames of one stream. A frame goes when a commit of the area `state` came (changed), as a wake of GET
-        /ui/wait: WAIT_GATHER seconds after it, so that the commits of one action are one frame, and STREAM_GAP seconds
-        after the frame before at the soonest. A write of `activity` (a usage reading, a tool call) wakes nothing: its
-        rows go with the next frame, at STREAM_HEARTBEAT at the latest; a `quiet` write (a check-in) has none. With
-        nothing new, a keepalive. A frame whose rows did not change (seq is since) still tells the app's pages to read
-        their own routes again, as a wake did. Nothing is held while it waits: not LOCK, and no row is written."""
+        """The frames of one stream. A frame goes when a commit of the area `state` or `apps` (a tool call) came
+        (changed), as a wake of GET /ui/wait: WAIT_GATHER seconds after it, so that the commits of one action are one
+        frame, and STREAM_GAP seconds after the frame before at the soonest. A write of `activity` (a usage reading)
+        wakes nothing: its rows go with the next frame, at STREAM_HEARTBEAT at the latest; a `quiet` write (a check-in)
+        has none. With nothing new, a keepalive. A frame whose rows did not change (seq is since) still tells the app's
+        pages to read their own routes again, as a wake did. Nothing is held while it waits: not LOCK, and no row is
+        written."""
         def ended():
             return STOPPING.is_set() or self.stream_ended
 
@@ -1170,9 +1175,9 @@ class UiRoutes:
         def read(data):
             runtime = data.get("runtime")
             if not (isinstance(runtime, str) and runtime):
-                raise ValueError("runtime must be claude or codex")
+                raise ValueError("Choose Claude or ChatGPT.")
             if not isinstance(data.get("replace", False), bool):
-                raise ValueError("replace is true or false")
+                raise ValueError("Choose whether to replace the existing item.")
             # `replace` is the owner asking for a DIFFERENT account of this provider: the runtime is signed out
             # first and signed in again, as one job. It is part of the command's body, so a repeat of the same
             # request_id is the same request and a change of mind is a new one.
@@ -1191,7 +1196,7 @@ class UiRoutes:
         def read(data):
             code = data.get("code")
             if not (isinstance(code, str) and code):
-                raise ValueError("code must be the code the provider gave you")
+                raise ValueError("Enter the code your provider gave you.")
             # the machine's own rule (sign_in_code_ok), on the code exactly as it came: the apps trim what the owner
             # pastes, and the hub changes nothing in it. The runtime is the sign-in's, which give_login_code checks
             if not any(sign_in_code_ok(runtime, code) for runtime in LOGIN_WANTS_CODE):
@@ -1252,7 +1257,7 @@ class UiRoutes:
             if agents().get(agent) is None:
                 raise Refusal(404, code="no_such_agent")
             if agents()[agent].get("role") != "manager":
-                raise Refusal(409, "only the manager has a standing session")
+                raise Refusal(409, "Only the manager can keep a session running between tasks.")
             emit(agent, "manager_start", "Start the manager session")
             log("owner", f"asked {agent} to start its manager session")
             return {"agent": agent, "state": "requested"}
@@ -1290,7 +1295,7 @@ class UiRoutes:
         even with this on, because the hold is in the signed manifest."""
         def read(data):
             if not isinstance(data.get("automatic"), bool):
-                raise ValueError("automatic must be true or false")
+                raise ValueError("Choose whether to do this automatically.")
             return {"automatic": data["automatic"]}
 
         return self.ui_command("releases/auto", read, lambda body: set_releases_automatic(body["automatic"]))
@@ -1303,7 +1308,7 @@ class UiRoutes:
         has no row for it)."""
         def read(data):
             if not isinstance(data.get("held"), bool):
-                raise ValueError("held must be true or false")
+                raise ValueError("Choose whether to put this on hold.")
             return {"held": data["held"]}
 
         return self.ui_command("releases/control-hold", read, lambda body: set_release_control_hold(body["held"]))
@@ -1322,14 +1327,14 @@ class UiRoutes:
         def read(data):
             token = data.get("token")
             if not (isinstance(token, str) and token.strip()):
-                raise ValueError("token must be the entitlement that the website issued for this fleet")
+                raise ValueError("Enter the license issued for your team on the Founderizer website.")
             passing["token"] = token.strip()
             return {"token_sha256": hashlib.sha256(token.strip().encode()).hexdigest()}
 
         def act(body):
             if teams_kept() and not teams_token(passing["token"]):
-                raise Refusal(409, "this fleet keeps its licence of Founderizer Business, and this token is not that "
-                                   "licence, so the hub did not keep it")
+                raise Refusal(409, "This license doesn't match your team's Founderizer Business license. Founderizer "
+                                   "kept your current license.")
             try:
                 return store_entitlement(passing["token"])
             except releases.Untrusted as e:
@@ -1395,30 +1400,31 @@ class UiRoutes:
             self.only(data, ("positions", "reset"))
             reset = data.get("reset", False)
             if not isinstance(reset, bool):
-                raise ValueError("reset must be true or false")
+                raise ValueError("Choose whether to reset the positions.")
             raw = data.get("positions")
             if raw is None and not reset:
-                raise ValueError("positions or reset is required")
+                raise ValueError("Set the agent positions or choose Reset.")
             parsed = {}
             if raw is not None:
                 if not isinstance(raw, dict):
                     raise ValueError("positions must be an object mapping agent names to {x, y} or null")
                 if len(raw) > POSITIONS_MAX:
-                    raise ValueError(f"positions takes at most {POSITIONS_MAX} agents at once")
+                    raise ValueError(f"You can move up to {POSITIONS_MAX} agents at a time.")
                 live = set(agents())
                 for name, coord in raw.items():
                     if not isinstance(name, str) or name not in live:
-                        raise ValueError(f"unknown agent: {name}")
+                        raise ValueError(f"Couldn't find the agent {name}.")
                     if coord is None:
                         parsed[name] = None
                         continue
                     if not isinstance(coord, dict) or set(coord) != {"x", "y"}:
-                        raise ValueError(f"position of {name} must hold only x and y")
+                        raise ValueError(f"For {name}, enter only the horizontal and vertical positions.")
                     x, y = coord["x"], coord["y"]
                     if type(x) not in (int, float) or type(y) not in (int, float) or \
                             not (math.isfinite(x) and math.isfinite(y)) or \
                             abs(x) > COORD_LIMIT or abs(y) > COORD_LIMIT:
-                        raise ValueError(f"position of {name} must have finite coordinates within ±{int(COORD_LIMIT)}")
+                        raise ValueError(f"For {name}, enter a valid position. Both coordinates must be within ±"
+                                         f"{int(COORD_LIMIT)}.")
                     parsed[name] = (float(x), float(y))
             return {"reset": reset, "positions": parsed}
 
@@ -1472,16 +1478,18 @@ class UiRoutes:
                 if data.get("machine") is None and data.get("private_ip") is None:
                     raise cloud_root_step_refused()     # a join line that installs Tailscale on a server over SSH
                 if kind != "linux" or agent is not None:
-                    raise ValueError("a server of a cloud fleet is linux, and gets its agents after its join")
+                    raise ValueError("Founderizer Cloud requires a Linux server. Connect the server before adding "
+                                     "agents to it.")
                 return cloud_join_input(data.get("machine"), data.get("private_ip"))
             if kind not in SERVER_KINDS:
-                raise ValueError("kind must be linux or mac")
+                raise ValueError("Choose Linux or Mac.")
             if agent is not None and (kind != "mac" or not isinstance(agent, str) or not AGENT_NAME.match(agent)
                                       or agent in RESERVED_AGENT_NAMES or agent in agents()
                                       or runtime not in SWITCH_RUNTIMES):
                 raise ValueError("agent is a new first agent of a Mac, on a runtime of a sitting")
             if agent is not None and fleet_own_name(agent):     # before the Mac's setup, which would stop on it later
-                raise ValueError(f"Founderizer uses the name {agent} itself on a server. Choose another name.")
+                raise ValueError(f"Founderizer reserves the name {agent} for its own use on servers. Choose another "
+                                 "name.")
             if chatgpt is not None and (agent is None or not isinstance(chatgpt, bool)
                                         or ("browser" not in RUNTIME_CAN[runtime] and not chatgpt)):
                 raise ValueError("chatgpt says whether a Mac's sitting has ChatGPT: a runtime with no browser of its own has")
@@ -1503,7 +1511,8 @@ class UiRoutes:
             if not (isinstance(base, str) and re.fullmatch(r"[0-9a-f]{64}", base)):
                 raise ValueError("base_sha256 must be the SHA-256 of team.json")
             if not (isinstance(agent, str) and AGENT_NAME.match(agent)) or agent in RESERVED_AGENT_NAMES:
-                raise ValueError("agent must be 2 to 31 characters a-z 0-9 -, starting with a letter, and not owner")
+                raise ValueError("Use 2 to 31 characters. Start with a lowercase letter and use only a–z, 0–9 and "
+                                 "hyphens. The name “owner” is reserved.")
             spelling = spelling_read(data, agent)       # owner feature agent_spelling
             # the AI providers build: an account with a key or a model server's address, whose program the agent runs
             account = data.get("account")
@@ -1518,9 +1527,9 @@ class UiRoutes:
                         aid=account, label=runtime_label(held["runtime"])))
                 runtime = held["runtime"] if held else None
             elif runtime not in SWITCH_RUNTIMES:
-                raise ValueError("runtime must be codex or claude")
+                raise ValueError("Choose ChatGPT or Claude.")
             if role not in ("worker", "lead"):
-                raise ValueError("role must be worker or lead")
+                raise ValueError("Choose Worker or Lead.")
             if parent is not None and not (isinstance(parent, str) and AGENT_NAME.match(parent)):
                 raise ValueError("reports_to must be the manager, a lead or null")
             return dict({"server": server, "base_sha256": base, "agent": agent, "runtime": runtime, "role": role,
@@ -1533,9 +1542,9 @@ class UiRoutes:
         def read(data):
             agent, runtime = data.get("agent"), data.get("runtime")
             if not (isinstance(agent, str) and AGENT_NAME.match(agent)) or agent in RESERVED_AGENT_NAMES:
-                raise ValueError("agent must be the name of an agent on this server")
+                raise ValueError("Choose an agent on this server.")
             if runtime not in SWITCH_RUNTIMES:
-                raise ValueError("runtime must be codex or claude")
+                raise ValueError("Choose ChatGPT or Claude.")
             return {"server": server, "agent": agent, "runtime": runtime}
         return self.ui_command(f"servers/{server}/prepare", read, lambda body: prepare_server_agent(server, body))
 
@@ -1553,7 +1562,7 @@ class UiRoutes:
             if not (isinstance(base, str) and re.fullmatch(r"[0-9a-f]{64}", base)):
                 raise ValueError("base_sha256 must be the SHA-256 of team.json")
             if step not in SHAPE_STEPS:
-                raise ValueError("step must be one, two or each")
+                raise ValueError("Choose 1 server, 2 servers, or a server for each agent.")
             return {"base_sha256": base, "step": step, "pressed": pressed}
         return self.ui_command("servers/shape", read, set_shape, kit=True)
 
@@ -1596,7 +1605,7 @@ class UiRoutes:
                 raise ValueError(f"unknown field {extra[0]}")
             address = data.get("address")
             if not (isinstance(address, str) and 0 < len(address) <= 253):
-                raise ValueError("address must be the server's address")
+                raise ValueError("Enter the server’s address.")
             return {"address": address}
         return self.ui_command(f"servers/{server}/install-ended", read, lambda body: install_ended_keep(server, body))
 
@@ -1608,11 +1617,11 @@ class UiRoutes:
                 raise ValueError(f"unknown field {extra[0]}")
             agent, server, level = data.get("agent"), data.get("server"), data.get("level")
             if not (isinstance(agent, str) and AGENT_NAME.fullmatch(agent)):
-                raise ValueError("agent must be the name of an agent")
+                raise ValueError("Enter an agent’s name.")
             if not (isinstance(server, str) and SERVER_HOST.fullmatch(server)):
-                raise ValueError("server must be a host's name, as Tailscale gives it")
+                raise ValueError("Enter the server name shown on your private network.")
             if level is not None and level not in SERVER_LEVELS:
-                raise ValueError("level must be read, fix or null")
+                raise ValueError("Choose View only, Fix or No access.")
             return {"agent": agent, "server": server, "level": level}
         return self.ui_command("servers/grant", read, grant_server, kit=True)
 
@@ -1652,7 +1661,8 @@ class UiRoutes:
                 raise ValueError("swaps must be true or false: what the vault's own step read")
             if reason is not None and not (isinstance(reason, str) and reason.strip() and
                                            len(reason) <= KEY_SWAP_REASON and "\n" not in reason):
-                raise ValueError(f"reason is one line of at most {KEY_SWAP_REASON} characters, or null")
+                raise ValueError(f"Enter a reason of up to {KEY_SWAP_REASON} characters on one line, or leave the "
+                                 "field blank.")
             return {"server": server, "base_sha256": base, "swaps": swaps,
                     "reason": " ".join(reason.split()) if reason else None}
         return self.ui_command(f"servers/{server}/key-swap-reading", read,
@@ -1667,7 +1677,7 @@ class UiRoutes:
             return self.json(409, refusal_words.answer("hub_changed"))
         agent = query.get("agent")
         if agent is not None and not AGENT_NAME.match(str(agent)):
-            return self.json(400, {"error": "agent is an agent's name"})
+            return self.json(400, {"error": "Enter an agent’s name."})
         return self.json(200, scrub(hosts_view(agent)), {"Cache-Control": "no-store"})     # q takes the lock
 
     def ui_homes(self, query):
@@ -1679,7 +1689,7 @@ class UiRoutes:
             return self.json(409, refusal_words.answer("hub_changed"))
         agent = query.get("agent")
         if agent is not None and not AGENT_NAME.match(str(agent)):
-            return self.json(400, {"error": "agent is an agent's name"})
+            return self.json(400, {"error": "Enter an agent’s name."})
         return self.json(200, scrub(homes_view(agent)), {"Cache-Control": "no-store"})     # q takes the lock
 
     def ui_goal(self, goal_id, query):
@@ -1714,9 +1724,9 @@ class UiRoutes:
         def read(data):
             action, note = data.get("action"), data.get("note", "")
             if action not in GOAL_ACTIONS:
-                raise ValueError("action must be pause, resume, done, drop or reopen")
+                raise ValueError("Choose Pause, Resume, Mark as done, Drop or Reopen.")
             if not isinstance(note, str) or len(note) > 2000:
-                raise ValueError("note must be text of at most 2000 characters")
+                raise ValueError("Keep the note to 2,000 characters or fewer.")
             return {"goal": goal_id, "base_revision": base_revision(data), "action": action, "note": note.strip()}
 
         def act(body):
@@ -1724,9 +1734,9 @@ class UiRoutes:
             if not g:
                 raise Refusal(404, "no such goal")
             if body["base_revision"] != g["revision"]:
-                raise Conflict("the goal changed meanwhile; reload it", revision=g["revision"])
+                raise Conflict("The goal has changed. Reload it to see the latest version.", revision=g["revision"])
             if g["state"] not in GOAL_ACTIONS[body["action"]][0]:
-                raise Refusal(409, f"{gref(goal_id)} is {g['state']}; {body['action']} does not apply")
+                raise Refusal(409, f"{gref(goal_id)} is {g['state']}. The following doesn't apply: {body['action']}.")
             extra = goal_state_change(g, body["action"], body["note"])
             return dict(extra, goal=goal_view(goal_row(goal_id)))
         return self.ui_command(f"goals/{goal_id}/state", read, act, receipt=GOAL_RECEIPT)
@@ -1779,7 +1789,7 @@ class UiRoutes:
             if not 0 <= before < 2 ** 53 or not 1 <= limit <= 200:
                 raise ValueError()
         except ValueError:
-            return self.json(400, {"error": "before must be a run id and limit 1 to 200"})
+            return self.json(400, {"error": "Choose a previous run and enter a limit of 1 to 200 results."})
         with LOCK:
             t = trigger_row(trigger_id)
             if not t:
@@ -1807,10 +1817,10 @@ class UiRoutes:
             return self.json(409, refusal_words.answer("hub_changed"))
         rev, checks, skipped = check_catalog()
         if not rev:
-            return self.json(503, {"error": "the hub checkout has no commit"})
+            return self.json(503, {"error": "Founderizer doesn’t have a saved project version yet."})
         result = {"db": generation, "revision": rev, "checks": checks, "skipped": skipped}
         if len(json.dumps(result)) > CATALOG_MAX:
-            return self.json(413, {"error": "the check catalog is larger than 2 MiB; remove or shorten files in checks/"})
+            return self.json(413, {"error": "The checks exceed the 2 MiB limit. Remove or shorten some files in the checks folder."})
         return self.json(200, result, {"Cache-Control": "no-store"})
 
     def ui_trigger_state(self, trigger_id):
@@ -1875,7 +1885,7 @@ class UiRoutes:
         the day's report goes at the tick's next pass when it is due."""
         def read(data):
             if not isinstance(data.get("send"), bool):
-                raise ValueError("send must be true or false")
+                raise ValueError("Choose whether to send it.")
             return {"send": data["send"]}
 
         return self.ui_command("error-reports", read, lambda body: set_error_reports(body["send"]))
@@ -1893,7 +1903,7 @@ class UiRoutes:
         try:
             wait = max(0.0, min(float(query.get("wait") or WAIT_MAX), WAIT_MAX))
         except ValueError:
-            return self.json(400, {"db": generation, "error": "wait must be a number of seconds"})
+            return self.json(400, {"db": generation, "error": "Enter the wait time in seconds."})
         boot, _, rest = str(query.get("since") or "").partition(".")
         state = rest.partition(".")[0]
         with CHANGES:
@@ -1913,7 +1923,7 @@ class UiRoutes:
             return None
         held = owner_key()
         if not held or not held.get("sha256"):
-            self.json(409, {"error": "this hub keeps no key of the owner's computer"})
+            self.json(409, {"error": "Founderizer has no saved key for the owner's computer."})
             return None
         if not pages_open():
             self.json(409, {"error": PAGES_CLOSED_WORDS})
@@ -1932,7 +1942,7 @@ class UiRoutes:
         agent = query.get("agent")
         if agent:
             if not AGENT_NAME.fullmatch(agent):
-                return self.json(400, {"error": "invalid agent name"})
+                return self.json(400, {"error": "Enter a valid agent name."})
             rows = db_read("SELECT * FROM pages WHERE keeper=? ORDER BY updated DESC, id DESC", (agent,))
         else:
             rows = db_read("SELECT * FROM pages ORDER BY updated DESC, id DESC")
@@ -1949,17 +1959,17 @@ class UiRoutes:
         token = page_rev_current(pid)       # before the rows: a write between moves the token, and the app reads again
         row = db_read_one("SELECT * FROM pages WHERE id=?", (pid,))
         if not row:
-            return self.json(404, {"error": f"no such artifact PG-{pid}"})
+            return self.json(404, {"error": f"Couldn’t find item PG-{pid}."})
         ver_raw = query.get("version")
         if ver_raw not in (None, ""):
             if not (ver_raw.isascii() and ver_raw.isdigit() and int(ver_raw) >= 1):
-                return self.json(400, {"error": "version must be a positive integer"})
+                return self.json(400, {"error": "Enter a whole number greater than zero for the version."})
             ver = int(ver_raw)
         else:
             ver = row["current_version"]
         ver_row = db_read_one("SELECT * FROM page_versions WHERE page=? AND version=?", (pid, ver)) if ver else None
         if ver and not ver_row:
-            return self.json(404, {"error": f"PG-{pid} has no version {ver}"})
+            return self.json(404, {"error": f"PG-{pid} doesn't have version {ver}."})
         file_rows = db_read("SELECT path, sha256, size FROM page_files WHERE version_id=? ORDER BY path",
                             (ver_row["id"],)) if ver_row else []
         files_out, all_hashes, seen_hashes = [], [], set()
@@ -2005,27 +2015,27 @@ class UiRoutes:
         if generation is None:
             return
         if not page_path_valid(rel):
-            return self.json(404, {"error": "no such file in artifact"})
+            return self.json(404, {"error": "Couldn’t find this file in the selected item."})
         pid = int(PAGE_REF.fullmatch(ref).group(1))
         row = db_read_one("SELECT * FROM pages WHERE id=?", (pid,))
         if not row:
-            return self.json(404, {"error": f"no such artifact PG-{pid}"})
+            return self.json(404, {"error": f"Couldn’t find item PG-{pid}."})
         ver_raw = query.get("version")
         if ver_raw not in (None, ""):
             if not (ver_raw.isascii() and ver_raw.isdigit() and int(ver_raw) >= 1):
-                return self.json(400, {"error": "version must be a positive integer"})
+                return self.json(400, {"error": "Enter a whole number greater than zero for the version."})
             ver = int(ver_raw)
         else:
             ver = row["current_version"]
         ver_row = db_read_one("SELECT id FROM page_versions WHERE page=? AND version=?", (pid, ver)) if ver else None
         if ver and not ver_row:
-            return self.json(404, {"error": f"PG-{pid} has no version {ver}"})
+            return self.json(404, {"error": f"PG-{pid} doesn't have version {ver}."})
         if rel in PAGE_KIT_BY_PATH:
             if not ver_row:
-                return self.json(404, {"error": f"PG-{pid} has no file {rel}"})
+                return self.json(404, {"error": f"File {rel} is missing from PG-{pid}."})
             loaded = page_kit_bytes(rel)
             if loaded is None:
-                return self.json(410, {"error": "the artifact kit file is missing on the hub"})
+                return self.json(410, {"error": "Founderizer can’t find the file needed to prepare the output."})
             data, sha, _ = loaded
             leaf = rel.rsplit("/", 1)[-1]
             return self.send(200, data, "application/octet-stream", {
@@ -2038,10 +2048,10 @@ class UiRoutes:
         frow = db_read_one("SELECT path, sha256, size FROM page_files WHERE version_id=? AND path=?",
                            (ver_row["id"], rel)) if ver_row else None
         if not frow:
-            return self.json(404, {"error": f"PG-{pid} has no file {rel}"})
+            return self.json(404, {"error": f"File {rel} is missing from PG-{pid}."})
         data = page_bytes(frow["sha256"], frow["size"])
         if data is None:
-            return self.json(410, {"error": "the artifact file is no longer on the hub"})
+            return self.json(410, {"error": "This output file is no longer available in Founderizer."})
         leaf = rel.rsplit("/", 1)[-1]
         return self.send(200, data, "application/octet-stream", {
             "Content-Disposition": f'attachment; filename="{leaf}"',
@@ -2061,16 +2071,16 @@ class UiRoutes:
         token = page_rev_current(pid)       # before the rows: a write between moves the token, and the app reads again
         row = db_read_one("SELECT * FROM pages WHERE id=?", (pid,))
         if not row:
-            return self.json(404, {"error": f"no such artifact PG-{pid}"})
+            return self.json(404, {"error": f"Couldn’t find item PG-{pid}."})
         all_lists = db_read("SELECT name, kind, value_type, spec, revision FROM page_lists WHERE page=? ORDER BY name",
                             (pid,))
         lname = query.get("list")
         if lname not in (None, ""):
             if not PAGE_LIST_NAME.fullmatch(lname):
-                return self.json(400, {"error": "invalid list name"})
+                return self.json(400, {"error": "Enter a valid list name."})
             selected = [l for l in all_lists if l["name"] == lname]
             if not selected:
-                return self.json(404, {"error": f"PG-{pid} has no list {lname}"})
+                return self.json(404, {"error": f"PG-{pid} doesn't contain the list {lname}."})
             raw_rows = db_read("SELECT * FROM page_rows WHERE page=? AND list=? ORDER BY key", (pid, lname))
         else:
             selected = all_lists
@@ -2114,16 +2124,16 @@ class UiRoutes:
         session = (self.headers.get("X-Fleet-Session") or "").strip() or None
         hand = request_hand(self.headers.get("X-Fleet-Client", "").strip(), self.ui_device, None, None, session)
         if hand not in ("app", "device"):
-            return self.json(403, {"error": "artifact row writes are accepted only from Founderizer on the owner's "
-                                            "computer or an enrolled device, never from an AI session or program"})
+            return self.json(403, {"error": "You can edit these entries only in Founderizer on the owner’s computer or "
+                                            "a registered device. AI agents and other programs can’t edit them."})
         if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
             return self.json(415, {"error": "application/json required"})
         if len(self.body()) > PAGE_ROW_BODY_MAX:
-            return self.json(413, {"error": "request is too large"})
+            return self.json(413, {"error": "There’s too much to send at once. Try sending less at a time."})
         try:
             data = json.loads(self.body().decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
-            return self.json(400, {"error": "invalid JSON body"})
+            return self.json(400, {"error": "Founderizer couldn’t read the information you sent. Try again."})
         if not isinstance(data, dict):
             return self.json(400, {"error": "JSON object required"})
         extra = sorted(set(data) - {"db", "list", "op", "key", "value", "revision"})
@@ -2133,28 +2143,28 @@ class UiRoutes:
             return self.json(409, refusal_words.answer("hub_changed"))
         lname = data.get("list")
         if not isinstance(lname, str) or not PAGE_LIST_NAME.fullmatch(lname):
-            return self.json(400, {"error": "list must name a declared list of this artifact"})
+            return self.json(400, {"error": "Choose a list that belongs to this item."})
         op = str(data.get("op") or "put").strip().lower()
         if op not in ("put", "add", "remove", "strike"):
-            return self.json(400, {"error": "op must be put, add, remove, or strike"})
+            return self.json(400, {"error": "Choose Replace, Add, Remove or Cross out."})
         if op in ("put", "add") and "value" not in data:
-            return self.json(400, {"error": f"op '{op}' requires value"})
+            return self.json(400, {"error": f"Enter a value for “{op}”."})
         pid = int(PAGE_REF.fullmatch(ref).group(1))
         app_id = DRAWS_COMPUTER if self.ui_device is None else device_app(self.ui_device)
         if not page_write_rate_ok(pid, app_id):         # words that reach the owner's app: no code of the artifact
-            return self.json(429, {"error": f"too many writes to this artifact: at most {PAGE_WRITE_RATE_LIMIT} a "
-                                            f"minute from one app"}, {"Retry-After": "1", "Cache-Control": "no-store"})
+            return self.json(429, {"error": f"This app has reached the limit of {PAGE_WRITE_RATE_LIMIT} changes per "
+                                            "minute for this item."}, {"Retry-After": "1", "Cache-Control": "no-store"})
         with LOCK:
             if kv_get("db_id") != generation:
                 return self.json(409, refusal_words.answer("hub_changed"))
             page_row = read_row("SELECT * FROM pages WHERE id=?", (pid,))
             if not page_row:
-                return self.json(404, {"error": "no such artifact"})
+                return self.json(404, {"error": "Couldn’t find this item."})
             if page_row["ended"] is not None:      # before its lists: a removed artifact has none (reader A N2)
                 return self.json(409, scrub({"error": page_ended_words(page_row)}))
             list_row = read_row("SELECT * FROM page_lists WHERE page=? AND name=?", (pid, lname))
             if not list_row:
-                return self.json(404, scrub({"error": f"{page_called(page_row)} has no list {lname}"}))
+                return self.json(404, scrub({"error": f"{page_called(page_row)} doesn't have a list named {lname}."}))
             try:
                 key, new_rev, token = page_write_row(
                     page_row, list_row, op, data.get("key"), data.get("value"), "owner", hand, None,
@@ -2182,14 +2192,14 @@ class UiRoutes:
             return
         pid = int(PAGE_REF.fullmatch(ref).group(1))
         if not db_read_one("SELECT 1 FROM pages WHERE id=?", (pid,)):
-            return self.json(404, {"error": f"no such artifact PG-{pid}"})
+            return self.json(404, {"error": f"Couldn’t find item PG-{pid}."})
         try:
             raw_wait = float(query.get("wait") if query.get("wait") not in (None, "") else WAIT_MAX)
             if not math.isfinite(raw_wait):
-                raise ValueError("not finite")
+                raise ValueError("Enter a valid number.")
             wait = max(0.0, min(raw_wait, WAIT_MAX))
         except ValueError:
-            return self.json(400, {"db": generation, "error": "wait must be a number of seconds"})
+            return self.json(400, {"db": generation, "error": "Enter the wait time in seconds."})
         since = str(query.get("since") or "")
         if "." in since:
             boot, _, rev_s = since.partition(".")
@@ -2233,7 +2243,7 @@ class UiRoutes:
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
         if not backups_enabled():
-            return self.json(403, {"error": "owner backups are turned off on this hub"})
+            return self.json(403, {"error": "Backups for the owner are turned off in Founderizer."})
         central = central_backup()          # owner feature central_vault: its socket is never asked under LOCK
         google_vault_ask()
         zip64 = self.headers.get(COPY_ZIP64, "").strip() == "1"     # F14 piece 8: this client reads Zip64
@@ -2294,7 +2304,7 @@ class UiRoutes:
         if query.get("db") != generation:
             return self.refused_unread(409, refusal_words.answer("hub_changed_sending"))
         if not backups_enabled():
-            return self.refused_unread(403, {"error": "owner backups are turned off on this hub"})
+            return self.refused_unread(403, {"error": "Backups for the owner are turned off in Founderizer."})
         client = self.headers.get("X-Fleet-Client", "").strip()
         if not client or len(client) > 128:
             return self.refused_unread(400, {"error": "X-Fleet-Client is required (at most 128 characters)"})
@@ -2306,7 +2316,7 @@ class UiRoutes:
             return self.refused_unread(400, {"error": "X-Fleet-Request-Id must be a UUID"})
         n = int(self.headers.get("Content-Length") or 0)       # a whole number of 0 or more: do_POST read it
         if n < 1:
-            return self.refused_unread(400, {"error": "the copy is the body of this request"})
+            return self.refused_unread(400, {"error": "Send the backup file with this request."})
         try:
             restore_room(records_folder(), n)
         except Refusal as e:
@@ -2470,9 +2480,9 @@ class UiRoutes:
             if keyed is not None and not isinstance(keyed, bool):
                 raise ValueError("keyed must be true or false")
             if maker is not None and maker not in BACKUP_MAKERS:
-                raise ValueError("maker must be one of " + ", ".join(BACKUP_MAKERS))
+                raise ValueError("Choose one of these providers: " + ", ".join(BACKUP_MAKERS) + ".")
             if keyed is True and maker != "mac":
-                raise ValueError("only the Mac app puts the fleet's access key into a copy")
+                raise ValueError("Only Founderizer on your Mac can include your team’s access key in a backup.")
             # A confirm that does not say whether its copy has the key counts as one with it only from an older Mac
             # app (copy_confirmed): a client that names its maker is of this version and says it, and an older owner
             # command (the hand "tool") or any other program never adds the key.
@@ -2486,11 +2496,11 @@ class UiRoutes:
 
         def act(body):
             if not backups_enabled():
-                raise Refusal(403, "owner backups are not enabled on this hub")
+                raise Refusal(403, "Backups for the owner are turned off in Founderizer.")
             receipt = next((r for r in reversed(served_copies())
                             if (r.get("sha256"), r.get("bytes")) == (body["sha256"], body["bytes"])), None)
             if receipt is None:
-                raise Refusal(409, "that is not a copy that this hub served lately; download it again")
+                raise Refusal(409, "Founderizer can’t verify this backup. Download it again.")
             return {"backup": copy_confirmed(receipt, body["keyed"], body["maker"])}
         return self.ui_command("backups/confirm", read, act)
 
@@ -2569,7 +2579,7 @@ class UiRoutes:
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
         if not re.fullmatch(r"[1-9][0-9]{0,18}", task_id) or int(task_id) > OWNER_READ_MAX:
-            return self.json(400, {"error": "invalid task id"})
+            return self.json(400, {"error": "Choose a valid task."})
         try:
             form = events_read_form(query)
         except Refusal as e:
@@ -2581,9 +2591,9 @@ class UiRoutes:
                 if after < 0 or not 1 <= limit <= 500:
                     raise ValueError()
             except ValueError:
-                return self.json(400, {"error": "after must be 0 or more and limit 1 to 500"})
+                return self.json(400, {"error": "Enter a starting number of 0 or more and a limit of 1 to 500."})
             if after > OWNER_READ_MAX:          # SQLite's INTEGER holds no more (SPEC-V34 3.A4.5): 400, not 500
-                return self.json(400, {"error": f"after must be at most {OWNER_READ_MAX}"})
+                return self.json(400, {"error": f"The starting number cannot exceed {OWNER_READ_MAX}."})
         if not q1("SELECT id FROM tasks WHERE id=?", (int(task_id),)):
             return self.json(404, refusal_words.answer("no_such_task"))
         if form is not None:
@@ -2648,7 +2658,7 @@ class UiRoutes:
         if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
             return self.json(415, {"error": "application/json required"})
         if len(self.body()) > limit:
-            return self.json(413, {"error": "request is too large"})
+            return self.json(413, {"error": "There’s too much to send at once. Try sending less at a time."})
         data = self.form()
         client = self.headers.get("X-Fleet-Client", "").strip()
         if not client or len(client) > 128:
@@ -2729,9 +2739,9 @@ class UiRoutes:
             return self.json(400, {"error": "stop_uid must be a lowercase UUID"})
         after, limit = query.get("after", "0"), query.get("limit", "20")
         if not re.fullmatch(r"[0-9]{1,19}", after) or int(after) > 9223372036854775807:
-            return self.json(400, {"error": "after must be an integer from 0 to 9223372036854775807"})
+            return self.json(400, {"error": "Enter a whole number from 0 to 9223372036854775807 as the starting point."})
         if not re.fullmatch(r"[0-9]{1,19}", limit) or not 1 <= int(limit) <= 50:
-            return self.json(400, {"error": "limit must be an integer from 1 to 50"})
+            return self.json(400, {"error": "Enter a whole number from 1 to 50."})
         if query.get("clean_hidden") not in (None, "0", "1"):
             return self.json(400, {"error": "clean_hidden must be 0 or 1"})
         with LOCK:
@@ -2751,14 +2761,14 @@ class UiRoutes:
         def read(data):
             finding, note = data.get("finding"), data.get("note", "")
             if finding not in ("done", "not_done"):
-                raise ValueError("finding must be done or not_done")
+                raise ValueError("Mark the work as done or incomplete.")
             if not isinstance(note, str) or len(note) > 2000:
-                raise ValueError("note must be text of at most 2000 characters")
+                raise ValueError("Keep the note to 2,000 characters or fewer.")
             return {"outcome": outcome_id, "finding": finding, "note": note.strip()}
 
         def act(body):
             if not q1("SELECT id FROM outcomes WHERE id=?", (outcome_id,)):
-                raise Refusal(404, "no such outcome")
+                raise Refusal(404, "Couldn’t find this result.")
             try:
                 o = settle_outcome(outcome_id, body["finding"], "owner", body["note"])
             except ToolError as e:
@@ -2775,7 +2785,7 @@ class UiRoutes:
         if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
             return self.json(415, {"error": "application/json required"})
         if len(self.body()) > 65536:
-            return self.json(413, {"error": "request is too large"})
+            return self.json(413, {"error": "There’s too much to send at once. Try sending less at a time."})
         data = self.form()
         session = self.request_session()
         if session is False:
@@ -2805,7 +2815,7 @@ class UiRoutes:
         def read(data):
             self.only(data, ("paused",))
             if not isinstance(data.get("paused"), bool):
-                raise ValueError("paused must be true or false")
+                raise ValueError("Choose whether to pause this.")
             return {"paused": data["paused"]}
 
         def act(body):
@@ -2831,9 +2841,9 @@ class UiRoutes:
         def act(body):
             acc = chat_apps().get(aid)
             if not acc:
-                raise Refusal(404, "no such chat app account")
+                raise Refusal(404, "Couldn’t find this messaging account.")
             if acc["app"] != "whatsapp":
-                raise Refusal(409, f"{action} is for a WhatsApp account")
+                raise Refusal(409, f"{action} is for a WhatsApp account.")
             with transaction():
                 if action == "link":    # the bridge's next report answers this request: an earlier error is not its answer
                     DB.execute("DELETE FROM chat_link WHERE account=?", (aid,))
@@ -2877,9 +2887,9 @@ class UiRoutes:
             return self.json(409, refusal_words.answer("hub_changed"))
         acc = chat_apps().get(aid)
         if not acc:
-            return self.json(404, {"error": "no such chat app account"})
+            return self.json(404, {"error": "Couldn’t find this messaging account."})
         if acc["app"] != "whatsapp":
-            return self.json(409, {"error": "link is for a WhatsApp account"})
+            return self.json(409, {"error": "You can only link a WhatsApp account here."})
         row = q1("SELECT * FROM chat_link WHERE account=?", (aid,))
         live = row and row["state"] == "waiting" and (row["expires"] is None or row["expires"] > now())
         return self.json(200, {"db": generation, "state": row["state"] if row else None, "qr": row["qr"] if live else None,
@@ -2909,8 +2919,9 @@ class UiRoutes:
                 return {"account": aid, "delete": True}
             token = data.get("token")
             if not isinstance(token, str) or not (DISCORD_TOKEN.fullmatch(token) or TELEGRAM_TOKEN.fullmatch(token)):
-                raise ValueError("token must be a Discord bot token (50 to 100 characters of A-Z a-z 0-9 . _ -, not a Slack "
-                                 "token) or a Telegram bot token (the bot's number, a colon and its key)")
+                raise ValueError("Enter a Discord or Telegram bot key. Discord keys have 50 to 100 characters and use "
+                                 "letters, numbers, periods, underscores or hyphens. Telegram keys start with the bot "
+                                 "number followed by a colon and the key. Slack keys won't work.")
             made["token"] = token
             return {"account": aid, "sha256": hashlib.sha256(json.dumps({"account": aid, "token": token},
                                                                         sort_keys=True).encode()).hexdigest()}
@@ -2918,13 +2929,13 @@ class UiRoutes:
         def act(body, _vault=None):
             acc = chat_apps().get(aid)
             if not acc:
-                raise Refusal(404, "no such chat app account")
+                raise Refusal(404, "Couldn’t find this messaging account.")
             if acc["app"] not in ("discord", "telegram"):
                 raise Refusal(409, code="token_bot_account")
             # Each app's own form (19.1): a Telegram token has a colon, which no Discord token has.
             if not body.get("delete") and not (DISCORD_TOKEN if acc["app"] == "discord" else TELEGRAM_TOKEN).fullmatch(
                     made["token"]):
-                raise Refusal(400, f"that is not a {CHAT_APP_NAMES[acc['app']]} bot token")
+                raise Refusal(400, f"This isn’t a valid {CHAT_APP_NAMES[acc['app']]} bot key.")
             folder = CFG["chat_apps_dir"]
             path = os.path.join(folder, aid + ".json")
             replaced = os.path.exists(path)
@@ -3018,10 +3029,10 @@ class UiRoutes:
                 raise ValueError("app_id must be the App ID that GitHub shows on the App's page")
             key = data.get("key")
             if not isinstance(key, str) or not 128 <= len(key) <= 16384:
-                raise ValueError("key must be the .pem file that GitHub downloaded")
+                raise ValueError("Choose the .pem file you downloaded from GitHub.")
             key = key.replace("\r\n", "\n").replace("\r", "\n").strip()
             if not GITHUB_KEY.fullmatch(key):
-                raise ValueError("key must be one PEM private key block, from BEGIN to END and nothing else")
+                raise ValueError("Paste one complete key, including the BEGIN and END lines. Remove any other text.")
             made["app_id"], made["key"] = app_id.strip(), key
             return {"app_id": made["app_id"], "key_sha256": hashlib.sha256(key.encode()).hexdigest()}
 
@@ -3041,7 +3052,7 @@ class UiRoutes:
             return self.json(409, refusal_words.answer("hub_changed"))
         name = query.get("agent")
         if not isinstance(name, str) or not AGENT_NAME.match(name):
-            return self.json(400, {"error": "agent must be an agent name"})
+            return self.json(400, {"error": "Enter an agent’s name."})
         try:
             words = page_words(query)
         except ValueError:
@@ -3062,13 +3073,14 @@ class UiRoutes:
         def act(body):
             r = q1("SELECT * FROM chat_out WHERE id=?", (item_id,))
             if not r or r["kind"] != "message":
-                raise Refusal(404, "no such outbound message")
+                raise Refusal(404, "Couldn’t find this outgoing message.")
             if r["state"] not in ("unknown", "failed"):
-                raise Refusal(409, f"the message is {r['state']}; only an unknown or failed one goes again")
+                raise Refusal(409, f"Message status: {r['state']}. You can only resend messages with an unknown or "
+                                   "failed delivery status.")
             if r["text"] == REMOVED_WORDS:          # person_remove cleared it: its words are gone, so it goes nowhere
-                raise Refusal(409, "the person whom this message was for was removed, and its words with them")
+                raise Refusal(409, "The recipient was removed, along with the message text.")
             if r["account"] not in chat_apps():
-                raise Refusal(409, f"the account {r['account']} is not in chat_apps")
+                raise Refusal(409, f"The account {r['account']} isn’t connected to a chat app.")
             with transaction():
                 t0 = now()
                 # B5 piece 0w: an agent's message of a conversation goes again only after a first line of its chat
@@ -3140,9 +3152,9 @@ class UiRoutes:
                 return telegram_invite_read(self, data)
             self.only(data, ("purpose", "app"))
             if data.get("purpose") != "owner":
-                raise ValueError("purpose must be owner or invite")
+                raise ValueError("Choose owner access or an invitation.")
             if data.get("app") not in CHAT_APP_NAMES:
-                raise ValueError("app must be discord, telegram or whatsapp")
+                raise ValueError("Choose Discord, Telegram or WhatsApp.")
             if not outside_bind_allowed(hand, "owner_code"):
                 # a REFUSED row of the hub's, which the board's count of refusals takes, counted (hand_refused), so
                 # that a tool that tries again and again does not fill the log
@@ -3184,7 +3196,7 @@ class UiRoutes:
                              "role_access"))
             pid = data.get("id")
             if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or pid < 1):
-                raise ValueError("id must be the number of a person on the People page")
+                raise ValueError("Choose someone from the People page.")
             if data.get("delete") is not None:
                 if data["delete"] is not True or pid is None or set(data) - {"request_id", "db", "id", "delete"}:
                     raise ValueError("a removal is id and delete: true, and nothing else")
@@ -3211,7 +3223,7 @@ class UiRoutes:
                 body["daily"] = person_daily_value(data["daily"])
             if "blocked" in data:
                 if not isinstance(data["blocked"], bool):
-                    raise ValueError("blocked must be true or false")
+                    raise ValueError("Choose whether to block access.")
                 body["blocked"] = data["blocked"]
             if "handles" in data:
                 if not new:
@@ -3319,7 +3331,7 @@ class UiRoutes:
             body = person_handle_fields(data)
             if data.get("delete") is not None:
                 if data["delete"] is not True:
-                    raise ValueError("delete must be true")
+                    raise ValueError("Confirm that you want to delete this item.")
                 body["delete"] = True
             # UI-API.md 1.395: a handle binds a stranger's account to the person, so only the owner's own hand adds
             # one (a Founderizer row binds nothing until the owner's invite); a removal stays open to each hand
@@ -3342,7 +3354,7 @@ class UiRoutes:
             if body.get("delete"):
                 if not q1("SELECT 1 FROM person_handles WHERE app=? AND handle=? AND person=?",
                           (body["app"], body["handle"], pid)):
-                    raise Refusal(404, "this person has no such handle")
+                    raise Refusal(404, "This person doesn't have that username.")
                 with transaction():
                     if body["app"] == BUILT_IN_APP:         # D24: its link's rows, also with no Teams file
                         links = teams_part("person_links")  # Teams design 4, S8: the part ends the link first
@@ -3400,7 +3412,8 @@ class UiRoutes:
             for field in ("name", "rename"):
                 value = data.get(field)
                 if (field == "name" or field in data) and not (isinstance(value, str) and ROLE_NAME.fullmatch(value)):
-                    raise ValueError(f"{field} must be 2 to 31 characters a-z 0-9 - that start with a letter")
+                    raise ValueError(f"{field} must start with a letter and contain 2 to 31 characters. Use only "
+                                     "lowercase letters a–z, numbers 0–9 and hyphens.")
             name = data["name"]
             if data.get("delete") is not None:
                 if data["delete"] is not True or set(data) - {"request_id", "db", "name", "delete"}:
@@ -3413,18 +3426,19 @@ class UiRoutes:
                 body["prompt"] = goal_text(data["prompt"], "prompt", ROLE_PROMPT_MAX)
             if "tools" in data:
                 if not isinstance(data["tools"], bool):
-                    raise ValueError("tools must be true or false")
+                    raise ValueError("Choose whether to enable tools.")
                 body["tools"] = data["tools"]
             if "daily" in data:
                 daily = data["daily"]
                 if daily is not None and (isinstance(daily, bool) or not isinstance(daily, int) or
                                           not 0 <= daily <= PERSON_DAILY_MAX):
-                    raise ValueError(f"daily must be 0 to {PERSON_DAILY_MAX} messages a day, or null for no limit")
+                    raise ValueError(f"Set a daily limit of 0 to {PERSON_DAILY_MAX} messages, or leave it blank for no "
+                                     "limit.")
                 body["daily"] = daily
             if "access" in data:        # Founderizer for Teams, design 3: the part checks the set, or design 1 refuses
                 body["access"] = teams_part("role_sets", need=True).access_body(data["access"])
             if len(body) == 1:
-                raise ValueError("give prompt, tools, daily or rename to write, or delete: true")
+                raise ValueError("Change the instructions, tools, daily limit or name, or choose Delete.")
             return body
 
         def act(body):
@@ -3432,11 +3446,11 @@ class UiRoutes:
             old = q1("SELECT * FROM roles WHERE name=?", (name,))
             if body.get("delete"):
                 if not old:
-                    raise Refusal(404, "no such role")
+                    raise Refusal(404, "Couldn’t find this role.")
                 held = q1("SELECT COUNT(*) n FROM people WHERE role=?", (name,))["n"]
                 if held:
-                    raise Refusal(409, f"{held} {'person holds' if held == 1 else 'people hold'} the role {name}: "
-                                       f"give them another role first")
+                    raise Refusal(409, f'{held} {"person has" if held == 1 else "people have"} the role {name}. '
+                                       f'Assign a different role first.')
                 with transaction():
                     DB.execute("DELETE FROM roles WHERE name=?", (name,))
                     DB.execute("DELETE FROM role_sets WHERE role=?", (name,))     # its set, with or without Teams
@@ -3455,13 +3469,13 @@ class UiRoutes:
                 raise Refusal(400, str(e)) from None
             new = body.get("rename", name)
             if not old and new != name:
-                raise Refusal(404, "no such role")
+                raise Refusal(404, "Couldn’t find this role.")
             if not old and ("prompt" not in body or "tools" not in body):
-                raise Refusal(400, "a new role needs prompt and tools")
+                raise Refusal(400, "Add instructions and tools for the new role.")
             if not old and q1("SELECT COUNT(*) n FROM roles")["n"] >= ROLES_MAX:
-                raise Refusal(409, f"this fleet already has {ROLES_MAX} roles")
+                raise Refusal(409, f"Your team already has {ROLES_MAX} roles.")
             if new != name and q1("SELECT 1 FROM roles WHERE name=?", (new,)):
-                raise Refusal(409, f"there is a role {new} already")
+                raise Refusal(409, f"A role named {new} already exists.")
             role = {"prompt": old["prompt"], "tools": bool(old["tools"]), "daily": old["daily"]} if old else \
                 {"daily": None}
             role.update({k: v for k, v in body.items() if k in ("prompt", "tools", "daily")})
@@ -3540,15 +3554,16 @@ class UiRoutes:
                 raise ValueError("only_unset is true or false")
             changes = data.get("settings", {})
             if not isinstance(changes, dict) or not changes and "runtime_facts" not in data:
-                raise ValueError("settings must map one setting or more to a value, or to null for its default")
+                raise ValueError("Change at least one setting or restore its default value.")
             for key, value in changes.items():
                 if key not in SETTINGS:
-                    raise ValueError(f"no setting {key[:60]!r}; the settings are {', '.join(SETTINGS)}")
+                    raise ValueError(f"There’s no setting named “{key[:60]!r}”. Available settings: "
+                                     f"{', '.join(SETTINGS)}.")
                 if value is not None:
                     try:
                         changes[key] = SETTINGS[key][1](value)
                     except ValueError as e:
-                        raise ValueError(f"{key} {e}") from None
+                        raise ValueError(f"{key}: {e}") from None
             facts = runtime_facts_changes(data["runtime_facts"]) if "runtime_facts" in data else {}
             return {"settings": changes, "runtime_facts": facts, "only_unset": data.get("only_unset", False)}
         def act(body):
@@ -3571,7 +3586,7 @@ class UiRoutes:
             where, args = where + ["agent=?"], args + [query["agent"]]
         if query.get("person"):
             if not str(query["person"]).isdigit():
-                return self.json(400, {"error": "person must be a person's number"})
+                return self.json(400, {"error": "Enter the person’s number."})
             where, args = where + ["person=?"], args + [int(query["person"])]
         rows = q("SELECT * FROM conversations" + (" WHERE " + " AND ".join(where) if where else "") +
                  " ORDER BY last DESC LIMIT 200", tuple(args))
@@ -3594,7 +3609,7 @@ class UiRoutes:
             return self.json(400, {"error": PAGE_REFUSED})
         c = q1("SELECT * FROM conversations WHERE id=?", (cid,))
         if not c:
-            return self.json(404, {"error": "no such conversation"})
+            return self.json(404, {"error": "Couldn’t find this conversation."})
         # W1 piece 2: no hub line of a press of an own_work act, which is for the agent's window (OWN_WORK_NOT_LINE)
         rows, more = page_rows(f"SELECT * FROM conversation_messages WHERE conversation=? AND {OWN_WORK_NOT_LINE}",
                                (cid,), words)
@@ -3618,7 +3633,7 @@ class UiRoutes:
         def act(body):
             c = q1("SELECT * FROM conversations WHERE id=?", (cid,))
             if not c:
-                raise Refusal(404, "no such conversation")
+                raise Refusal(404, "Couldn’t find this conversation.")
             state = "paused" if body["action"] == "pause" else "open"
             q("UPDATE conversations SET state=? WHERE id=?", (state, cid))
             log("owner", f"{body['action']}d C-{cid}")
@@ -3630,16 +3645,16 @@ class UiRoutes:
         def read(data):
             self.only(data, ("app", "id", "delete"))
             if data.get("app") not in CHAT_APP_NAMES:
-                raise ValueError("app must be discord, telegram or whatsapp")
+                raise ValueError("Choose Discord, Telegram or WhatsApp.")
             if not isinstance(data.get("id"), str) or not 1 <= len(data["id"]) <= 200:
-                raise ValueError("id must be the handle's ID")
+                raise ValueError("Choose a saved username.")
             if data.get("delete") is not True:
-                raise ValueError("delete must be true: this version only removes owner handles")
+                raise ValueError("In this version, you can only remove the owner’s usernames.")
             return {"app": data["app"], "id": data["id"], "delete": True}
 
         def act(body):
             if not q1("SELECT 1 FROM owner_handles WHERE app=? AND id=?", (body["app"], body["id"])):
-                raise Refusal(404, "no such owner handle")
+                raise Refusal(404, "Couldn’t find this username for the owner.")
             with transaction():
                 before = licence_before()
                 DB.execute("DELETE FROM owner_handles WHERE app=? AND id=?", (body["app"], body["id"]))
@@ -3656,7 +3671,7 @@ class UiRoutes:
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
         if not re.fullmatch(r"[1-9][0-9]*", task_id):
-            return self.json(400, {"error": "invalid task id"})
+            return self.json(400, {"error": "Choose a valid task."})
         task = q1("SELECT * FROM tasks WHERE id=?", (int(task_id),))
         if not task:
             return self.json(404, refusal_words.answer("no_such_task"))
@@ -3670,9 +3685,9 @@ class UiRoutes:
                 {k: v for k, v in a.items() if k != "content"} for a in artifacts]), headers)
         item = next((a for a in artifacts if a["path"] == query.get("path")), None)
         if not item:
-            return self.json(404, {"error": "output is not a checked task reference"})
+            return self.json(404, {"error": "Founderizer couldn’t verify which task this result belongs to."})
         if item["commit"] != query.get("commit"):
-            return self.json(409, {"error": "output revision changed; reload the output list"})
+            return self.json(409, {"error": "This result has changed. Refresh the results list."})
         headers.update({"X-Fleet-DB": generation, "X-Fleet-Task": str(task["id"]),
                         "X-Fleet-Commit": item["commit"]})
         return self.send(200, item["content"], item["mime"], headers)
@@ -3760,8 +3775,8 @@ class UiRoutes:
         if query.get("db") != kv_get("db_id"):
             return self.json(409, refusal_words.answer("hub_changed"))
         if not (isinstance(sha, str) and BLOB_SHA.fullmatch(sha)) or sha not in blobs_named():
-            return self.json(404, {"error": "no such stored file"})
-        return self.blob_out(sha, "no such stored file")
+            return self.json(404, {"error": "Couldn’t find this saved file."})
+        return self.blob_out(sha, "Couldn’t find this saved file.")
 
     def ui_need_takeover(self, need_id):
         """POST /ui/needs/<id>/takeover (owner feature takeover_linux, build plan 04 S6): his press of Take over on a
@@ -3774,12 +3789,12 @@ class UiRoutes:
         # The owner's Mac only, which opens the tunnel: here, and not only in device_may, which reads the path as it
         # came, where the router reads /ui/needs//12/takeover and /ui/needs/12/%74akeover as this route too
         if self.ui_device is not None:      # the device that ui_allowed checked, before device_allowed's wait
-            return self.json(403, {"error": "an agent's screen opens from the owner's Mac, not from a device"})
+            return self.json(403, {"error": "Open the agent’s screen from the owner’s Mac."})
         if len(self.body()) > 4096:
-            return self.json(413, {"error": "request is too large"})
+            return self.json(413, {"error": "There’s too much to send at once. Try sending less at a time."})
         data = self.form()
         if not isinstance(data, dict) or set(data) - {"db"}:
-            return self.json(400, {"error": "send only db"})
+            return self.json(400, {"error": "This request takes only the workspace ID (db)."})
         if data.get("db") is not None and data["db"] != kv_get("db_id"):
             return self.json(409, refusal_words.answer("hub_changed"))
         try:
@@ -3819,13 +3834,13 @@ class UiRoutes:
         except Refusal as e:
             return self.json(e.status, refusal_body(e))
         if not CFG.get("cloud_ca_dir"):
-            return self.json(503, {"error": "cloud CA is not configured on this hub"})
+            return self.json(503, {"error": "Founderizer isn’t set up for cloud connections yet."})
         try:
             data = json.loads((self.body() or b"{}").decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            return self.json(400, {"error": "invalid JSON body"})
+            return self.json(400, {"error": "Founderizer couldn’t read the information you sent. Try again."})
         if not isinstance(data, dict):
-            return self.json(400, {"error": "body must be a JSON object"})
+            return self.json(400, {"error": "Founderizer couldn’t read the information you sent. Try again."})
         if data.get("db") != kv_get("db_id"):
             return self.json(409, refusal_words.answer("hub_changed"))
         role = data.get("role")
@@ -3838,9 +3853,9 @@ class UiRoutes:
                 return self.json(400, {"error": "owner role certificate must use device='owner'"})
         elif role == "device":
             if not isinstance(device, str) or device not in owner_devices():
-                return self.json(400, {"error": "device must be an enrolled owner device"})
+                return self.json(400, {"error": "Choose a device registered to the owner."})
         else:
-            return self.json(400, {"error": "role must be owner or device"})
+            return self.json(400, {"error": "Choose Owner or Device."})
         binding, bound = data.get("owner_binding"), None
         if binding is not None:
             if role != "owner":
@@ -3867,7 +3882,7 @@ class UiRoutes:
         if role == "device":
             before_key = owner_device_key(device)
             if before_key is None:
-                return self.json(400, {"error": "device must hold an active device key before cloud cert enroll"})
+                return self.json(400, {"error": "This device needs an active access key before you can connect it to the cloud."})
             before_key_sha = before_key["sha256"]
         try:
             # Sign outside kit_lock() so OpenSSL subprocess never blocks hub.LOCK; re-verify atomically under kit_lock().
@@ -3882,7 +3897,7 @@ class UiRoutes:
                     or after_key is None
                     or after_key["sha256"] != before_key_sha
                 ):
-                    return self.json(409, {"error": "device was removed or re-keyed while enrolling its cloud certificate"})
+                    return self.json(409, {"error": "Cloud setup stopped because the device was removed or its access key changed."})
                 cloud_cert_register(issued["tbs_sha256"], device, role, issued["cn"], issued["not_after"],
                                     owner_key_sha256=bound)
         except ValueError as e:
@@ -3902,9 +3917,9 @@ class UiRoutes:
         try:
             data = json.loads((self.body() or b"{}").decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            return self.json(400, {"error": "invalid JSON body"})
+            return self.json(400, {"error": "Founderizer couldn’t read the information you sent. Try again."})
         if not isinstance(data, dict):
-            return self.json(400, {"error": "body must be a JSON object"})
+            return self.json(400, {"error": "Founderizer couldn’t read the information you sent. Try again."})
         if data.get("db") != kv_get("db_id"):
             return self.json(409, refusal_words.answer("hub_changed"))
         tbs, device = data.get("tbs_sha256"), data.get("device")
@@ -3918,8 +3933,8 @@ class UiRoutes:
                 else:
                     count = cloud_cert_revoke_device_rows(str(device), ts) + cloud_cert_descendants_revoked(ts)
                 if count and cloud_mode() and not cloud_owner_live(ts):
-                    raise Refusal(409, "this would revoke the last live owner certificate of this Founderizer Cloud "
-                                       "hub: renew or enroll another one first", extra={"code": "last_owner_cert"})
+                    raise Refusal(409, "This would remove the owner’s last way into the workspace. Set up a separate "
+                                       "owner certificate first.", extra={"code": "last_owner_cert"})
         except ValueError as e:
             return self.json(400, refusal_words.refusal_body(e))
         except Refusal as e:
@@ -3937,10 +3952,10 @@ class UiRoutes:
         try:
             data = json.loads((self.body() or b"{}").decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            self.json(400, {"error": "invalid JSON body"})
+            self.json(400, {"error": "Founderizer couldn’t read the information you sent. Try again."})
             return None
         if not isinstance(data, dict):
-            self.json(400, {"error": "body must be a JSON object"})
+            self.json(400, {"error": "Founderizer couldn’t read the information you sent. Try again."})
             return None
         extra = sorted(set(data) - set(fields))
         if extra:
@@ -3968,7 +3983,7 @@ class UiRoutes:
         if cert is None:
             return
         if not CFG.get("cloud_ca_dir"):
-            return self.json(503, {"error": "cloud CA is not configured on this hub"})
+            return self.json(503, {"error": "Founderizer isn’t set up for cloud connections yet."})
         data = self.cloud_form(("csr_pem", "db"))
         if data is None:
             return
@@ -4001,7 +4016,7 @@ class UiRoutes:
         the owner's key for an owner certificate, or that device's key: a key that does not match is refused, never
         taken as absent."""
         if self.headers.get_all("Origin") or self.headers.get_all("Sec-Fetch-Site"):
-            self.json(403, {"error": "browser origins are not accepted"})
+            self.json(403, {"error": "Open Founderizer to do this. This action isn’t available in a web browser."})
             return None
         expected = getattr(self.server, "cloud_gate_uid", None)
         if (expected is None and cloud_mode()) or \
@@ -4047,10 +4062,10 @@ class UiRoutes:
         except Refusal as e:
             return self.json(e.status, refusal_body(e))
         if not cloud_mode():
-            return self.json(409, {"error": "a device pairs with its certificate on a Founderizer Cloud hub only",
+            return self.json(409, {"error": "You can connect a device this way only in Founderizer Cloud.",
                                    "code": "not_cloud"})
         if not CFG.get("cloud_ca_dir"):
-            return self.json(503, {"error": "cloud CA is not configured on this hub"})
+            return self.json(503, {"error": "Founderizer isn’t set up for cloud connections yet."})
         data = self.cloud_form(("db", "kind", "csr_pem", "label", "days", "request_id"))
         if data is None:
             return
@@ -4075,15 +4090,15 @@ class UiRoutes:
                 return self.json(201, again, {"Cache-Control": "no-store"})
         kind, label, days = data.get("kind"), data.get("label"), data.get("days", CLOUD_CERT_DAYS)
         if kind not in OWNER_DEVICE_KINDS:
-            return self.json(400, {"error": f"kind is one of {', '.join(sorted(OWNER_DEVICE_KINDS))}"})
+            return self.json(400, {"error": f"Choose one of these types: {', '.join(sorted(OWNER_DEVICE_KINDS))}."})
         if label is not None and not (isinstance(label, str) and 1 <= len(label) <= 40 and label.strip() == label
                                       and "\n" not in label):
-            return self.json(400, {"error": "label must be 1 to 40 characters on one line"})
+            return self.json(400, {"error": "Enter a label of 1 to 40 characters on one line."})
         if type(days) is not int or not 1 <= days <= 365:
-            return self.json(400, {"error": "days must be between 1 and 365"})
+            return self.json(400, {"error": "Enter a number of days from 1 to 365."})
         taken = owner_devices()
         if len(taken) >= OWNER_DEVICE_LIMIT:
-            return self.json(409, {"error": f"the owner has {OWNER_DEVICE_LIMIT} devices already: remove one first"})
+            return self.json(409, {"error": f"The owner already has {OWNER_DEVICE_LIMIT} devices. Remove one before adding another."})
         device, named = device_name_free(kind, taken)
         try:
             issued = cloud_hub.issue_device_cert(CFG["cloud_ca_dir"], data.get("csr_pem"), device, days=days,

@@ -4571,6 +4571,9 @@ def team_plan_after(nid, need, mark):
         raise TeamPassing("The hub cannot read team.json now.", "the hub cannot read its configuration now")
     team = json.loads(data)
     removed, added, done = after.get("removed"), after.get("added"), None
+    given_repos = [what for kind, what in (resource_parts(rid) for rid, _ in (added or {}).get("access") or [])
+                   if kind == "repo"]
+    before = readiness_holders_before(given_repos)
     if removed:
         n = removed["agent"]
         old = read_row("SELECT id FROM server_jobs WHERE agent=? AND kind='remove' AND created>=? ORDER BY id DESC "
@@ -4592,6 +4595,12 @@ def team_plan_after(nid, need, mark):
             with transaction():
                 for rid, level in given:
                     resource_record(rid, n, level, "owner", commit, t0)
+        for held in before.values():    # the agent is new with this plan, also at a second run of these steps
+            held.pop(n, None)
+        try:                            # route "import" of a project's readiness record (G-19 step 5): checks only read
+            readiness_granted(before)
+        except Exception:
+            print_fault()
         first = first_agent_after(n, team)
         if not kv_get(AGENT_FIRST_MESSAGE + n):
             # it writes to the owner first, once (agent_first_message_sweep); the first agent does not, because the

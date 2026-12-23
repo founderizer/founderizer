@@ -3468,7 +3468,7 @@ class DriveFolders(GoogleHub):
         self.assertNotIn("drive_folders", json.loads((self.root / "kit" / "team.json").read_text())["agents"]["ops"])
         bad = json.loads(json.dumps(team))
         bad["agents"]["ops"]["google"] = {"drive": {"account": EMAIL2, "level": "write"}}
-        with self.assertRaisesRegex(ValueError, "higher than the whole Drive"):
+        with self.assertRaisesRegex(ValueError, "already has access to all of Google Drive"):
             hub.validate_team(bad)
         bad["agents"]["ops"]["drive_folders"]["folders"] = {"root": "write_shared"}
         with self.assertRaisesRegex(ValueError, "drive_folders"):

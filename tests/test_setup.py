@@ -200,7 +200,7 @@ class Setup(OwnerAPI):
         team["agents"]["vps"]["screen"] = {"model": "gpt-6-luna"}
         with self.assertRaises(ValueError) as refused:          # screen settings need a screen runtime
             hub.validate_team(team)
-        self.assertIn("screen settings need a screen runtime", str(refused.exception))
+        self.assertIn("Choose an AI for screen access before changing the screen settings", str(refused.exception))
         team["agents"]["vps"]["screen_command"] = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
         hub.validate_team(team)
 

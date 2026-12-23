@@ -861,12 +861,12 @@ class Capacity(OwnerAPI):
         team["agents"]["big"]["machine"] = "spare"
         with self.assertRaises(ValueError) as refused:
             hub.validate_team(team)
-        self.assertIn("have one address", str(refused.exception))
+        self.assertIn("have the same address", str(refused.exception))
         team["agents"]["big"]["machine"] = "vps"
         team["addresses"]["vps"] = team["addresses"]["owner"]
         with self.assertRaises(ValueError) as refused:
             hub.validate_team(team)
-        self.assertIn("the owner's address", str(refused.exception))
+        self.assertIn("would use the owner’s address", str(refused.exception))
 
     # ---- an allowance that is seen before it is spent
     def week(self, used, hours_left, agent="manager", key=MANAGER, label="7 days"):

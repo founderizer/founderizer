@@ -134,7 +134,8 @@ class NotShared(HubService, Servers):
         # the first agent of a new Mac is named with its join code: refused there, before the Mac's setup starts
         status, refused = self.owner("/ui/servers/join", kind="mac", agent="watch", runtime="claude")
         self.assertEqual((status, refused.get("error")),
-                         (400, "Founderizer uses the name watch itself on a server. Choose another name."))
+                         (400, "Founderizer reserves the name watch for its own use on servers. Choose another "
+                               "name."))
         self.assertEqual(self.owner("/ui/servers/join", kind="mac", agent="watcher", runtime="claude")[0], 200)
         self.assertEqual((hub.FLEET_OWN_NAMES, hub.FLEET_OWN_STARTS),
                          (hubsetup.FLEET_OWN_NAMES, hubsetup.FLEET_OWN_STARTS))
@@ -276,7 +277,7 @@ class Shared(HubService, Servers):
         team["agents"]["git"] = {"role": "worker", "runtime": "codex", "machine": "hub", "can": ["shell"]}
         with self.assertRaises(ValueError) as refused:
             hub.validate_team(team)
-        self.assertIn("agent git: the hub uses the name git itself on its own server, which takes agents",
+        self.assertIn("Rename git or choose another server. Founderizer already uses the name git on this server.",
                       str(refused.exception))
         team["addresses"]["spare"] = NEW
         team["agents"]["git"]["machine"] = "spare"      # on another server the name is the agent's own business
@@ -285,8 +286,8 @@ class Shared(HubService, Servers):
         team["agents"]["git"]["machine"] = "hub"        # and a hub without the word has no such rule, as before: it
         with self.assertRaises(ValueError) as refused:  # takes no worker there at all (one OS user for each agent)
             hub.validate_team(team)
-        self.assertNotIn("uses the name git itself", str(refused.exception))
-        self.assertIn("no agent but the manager runs there", str(refused.exception))
+        self.assertNotIn("already uses the name git on this server", str(refused.exception))
+        self.assertIn("Only the manager can run there", str(refused.exception))
         status, receipt = self.add_agent(server="hub", agent="scout", runtime="codex")
         self.assertEqual(status, 200, receipt)
         team = self.origin_team()
@@ -521,7 +522,8 @@ class Later(HubService, Servers):
         self.assertEqual((status, other["step"], self.origin_team()["shape"]), (200, "each", {"step": "each"}))
         self.assertNotEqual(other["revision"], answer["revision"])
         # what the command refuses: another word, a field that it does not know, and a team.json that moved
-        self.assertEqual(self.shape("three")[0], 400)
+        status, refused = self.shape("three")
+        self.assertEqual((status, refused["error"]), (400, "Choose 1 server, 2 servers, or a server for each agent."))
         self.assertEqual(self.owner("/ui/servers/shape", base_sha256=self.team_sha(), step="two", shared=True)[0], 400)
         status, moved = self.shape("two", base=answer["sha256"])
         self.assertEqual((status, moved["sha256"]), (409, self.team_sha()))

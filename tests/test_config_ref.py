@@ -3530,7 +3530,7 @@ class ConfigRef(OwnerAPI):
         with self.assertRaises(hub.Refusal) as caught:
             hub.reload_team(pushed)
         self.assertEqual(caught.exception.status, 409)
-        self.assertIn("configuration ref", str(caught.exception))
+        self.assertIn("settings source Founderizer uses", str(caught.exception))
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), self.seeded)
 
     def test_the_reload_takes_only_the_hub_s_own_commits_of_the_configuration_ref(self):
@@ -3548,7 +3548,7 @@ class ConfigRef(OwnerAPI):
         with self.assertRaises(hub.Refusal) as caught:
             hub.reload_team(pushed)
         self.assertEqual(caught.exception.status, 409)
-        self.assertIn(f"holds commits that this hub did not make ({pushed[:12]})", str(caught.exception))
+        self.assertIn(f"contains changes made outside Founderizer ({pushed[:12]})", str(caught.exception))
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), self.seeded)
         self.assertEqual(hub.reload_team(own)["revision"], own)
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), own)

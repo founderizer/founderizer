@@ -1299,12 +1299,12 @@ class TeamRules(unittest.TestCase):
         with patch.dict(hub.CFG, clear=True):
             self.assertFalse(hub.cloud_mode())
             self.assertIsNone(hub.team_problem(team))
-            for where, name, value, said in (("owner_devices", "iphone", "", "owner device iphone"),
-                                             ("owner_devices", "pc", hub.CLOUD_OWNER, "owner device pc"),
-                                             ("addresses", "owner", "", "the address of owner"),
-                                             ("addresses", "worker-1", hub.CLOUD_OWNER, "the address of worker-1"),
+            for where, name, value, said in (("owner_devices", "iphone", "", "owner's device (iphone)"),
+                                             ("owner_devices", "pc", hub.CLOUD_OWNER, "owner's device (pc)"),
+                                             ("addresses", "owner", "", "network address for owner"),
+                                             ("addresses", "worker-1", hub.CLOUD_OWNER, "network address for worker-1"),
                                              ("addresses", "worker-1", hub.CLOUD_DEVICE_ADDRESS,
-                                              "the address of worker-1")):
+                                              "network address for worker-1")):
                 bad = json.loads(json.dumps(team))
                 if where == "owner_devices":
                     bad[where][name]["address"] = value

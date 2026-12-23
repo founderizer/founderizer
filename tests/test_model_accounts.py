@@ -1287,7 +1287,7 @@ class ModelAccounts(OwnerAPI):
                 409, "Founderizer no longer has this key or address. Start again from Add agent.", "placement"))
         # Grok with no account stays refused: Grok Build by a plan's sign-in is step 4.
         code, said = self.add("app-6", runtime="grok")
-        self.assertEqual((code, said["error"]), (400, "runtime must be codex or claude"))
+        self.assertEqual((code, said["error"]), (400, "Choose ChatGPT or Claude."))
         self.assertNotIn("gem-3", self.stored()["agents"])
         self.assertEqual(hub.q("SELECT * FROM server_jobs"), [])
 

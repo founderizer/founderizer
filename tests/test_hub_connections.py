@@ -587,7 +587,7 @@ class Connections(OwnerAPI):
             self.assertEqual(data.count(b"HTTP/1.1 "), 1, (case, data[:600]))       # one answer alone
             self.assertTrue(ended, f"{case}: the connection stayed open")
             self.assertIsNone(hub.q1("SELECT id FROM attachments WHERE name='smuggled.txt'"), case)
-            self.assertEqual(json.loads(rest), {"error": "hub error"}, case)
+            self.assertEqual(json.loads(rest), {"error": "Founderizer error"}, case)
             raw.close()
 
     def test_file_bodies_that_trickle_hold_only_their_share_of_the_places(self):

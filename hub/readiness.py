@@ -1490,15 +1490,16 @@ def readiness_map_scope(project, scope, repos, t0=None):
 
 
 def readiness_granted(before, t0=None):
-    """Route "import": the owner (the team page, save_repo) or the manager (grant_access) changed who holds
-    repositories that the fleet had not made. before: readiness_holders_before. Each one that
-    an agent holds now and did not, or holds at a higher level, opens its project's record, in the project that holds
-    it already, else in one of its own name; a second grant adds no row, and a taking back or a lower level opens
-    nothing (readiness_grants_changed records those). The project's agents are, in a new record, every agent that holds
-    the repository now, else the ones that gained it; the one with the most access first (an earlier holder before a
-    new one of its level), which is the responsible of the rows; and the agent above that one. The manager gets at most
-    one message for the call (readiness_say_many). A fault of one repository is printed and stops no other. Returns the
-    answers of readiness_open, one for each repository that opened or joined a record."""
+    """Route "import": the owner (the team page, save_repo; Give on a card, need_give_press; the yes to a plan that
+    adds an agent, team_plan_after) or the manager (grant_access) changed who holds repositories that the fleet had
+    not made. before: readiness_holders_before. Each one that an agent holds now and did not, or holds at a higher
+    level, opens its project's record, in the project that holds it already, else in one of its own name; a second
+    grant adds no row, and a taking back or a lower level opens nothing (readiness_grants_changed records those). The
+    project's agents are, in a new record, every agent that holds the repository now, else the ones that gained it;
+    the one with the most access first (an earlier holder before a new one of its level), which is the responsible of
+    the rows; and the agent above that one. The manager gets at most one message for the call (readiness_say_many). A
+    fault of one repository is printed and stops no other. Returns the answers of readiness_open, one for each
+    repository that opened or joined a record."""
     known, levels, out, t0 = agents(), RESOURCE_LEVELS["repo"], [], t0 or now()
     for repo, was in before.items():
         try:

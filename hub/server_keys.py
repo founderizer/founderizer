@@ -372,6 +372,7 @@ AGENT_COLUMNS = (
     ("page_shares", "agent"),               # artifacts stage 1: an agent granted read/write access to an artifact
     ("page_keeper_bytes", "agent"),         # artifacts stage 1: the bytes of the artifacts that the agent keeps
     ("company_layout", "agent"),            # Living Company canvas: persisted (x, y) node coordinates
+    ("repo_writers", "agent"),              # B-374: who ever held write or deploy on a repository, under the new name
     ("owner_knowledge_shares", "anchor"))   # Wave 2B: manager/lead anchor sharing an owner knowledge file to its subtree
 # The tables with one row for each agent. A row under the new name is what an agent of that name left before it
 # was removed by hand, so it goes first, and the renamed agent's own row takes the name.
@@ -1243,6 +1244,7 @@ AGENT_REMOVAL = {
     ("signin_records", "agent"): "team",        # build plan 04, S5: the sites of its sign-ins in its own browser
     ("review_verdicts", "agent"): "stays", ("review_tasks", "lead"): "stays",     # review plan R1: a verdict as given
     ("review_tasks", "builder"): "stays",
+    ("repo_writers", "agent"): "stays",         # B-374: an agent that left could still have written what is in review
     ("notes", "agent"): "stays", ("needs", "answered_by"): "stays", ("reports", "decided_by"): "stays", ("prompts", "agent"): "stays",
     ("prompts", "by"): "stays", ("rules", "by"): "stays", ("need_talk", "who"): "stays", ("sealed", "sender"): "stays",
     ("log", "agent"): "stays", ("holds", "by"): "stays", ("holds", "released_by"): "stays", ("outcomes", "by"): "stays",

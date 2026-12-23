@@ -1139,7 +1139,7 @@ class Refusals(WithServer):
         client = self.started()
         with self.assertRaises(Refused) as caught:
             client.call("fleet_overview")
-        self.assertIn("is not owner's machine", str(caught.exception))
+        self.assertIn("isn't the computer assigned to owner", str(caught.exception))
         self.assertIn("the Mac whose address is", str(caught.exception))
         with self.assertRaises(Refused):
             client.call("send_message", text="Anything")
@@ -1205,8 +1205,8 @@ class Refusals(WithServer):
         client = self.started()
         for name, args, words in (
                 ("add_agent", {"server": "mini", "agent": "scout", "runtime": "grok", "role": "worker"},
-                 "runtime must be codex or claude"),
-                ("add_machine", {"kind": "pi"}, "kind must be linux or mac"),
+                 "Choose ChatGPT or Claude."),
+                ("add_machine", {"kind": "pi"}, "Choose Linux or Mac."),
                 ("grant_access", {"resource": "repo:acme/web", "agent": "nobody", "level": "read"},
                  "no such agent"),
                 ("sign_in_machine", {"agent": "vps", "runtime": "grok"}, "Grok needs no sign-in"),
@@ -4815,7 +4815,7 @@ class Admin(WithServer):
         self.assertTrue(client.call("fleet_read", page="settings")["settings"]["contacts.v2"]["value"])
         with self.assertRaises(Refused) as caught:
             client.call("save_settings", settings={"contacts.v2": "on"})
-        self.assertIn("(400): contacts.v2 must be true or false", str(caught.exception))
+        self.assertIn("(400): contacts.v2: Choose Yes or No.", str(caught.exception))
         client.call("save_settings", settings={"contacts.v2": None})
         self.assertNotIn("settings", self.team_file())
 
@@ -4849,10 +4849,10 @@ class Admin(WithServer):
         self.assertEqual(client.call("start_manager_session", agent="manager")["state"], "requested")
         with self.assertRaises(Refused) as caught:
             client.call("start_manager_session", agent="studio")
-        self.assertIn("only the manager has a standing session", str(caught.exception))
+        self.assertIn("Only the manager can keep a session running between tasks.", str(caught.exception))
         with self.assertRaises(Refused) as caught:
             client.call("reload_team", revision="not-a-revision")
-        self.assertIn("revision must be a commit id", str(caught.exception))
+        self.assertIn("Choose a valid saved version.", str(caught.exception))
 
 
 class Boundary(WithServer):
@@ -4888,7 +4888,7 @@ class Boundary(WithServer):
         team["addresses"]["mac-studio"] = team["addresses"]["owner"]
         with self.assertRaises(ValueError) as caught:
             hub.validate_team(team)
-        self.assertIn("would be on the owner's address", str(caught.exception))
+        self.assertIn("Agent studio would use the owner’s address.", str(caught.exception))
 
         # The owner's phones are trusted by their own address too (device_allowed), so the same invariant holds
         # there. The hub refuses that collision from the device's side, which comes first in validate_team: no
@@ -4900,7 +4900,7 @@ class Boundary(WithServer):
                                                "address": team["addresses"][machine]}}
             with self.assertRaises(ValueError) as caught:
                 hub.validate_team(team)
-            self.assertIn("has the address of a machine", str(caught.exception), machine)
+            self.assertIn("uses the same address as a computer", str(caught.exception), machine)
 
     def test_no_agent_gets_the_hubs_own_public_address_as_a_server(self):
         """The connected apps (the build specification of the MCP address): the hub's own MCP address is the owner's,
@@ -4914,7 +4914,7 @@ class Boundary(WithServer):
             with self.subTest(url=url):
                 team = self.live()
                 team["mcp"] = {"x": {"title": "X", "url": url}}
-                with self.assertRaisesRegex(ValueError, "this hub's own public MCP address"):
+                with self.assertRaisesRegex(ValueError, "is reserved for the owner. Agents can’t use it"):
                     hub.validate_team(team)
         # The owner's own MCP server on the hub machine is no connected app: another port, the short name, or http on
         # the hub's own loopback (lifecycle.mcp_address takes http only there)
@@ -4982,7 +4982,7 @@ class Boundary(WithServer):
                            ("save_mcp_server", {"name": "founderizer", "delete": True})):
             with self.assertRaises(Refused) as caught:
                 client.call(name, **args)
-            self.assertIn("is not owner's machine", str(caught.exception), name)
+            self.assertIn("isn't the computer assigned to owner", str(caught.exception), name)
             self.assertIn("the Mac whose address is", str(caught.exception), name)
         self.assertEqual(hub.agents()["studio"].get("repos") or {}, {})
 
@@ -5162,7 +5162,7 @@ class SecretGive(WithServer):
         client = self.started()
         for ref, level, words in ((self.ABSENT, "use", "no such secret"),
                                   (self.LOGIN, "read", "only an API key can be read"),
-                                  ("bws://no-reference", "use", "login must be a bws://<uuid> reference"),
+                                  ("bws://no-reference", "use", "Choose a saved login from Secrets."),
                                   (self.REF, "write", "grant must be use, read or null")):
             self.routes.clear()
             with self.assertRaises(Refused) as caught:

@@ -213,8 +213,8 @@ class Move(Servers):
         status, answer = self.move("vps", server="box")
         # one OS user for each agent: a Linux server takes a second agent, each with its own user, once its service
         # gives a new agent its key (test_os_users.Moves)
-        self.assertEqual((status, answer["error"]), (409, "box runs an older Founderizer that cannot take a second "
-                                                          "agent: update Founderizer there first."))
+        self.assertEqual((status, answer["error"]), (409, "box uses an older version of Founderizer. Update Founderizer "
+                                                          "on that server before adding a second agent."))
         # A move between kinds is allowed since 10 November 2026 (one OS user for each agent): test_os_users.Moves
         with patch.object(hub, "running_turns", lambda owner=None, t0=None: [7] if owner == "scout" else []):
             status, answer = self.move()

@@ -206,12 +206,12 @@ class HubSide(OwnerAPI):
                    ({"crm": {"title": "x", "url": "https://a.example.com/", "command": "x"}}, "not both"),
                    ({"shop": dict(KEYED, key="PATH")}, 'auth "key" needs key'),
                    ({"notes": dict(LOCAL, command="rm -rf /")}, "command must be the name of a program"),
-                   ({f"s{i}": CRM for i in range(33)}, "mcp must map up to 32"),
-                   ([CRM], "mcp must map up to 32")]
+                   ({f"s{i}": CRM for i in range(33)}, "You can add up to 32 connected tools"),
+                   ([CRM], "You can add up to 32 connected tools")]
         for servers, words in refused:
             with self.subTest(servers=servers), self.assertRaisesRegex(ValueError, words):
                 hub.validate_team(team(servers))
-        with self.assertRaisesRegex(ValueError, "tools must be different names"):
+        with self.assertRaisesRegex(ValueError, "choose different tools from the tool directory"):
             hub.validate_team(team({"crm": CRM}, tools=["ghost"]))
 
     # ---- the owner's own servers
@@ -650,7 +650,7 @@ class HubSide(OwnerAPI):
         self.assertEqual(code, 409, data)
         self.crm()
         code, data = self.save("/ui/team/tools", tool="crm", agents=["manager"])
-        self.assertEqual((code, "the manager has no repos or tools" in data["error"]), (400, True), data)
+        self.assertEqual((code, "The manager can’t access GitHub projects or connected tools" in data["error"]), (400, True), data)
 
     # ---- Connect
     def test_the_owner_connects_a_server_and_the_hub_keeps_only_a_refresh_token(self):
@@ -1325,7 +1325,7 @@ class HubSide(OwnerAPI):
         code, data = self.post("/ui/mcp/check", name="notes", server=dict(local, command="rm -rf /"))
         self.assertEqual((code, "command must be the name of a program" in data["error"]), (400, True), data)
         # The agent to ask is an agent of team.json with task sessions, so a typo and the manager are both a 400.
-        for who, why in (("ghost", "name of an agent"), ("manager", "worker or a lead")):
+        for who, why in (("ghost", "Choose an agent on your team"), ("manager", "worker or a lead")):
             code, data = self.post("/ui/mcp/check", name="notes", server=local, agent=who)
             self.assertEqual((code, why in data["error"]), (400, True), data)
 
@@ -2081,7 +2081,7 @@ class ProgramRoutes(HubSide):
         hub.TEAM["resources"] = {"tool:notes": {"max": "use"}}                 # and the pool names it
         hub.validate_team(json.loads(json.dumps(hub.TEAM)))                     # the owner's other changes go on
         hub.validate_team(dict(json.loads(json.dumps(hub.TEAM)), mcp={"notes": old, "shop": KEYED}))
-        with self.assertRaisesRegex(ValueError, "agent ops: tools must be different names"):     # a name of nothing
+        with self.assertRaisesRegex(ValueError, "For agent ops, choose different tools"):     # a name of nothing
             hub.validate_team(dict(json.loads(json.dumps(hub.TEAM)), mcp={"notes": old, "shop": KEYED}, agents=dict(
                 hub.TEAM["agents"], ops=dict(hub.TEAM["agents"]["ops"], tools=["ghost"]))))
         hub.TEAM["mcp"]["jotted"] = "a hand-written line"           # no server at all: refused with its rule, no 500

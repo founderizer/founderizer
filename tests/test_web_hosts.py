@@ -476,21 +476,21 @@ class Hub(test_shell_box.Fleet):
         for changes, why in ((dict(web_hosts=[]), "agent desk: web_hosts must be " + lifecycle.WEB_HOSTS_FORM + ", or absent"),
                              (dict(web_hosts=["*"]), "agent desk: web_hosts must be " + lifecycle.WEB_HOSTS_FORM + ", or absent"),
                              (dict(web_hosts=None), "agent desk: web_hosts must be " + lifecycle.WEB_HOSTS_FORM + ", or absent"),
-                             (dict(web_hosts=HOSTS, can=["shell", "web"]), "agent desk has its Shell box on: its shell "
+                             (dict(web_hosts=HOSTS, can=["shell", "web"]), "Agent desk has its Shell box on: its shell "
                               "reaches every host, so a host list would limit nothing"),
-                             (dict(web_hosts=HOSTS, can=[]), "agent desk has its Web box off: its sessions have no web "
+                             (dict(web_hosts=HOSTS, can=[]), "Agent desk has its Web box off: its sessions have no web "
                               "tool, so there is nothing for a host list to limit"),
-                             (dict(web_hosts=HOSTS, can=["web", "browser"]), "agent desk has its Browser box on: a "
+                             (dict(web_hosts=HOSTS, can=["web", "browser"]), "Agent desk has its Browser box on: a "
                               "browser task of it opens every host, so a host list would not hold")):
             with self.subTest(changes), self.assertRaises(ValueError) as refused:
                 hub.validate_team(team(**changes))
             self.assertEqual(str(refused.exception), why)
         no_boxes = team(web_hosts=HOSTS)
         del no_boxes["agents"]["desk"]["can"]               # an entry with no boxes keeps full access: Shell on
-        for bad, start in ((no_boxes, "agent desk has its Shell box on"),
-                           (team("cx", web_hosts=HOSTS, can=["web"]), "agent cx runs on Codex, whose closed sessions "
+        for bad, start in ((no_boxes, "Agent desk has its Shell box on"),
+                           (team("cx", web_hosts=HOSTS, can=["web"]), "Agent cx runs on Codex, whose closed sessions "
                                                                      "search only the provider's own index"),
-                           (team("manager", web_hosts=HOSTS), "agent manager is the fleet manager")):
+                           (team("manager", web_hosts=HOSTS), "Agent manager is the fleet manager")):
             with self.subTest(start), self.assertRaises(ValueError) as refused:
                 hub.validate_team(bad)
             self.assertTrue(str(refused.exception).startswith(start), refused.exception)

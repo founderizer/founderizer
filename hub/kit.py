@@ -258,6 +258,19 @@ def live_next_step(g, parts_of=None):
 
 
 KIND_AGAIN = 3600       # seconds: a standing session that spent this recently is matched to a task again
+# What a report puts into each column of a session that the hub knows already; a column that the report does not hold
+# keeps its value. record_session_tokens makes its write and the condition of that write from these words. A helper
+# sends its newest 500 sessions every 30 seconds, nearly all of them as they were, and each one that was written again
+# took time and log, and marked its goal as changed in the apps' journal (cursor_triggers).
+SESSION_TAKES = {
+    "total": "excluded.total", "last_activity": "excluded.last_activity",
+    **{c: f"COALESCE(excluded.{c},{c})" for c in ("input", "cache_read", "cache_write", "output", "calls", "model",
+                                                  "first_cache_share", "models", "kind")},
+    "runtime": "COALESCE(runtime,excluded.runtime)",
+    # the account it spent from: the reading of the report in which it last spent
+    "account": "CASE WHEN excluded.total<>total OR account IS NULL THEN COALESCE(excluded.account,account) "
+               "ELSE account END",
+    "task_kind": "CASE WHEN excluded.kind IS NULL THEN task_kind ELSE excluded.task_kind END"}
 
 
 def record_session_tokens(agent, rows, runtime=None, reading=None, own=False, screen=False):
@@ -268,7 +281,8 @@ def record_session_tokens(agent, rows, runtime=None, reading=None, own=False, sc
     its tokens by model; an older row leaves them as they are. The hub adds the session's runtime (the report's), its
     account (the report's reading, while the session spends), its kind and task kind (session_kind), and its points of
     that account's main usage window. A task's thread records can arrive after a usage report, so a standing session
-    that spent within KIND_AGAIN is matched again.
+    that spent within KIND_AGAIN is matched again. A session that the report leaves as it was is not written, so
+    `reported` is the time of the report that last changed it.
 
     The lane "Tokens by day and model": what each session's totals grew by since its stored row goes into token_slots,
     in the same write (slot_rows); own: these sessions run on the owner's own model (usage.local_model), so their slots
@@ -305,19 +319,9 @@ def record_session_tokens(agent, rows, runtime=None, reading=None, own=False, sc
             "INSERT INTO session_tokens(agent,session_id,total,last_activity,reported,input,cache_read,cache_write,"
             "output,calls,model,first_cache_share,models,runtime,account,kind,task_kind) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(agent,session_id) DO UPDATE SET total=excluded.total, "
-            "last_activity=excluded.last_activity, reported=excluded.reported, "
-            "input=COALESCE(excluded.input,input), cache_read=COALESCE(excluded.cache_read,cache_read), "
-            "cache_write=COALESCE(excluded.cache_write,cache_write), output=COALESCE(excluded.output,output), "
-            "calls=COALESCE(excluded.calls,calls), model=COALESCE(excluded.model,model), "
-            "first_cache_share=COALESCE(excluded.first_cache_share,first_cache_share), "
-            "models=COALESCE(excluded.models,models), "
-            "runtime=COALESCE(runtime,excluded.runtime), "
-            # the account it spent from: the reading of the report in which it last spent
-            "account=CASE WHEN excluded.total<>total OR account IS NULL THEN COALESCE(excluded.account,account) "
-            "ELSE account END, "
-            "task_kind=CASE WHEN excluded.kind IS NULL THEN task_kind ELSE excluded.task_kind END, "
-            "kind=COALESCE(excluded.kind,kind)", values)
+            "ON CONFLICT(agent,session_id) DO UPDATE SET reported=excluded.reported, " +
+            ", ".join(f"{c}={new}" for c, new in SESSION_TAKES.items()) + " WHERE " +
+            " OR ".join(f"{c} IS NOT {new}" for c, new in SESSION_TAKES.items()), values)
         slot_write(slots)
         if account:
             window_shares(agent, account, reading, t0)
@@ -384,9 +388,12 @@ def window_shares(agent, account, reading, t0):
     costs = {(r["agent"], r["session_id"]): session_cost(r, book) for r in rows}
     spent = sum(c for c in costs.values() if c)
     if spent:
-        DB.executemany("UPDATE session_tokens SET window_share=? WHERE agent=? AND session_id=?",
-                       [(round(c * w["used_percent"] / spent, 4), a, s) for (a, s), c in costs.items()
-                        if a == agent and c is not None])
+        # What one session spends moves the share of each other one of the account, most of them by less than the row
+        # keeps: such a row is not written
+        shares = [(round(c * w["used_percent"] / spent, 4), a, s) for (a, s), c in costs.items()
+                  if a == agent and c is not None]
+        DB.executemany("UPDATE session_tokens SET window_share=? WHERE agent=? AND session_id=? AND "
+                       "window_share IS NOT ?", [(*share, share[0]) for share in shares])
 
 
 def price_book():
@@ -576,9 +583,9 @@ def slot_write(slots):
 def slot_fill():
     """Inside migrate's transaction, at each start: what the slots of each session with its four kinds lack against
     its totals goes into the slot of its last activity, where the costs reading counts the whole session, and never
-    into one after its last report (`reported`, the hub's own clock). At the first start that is each session from
-    before the slots; later it is what a release without them recorded (a rollback). SQL finds those sessions, so a
-    start reads only them in Python. Their machine is not known.
+    into one after the last report that changed it (`reported`, the hub's own clock). At the first start that is each
+    session from before the slots; later it is what a release without them recorded (a rollback). SQL finds those
+    sessions, so a start reads only them in Python. Their machine is not known.
 
     A release without the slots also renames and deletes agents without them. So first the slots of a session that no
     row of session_tokens holds under their agent go to the one agent whose row holds a session of that id, and the
@@ -630,7 +637,7 @@ def slot_fill():
 
 
 # A goal's measured tokens: the sum of the totals of its sessions, each pair (agent, session id) once, which a session
-# record of a task of the goal and of that agent names (DISTINCT), and the newest report time of them. This is the read
+# record of a task of the goal and of that agent names (DISTINCT), and the newest `reported` of them. This is the read
 # of every goal from the rows themselves; it reads every session record of every task (thread_session_of), so the
 # state reads the sums that the hub keeps (goal_token_sums, goal_token_triggers), and this read fills them at a start
 # that installs their triggers (state_cursor_schema).
@@ -641,7 +648,7 @@ GOAL_TOKENS_LIVE = ("SELECT s.goal_id goal, SUM(st.total) total, COUNT(*) n, MAX
 
 
 def goal_tokens(goal_id):
-    """(measured tokens of the goal's task sessions, newest report time), or (None, None) before any report. From the
+    """(measured tokens of the goal's task sessions, newest `reported`), or (None, None) before any report. From the
     kept sum (goal_token_sums) while this process installed its triggers (cursor_on): the goal delta of each stream read
     every session record of every task, and every task with a step, 101 times as many SQLite steps at 25,000 tasks as at
     250 (R24's audit, 3 December 2026)."""
@@ -656,7 +663,7 @@ def goal_tokens(goal_id):
 
 
 def all_goal_tokens():
-    """goal_tokens of every goal, in one read: {goal: (tokens, newest report time)}, and no entry for a goal before
+    """goal_tokens of every goal, in one read: {goal: (tokens, newest `reported`)}, and no entry for a goal before
     any report. Each read of goal_tokens read every session event of every task (its index), so the Mac app's read of
     every goal every 3 seconds (GET /ui/state) read them once for each goal, under the hub's lock (11 November 2026).
     From the kept sums while their triggers are this process's (cursor_on), as goal_tokens."""

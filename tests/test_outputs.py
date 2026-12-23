@@ -705,7 +705,7 @@ class Delivery(Outputs):
                     thread.join(60)
             return sorted(answers, key=str)
 
-        self.assertEqual(sends(fail=True), [(500, {"error": "hub error"}), "no answer"])
+        self.assertEqual(sends(fail=True), [(500, {"error": "Founderizer error"}), "no answer"])
         self.assertEqual(sends(fail=False), [(200, {"taken": True})] * 2)
         self.assertEqual(checks, [0, 0])        # only the first send of each read its one file
 

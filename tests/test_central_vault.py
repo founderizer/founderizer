@@ -729,10 +729,10 @@ class Central(WithCentral, OwnerAPI):
         self.vault.lists = False
         end = statement(kind="client-end", fleet=hub.fleet_id(), keys="ab" * 32)
         code, body = self.signed("/ui/vault/client", end)       # no reading of the vault yet: it does not answer
-        self.assertEqual((code, body["error"]), (503, "no central vault answers on this hub"))
+        self.assertEqual((code, body["error"]), (503, "Founderizer can’t connect to Secrets."))
         hub.central_read()
         code, body = self.signed("/ui/vault/client", end)
-        self.assertEqual((code, body["error"]), (409, "the central vault's program takes no list of devices yet"))
+        self.assertEqual((code, body["error"]), (409, "This version of Secrets can’t accept a device list yet."))
         self.assertEqual((self.vault.ops("client-end"), self.client_rows()), ([], []))
 
     def test_with_the_list_of_devices_no_recovery_key_is_needed_and_no_copy_of_the_code_is_taken(self):
@@ -1034,7 +1034,7 @@ class Central(WithCentral, OwnerAPI):
         self.assertNotIn("secret_replace", self.request()[1]["ui_features"])
         self.assertIn("central_vault", self.request()[1]["ui_features"])
         _body, (code, answer) = self.replace()
-        self.assertEqual((code, answer["error"]), (409, "the central vault's program does not replace a value yet"))
+        self.assertEqual((code, answer["error"]), (409, "This version of Secrets can’t replace a saved value yet."))
         self.assertEqual(self.vault.ops("intake"), [])
         self.assertEqual(hub.q("SELECT * FROM ui_controls WHERE route='vault/intake'"), [])
 

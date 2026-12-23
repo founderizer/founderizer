@@ -1107,6 +1107,12 @@ CREATE TABLE IF NOT EXISTS review_rounds(repo TEXT NOT NULL, pr INTEGER NOT NULL
   dead_end_blocks INTEGER NOT NULL DEFAULT 0, updated REAL NOT NULL, PRIMARY KEY(repo, pr));
 CREATE TABLE IF NOT EXISTS review_round_events(repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL,
   kind TEXT NOT NULL, key TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(repo, pr, key));
+-- Every agent that ever held write or deploy on a repository (B-374, hub/github.py "who could ever write"). It only
+-- grows: no row is deleted, also not when the agent loses the access or leaves. No unique key, because a rename moves
+-- an agent's rows (AGENT_COLUMNS) and may move them onto those of an earlier agent of the new name.
+CREATE TABLE IF NOT EXISTS repo_writers(repo TEXT NOT NULL COLLATE NOCASE, agent TEXT NOT NULL, since REAL NOT NULL,
+  source TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS repo_writers_repo ON repo_writers(repo, agent);
 
 """
 TOOL_KINDS = ("read", "edit", "delete", "move", "search", "execute", "think", "fetch", "other")
@@ -1545,8 +1551,11 @@ def ensure_topics_wired(db=None):
 # The owner, 25 October 2026: "it needs to be immediate". The apps wait on GET /ui/wait and read the moment the hub
 # answers, instead of finding out on a clock. Every commit that changed a row counts one change in the area of the
 # code that made it: `state` by default, so a write nobody classified wakes the apps (an extra wake costs one read,
-# a missed one is the delay this exists to end); `activity` for what moves all the time while agents work, which the
-# apps read on their own clock; `quiet` for what changes nothing the owner sees. Only `state` wakes a waiter.
+# a missed one is the delay this exists to end); `apps` for what an open app shows at once and no helper reads (a tool
+# call of a session): for the apps it is a change of `state` as any other, and it wakes neither the held delivery
+# request of each helper nor the look at the phone's number; `activity` for what moves all the time while agents work,
+# which the apps read on their own clock; `quiet` for what changes nothing the owner sees. Only `state` and `apps` wake
+# a waiter.
 CHANGES = threading.Condition()
 CHANGE = {"boot": uuid.uuid4().hex[:8], "state": 0, "activity": 0}
 CHANGE_TIMES = collections.deque(maxlen=4096)       # (time, area) of the newest changes, for /ui/health
@@ -1558,9 +1567,10 @@ WAIT_GATHER = 0.25              # seconds it waits after a change, for the rest 
 
 @contextlib.contextmanager
 def area(name):
-    """The writes inside count as `name`: "state", "activity" or "quiet". The innermost one decides."""
+    """The writes inside count as `name`: "state", "apps", "activity" or "quiet". The innermost one decides, but "apps"
+    leaves an area that is quieter than it as it is."""
     before = getattr(AREA, "name", "state")
-    AREA.name = name
+    AREA.name = before if name == "apps" and before != "state" else name
     try:
         yield
     finally:
@@ -1568,16 +1578,17 @@ def area(name):
 
 
 def changed(name="state", *, external=True):
-    """One change: `state` wakes every waiter, `activity` only moves the token. external: a `state` change that no row
-    of the database names (a file, the vault, a provider's refusal), which the owner-state journal takes as a reset at
-    its next read (cursor_flush_external); counted() and a caller that wrote its own marks (cursor_mark) pass False."""
+    """One change: `state` wakes every waiter, `apps` wakes the apps only, `activity` only moves the token. external: a
+    `state` change that no row of the database names (a file, the vault, a provider's refusal), which the owner-state
+    journal takes as a reset at its next read (cursor_flush_external); counted() and a caller that wrote its own marks
+    (cursor_mark) pass False."""
     global CURSOR_EXTERNAL
     with CHANGES:
         if external and name == "state":
             CURSOR_EXTERNAL += 1
-        CHANGE[name] += 1
+        CHANGE["state" if name == "apps" else name] += 1
         CHANGE_TIMES.append((now(), name))
-        if name == "state":
+        if name in ("state", "apps"):
             CHANGES.notify_all()
     if name == "state":
         PING_WAKE.set()         # the number on the phone's icon may have changed (badge_look)
@@ -1679,7 +1690,8 @@ def change_state():
 def change_counts(t0=None):
     """For /ui/health: the changes of the last minute by area, and the waits open now: GET /ui/wait's (waiting) and
     the artifacts' twin wait's, GET /ui/pages/PG-<id>/wait (page_waiting, PAGE_CHANGE_WAITS), each of which holds a
-    thread of the hub as one of GET /ui/wait does."""
+    thread of the hub as one of GET /ui/wait does. state_per_minute is what woke every helper: a change of `apps` is in
+    neither count."""
     t0 = t0 or now()
     with CHANGES:
         recent = [name for at, name in CHANGE_TIMES if t0 - at <= 60]

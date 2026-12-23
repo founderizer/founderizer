@@ -449,10 +449,12 @@ def cursor_triggers():
                              "AND @.type IN ('error','result')")])
     # A session's token reading (every 30 seconds) moves the goals of its own tasks only, as goal_tokens joins them
     # (thread_session_of): with every goal task of its agent it wrote two rows for each one, and from 257 of them each
-    # reading took more rows than a delta reads (CURSOR_BATCH), so every client read a new snapshot.
+    # reading took more rows than a delta reads (CURSOR_BATCH), so every client read a new snapshot. No goal shows the
+    # share of a session in its account's window (window_shares), which moves also when only other sessions spend.
     watch("session_tokens", [("goals", "t.goal_id", " FROM thread_events te JOIN tasks t ON t.id=te.task WHERE "
                               "te.type='session' AND json_extract(te.data, '$.session_id')=@.session_id AND "
-                              "t.owner=@.agent AND t.goal_id IS NOT NULL")])
+                              "t.owner=@.agent AND t.goal_id IS NOT NULL")],
+          when={"update": moved("session_tokens", ("window_share",))})
 
     for table in ("machine_status", "machine_updates"):
         watch(table, [ident("machines", "agent")])

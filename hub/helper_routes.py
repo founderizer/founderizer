@@ -272,7 +272,7 @@ class HelperRoutes:
             status = tailnet_status()
             body["name"] = tailnet_machines(status).get(src)
             if status is not None and not body["name"]:
-                return self.json(409, {"error": "This server is not on the hub's private network in Tailscale."})
+                return self.json(409, {"error": "This server isn't connected to Founderizer's private network."})
 
     def server_status(self, name):
         """POST /server/<name>/status: the reading of a server service, as a helper's machine reading without an agent."""
@@ -572,11 +572,11 @@ class HelperRoutes:
         digest = kv_get("bridge_key_sha256")
         if not want or src != want:
             log("hub", f"REFUSED a bridge call from {src}: not the hub machine")
-            self.json(403, {"db": kv_get("db_id"), "error": "the bridge calls from the hub machine only"})
+            self.json(403, {"db": kv_get("db_id"), "error": "Only the computer running Founderizer can make this request."})
             return False
         if not token or not digest or not hmac.compare_digest(digest, hashlib.sha256(token.encode()).hexdigest()):
             log("hub", f"REFUSED a bridge call from {src}: no bridge key or a wrong one")       # never the key
-            self.json(403, {"db": kv_get("db_id"), "error": "the bridge key is missing or wrong"})
+            self.json(403, {"db": kv_get("db_id"), "error": "The connection key is missing or incorrect."})
             return False
         body_data = None
         if self.command == "POST" and getattr(self, "_raw", None) is not None and \
@@ -650,7 +650,7 @@ class HelperRoutes:
         try:
             wait = max(0, min(int(query.get("wait") or 25), 50))
         except ValueError:
-            return self.json(400, {"db": kv_get("db_id"), "error": "wait must be a number of seconds"})
+            return self.json(400, {"db": kv_get("db_id"), "error": "Enter the wait time in seconds."})
         deadline, files = now() + wait, query.get("files") == "1"      # files=1: this bridge sends files
         while True:
             since = TOPICS.seq("bridge")    # a queued item or the end of Pause all wakes it (WaitTopics)
@@ -734,11 +734,11 @@ class HelperRoutes:
         r = q1("SELECT kind, state, files FROM chat_out WHERE id=?", (int(query["item"]),))
         if not r or r["kind"] != "message" or r["state"] not in ("sending", "unknown") or \
                 int(file_id) not in json.loads(r["files"] or "[]"):
-            return self.json(404, {"db": db, "error": "no such file of a message that the bridge sends now"})
+            return self.json(404, {"db": db, "error": "Couldn’t find this file in the message being sent."})
         row = q1("SELECT * FROM attachments WHERE id=?", (int(file_id),))
         data = attachment_bytes(row) if row else None
         if data is None:
-            return self.json(410, {"db": db, "error": "the file is no longer on the hub"})
+            return self.json(410, {"db": db, "error": "This file is no longer available in Founderizer."})
         return self.send(200, data, row["mime"], {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                                                   "X-Fleet-SHA256": row["sha256"]})
 
@@ -788,7 +788,7 @@ class HelperRoutes:
             return self.json(200, {"db": db, "welcome": True})      # file costs a download or a wait of the others
         data = self.body()
         if not data:            # a fault of the file and not of the call: the bridge says it as refused
-            return self.json(415, {"db": db, "error": "the file is empty"})
+            return self.json(415, {"db": db, "error": "The file is empty."})
         raw, mime = str(query.get("name") or "")[:200], inbound_picture_type(data, mime)
         name, key = inbound_file_name(raw, mime), bridge_file_key(account, msg_id, n)
         try:
@@ -1119,9 +1119,10 @@ class HelperRoutes:
         that is not there, so that a name says nothing."""
         if not self.helper_reader(agent):
             return
+        no_file = "This agent can't access this file through Founderizer."      # one sentence for both answers
         if not (isinstance(sha, str) and BLOB_SHA.fullmatch(sha)) or not blob_readable(agent, sha):
-            return self.json(403, {"error": "this is no file that the hub gives this agent"})
-        return self.blob_out(sha, "this is no file that the hub gives this agent")
+            return self.json(403, {"error": no_file})
+        return self.blob_out(sha, no_file)
 
     def helper_knowledge(self, agent):
         """GET /helper/knowledge/<agent>: {"files": {path: text}}, the owner's knowledge files that the agent's profile
@@ -1575,7 +1576,7 @@ class HelperRoutes:
             if known:
                 if hmac.compare_digest(known["sha256"], digest):
                     return self.json(200, {"ok": True, "agent": agent, "since": known["created"]})
-                return self.json(409, {"error": f"{agent} already has another key; only the owner replaces it"})
+                return self.json(409, {"error": f"{agent} already has a different key. Only the owner can replace it."})
             machine = (agents().get(agent) or {}).get("machine")
             if machine and INSTALL_KEY in server_features(machine):
                 log("hub", f"REFUSED key enrollment for {agent} from {src}: the server service of {machine} registers "
@@ -1895,7 +1896,7 @@ class HelperRoutes:
             return self.json(409, {"error": f"{agent} holds no key {entry['mint']['key']} for {tool}"})
         missing = create_missing(agent, kind="request")
         if missing:
-            return self.json(409, {"error": f"this machine's vault cannot send it now ({', '.join(missing)})"})
+            return self.json(409, {"error": f"Secrets can't send it from this computer right now ({', '.join(missing)})."})
         with LOCK:
             t = q1("SELECT * FROM tasks WHERE id=? AND owner=?", (tid, agent))
             if not t or t["state"] in TERMINAL or str(t["attempt"]) != str(attempt):
@@ -2394,7 +2395,7 @@ class HelperRoutes:
         with LOCK:
             row = deposit_waiting(did, agent)
             if not row or not row["released"]:
-                return self.json(404, {"error": "no such delivery was taken by this agent's vault"})
+                return self.json(404, {"error": "Couldn’t find a record of this agent receiving the secret."})
             known = {(r["label"], r["hash"], r["len"]) for r in q(
                 "SELECT label, hash, len FROM secrets WHERE label IN (?,?)",
                 tuple(fingerprint_label(row["login"], k) for k in ("password", "totp")))}
@@ -2536,9 +2537,9 @@ class HelperRoutes:
         with LOCK:
             row = q1("SELECT * FROM jobs WHERE id=? AND agent=?", (job, agent))
             if not row or row["kind"] != "signin" or not row["released"]:
-                return self.json(404, {"error": "no sign-in job of this agent whose login the vault opened"})
+                return self.json(404, {"error": "Founderizer couldn’t find a sign-in request for this agent that used a saved login."})
             if now() - row["released"] > SIGNIN_RECORD_WINDOW:
-                return self.json(409, {"error": "the vault opened this sign-in's login too long ago"})
+                return self.json(409, {"error": "This sign-in has expired. Start again."})
             signin_record_keep(agent, row["login"], row["task"], clear)
         log(agent, f"kept the record of sign-in job {job}: {len(clear['origins'])} site(s), "
                    f"{len(clear['cookies'])} cookie(s) of other sites")
@@ -2624,9 +2625,8 @@ class HelperRoutes:
             made = temporary_use(agent, t, row["login"])        # no owner grant, only the task's own create or capture job
             if made and (f.get("creation") != 1 or isinstance(f["creation"], bool)):
                 log(agent, f"REFUSED job {job}: its vault does not check the creation of {row['login']}")
-                return self.json(409, {"error": "this vault broker does not compare a login that a task made with its own "
-                                                "record of the logins that it made; update it before it opens one "
-                                                "without the owner's grant"})
+                return self.json(409, {"error": "Update Secrets before you let tasks use saved logins without the "
+                                                "owner's approval. This version can't verify which logins it created."})
             source = row["login"].lower() if row["login"].startswith("bws://") else None
             if row["login"].startswith("sealed:"):          # the copy's first source login
                 copy = q1("SELECT login FROM sealed WHERE id=?", (int(row["login"].split(":", 1)[1]),))
@@ -2639,7 +2639,7 @@ class HelperRoutes:
             if kind == "handover":
                 target = row["target"] or ""
                 if agents().get(target, {}).get("vault") != "broker" or not handover_key(target):
-                    return self.json(409, {"error": f"{target} has no vault broker with a pinned handover key"})
+                    return self.json(409, {"error": f"{target} doesn't have Secrets set up with a verified transfer key."})
                 answer.update(target=target, recipient=handover_key(target), pin=owner_pin(target))
             if made:        # the hub cannot prove the creation: the vault compares this with its own record, then opens
                 answer["created_by"] = {"request_id": made["request_id"], "db": kv_get("db_id"), "agent": agent,
@@ -2818,7 +2818,7 @@ class HelperRoutes:
                     return self.json(e.status, refusal_body(e))
                 if known:                       # a login from a moment ago is in no profile, label or job
                     log(agent, f"REFUSED {row['kind']} job {job}: the hub already knows the reported login")
-                    return self.json(409, {"error": "the hub already knows this login, so this job did not make it"})
+                    return self.json(409, {"error": "This account already exists in Founderizer. This task didn’t create it."})
                 q("UPDATE jobs SET login=? WHERE id=?", (ref, job))
                 log(agent, f"vault made {ref} for {row['kind']} job {job}")
             salts = {k: fingerprint_salt(fingerprint_label(ref, k)) for k in ("password", "totp")}
@@ -2834,7 +2834,7 @@ class HelperRoutes:
         try:
             lid = int(lid)
         except (TypeError, ValueError):
-            return self.json(404, {"error": "no such sign-in"})
+            return self.json(404, {"error": "Couldn’t find this sign-in request."})
         if not post:
             with LOCK:
                 return self.json(200, login_for_machine(agent, lid))

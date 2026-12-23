@@ -88,11 +88,11 @@ class Choices(test_costs.Base):
         self.status("lead", models=reading("claude", CLAUDE))
         self.status("solo", models=reading("codex", [LUNA, TERRA]))
         for runtime, model, effort, words in (
-                ("grok", None, "high", "Grok takes no model"),
-                ("claude", "opus-4", None, "opus-4 is not a model of Claude Code on any server"),
-                ("claude", "opus", "ultra", "ultra is not an effort of opus"),
-                ("codex", None, "ultra", "ultra is not an effort of the default model of Codex"),
-                ("codex", "gpt-7", "low", "gpt-7 is not a model of Codex")):
+                ("grok", None, "high", "You can’t choose the model or effort level for Grok"),
+                ("claude", "opus-4", None, "The model opus-4 isn’t available for Claude Code on any server"),
+                ("claude", "opus", "ultra", "The effort level ultra isn’t available for opus"),
+                ("codex", None, "ultra", "The effort level ultra isn’t available for the default model of Codex"),
+                ("codex", "gpt-7", "low", "The model gpt-7 isn’t available for Codex")):
             code, data = self.default(runtime, model, effort)
             self.assertEqual(code, 409, (runtime, model, effort, data))
             self.assertIn(words, data["error"])
@@ -108,7 +108,7 @@ class Choices(test_costs.Base):
         Codex list, and a failed or a foreign one gives nothing."""
         code, data = self.default("codex", "gpt-6-luna", None)
         self.assertEqual(code, 409, data)
-        self.assertIn("No server reports the models of Codex yet", data["error"])
+        self.assertIn("No server has reported which models are available for Codex yet", data["error"])
         self.status("hand", models=reading("claude", CLAUDE), screen_models=reading("codex", [LUNA, TERRA]))
         self.status("solo", models=reading("claude", CLAUDE))       # not the runtime it runs: a switch not loaded
         self.status("lead", models=reading("claude", CLAUDE, ok=False))

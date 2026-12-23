@@ -2809,7 +2809,12 @@ def activity_tool(tool):
 
 def activity(task_id, tool=None):
     # plan C9: activity is no event that clears the Stalled mark; a new turn, a message, a hold or a new attempt does
-    q("UPDATE tasks SET last_activity=?, last_tool=COALESCE(?, last_tool) WHERE id=?", (now(), activity_tool(tool), task_id))
+    # These two columns move at each tool call of each agent. An open app shows at once that the session works, and no
+    # helper reads them: as a change of `state` each call woke the held request of every agent's helper. The two writes
+    # after them happen once, so they stay in the caller's area.
+    with area("apps"):
+        q("UPDATE tasks SET last_activity=?, last_tool=COALESCE(?, last_tool) WHERE id=?",
+          (now(), activity_tool(tool), task_id))
     duty_first_step(task_id, now())             # owner API 1.13: the first step of this task's case
     if tool:        # the session is moving again, so nobody needs to look at its screen any more
         q("UPDATE tasks SET waiting_on=NULL WHERE id=? AND waiting_on='its screen'", (task_id,))

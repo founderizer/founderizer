@@ -1079,7 +1079,7 @@ class Cases(Base):
         self.assertEqual(hub.wakeups.wake_route(hub.wake_org(), "vps")[0],
                          {"kind": "task", "owner": "vps", "requester": "manager", "parent": None})
         self.assertEqual(hub.authority("manager", "vps", "task"), (True, None))
-        self.assertIn("lead's Shell box is off, so manager gives vps its tasks", hub.authority("lead", "vps", "task")[1])
+        self.assertIn("Computer access is off for lead, so manager gives vps its tasks", hub.authority("lead", "vps", "task")[1])
         self.assertTrue(hub.lead_left("lead", case))
         self.assertTrue(hub.duty_read_allowed("lead", hub.duty_row(1)))     # it still reads its own team's duties
         # and a task that the manager requested stays its own to restart when the lead's box is on again
@@ -1090,7 +1090,7 @@ class Cases(Base):
         self.assertEqual(hub.restart_authority("manager", hub.get_task(own)), (True, None))
         # a lead in setup runs no session at all: the same rule, with its own reason
         hub.TEAM["agents"]["lead"]["active"] = False
-        self.assertIn("lead is in setup, so manager gives vps its tasks", hub.authority("lead", "vps", "task")[1])
+        self.assertIn("lead is being set up, so manager gives vps its tasks", hub.authority("lead", "vps", "task")[1])
         self.assertEqual(hub.peer_canceler("vps"), "manager")
         # A lead under another lead: its team-results task is a subtask of the same task of the lead above it, up to
         # the manager, so each result reaches a session that checks it (nested leads, 20 November 2026)

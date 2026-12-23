@@ -174,12 +174,14 @@ class TeamAtStartup(unittest.TestCase):
     def test_a_hub_whose_team_json_misses_a_machine_address_starts_and_says_the_rule(self):
         broken = json.loads(json.dumps(TEAM))
         del broken["addresses"]["mac-studio"]       # the rule an installer or a hand edit breaks
-        rule = "team.json does not validate: agent studio has no machine address"
+        rule = "team.json does not validate: Enter the address of the computer for agent studio."
         url, printed, db = self.hub(broken)
         self.assertIn(f"WARNING: {rule}", printed)
+        self.assertNotIn(f"{rule}.", printed)              # the rule's own full stop ends its sentence: no second one
         self.assertIn("runs this file as it is", printed)
         self.assertEqual(self.logged(db), [rule])
         self.assertIn(rule, self.page(url))                 # the board, for as long as it holds
+        self.assertNotIn(f"{rule}.", self.page(url))
         self.assertIn("The hub is running a file it would refuse", self.page(url))
         self.assertIn("studio", self.page(url, "/board.txt"))       # and it is a working hub, not a crippled one
 

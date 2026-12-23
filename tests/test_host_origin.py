@@ -263,7 +263,7 @@ class HostAndOrigin(LocalHub):
         self.assertNotEqual(body, self.FOREIGN)
         hub.TEAM["addresses"]["owner"] = OWNER
         status, body, _ = self.post("/ui/team/reload", '{"request_id": "x"}', Origin=f"http://127.0.0.1:{self.port}")
-        self.assertEqual((status, json.loads(body)), (403, {"error": "browser origins are not accepted"}))
+        self.assertEqual((status, json.loads(body)), (403, {"error": "Open Founderizer to do this. This action isn’t available in a web browser."}))
 
     def test_a_kept_alive_connection_works_after_a_refused_origin(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)

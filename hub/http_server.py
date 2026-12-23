@@ -446,9 +446,9 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         want, src = address_of(who), self.client_address[0]
         if (want and src != want) or (not want and address_checked()):
             log("hub", f"REFUSED a call from {src} that claimed to be {who}")
-            self.json(403, {"error": f"{src} is not {who}'s machine. See \"addresses\" in team.json." if want else
-                                     f"{who}'s machine has no address, so the hub cannot tell who is calling. "
-                                     f"See \"addresses\" in team.json.",
+            self.json(403, {"error": f"{src} isn't the computer assigned to {who}. Check the addresses in your team settings." if want else
+                                     f"Founderizer can't identify the computer for {who} because its address is "
+                                     "missing. Check the addresses in your team settings.",
                             **({"auth": "moved"} if want and moved_away(who, src) else {})})   # agent_move
             return False
         if who == "owner":
@@ -583,9 +583,9 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         want, src = address_of(agent), self.client_address[0]
         if (want and src != want) or (not want and address_checked()):
             log("hub", f"REFUSED a call from {src} that claimed to be {agent}")
-            self.json(403, {"error": f"{src} is not {agent}'s machine. See \"addresses\" in team.json." if want else
-                                     f"{agent}'s machine has no address, so the hub cannot tell who is calling. "
-                                     f"See \"addresses\" in team.json."})
+            self.json(403, {"error": f"{src} isn't the computer assigned to {agent}. Check the addresses in your team settings." if want else
+                                     f"Founderizer can't identify the computer for {agent} because its address is "
+                                     "missing. Check the addresses in your team settings."})
             return False
         token, self.credential = self.bearer(), None
         if token is None:
@@ -692,7 +692,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
     def ui_allowed(self):
         if getattr(self, "cloud_socket", False):
             if self.headers.get_all("Origin") or self.headers.get_all("Sec-Fetch-Site"):
-                self.json(403, {"error": "browser origins are not accepted"})
+                self.json(403, {"error": "Open Founderizer to do this. This action isn’t available in a web browser."})
                 return False
             cert = self._cloud_cert_lookup()
             if cert is None:
@@ -717,10 +717,10 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return not self.cloud_owner_refused()
         # The native app uses the existing owner machine identity. Fail closed if unset.
         if not address_of("owner"):
-            self.json(503, {"error": "owner address is not configured"})
+            self.json(503, {"error": "The owner’s connection address hasn’t been set up yet."})
             return False
         if self.headers.get_all("Origin"):
-            self.json(403, {"error": "browser origins are not accepted"})
+            self.json(403, {"error": "Open Founderizer to do this. This action isn’t available in a web browser."})
             return False
         device = owner_device_at(self.client_address[0])         # the owner's phone (MOBILE-APP.md)
         self.ui_device = device     # the one lookup that decides it, for a route that answers a device less
@@ -1058,7 +1058,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 self.close_connection = True    # the client stopped reading its answer: no fault of the hub's
             elif not self.gone():
                 print_fault()
-                self.json(500, {"error": "hub error"})
+                self.json(500, {"error": "Founderizer error"})
         finally:
             self._reset_request_cache()
             self.serving, CALL.agent = False, None
@@ -1117,7 +1117,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 return self.json(413, {"db": kv_get("db_id"), "error": f"a file is at most {ATTACH_MAX // MIB} MiB"})
             if self.path.startswith("/ui/attachments") and not 0 <= n <= ATTACH_MAX:
                 self.close_connection = True
-                return self.json(413, {"error": f"an attachment is at most {ATTACH_MAX // (1024 * 1024)} MiB"})
+                return self.json(413, {"error": f"Each attachment can be up to {ATTACH_MAX // (1024 * 1024)} MiB."})
             if self.path.startswith("/google/file/") and not 0 <= n <= GOOGLE_UPLOAD_MAX:
                 self.close_connection = True
                 return self.send(413, "The file is larger than 50 MiB. It was not uploaded.\n", "text/plain; charset=utf-8")
@@ -1178,7 +1178,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 self.close_connection = True    # the client stopped reading its answer: no fault of the hub's
             elif not self.gone():
                 print_fault()
-                self.json(500, {"error": "hub error"}, {"Connection": "close"} if self.close_connection else None)
+                self.json(500, {"error": "Founderizer error"}, {"Connection": "close"} if self.close_connection else None)
         finally:
             self._reset_request_cache()
             self.serving, CALL.agent = False, None
@@ -1204,7 +1204,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 self.close_connection = True
             elif not self.gone():
                 print_fault()
-                self.json(500, {"error": "hub error"})
+                self.json(500, {"error": "Founderizer error"})
         finally:
             self._reset_request_cache()
             self.serving, CALL.agent = False, None
@@ -2663,7 +2663,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             if not self.allowed(parts[1]):
                 return
             if agents()[parts[1]].get("vault") == "broker":     # an agent must not replace its broker's key
-                return self.json(403, {"error": "this agent's handover key is pinned in team.json"})
+                return self.json(403, {"error": "This agent's transfer key is already set in the team settings."})
             if agents()[parts[1]].get("vault") == "none":
                 return self.json(403, {"error": "this agent has no credential access"})
             pub = (self.form().get("pubkey") or "").strip()
@@ -3014,7 +3014,7 @@ def rpc(agent, m, headers, context=None, credential=None):
         if agent not in agents():       # it left the fleet while its call ran: no error of the hub's (Handler.gone)
             raise
         print_fault()
-        return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": f"Hub error: {e}"}}
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": f"Founderizer error: {e}"}}
     finally:
         CALL.credential = None          # no other request of this thread reads this session's packs
     return {"jsonrpc": "2.0", "id": mid, "result": result}
@@ -3407,6 +3407,7 @@ def main():
     hub_lock(db_path)           # before anything that takes the records as this process's own
     copy_leftovers_gone(db_path)        # a copy's passing folder that a killed hub left: no copy stays on the host
     replaced_push = kit_push_row_of(db_path)    # a push of the records that a restore may replace now
+    replaced_db = repo_writers_db_of(db_path)   # the id of the same records (repo_writers_restored)
     restored, restore_says = take_restore(db_path)      # the one moment a hub's records can be replaced
     kept_says = kept_restored(db_path, restored)        # a restore's kept secrets (design B1): taken or gone with it
     DB = sqlite3.connect(db_path, check_same_thread=False)
@@ -3431,7 +3432,9 @@ def main():
     if restored:
         # A new generation, because these records came from somewhere else: no helper, session or app state from
         # before the restore may act on them. The fleet id comes with the copy and is the one thing kept.
-        kv_set("db_id", uuid.uuid4().hex[:12])
+        generation = uuid.uuid4().hex[:12]
+        repo_writers_restored(replaced_db, generation)      # before the two values that it reads change
+        kv_set("db_id", generation)
         kv_set("backup_served", None)
         kv_set("bridge_key_sha256", None)
         kv_set("bridge_key_rotate", "1")
@@ -3441,6 +3444,8 @@ def main():
             backlog_restored()
         except Exception:
             print_fault()
+    else:
+        repo_writers_half_restored(db_path)     # before restored_own takes the file that it looks for
     own_says = restored_own(db_path)        # after a restore: the hub's own server keeps this machine's own records
     if not kv_get("db_id"):
         kv_set("db_id", uuid.uuid4().hex[:12])      # helpers use it to notice a new or wiped database
@@ -3534,6 +3539,8 @@ def main():
     # AUTONOMY.md P6: the records written before this start, into the history, a short step at a time (the backfill)
     threading.Thread(target=history_indexer, name="history-index", daemon=True).start()
     threading.Thread(target=skill_marks_warm, name="skill-marks", daemon=True).start()     # the start list's marks
+    # B-374: who could ever write to each repository, from the configuration's history (about 1 s for 1,900 versions)
+    threading.Thread(target=repo_writers_start, name="repo-writers", daemon=True).start()
     # F14-3, part 3b: the index lets go of the words of session records that the raw sweep took
     threading.Thread(target=history_unindexer, name="history-unindex", daemon=True).start()
     diagnostics.watch_stalls()      # Hub core: a stall names itself in faults (kind "stall"), after the start's own work
@@ -3555,7 +3562,7 @@ def main():
     # flush, because the service writes this output to the journal, where a block buffer would hold a warning back
     # until the hub has printed 8 KiB of other things: an operator reads it at the start or not at all.
     if CFG["team_problem"]:
-        print(f"WARNING: {CFG['team_problem']}. The hub runs this file as it is, and every owner write of "
+        print(f"WARNING: {CFG['team_problem'].rstrip('.')}. The hub runs this file as it is, and every owner write of "
               f"team.json is refused until the rule is met, except that a write may carry an MCP server of the "
               f"owner on as it is: no session gets that server. It says so on the board.", flush=True)
     if schema_problems:

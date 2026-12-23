@@ -809,7 +809,10 @@ def t_list_my_tasks(agent, a):
                 q("UPDATE tasks SET state='working', started=? WHERE id=?", (now(), tid))
             elif not t["started"]:
                 q("UPDATE tasks SET started=? WHERE id=?", (now(), tid))
-            q("UPDATE attempts SET started=COALESCE(started,?) WHERE task=? AND attempt=?", (now(), tid, t["attempt"]))
+            # Only while it has none: a write that changes nothing is a change of `state` all the same, so each later
+            # call of this tool woke the held request of every agent's helper (activity)
+            q("UPDATE attempts SET started=? WHERE task=? AND attempt=? AND started IS NULL",
+              (now(), tid, t["attempt"]))
             activity(tid, "list_my_tasks")
         rows = q("SELECT * FROM tasks WHERE owner=? AND state NOT IN ('completed','failed','rejected','canceled') "
                  "ORDER BY id", (agent,))

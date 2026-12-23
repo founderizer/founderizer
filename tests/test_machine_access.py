@@ -167,8 +167,8 @@ class MachineAccess(OwnerAPI):
         the route asks machine_readiness itself, on the team the write would make, and refuses instead."""
         code, refused = self.record(ssh_user="somebody")
         self.assertEqual(code, 409, refused)
-        self.assertIn("the agents of mac-studio run as dana", refused["error"])
-        self.assertIn("ssh_user_not_allowed", refused["error"])
+        self.assertIn("The agents on mac-studio use the account dana", refused["error"])
+        self.assertIn("Using somebody would block access to mac-studio", refused["error"])
         self.assertEqual(refused["worker_user"], "dana")
         self.assertNotIn("mac-studio", self.origin_team().get("access", {}))
         self.assertIsNone(self.row("studio")["access"]["ssh"])
@@ -209,13 +209,13 @@ class MachineAccess(OwnerAPI):
     def test_a_machine_that_is_not_in_the_fleet_is_refused(self):
         code, refused = self.record(machine="nowhere", ssh_user="dana")
         self.assertEqual(code, 404, refused)
-        self.assertIn("no server nowhere", refused["error"])
+        self.assertIn("no server named nowhere", refused["error"])
         self.assertIn("mac-studio", refused["error"])
 
     def test_the_owners_own_computer_is_not_a_machine_the_fleet_reaches(self):
         code, refused = self.record(machine="owner", ssh_user="dana")
         self.assertEqual(code, 409, refused)
-        self.assertEqual("Your Mac connects to the fleet; the fleet does not reach it.", refused["error"])
+        self.assertEqual("Your Mac connects to Founderizer. Founderizer can’t start a connection to your Mac.", refused["error"])
         self.assertNotIn("owner", self.origin_team().get("access", {}))
 
     # ---- what the route will not take

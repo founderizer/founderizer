@@ -3,7 +3,7 @@
 # and tools.
 
 import base64, contextlib, datetime, hashlib, http.client, ipaddress, json, lifecycle, mcp, os, re, refusal_words
-import releases, secrets, subprocess, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import releases, secrets, sqlite3, subprocess, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request
 
 
 # ---------------------------------------------------------------- GitHub repositories and tools (owner feature integrations)
@@ -261,6 +261,307 @@ def github_permissions(access, held):
     return asked
 
 
+# ---------------------------------------------------------------- who could ever write (B-374)
+#
+# Every agent that ever held write or deploy on a repository, in the table repo_writers, so that an agent that could
+# have pushed a commit is never taken for a neutral reader of it, also after its access, its name or the agent itself
+# is gone. Two sources fill it: github_tokens commits a row before any provider makes a token that can write, and
+# repo_writers_fill reads the past from the versions of team.json in the configuration's history. The mark
+# (REPO_WRITERS_MARK) is the commit up to which that history is in the table, never a plain "complete": a grant that
+# an older release made after a rollback comes after the mark, so the next fill finds it. Naming an agent too many is
+# safe here and one too few is not, so each doubt adds an agent, or gives no answer (None).
+REPO_WRITERS_MARK = "repo_writers_mark"     # kv: {"commit": id, or null for nothing read yet, "db": the records' db_id}
+REPO_WRITERS_RENAME = re.compile(r"Owner renamed agent (\S+) to (\S+)")      # rename_agent's own commit
+REPO_WRITERS_BATCH = 200                    # versions of team.json that one git process reads: about 10 MB
+
+
+class WritersUnread(Exception):
+    """Why the hub cannot say now who could ever write to a repository (repo_writers gives None)."""
+
+
+class WritersNoCommit(WritersUnread):
+    """git gave no commit of the configuration, as on a hub whose team.json is in no git repository."""
+
+
+def repo_writers_said(line):
+    """One line of the log for an answer or a token that was not given. A log that refuses it changes no answer."""
+    try:
+        log("hub", line)
+    except Left:
+        raise
+    except Exception:
+        print("hub: " + line, flush=True)
+
+
+def repo_writers_token(repos, agent):
+    """Commit the row of `agent` for each repository of `repos` with write or deploy, before anything can make its
+    token (github_tokens). It raises GitHubError, so that no token comes, when no agent is given or the rows cannot be
+    committed now; inside an open transaction too, whose rollback would take the row and leave the token."""
+    wide = sorted(repo for repo, access in repos.items() if access != "read")
+    if not wide:
+        return
+    cause = None
+    try:
+        if not isinstance(agent, str) or not agent:
+            cause = "no agent is named for it"
+        else:
+            no_commit_inside()
+            with area("quiet"), transaction():
+                for repo in wide:
+                    repo_writers_add(repo, agent, now(), "token")
+    except Left:
+        raise
+    except Exception as e:
+        cause = f"its writer could not be recorded ({type(e).__name__})"
+    if cause:
+        repo_writers_said(f"no GitHub token with write or deploy for {agent or 'no agent'} on {', '.join(wide)}: {cause}")
+        raise GitHubError(f"Founderizer gives no token that can write: {cause}")
+
+
+def repo_writers_add(repo, agent, since, source):
+    """Inside a transaction: the row of one writer, when the table has none of it yet."""
+    in_transaction("repo_writers_add")
+    DB.execute("INSERT INTO repo_writers(repo, agent, since, source) SELECT ?,?,?,? WHERE NOT EXISTS("
+               "SELECT 1 FROM repo_writers WHERE repo=? AND agent=?)", (repo, agent, since, source, repo, agent))
+
+
+def repo_writers(repo):
+    """The name of every agent that ever held write or deploy on `repo`, sorted, each under its name of now or its last
+    one; or None when the hub cannot be sure, with a line in the log that names the repository and the cause. It first
+    reads the versions of team.json that came after the mark, which takes git: ask it outside LOCK."""
+    try:
+        repo_writers_fill()
+        names = [r["agent"] for r in db_read("SELECT DISTINCT agent FROM repo_writers WHERE repo=? ORDER BY agent",
+                                             (repo,))]
+        if names:
+            return names
+        cause = "the records name no agent that held write or deploy on it"
+    except Left:
+        raise
+    except WritersUnread as e:
+        cause = str(e)
+    except Exception as e:
+        cause = f"the records or git could not be read ({type(e).__name__})"
+    repo_writers_said(f"who could ever write to {repo} is not known: {cause}")
+    return None
+
+
+def repo_writers_start():
+    """The fill of each start of the hub, in a thread of its own (main): it stops no start. A configuration in no git
+    repository is nothing to say at each start; repo_writers says it when it is asked."""
+    try:
+        repo_writers_fill()
+    except WritersNoCommit:
+        pass
+    except WritersUnread as e:
+        repo_writers_said(f"who could ever write is not known for any repository: {e}")
+    except Exception:
+        print_fault()
+
+
+def repo_writers_fill():
+    """Bring the table up to the configuration's commit of now, then move the mark to it, in one transaction. git runs
+    outside it. WritersUnread leaves the table and the mark as they were. No lock of its own: a fill that finds the
+    mark moved by another one looks again."""
+    for _ in range(3):
+        head = config_head()
+        if head is None:
+            raise WritersNoCommit("git gave no commit of the configuration")
+        held = kv_get(REPO_WRITERS_MARK)
+        mark = repo_writers_mark(held)
+        if mark == head:
+            return
+        found, renames = repo_writers_past(mark, head)
+        with area("quiet"), transaction():
+            if kv_get(REPO_WRITERS_MARK) != held:
+                continue
+            for old, new in renames:        # one by hand, or under an older release, left the table as it was
+                for row in DB.execute("SELECT repo, since, source FROM repo_writers WHERE agent=?", (old,)).fetchall():
+                    repo_writers_add(row["repo"], new, row["since"], row["source"])
+            for agent, repos in sorted(found.items()):
+                for repo, (since, commit) in sorted(repos.items()):
+                    repo_writers_add(repo, agent, since, f"team.json {commit[:12]}")
+            kv_set_rows(REPO_WRITERS_MARK, json.dumps({"commit": head, "db": kv_get("db_id")}))
+        return
+    raise WritersUnread("another fill of the record moved its mark each time")
+
+
+def repo_writers_mark(held):
+    """The commit of the mark `held`, None when nothing is read yet; WritersUnread for a mark that proves nothing: of
+    other records than these (a restored copy, whose later history may be on another server), or damaged."""
+    if held is None:
+        if kv_get("restored_at"):
+            raise WritersUnread("these records came from a copy, and nothing shows that the history of before it is here")
+        return None
+    try:
+        mark = json.loads(held)
+        commit, db = mark["commit"], mark["db"]
+    except (ValueError, TypeError, KeyError):
+        raise WritersUnread("the mark of the record is damaged") from None
+    if commit is not None and not (isinstance(commit, str) and COMMIT_ID.fullmatch(commit)):
+        raise WritersUnread("the mark of the record is damaged")
+    if db != kv_get("db_id"):
+        raise WritersUnread("these records are a restored copy, and nothing shows that the later history is here")
+    return commit
+
+
+def repo_writers_db_of(db_path):
+    """The db_id of the records at `db_path` before take_restore can replace them (main), or None; also None for a copy
+    whose start stopped (repo_writers_half_restored): its id is that of the server it came from."""
+    if not os.path.isfile(db_path) or os.path.exists(db_path + OWN_TAKEN):
+        return None
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(db_path)}?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT v FROM kv WHERE k='db_id'").fetchone()
+    except sqlite3.Error:
+        return None
+    return row[0] if row else None
+
+
+def repo_writers_restored(replaced, generation):
+    """main, after a restore and before the records take their new db_id `generation`. A copy of the very records that
+    it replaced (`replaced`, their db_id) is back on the server that wrote the later history, so its mark holds on
+    under the new id and the next fill reads what the copy lacks. Every other copy keeps the mark of its old id, which
+    proves nothing here (repo_writers_mark). It raises nothing: without it the answer is None."""
+    try:
+        if replaced and replaced == kv_get("db_id"):
+            commit = repo_writers_mark(kv_get(REPO_WRITERS_MARK))
+            kv_set(REPO_WRITERS_MARK, json.dumps({"commit": commit, "db": generation}))
+    except WritersUnread:
+        pass
+    except Exception:
+        print_fault()
+
+
+def repo_writers_half_restored(db_path):
+    """main, at a start that took no copy, before restored_own: the file OWN_TAKEN is still there when the start that
+    took a copy stopped, perhaps before the records got their new db_id and restored_at. Then the mark, or its absence,
+    is the copy's and looks like this server's own, so a mark of no records takes its place: the answer is None."""
+    if os.path.exists(db_path + OWN_TAKEN):
+        kv_set(REPO_WRITERS_MARK, json.dumps({"commit": None, "db": None}))
+
+
+def repo_writers_past(mark, head):
+    """({agent: {repository: (since, commit)}}, [(old, new)]) of the versions of team.json after `mark` up to `head`, or
+    of all of them: each writer under its name at `head`, and the renames after the mark, by the hub or by hand, in the
+    order of their commits: what `old` held before the mark is only in the table. A merge after the mark can bring a
+    branch from before an earlier rename, so then the whole history is read again."""
+    code, out, _ = git_kit("rev-parse", "--is-shallow-repository")
+    if code or out != "false":
+        raise WritersUnread("the history of the configuration on this server is cut short (a shallow clone)")
+    if mark:
+        if git_kit("cat-file", "-e", mark + "^{commit}")[0]:
+            raise WritersUnread(f"commit {mark[:12]} of the mark is not in the configuration's history here")
+        if git_kit("merge-base", "--is-ancestor", mark, head)[0]:
+            raise WritersUnread(f"the configuration does not follow from commit {mark[:12]} of the mark")
+    after = commits = repo_writers_versions(f"{mark}..{head}" if mark else head)
+    if mark and any(len(parents) > 1 for _, _, parents, _ in after):
+        commits = repo_writers_versions(head)
+    names = {c[0] for c in commits}.union(*(c[2] for c in commits))
+    found, moved = repo_writers_walk(commits, repo_writers_teams(sorted(names)))
+    return found, [pair for c in after if mark for pair in moved.get(c[0], ())]
+
+
+def repo_writers_versions(span):
+    """[(commit, time, parents, subject)] of each commit of `span` that changed team.json and each merge, the oldest
+    first. --full-history: without it git leaves out a side of a merge whose change the merge did not keep."""
+    code, out, _ = git_kit("log", "--no-show-signature", "--full-history", "--topo-order", "--reverse", "--parents",
+                           "--format=%H %ct %P%x1f%s.", span, "--", "team.json", timeout=60, errors="surrogateescape")
+    if code:
+        raise WritersUnread("git could not list the versions of team.json")
+    rows = [line.split("\x1f", 1) for line in out.split("\n") if line]
+    return [(ids[0], float(ids[1]), ids[2:], subject[:-1]) for ids, subject in ((r[0].split(), r[1]) for r in rows)]
+
+
+def repo_writers_teams(commits):
+    """{commit: {agent: the repositories that it can write to}} from team.json of each commit. A version that git does
+    not give, or that is no team, is a WritersUnread; a commit with no team.json has no agent."""
+    teams = {}
+    for i in range(0, len(commits), REPO_WRITERS_BATCH):
+        some = commits[i:i + REPO_WRITERS_BATCH]
+        try:
+            got = subprocess.run([*GIT_PLAIN, "-C", kit_dir(), "cat-file", "--batch"], capture_output=True, timeout=60,
+                                 input="".join(f"{c}:team.json\n" for c in some).encode(), env=git_who_env())
+        except (OSError, subprocess.TimeoutExpired):
+            raise WritersUnread("git could not read the versions of team.json") from None
+        data, at = got.stdout, 0
+        for commit in some:
+            end = data.find(b"\n", at)
+            kind = data[at:end].split()
+            if got.returncode or end < 0:
+                raise WritersUnread("git could not read the versions of team.json")
+            at = end + 1
+            if kind[-1] == b"missing":
+                if git_kit("ls-tree", commit, "--", "team.json") != (0, "", ""):
+                    raise WritersUnread(f"team.json of commit {commit[:12]} is missing")
+                teams[commit] = {}
+                continue
+            size = int(kind[2])
+            try:
+                agents_then = json.loads(data[at:at + size])["agents"]
+                teams[commit] = {name: frozenset(repo for repo, access in (a.get("repos") or {}).items()
+                                                 if access != "read") for name, a in agents_then.items()}
+            except (ValueError, TypeError, KeyError, AttributeError):
+                raise WritersUnread(f"team.json of commit {commit[:12]} cannot be read") from None
+            at += size + 1
+    return teams
+
+
+def repo_writers_walk(commits, teams):
+    """({agent: {repository: (since, commit)}}, {commit: [(old, new)]}) of `commits`, the oldest first, with the `teams`
+    of them and of their parents. Each commit holds what its parents held and what its own team gives. A rename by the
+    hub moves what the agent held to the new name, so a later agent of the old name starts with nothing; any other
+    commit in which one agent goes and another comes can be a rename by hand, so the new one gets it too. A side of a
+    merge that lacks a rename of the other side takes it there."""
+    states, renamed, moved, parents_of = {}, {}, {}, set()      # renamed: by the hub; moved: by hand too
+
+    def give(facts, name, more):
+        mine = facts[name] = dict(facts.get(name, {}))
+        for repo, first in more.items():
+            mine[repo] = min(mine.get(repo, first), first)
+
+    for commit, at, parents, subject in commits:
+        team, before = teams[commit], [teams[p] for p in parents]
+        sides = [states.get(p, ({}, frozenset())) for p in parents]
+        known = frozenset().union(*(seen for _, seen in sides))
+        parents_of.update(parents)
+        held = {}
+        for facts, seen in sides:
+            facts = dict(facts)
+            for rename in [r for r in renamed if r in known and r not in seen]:     # in the order that they were made
+                old, new = renamed[rename]
+                if old in facts:
+                    give(facts, new, facts[old])
+                    if old not in team or any(rename in s and old in b for b, (_, s) in zip(before, sides)):
+                        del facts[old]      # the merged team's agent of that name, if any, is a later one
+            for name, repos in facts.items():
+                give(held, name, repos)
+        here = set().union(*before)
+        gone, came = here - set(team), set(team) - here
+        hub_rename = REPO_WRITERS_RENAME.fullmatch(subject)
+        if hub_rename and len(parents) == 1 and hub_rename[1] in gone and hub_rename[2] in came:
+            old, new = hub_rename.groups()
+            give(held, new, held.pop(old, {}))
+            renamed[commit] = (old, new)
+            moved[commit] = [(old, new)]
+            known |= {commit}
+            gone, came = gone - {old}, came - {new}
+        for new in came if parents else ():
+            for old in sorted(gone):
+                give(held, new, held.get(old, {}))
+                moved.setdefault(commit, []).append((old, new))
+        for name, repos in team.items():
+            if repos:
+                give(held, name, dict.fromkeys(repos, (at, commit)))
+        states[commit] = (held, known)
+    found = {}
+    for commit in states:
+        if commit not in parents_of:        # the newest one: git keeps each merge, so all others lead to it
+            for name, repos in states[commit][0].items():
+                give(found, name, repos)
+    return found, moved
+
+
 def github_tokens(repos, agent=None):
     """([{token, expires_at, access, repos}], [{repos, error}]) for an agent's {owner/name: read | write | deploy}: one
     installation token for each account and access, limited to those repositories and that access. A token lasts
@@ -269,6 +570,7 @@ def github_tokens(repos, agent=None):
     The highest access comes first, because the session's GH_TOKEN is the first group's (fleet.py integration_env):
     a deploy token does everything a write token does and more, so the most capable one is the one that gh and the
     GitHub tool get, and no repository loses what its own level allows."""
+    repo_writers_token(repos, agent)    # before any provider, the door too: no row, no token (B-374)
     if door_conf() is not None:         # DevOps plan C4: a hub with a door asks it, and keeps no key of its own
         return door_github_tokens(agent, repos)
     app = github_app()

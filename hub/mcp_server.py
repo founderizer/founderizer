@@ -3978,7 +3978,8 @@ def board_html():
         p.append(f"<p class='warn'><b>The hub is telling you itself:</b> {esc(flag)}</p>")
     # The hub starts on a team.json that does not validate, so this is where it says the rule (PRODUCT.md 4.8).
     if CFG.get("team_problem"):
-        p.append(f"<p class='warn'><b>The hub is running a file it would refuse:</b> {esc(CFG['team_problem'])}. "
+        rule = CFG["team_problem"].rstrip(".")     # a rule that ends its own sentence gets no second full stop
+        p.append(f"<p class='warn'><b>The hub is running a file it would refuse:</b> {esc(rule)}. "
                  f"It runs team.json as it is, and every owner write of that file is refused until the rule is "
                  f"met, except that a write may carry an MCP server of the owner on as it is: no session gets that "
                  f"server.</p>")

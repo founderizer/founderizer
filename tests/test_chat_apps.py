@@ -1183,8 +1183,8 @@ class ChatApps(OwnerAPI):
         _, wa = self.post("/ui/people/codes", purpose="owner", app="whatsapp")
         self.assertEqual(wa["targets"][0]["url"], f"https://wa.me/34911222333?text=link%20{wa['code']}")
         for fields, words in (({"purpose": "invite", "app": "discord"}, "an invite is for Telegram"),
-                              ({"purpose": "other", "app": "discord"}, "purpose"), ({"purpose": "owner", "app": "sms"},
-                              "app must be"), ({"purpose": "owner", "app": "discord", "x": 1}, "unknown field x")):
+                              ({"purpose": "other", "app": "discord"}, "Choose owner access or an invitation"), ({"purpose": "owner", "app": "sms"},
+                              "Choose Discord, Telegram or WhatsApp"), ({"purpose": "owner", "app": "discord", "x": 1}, "unknown field x")):
             code, data = self.post("/ui/people/codes", **fields)
             self.assertEqual(code, 400, data)
             self.assertIn(words, data["error"])
@@ -1861,22 +1861,22 @@ class ChatApps(OwnerAPI):
         good = {"app": "whatsapp", "label": "Fleet", "agents": ["manager"], "unknown": "ignore", "enabled": False}
         hub.validate_team(team(**{"w-1": good, "0x": dict(good, agents=["vps"]), "w-2": dict(good, agents=["vps"])}))
         hub.validate_team(team(**{"d": {"app": "discord", "label": "S", "agents": ["studio"], "unknown": "ignore"}}))
-        refused = [({"W": good}, "needs an ID"), ({"a" * 41: good}, "needs an ID"), ({"-a": good}, "needs an ID"),
-                   ({"w": dict(good, extra=1)}, "unknown field extra"), ({"w": dict(good, app="sms")}, "app must be"),
-                   ({"w": dict(good, label="")}, "label must be"), ({"w": dict(good, label="a\nb")}, "label must be"),
-                   ({"w": dict(good, label="x" * 41)}, "label must be"),
-                   ({"w": dict(good, agents=[])}, "exactly one configured agent"),
-                   ({"w": dict(good, agents=["ghost"])}, "exactly one configured agent"),
-                   ({"w": dict(good, agents="manager")}, "exactly one configured agent"),
-                   ({"w": dict(good, agents=[5])}, "exactly one configured agent"),
-                   ({"w": dict(good, agents=["manager", "studio"])}, "exactly one configured agent"),     # 17.5
-                   ({"w": dict(good, agents=["studio", "studio"])}, "exactly one configured agent"),
-                   ({"d": dict(good, app="discord", agents=["manager", "studio"])}, "exactly one configured agent"),
-                   ({"w": dict(good, default="manager")}, "default is gone"),
-                   ({"w": dict(good, agents=["manager", "studio"], default="studio")}, "default is gone"),
-                   ({"w": dict(good, unknown="ask")}, "unknown must be ignore"),
-                   ({"w": {k: v for k, v in good.items() if k != "unknown"}}, "unknown must be ignore"),
-                   ({"w": dict(good, enabled="yes")}, "enabled must"),
+        refused = [({"W": good}, "enter an ID with 1 to 40 characters"), ({"a" * 41: good}, "enter an ID with 1 to 40 characters"), ({"-a": good}, "enter an ID with 1 to 40 characters"),
+                   ({"w": dict(good, extra=1)}, "has an unrecognized setting: extra"), ({"w": dict(good, app="sms")}, "choose Discord, Telegram or WhatsApp"),
+                   ({"w": dict(good, label="")}, "Enter a label for chat account"), ({"w": dict(good, label="a\nb")}, "Enter a label for chat account"),
+                   ({"w": dict(good, label="x" * 41)}, "Enter a label for chat account"),
+                   ({"w": dict(good, agents=[])}, "to one existing agent"),
+                   ({"w": dict(good, agents=["ghost"])}, "to one existing agent"),
+                   ({"w": dict(good, agents="manager")}, "to one existing agent"),
+                   ({"w": dict(good, agents=[5])}, "to one existing agent"),
+                   ({"w": dict(good, agents=["manager", "studio"])}, "to one existing agent"),     # 17.5
+                   ({"w": dict(good, agents=["studio", "studio"])}, "to one existing agent"),
+                   ({"d": dict(good, app="discord", agents=["manager", "studio"])}, "to one existing agent"),
+                   ({"w": dict(good, default="manager")}, "Default agents are no longer supported"),
+                   ({"w": dict(good, agents=["manager", "studio"], default="studio")}, "Default agents are no longer supported"),
+                   ({"w": dict(good, unknown="ask")}, "can reply only to the owner and people listed in People"),
+                   ({"w": {k: v for k, v in good.items() if k != "unknown"}}, "can reply only to the owner and people listed in People"),
+                   ({"w": dict(good, enabled="yes")}, "to enable or disable chat account"),
                    ({f"a{i}": good for i in range(17)}, "up to 16")]
         for accounts, words in refused:
             with self.subTest(words=words), self.assertRaisesRegex(ValueError, words):
@@ -1912,10 +1912,10 @@ class ChatApps(OwnerAPI):
                                       ({"id": "x", "account": "no"}, 400, "account must be"),
                                       ({"id": "x"}, 400, "account must be"),
                                       ({"id": "x", "account": dict(account, agents=["vps", "studio"])}, 400,
-                                       "exactly one configured agent"),
+                                       "to one existing agent"),
                                       ({"id": "x", "account": dict(account, app="whatsapp", agents=["vps", "studio"],
-                                                                   default="vps")}, 400, "default is gone"),
-                                      ({"id": "x", "account": dict(account, unknown="anyone")}, 400, "unknown must be"),
+                                                                   default="vps")}, 400, "Default agents are no longer supported"),
+                                      ({"id": "x", "account": dict(account, unknown="anyone")}, 400, "can reply only to the owner and people listed in People"),
                                       ({"id": "x", "account": None, "extra": 1}, 400, "unknown field extra")):
             with self.subTest(fields=fields):
                 code, data = save(**fields)

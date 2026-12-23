@@ -2818,7 +2818,7 @@ class Cases(Fleet):
                 "logins": {ref: dict(hub.TEAM["logins"][ref])}}
         hub.validate_team(json.loads(json.dumps(team)))           # a login with its site is a valid entry
         team["logins"][ref]["site"] = "ftp://x"
-        with self.assertRaisesRegex(ValueError, "site is the https address"):
+        with self.assertRaisesRegex(ValueError, "enter the full website address, starting with https"):
             hub.validate_team(team)
 
     def test_the_value_form_of_the_line_check_keeps_the_site_rule_too(self):

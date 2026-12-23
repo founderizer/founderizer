@@ -1828,13 +1828,13 @@ class Roles(People):
         person = self.add()
         code, refused = self.role(name="customer", delete=True)
         self.assertEqual(code, 409, refused)
-        self.assertIn("1 person holds the role customer", refused["error"])
+        self.assertIn("1 person has the role customer.", refused["error"])
         self.switch_on()
         self.assertEqual(self.change(person["id"], role="peer")[0], 200)
         self.add(name="Jordi", role="peer")
         code, refused = self.role(name="peer", delete=True)
         self.assertEqual(code, 409, refused)
-        self.assertIn("2 people hold the role peer", refused["error"])
+        self.assertIn("2 people have the role peer.", refused["error"])
         self.assertEqual(self.role(name="customer", delete=True)[0], 200)       # nobody holds it now
 
     # ---- what the conversation code reads (lane L2)
@@ -2232,7 +2232,7 @@ class Roles(People):
         # a file written by hand with a value its check refuses reads as the default, and the hub says so
         hub.TEAM["settings"] = {"contacts.v2": "on"}
         self.assertFalse(hub.contacts_v2())
-        self.assertIn("settings contacts.v2 must be true or false", hub.team_problem(hub.TEAM))
+        self.assertIn("Settings for contacts.v2: Choose Yes or No.", hub.team_problem(hub.TEAM))
 
     def test_a_lane_adds_a_setting_with_one_entry(self):
         """AUTONOMY.md section 4 has more settings than contacts.v2: each later lane adds its key to SETTINGS, and the

@@ -195,6 +195,10 @@ class PageKit(DrawsCase):
         # Unlisted file under kit/ -> 404
         code, _, _ = self.json_call(f"/ui/pages/PG-{pid}/files/kit/other.js?db={DB}")
         self.assertEqual(code, 404)
+        # A page with no version yet has no kit file, and the words name the file as the file and the page as the page
+        hub.q("UPDATE pages SET current_version=0 WHERE id=?", (pid,))
+        code, _, said = self.json_call(f"/ui/pages/PG-{pid}/files/kit/kit.js?db={DB}")
+        self.assertEqual((code, said["error"]), (404, f"File kit/kit.js is missing from PG-{pid}."))
 
     def test_upload_refuses_kit_prefix(self):
         """write_page / POST /helper/pages/<agent> refuses any agent file path under kit/ (case-insensitive)."""
@@ -261,7 +265,7 @@ class PageKit(DrawsCase):
         for rel in ("kit/kit.js", "kit/kit.css"):
             code, _, body = self.json_call(f"/ui/pages/PG-{pid}/files/{rel}?db={DB}", token=None)
             self.assertEqual(code, 409, (rel, body))
-            self.assertEqual(body["error"], "this hub keeps no key of the owner's computer")
+            self.assertEqual(body["error"], "Founderizer has no saved key for the owner's computer.")
 
         self.keyed(KEY)
         self.read(source=MAC, token=KEY, draws="need_pictures", present=True)

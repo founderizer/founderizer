@@ -662,7 +662,7 @@ class VaultBroker(OwnerAPI):
         fleet.vault_call({"op": "handover", "job": once})
         for job, why in ((self.job(agent="studio"), "no such handover job"), (self.job(kind="signin"), "no such handover"),
                          (self.job(finished=hub.now()), "has ended"), (once, "already opened"),
-                         (self.job(target="filey"), "no vault broker")):
+                         (self.job(target="filey"), "have Secrets set up with a verified transfer key")):
             with self.assertRaises(fleet.Refused) as refused:
                 fleet.vault_call({"op": "handover", "job": job})
             self.assertIn(why, str(refused.exception))
@@ -820,7 +820,7 @@ class VaultBroker(OwnerAPI):
         hub.q("UPDATE agents SET pubkey=? WHERE name='studio'", (AGENT_KEY,))
         self.assertEqual(self.request("/keys/studio")[1]["pubkey"], STUDIO_KEY)          # the pin wins
         code, data = self.request("/keys/vps", {"pubkey": AGENT_KEY})
-        self.assertEqual((code, data["error"]), (403, "this agent's handover key is pinned in team.json"))
+        self.assertEqual((code, data["error"]), (403, "This agent's transfer key is already set in the team settings."))
 
     def test_the_helper_never_opens_a_login_in_broker_mode(self):
         with self.assertRaises(fleet.Refused):
@@ -913,8 +913,8 @@ class VaultBroker(OwnerAPI):
         team["agents"]["vps"]["vault"] = "file"
         with self.assertRaises(ValueError) as refused:
             hub.validate_team(team)
-        self.assertIn("agent vps: vault file is gone, because Founderizer has no Bitwarden backend any more: its vault "
-                      "is broker or none", str(refused.exception))
+        self.assertIn("vps can no longer use Bitwarden through Founderizer. Choose Secrets or turn off access to saved "
+                      "keys and logins.", str(refused.exception))
         team["agents"]["newcomer"] = dict(team["agents"]["filey"])
         team["agents"]["vps"]["vault"] = "none"
         with self.assertRaises(ValueError):

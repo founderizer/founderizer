@@ -565,7 +565,7 @@ class EndToEnd(OwnerAPI):
             self.assertNotIn("secret_replace", hub.ui_features())
             code, body = self.request("/ui/vault/intake", self.cmd(login=KEY_REF, ciphertext=copy, statement=said,
                                                                    signature=owner_sign(said)))
-            self.assertEqual((code, body["error"]), (409, "the central vault's program does not replace a value yet"))
+            self.assertEqual((code, body["error"]), (409, "This version of Secrets can’t replace a saved value yet."))
 
     def test_a_copy_that_waits_at_a_replace_is_never_saved_and_the_same_save_ends_a_replace_that_stopped(self):
         self.add_and_give("vps")

@@ -567,7 +567,7 @@ class Rename(Servers):
         twice = json.loads(json.dumps(good))
         twice["agents"]["vps"]["user"] = "fleet-lead"           # vps and lead are both on the machine vps
         # One OS user for each agent: the rule itself, without the running team's own breaches (test_os_users)
-        with self.assertRaisesRegex(ValueError, "would run as one user account on vps"):
+        with self.assertRaisesRegex(ValueError, "would share an account on vps"):
             hub.validate_team(twice, shared_ok=set())
 
     def test_team_json_takes_no_agent_named_owner_or_hub_and_no_name_with_a_final_newline(self):
@@ -582,7 +582,7 @@ class Rename(Servers):
         for spelling in ("Nova", "Scout ", "", None, 5, "Sco-ut"):
             bad = json.loads(json.dumps(hub.TEAM))
             bad["agents"]["scout"]["spelling"] = spelling
-            with self.assertRaisesRegex(ValueError, "agent scout: spelling must be its name", msg=spelling):
+            with self.assertRaisesRegex(ValueError, "For agent scout, use the same capitalization the owner entered", msg=spelling):
                 hub.validate_team(bad)
         self.assertEqual((hub.spelling_fits("kai", "\u212aai"), hub.spelling_fits("kai", "KAI")), (False, True))
         # the name in small letters passes, and is no spelling: the name with a capital stays
@@ -591,7 +591,7 @@ class Rename(Servers):
         for name in ("owner", "hub", "scout\n"):
             bad = json.loads(json.dumps(hub.TEAM))
             bad["agents"][name] = bad["agents"].pop("scout")
-            with self.assertRaisesRegex(ValueError, "invalid agent name", msg=name):
+            with self.assertRaisesRegex(ValueError, "Check the agent name", msg=name):
                 hub.validate_team(bad)
         self.assertIsNone(hub.AGENT_NAME.match("scout\n"))
         self.assertTrue(hub.AGENT_NAME.match("scout"))
@@ -603,7 +603,7 @@ class Rename(Servers):
             if user == "root":
                 hub.validate_team(team)
                 continue
-            with self.assertRaisesRegex(ValueError, "invalid ssh_user", msg=user):
+            with self.assertRaisesRegex(ValueError, "Check the username for remote access to vps", msg=user):
                 hub.validate_team(team)
         for good, bad, said in (({"revision": "a" * 40}, {"revision": "a" * 40 + "\n"}, "Choose a valid saved version"),
                                 ({"access": {"user": "root"}}, {"access": {"user": "root\n"}}, "access.user must be"),

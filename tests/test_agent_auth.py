@@ -237,7 +237,7 @@ class Routes(OwnerAPI):
             for path, body in routes:
                 code, data = self.call(path, body, source=source)
                 self.assertEqual(code, 403, (path, source, data))
-                self.assertIn("no address", data.get("error", ""))
+                self.assertIn("its address is missing", data.get("error", ""))
             self.assertEqual(self.mcp("/mcp/stray", source)[0], 403, source)
         self.assertEqual(self.owner_key("stray", sha256=sha("stray-key"))[0], 200)      # a key is no way around it
         self.assertEqual(self.call("/helper/ack/stray", {"ids": []}, source=SOLO, token="stray-key")[0], 403)
@@ -1666,7 +1666,7 @@ class VaultAccess(OwnerAPI):
             self.assertEqual(self.line("beta")["vault_grant"], {"ready": False, "missing": [code]}, change)
             status, answer = self.vault("beta", "broker")
             self.assertEqual((status, answer.get("missing"), answer.get("error")),
-                             (409, [code], "Beta cannot get broker access yet."), change)
+                             (409, [code], "Beta can’t use the shared connection yet."), change)
         self.report("beta", features=("agent_key",))
         self.assertEqual(self.line("beta")["vault_grant"]["missing"], ["helper_without_broker_callers"])
         hub.q("DELETE FROM agent_keys WHERE agent='beta'")
@@ -1682,11 +1682,11 @@ class VaultAccess(OwnerAPI):
         self.assertIsNone(self.line("filer")["vault_grant"])                  # file mode is read-only here
         code, answer = self.vault("filer", "none")
         self.assertEqual((code, answer["error"]),
-                         (409, "Filer uses the vault files of its server; Founderizer does not change that."))
+                         (409, "Filer uses the secrets saved on its server. Founderizer won't change this setting."))
         for agent, value, extra, code, error in (
-                ("manager", "none", {}, 400, "the fleet manager's vault is set at installation"),
+                ("manager", "none", {}, 400, "Founderizer sets up Secrets for the team manager during installation."),
                 ("beta", "file", {}, 400, "vault must be broker or none"),
-                ("beta", "broker", {"model": None}, 400, "vault is set in a command of its own"),
+                ("beta", "broker", {"model": None}, 400, "Set up Secrets separately."),
                 ("nobody", "none", {}, 404, "Couldn't find this agent.")):
             status, answer = self.vault(agent, value, **extra)
             self.assertEqual((status, answer.get("error")), (code, error), agent)

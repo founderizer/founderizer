@@ -1234,6 +1234,11 @@ class Resources(OwnerAPI):
                       hub.q1("SELECT text FROM events WHERE id=?", (receipt["event_id"],))["text"])
         told = hub.q1("SELECT text FROM events WHERE agent='manager' AND text LIKE '[hub] The owner pressed Give%'")
         self.assertIn(f"N-{nid} (Let Dev write to acme/web): dev has write access to acme/web now", told["text"])
+        # route "import" of the project's readiness record (G-19 step 5). Bug: only the team page and the manager's
+        # grant_access opened one, so a project that came by a card looked like one with nothing left to do
+        self.assertEqual([(r["environment"], r["job"], r["responsible"]) for r in hub.readiness_stored("acme/web")][:1],
+                         [("acme/web", hub.READINESS_REPO_JOB, "dev")])
+        self.assertEqual(len(hub.readiness_stored("acme/web")), len(hub.READINESS_JOBS))
         code, again = self.request(f"/ui/needs/{nid}", press)
         self.assertEqual((code, again["replayed"], self.commits()), (200, True, before + 1))
         # No: nothing changes, and its words go to the manager as every answer's do
@@ -1507,7 +1512,10 @@ class Resources(OwnerAPI):
         read = self.give_card(title="Let Dev read acme/api", why="Its fix needs to read acme/api.",
                               needs_access="repo:acme/api", needs_level="read", options=["No"])
         self.assertIsInstance(read, int, read)
-        give(read)
+        with patch.object(hub, "readiness_granted", side_effect=RuntimeError("test")) as opening, \
+                patch.object(hub, "print_fault"):       # a fault of the readiness record never stops the press
+            give(read)
+        self.assertEqual(opening.call_count, 1)
         held = self.committed()["agents"]["dev"]["repos"]
         self.assertEqual(held, {"acme/api": "read", "acme/web": "read"})
         self.assertEqual(hub.door_commit_holds("dev", held), ["acme/web"])
@@ -1528,12 +1536,14 @@ class Resources(OwnerAPI):
             hub.phone_submit(press, "founderizer-swift/1/test", card, device=None)
         held = self.committed()["agents"]["dev"]["repos"]
         self.assertEqual((self.commits(), held["acme/docs"]), (before + 1, "read"))
+        self.assertNotIn("acme/docs", hub.readiness_projects())     # its readiness record waits for the same press too
         self.assertEqual(hub.door_commit_holds("dev", held), ["acme/docs", "acme/web"])
         code, receipt = self.request(f"/ui/needs/{card}", press)
         self.assertEqual(code, 200, receipt)
         row = hub.q1("SELECT level, by FROM resource_grants WHERE resource='repo:acme/docs' AND agent='dev' "
                      "ORDER BY id DESC LIMIT 1")
         self.assertEqual((self.commits(), row["level"], row["by"]), (before + 1, "read", "owner"))
+        self.assertEqual(hub.readiness_meta("acme/docs")["agents"][0], "dev")
         self.assertEqual(hub.door_commit_holds("dev", held), ["acme/web"])
         self.assertIn("The hub gave it at this press", hub.q1("SELECT text FROM events WHERE id=?",
                                                                (receipt["event_id"],))["text"])

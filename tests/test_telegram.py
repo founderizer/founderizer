@@ -1116,7 +1116,7 @@ class RealHub(test_ui_api.OwnerAPI):
 
     def test_the_owner_routes_refuse_what_is_not_telegrams(self):
         code, data = self.owner_post(f"/ui/chat-apps/{ACCOUNT}/token", token="A" * 60)
-        self.assertEqual((code, data["error"]), (400, "that is not a Telegram bot token"))
+        self.assertEqual((code, data["error"]), (400, "This isn’t a valid Telegram bot key."))
         code, data = self.owner_post("/ui/people", name="Ana Ruiz", role="customer", agents=["sales"])
         pid = data["person"]["id"]
         code, data = self.owner_post(f"/ui/people/{pid}/handles", app="telegram", handle="@ana_example")

@@ -345,7 +345,7 @@ class Devices(test_ui_api.OwnerAPI):
         # and the hub's own Origin still meets the route's own rule: no browser enrolls
         status, body = self.call("/ui/owner/enroll", {"code": made["code"]}, source=PHONE,
                                  headers={"Origin": self.base})
-        self.assertEqual((status, body["error"]), (403, "browser origins are not accepted"))
+        self.assertEqual((status, body["error"]), (403, "Open Founderizer to do this. This action isn’t available in a web browser."))
 
     def test_five_wrong_codes_stop_the_device_for_an_hour(self):
         """Five wrong codes from one device in an hour, then 429 before the hub reads a code: also the code of Add
@@ -429,7 +429,7 @@ class Devices(test_ui_api.OwnerAPI):
         hub.TEAM["owner_devices"] = {}                                  # and the device leaves team.json
         status, body = self.call("/ui/mobile", source=PHONE, token=key)
         self.assertEqual(status, 403)
-        self.assertIn("is not owner's machine", body["error"])      # not a device and not the Mac
+        self.assertIn("isn't the computer assigned to owner", body["error"])      # not a device and not the Mac
 
     def test_a_device_reads_its_own_routes_only(self):
         key = self.enrolled()
@@ -1123,7 +1123,7 @@ class Devices(test_ui_api.OwnerAPI):
             made = self.new_code()[1]
             status, body = self.enroll(made["code"], source="127.0.0.2")    # the hub's own machine
             self.assertEqual(status, 400, body)
-            self.assertIn("address of a machine", body["error"])
+            self.assertIn("uses the same address as a computer", body["error"])
             self.assertEqual(hub.TEAM["owner_devices"], {})
             self.assertEqual(self.enroll(made["code"])[0], 200)             # the phone still can
 
