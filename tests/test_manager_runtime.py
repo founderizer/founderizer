@@ -363,12 +363,13 @@ class Records(Base):
             return subprocess.CompletedProcess(argv, 0, "", "")
         before = {4242: "codex"}
         with patch.object(fleet.subprocess, "run", side_effect=run), patch.object(worker, "sync_checkout"), \
-                patch.object(worker, "look", return_value=["T-5"]), patch.object(worker, "task_work", return_value=before), \
+                patch.object(worker, "look", side_effect=lambda: [] if "kill-window" in calls else ["T-5"]), \
+                patch.object(worker, "task_work", return_value=before), \
                 patch.object(worker, "quiesce", return_value=(True, 0, "")) as quiesce, patch.object(worker, "say"):
             worker.start("T-5", "codex", 1, "g1", CLAUDE_SESSION, needs="none")
             self.assertEqual(calls.count("set-option"), 5)              # its own options, as before
             worker.handle({"id": 7, "kind": "stop", "task": "T-5", "extra": {"needs": "browser", "generation": "g1"}})
-        self.assertEqual(quiesce.call_args.kwargs["also"], before)
+        self.assertEqual(quiesce.call_args.kwargs["stop"].work, before)
 
     def test_fleet_py_start_saves_the_record_first_and_stops_with_words_when_tmux_fails(self):
         failed = subprocess.CalledProcessError(124, ["tmux", "new-window"], "", "timed out")

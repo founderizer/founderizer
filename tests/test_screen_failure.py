@@ -141,7 +141,9 @@ class ScreenFailure(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, args, "", "can't find window")
             return subprocess.CompletedProcess(args, 1 if gone else 0, "", "")
         self.listed = {}
-        for name, stand_in in (("start_window", start_window), ("tmux", tmux), ("windows", lambda session: ["home", *self.open]),
+        for name, stand_in in (("SESSIONS", os.path.join(self.tmp.name, "sessions")),       # no other test's files
+                               ("start_window", start_window), ("tmux", tmux),
+                               ("windows", lambda session: ["home", *self.open]),
                                ("session_credential", lambda *a, **k: None)):
             p = patch.object(fleet, name, stand_in)
             p.start()
@@ -405,7 +407,8 @@ class ScreenFailure(unittest.TestCase):
         self.assertEqual(len(self.starts), 1)
         self.assertEqual(len(self.said_by_helper), 2)                   # "session started", and one line for the end
         with helper.tailer.lock:                                        # the reader has the session from the start
-            self.assertEqual([(f.name, f.attempt, f.translator.runtime) for f in helper.tailer.feeds.values()], [("T-7", 1, "codex_app")])
+            heard = [window for window, _ in helper.tailer.announced.values()]
+            self.assertEqual([(w[0], w[2], w[4]) for w in heard], [("T-7", 1, "codex_app")])
         helper.handle(dict(event, extra=dict(event["extra"], attempt=2)))    # the hub's new attempt, or a Resume
         self.assertEqual(len(self.starts), 2)
         self.open.clear()

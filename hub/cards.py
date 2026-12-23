@@ -1326,19 +1326,8 @@ def t_raise_needs_you(agent, a):
     notice = need_is_notice(title, why, todo, *step_texts, *offered())
     if notice:
         raise ToolError(notice)
-    # plan A-604: an option is what the press decides, never a report. On a plain card about a pull request only the
-    # few neutral words of NEED_PULL_OPTIONS are the agent's (Felix, 21 December 2026, after the third reads of #326):
-    # the owner's review and merge are GitHub's. That check follows card_route's, whose refusal says more. A card of a
-    # draft email keeps the hub's own Send it, which the check after need_question reads again with the card's
-    # questions, once it knows whether one carries a draft
-    plain = give is None and not sign_in and all(x is None for x in (
-        door_call, door_host, door_auto, github_app, add_device, github_key, key_swap_server))
-
-    def pull_only(draft):
-        """The options that a plain card about a pull request may offer, or None on a card of the hub's own kinds."""
-        return (*NEED_PULL_OPTIONS, *((NEED_DRAFT_OPTION,) if draft else ())) if plain else None
-    may_draft = prop_arg is not None or a.get("question_id") not in (None, "") or \
-        a.get("question_ids") not in (None, [])
+    # plan A-604: an option is what the press decides, never a report. The check after need_question reads the options
+    # again with the card's questions
     done = need_says_done(*offered(), about=(title, why, todo, details, *step_texts))
     if done:
         raise ToolError(done)
@@ -1391,9 +1380,6 @@ def t_raise_needs_you(agent, a):
             card_route("" if sign_in else title, why, "" if sign_in else todo, details, listed) or
             any(card_route(text, "", "", "", ()) for text in step_texts)):
         raise ToolError(CARD_ROUTE_REFUSAL)     # the door's card shows the call that the owner's yes lets through
-    done = need_says_done(*offered(), about=(title, why, todo, details, *step_texts), only=pull_only(may_draft))
-    if done:
-        raise ToolError(done)
     # a runtime's sign-in is a person's step, in the hub's own words, which card_reason would read as the manager's
     reason = "person" if sign_in else None if fixed else card_reason(a, title, why, todo, list(listed) + step_texts)
     # after card_reason's own access check (card_access), whose words come first: an agent that holds it does that
@@ -1410,8 +1396,7 @@ def t_raise_needs_you(agent, a):
                                                                          give=give is not None)
     if recommended and not listed:          # the free words get every check that an option gets
         wrong = need_words("", "", "", (recommended,)) or need_is_notice(recommended) or \
-            need_asks_secret(recommended) or need_says_done(recommended, about=(title, why, todo, details, *step_texts),
-                                                            only=pull_only(may_draft))
+            need_asks_secret(recommended) or need_says_done(recommended, about=(title, why, todo, details, *step_texts))
         if wrong:
             raise ToolError(wrong)
         if card_route("", "", "", "", (recommended,)):
@@ -1438,8 +1423,20 @@ def t_raise_needs_you(agent, a):
                            sort_keys=True)
         # each question is checked before the fold (Hugo's read of #326, point 4: a marked question gets its refusal,
         # not the twin's number), all but the open card that takes it already, which can be the twin itself
-        for x in asked_ids:
-            need_question(agent, f"Q-{x}", ignore=old["id"] if old else None, reason=reason, taken=False)
+        read = [need_question(agent, f"Q-{x}", ignore=old["id"] if old else None, reason=reason, taken=False)
+                for x in asked_ids]
+        # the text of each question that the card carries is the card's too, which the hub adds as the asker's own
+        # words after this: a GitHub review that only the question names makes a "Done" a claim there as well
+        # (T-13860; the manager's route of answer_owner_card comes here with its question_id)
+        q_texts = tuple(str(each["text"] or "") for each in read)
+        # a card about a pull request with no options gets a Done on the owner's computer, which reads as the review:
+        # refused, and before the fold, which would keep such a card of an earlier hub. The hub's own kinds have fixed
+        # answers
+        lacks = need_lacks_options(offered(), reason, about=(title, why, todo, details, *step_texts, *q_texts,
+                                                             recommended)) \
+            if give is None and not sign_in and not hub_kind else None
+        if lacks:
+            raise ToolError(lacks)
         twin = need_twin(agent, old, title, why, todo, details, options, recommended, multi, asked_ids, ask, scope) \
             if give is None and not fixed and not sign_in and not steps and not pictures and prop_arg is None \
             else None
@@ -1450,16 +1447,9 @@ def t_raise_needs_you(agent, a):
                     f"to N-{twin['id']}. To change what it asks, raise it with replaces and the new words.")
         qus = [need_question(agent, f"Q-{x}", ignore=old["id"] if old else None, reason=reason) for x in asked_ids]
         qu = qus[0] if qus else None
-        # the text of each question that the card carries is the card's too, which the hub adds as the asker's own
-        # words after this: a GitHub review that only the question names makes a "Done" a claim there as well
-        # (T-13860; the manager's route of answer_owner_card comes here with its question_id)
-        q_texts = tuple(str(each["text"] or "") for each in qus if "text" in each.keys())
-        drafts = (mgr_proposal is not None and isinstance(mgr_proposal, dict) and mgr_proposal.get("kind") == "draft"
-                  and bool(mgr_proposal.get("hub_exec"))) or \
-            any("proposal" in each.keys() and each["proposal"] and need_proposal_draft(each) for each in qus)
+        # the options once more, now with the text of each question that the card carries (q_texts)
         done = need_says_done(*listed, *((recommended,) if recommended and not listed else ()),
-                              about=(title, why, todo, details, *step_texts, *q_texts), only=pull_only(drafts)) \
-            if q_texts or (plain and may_draft and not drafts) else None
+                              about=(title, why, todo, details, *step_texts, *q_texts)) if q_texts else None
         if done:
             raise ToolError(done)
         # owner API 1.432 (need_proposal): immutable proposal pulled straight from the asking agent's question

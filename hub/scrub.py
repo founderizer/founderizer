@@ -1,9 +1,11 @@
 # hub/scrub.py, a part of the hub package: hub/__init__.py runs the parts in the order of PARTS, each in the one
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds seatbelt; the search
-# of logins by tags (R14) and its caches; scrub.
+# of logins by tags (R14) and its caches; the search for keys that nobody registered (B-647) and what the memory's write
+# paths do with a find; scrub.
 
-import builtins, codecs, collections, contextlib, diagnostics, dis, functools, hashlib, hidden, inspect, json, math, os
-import re, subprocess, sys, threading, time, unicodedata
+import base64, bisect, builtins, codecs, collections, contextlib, diagnostics, dis, functools, hashlib, hidden, inspect
+import json, math, os, re, subprocess, sys, threading, time, unicodedata
+from typing import NamedTuple
 
 
 # ---------------------------------------------------------------- seatbelt
@@ -1881,6 +1883,711 @@ def mask_secrets(text):
     # because "the hub held the body back: it had a registered login" tells an agent why its body is gone.
     further = "\\" in text or login_skeleton(text) is not text
     return MASK if further and secret_hit(said) else said
+
+
+# ---------------------------------------------------------------- keys that nobody registered (B-647)
+#
+# guard and mask_secrets know the logins of the vault. An agent also meets keys that nobody registered, in a file, an
+# answer or a log, and writes one into its memory. This part finds those by their shape (scan_unregistered_secrets),
+# keeps [REDACTED:<kind>] in their place (redact_unregistered_secrets), and warns of a run that only reads as random
+# (find_high_entropy_candidates). After it come the write paths that use it (PATTERN_FIELDS). Its rules:
+# - No result, repr, exception or line of a log holds a character of a found value: the kind, the place and the count.
+# - The time grows with the length of the text and not faster. Each pattern starts with a fixed text, and its boundary
+#   is checked before its body. A quantifier with no upper bound stands only where nothing after it can fail, or where
+#   a look-behind lets it start once for each run. A text above MAX_SCAN_CHARS is refused (ScanTooLong), never cut.
+# - A text with invisible characters or JSON unicode escapes is searched twice: as it stands, and as its reader sees it
+#   (_pattern_view). The hub takes invisible characters out of each text that it sends, so a key that one of them
+#   splits here reaches the next session whole.
+# - It is a guard against accidents. An agent that encodes a key on purpose (base64, a space in it) gets past it.
+
+MAX_SCAN_CHARS = 262_144        # the largest field of the write paths is a knowledge file of 64 KiB
+
+
+class SecretMatch(NamedTuple):
+    kind: str
+    start: int
+    end: int
+
+
+class EntropyCandidate(NamedTuple):
+    start: int
+    end: int
+    bits: float
+
+
+class ScanTooLong(ValueError):
+    """The text is longer than the bound. A caller on a write path refuses the write."""
+
+
+# ---------------------------------------------------------------- what is no secret
+
+# Words and sequences of documentation and tests. AWS's own examples hold EXAMPLE (AKIAIOSFODNN7EXAMPLE,
+# wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY). A random key holds one of these about once in a million times.
+_PATTERN_FAKE = re.compile(r"(?i)example|placeholder|redacted|changeme|dummy|x{5}|your[_-]|0123456789|1234567890|"
+                           r"abcdefghij")
+_PATTERN_FAKE_READS = 64        # only the start of a value: "-example" glued to the end of a real key hides nothing
+_PATTERN_UPPER, _PATTERN_LOWER, _PATTERN_DIGIT = re.compile(r"[A-Z]"), re.compile(r"[a-z]"), re.compile(r"[0-9]")
+
+# The password part of a URL that is a placeholder, a variable, a reference or a mask, and no value.
+_PATTERN_FAKE_PASSWORD = re.compile(
+    r"(?i:pass(?:word|wd|phrase)?[0-9]{0,3}|pwd|secret[0-9]{0,3}|change[_-]?me|example|user(?:name)?|postgres|root|"
+    r"admin|guest|test(?:ing)?|token|api[_-]?key|hidden|removed|masked|your[_-].*|"
+    r"(?:your|my|db|the)[_-]?(?:db[_-]?)?(?:pass(?:word|wd)?|pwd|secret|token)|"
+    r"redacted.*|bws:.*|sealed:.*|x-oauth-basic|x-token-auth)"      # the last two: git's words beside a token
+    # a variable of a shell, a name in capitals that stands for the value (REDIS_PASSWORD), a template, a mask
+    r"|\$[A-Z_][A-Z0-9_]*|\$[a-z_]+|[A-Z]+(?:_[A-Z]+)+|[$#]?\{.*|\$?\(.*|%s|%\(.*|\[.*|[*.x_X\u2022\u2026-]+")
+# {"sub":"1234567890","name":"John Doe": the example of jwt.io
+_JWT_DOC_PAYLOAD = "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lI"
+
+
+def _pattern_real(value):
+    """True for a value that is no example of documentation: 6 different characters or more, no _PATTERN_FAKE."""
+    head = value[:_PATTERN_FAKE_READS]
+    return len(set(head)) >= 6 and not _PATTERN_FAKE.search(head)
+
+
+def _pattern_real_mixed(value):
+    """_pattern_real, and capitals, small letters and digits all three: a long name in a program has not all of them."""
+    return bool(_pattern_real(value) and _PATTERN_UPPER.search(value) and _PATTERN_LOWER.search(value) and
+                _PATTERN_DIGIT.search(value))
+
+
+def _pattern_real_cased(value):
+    """_pattern_real, and capitals and small letters: a hex digest has not both."""
+    return bool(_pattern_real(value) and _PATTERN_UPPER.search(value) and _PATTERN_LOWER.search(value))
+
+
+# ---------------------------------------------------------------- keys with a shape of their own
+
+def _pattern_own(prefix):
+    """`prefix` (of a fixed width) where no letter or digit stands before it. The prefix comes first in the pattern,
+    so that the search jumps from one to the next, and the look-behind reads past it. Three things that end in a letter
+    or a digit can stand before a key: an escape of a JSON string (\\n), one of a URL (%3D) and a terminal colour (0m)."""
+    return (rf"{prefix}(?:(?<![A-Za-z0-9]{prefix})|(?<=\\[nrtbfv]{prefix})|(?<=%[0-9A-Fa-f][0-9A-Fa-f]{prefix})"
+            rf"|(?<=[0-9;\[]m{prefix}))")
+
+
+# Between a key's name and its value. `aws configure` asks "AWS Secret Access Key [None]: ", or shows 16 "*" there
+_PATTERN_NAME_GAP = r"(?: ?\[[A-Za-z0-9*]{1,24}\])?[^A-Za-z0-9_+/-]{1,12}(?:is[^A-Za-z0-9_+/-]{1,4})?"
+
+# (kind, texts one of which the scanned text must hold, pattern, check of group 1). The span is the whole match, or
+# the group "value" where the pattern has one. The order is the order of the kinds: where two finds overlap, they are
+# one find with the kind that comes first.
+_PATTERN_RULES = tuple((kind, needles, re.compile(pattern), check) for kind, needles, pattern, check in (
+    ("github_token", ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
+     _pattern_own("gh[pousr]_") + r"([A-Za-z0-9]{36})[A-Za-z0-9_-]*", _pattern_real),
+    # since 2026 an installation token is ghs_<app id>_<signed token>: some 520 characters with two dots
+    ("github_token", ("ghs_",), _pattern_own("ghs_") +
+     r"([A-Za-z0-9_-]{36,})(?:\.[A-Za-z0-9_-]{16,})?(?:\.[A-Za-z0-9_-]{16,})?", _pattern_real_mixed),
+    ("github_token", ("github_pat_",), _pattern_own("github_pat_") + r"([A-Za-z0-9_]{36,})", _pattern_real_mixed),
+    ("anthropic_api_key", ("sk-ant-",), _pattern_own("sk-ant-") + r"([A-Za-z0-9_-]{20,})", _pattern_real_cased),
+    ("openai_api_key", ("sk-proj-", "sk-svcacct-", "sk-admin-"),
+     _pattern_own("sk-") + r"(?:proj|svcacct|admin)-([A-Za-z0-9_-]{20,})", _pattern_real_mixed),
+    ("openai_api_key", ("sk-",), _pattern_own("sk-") + r"([A-Za-z0-9]{48})(?![A-Za-z0-9_-])", _pattern_real_mixed),
+    ("stripe_secret_key", ("k_live_",), _pattern_own("[sr]k_live_") + r"([A-Za-z0-9]{16,})", _pattern_real),
+    ("stripe_webhook_secret", ("whsec_",), _pattern_own("whsec_") + r"([A-Za-z0-9+/]{24,}={0,2})", _pattern_real_cased),
+    ("slack_token", ("xox",), _pattern_own("xox[abeoprs]-") + r"([A-Za-z0-9-]{20,})", _pattern_real_mixed),
+    ("slack_token", ("xapp-",), _pattern_own("xapp-") + r"([A-Za-z0-9-]{20,})", _pattern_real_mixed),
+    ("slack_webhook_url", ("hooks.slack.com",),
+     r"(?:https:\\?/\\?/)?hooks\.slack\.com\\?/(?:services|workflows|triggers)\\?/[A-Z0-9]{6,16}\\?/[A-Z0-9]{6,20}"
+     r"\\?/([A-Za-z0-9]{16,})", _pattern_real),
+    ("google_api_key", ("AIza",), _pattern_own("AIza") + r"([A-Za-z0-9_-]{35})(?![A-Za-z0-9_-])", _pattern_real),
+    ("sendgrid_api_key", ("SG.",), _pattern_own(r"SG\.") + r"([A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})[A-Za-z0-9_-]*",
+     _pattern_real),
+    ("cloudflare_api_token", ("cfut_", "cfat_", "cfk_"),
+     r"cf(?:ut|at|k)_(?:(?<![A-Za-z0-9]cfut_)(?<![A-Za-z0-9]cfat_)(?<![A-Za-z0-9]cfk_)|(?<=\\[nrt]cfut_)|"
+     r"(?<=\\[nrt]cfat_)|(?<=\\[nrt]cfk_))([A-Za-z0-9_-]{40,})", _pattern_real),
+    ("cloudflare_api_token", ("loudflare", "LOUDFLARE", "CF_API"),
+     r"(?:(?i:cloudflare)[_ -]?(?i:api)?[_ -]?(?i:token)|CF_API_TOKEN)" + _PATTERN_NAME_GAP +
+     r"(?P<value>[A-Za-z0-9_-]{40})(?![A-Za-z0-9_-])", _pattern_real_mixed),
+    ("pypi_token", ("pypi-AgE",), _pattern_own("pypi-AgE") + r"([A-Za-z0-9_-]{40,})", _pattern_real),
+    ("npm_token", ("npm_",), _pattern_own("npm_") + r"([A-Za-z0-9]{36})[A-Za-z0-9_-]*", _pattern_real_cased),
+    ("aws_access_key_id", ("AKIA", "ASIA", "ABIA", "ACCA"),
+     _pattern_own("A(?:KI|SI|BI|CC)A") + r"([A-Z2-7]{16})(?![A-Za-z0-9])", _pattern_real),
+    ("aws_secret_access_key", ("ecret", "ECRET"),
+     r"(?:(?i:secret)[_ -]?(?i:access)[_ -]?(?i:key)|(?i:aws)[_ -]?(?i:secret)[_ -]?(?i:key))" + _PATTERN_NAME_GAP +
+     r"(?P<value>(?:[A-Za-z0-9+/]|\\/){40})(?![A-Za-z0-9+/=])", _pattern_real_cased),
+    # beside its access key ID, with no name: the console's CSV file, the CLI's text output, "id:secret"
+    ("aws_secret_access_key", ("AKIA", "ASIA"),
+     _pattern_own("A(?:KI|SI)A") + r"[A-Z2-7]{16}(?:\\[nrt]| / |[^A-Za-z0-9+/]){1,12}"
+     r"(?P<value>(?:[A-Za-z0-9+/]|\\/){40})(?![A-Za-z0-9+/=])", _pattern_real_cased),
+    # Keys of other services with a fixed start. All but the last three are in KEY_SHAPE_PATTERNS too, which refuses
+    # them in the owner's files.
+    *(("service_api_key", (prefix,), _pattern_own(prefix) + body, check) for prefix, body, check in (
+        ("xai-", r"([A-Za-z0-9]{30,})", _pattern_real_mixed), ("pplx-", r"([A-Za-z0-9]{30,})", _pattern_real_mixed),
+        ("glpat-", r"([A-Za-z0-9_-]{20,})(?:\.[0-9a-z]{2}\.[0-9a-z]{9})?", _pattern_real_mixed),
+        ("gsk_", r"([A-Za-z0-9]{30,})", _pattern_real_mixed), ("hf_", r"([A-Za-z0-9]{30,})", _pattern_real_cased),
+        ("r8_", r"([A-Za-z0-9]{30,})", _pattern_real_mixed), ("tvly-", r"([A-Za-z0-9_-]{20,})", _pattern_real_mixed),
+        ("lin_api_", r"([A-Za-z0-9]{30,})", _pattern_real_mixed), ("shpat_", r"([0-9a-fA-F]{32})", _pattern_real),
+        ("shpss_", r"([0-9a-fA-F]{32})", _pattern_real), ("dop_v1_", r"([0-9a-f]{64})", _pattern_real),
+        ("sk-or-v1-", r"([0-9a-f]{40,})", _pattern_real), ("GOCSPX-", r"([A-Za-z0-9_-]{24,})", _pattern_real_mixed),
+        ("sb_secret_", r"([A-Za-z0-9_-]{24,})", _pattern_real_mixed), ("sbp_", r"([0-9a-f]{40})", _pattern_real))),
+))
+
+# Each needle once, with its letters: the look for one letter is much faster than the look for a needle
+_PATTERN_NEEDLES = {needle: frozenset(needle) for _, needles, _, _ in _PATTERN_RULES for needle in needles}
+_PATTERN_LETTERS = sorted(frozenset().union(*_PATTERN_NEEDLES.values()))
+
+
+def _pattern_shaped(text):
+    gone = {letter for letter in _PATTERN_LETTERS if letter not in text}
+    held = {needle for needle, letters in _PATTERN_NEEDLES.items() if gone.isdisjoint(letters) and needle in text}
+    for kind, needles, pattern, check in _PATTERN_RULES:
+        if not held.isdisjoint(needles):
+            group = "value" if "value" in pattern.groupindex else 0
+            for m in pattern.finditer(text):
+                if check(m.group(1)):
+                    yield kind, m.start(group), m.end(group)
+
+
+# ---------------------------------------------------------------- private keys
+
+# PGP's header ends in "PRIVATE KEY BLOCK". A public key and a certificate have no "PRIVATE KEY".
+_PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
+_PEM_BREAK = re.compile(r"\\r\\n|\\n|\\r|\r\n|\n|\r")               # a line end, also as a JSON string writes it
+_PEM_NUMBER = re.compile(r"\s{0,8}[0-9]{1,6}(?:[\t:|]|\u2192)")     # the number that a program puts before a line
+_PEM_FIELD = re.compile(r"[A-Za-z][A-Za-z0-9-]{1,31}: ")            # Proc-Type: 4,ENCRYPTED; Version: GnuPG
+_PEM_LEAST = 16                 # letters of base64 that make a line of a key
+_PEM_BODY = re.compile(r"[A-Za-z0-9+/]{%d,}" % _PEM_LEAST)
+_PEM_LONG = re.compile(r"[A-Za-z0-9+/]{40,}")
+_PEM_LINE = re.compile(r"[A-Za-z0-9+/]+")
+_PEM_GLUE = " \t\"'`>|+,#*()\\-"
+
+
+def _pem_has_key(text, start, end, whole):
+    """True when key material follows a header that ends at `start`: base64 on the first line that is no field. So a
+    lesson that only names the header keeps its words. whole: an END line closes it at `end`, and then a long run of
+    base64 anywhere between them counts too."""
+    for line in _PEM_BREAK.split(text[start:min(end, start + 1200)])[:12]:
+        number = _PEM_NUMBER.match(line)
+        line = line[number.end():] if number else line
+        line = line.strip(_PEM_GLUE)
+        if not line or _PEM_FIELD.match(line):
+            continue
+        body = _PEM_BODY.match(line)
+        if body and _PATTERN_UPPER.search(body.group()) and _PATTERN_LOWER.search(body.group()):
+            return True
+        break
+    return whole and any(_PATTERN_UPPER.search(m.group()) and _PATTERN_LOWER.search(m.group())
+                         for m in _PEM_LONG.finditer(text, start, end))
+
+
+_PEM_TAIL_MOST = 16_384     # characters before an END line with no header that are read: 8192 bits are 6,400 of them
+
+
+def _pem_tail(text, start, end):
+    """Where the lines of a key begin that end at `end`, an END line that has no header after `start` (the output of
+    `tail`), or None. Each line but the last holds _PEM_LEAST letters of base64 or more, and nothing else."""
+    start, found, last, real = max(start, end - _PEM_TAIL_MOST), None, True, False
+    breaks = [m.span() for m in _PEM_BREAK.finditer(text, start, end)]
+    if not breaks or text[breaks[-1][1]:end].strip(_PEM_GLUE):
+        return None                         # words stand before the END line in its own line: it is only named
+    for n in range(len(breaks) - 1, -1, -1):
+        at = breaks[n - 1][1] if n else start
+        line = text[at:breaks[n][0]]
+        number = _PEM_NUMBER.match(line)
+        line = line[number.end():] if number else line
+        body = line.strip(_PEM_GLUE + "=")
+        if not _PEM_LINE.fullmatch(body) or (len(body) < _PEM_LEAST and not last):
+            break
+        last, found = False, at
+        real = real or bool(len(body) >= _PEM_LEAST and _pattern_real_mixed(body))
+    return found if real else None
+
+
+def _private_keys(text):
+    """Each private key from its header through its END line. With no END line before the next header, it goes on to
+    that header, or to the end of the text: nobody can say where a cut key stops. And the last lines of a key whose
+    header is cut off."""
+    if "PRIVATE KEY" not in text:
+        return
+    heads = list(_PEM_BEGIN.finditer(text))
+    ends = [m.span() for m in _PEM_END.finditer(text)]
+    starts, before = [head.start() for head in heads], 0
+    for start, end in ends:
+        if bisect.bisect_left(starts, before) == bisect.bisect_left(starts, start):       # no header since the last END
+            at = _pem_tail(text, before, start)
+            if at is not None:
+                yield "private_key", at, end
+        before = end
+    for i, head in enumerate(heads):
+        limit = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+        at = bisect.bisect_left(ends, (head.end(), 0))
+        whole = at < len(ends) and ends[at][0] < limit
+        if limit - head.end() < _PEM_LEAST:
+            continue
+        if _pem_has_key(text, head.end(), ends[at][0] if whole else limit, whole):
+            yield "private_key", head.start(), ends[at][1] if whole else limit
+
+
+# ---------------------------------------------------------------- signed tokens, bots and addresses
+
+# Tried once for each run of these letters (the look-behind), so each run is read three times at most.
+_JWT = re.compile(r"(?<![A-Za-z0-9_-])(?=([A-Za-z0-9_-]{20,})\.(eyJ[A-Za-z0-9_-]{5,})\.([A-Za-z0-9_-]{20,}))")
+_JWT_PART = 4096                # characters of a header that are decoded at most
+_JWT_STARTS = 3                 # places in one run where a header can start: words can be glued before it
+_JWT_ENDS = {0: "9", 2: "fQ", 3: "0"}   # how base64 of 4n, 4n+2 and 4n+3 letters ends when its last byte is "}"
+
+
+def _token_json(part):
+    try:
+        value = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _signed_tokens(text):
+    """Each JSON Web Token: its header must decode to a JSON object that names a signature method. Left out: jwt.io's
+    example, and a token of the role "anon", which Supabase makes to be public."""
+    if ".eyJ" not in text:
+        return
+    for m in _JWT.finditer(text):
+        head, payload = m.group(1), m.group(2)
+        at = head.find("eyJ", max(0, len(head) - _JWT_PART))
+        for _ in range(_JWT_STARTS):
+            if at < 0:
+                break
+            ends = _JWT_ENDS.get((len(head) - at) % 4)
+            header = _token_json(head[at:]) if ends and head.endswith(ends) else None
+            if header is not None and isinstance(header.get("alg"), str) and header["alg"].lower() != "none":
+                claims = _token_json(payload) if len(payload) <= _JWT_PART else None
+                if not payload.startswith(_JWT_DOC_PAYLOAD) and (claims or {}).get("role") != "anon":
+                    yield "jwt", m.start(1) + at, m.end(3)
+                break
+            at = head.find("eyJ", at + 1)
+
+
+_TELEGRAM = re.compile(r":(?<=[0-9]{8}:)([A-Za-z0-9_-]{35})(?![A-Za-z0-9_-])")
+_TELEGRAM_NEAR = 64             # characters before a token where a word about bots makes it one
+
+
+def _telegram_tokens(text):
+    """Each bot token: 8 to 10 digits, a colon and 35 characters. The 35 start with AA, or the token stands after "bot"
+    (as in the address of the bot API) or near a word about bots."""
+    for m in _TELEGRAM.finditer(text):
+        start = m.start()
+        while start > 0 and m.start() - start < 11 and "0" <= text[start - 1] <= "9":
+            start -= 1
+        if m.start() - start > 10 or not _pattern_real_cased(m.group(1)):
+            continue
+        before = text[max(0, start - _TELEGRAM_NEAR):start].lower()
+        after_bot = before.endswith("bot")
+        glued = before[-1:].isascii() and before[-1:].isalnum() and not after_bot and \
+            before[-2:] not in ("\\n", "\\r", "\\t")
+        if not glued and before[-1:] not in (".", ":") and (
+                after_bot or m.group(1).startswith("AA") or "telegram" in before or "bot" in before):
+            yield "telegram_bot_token", start, m.end()
+
+
+# "://", a user name of 0 to 128 characters and ":". A password that starts with "/" is none.
+_URL_USER = re.compile(r":\\?/\\?/[^\s:@/?#\\\"'`<>\[\]]{0,128}:(?![/\\])")
+_URL_REST_MOST = 384
+_URL_REST = re.compile(r"[^\s\"'`<>\\]{1,%d}" % _URL_REST_MOST)
+_URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,23}\Z")
+_URL_PASSWORD_LEAST = 6
+
+
+def _url_passwords(text):
+    """The password of each address scheme://user:password@host, and not the rest of the address. A password can hold
+    an "@", so it ends at the last one before the path. It can hold a "/" by mistake: then it ends at the last "@" of
+    the word, but not for http, where host:port/path@x is an ordinary address."""
+    if "@" not in text:
+        return
+    for m in _URL_USER.finditer(text):
+        if text.find("@", m.end(), m.end() + _URL_REST_MOST) < 0:
+            continue
+        rest = _URL_REST.match(text, m.end())
+        if not rest or "@" not in rest.group():
+            continue
+        scheme = _URL_SCHEME.search(text[max(0, m.start() - 24):m.start()])
+        if not scheme:
+            continue
+        rest, first = rest.group(), re.split(r"[/?#]", rest.group(), maxsplit=1)[0]
+        if "@" in first:
+            password = first[:first.rfind("@")]
+        elif first.isdigit() or scheme.group().lower().endswith(("http", "https")):
+            continue
+        else:
+            password = rest[:rest.rfind("@")]
+        user = text[m.start():m.end()].rsplit("/", 1)[-1][:-1]
+        if len(password) >= _URL_PASSWORD_LEAST and password != user and not _PATTERN_FAKE_PASSWORD.fullmatch(password):
+            yield "url_password", m.end(), m.end() + len(password)
+
+
+# ---------------------------------------------------------------- the text as its reader sees it
+
+# hidden.skeleton's set: the invisible characters (hidden.INVISIBLE) and the control characters but tab, line feed and
+# carriage return
+_PATTERN_SEEN_OTHERWISE = re.compile(hidden._SKELETON.pattern + r"|\\u[0-9a-fA-F]{4}")
+_PATTERN_CONTROL = bytes(c for c in range(128) if hidden._SKELETON.match(chr(c)))
+
+
+def _pattern_view(text):
+    """(the text as its reader sees it, its pieces), or None when that is the text itself. The hidden characters are
+    gone, and each JSON escape \\uXXXX is its character: "\\u003dghp_..." has a "=" before the key. A piece is
+    (its place in the view, its place in the text, the length of the escape that it stands for, or 0)."""
+    if text.isascii() and "\\u" not in text:
+        raw = text.encode("ascii")
+        if len(raw.translate(None, _PATTERN_CONTROL)) == len(raw):
+            return None
+    out, pieces, last, size = [], [], 0, 0
+    for m in _PATTERN_SEEN_OTHERWISE.finditer(text):
+        start, end = m.span()
+        if start > last:
+            pieces.append((size, last, 0))
+            out.append(text[last:start])
+            size += start - last
+        if end - start > 1:
+            char = chr(int(text[start + 2:end], 16))
+            if not hidden.RAW.match(char):
+                pieces.append((size, start, end - start))
+                out.append(char)
+                size += 1
+        last = end
+    if not last:
+        return None
+    if last < len(text):
+        pieces.append((size, last, 0))
+        out.append(text[last:])
+    return "".join(out), pieces
+
+
+def _pattern_from_view(found, pieces):
+    """The finds in a view, with their places in the text."""
+    starts = [piece[0] for piece in pieces]
+
+    def place(at):
+        seen, stands, escape = pieces[bisect.bisect_right(starts, at) - 1]
+        return (stands, stands + escape) if escape else (stands + at - seen, stands + at - seen + 1)
+    for kind, start, end in found:
+        yield kind, place(start)[0], place(end - 1)[1]
+
+
+# ---------------------------------------------------------------- the API
+
+PATTERN_KINDS = tuple(dict.fromkeys(("private_key", *(rule[0] for rule in _PATTERN_RULES), "jwt", "telegram_bot_token",
+                             "url_password")))
+_PATTERN_FIRST = {kind: n for n, kind in enumerate(PATTERN_KINDS)}
+
+
+def _pattern_finds(text, *parts):
+    return [find for part in (*parts, _pattern_shaped, _signed_tokens, _telegram_tokens, _url_passwords)
+            for find in part(text)]
+
+
+def scan_unregistered_secrets(text, max_chars=MAX_SCAN_CHARS):
+    """Each credential in `text`, in its order, as SecretMatch(kind, start, end). No two overlap."""
+    text = str(text or "")
+    if len(text) > max_chars:
+        raise ScanTooLong(f"the text has {len(text)} characters, and a scan takes {max_chars} at most")
+    view = _pattern_view(text)
+    if not view:
+        found = _pattern_finds(text, _private_keys)
+    else:                   # both, never the view alone: a NUL between two values is a boundary, and the view has none.
+        # Private keys from the view only: with a split END line, the text as it stands loses each word after the key
+        found = _pattern_finds(text) + list(_pattern_from_view(_pattern_finds(view[0], _private_keys), view[1]))
+    merged = []
+    for kind, start, end in sorted(found, key=lambda f: (f[1], f[2])):
+        if merged and start < merged[-1][2]:
+            last = merged[-1]
+            merged[-1] = (min(last[0], kind, key=_PATTERN_FIRST.get), last[1], max(last[2], end))
+        else:
+            merged.append((kind, start, end))
+    return [SecretMatch(*one) for one in merged]
+
+
+def pattern_marker(kind):
+    return f"[REDACTED:{kind}]"
+
+
+_PATTERN_MARKERS = re.compile("|".join(re.escape(pattern_marker(kind)) for kind in PATTERN_KINDS))
+
+
+def redact_unregistered_secrets(text, max_chars=MAX_SCAN_CHARS):
+    """(the text with each credential replaced by [REDACTED:<kind>], ((kind, how many), ...) in the order of the
+    kinds' names). A second call on the clean text finds nothing, but where two credentials stood glued to each other:
+    the first one's marker can give the second one its boundary. It is one pass on purpose: passes until nothing is
+    found would cost the square of the length in a chain of such keys."""
+    text = str(text or "")
+    out, last, counts = [], 0, collections.Counter()
+    for kind, start, end in scan_unregistered_secrets(text, max_chars):
+        out += [text[last:start], pattern_marker(kind)]
+        last = end
+        counts[kind] += 1
+    return "".join(out) + text[last:], tuple(sorted(counts.items()))
+
+
+# ---------------------------------------------------------------- entropy: warn only
+
+ENTROPY_CHARS = 24              # the shortest run that is measured
+ENTROPY_BITS = 4.2              # bits for each character: 24 random letters and digits have about 4.3
+_ENTROPY_WORD = re.compile(r"\S{24,}")
+_ENTROPY_RUN = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
+_ENTROPY_HEX = re.compile(r"[0-9a-fA-F-]+")                              # a git SHA, a SHA-256, a UUID
+_ENTROPY_HASH = re.compile(r"(?i)\W{0,4}(?:sha(?:1|256|384|512)|md5)[-:=]")
+_ENTROPY_PATH = re.compile(r"(?:[A-Za-z]:)?(?:~|\.{1,2})?[/\\]")
+_ENTROPY_FILE = re.compile(r"\.[A-Za-z0-9]{1,6}\Z")                      # with a "/" before it: a path to a file
+_ENTROPY_PUBLIC = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}(?:CERTIFICATE|PUBLIC KEY)[A-Z ]{0,16}-----")
+
+
+def _entropy_bits(run):
+    total = len(run)
+    return -sum(n / total * math.log2(n / total) for n in collections.Counter(run).values())
+
+
+def _public_blocks(text):
+    """(start, end) of each certificate and each public key in PEM form."""
+    blocks, at = [], 0
+    while (head := _ENTROPY_PUBLIC.search(text, at)):
+        end = text.find("-----END", head.end())
+        blocks.append((head.start(), end if end >= 0 else len(text)))
+        if end < 0:
+            break
+        at = end
+    return blocks
+
+
+def find_high_entropy_candidates(text, max_chars=MAX_SCAN_CHARS):
+    """Runs that read as random and have no known shape. WARN ONLY: no caller redacts or refuses on them. Left out: hex
+    digests and UUIDs, addresses (bws:// too), file paths, sealed:<n>, hashes with their name, certificates and public
+    keys."""
+    text = str(text or "")
+    if len(text) > max_chars:
+        raise ScanTooLong(f"the text has {len(text)} characters, and a scan takes {max_chars} at most")
+    blocks = _public_blocks(text) if "-----BEGIN" in text else []
+    starts = [start for start, _ in blocks]
+    found = []
+    for word in _ENTROPY_WORD.finditer(text):
+        whole = word.group()
+        at = bisect.bisect_right(starts, word.start()) - 1
+        if (at >= 0 and word.start() < blocks[at][1]) or "://" in whole or _ENTROPY_HASH.match(whole):
+            continue
+        bare = whole[:512].strip("\"'`()[]{}<>,;:")
+        ending = _ENTROPY_FILE.search(bare, max(0, len(bare) - 7))
+        if _ENTROPY_PATH.match(bare) or (ending and 0 <= bare.find("/") < ending.start()):
+            continue
+        for m in _ENTROPY_RUN.finditer(text, word.start(), word.end()):
+            run = m.group()
+            if _ENTROPY_HEX.fullmatch(run) or run.startswith("AAAA") or not (
+                    _PATTERN_UPPER.search(run) and _PATTERN_LOWER.search(run) and _PATTERN_DIGIT.search(run)):
+                continue
+            if "/" in run and not any(_PATTERN_UPPER.search(p) and _PATTERN_LOWER.search(p) and _PATTERN_DIGIT.search(p)
+                                      for p in run.split("/")):
+                continue                    # a path or a list of names: no part of it reads as random
+            bits = _entropy_bits(run)
+            if bits >= ENTROPY_BITS:
+                found.append(EntropyCandidate(m.start(), m.end(), round(bits, 2)))
+    return found
+
+
+# ---------------------------------------------------------------- the write paths of an agent's memory
+#
+# Each tool that keeps an agent's own words for later sessions, with the fields that it keeps. The tool puts the clean
+# words in before its first write (pattern_clean), after agent_write has the digest of the words as they were sent, so
+# that a repeat is still a repeat. call_tool then cleans the record of the call (pattern_args, pattern_said), also of
+# one that the tool refused, and asks the owner to replace the key (pattern_told). guard and written_key come first and
+# refuse what they always refused.
+PATTERN_FIELDS = {"remember": ("text", "prevents", "about"), "forget": ("reason",), "write_notes": ("text", "why"),
+                  "write_knowledge": ("path", "text", "edits", "why"),
+                  "write_skill": ("name", "description", "text", "files", "why"),
+                  "deliver_result": ("learned", "prevents", "tried", "about"),
+                  "close_case": ("learned", "tried", "about")}
+PATTERN_PLACES = {"write_notes": "notes", "write_knowledge": "knowledge file", "write_skill": "skill"}    # or memory
+PATTERN_WITHHELD = "[withheld]"         # in the place of words that the scan could not check
+PATTERN_OPTIONS = ("I replaced it", "It is not a real key")
+PATTERN_WORDS = {                       # each kind as the owner's card says it
+    "private_key": "a private key", "github_token": "a GitHub token", "anthropic_api_key": "an Anthropic API key",
+    "openai_api_key": "an OpenAI API key", "stripe_secret_key": "a Stripe secret key",
+    "stripe_webhook_secret": "a Stripe webhook secret", "slack_token": "a Slack token",
+    "slack_webhook_url": "a Slack webhook address", "google_api_key": "a Google API key",
+    "sendgrid_api_key": "a SendGrid API key", "cloudflare_api_token": "a Cloudflare API token",
+    "pypi_token": "a PyPI token", "npm_token": "an npm token", "aws_access_key_id": "an AWS access key ID",
+    "aws_secret_access_key": "an AWS secret access key", "service_api_key": "an API key", "jwt": "a signed access token",
+    "telegram_bot_token": "a Telegram bot token", "url_password": "a password"}
+
+
+class PatternFailed(ToolError):
+    """The scan of a memory field failed, so the tool writes nothing. It says no word of the text, and no word of the
+    fault, which can quote it."""
+    def __init__(self):
+        super().__init__("The hub could not check this text for keys now. Nothing was written. Call the tool again "
+                         "with the same request_id. If it says this again, tell your requester.")
+
+
+def pattern_clean(*texts):
+    """These fields of one call, each with [REDACTED:<kind>] in the place of each key (None stays None), or
+    PatternFailed. What it finds counts for the owner's card of the call (CALL.patterns)."""
+    clean, counts = [], collections.Counter()
+    try:
+        for text in texts:
+            said, found = (None, ()) if text is None else redact_unregistered_secrets(text)
+            clean.append(said)
+            counts.update(dict(found))
+    except Exception:           # noqa: BLE001: whatever it is, words that nobody checked are not kept
+        raise PatternFailed() from None
+    if CALL.patterns is not None:
+        for kind, n in counts.items():
+            CALL.patterns[kind] = CALL.patterns.get(kind, 0) + n
+    return clean
+
+
+def pattern_lesson(*fields):
+    """pattern_clean for the lesson that a delivery or a closed case brings: (*the fields, ""), or, when the scan fails,
+    (None for each, the sentence that says so), because the delivery stands and only its lesson is lost."""
+    try:
+        return (*pattern_clean(*fields), "")
+    except PatternFailed:
+        return (*(None for _ in fields), " The hub could not check your lesson for keys, so it kept no lesson.")
+
+
+def pattern_reason(why):
+    """pattern_clean for the reason of a removal: (the reason, ""), or, when the scan fails, ("[withheld]", the sentence
+    that says so), because the removal stands: a person can have asked for it."""
+    try:
+        return (*pattern_clean(why), "")
+    except PatternFailed:
+        return PATTERN_WITHHELD, (f" The hub could not check your reason for keys, so it keeps {PATTERN_WITHHELD} in "
+                                  f"its place.")
+
+
+def pattern_shown(text):
+    """The text of an earlier write as another record keeps it: clean, or [withheld]. It counts for no card, because
+    this call did not write it, and it never raises: it runs inside transactions."""
+    try:
+        return redact_unregistered_secrets(text)[0]
+    except Exception:           # noqa: BLE001
+        return PATTERN_WITHHELD
+
+
+def pattern_said(name, said):
+    """(a tool's answer as the agent reads it, the same as the hub's records keep it). Both are clean: a refusal can
+    quote a field, and an answer can quote an older lesson. When the scan fails, the records keep [withheld] and the
+    agent still reads its answer."""
+    if name not in PATTERN_FIELDS:
+        return said, said
+    clean = pattern_shown(said)
+    return (said if clean == PATTERN_WITHHELD else clean), clean
+
+
+def pattern_args(agent, name, args):
+    """The arguments of a call as its record keeps them: the memory fields clean, or [withheld] when the scan fails, and
+    each other one (the ids, which a person's removal finds the record by) as it is. It counts what it finds, also for
+    a call that was refused before its tool read the field. It never raises."""
+    held = {k: args[k] for k in PATTERN_FIELDS.get(name, ()) if args.get(k) is not None}
+    if not held:
+        return args
+    counts = collections.Counter()
+
+    def clean(value):
+        if isinstance(value, str):
+            text, found = redact_unregistered_secrets(value)
+            counts.update(dict(found))
+            return text
+        if isinstance(value, dict):
+            return {clean(k): clean(v) for k, v in value.items()}
+        return [clean(v) for v in value] if isinstance(value, list) else value
+    try:
+        kept = {k: clean(v) for k, v in held.items()}
+        if isinstance(held.get("edits"), list) and _pattern_joined(held["edits"], counts):
+            kept["edits"] = PATTERN_WITHHELD
+    except Exception as e:      # noqa: BLE001
+        with contextlib.suppress(Exception):
+            log(agent, f"{name}: the hub could not check its words for keys, so the record keeps none of them: "
+                       f"{type(e).__name__}")
+        return dict(args, **dict.fromkeys(held, PATTERN_WITHHELD))
+    if CALL.patterns is not None:
+        for kind, n in counts.items():
+            CALL.patterns[kind] = max(CALL.patterns.get(kind, 0), n)
+    return dict(args, **kept)
+
+
+def _pattern_joined(edits, counts):
+    """True when the edits of a file make a key that no one of them holds whole: each of them is a part of it."""
+    new = [e["new"] for e in edits if isinstance(e, dict) and isinstance(e.get("new"), str)]
+    alone = sum(len(scan_unregistered_secrets(text)) for text in new)
+    return len(scan_unregistered_secrets("".join(new))) > alone or \
+        any(n > counts[kind] for kind, n in (CALL.patterns or {}).items())
+
+
+def pattern_told(agent, name, kept=None):
+    """After the record of a call, outside LOCK and outside each transaction: the owner's card about the keys that its
+    memory fields held (CALL.patterns), and the lines that the agent reads after its answer ("" for none). kept: the
+    arguments of a done call as its record has them, whose random runs only get a warning. It never raises."""
+    said = ""
+    with contextlib.suppress(Exception):
+        if CALL.patterns:
+            kinds = {k: CALL.patterns[k] for k in PATTERN_KINDS if k in CALL.patterns}
+            asked = pattern_alert(agent, name, kinds)
+            markers = " and ".join(pattern_marker(k) for k in kinds)
+            said += (f"\n[hub] Your words held a key that the vault does not know. The hub keeps {markers} in its place"
+                     + (", and a private key with no END line takes the words after it along" if "private_key" in kinds
+                        else "") + ". Never write a key down: name a login by its reference (bws://<uuid>). " +
+                     ("The owner is asked to replace this one, because the AI provider has seen it." if asked else
+                      "The hub could not ask the owner to replace this one. Tell your requester that it must be "
+                      "replaced, without the key itself."))
+    with contextlib.suppress(Exception):
+        found = _pattern_random([kept[k] for k in PATTERN_FIELDS.get(name, ()) if k in kept]) if kept else 0
+        if found:
+            log(agent, f"{name}: {found} in its {_pattern_place(name)} looks random and has no known shape. It stays")
+            said += (f"\n[hub] A long value in your words looks random ({found}). If it is a key, take it out now and tell "
+                     f"your requester that it must be replaced. If it is none, nothing is needed.")
+    return said
+
+
+def _pattern_place(name):
+    return PATTERN_PLACES.get(name, "memory")
+
+
+def _pattern_random(value):
+    if isinstance(value, str):
+        return len(find_high_entropy_candidates(value))
+    return sum(map(_pattern_random, value.values() if isinstance(value, dict) else
+                   value if isinstance(value, list) else ()))
+
+
+def pattern_alert(agent, name, kinds):
+    """One log line and one card of the owner's about the keys of one call ({kind: how many}). True when the card is
+    there. It catches its own errors, and says their type alone: their words can quote the text."""
+    try:
+        log(agent, f"{name}: the hub kept a key out of its {_pattern_place(name)}: " +
+            ", ".join(f"{kind} {n}" for kind, n in kinds.items()))
+        nid, title = pattern_card(agent, name, kinds)
+    except Exception as e:      # noqa: BLE001
+        with contextlib.suppress(Exception):
+            log(agent, f"{name}: no card asks the owner to replace that key: {type(e).__name__}")
+        return False
+    if title:                   # a new card. Each device hears of it by itself: one that fails stops no other
+        for tell in (lambda: emit("owner", "notify", f"Needs you: {title}"), lambda: ping_need(nid)):
+            with contextlib.suppress(Exception):
+                tell()
+    return True
+
+
+def pattern_card(agent, name, kinds):
+    """(the id of the owner's open card about these kinds, its title when it is new). An equal open card stands for this
+    call too. It names the kind and the place, and no person and no task: the owner replaces the key at its provider."""
+    who = shown_role(agent)
+    # an access key ID is no secret, and beside its secret it says nothing more
+    kinds = [k for k in kinds if k != "aws_access_key_id" or "aws_secret_access_key" not in kinds]
+    words = [PATTERN_WORDS[k] for k in kinds]
+    title = f"Replace a key that {who} wrote down"
+
+    def why(what):
+        it, has = ("It is", "it") if len(kinds) == 1 else ("They are", "them")
+        return f"{who} wrote {what} in its {_pattern_place(name)}. {it} removed there, but the AI provider has seen {has}."
+    said = why(" and ".join(filter(None, (", ".join(words[:-1]), words[-1]))))
+    if len(said) > NEED_WHY_CHARS:
+        said = why(f"{len(kinds)} keys")
+    with LOCK, transaction():
+        same = read_row("SELECT id FROM needs WHERE title=? AND why=? AND answer IS NULL ORDER BY id LIMIT 1",
+                        (title, said))
+        if same:
+            return same["id"], None
+        return DB.execute("INSERT INTO needs(id,title,why,raised,by,options) VALUES(?,?,?,?,?,?)",
+                          (unused_id("needs"), title, said, now(), manager_name(),
+                           json.dumps(PATTERN_OPTIONS))).lastrowid, title
 
 
 def hidden_counted(text, where):

@@ -774,6 +774,9 @@ class OwnerAPI(unittest.TestCase):
         # moment, and when the accept loop was late, as under ship's 8 modules at a time, macOS reset one connection and
         # a ship run stopped for no fault of its change (19 November 2026).
         self.server.socket.listen(hub.HubServer.request_queue_size)
+        # serve_forever's accept has no time limit of its own: when it found no connection, it waited for the next one,
+        # and tearDown's shutdown() waited for it (CI run 51361386664, 23 December 2026).
+        self.server.socket.settimeout(1)
         self.server.busy, self.server.idle = 0, threading.Condition()      # the requests that run now (SourceHandler)
         # a short poll: tearDown's shutdown() waits for the loop's next look, which was up to 0.5 s in each test
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
@@ -1912,6 +1915,18 @@ class Backlog(unittest.TestCase):
             if serving:
                 server.shutdown()
             server.server_close()
+
+
+class NothingToAccept(unittest.TestCase):
+    """The server's accept finds no connection: it ends within the socket's time limit, and the server answers the next
+    request. Without that limit it waited for the next connection, and tearDown's shutdown() waited for it."""
+    setUp, tearDown, connect = OwnerAPI.setUp, OwnerAPI.tearDown, OwnerAPI.connect
+    request = OwnerAPI.request
+
+    def test_an_accept_with_no_connection_ends_and_the_server_answers_the_next(self):
+        self.assertEqual(self.server.socket.gettimeout(), 1, "without a limit the accept below never ends")
+        self.server._handle_request_noblock()       # what the loop calls: here with no connection to accept
+        self.assertEqual(self.request("/health")[0], 200)
 
 
 class ClientGone(unittest.TestCase):

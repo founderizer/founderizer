@@ -1265,6 +1265,7 @@ class HubRestart(Machines):
         hub.LIVE_LOGINS.clear()
         self.until(met, "the machine met the hub away")
         self.server = ThreadingHTTPServer(("127.0.0.1", port), SourceHandler)
+        self.server.socket.settimeout(1)      # as in OwnerAPI.setUp
         self.server.busy, self.server.idle, self.server.machines = 0, threading.Condition(), True
         # a short poll: tearDown's shutdown() waits for the loop's next look, which was up to 0.5 s in each test
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)

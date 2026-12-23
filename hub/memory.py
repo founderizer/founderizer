@@ -159,10 +159,11 @@ def memory_found(agent, words, limit, reader=None):
 def memory_terms(*texts, most=MEMORY_TERMS):
     """The words of these texts that a search of lessons matches on, in their order and once each: runs of letters and
     digits as FTS5's unicode61 splits them (HISTORY_TOKEN), of three characters or more, none of MEMORY_COMMON. At most
-    `most` of them (None for all), so a long task costs the same search as a short one."""
+    `most` of them (None for all), so a long task costs the same search as a short one. The marker of a key is none
+    of them: it would make every two lessons that held one alike."""
     seen = []
     for text in texts:
-        for word in HISTORY_TOKEN.findall(str(text or "").lower()):
+        for word in HISTORY_TOKEN.findall(_PATTERN_MARKERS.sub(" ", str(text or "")).lower()):
             if len(word) >= 3 and word not in MEMORY_COMMON and word not in seen:
                 seen.append(word)
                 if most and len(seen) >= most:
@@ -752,6 +753,7 @@ def t_remember(agent, a):
         raise ToolError(f"{mref(instead['id'])} is already removed"
                         + (f" ({instead['drop_reason']})" if instead["drop_reason"] else "")
                         + ". Write the lesson without instead_of, or use a new request_id.")
+    text, prevents, tag = pattern_clean(text, prevents, tag)
     close = [] if instead or new else memory_closest(agent, tag, text, reader)
     if close:
         return memory_close_text(close)
@@ -843,6 +845,8 @@ def memory_from_work(agent, text, prevents, about, t0, task=None, responsibility
     if bool(responsibility) != bool(prevents_key):
         raise ToolError("A lesson that claims to stop an event needs both the duty and its key, or neither.")
     label = memory_label_now(agent)
+    # the callers cleaned the agent's own fields already (pattern_lesson); a case's key and a duty's name come here too
+    text, prevents, about = pattern_shown(text), pattern_shown(prevents), pattern_shown(about)
     said = memory_plain(about, mask_secrets(text), mask_secrets(prevents))
     after = 0
     while True:
@@ -1156,11 +1160,13 @@ def t_forget(agent, a):
     if m["dropped"]:
         raise ToolError(f"{mref(m['id'])} was already removed {goal_time(m['dropped'])} by {m['dropped_by']}: "
                         f"{(m['drop_reason'] or '').rstrip('.')}.")
+    reason, unchecked = pattern_reason(reason)
     t0 = now()
     with transaction():
         memory_drop(m, agent, reason, t0)
         said = (f"{mref(m['id'])} is removed: no start and no recall shows it again. Your history keeps it with your "
-                f"reason (search_history). If the right lesson is a different one, write it with remember.")
+                f"reason (search_history). If the right lesson is a different one, write it with remember."
+                + unchecked)
         keep_command(command, {"memory": m["id"], "text": said}, t0)
     return said
 
@@ -4017,6 +4023,9 @@ def t_write_knowledge(agent, a):
     command, stored = agent_write(agent, "write_knowledge", a, fields)
     if stored:
         return stored["text"]
+    if pattern_clean(path) != [path]:
+        raise ToolError("The path holds a key, and a path cannot carry the hub's marker. Nothing was written. Give the "
+                        "file another name.")
     # gate step 7: edits need no read (knowledge_edited), so a reviewer's edits go only over the text of a file that is
     # given to it, else the file keeps the words of whoever wrote the rest of it, and the receipt of its write gives
     # that file to the reviewer (reviewer_knowledge)
@@ -4037,6 +4046,7 @@ def t_write_knowledge(agent, a):
         raise ToolError(f"Blocked: {'text' if base is None else 'the file with these edits'} holds {shape}. A "
                         f"knowledge file never carries a login or a key: name the login (bws://<uuid>) and let your "
                         f"helper use it.")
+    text, why = pattern_clean(text, why)        # the whole text, with edits too: they can put a key together
     content = knowledge_bytes(text)
     if len(content) > per_file:
         raise ToolError(f"A knowledge file is at most {per_file // 1024} KiB. Say the fact in fewer words, or ask "
@@ -4361,11 +4371,16 @@ def t_write_skill(agent, a):
         before = git_blob(rev, folder + "SKILL.md") if "SKILL.md" in have else None
         reads = max(save_provenance(agent)[1] or 0,
                     skill_front(before.decode("utf-8", "replace") if before else "", "outside-reads"))
-        content = {folder + "SKILL.md": skill_md(name, description, text, reads)}
-        if len(content[folder + "SKILL.md"]) > SKILL_MD_MAX:
-            raise ToolError(f"A SKILL.md is at most {SKILL_MD_MAX // 1024} KiB with its front matter. Say the steps in "
-                            f"fewer words, or put a long part in a file beside it.")
-        content.update({folder + p: body.encode() for p, body in (files or {}).items()})
+
+        def built(description, text, files):
+            """{path: bytes} of the skill with these words, or the refusal of a SKILL.md that is too long."""
+            content = {folder + "SKILL.md": skill_md(name, description, text, reads)}
+            if len(content[folder + "SKILL.md"]) > SKILL_MD_MAX:
+                raise ToolError(f"A SKILL.md is at most {SKILL_MD_MAX // 1024} KiB with its front matter. Say the "
+                                f"steps in fewer words, or put a long part in a file beside it.")
+            content.update({folder + p: body.encode() for p, body in (files or {}).items()})
+            return content
+        built(description, text, files)
         if "SKILL.md" not in have and len(kit_skill_rows(agent)) >= SKILLS_MAX:
             raise ToolError(f"You have at most {SKILLS_MAX} skills. Retire one that you wrote and that no job needs "
                             f"any more (retire=true), or fold two of yours that do the same job into one.")
@@ -4374,9 +4389,6 @@ def t_write_skill(agent, a):
             if written_key(body):
                 raise ToolError(f"Blocked: {what} holds {SECRET_SHAPES[0][1]}. A skill never carries a login or a "
                                 f"key: name the login (bws://<uuid>) and let your helper use it.")
-        changes = {path: data for path, data in content.items() if git_blob(rev, path) != data}
-        if files is not None:           # given, the files are the skill's whole set: the others go
-            changes.update({folder + p: None for p in have if p != "SKILL.md" and folder + p not in content})
         fields = {"name": name, "retire": False, "why": why, "sha256": hashlib.sha256(json.dumps(
             [description, text, files], sort_keys=True, ensure_ascii=False).encode()).hexdigest()}
     command, stored = agent_write(agent, "write_skill", a, fields)
@@ -4392,6 +4404,18 @@ def t_write_skill(agent, a):
     given = skill_given_refusal(agent, name, retire, rev)
     if given:
         raise ToolError(given)
+    # why goes into the commit's message and the hub's log, for a retire too
+    why, unchecked = pattern_reason(why) if retire else (*pattern_clean(why), "")
+    if not retire:
+        names = [name, *(files or {})]
+        if pattern_clean(*names) != names:
+            raise ToolError("The name of the skill or of a file holds a key, and a name cannot carry the hub's marker. "
+                            "Nothing was written. Give it another name.")
+        description, text, *bodies = pattern_clean(description, text, *(files or {}).values())
+        content = built(description, text, dict(zip(files or {}, bodies)))
+        changes = {path: data for path, data in content.items() if git_blob(rev, path) != data}
+        if files is not None:           # given, the files are the skill's whole set: the others go
+            changes.update({folder + p: None for p in have if p != "SKILL.md" and folder + p not in content})
     t0 = now()
     if not changes:
         said = f"The skill {name} already reads as you wrote it, so nothing was committed."
@@ -4444,7 +4468,7 @@ def t_write_skill(agent, a):
     seen_set(key, whole, None if retire else (git_kit("rev-parse", f"{commit}:{whole}")[1] or None))     # its own
     if retire:
         said = (f"The skill {name} is retired: {folder} left the configuration ref in {commit[:12]}. Your next "
-                f"sessions no longer list it.")
+                f"sessions no longer list it.{unchecked}")
     else:
         beside = len([p for p in skill_files(commit, agent, name) if p != "SKILL.md"])
         said = (f"The skill {name} is written as {commit[:12]} on the configuration ref: {folder}SKILL.md"

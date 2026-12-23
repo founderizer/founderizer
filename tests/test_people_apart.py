@@ -26,6 +26,7 @@ import lifecycle
 import test_contacts_v2
 from leftovers import scratch_home
 from test_release_turns import helper_reports
+from test_secrets import key_cards, rand, stored_places
 from test_ui_api import OwnerAPI
 
 CHAT = ("test-generation", "owner-chat", "1")       # the owner chat of the test generation (chat_fence)
@@ -41,7 +42,7 @@ def load_tests(loader, _tests, _pattern):
     """Only the tests of this file: the fixture that it borrows from test_ui_api.py carries its own."""
     suite = unittest.TestSuite()
     for cls in (SessionPerson, LockedForm, BirthLabel, Feedback, P22, R3, R6, P10, P13, P14, P21, ApartDirectory, P23,
-                Locked, Step, P9, HistoryApart, CancelNews, Switch, ShellOffQuestion):
+                Locked, Step, P9, Keys, HistoryApart, CancelNews, Switch, ShellOffQuestion):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -2505,6 +2506,53 @@ class Step(Apart):
         self.assertIn("browser is for a person's locked window", self.refused("open_work", here, **ask))
         self.assertIsNone(hub.q1("SELECT id FROM tasks WHERE source_conversation=? AND source_message IS NULL",
                                      (cid,)))
+
+
+class Keys(P9):
+    """A key that a person's session writes into the agent's memory, with people.apart on (B-647): its marker keeps the
+    lesson's label, the owner's card names nobody, and a removal still finds and deletes every record of the write."""
+
+    def test_a_redacted_lesson_keeps_its_label_and_its_card_names_no_person(self):
+        key = "ghp_" + rand(36)
+        ana, luis = self.window(ANA_WA, "My invoice is late."), self.window(LUIS_WA, "Count the invoices of May.")
+        row = self.lesson(ana[1], f"mangoana with {key}"[:60])
+        self.assertEqual(stored_places(key), [])
+        self.assertEqual((row["label"], row["about"]), (self.ana, "mangoana with [REDACTED:github_token]"))
+        self.assertFalse("mangoana" in self.ok("recall", luis[1]))
+        card, = key_cards()
+        self.assertEqual((card["title"], card["why"], card["conversation"], card["question"]),
+                         ("Replace a key that Studio wrote down", "Studio wrote a GitHub token in its memory. It is "
+                          "removed there, but the AI provider has seen it.", None, None))
+
+    def test_a_removal_deletes_a_redacted_write_and_one_whose_scan_failed(self):
+        """The bug: the check of a key takes the ids out of the call record, or replaces the record, and the removal of
+        the person then misses the rows of that write."""
+        ana = self.window(ANA_WA, "My invoice is late.")
+        head = "-----BEGIN RSA PRIVATE " + "KEY-----"
+        self.lesson(ana[1], "mangoana", new=True)
+        self.ok("remember", ana[1], request_id=str(uuid.uuid4()), about="mangocut", new=True,
+                text=f"mangocut takes {head} MIIE{rand(60)}", prevents="Sending the invoices late.")
+        self.notes(ana[1], f"notemango: ghp_{rand(36)}")
+        mid = hub.q1("SELECT id FROM memories ORDER BY id LIMIT 1")["id"]
+
+        def broken(*_):
+            raise RuntimeError("no scan")
+        with patch.object(hub, "redact_unregistered_secrets", broken):
+            self.assertTrue(self.tool("remember", ana[1], request_id=str(uuid.uuid4()), about="mangolost",
+                                      text="mangolost goes out on Monday.", prevents="A wait.", new=True)[1])
+            self.ok("forget", ana[1], request_id=str(uuid.uuid4()), memory=hub.mref(mid), reason="mangogone is wrong")
+        hub.history_catch_up()
+        self.assertEqual(hub.q1("SELECT drop_reason FROM memories WHERE id=?", (mid,))["drop_reason"], "[withheld]")
+        self.assertTrue(hub.q("SELECT 1 FROM history WHERE text LIKE '%mangocut%'"))
+        code, data = self.change(self.ana, delete=True)
+        self.assertEqual(code, 200, data)
+        self.assertEqual(hub.q("SELECT id FROM memories WHERE label=?", (self.ana,)), [])
+        self.assertEqual(hub.q("SELECT id FROM agent_notes WHERE person=?", (self.ana,)), [])
+        self.assertEqual(hub.q("SELECT id FROM history WHERE text LIKE '%mango%'"), [])
+        self.assertEqual(hub.q("SELECT id FROM calls WHERE args LIKE '%mango%' OR detail LIKE '%mango%'"), [])
+        self.assertEqual(hub.q("SELECT request_id FROM tool_commands WHERE receipt LIKE '%mango%'"), [])
+        if hub.MEMORY_FTS[0]:
+            self.assertEqual(hub.q("SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'mangoana OR mangocut'"), [])
 
 
 class HistoryApart(Base):

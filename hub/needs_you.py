@@ -1390,38 +1390,54 @@ NEED_DONE_WORDS = re.compile(
 # past a list of forms): GitHub keeps the record of that step, so any option or recommended answer with a word that
 # reports a step as done or approved is refused wherever the word stands, and only a word that is negated ("Not
 # merged yet", "I haven't reviewed it") says no such thing. "Approve", "Merge it", "Request changes" and "Not now" pass.
+# The second and third lines from the end hold the other reports that the readers of #326 found on a pull request's
+# card. A list of words is never complete ("Looks good" passes), so it promises nothing: what keeps the owner's record
+# right is that a review on GitHub gets no card (GITHUB_REVIEW_REFUSAL)
 NEED_DONE_CLAIM = re.compile(
     r"\b(?:done|did|finished|completed|(?<=\s)complete|approv(?:ed|al)|merged|reviewed|accepted|granted"
-    r"|signed[\s-]+off|lgtm|landed|sent|deployed|released|published|submitted|shipped|already)\b", re.I)
+    r"|signed[\s-]+off|lgtm|landed|sent|deployed|released|published|submitted|shipped|already"
+    r"|confirmed|okayed|handled|green[\s-]?lit|ticked|(?:i|we)(?:[’']ve)?\s+installed)\b"
+    r"|(?:^\W*(?:yes\b\W*)?|(?:[’'](?:s|re)|\b(?:is|are))\s+)(?:now\s+)?in\s+the\s+merge[\s-]+queue\b", re.I)
 # a negated word, or one in a condition ("Merge it once the checks are done"), reports nothing. A bare "no" negates
 # nothing ("No doubt approved"), "once again" is no condition, and a condition whose words hold the claim's own "I" or
 # "we" is a report after all ("After checking I approved it", "Before lunch we merged it"): the third reads of #326
 NEED_DONE_NOT = re.compile(r"(?:\b(?:not|never|yet\s+to)\s+(?:\w+\s+){0,2}|n[’']t\s+(?:\w+\s+){0,2}"
                            r"|\b(?:once|when|after|until|if|unless|before)\s+(?!again\b)"
                            r"(?:(?!(?:i|we)\b)\w+\s+){0,3})$", re.I)
+# "approval" is also the name of a step that is still to come or that the press leaves out: "Wait for GitHub
+# approval", "Needs approval", "Merge without approval". These words before it, on its own line and at most two words
+# away, excuse that one noun and no other claim word, and only in an option with no word of something that happened
+# (NEED_DONE_PAST): "Pushed without approval", "Needs approval and has it" and "No longer needs approval" are reports.
+# "required" and "needed" in front of the noun only name the step: "Wait for the required approval" is a decision
+NEED_DONE_AHEAD = re.compile(r"\b(?:without|skip(?:ping)?|needs?|wait(?:ing)?[ \t]+for|requir(?:es?|ing))[ \t]+"
+                             r"(?:[\w’'-]+[ \t]+){0,2}$", re.I)
+NEED_DONE_PAST = re.compile(r"\b(?!(?:need|proceed)\b|(?:required|needed)[ \t]+(?:github[ \t]+)?approval\b)\w+ed\b"
+                            r"|\b(?:given|gave|got|gone|went|came|had|has|have|was|were|been|made|ran|took"
+                            r"|no\s+(?:longer|more|further))\b|[’']ve\b"
+                            r"|\b(?:in|here|there)\W*$", re.I)
 # a card about GitHub: it names GitHub, or it is about a pull request (NEED_DONE_PULL). A bare #4411 or a merge (an
 # invoice number, merger papers, a merge window) is no GitHub on its own: a person's plain "Done" passes there, as does
 # their "Approved" on their own phone sign-in card
 NEED_DONE_GITHUB = re.compile(r"\bgithub\b", re.I)
 # a card about a pull request (Felix's answer of 21 December 2026, after the third blind reads of #326): it names a
 # pull request or a code review (also "pull-request", "code-review"), the merge queue, a PR that is GitHub's (one with
-# a number, one that ends its clause, or one that a verb or a word of a pull request's own follows: "the PR is green",
-# "the PR's branch", never "the PR budget" or "PR team" of public relations), a #number next to a review or a merge,
-# or a review, an approval or a merge next to GitHub ("Review on GitHub"). A card that only names GitHub ("Connect the
-# GitHub MCP server?") is no such card.
+# a number, one that ends its clause, one that a verb or a word of a pull request's own follows: "the PR is green",
+# "the PR's branch", or one that is merged, reviewed or closed: "Merge the PR as is?"; never "the PR budget" or "PR
+# team" of public relations), a pull request's link, a #number next to a review or a merge, or a review on GitHub. A
+# card that only names GitHub is no such card, and neither is a person's own step there: "Connect the GitHub MCP
+# server?", "Approve the sign-in to GitHub on your phone", "Merge your two GitHub accounts".
 NEED_DONE_PULL = re.compile(
     r"\bpull[\s-]+requests?\b|\bcode[\s-]+reviews?\b|\bmerge[\s-]+queues?\b"
     r"|\bprs?\b(?:(?=\s*#?\d)|(?=[’']s\b)|(?=[ \t]*(?:[.?!,;)]|$))|(?=\s+(?:is|are|was|were|has|have|had|for|to|on|in"
     r"|into|with|from|of|by|at|that|which|needs?|gets?|got|will|would|should|can|could|may|must|now|here|there|link"
     r"|branch|reviews?|description|title|diff|checks?|comments?|author|number|queue|merges?|merged|before|after|once"
-    r"|when|until|green|red|ready|open|closed|approved|stale|blocked|failing|passing)\b))"
+    r"|when|until|green|red|ready|open|closed|approved|stale|blocked|failing|passing|fixing|today)\b))"
+    r"|\b(?:merge|review|close)[ \t]+(?:[\w’'-]+[ \t]+){0,2}prs?\b"
+    r"(?!\s+(?:budget|team|agency|campaign|plan|strategy)\b)"
+    r"|\bgithub\.com/[\w.-]+/[\w.-]+/pull/\d+"
     r"|\b(?:review|merg)\w*\b[^\n]{0,40}?#\d+\b|#\d+\b[^\n]{0,40}?\b(?:review|merg)\w*"
-    r"|\b(?:review|approv|merg)\w*\b[^\n]{0,40}?\bgithub\b|\bgithub\b[^\n]{0,40}?\b(?:review|approv|merg)\w*",
+    r"|\breview\w*\b[^\n]{0,40}?\bon[ \t]+github\b|\bgithub[ \t]+reviews?\b",
     re.I | re.M)
-# the only options and recommendation that an agent may write on a plain card about a pull request: the owner's review
-# and merge are GitHub's own steps, so the card names the pull request's link and offers no word of them. Each is a
-# word that the owner's apps show already (the GitHub App card's Later, a draft act's Not now, Give's No)
-NEED_PULL_OPTIONS = ("Later", "Not now", "No")
 # what stands around an option's words and says nothing: quotes, brackets, a check mark ("✅ Approved", "(Merged)")
 NEED_DONE_WRAP = re.compile(r"^[^\w#]+|[^\w#]+$")
 
@@ -1430,29 +1446,23 @@ def need_claims_done(option):
     """Whether `option`, on a card about GitHub, reports a step as done or approved: a claim word (NEED_DONE_CLAIM)
     anywhere in it that no "not", "never", "yet to" or "n't" within the two words before negates, and that no "once",
     "when", "after", "until", "if", "unless" or "before" within the three words before makes a condition: "once
-    again" is none, and neither is one whose words hold an "I" or a "we"."""
-    return any(not NEED_DONE_NOT.search(option[:m.start()]) for m in NEED_DONE_CLAIM.finditer(option))
+    again" is none, and neither is one whose words hold an "I" or a "we". The noun "approval" is none either where the
+    words before it name it as a step ahead or left out (NEED_DONE_AHEAD)."""
+    def excused(m):
+        before = option[:m.start()]
+        return NEED_DONE_NOT.search(before) or (m.group(0).lower() == "approval" and NEED_DONE_AHEAD.search(before)
+                                                and not NEED_DONE_PAST.search(option))
+    return any(not excused(m) for m in NEED_DONE_CLAIM.finditer(option))
 
 
-def need_says_done(*options, about=(), only=None):
+def need_says_done(*options, about=()):
     """The refusal of an option, or of a recommended answer, that says that an action already happened, or None.
     about: every text of the card that the hub validates (title, why, what to do, details, each step's label and
-    question, and the text of each question that the card carries). only: on a plain card, the words that it may offer
-    on a pull request (NEED_PULL_OPTIONS, and the hub's own Send it of a draft email): where a text or an option is
-    about a pull request (NEED_DONE_PULL), any other option is refused, whatever its words. Else, on a card where one
-    of them names GitHub, any option with a word that reports the step as done or approved is such an option too
+    question, and the text of each question that the card carries). On a card where one of them names GitHub or a pull
+    request (NEED_DONE_PULL), any option with a word that reports the step as done or approved is such an option
     (need_claims_done); elsewhere a send, a merge, a review or a release reported as done is, and a person's own "Done"
     or "Approved" passes. An option in quotes, brackets or with a check mark too."""
     texts = [x for x in (*about, *options) if isinstance(x, str)]
-    if only is not None and any(NEED_DONE_PULL.search(x) for x in texts):
-        hit = next((o for o in options if isinstance(o, str) and o.strip() not in only), None)
-        if hit is None:
-            return None
-        shown = cut_whole(hit.strip(), 60) or hit.strip()[:60]
-        return (f'Not raised: this card is about a pull request, and the option "{shown}" can read as a review or a '
-                f"merge already done, or as one that the press does. A press of the card does nothing on GitHub: "
-                f"GitHub keeps the record of the owner's review and of the merge. Name the pull request's link on "
-                f"the card, and give no options and no recommendation, or only these: {', '.join(only)}.")
     github = any(NEED_DONE_GITHUB.search(x) or NEED_DONE_PULL.search(x) for x in texts)
     hit = next((o for o in options if isinstance(o, str) and (
         NEED_DONE_WORDS.match(NEED_DONE_WRAP.sub("", o)) or (github and need_claims_done(o)))), None)
@@ -1460,9 +1470,26 @@ def need_says_done(*options, about=(), only=None):
         return None
     return (f'Not raised: the option "{cut_whole(hit.strip(), 60) or hit.strip()[:60]}" says that something was '
             f"already done, and a press of the card does nothing outside the fleet: it records the owner's choice. "
-            f"Write each option as what the press decides (\"Approve\", \"Send it\", \"Not now\"). For a review that "
-            f"GitHub requires of the owner, the card names the pull request's link, and GitHub's own record says when "
-            f"the review is done.")
+            f"Write each option as what the press decides, for example \"Send it\", \"Allow all four\" or \"Not now\". "
+            f"A review that GitHub asks of the owner gets no card: it stays on GitHub, whose own record says when it "
+            f"is done.")
+
+
+def need_lacks_options(options, reason, about=()):
+    """The refusal of a plain card about a pull request that gives the owner no options, or None. On the owner's
+    computer (the Mac and Windows; the phone draws none of the three) a card with none gets Done, Skip and Tell me
+    more, and a "Done" there reads as the review or the merge that GitHub records. So does a card that names GitHub
+    alone, but for a person's own step (reason person). about: every text of the card, with the text of each question
+    that it carries, and a recommended answer, which is no option."""
+    texts = [x for x in about if isinstance(x, str)]
+    pull = any(NEED_DONE_PULL.search(x) for x in texts)
+    if options or not (pull or (reason != "person" and any(NEED_DONE_GITHUB.search(x) for x in texts))):
+        return None
+    return (f"Not raised: this card is about {'a pull request' if pull else 'GitHub'} and has no options, so the "
+            f"owner's computer would show Done, Skip and Tell me more, and a press of Done can read as a review or a "
+            f"merge that happened. A review that GitHub asks of the owner gets no card: it stays on GitHub. For a "
+            f"decision that only the owner makes, write in options what each press decides, for example "
+            f"\"Allow all four\", \"Only the first two\" or \"Not now\", and recommend one of them.")
 
 
 def need_recommended(given, options, give=False):

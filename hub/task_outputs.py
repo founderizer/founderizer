@@ -2425,6 +2425,8 @@ def deliver_result(agent, a, files_said=None, repos=()):
         raise ToolError(DELIVER_RUNNING.format(task=tref(tid), calls="; ".join(running)))
     if files_said is None:
         return t
+    # before the first write of them; a check for keys that fails loses the lesson, and the delivery stands
+    learned, prevents, tried, topic, unchecked = pattern_lesson(learned, prevents, tried, topic)
     # Built before the first write: each write here commits at once, so a fault after the state write would lose the
     # result message for good. A fault in it gives no reading, and nothing else is in this try.
     reading = ""
@@ -2451,7 +2453,7 @@ def deliver_result(agent, a, files_said=None, repos=()):
     q("UPDATE attempts SET ended=? WHERE task=? AND attempt=?", (now(), tid, t["attempt"]))
     end_holds(tid)
     activity(tid, "deliver_result")
-    said, about = "", topic or memory_work_tag(t)
+    said, about = unchecked, topic or memory_work_tag(t)
     if learned or tried:
         # A task of a duty's case carries that case's key, so the work itself can contradict this lesson later.
         # This is the common path, not close_case: a worker cannot close its own case while its task is open.
@@ -2474,7 +2476,7 @@ def deliver_result(agent, a, files_said=None, repos=()):
                 dead = memory_from_work(agent, MEMORY_TRIED + tried, DEAD_END_PREVENTS, about, now(), task=tid,
                                         beside=(mid,) if learned else ())
                 said += f" {mref(dead)} keeps what did not work, so that nobody need pay for it again."
-    elif (hard := work_was_hard(t)):
+    elif not unchecked and (hard := work_was_hard(t)):
         said = (f" You recorded nothing learned and {hard}. If something would have saved that, say it in learned "
                 f"when you next deliver; if you found a wall instead, say that in tried, with how to check it again.")
     # A result closes no case: a task is often one part of its case (a triage, a fix that waits for its release), and

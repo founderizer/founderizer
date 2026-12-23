@@ -1,4 +1,5 @@
 """Registered-login detection with punctuation. Hub database only; no network, no fleet."""
+import base64
 import hashlib
 import json
 import os
@@ -14,8 +15,10 @@ import threading
 import time
 import tracemalloc
 import unittest
+import uuid
 from unittest.mock import patch
 
+import hidden
 import hub
 import vault
 
@@ -1121,6 +1124,659 @@ class TaggedSearch(unittest.TestCase):
         s_quote = "a" * 90 + ' ab"cd\\u0021efgh\\\\12' + "z" * 100
         self.assertNotIn('ab"cd', hub.masked_cut(s_quote, 100))
         self.assertNotIn('ab"cd', hub.masked_words_cut(s_quote, 100))
+
+
+# ---------------------------------------------------------------- keys that nobody registered (B-647)
+#
+# Each key here is made up. It is made at run time from parts and a seeded generator, so that this file holds no whole
+# key: GitHub's push protection and the public copy's check refuse a file that holds one. test_memory,
+# test_responsibilities, test_skills and test_people_apart take one_of_each, stored_places and key_cards from here.
+
+ALNUM = string.ascii_letters + string.digits
+B64 = ALNUM + "+/"
+B64URL = ALNUM + "-_"
+B32 = string.ascii_uppercase + "234567"
+HEX = "0123456789abcdef"
+KEY_RND = random.Random(20261223)
+
+
+def rand(n, letters=ALNUM):
+    """n random letters that hold a capital, a small letter and a digit where `letters` has them."""
+    while True:
+        said = "".join(KEY_RND.choice(letters) for _ in range(n))
+        kinds = [k for k in (string.ascii_uppercase, string.ascii_lowercase, string.digits) if set(k) & set(letters)]
+        if n < 12 or all(set(k) & set(said) for k in kinds):
+            return said
+
+
+def b64url(value):
+    raw = value if isinstance(value, bytes) else json.dumps(value, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def jwt(header=None, payload=None):
+    return ".".join((b64url(header or {"alg": "HS256", "typ": "JWT"}), b64url(payload or {"sub": rand(8), "exp": 1}),
+                     b64url(KEY_RND.randbytes(32))))
+
+
+def pem(name, lines=6, end=True, block=""):
+    head, tail = "-----BEGIN " + name + "PRIVATE " + "KEY" + block, "-----END " + name + "PRIVATE " + "KEY" + block
+    body = "\n".join("MIIE" + rand(60, B64) for _ in range(lines))
+    return f"{head}-----\n{body}\n" + (f"{tail}-----" if end else "")
+
+
+def key_samples():
+    """{kind: [key, ...]}: one key or more for each kind, new at each call."""
+    return {
+        "private_key": [pem(n) for n in ("", "RSA ", "EC ", "DSA ", "OPENSSH ", "ENCRYPTED ")] +
+                       [pem("PGP ", block=" BLOCK")],
+        "github_token": ["gh" + k + "_" + rand(36) for k in "pousr"] + ["github_" + "pat_" + rand(22) + "_" + rand(59)] +
+                        ["ghs_" + "1234567_" + jwt()],
+        "anthropic_api_key": ["sk-" + "ant-api03-" + rand(93, B64URL) + "AA", "sk-" + "ant-admin01-" + rand(93, B64URL)],
+        "openai_api_key": ["sk-" + "proj-" + rand(74, B64URL) + "T3Blbk" + "FJ" + rand(74, B64URL),
+                           "sk-" + "svcacct-" + rand(60, B64URL), "sk-" + "admin-" + rand(60, B64URL),
+                           "sk-" + rand(20) + "T3Blbk" + "FJ" + rand(20)],
+        "stripe_secret_key": ["sk_" + "live_" + rand(24), "rk_" + "live_" + rand(99)],
+        "stripe_webhook_secret": ["whsec_" + rand(32)],
+        "slack_token": [f"xox{k}-" + "20" + rand(10, string.digits) + "-" + rand(12, string.digits) + "-" + rand(24)
+                        for k in "bpars"] + ["xapp-" + "1-A0" + rand(9, B32) + "-" + rand(13, string.digits) + "-" + rand(64)],
+        "slack_webhook_url": ["https://hooks.slack" + ".com/services/T" + rand(10, B32) + "/B" + rand(10, B32) + "/" +
+                              rand(24)],
+        "google_api_key": ["AIza" + rand(35, B64URL)],
+        "sendgrid_api_key": ["SG" + "." + rand(22, B64URL) + "." + rand(43, B64URL)],
+        "cloudflare_api_token": [k + rand(40) + rand(8, "0123456789abcdef") for k in ("cfut_", "cfat_", "cfk_")],
+        "pypi_token": ["pypi-" + "AgEIcHlwaS5vcmc" + rand(120, B64URL)],
+        "npm_token": ["npm_" + rand(36)],
+        "aws_access_key_id": [k + rand(16, B32) for k in ("AKIA", "ASIA", "ABIA", "ACCA")],
+        "jwt": [jwt(), jwt({"typ": "JWT", "kid": rand(8), "alg": "RS256"})],
+        "telegram_bot_token": [rand(n, string.digits.replace("0", "")) + ":AA" + rand(33, B64URL) for n in (8, 9, 10)],
+        "service_api_key": ["xai-" + rand(80), "glpat-" + rand(20, B64URL), "gsk_" + rand(52), "hf_" + rand(34),
+                            "r8_" + rand(37), "pplx-" + rand(48), "tvly-" + "dev-" + rand(32), "lin_" + "api_" + rand(40),
+                            "sk-" + "or-v1-" + rand(64, HEX), "shpat_" + rand(32, HEX), "dop_" + "v1_" + rand(64, HEX),
+                            "GOCSPX-" + rand(28, B64URL), "sb_" + "secret_" + rand(31, B64URL), "sbp_" + rand(40, HEX)],
+    }
+
+
+def keys_in_context():
+    """[(kind, text, value)]: the values that only the words around them make a credential."""
+    aws, cf, pw = rand(40, B64), rand(40), "Zq9-" + rand(12)
+    out = [("aws_secret_access_key", t.format(aws), aws) for t in (
+        "aws_secret_access_key = {}", "export AWS_SECRET_ACCESS_KEY={}", "AWS_SECRET_ACCESS_KEY: '{}'",
+        '{{"SecretAccessKey": "{}"}}', "<SecretAccessKey>{}</SecretAccessKey>", "--secret-access-key {} --region x",
+        "The AWS secret access key is `{}`.", "aws_secret_key=\"{}\"", "AWS Secret Access Key [None]: {}",
+        "AWS Secret Access Key [****************Ab1d]: {}")]
+    out += [("cloudflare_api_token", t.format(cf), cf) for t in ("CLOUDFLARE_API_TOKEN={}", "CF_API_TOKEN: {}",
+                                                                 "the Cloudflare token is {}")]
+    out += [("url_password", t.format(pw), pw) for t in (
+        "postgres://app:{}@db.internal:5432/shop?sslmode=require", "postgresql+asyncpg://app:{}@db/x",
+        "mysql://root:{}@10.0.0.4/x", "redis://:{}@cache:6379/0", "rediss://default:{}@cache:6379",
+        "mongodb+srv://app:{}@c0.abcde.mongodb.net/x", "amqp://svc:{}@mq:5672/%2f", "amqps://svc:{}@mq",
+        "git clone https://deploy:{}@git.internal/acme/web.git", '"DATABASE_URL": "postgres://app:{}@db/x"',
+        "smtp://mail%40acme.io:{}@smtp.acme.io:587")]
+    return out
+
+
+# One character or more of each class that hidden.py takes out of a text on its way to an agent.
+INVISIBLE = ("\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad", "\u202e", "\u2066", "\ufe0f", "\u180e", "\u3164",
+             "\u034f", "\U000e0041", "\U000e0101", "\U0001d173")
+
+
+def growth(make, sizes=(50_000, 200_000)):
+    """How many times longer the scan of a text of 4 times the length takes: about 4 when the time is linear."""
+    took = []
+    for size in sizes:
+        text = make(size)
+        best = min(timed(hub.redact_unregistered_secrets, text) for _ in range(3))
+        took.append(max(best, 1e-4))
+    return took[1] / took[0]
+
+
+def timed(fn, *args):
+    began = time.thread_time()
+    fn(*args)
+    return time.thread_time() - began
+
+
+def fill(unit, size=100_000):
+    return (unit * (size // len(unit) + 1))[:size]
+
+
+# Texts of 100,000 characters that make a careless pattern slow: many starts whose tries fail late, long runs of one
+# class, and delimiters with nothing between them.
+HARD_UNITS = {
+    "PEM headers with no END": "-----BEGIN RSA PRIVATE " + "KEY-----\n",
+    "PEM headers cut before their end": "-----BEGIN " + "A " * 20,
+    "PEM headers with one line": "-----BEGIN PRIVATE " + "KEY-----\nMIIEabcdefghABCDEFGH\n",
+    "eyJ": "eyJ",
+    "eyJ with dots": "eyJ.",
+    "tokens with a false header": "eyJhbGciabcdefghijklmn.eyJabcde.abcdefghijklmnopqrst ",
+    "tokens glued with a hyphen": "-eyJhbGciabcdefghijklmn.eyJabcde",
+    "://": "://",
+    "addresses with no @": "postgres://a:bcdefghi",
+    "scheme and user only": "redis://:",
+    "sk-": "sk-",
+    "sk-ant- glued": "ask-ant-A1b",
+    "ghs_ with dots": "ghs_1_eyJ.",
+    "ghp_ one letter short": "ghp_" + "aB3" * 11 + "xy ",
+    "AKIA": "AKIA",
+    "SG.": "SG." + "a" * 22 + ".",
+    "digits and colons": "12345678:",
+    "a name with no value": "aws_secret_access_key = ",
+    "xoxb-": "xoxb-",
+    "hyphens": "-",
+}
+
+
+def hard_texts(size=100_000):
+    texts = {name: fill(unit, size) for name, unit in HARD_UNITS.items()}
+    texts["addresses, then one @"] = fill("postgres://a:bcdefghi", size - 1) + "@"
+    texts["one long run of base64"] = "".join(random.Random(1).choices(B64, k=size))
+    texts["one long run of base64url"] = "".join(random.Random(2).choices(B64URL, k=size))
+    texts["one long run of digits"] = "7" * size
+    return texts
+
+
+def one_of_each():
+    """{kind: (the words of one line that hold a key of this kind, the key)}, new at each call. The private key is cut:
+    a whole one in a knowledge file or a skill is refused by written_key, as before."""
+    body = "MIIE" + rand(60, B64)
+    out = {"private_key": ("-----BEGIN RSA PRIVATE " + "KEY----- " + body, body)}
+    out.update({kind: (keys[0], keys[0]) for kind, keys in key_samples().items() if kind != "private_key"})
+    for kind, text, value in keys_in_context():
+        out.setdefault(kind, (text, value))
+    return out
+
+
+def stored_places(key, *repositories):
+    """Where the hub keeps a part of `key` (12 characters in a row), once the history took in what was written: each
+    place as "table.column", a word of a search index as "table (index)", and "a commit" for the commits, messages and
+    authors of these repositories. The place only, so that the words of a failed test hold no key either."""
+    hub.history_catch_up()
+    parts = {key[i:i + 12] for i in range(len(key) - 11)}
+    places = set()
+    tables = hub.q("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name")
+    indexes = [t["name"] for t in tables if "USING fts5" in (t["sql"] or "")]
+    for name in (t["name"] for t in tables if not any(t["name"].startswith(i + "_") for i in indexes)):
+        for row in hub.q(f'SELECT * FROM "{name}"'):
+            places |= {f"{name}.{c}" for c in row.keys() if any(p in str(row[c]) for p in parts)}
+    for name in indexes:
+        with hub.LOCK:
+            hub.DB.execute(f"CREATE VIRTUAL TABLE temp.key_words USING fts5vocab(main, '{name}', 'row')")
+            terms = [r[0] for r in hub.DB.execute("SELECT term FROM temp.key_words").fetchall()]
+            hub.DB.execute("DROP TABLE temp.key_words")
+        if any(len(t) >= 12 and t in key.lower() for t in terms):
+            places.add(f"{name} (index)")
+    for folder in repositories:
+        said = subprocess.run(["git", "log", "--all", "-p", "--format=%an%n%B"], cwd=folder, check=True,
+                              capture_output=True, text=True).stdout
+        if any(p in said for p in parts):
+            places.add("a commit")
+    return sorted(places)
+
+
+def key_cards():
+    """The open cards that ask the owner to replace a key that an agent wrote down, the oldest first."""
+    return hub.q("SELECT * FROM needs WHERE answer IS NULL AND title LIKE 'Replace a key that %' ORDER BY id")
+
+
+class PatternFinds(unittest.TestCase):
+    """Each kind is found whole, alone and in the forms in which a text of an agent holds it."""
+
+    def assert_gone(self, text, value, kind, places=1):
+        clean, summary = hub.redact_unregistered_secrets(text)
+        self.assertIn((kind, places), summary, kind)
+        self.assertNotIn(value, clean)
+        for at in range(0, len(value) - 12, 12):            # and no part of it either
+            self.assertFalse(value[at:at + 12] in clean, f"a part of a {kind} stayed")
+        self.assertIn(f"[REDACTED:{kind}]", clean)
+        self.assertEqual(hub.redact_unregistered_secrets(clean), (clean, ()))      # a second call changes nothing
+
+    def test_every_kind_alone_in_prose_glued_and_quoted(self):
+        for kind, keys in key_samples().items():
+            for n, key in enumerate(keys):
+                for name, form in (("alone", "{}"), ("prose", "Use {} for the deploy."), ("env", "TOKEN={}\nNEXT=1"),
+                                   ("quoted", 'key: "{}",'), ("markdown", "Run `x --key {}` first"),
+                                   ("brackets", "({})"), ("accent", "clave \u00e9{} fin")):
+                    with self.subTest(kind=kind, n=n, form=name):
+                        self.assert_gone(form.format(key), key, kind)
+
+    def test_the_words_around_a_find_stay(self):
+        key = "ghp_" + rand(36)
+        self.assertEqual(hub.redact_unregistered_secrets(f"The deploy of acme/web used {key}. Rotate it."),
+                         ("The deploy of acme/web used [REDACTED:github_token]. Rotate it.", (("github_token", 1),)))
+        clean, _ = hub.redact_unregistered_secrets("postgres://app:" + "Zq9-" + rand(9) + "@db.internal:5432/shop")
+        self.assertEqual(clean, "postgres://app:[REDACTED:url_password]@db.internal:5432/shop")
+
+    def test_values_that_only_their_context_names(self):
+        for kind, text, value in keys_in_context():
+            with self.subTest(text=text.replace(value, "<value>")):
+                self.assert_gone(text, value, kind)
+
+    def test_every_kind_of_the_api_has_a_sample(self):
+        self.assertEqual(set(key_samples()) | {kind for kind, _, _ in keys_in_context()}, set(hub.PATTERN_KINDS))
+
+    def test_json_escaped_text(self):
+        """An agent copies a tool's answer: the text is inside a JSON string, once or twice, and a line end before the
+        key is a backslash and an "n", which is a letter."""
+        for kind, keys in key_samples().items():
+            for depth in (1, 2):
+                text = f"line one\n{keys[0]}\nline three"
+                for _ in range(depth):
+                    text = json.dumps(text)
+                with self.subTest(kind=kind, depth=depth):
+                    clean, summary = hub.redact_unregistered_secrets(text)
+                    self.assertEqual(summary, ((kind, 1),))
+                    self.assertNotIn(keys[0][8:20], clean)
+        aws = rand(20) + "/" + rand(19)
+        for text in (json.dumps(json.dumps({"aws_secret_access_key": aws})),
+                     json.dumps({"aws_secret_access_key": aws}).replace("/", "\\/")):
+            clean, summary = hub.redact_unregistered_secrets(text)
+            self.assertEqual(summary, (("aws_secret_access_key", 1),))
+            self.assertNotIn(aws[:12], clean)
+        service = json.dumps({"type": "service_account", "private_key": pem("") + "\n", "client_id": "7"})
+        clean, summary = hub.redact_unregistered_secrets(service)
+        self.assertEqual(summary, (("private_key", 1),))
+        self.assertEqual(json.loads(clean)["client_id"], "7")              # a whole key leaves valid JSON
+
+    def test_terminal_colours_and_url_escapes_before_a_key(self):
+        key = "ghp_" + rand(36)
+        for text in (f"\x1b[32m{key}\x1b[0m", f"?token%3D{key}", f"\\n{key}", f"\x1b[0;32m{key}"):
+            self.assertEqual(hub.redact_unregistered_secrets(text)[1], (("github_token", 1),), text.replace(key, "<key>"))
+
+    def test_truncated_private_key_goes_to_the_end_of_the_field(self):
+        for cut in (pem("RSA ", end=False), pem("OPENSSH ", 1, end=False), pem("")[:90],
+                    pem("EC ", end=False).replace("\n", "\\n"), pem("", end=False).replace("\n", " ")):
+            clean, summary = hub.redact_unregistered_secrets("The key was:\n" + cut + "\nand then more words")
+            self.assertEqual(summary, (("private_key", 1),))
+            self.assertEqual(clean, "The key was:\n[REDACTED:private_key]")
+
+    def test_private_keys_in_the_forms_that_programs_print(self):
+        lines = pem("RSA ").split("\n")
+        for name, text in (("line numbers", "\n".join(f"{n:6d}\t{line}" for n, line in enumerate(lines, 1))),
+                           ("a quotation", "\n".join("> " + line for line in lines)),
+                           ("a diff", "\n".join("+" + line for line in lines)),
+                           ("yaml", "tls.key: |\n" + "\n".join("    " + line for line in lines)),
+                           ("windows line ends", "\r\n".join(lines)),
+                           ("encrypted", "\n".join([lines[0], "Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-128-CBC,00FF", "",
+                                                    *lines[1:]]))):
+            with self.subTest(form=name):
+                clean, summary = hub.redact_unregistered_secrets(text)
+                self.assertEqual(summary, (("private_key", 1),))
+                self.assertFalse(any(line.strip()[10:40] in clean for line in lines[1:-1]))
+
+    def test_a_truncated_key_before_a_whole_one(self):
+        text = pem("RSA ", end=False) + pem("EC ") + "\nafter"
+        self.assertEqual(hub.redact_unregistered_secrets(text),
+                         ("[REDACTED:private_key][REDACTED:private_key]\nafter", (("private_key", 2),)))
+
+    def test_many_keys_in_one_text(self):
+        every = [(kind, key) for kind, keys in key_samples().items() for key in keys if kind != "private_key"]
+        every += [("private_key", pem("RSA "))]
+        text = "\n".join(f"{n}. {key}" for n, (_, key) in enumerate(every))
+        clean, summary = hub.redact_unregistered_secrets(text)
+        want = {}
+        for kind, _ in every:
+            want[kind] = want.get(kind, 0) + 1
+        self.assertEqual(dict(summary), want)
+        for _, key in every:
+            self.assertNotIn(key, clean)
+        matches = hub.scan_unregistered_secrets(text)
+        self.assertEqual(matches, sorted(matches, key=lambda m: m.start))
+        self.assertTrue(all(a.end <= b.start for a, b in zip(matches, matches[1:])))
+
+    def test_a_token_in_an_address_is_one_find_with_the_name_of_the_token(self):
+        token = "ghs_" + rand(36)
+        self.assertEqual(hub.redact_unregistered_secrets(f"https://x-access-token:{token}@github.com/acme/web"),
+                         ("https://x-access-token:[REDACTED:github_token]@github.com/acme/web", (("github_token", 1),)))
+
+    def test_url_passwords_with_hard_characters(self):
+        for pw in ("Zq9@kk2Lq", "Zq9kk/2Lq+a", "Zq9%40kk2", "Zq9:kk2Lq", "Zq9#kk2Lq", "Zq9$kk2!q"):
+            with self.subTest(pw=pw):
+                clean, summary = hub.redact_unregistered_secrets(f"postgres://app:{pw}@db:5432/x")
+                self.assertEqual((clean, summary), ("postgres://app:[REDACTED:url_password]@db:5432/x",
+                                                    (("url_password", 1),)))
+        clean, _ = hub.redact_unregistered_secrets(r"postgres:\/\/app:" + "Zq9kk" + r"2Lq@db\/x")
+        self.assertEqual(clean, r"postgres:\/\/app:[REDACTED:url_password]@db\/x")
+
+    def test_telegram_token_in_the_address_of_its_api(self):
+        token = "812345679:" + rand(35)                    # no AA: "bot" before it names it
+        clean, summary = hub.redact_unregistered_secrets(f"https://api.telegram.org/bot{token}/getMe")
+        self.assertEqual((clean, summary), ("https://api.telegram.org/bot[REDACTED:telegram_bot_token]/getMe",
+                                            (("telegram_bot_token", 1),)))
+
+
+class PatternDisguised(unittest.TestCase):
+    """Keys that something hides or splits, and that a reader of the stored text still gets whole."""
+
+    def one(self, text, value, kind, clean=None):
+        got, summary = hub.redact_unregistered_secrets(text)
+        self.assertEqual(summary, ((kind, 1),))
+        for form in (got, "".join(c for c in got if c not in INVISIBLE)):          # as the hub shows it (strip_hidden)
+            for at in range(0, len(value) - 12, 6):
+                self.assertFalse(value[at:at + 12] in form, f"a part of a {kind} stayed")
+        if clean is not None:
+            self.assertEqual(got, clean)
+
+    def test_an_invisible_character_inside_a_key(self):
+        """Bug: the key was stored, and the hub takes these characters out of each start text and each answer, so the
+        next session read the key whole."""
+        for kind, keys in key_samples().items():
+            for mark in INVISIBLE:
+                key = keys[0]
+                for cut in (2, len(key) // 2, len(key) - 3):
+                    with self.subTest(kind=kind, mark=hex(ord(mark)), cut=cut):
+                        self.one(f"before {key[:cut]}{mark}{key[cut:]} after", key, kind,
+                                 f"before [REDACTED:{kind}] after")
+        key = "ghp_" + rand(36)
+        self.one("a \u200b" + "\u200b".join(key) + "\u200b z", key, "github_token",
+                 "a \u200b[REDACTED:github_token]\u200b z")
+        aws = rand(40, B64)
+        self.one(f"aws_secret_\u200baccess_key = {aws[:9]}\u2060{aws[9:]}.", aws, "aws_secret_access_key")
+
+    def test_a_json_unicode_escape_beside_a_key_or_in_it(self):
+        """Bug: Gson writes "=" as \\u003d, .NET a quotation mark as \\u0022, Go "<" as \\u003c and Python a curly
+        quotation mark as \\u201c. Each ends in a letter or a digit, so no key after it was found."""
+        for mark in ("\\u003d", "\\u0022", "\\u003c", "\\u201c", "\\u0026", "\\\\u003d"):
+            for kind, keys in key_samples().items():
+                with self.subTest(kind=kind, mark=mark):
+                    self.one(f"x{mark}{keys[0]}{mark} y", keys[0], kind)
+            aws = rand(40)
+            self.one(f"aws_secret_access_key{mark}{aws} {mark}", aws, "aws_secret_access_key")
+        aws = rand(20) + "+" + rand(19)
+        self.one("AWS_SECRET_ACCESS_KEY=" + aws.replace("+", "\\u002B") + " y", aws[:20], "aws_secret_access_key",
+                 "AWS_SECRET_ACCESS_KEY=[REDACTED:aws_secret_access_key] y")
+
+    def test_values_between_nul_characters_are_still_found(self):
+        """/proc/<pid>/environ has a NUL after each value: the search without control characters joins them, so the
+        text as it stands is searched too."""
+        gh, aws = "ghp_" + rand(36), rand(40)
+        self.assertEqual(hub.redact_unregistered_secrets(f"A=1\0T={gh}\0AWS_SECRET_ACCESS_KEY={aws}\0HOME=/root")[1],
+                         (("aws_secret_access_key", 1), ("github_token", 1)))
+
+    def test_the_secret_beside_its_access_key_id(self):
+        """Bug: the console's CSV file, the CLI's text output and "id:secret" lost the ID and kept the secret."""
+        for form in ("Access key ID,Secret access key\n{},{}\n", "curl --user {}:{} https://x",
+                     "ACCESSKEY\t{}\t{}\tActive", "{} / {}", '["{}", "{}"]', "ACCESSKEY\\t{}\\t{}\\tActive"):
+            key, aws = "AKIA" + rand(16, B32), rand(40, B64)
+            clean, summary = hub.redact_unregistered_secrets(form.format(key, aws))
+            self.assertEqual([aws in clean, key in clean], [False, False], form)
+            self.assertLessEqual({"aws_secret_access_key"}, {kind for kind, _ in summary}, form)
+        sha = hashlib.sha1(b"c").hexdigest()                                                    # and no commit goes
+        self.assertIn(sha, hub.redact_unregistered_secrets("AKIA" + rand(16, B32) + f", {sha}")[0])
+
+    def test_a_private_key_that_lost_its_header(self):
+        """Bug: `tail` of a key file leaves the key's lines and its END line."""
+        for name in ("", "RSA ", "OPENSSH "):
+            lines = pem(name).split("\n")
+            for form in ("\n", "\r\n", "\\n"):
+                text = f"the end was:{form}{form.join(lines[3:])}{form}more"
+                self.assertEqual(hub.redact_unregistered_secrets(text),
+                                 (f"the end was:{form}[REDACTED:private_key]{form}more", (("private_key", 1),)))
+        end = "-----END PRIVATE " + "KEY-----"
+        for text in (f"The file ends with {end}.", f"Look for:\n{end}", f"a_long_name_of_a_function_here\n{end}",
+                     end * 3):
+            self.assertEqual(hub.redact_unregistered_secrets(text), (text, ()))
+
+    def test_each_character_that_the_hub_takes_out_on_the_way_to_an_agent_hides_no_key(self):
+        """The set is hidden.py's own: a character that it gets later is one here too. A plain character inside a key
+        ends it, as in every text."""
+        key = "ghp_" + rand(36)
+        for point in sorted(hidden.INVISIBLE):
+            split = key[:20] + chr(point) + key[20:]
+            self.assertEqual(hub.redact_unregistered_secrets(split)[0], "[REDACTED:github_token]", hex(point))
+        for plain in " \n\t\r\u00e9\u2022\u4e2d":
+            split = key[:20] + plain + key[20:]
+            self.assertEqual(hub.redact_unregistered_secrets(split), (split, ()), hex(ord(plain)))
+
+
+class PatternLeaves(unittest.TestCase):
+    """What an agent writes all day and is no secret. Each of these redacted is a lesson that lost its point."""
+
+    def assert_clean(self, text):
+        self.assertEqual(hub.redact_unregistered_secrets(text), (text, ()))
+
+    def test_hashes_ids_and_references(self):
+        sha1, sha256 = hashlib.sha1(b"a").hexdigest(), hashlib.sha256(b"a").hexdigest()
+        for text in (f"Fixed in {sha1}.", sha256, f"sha256:{sha256}", f"image@sha256:{sha256}", sha1.upper(),
+                     f"aws_secret_access_key rotated in commit {sha1}", f"AWS_SECRET_ACCESS_KEY={sha1}",
+                     str(uuid.UUID(int=7 ** 40)), f"bws://{uuid.UUID(int=7 ** 41)}",
+                     f"AWS_SECRET_ACCESS_KEY=bws://{uuid.UUID(int=7 ** 42)}", "sealed:123", "T-13640 closed R-57/C-12",
+                     f"postgres://app:bws://{uuid.UUID(int=7 ** 43)}@db/x", "postgres://app:sealed:123@db/x",
+                     "[Registered login removed]", "[REDACTED:jwt]", "postgres://a:[REDACTED:url_password]@db",
+                     "[withheld]", "M-2123, Q-7, D-44, G-5, AM-17315, B-647 and TR-120 are open", f"fleet/c12/{sha1[:9]}",
+                     f"Fleet-Task: T-15584\nFleet-Outside-Reads: 1\ntree {sha1}\nparent {sha1}",
+                     ":".join(sha256[n:n + 2].upper() for n in range(0, 64, 2)),            # a certificate's print
+                     ":".join(sha1[n:n + 2] for n in range(0, 32, 2)), "sha512-" + rand(86, B64) + "=="):
+            with self.subTest(text=text):
+                self.assert_clean(text)
+
+    def test_public_keys_and_certificates(self):
+        body = "\n".join("MIIB" + rand(60, B64) for _ in range(12))
+        for text in ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + rand(43, B64) + " deploy@acme",
+                     "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQ" + rand(500, B64) + "== me@host",
+                     f"-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----",
+                     f"-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----",
+                     f"-----BEGIN RSA PUBLIC KEY-----\n{body}\n-----END RSA PUBLIC KEY-----",
+                     f"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{body}\n-----END PGP PUBLIC KEY BLOCK-----",
+                     f"-----BEGIN CERTIFICATE REQUEST-----\n{body}\n-----END CERTIFICATE REQUEST-----",
+                     "SHA256:" + rand(43, B64)):
+            with self.subTest(text=text[:40]):
+                self.assert_clean(text)
+                self.assertEqual(hub.find_high_entropy_candidates(text), [])
+
+    def test_a_private_key_that_is_only_named(self):
+        """Bug: a lesson that names the header loses each word after it, because no END line follows."""
+        head, tail = "-----BEGIN PRIVATE " + "KEY-----", "-----END PRIVATE " + "KEY-----"
+        for text in (f"The file must start with {head} and end with {tail}. Check both with grep.",
+                     f"Never paste {head} in a note. Run scripts/RotateDeployKeyNow2026AndCheckEachHostTwice after it.",
+                     f"{head}\n...\n{tail}", f"{head}\n<your key>\n{tail}", f"grep -c '{head}' key.pem", head):
+            with self.subTest(text=text):
+                self.assert_clean(text)
+
+    def test_documentation_values_and_test_keys(self):
+        for text in ("AKIA" + "IOSFODNN7EXAMPLE", "AKIA" + "I44QH8DHBEXAMPLE", "ghp_" + "0" * 36, "ghp_" + "x" * 36,
+                     "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY",
+                     "sk_" + "test_" + rand(24), "pk_" + "live_" + rand(24), "pk_" + "test_" + rand(24),
+                     "sk-" + "ant-api03-your-key-goes-here-please", "sk-" + "proj-xxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                     "https://hooks.slack" + ".com/services/T00000000/B00000000/" + "X" * 24,
+                     "xoxb-" + "your-bot-token-goes-here-1", "AIza" + "x" * 35, "AKIA" + "ABCDEFGHIJKLMNOP",
+                     "npm_" + "config_registry", "GITHUB_TOKEN=ghp_...", "a token starts with ghp_ or github_pat_"):
+            with self.subTest(text=text[:24]):
+                self.assert_clean(text)
+
+    def test_names_that_begin_like_a_key(self):
+        for text in ("sk-fading-circle-container-large-with-many-words", "class=\"sk-chasing-dot sk-circle12 sk-child\"",
+                     "task-ant-colony-optimisation-of-Routes-2026-v2", "ask-proj-Alpha-2026-notes-and-followups-list",
+                     "risk_live_dashboards2026Overview", "ghs_the_name_of_a_long_function_in_a_program_that_we_run",
+                     "github_pat_token_rotation_runbook_for_the_whole_fleet", "MSG.sendgrid.transactional.templates",
+                     "pypi-publish-action-for-each-release-of-the-package-on-main", "FAKIA" + rand(15, B32),
+                     "disk-" + rand(48), "hf_transfer_enabled_for_each_download_of_a_model", "xai-grok-runner-for-Acme-2026",
+                     "gsk_live_dashboard_of_2026_with_long_names", "shelf_" + rand(34), "glpat-token-of-the-build-agent",
+                     "tvly-search-tool-for-the-research-agent", "maxai-" + rand(80),
+                     "sb_secret_rotation_runbook_of_the_fleet", "the xoxo-bot-of-the-team-answers-in-2-minutes"):
+            with self.subTest(text=text):
+                self.assert_clean(text)
+
+    def test_dotted_strings_that_are_no_signed_token(self):
+        self.assertEqual(hub.redact_unregistered_secrets(jwt())[1], (("jwt", 1),))
+        for text in ("eyJ" + rand(30) + ".eyJ" + rand(30) + "." + rand(43),               # a header that is no JSON
+                     b64url({"typ": "JWT", "kid": "abc"}) + "." + b64url({"a": 1}) + "." + rand(43),      # no method
+                     b64url({"alg": "none"}) + "." + b64url({"sub": "ab"}) + "." + rand(43),
+                     b64url(["alg", "HS256", "typ"]) + "." + b64url({"a": 1}) + "." + rand(43),
+                     "com.acme.founderizer.services.notifications.v2", "eyJ.eyJ.eyJ",
+                     b64url({"alg": "HS256", "typ": "JWT"}) + "." + b64url({"sub": "1234567890", "name": "John Doe"}) +
+                     "." + rand(43),
+                     jwt(payload={"iss": "supabase", "ref": "acme", "role": "anon"})):      # public by its design
+            with self.subTest(text=text[:16]):
+                self.assert_clean(text)
+        self.assertEqual(hub.redact_unregistered_secrets(jwt(payload={"iss": "supabase", "role": "service_role"}))[1],
+                         (("jwt", 1),))
+
+    def test_addresses_without_a_password(self):
+        for text in ("https://founderizer.com/docs?x=1#top", "http://localhost:8080/path@x", "postgres://db:5432/shop",
+                     "postgres://app@db:5432/shop", "redis://localhost:6379/0", "https://medium.com/@acme/post:12",
+                     "ssh://git@github.com:22/acme/web", "git@github.com:acme/web.git", "http://[::1]:8080/a@b",
+                     "https://example.com:443/?email=a@b.io", "mailto:ana@acme.io", "at 10:30 ask ana@acme.io"):
+            with self.subTest(text=text):
+                self.assert_clean(text)
+
+    def test_addresses_with_a_placeholder_password(self):
+        for pw in ("pass", "password", "PASSWORD", "passwd", "secret", "changeme", "<password>", "<...>", "***", "****",
+                   "xxxxxx", "XXXXXXXX", "...", "\u2026", "$DB_PASSWORD", "${DB_PASSWORD}", "$(cat pw)", "{password}",
+                   "{{ db_password }}", "%s", "%(password)s", "your-password", "YOUR_PASSWORD", "mypassword",
+                   "postgres", "[password]", "[REDACTED]", "redacted", "x-oauth-basic", "#{password}", "([^@]+)",
+                   "$db_password", "$pw", "PASSWORD_HERE", "REDIS_PASSWORD"):
+            for scheme in ("postgres", "mysql", "redis", "mongodb+srv", "amqp", "https"):
+                with self.subTest(pw=pw, scheme=scheme):
+                    self.assert_clean(f"{scheme}://user:{pw}@host/db")
+        self.assert_clean("amqp://guest:guest@localhost:5672")
+        self.assert_clean("postgres://shopuser:shopuser@localhost/shop")
+        for pw in ("mypaSs9wQ2", "theK9wQ2x", "dbX7w2Kq9", "passW0rds-R1ver", "$ab9wQ2x", "QWERTZUI", "AB_9wQ2x",
+                   "KQZWX_"):                                                        # and a real one that begins so is
+            self.assertEqual(hub.redact_unregistered_secrets(f"postgres://u:{pw}@db")[1], (("url_password", 1),), pw)
+
+    def test_no_telegram_token(self):
+        for text in (f"build 1766480000:{rand(35)}", f"1.2.3.4:12345678:AA{rand(33)}", f"12345678901:AA{rand(33)}",
+                     f"123456789:AA{rand(40)}", "123456789:" + "A" * 35, "port 12345678:8080"):
+            with self.subTest(text=text[:20]):
+                self.assert_clean(text)
+
+    def test_markdown_code_and_ordinary_lessons(self):
+        fixture = base64.b64encode(b"fixture bytes of a test, not a key" * 6).decode()
+        for text in ("```bash\nexport GITHUB_TOKEN=$(gh auth token)\nnpm publish --access public\n```",
+                     "```python\nkey = os.environ['ANTHROPIC_API_KEY']\nassert key.startswith('sk-ant-')\n```",
+                     f"FIXTURE = '{fixture}'", f"![logo](data:image/png;base64,{fixture})",
+                     "data:image/png;base64," + base64.b64encode(KEY_RND.randbytes(30_000)).decode(),
+                     "data:image/jpeg;base64," + base64.encodebytes(KEY_RND.randbytes(30_000)).decode(),
+                     "The smoke test of acme/web is `npm run smoke`. It needs AWS_SECRET_ACCESS_KEY in the environment.",
+                     "Set DATABASE_URL to postgres://<user>:<password>@<host>/<db>.",
+                     "The Cloudflare API token needs Zone:DNS:Edit. Ask Felix for the name of the login in the vault.",
+                     "Stripe answers 401 when the key starts with sk_test_ and the account is live.",
+                     "", None, " ", "\n" * 50):
+            with self.subTest(text=str(text)[:40]):
+                self.assertEqual(hub.redact_unregistered_secrets(text), (text or "", ()))
+
+
+class PatternAnyText(unittest.TestCase):
+
+    def test_a_mix_of_parts_never_fails_and_a_second_call_changes_nothing(self):
+        """3,000 texts of random parts: keys, parts of keys, delimiters, wide characters and halves of a pair. Bugs: an
+        exception stops an agent's write; a marker makes a new find with the words beside it; finds that overlap."""
+        pick = random.Random(5)
+        keys = [key for keys in key_samples().values() for key in keys] + [text for _, text, _ in keys_in_context()]
+        parts = keys + [key[:len(key) // 2] for key in keys] + list(HARD_UNITS.values()) + [
+            " ", "\n", "\\n", "\\", '"', "'", ":", "@", "/", "=", ".", "-", "_", "a", "7", "\u00e9", "\U0001F600", "\ud83d",
+            "\u200b", "\x00", "-----END PRIVATE " + "KEY-----", "[REDACTED:jwt]", "bws://", "postgres://u:", "bot"]
+        for n in range(3000):
+            glue = " " if n % 2 else ""
+            text = glue.join(pick.choice(parts) for _ in range(pick.randint(1, 14)))
+            matches = hub.scan_unregistered_secrets(text)
+            self.assertTrue(all(0 <= m.start < m.end <= len(text) and m.kind in hub.PATTERN_KINDS for m in matches), n)
+            self.assertTrue(all(a.end <= b.start for a, b in zip(matches, matches[1:])), n)
+            clean, summary = hub.redact_unregistered_secrets(text)
+            self.assertEqual(sum(count for _, count in summary), len(matches), n)
+            again = hub.redact_unregistered_secrets(clean)
+            if glue:                            # glued to each other, one key's marker can give the next its boundary
+                self.assertEqual(again, (clean, ()), n)
+            hub.find_high_entropy_candidates(text)
+
+
+class PatternSaysNoKey(unittest.TestCase):
+    """No output of the module holds a part of a found value."""
+
+    def parts(self, value, least=6):
+        """Each window of `least` characters of a value: one of them in an output is a leak."""
+        return {value[i:i + least] for i in range(len(value) - least + 1)}
+
+    def test_matches_and_summaries_hold_the_kind_and_numbers_only(self):
+        for kind, keys in key_samples().items():
+            text = f"before {keys[0]} after"
+            matches = hub.scan_unregistered_secrets(text)
+            _, summary = hub.redact_unregistered_secrets(text)
+            self.assertEqual([tuple(m) for m in matches], [(kind, 7, 7 + len(keys[0]))])
+            self.assertEqual(summary, ((kind, 1),))
+            for said in (repr(matches), str(matches), repr(summary), json.dumps(summary)):
+                self.assertFalse(any(part in said for part in self.parts(keys[0])), kind)
+        for candidate in hub.find_high_entropy_candidates("x " + rand(40)):
+            self.assertEqual([type(v) for v in candidate], [int, int, float])
+
+    def test_a_text_that_is_too_long_is_refused_and_not_quoted(self):
+        text = "ghp_" + rand(36) + "x" * hub.MAX_SCAN_CHARS
+        for fn in (hub.scan_unregistered_secrets, hub.redact_unregistered_secrets, hub.find_high_entropy_candidates):
+            with self.assertRaises(hub.ScanTooLong) as said:
+                fn(text)
+            self.assertNotIn("ghp_", str(said.exception))
+        self.assertEqual(len(hub.scan_unregistered_secrets("ghp_" + rand(36) + " " * (hub.MAX_SCAN_CHARS - 40))), 1)
+
+
+class PatternGuess(unittest.TestCase):
+
+    def test_a_random_run_is_a_candidate_and_is_never_redacted(self):
+        for run in (rand(40), rand(43, B64URL), rand(64, B64)):
+            text = f"The value {run} came back."
+            found = hub.find_high_entropy_candidates(text)
+            self.assertEqual([(text[c.start:c.end] == run, c.bits >= hub.ENTROPY_BITS) for c in found], [(True, True)])
+            self.assertEqual(hub.redact_unregistered_secrets(text), (text, ()))
+
+    def test_what_is_left_out(self):
+        sha1, sha256 = hashlib.sha1(b"b").hexdigest(), hashlib.sha256(b"b").hexdigest()
+        mixed = "0a1B2c3D4e5F6A7b8C9d0E1f" * 3              # hex in capitals and small letters: 4.4 bits
+        self.assertGreater(hub._entropy_bits(mixed), hub.ENTROPY_BITS)
+        for text in (sha1, sha256, sha1.upper(), mixed, str(uuid.UUID(int=5 ** 50)), f"bws://{uuid.UUID(int=5 ** 51)}",
+                     f"https://acme.io/a/{rand(40)}", "sealed:" + "1234567" * 4, f"/Users/ana/dev/{rand(12)}/{rand(20)}",
+                     "~/dev/Founderizer-Core2/hub/owner_knowledge.py", "app/windows/Founderizer.Core/KeyInText2026.cs",
+                     "sha256-" + rand(43, B64) + "=", "SHA256:" + rand(43, B64), "ssh-ed25519 AAAAC3NzaC1" + rand(57, B64),
+                     "NEXT_PUBLIC_SUPABASE_PROJECT_URL_2026", "test_the_words_around_a_find_stay_v2_Again",
+                     "a" * 200, "AbC1" * 40, f"-----BEGIN CERTIFICATE-----\n{rand(64, B64)}\n-----END CERTIFICATE-----"):
+            with self.subTest(text=text[:30]):
+                self.assertEqual(hub.find_high_entropy_candidates(text), [])
+
+
+class PatternSpeed(unittest.TestCase):
+    """The hub is one process, and a slow pattern stops each of its calls. The times are this thread's own CPU time, the
+    best of 3 runs, so that another program of the machine does not count. The slowest text here took 9 ms on a small
+    server; the bound is 100 ms, so that it holds on a slow one, and the growth is what shows a slow pattern."""
+
+    def test_no_hard_text_of_100_kb_is_slow(self):
+        texts = hard_texts()
+        self.assertTrue(all(len(text) == 100_000 for text in texts.values()))
+        hub.redact_unregistered_secrets("warm")
+        took = {name: min(timed(hub.redact_unregistered_secrets, text) for _ in range(3)) * 1000
+                for name, text in texts.items()}
+        self.assertLess(max(took.values()), 100, took)
+
+    def test_the_entropy_detector_is_not_slow_either(self):
+        texts = hard_texts()
+        took = {name: min(timed(hub.find_high_entropy_candidates, text) for _ in range(3)) * 1000
+                for name, text in texts.items()}
+        self.assertLess(max(took.values()), 100, took)
+
+    def test_the_time_grows_with_the_length_and_not_faster(self):
+        """A text of 4 times the length takes about 4 times as long. A quadratic pattern takes 16 times as long."""
+        for name, unit in HARD_UNITS.items():
+            with self.subTest(text=name):
+                self.assertLess(growth(lambda size, unit=unit: fill(unit, size)), 9)
+
+    def test_disguised_hard_texts(self):
+        """Texts that are scanned twice, long paths, and addresses that each read on to an "@" far away, the slowest
+        text that a review of the patterns found."""
+        units = {"escapes only": "\\u003d", "invisible only": "\u200b", "a key in pieces": "g\u200bh\u200bp\u200b_\u200ba",
+                 "escapes and starts": "\\u003dghp_", "END lines": "-----END PRIVATE " + "KEY-----\n",
+                 "END lines with a line": "MIIEabcdefghABCDEFGH\n-----END PRIVATE " + "KEY-----\n",
+                 "lines and no END": "MIIEabcdefghABCDEFGH\n", "IDs": "AKIA" + "BCDEFGHJKLMNPQRS" + ",",
+                 "a name and a bracket": "aws_secret_access_key [", "one path": "a/." * 170 + "!! ",
+                 "addresses before one @": "x://:x" * 63 + "@ "}
+        for name, unit in units.items():
+            with self.subTest(text=name):
+                for fn in (hub.redact_unregistered_secrets, hub.find_high_entropy_candidates):
+                    took = min(timed(fn, fill(unit)) for _ in range(3)) * 1000
+                    self.assertLess(took, 500, fn.__name__)                              # each one, for 100 KB
+                self.assertLess(growth(lambda size, unit=unit: fill(unit, size)), 9)
+
+    def test_an_ordinary_field_costs_little(self):
+        text = "The deploy of acme/web needs the pool, and the smoke test is `npm run smoke`. " * 840       # 64 KiB
+        took = min(timed(hub.redact_unregistered_secrets, text) for _ in range(3)) * 1000
+        self.assertLess(took, 10)
 
 
 if __name__ == "__main__":

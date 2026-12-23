@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import hub
 from test_login_cuts import across, assert_no_part, register
+from test_secrets import key_cards, one_of_each, rand, stored_places
 from test_ui_api import OwnerAPI
 
 MADRID = ZoneInfo("Europe/Madrid")
@@ -44,8 +45,8 @@ def show(*memory_ids, task, when):
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (Duties, Cases, Records, Notes, Memory, Loop, Limits, Sweep, RepeatExplained, RepeatReviewed, Reviews,
-                Edits, CaseLists, OwnWork):
+    for cls in (Duties, Cases, Records, Notes, Keys, Memory, Loop, Limits, Sweep, RepeatExplained, RepeatReviewed,
+                Reviews, Edits, CaseLists, OwnWork):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -1714,6 +1715,117 @@ class Notes(Base):
         self.assertEqual(self.request("/ui/notes/nobody?db=test-generation")[0], 404)
         code, empty = self.request("/ui/notes/studio?db=test-generation")
         self.assertEqual((code, empty["text"], empty["revision"], empty["versions"]), (200, None, 0, []))
+
+
+class Keys(Notes):
+    """A key that nobody registered, in what a closed case or a delivery learned and in the notes (B-647): the hub keeps
+    [REDACTED:<kind>] in its place, the close stands, the agent is told, and the owner gets one card. The keys are made
+    up (test_secrets), and a failure names the table and the column, never the text."""
+
+    def close(self, **fields):
+        """A case of its own, opened and closed with `fields` in the session of the case's task: (id, answer, error)."""
+        key = f"cve/{uuid.uuid4()}"
+        text, error = self.tool("vps", "open_case", request_id=str(uuid.uuid4()), responsibility="R-1", key=key,
+                                title="An advisory of the web server", task_id=hub.tref(self.task["id"]))
+        self.assertFalse(error, text)
+        case = self.case()
+        self.assertEqual(case["key"], key)
+        said, error = self.tool("vps", "close_case", request_id=str(uuid.uuid4()), case=hub.cref(case),
+                                outcome="handled", task_id=hub.tref(self.task["id"]),
+                                **dict({"note": "The server is patched."}, **fields))
+        return case["id"], said, error
+
+    def test_a_key_in_what_a_closed_case_learned(self):
+        """Each kind, in what it learned and in what did not work: no lesson, no row of the case's own record, no call
+        and no history keeps a part of it."""
+        for n, kind in enumerate(one_of_each()):
+            with self.subTest(kind=kind):
+                (one, key), (two, dead) = one_of_each()[kind], one_of_each()[kind]
+                case, said, error = self.close(learned=f"Server {n} takes {one}", tried=f"Server {n} with {two}")
+                self.assertEqual((stored_places(key), stored_places(dead)), ([], []))
+                self.assertFalse(error, kind)
+                self.assertEqual(self.case(case)["state"], "closed")
+                marker = f"[REDACTED:{kind}]"
+                kept = hub.q("SELECT text FROM memories ORDER BY id DESC LIMIT 2")
+                self.assertTrue(len(kept) == 2 and all(marker in m["text"] for m in kept), "a lesson has no marker")
+                record = [r["detail"] for r in hub.q("SELECT detail FROM duty_history WHERE kind='learned' ORDER BY id "
+                                                     "DESC LIMIT 2")]
+                self.assertTrue(len(record) == 2 and all(marker in d for d in record), "the duty's record")
+                self.assertTrue(marker in said and "bws://<uuid>" in said, "the agent is not told")
+                rows = key_cards()
+                self.assertEqual((len(rows), rows[0]["title"]), (1, "Replace a key that Vps wrote down"))
+                self.assertIn(" in its memory. It is removed there, but the AI provider has seen it.", rows[0]["why"])
+                hub.q("UPDATE needs SET answer='I replaced it' WHERE id=?", (rows[0]["id"],))
+
+    def test_a_key_in_the_tag_of_a_closed_case(self):
+        key = "ghp_" + rand(36)
+        _, said, error = self.close(learned="The server restarts by itself.", about=key)
+        self.assertEqual(stored_places(key), [])
+        self.assertFalse(error)
+        self.assertEqual(hub.q1("SELECT about FROM memories ORDER BY id DESC")["about"], "[REDACTED:github_token]")
+
+    def test_a_lesson_takes_no_key_from_the_key_of_its_case(self):
+        """The key of a case is the name of its event, and no memory: open_case keeps it as it came. The words of the
+        lesson that claims to stop the event name it too, and those are cleaned."""
+        key = "ghp_" + rand(36)
+        text, error = self.tool("vps", "open_case", request_id=str(uuid.uuid4()), responsibility="R-1",
+                                key=f"token/{key}", title="A token ends soon", task_id=hub.tref(self.task["id"]))
+        self.assertFalse(error, "the case did not open")
+        said, error = self.tool("vps", "close_case", request_id=str(uuid.uuid4()), case=hub.cref(self.case()),
+                                outcome="handled", note="It is renewed.", learned="The token ends each March.",
+                                task_id=hub.tref(self.task["id"]))
+        self.assertFalse(error, "the case did not close")
+        row = hub.q1("SELECT * FROM memories ORDER BY id DESC")
+        self.assertTrue("token/[REDACTED:github_token]" in row["prevents"], "the lesson holds the key")
+
+    def test_a_failed_scan_closes_the_case_without_its_lesson(self):
+        """The bug: a scan that raises leaves the case open, or keeps the lesson that nobody checked."""
+        key = "ghp_" + rand(36)
+
+        def broken(*_):
+            raise RuntimeError(key)
+        with patch.object(hub, "redact_unregistered_secrets", broken):
+            case, said, error = self.close(learned=f"The server takes {key}", tried=f"Without {key}")
+        self.assertFalse(error)
+        self.assertEqual((self.case(case)["state"], stored_places(key), key_cards()), ("closed", [], []))
+        self.assertEqual(hub.q("SELECT id FROM memories"), [])
+        self.assertTrue("could not check" in said and key[:12] not in said)
+        call = hub.q1("SELECT args FROM calls WHERE name='close_case' ORDER BY id DESC LIMIT 1")
+        kept = json.loads(call["args"])
+        self.assertEqual(len(kept.pop("request_id")), 36)
+        self.assertEqual(kept, {"task_id": hub.tref(self.task["id"]), "case": hub.cref(self.case(case)),
+                                "outcome": "handled", "note": "The server is patched.",
+                                "learned": "[withheld]", "tried": "[withheld]"})
+
+    def test_the_owner_restores_notes_that_hold_an_old_key(self):
+        """A version from before this change keeps its key until the old rows are cleaned; the version that the owner
+        restores from it does not bring the key back into the start text. A second restore changes nothing."""
+        key = "ghp_" + rand(36)
+        with hub.LOCK, hub.transaction():
+            hub.notes_save("vps", f"The shop takes {key}.", "Written before the check", "vps", self.clock)
+            hub.notes_save("vps", "Look first.", "A newer one", "vps", self.clock)
+        for revision, status in ((1, 200), (1, 409)):
+            code, data = self.request("/ui/notes/vps/restore", {"request_id": str(uuid.uuid4()),
+                                                                "db": "test-generation", "revision": revision})
+            self.assertEqual(code, status)
+        rows = hub.q("SELECT text, by FROM agent_notes ORDER BY id")
+        self.assertEqual(len(rows), 3)
+        self.assertTrue((rows[2]["text"], rows[2]["by"]) == ("The shop takes [REDACTED:github_token].", "owner"),
+                        "the restored version holds the key")
+        self.assertFalse(key in hub.start_text("vps", self.task["id"]), "the key is in a start text")
+
+    def test_notes_that_moved_show_no_key_of_either_side(self):
+        """The refusal that shows the newer notes, and their why, to a session that has not read them goes into the call
+        record and the receipt. Those notes are from before this change: their own row alone keeps the key, and a key
+        that the session did not write opens no card."""
+        key, other = "ghp_" + rand(36), "npm_" + rand(36)
+        with hub.LOCK, hub.transaction():
+            hub.notes_save("vps", f"The shop takes {key}.", f"It is not {other}", "vps", self.clock + 60)
+        said, error = self.write(text="Look twice.", why="Work.")
+        self.assertTrue(error and said.startswith("Your notes changed after this session read them: revision 1"))
+        self.assertEqual((stored_places(key), stored_places(other)), (["agent_notes.text"], ["agent_notes.why"]))
+        self.assertTrue(key[:12] not in said and other[:12] not in said and "takes [REDACTED:github_token]." in said)
+        self.assertEqual(key_cards(), [])
 
 
 class Memory(Base):

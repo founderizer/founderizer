@@ -13,14 +13,17 @@ import json
 from pathlib import Path
 import re
 import shutil
+import string
 import subprocess
 import tempfile
+import threading
 import unittest
 import uuid
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import hub
+from test_secrets import key_cards, one_of_each, pem, rand, register, stored_places
 from test_ui_api import OwnerAPI
 from leftovers import ROOT, hub_source
 
@@ -68,7 +71,8 @@ def at(text, zone=MADRID):
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
     for cls in (Writing, Reading, Removal, Closest, CloseFromWork, Duplicates, OrderBlocks, Keeping, Evidence,
-                Review, Dream, OldRows, Migration, StartText, KnowledgeWrite, Shown, NotesBase, NotesAtStart, Outside):
+                Review, Dream, OldRows, Migration, StartText, KnowledgeWrite, Keys, Shown, NotesBase, NotesAtStart,
+                Outside):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -2286,6 +2290,332 @@ class KnowledgeWrite(Base):
         files = hub.owner_files()
         self.assertEqual(sorted(files), ["knowledge/owner/brand.md", "knowledge/services.md", "knowledge/suppliers.md",
                                          "profiles/vps.md", "team.json"])
+
+
+class Keys(KnowledgeWrite):
+    """A key that nobody registered, which an agent writes into its memory (B-647). guard and mask_secrets know the
+    logins of the vault only, so such a key stayed in the lesson, the note or the file, in the call record, in the
+    history and in each later start text. Now the hub keeps [REDACTED:<kind>] in its place: the write stays, the agent
+    is told, and the owner gets one card to replace the key. Every key here is made up (test_secrets). No assertion
+    prints a stored text that can hold one: a failure names the table and the column."""
+
+    def card(self, kind, place, cards=1, who="Vps"):
+        """`cards` more open cards than at the last look, the newest of them about `place`: its row."""
+        rows = key_cards()
+        self.assertEqual(len(rows) - self.cards, cards, f"cards about a {kind}")
+        self.cards = len(rows)
+        if cards:
+            self.assertEqual(rows[-1]["title"], f"Replace a key that {who} wrote down")
+            self.assertIn(f" in its {place}. It is removed there, but the AI provider has seen it.", rows[-1]["why"])
+            self.assertIsNone(hub.need_words(rows[-1]["title"], rows[-1]["why"], options=json.loads(rows[-1]["options"])))
+            return rows[-1]
+
+    def setUp(self):
+        super().setUp()
+        self.cards = 0
+
+    def each_kind(self, write, stored, place):
+        """A key of each kind goes through write(words, n) -> (answer, error): no stored record holds a part of it, the
+        write stands with the marker in the key's place (stored() gives the text), the agent is told, and one card more
+        opens. The first check is the fault itself, and names no function of the scanner."""
+        for n, (kind, (words, key)) in enumerate(one_of_each().items()):
+            with self.subTest(kind=kind):
+                said, error = write(words, n)
+                self.assertEqual(stored_places(key, self.kit, self.root / "origin.git"), [])
+                self.assertFalse(error, kind)
+                self.assertTrue(f"[REDACTED:{kind}]" in stored(), "the write is lost, or has no marker")
+                self.assertTrue(f"[REDACTED:{kind}]" in said and "bws://<uuid>" in said, "the agent is not told")
+                self.card(kind, place)
+
+    def test_a_key_in_a_lesson(self):
+        self.each_kind(lambda words, n: self.tool(
+            "vps", "remember", request_id=str(uuid.uuid4()), about="deploys", prevents="A slow start.", new=True,
+            text=f"Shop {n} deploys with {words}"), lambda: self.row()["text"], "memory")
+
+    def test_a_key_in_the_reason_of_a_removal(self):
+        def write(words, n):
+            self.remember(about=f"shop {n}", new=True)
+            return self.tool("vps", "forget", request_id=str(uuid.uuid4()), memory=hub.mref(self.row()["id"]),
+                             reason=f"It is wrong: {words}")
+        self.each_kind(write, lambda: self.row()["drop_reason"], "memory")
+        self.assertEqual(self.count("dropped IS NULL"), 0)
+
+    def test_a_key_in_the_notes(self):
+        self.each_kind(lambda words, n: self.tool(
+            "vps", "write_notes", request_id=str(uuid.uuid4()), why="What the work showed.",
+            text=f"Shop {n} deploys with {words}"), lambda: hub.notes_row("vps")["text"], "notes")
+
+    def test_a_key_in_a_knowledge_file(self):
+        self.each_kind(lambda words, n: self.write(text=f"# Suppliers\n\nShop {n}: {words}\n"), self.file,
+                       "knowledge file")
+
+    def test_a_key_in_what_a_delivery_learned(self):
+        def write(words, n):
+            tid = self.new_task()
+            said = self.tool("vps", "deliver_result", task=tid, outcome="completed", what_was_done="Fixed the deploy",
+                             where_output_is="commit a95cee6", how_checked="The smoke is green",
+                             learned=f"Shop {n} deploys with {words}", prevents="A slow start.")
+            self.assertEqual(hub.get_task(tid)["state"], "completed")
+            return said
+        self.each_kind(write, lambda: self.row()["text"], "memory")
+
+    def test_a_key_in_each_other_field(self):
+        """A lesson's tag and what it prevents, the why of notes and of a file, which goes into the commit, and what
+        did not work of a delivery: one line each."""
+        def one(name, place, key, stored, **args):
+            with self.subTest(tool=name, field=next(k for k, v in args.items() if key in str(v))):
+                task = self.new_task() if name == "deliver_result" else None
+                said, error = self.tool("vps", name, task=task, **args)
+                self.assertEqual(stored_places(key, self.kit, self.root / "origin.git"), [])
+                self.assertFalse(error)
+                self.assertTrue("[REDACTED:github_token]" in stored() and "[REDACTED:github_token]" in said)
+                hub.q("UPDATE needs SET answer='I replaced it' WHERE id=?", (key_cards()[-1]["id"],))
+        rid, words = lambda: str(uuid.uuid4()), "Shop deploys with"
+        key = lambda: "ghp_" + rand(36)
+        k = key()
+        one("remember", "memory", k, lambda: self.row()["about"], request_id=rid(), about=k, text=LESSON,
+            prevents=PREVENTS)
+        k = key()
+        one("remember", "memory", k, lambda: self.row()["prevents"], request_id=rid(), about="shop", new=True,
+            text=LESSON, prevents=f"A wait for {k}")
+        k = key()
+        one("write_notes", "notes", k, lambda: hub.notes_row("vps")["why"], request_id=rid(), text="Look first.",
+            why=f"It needs {k}")
+        k = key()
+        one("write_knowledge", "knowledge file", k, lambda: git("log", "-1", "--format=%B", cwd=self.kit),
+            request_id=rid(), path="knowledge/suppliers.md", text="# Suppliers\n\nAcme.\n", why=f"It needs {k}")
+        delivery = dict(outcome="completed", what_was_done="Fixed it", where_output_is="a95cee6", how_checked="Smoke")
+        for field, stored in (("prevents", "prevents"), ("tried", "text"), ("about", "about")):
+            k = key()
+            args = dict(delivery, learned="The cache is cold.", prevents="A wait.", about="shop")
+            if field == "tried":
+                del args["learned"], args["prevents"]
+            one("deliver_result", "memory", k, lambda: self.row()[stored], **dict(args, **{field: k}))
+
+    def test_the_fields_that_are_no_memory_stay_as_the_agent_wrote_them(self):
+        """What was done, where and how is the delivery that the requester reads, and no memory: this change does not
+        read it. The same key in the lesson beside it goes."""
+        one, two = "ghp_" + rand(36), "npm_" + rand(36)
+        said = self.ok("vps", "deliver_result", outcome="completed", what_was_done=f"Set {one}",
+                       where_output_is="a95cee6", how_checked="Smoke", learned=f"It is {two}", prevents="A wait.")
+        t = hub.get_task(self.task)
+        self.assertTrue(t["what"] == f"Set {one}" and t["how"] == "Smoke", "the delivery changed")
+        self.assertEqual(stored_places(two), [])
+        self.assertTrue("npm_token" in said and "github_token" not in said)
+        self.card("npm_token", "memory")
+
+    def test_a_key_that_the_edits_of_a_file_make(self):
+        """An edit is a part of the file only: two of them can put a key together, and one can take an old key out, whose
+        words the edit must name as they stand."""
+        key = "ghp_" + rand(36)
+        self.assertFalse(self.write(text="# Suppliers\n\nStripe: AAA-BBB\n")[1])
+        said, error = self.tool("vps", "write_knowledge", request_id=str(uuid.uuid4()), path="knowledge/suppliers.md",
+                                why="Two parts.", edits=[{"old": "AAA-", "new": key[:20]},
+                                                         {"old": "BBB", "new": key[20:]}])
+        self.assertEqual(stored_places(key, self.kit), [])                  # nor its halves, in the call record
+        self.assertTrue(self.file() == "# Suppliers\n\nStripe: [REDACTED:github_token]\n", "the file has the key")
+        self.card("github_token", "knowledge file")
+        old = "npm_" + rand(36)                                             # a file from before this change
+        path = "knowledge/suppliers.md"
+        hub.commit_kit_file(path, f"# Suppliers\n\nStripe: {old}\n".encode(), "An old file")
+        said, error = self.tool("vps", "write_knowledge", request_id=str(uuid.uuid4()), path=path, why="The key goes.",
+                                edits=[{"old": f"Stripe: {old}", "new": "Stripe: in the vault"}])
+        self.assertFalse(error, "the edit that removes a key is refused")
+        self.assertTrue(self.file() == "# Suppliers\n\nStripe: in the vault\n", "the edit did not go in")
+        self.assertEqual(stored_places(old), [])                            # the call record does not keep it either
+        self.card("npm_token", "knowledge file")
+
+    def test_a_call_that_the_tool_refuses_opens_the_card_too(self):
+        """The provider has seen the key, whatever the hub then does with the call: a whole private key, which stays
+        refused, a key in a path, a lesson that is too long, a lesson close to one held (nothing is written), a tool's
+        plain refusal. No record keeps the key, and the refusal does not quote it."""
+        whole = pem("OPENSSH ", 3)
+        gh = lambda: "ghp_" + rand(36)
+        self.remember()
+        cases = [("write_knowledge", "private_key", "knowledge file", whole.split("\n")[2],
+                  dict(path="knowledge/suppliers.md", text=f"# Keys\n\n{whole}", why="The deploy key."))]
+        k = gh()
+        cases.append(("write_knowledge", "github_token", "knowledge file", k,
+                      dict(path=f"knowledge/{k}.md", text="# Keys\n\nOne.\n", why="A file.")))
+        k = gh()
+        cases.append(("remember", "github_token", "memory", k,
+                      dict(about="deploys", text=f"{k} " + "x" * 1200, prevents="A wait.")))
+        k = gh()
+        cases.append(("forget", "github_token", "memory", k, dict(memory="M-99", reason=f"It is {k}")))
+        k = gh()
+        cases.append(("write_notes", "github_token", "notes", k, dict(text=f"It is {k}", why="")))
+        for tool, kind, place, key, args in cases:
+            with self.subTest(tool=tool, kind=kind):
+                said, error = self.tool("vps", tool, request_id=str(uuid.uuid4()), **args)
+                self.assertTrue(error, "the call was not refused")
+                self.assertEqual(stored_places(key, self.kit), [])
+                self.assertFalse(key[:12] in said, "the refusal quotes the key")
+                rows = key_cards()
+                self.assertEqual(len(rows), 1)
+                self.assertIn(f" in its {place}. ", rows[0]["why"])
+                hub.q("UPDATE needs SET answer='I replaced it' WHERE id=?", (rows[0]["id"],))
+        self.assertEqual((self.head(), self.count()), (self.seeded, 1))
+        k = gh()
+        said = self.ok("vps", "remember", request_id=str(uuid.uuid4()), about="acme/web", text=f"{AGAIN} {k}",
+                       prevents=PREVENTS)                                   # the close lessons: nothing is written yet
+        self.assertTrue(said.startswith("Nothing is written yet"))
+        self.assertEqual((stored_places(k), len(key_cards()), self.count()), ([], 1, 1))
+
+    def test_what_was_refused_before_is_refused_still(self):
+        """A registered login, also one with a known shape, and a private key written out."""
+        login = "ghp_" + rand(36)
+        register(login)
+        for tool, args in (("remember", dict(about="shop", text=f"It is {login}", prevents="A wait.")),
+                           ("write_notes", dict(text=f"It is {login}", why="Work.")),
+                           ("write_knowledge", dict(path="knowledge/suppliers.md", text=f"It is {login}", why="W."))):
+            said = self.refused("vps", tool, request_id=str(uuid.uuid4()), **args)
+            self.assertTrue(said.startswith("Blocked: this text contains a login."))
+        self.assertEqual((stored_places(login), self.head(), self.count()), ([], self.seeded, 0))
+        said, error = self.write(text="# Keys\n\n" + pem("", 3))
+        self.assertTrue(error and said.startswith("Blocked: ") and "a private key, written out" in said)
+
+    def test_one_card_while_an_equal_one_is_open(self):
+        """Its words name no key, no code and no person, and its two answers. The bug: a session that writes the same
+        note ten times gives the owner ten cards, or an answered card keeps the next key quiet."""
+        def write(kind="ghp_"):
+            self.assertFalse(self.tool("vps", "write_notes", request_id=str(uuid.uuid4()), why="Work.",
+                                       text=f"It is {kind}{rand(36)}")[1])
+        write()
+        row = self.card("github_token", "notes")
+        self.assertEqual((row["title"], row["why"], json.loads(row["options"]), row["by"], row["raised"]),
+                         ("Replace a key that Vps wrote down",
+                          "Vps wrote a GitHub token in its notes. It is removed there, but the AI provider has seen it.",
+                          ["I replaced it", "It is not a real key"], "manager", self.clock))
+        self.assertLessEqual((len(row["title"]) <= 70, len(row["why"]) <= 140), (True, True))
+        write()
+        self.card("github_token", "notes", cards=0)
+        write("npm_")                                                       # another kind is another card
+        self.assertIn("wrote an npm token in", self.card("npm_token", "notes")["why"])
+        hub.q("UPDATE needs SET answer='I replaced it' WHERE id=?", (row["id"],))
+        self.cards -= 1
+        write()
+        self.card("github_token", "notes")
+        self.assertFalse(self.tool("vps", "write_notes", request_id=str(uuid.uuid4()), why="Work.",
+                                   text=f"ghp_{rand(36)} and npm_{rand(36)}")[1])
+        self.assertEqual([r["why"] for r in key_cards()][-1], "Vps wrote a GitHub token and an npm token in its notes. "
+                         "They are removed there, but the AI provider has seen them.")
+
+    def test_the_same_call_again_gives_the_first_answer_and_no_second_card(self):
+        key = "ghp_" + rand(36)
+        args = dict(request_id=str(uuid.uuid4()), about="shop", text=f"It is {key}", prevents="A wait.")
+        first = self.ok("vps", "remember", **args)
+        self.card("github_token", "memory")
+        again = self.ok("vps", "remember", **args)
+        self.assertEqual(again.split("\n")[0], first.split("\n")[0])
+        self.assertEqual((self.count(), stored_places(key)), (1, []))
+        self.card("github_token", "memory", cards=0)
+        said = self.refused("vps", "remember", **dict(args, text=f"It is ghp_{rand(36)}"))  # another key: another call
+        self.assertIn("already used", said)
+        self.assertEqual(self.count(), 1)
+
+    def test_the_marker_makes_no_two_lessons_alike(self):
+        """Two lessons that differ in their key only are one copy when a delivery writes them. Two that share nothing but
+        the marker's words are not close: memory_closest reads past it."""
+        delivery = dict(outcome="completed", what_was_done="Fixed it", where_output_is="a95cee6", how_checked="Smoke")
+        for _ in range(2):
+            self.ok("vps", "deliver_result", task=self.new_task(), learned=f"The shop takes ghp_{rand(36)}",
+                    prevents="A wait.", about="shop", **delivery)
+        self.assertEqual(self.count(), 1)
+        for text in ("Rotate {} weekly.", "Never print {} here."):
+            said = self.ok("vps", "remember", request_id=str(uuid.uuid4()), about="keys", prevents="A leak.",
+                           text=text.format("xoxb-" + "20" + rand(10, string.digits) + "-" + rand(24)))
+            self.assertIn("is yours, about", said)
+        self.assertEqual(self.count(), 3)
+
+    def test_a_guess_from_randomness_warns_and_changes_nothing(self):
+        """A long random run is no known key: the agent reads one line about it, the hub's log keeps the count, the text
+        stays as it is and no card opens."""
+        run = rand(48)
+        said = self.ok("vps", "remember", request_id=str(uuid.uuid4()), about="shop", text=f"The value is {run}.",
+                       prevents="A wait.")
+        self.assertEqual(self.row()["text"], f"The value is {run}.")
+        self.assertIn("looks random", said)
+        self.assertFalse(run[:12] in said)
+        self.assertEqual(key_cards(), [])
+        lines = [r["what"] for r in hub.q("SELECT what FROM log WHERE what LIKE '%random%'")]
+        self.assertEqual(len(lines), 1)
+        self.assertFalse(run[:12] in lines[0])
+        for text in ("It is in commit " + "a95cee6f" * 5, f"See {uuid.uuid4()} and bws://{uuid.uuid4()}."):
+            said = self.ok("vps", "remember", request_id=str(uuid.uuid4()), about="shop", text=text, new=True,
+                           prevents="A wait.")
+            self.assertNotIn("looks random", said)
+
+    def test_a_failed_scan_writes_no_memory_and_loses_no_delivery_and_no_removal(self):
+        """The scan raises. What only the memory needs is refused with nothing written, and the agent can send it again;
+        a delivery stands without its lesson, a removal without its reason, and both say so. The call record keeps the
+        ids and [withheld]. No record holds the key, because nobody checked it."""
+        def broken(*_):
+            raise RuntimeError("the scan of " + key)            # an error's own words can quote the text: none is kept
+        self.remember()
+        m = hub.mref(self.row()["id"])
+        for name in ("remember", "write_notes", "write_knowledge", "forget", "deliver_result"):
+            key, rid = "ghp_" + rand(36), str(uuid.uuid4())
+            args = {"remember": dict(about="shop", text=f"It is {key}", prevents="A wait."),
+                    "write_notes": dict(text=f"It is {key}", why="Work."),
+                    "write_knowledge": dict(path="knowledge/suppliers.md", text=f"# S\n\n{key}\n", why="Work."),
+                    "forget": dict(memory=m, reason=f"It is {key}"),
+                    "deliver_result": dict(outcome="completed", what_was_done="Fixed it", where_output_is="a95cee6",
+                                           how_checked="Smoke", learned=f"It is {key}", prevents="A wait.")}[name]
+            if name != "deliver_result":
+                args["request_id"] = rid
+            with self.subTest(tool=name), patch.object(hub, "redact_unregistered_secrets", broken), \
+                    patch.object(hub, "work_was_hard", lambda t: "it took two attempts"):
+                said, error = self.tool("vps", name, **args)
+                self.assertEqual((stored_places(key, self.kit), key[:12] in said), ([], False))
+                self.assertEqual(key_cards(), [])
+                call = hub.q1("SELECT * FROM calls ORDER BY id DESC LIMIT 1")
+                kept = json.loads(call["args"])
+                if name in ("forget", "deliver_result"):
+                    self.assertFalse(error, name)
+                    held = {"reason": "[withheld]"} if name == "forget" else \
+                        {"learned": "[withheld]", "prevents": "[withheld]"}
+                    self.assertEqual(kept, dict(args, task_id=hub.tref(self.task), **held))
+                    self.assertIn("could not check", said)
+                    self.assertNotIn("You recorded nothing learned", said)          # it did record one
+                else:
+                    self.assertTrue(error, name)
+                    self.assertIn("Nothing was written", said)
+        self.assertEqual((self.count(), self.head(), hub.notes_row("vps")), (1, self.seeded, None))
+        self.assertEqual(self.row()["drop_reason"], "[withheld]")               # the lesson is removed all the same
+        self.assertEqual(hub.get_task(self.task)["state"], "completed")
+
+    def test_a_card_that_cannot_open_stops_nothing(self):
+        """The alert catches its own errors: the write stands, clean, the log says that no card opened, and the agent is
+        told to say it."""
+        key = "ghp_" + rand(36)
+
+        def broken(*_):
+            raise RuntimeError(key)
+        with patch.object(hub, "ping_need", broken):                    # after the card itself: it is there
+            said = self.ok("vps", "remember", request_id=str(uuid.uuid4()), about="shop", text=f"It is {key}",
+                           prevents="A wait.")
+        self.assertEqual((self.count(), stored_places(key)), (1, []))
+        with patch.object(hub, "pattern_card", broken):                 # and before it: none is
+            said = self.ok("vps", "write_notes", request_id=str(uuid.uuid4()), text=f"It is {key}", why="Work.")
+        self.assertEqual((hub.notes_row("vps")["text"], stored_places(key)), ("It is [REDACTED:github_token]", []))
+        self.assertIn("Tell your requester", said)
+        self.assertEqual(len(key_cards()), 1)
+
+    def test_the_alert_runs_outside_the_lock_and_outside_a_transaction(self):
+        seen = []
+
+        def look(*args):
+            free = []
+            t = threading.Thread(target=lambda: free.append(hub.LOCK.acquire(timeout=2) and (hub.LOCK.release() or True)))
+            t.start()
+            t.join()
+            seen.append((free, hub.DB.in_transaction))
+            return True
+        with patch.object(hub, "pattern_alert", look):
+            self.ok("vps", "remember", request_id=str(uuid.uuid4()), about="shop", text=f"It is ghp_{rand(36)}",
+                    prevents="A wait.")
+            self.refused("vps", "forget", request_id=str(uuid.uuid4()), memory="M-99", reason=f"ghp_{rand(36)}")
+        self.assertEqual(seen, [([True], False)] * 2)
 
 
 class Shown(Base):

@@ -581,6 +581,7 @@ class FromNothing(WithServer):
                 server.server_close()
                 self.server = kind(("127.0.0.1", port), handler)
                 self.server.socket.listen(hub.HubServer.request_queue_size)
+                self.server.socket.settimeout(1)      # as in OwnerAPI.setUp
                 self.server.busy, self.server.idle = 0, threading.Condition()
                 self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02},
                                                daemon=True)

@@ -392,7 +392,8 @@ class TaskClones(unittest.TestCase):
         place = self.prepare("T-1")
         listed = {"windows": ["T-1"]}
         helper = types.SimpleNamespace(agent="ivy", say=self.said.append, look=lambda: [], look_sure=lambda: [],
-                                       closing=lambda task: False, look_known=lambda: listed["windows"])
+                                       closing=lambda task: False, look_known=lambda: listed["windows"],
+                                       first_list=lambda: None)
         stop = {"id": 4, "kind": "stop", "task": "T-1", "extra": {"generation": GEN, "needs": "none"}}
         acks = []
         patcher = patch.object(fleet, "http", lambda method, path, data=None, timeout=40: acks.append(path) or (200, {}))

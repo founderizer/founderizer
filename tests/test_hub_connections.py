@@ -130,6 +130,7 @@ class Connections(OwnerAPI):
         self.server.server_close()
         self.thread.join()
         self.server = kind(("127.0.0.1", 0), SourceHandler)
+        self.server.socket.settimeout(1)      # as in OwnerAPI.setUp
         self.server.busy, self.server.idle = 0, threading.Condition()      # OwnerAPI.tearDown waits for its requests
         self.accepts()
         self.base = "http://127.0.0.1:" + str(self.server.server_port)

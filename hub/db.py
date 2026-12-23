@@ -228,6 +228,7 @@ class Call(threading.local):
     hand = None             # the hand of the owner command whose act runs now (command_run, command_actor)
     mail_kept = False       # P2 piece 2: this mail send is the repeat of one whose receipt is kept (mail_send_kept)
     credential = None       # R20: the SHA-256 of the MCP session's credential, for its capability packs (session_packs)
+    patterns = None         # B-647: {kind: how many} of the keys in this tool call's memory fields (pattern_clean)
 
 
 CALL = Call()

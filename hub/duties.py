@@ -217,9 +217,9 @@ def notes_moved(agent, a, command, person=None):
         return None
     where = (" by the owner" if cur["by"] == "owner" else "") + (f" in {tref(cur['task'])}" if cur["task"] else "")
     text = (f"Your notes changed after this session read them: revision {cur['revision']} was written "
-            f"{goal_time(cur['created'])}{where}: {cur['why']}. Nothing was written, so that no words of it are lost. "
-            f"Here are your notes as they stand now: put what you meant to add into them, and call write_notes again "
-            f"with a new request_id.\n\n{cur['text']}")
+            f"{goal_time(cur['created'])}{where}: {pattern_shown(cur['why'])}. Nothing was written, so that no words of "
+            f"it are lost. Here are your notes as they stand now: put what you meant to add into them, and call "
+            f"write_notes again with a new request_id.\n\n{pattern_shown(cur['text'])}")
     with area("quiet"), transaction():
         seen_row(key, "notes", cur["revision"])
         keep_refusal(command, text, now())
@@ -327,8 +327,9 @@ def notes_restore(agent, revision, t0):
     own words, and the agent reads who wrote it in `by` (see_notes, notes_moved) and in the hub's line. A session that
     read an older version is refused at its next write_notes and shown these words (notes_moved: the new version has
     no task), and each running session reads one line of the hub about it. Masked at this write, as t_write_notes
-    masks: a login registered after the old version was written. Refusal: an agent or a revision that is not there, or
-    the words that the notes hold now."""
+    masks: a login registered after the old version was written. A key of a known shape in it becomes its marker too
+    (redact_unregistered_secrets). Refusal: an agent or a revision that is not there, the words that the notes hold
+    now, or a check for keys that fails: then the notes stay as they are."""
     if agent not in agents():
         raise Refusal(404, code="no_such_agent")
     cur = notes_row(agent)
@@ -336,8 +337,12 @@ def notes_restore(agent, revision, t0):
     if not old:
         raise Refusal(404, f"The notes for {agent} don't include version {revision}" +
                       (f": they have revisions 1 to {cur['revision']}" if cur else ": it has written no notes") + ".")
-    text = mask_secrets(old["text"])
-    if text == mask_secrets(cur["text"]):
+    try:
+        text, held = (redact_unregistered_secrets(mask_secrets(row["text"]))[0] for row in (old, cur))
+    except Exception:           # noqa: BLE001: its words can quote the notes
+        raise Refusal(503, f"Founderizer could not check version {revision} for keys, so no changes were made. Try "
+                           f"again.") from None
+    if text == held:
         raise Refusal(409, (f"Version {revision} matches the current notes for {agent} (version {cur['revision']}). No "
                             "changes were made."))
     with transaction():
@@ -3455,6 +3460,7 @@ def t_write_notes(agent, a):
     moved = notes_moved(agent, a, command, person)  # after agent_write: a repeat of a write that went through gets
     if moved:                                       # its answer
         raise ToolError(moved)
+    text, why = pattern_clean(text, why)
     kept = mask_secrets(text)
     moves = notes_moves(agent, a) if len(kept) > NOTES_MARK else None
     t0 = now()
@@ -3718,6 +3724,9 @@ def t_close_case(agent, a):
     if c["state"] != "open":
         raise ToolError(f"{cref(c)} is already closed ({c['outcome']}). A new event is a new case.")
     covers, cause, step = case_covers(c, r, a, words)   # support plan F4: the tickets that its fix covers
+    # before the first write of them; a check for keys that fails loses the lesson, and the close stands
+    learned, tried, topic, unchecked = pattern_lesson(learned, tried, topic)
+    tag = topic or tag
     # The task of the session that closes it ends with its own delivery, so it is no open task in the way: a case
     # task is told to close its case, and was refused for its own task, so only "handled" could ever be recorded.
     own = parse_task(a["task_id"]) if a.get("task_id") not in (None, "") else None
@@ -3739,7 +3748,7 @@ def t_close_case(agent, a):
         DB.execute("INSERT INTO duty_history(responsibility,ts,by,kind,detail) VALUES(?,?,?,'case_closed',?)",
                    (r["id"], t0, agent, f"{cref(c)} {outcome}: {note}" +
                     (f" (it covers {len(covers)} ticket{'' if len(covers) == 1 else 's'})" if covers else "")))
-        text = f"{cref(c)} is closed ({outcome})."
+        text = f"{cref(c)} is closed ({outcome}).{unchecked}"
         # tell_tickets: a notice that still waits would say "still open" after the close
         DB.execute("UPDATE case_notices SET told_task=0 WHERE duty_case=? AND told_task IS NULL", (c["id"],))
         if covers:

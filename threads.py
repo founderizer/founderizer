@@ -1383,10 +1383,11 @@ def screen_file(session, home):
     return path if UUID.fullmatch(session) and os.path.isfile(path) and not os.path.islink(path) else None
 
 
-def runner_thread(session, home):
+def runner_thread(session, home, sure=False):
     """The Codex thread of a session that screen_runner.py runs, from its record file's "fleet/thread" (or the first
     record that names a thread), or None. A saved thread's rollout has the thread's id in its name (CodexFiles.thread),
-    so a session in the runner needs no marker in its prompt (architecture item R18)."""
+    so a session in the runner needs no marker in its prompt (architecture item R18). sure: a file that cannot be read
+    raises its error, for a caller that tries again (Tailer.pump)."""
     path = screen_file(session, home) if session else None
     if not path:
         return None
@@ -1404,6 +1405,8 @@ def runner_thread(session, home):
                 if isinstance(thread, str) and THREAD_ID.fullmatch(thread):
                     return thread
     except OSError:
+        if sure:
+            raise
         return None
     return None
 
@@ -1501,8 +1504,9 @@ class CodexFiles:
         return None
 
 
-    def thread(self, thread):
-        """The rollout of a saved thread by its id, which ends its name (this checkout's folder only), or None."""
+    def thread(self, thread, sure=False):
+        """The rollout of a saved thread by its id, which ends its name (this checkout's folder only), or None. sure:
+        runner_thread."""
         if not THREAD_ID.fullmatch(str(thread or "")):
             return None
         for path in glob.glob(os.path.join(self.root, "sessions", "*", "*", "*", f"rollout-*-{thread}.jsonl")):
@@ -1512,6 +1516,8 @@ class CodexFiles:
                 with open(path, "rb") as stream:
                     first = stream.readline(MAX_LINE)
             except OSError:
+                if sure:
+                    raise
                 continue
             if first.endswith(b"\n") and (not self.kit or self.ours(first)) and not self.forked(first):
                 return path
@@ -1627,6 +1633,27 @@ class Withheld:
 
 
 WITHHELD_SAID = 600         # seconds between two log lines with the count of one session's withheld records
+# T-15840, in seconds (time.monotonic): how long a stop that is not finished holds back the last read of a session
+# (Hold), how long the file of a session is watched after its last read (Watch), and how long the last read of a file
+# that cannot be read is tried again (Feed.unread).
+LAST_FOR = 3600
+
+
+class Hold:
+    """Why the last read of one session waits: a stop still ends its programs (Tailer.hold)."""
+
+    def __init__(self, at):
+        self.at = at            # of the first hold: a stop that comes again does not move it
+        self.tried = at         # of the newest try of that stop: the watch of its file goes on from there
+        self.said = False       # the log has the line that its time is over
+
+
+class Watch:
+    """The record file of a session after its last read: what comes now is logged, and not sent."""
+
+    def __init__(self, feed, at):
+        self.name, self.path, self.offset, self.at = feed.name, feed.path, feed.offset, at
+        self.late, self.said = 0, 0         # the bytes that came after the last read, and those of the log's line
 
 
 class Feed:
@@ -1637,10 +1664,15 @@ class Feed:
         self.skip_line = False  # inside a line longer than MAX_LINE, discarding bytes until its '\n'
         self.hub_seq = None     # the last record the hub holds; None until asked
         self.dead = False       # the hub refused this session's records for good
+        self.gone = False       # its window is gone
         self.ended = False      # its window is gone and its file was read to the end
         self.withheld = None    # why its records do not go to the hub (Withheld), for good, or None
         self.dropped = 0        # the records of it that were dropped, none of which the hub held
         self.told = None        # (dropped, monotonic time) of the last log line about them
+        self.refused, self.refused_told = 0, 0      # its records that the hub refused, and those of the log's line
+        self.skipped = 0        # the lines of its file that are too long or no JSON
+        self.unread = None      # the monotonic time of the first last read that failed (Tailer.unread)
+        self.lost = False       # the log has the line that its last records could not be read (lose)
         # A primary task in the runner: its saved rollout is its file, and the runner's own file gives only how the
         # runner ended the session (Tailer.runner_end), one time (closed).
         self.runner, self.closed = runner, False
@@ -1650,12 +1682,13 @@ class Tailer:
     """Read every task session's records and send them to the hub. A failed send is retried next scan."""
 
     def __init__(self, runtime, windows, post, home=None, interval=2, kit=None, requested=None, screen_requested=None,
-                 runner_requested=None, masker=None, say=None):
+                 runner_requested=None, masker=None, say=None, unmark=None):
         self.runtime, self.windows, self.post, self.interval = runtime, windows, post, interval
         # T-11478: masker(name, generation, attempt, session) gives the function that masks the own tokens of one
         # window's session (fleet Helper.window_mask), or a Withheld; no masker: each value as it is
         self.masker = masker
         self.say = say or (lambda text: None)               # one line of the helper's log
+        self.unmark = unmark or (lambda name, session: None)        # a feed goes: so does its .end file (Helper)
         self.requested = requested      # the model and effort that this helper passes to new sessions
         self.screen_requested = screen_requested or {}      # the same for screen tasks (owner API 1.11)
         self.runner_requested = runner_requested            # and for an app-server task of the primary runtime
@@ -1663,7 +1696,15 @@ class Tailer:
         self.codex = CodexFiles(self.home, kit)
         self.kit = kit
         self.lock = threading.RLock()
+        # T-15840: the lock of what follows, which nothing holds during a post or a read of a record file, so a start
+        # and a stop never wait for the hub. The last one in the order of locks: with it, nobody takes another. Only a
+        # scan adds or removes a feed, with both locks.
+        self.ends = threading.Lock()
         self.feeds = {}         # (window name, session) -> Feed
+        self.announced = {}     # (window name, session) -> (window, runtime) of a session that has no feed yet
+        self.holds = {}         # (window name, session) -> Hold
+        self.watches = {}       # (window name, session) -> Watch
+        self.deleted = set()    # the names of conversations that a person deleted: no line about their files
         self.marked = {}        # window name -> how many of its sessions were withheld, also when their feed is gone
 
     def run(self):
@@ -1696,30 +1737,156 @@ class Tailer:
 
     def scan(self):
         """A window is (name, generation, attempt, session) and, optionally, its own runtime ("codex_app" for a
-        task in the runner) and its needs. A session that ended keeps its feed until its last records reach the hub."""
+        task in the runner) and its needs. A session that ended keeps its feed until its last records reach the hub.
+        T-15840: the announced sessions are taken before the list of windows is asked for, so that the list is newer
+        than each of them: a session with a feed and no window in it has ended. With no list (`windows` raises), no
+        feed ends."""
         with self.lock:
+            for key, (window, runtime) in list(self.announced.items()):
+                feed = self.feed(window, runtime)
+                with self.ends:
+                    self.feeds[key] = feed
+                    self.announced.pop(key, None)
             live = {(w[0], w[3]): w for w in self.windows()}
             for key, window in live.items():
                 if key not in self.feeds:
-                    self.feeds[key] = self.feed(window)
+                    feed = self.feed(window)
+                    with self.ends:
+                        self.feeds[key] = feed
+                        self.announced.pop(key, None)       # its start came after the look above
+                self.feeds[key].gone = self.feeds[key].ended = False        # a standing session can come back
                 self.pump(self.feeds[key])
             for key in [k for k in self.feeds if k not in live]:
-                feed = self.feeds[key]          # the last records of a session that just ended
-                sent = self.send(feed) if feed.ended else self.pump(feed, last=True)
-                if feed.ended and sent:
-                    if feed.dropped:
-                        self.say(f"{feed.name}: its session ended; {feed.dropped} record(s) withheld in all")
-                    del self.feeds[key]
+                self.feeds[key].gone = True
+                if self.finished(key, self.feeds[key]):
+                    self.close(key)
+            self.watch()
+
+    def finished(self, key, feed):
+        """The end of a session whose window is gone: True when its last records reached the hub. T-15840: its file is
+        read and sent as that of a live window first, and its last read, which ends its turn, comes only when that
+        went well and no stop holds the session at that moment (hold)."""
+        if feed.ended:
+            return self.send(feed)
+        return self.pump(feed) and not self.held(key) and self.pump(feed, last=True) and feed.ended
+
+    def held(self, key):
+        """True while a stop that is not finished holds back the last read of this session, for LAST_FOR seconds from
+        its first hold and no longer, also when nothing of the stop runs on. The log says when that time is over."""
+        with self.ends:
+            hold = self.holds.get(key)
+            if not hold or hold.said:
+                return False
+            if time.monotonic() - hold.at < LAST_FOR:
+                return True
+            hold.said = True
+        self.say(f"the stop of {key[0]} has not finished after 1 hour; its last records go now")
+        return False
+
+    def close(self, key):
+        """A session's records are all sent, withheld or refused: the log gets its counts, its feed goes, and its file
+        is watched for what comes now (watch)."""
+        feed = self.feeds[key]
+        if feed.dropped:
+            self.say(f"{feed.name}: its session ended; {feed.dropped} record(s) withheld in all")
+        if feed.refused > feed.refused_told:
+            self.tell(feed.name, f"its session ended; the hub refused {feed.refused} record(s) in all")
+        if feed.skipped:
+            self.tell(feed.name, f"its session ended; {feed.skipped} line(s) of its record file were too long or no "
+                                 f"JSON and are not sent")
+        with self.ends:
+            del self.feeds[key]
+            if feed.path and not feed.dead and feed.name != "manager" and feed.name not in self.deleted:
+                self.watches[key] = Watch(feed, time.monotonic())
+            self.unmark(feed.name, feed.session)
+
+    def watch(self):
+        """What came to a session's record file after its last read, and a last line with no end: the log says it at
+        the first growth, and once more in all. For LAST_FOR seconds from the last read, and from the newest try or the
+        end of a stop of that session (hold, release), so that no program that the stop knows writes unseen."""
+        now = time.monotonic()
+        for key, seen in list(self.watches.items()):
+            try:
+                seen.late = max(seen.late, os.stat(seen.path).st_size - seen.offset)
+            except OSError:
+                pass                                # the file is gone: nothing comes to it
+            with self.ends:
+                hold = self.holds.get(key)
+                over = now - max(seen.at, hold.tried if hold else seen.at) >= LAST_FOR
+                if over:
+                    self.watches.pop(key, None)
+            if seen.late > seen.said and (over or not seen.said):
+                self.tell(seen.name, f"{seen.late} bytes {'in all ' if seen.said else ''}came after its last read and "
+                                     f"are not sent")
+                seen.said = seen.late
+        with self.ends:
+            for key in [k for k in self.holds if not (k in self.feeds or k in self.announced or k in self.watches)]:
+                del self.holds[key]
+
+    def tell(self, name, text):
+        """One line of the log about records that are not sent. None for the manager's standing session, whose records
+        stay on its machine, and none for a conversation that a person deleted."""
+        if name != "manager" and name not in self.deleted:
+            self.say(f"{name}: {text}")
+
+    def announce(self, window, runtime=None):
+        """The caller holds `ends`."""
+        key = (window[0], window[3])
+        if not (key in self.feeds or key in self.watches):
+            self.announced.setdefault(key, (window, runtime))
 
     def register(self, window, runtime=None):
-        """A session that the helper has just started: (name, generation, attempt, session), its own runtime and its
-        needs, as `windows` gives them. Its feed is made now, from what the helper knows. A session that ends before a
-        scan sees its window thus has its records read and sent as those of a session that ended. One feed for each
-        session: a feed that a scan made already stays as it is."""
-        with self.lock:
-            key = (window[0], window[3])
-            if key not in self.feeds:
-                self.feeds[key] = self.feed(window, runtime)
+        """A session that the helper has just started, or found when it started itself: (name, generation, attempt,
+        session), its own runtime and its needs, as `windows` gives them. The next scan makes its feed, so a session
+        that ends before a scan sees its window has its records read and sent as those of a session that ended. One
+        feed for each session: a feed that a scan made already stays as it is. It never waits (`ends`)."""
+        with self.ends:
+            self.announce(window, runtime)
+
+    def hold(self, name, windows=(), sessions=None):
+        """T-15840: a stop of window `name` begins to end its programs, or tries again: the last read of each session of
+        it that this reader knows, and of those that tmux shows now (`windows`), waits until `release` or until
+        LAST_FOR seconds after the first hold. A hold belongs to a session, never to the name: the session of a new
+        start in that window has none, and `sessions` names those of a stop from before it. It never waits (`ends`).
+        Returns the sessions."""
+        with self.ends:
+            for window in windows:
+                self.announce(window)
+            now = time.monotonic()
+            keys = {k for k in [*self.feeds, *self.announced, *self.watches]
+                    if k[0] == name and (sessions is None or k[1] in sessions)}
+            for key in keys:
+                self.holds.setdefault(key, Hold(now)).tried = now
+            return {session for _, session in keys}
+
+    def release(self, name, sessions=None):
+        """The programs of these sessions of a window, or of each one, have ended: the next scan does their last read.
+        The watch of a file that had its last read already goes on for LAST_FOR seconds from now."""
+        with self.ends:
+            for key in [k for k in self.holds if k[0] == name and (sessions is None or k[1] in sessions)]:
+                del self.holds[key]
+                if key in self.watches:
+                    self.watches[key].at = time.monotonic()
+
+    def open_sessions(self, name=None):
+        """[(window name, session)] of each session whose records are not all sent yet, as far as the reader knows: it
+        has a feed, or it was announced."""
+        with self.ends:
+            return [k for k in {**self.feeds, **self.announced} if name in (None, k[0])]
+
+    def mark_ends(self, name, mark):
+        """mark(session) for each open session of a window whose files go now: in one step with the look, so that no
+        feed goes between them and leaves its .end file (close)."""
+        with self.ends:
+            for key in [k for k in {**self.feeds, **self.announced} if k[0] == name]:
+                mark(key[1])
+
+    def forget(self, name):
+        """A person deleted this conversation: its files go, and the log has nothing to say of its last records."""
+        with self.ends:
+            self.deleted.add(name)
+            for key in [k for k in self.watches if k[0] == name]:
+                del self.watches[key]
 
     def flush(self, name):
         """Send everything for one window now. Returns [{session, last_seq}] of its live sessions, or None if a
@@ -1732,9 +1899,11 @@ class Tailer:
                 return None
             done = []
             for feed in [f for f in self.feeds.values() if f.name == name]:
-                if not self.pump(feed):
+                # a session that had its last read has nothing more to read; one whose runner's file could not be read
+                # (runner_end) lacks its last records
+                if not (self.send(feed) if feed.ended else self.pump(feed)) or feed.runner and feed.unread is not None:
                     return None
-                if not feed.ended:
+                if not feed.gone:       # the hub knows a stop's session alone, never an older one that is held (hold)
                     done.append({"session": feed.session,
                                  "last_seq": (feed.hub_seq or 0) if feed.withheld else feed.translator.seq})
             return done
@@ -1746,7 +1915,7 @@ class Tailer:
                 self.scan()
             except Exception:
                 pass
-            paths = [f.path for f in self.feeds.values() if f.name == name and f.path]
+            paths = [f.path for f in self.feeds.values() if f.name == name and f.path and not f.gone]
         try:
             return all(time.time() - os.path.getmtime(p) >= seconds for p in paths)
         except OSError:
@@ -1766,10 +1935,11 @@ class Tailer:
         return mask
 
     def withheld_windows(self):
-        """The names of the windows whose session's records are withheld now. It takes no lock: the main loop asks, and
-        a scan can hold the lock for as long as a post takes."""
-        feeds = [f for f in list(self.feeds.values()) if not f.ended]
-        return {f.name for f in feeds if f.withheld} - {f.name for f in feeds if not f.withheld}
+        """The names of the windows whose session's records are withheld now: the newest session of each, since one
+        that ended can have its feed for longer (hold). It takes no lock: the main loop asks, and a scan can hold the
+        lock for as long as a post takes."""
+        newest = {f.name: f for f in list(self.feeds.values()) if not f.ended}
+        return {n for n, f in newest.items() if f.withheld} - {name for name, _ in list(self.announced)}
 
     def masked_children(self, feed, children, runtime):
         """The reader of a session's subagents (translator.children) with the mask of the session on its rows, before
@@ -1800,17 +1970,25 @@ class Tailer:
             runtime = feed.translator.runtime
             # a Codex session in the runner: its thread's rollout, by the id that its runner wrote; one from before
             # runners: by the marker at the end of its first prompt
-            thread = runner_thread(feed.session, self.home) if runtime == "codex" else None
-            feed.path = (screen_file(feed.session, self.home) if runtime == "codex_app" else
-                         claude_file(feed.session, self.home) if runtime == "claude" else
-                         self.codex.thread(thread) if thread else self.codex.find(feed.session))
+            try:
+                thread = runner_thread(feed.session, self.home, sure=True) if runtime == "codex" else None
+                feed.path = (screen_file(feed.session, self.home) if runtime == "codex_app" else
+                             claude_file(feed.session, self.home) if runtime == "claude" else
+                             self.codex.thread(thread, sure=True) if thread else self.codex.find(feed.session))
+            except OSError as error:            # not "there is none": the last read is tried again (unread)
+                if last:
+                    feed.ended = self.unread(feed, error) and (not feed.runner or self.runner_end(feed))
+                return not last or self.send(feed)
             if not feed.path:
                 if last and feed.runner:        # a primary task that ended before its thread was saved
-                    self.runner_end(feed)
-                    feed.ended = True
+                    feed.ended = self.runner_end(feed)
+                    if feed.ended:
+                        self.lose(feed, "no record file of its session was found, so its records are not sent")
                     return self.send(feed)
                 if last:
                     feed.ended = True
+                    if runtime in ("claude", "codex", "codex_app"):         # an ACP session sends its own records
+                        self.tell(feed.name, "no record file of its session was found, so none of its records are sent")
                 return True
             feed.translator.children = self.masked_children(
                 feed, subagent_reader(feed.path) if runtime == "claude" else
@@ -1821,10 +1999,9 @@ class Tailer:
                 with open(feed.path, "rb") as stream:
                     stream.seek(feed.offset)
                     data = stream.read(READ_STEP)
-            except OSError:
+            except OSError as error:
                 if last:
-                    feed.ended = True
-                    self.say(f"{feed.name}: the last records of its session could not be read")
+                    feed.ended = self.unread(feed, error) and (not feed.runner or self.runner_end(feed))
                 break                           # what was read before waits for the hub all the same
             mask = self.mask_of(feed)           # after the read (mask_of)
             read_len = len(data)
@@ -1850,10 +2027,12 @@ class Tailer:
                     pos = nl + 1
                     consumed += len(line)
                     if len(line) > MAX_LINE:
+                        feed.skipped += 1
                         continue
                     try:
                         row = json.loads(line)
                     except ValueError:
+                        feed.skipped += bool(line.strip())
                         continue
                     feed.pending.extend(feed.translator.records(mask(row)))
                 tail = read_len - pos
@@ -1863,15 +2042,14 @@ class Tailer:
                     pure_skip = consumed == 0 and read_len >= READ_STEP
                     consumed += tail
                     feed.skip_line = True
+                    feed.skipped += 1
             feed.offset += consumed
             if not consumed:
                 feed.pending.extend(feed.translator.idle())
             if read_len < READ_STEP:
                 if last:
                     feed.pending.extend(feed.translator.finish())
-                    if feed.runner:
-                        self.runner_end(feed)
-                    feed.ended = True
+                    feed.ended = not feed.runner or self.runner_end(feed)
                 break
             if last and pure_skip and skip_steps < 256:
                 skip_steps += 1
@@ -1879,19 +2057,36 @@ class Tailer:
                 steps += 1
         return self.send(feed)
 
+    def unread(self, feed, error):
+        """A last read failed: True when it is not tried again, because its file is gone, or because it could not be
+        read for LAST_FOR seconds. Until then the feed stays, and the next scan tries again."""
+        now = time.monotonic()
+        feed.unread = now if feed.unread is None else feed.unread
+        if not isinstance(error, FileNotFoundError) and now - feed.unread < LAST_FOR:
+            return False
+        self.lose(feed, "the last records of its session could not be read")
+        return True
+
+    def lose(self, feed, text):
+        """tell, one time for a feed: a further try, or its runner's own file (runner_end), adds no line."""
+        if not feed.lost:
+            feed.lost = True
+            self.tell(feed.name, text)
+
     def runner_end(self, feed):
         """How the runner ended a primary task's session, one time, after its rollout was read to its end. Only the
         runner's own file has it: the last turn there, when it failed (the runtime's own failed turn, or the runner's
         stop record, also from before any thread was saved). A failure that is not a usage limit gives the session its
         error and a result with the stop reason "error", which the hub's failure pause reads. A usage limit is the
         rollout's, and the runner waits for it. The file is found only now, so a file that the runner made after this
-        feed was made counts. Nothing else of it is read: the rollout gives every other record."""
+        feed was made counts. Nothing else of it is read: the rollout gives every other record. True when the session
+        is over; False when the file could not be read now: scan and flush try again before its final records count."""
         if feed.closed:
-            return
+            return True
         path, last = screen_file(feed.session, self.home), None
         if not path:
             feed.closed = True
-            return
+            return True
         try:
             with open(path, "rb") as stream:
                 for line in stream:
@@ -1903,19 +2098,20 @@ class Tailer:
                         continue
                     if isinstance(row, dict) and row.get("method") == "turn/completed":
                         last = row
-        except OSError:
-            # Keep the feed open: scan/flush must retry the read before confirming its final records.
-            raise
+        except OSError as error:
+            feed.closed = self.unread(feed, error)
+            return feed.closed
         feed.closed = True
         params = last.get("params") if last and isinstance(last.get("params"), dict) else {}
         turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
         if turn.get("status") != "failed":
-            return
+            return True
         # T-11478: the runner's error is masked before app_error cuts its message (MESSAGE), as each row of pump is
         error = Translator("codex_app").app_error(self.mask_of(feed)(turn.get("error")))
         if not error["retryable"]:
             feed.pending.extend(feed.translator.number([error, {"type": "result", "stop_reason": "error"}],
                                                        when(last.get("timestamp"))))
+        return True
 
     def send(self, feed):
         if feed.hub_seq is None:
@@ -1966,8 +2162,17 @@ class Tailer:
         if code == 200:
             return True, int(data.get("last_seq") or 0)
         if code == 409:             # an old generation or attempt: these records have no place any more
+            waits = sum(feed.hub_seq is None or r["seq"] > feed.hub_seq for r in feed.pending)
+            # at the first question nobody knows how many of them the hub holds
+            some = "up to " if waits and feed.hub_seq is None else ""
+            self.tell(feed.name, f"the hub refused its session (409): {some}{waits} record(s) that waited are lost, "
+                                 f"and nothing more of this session is sent")
             feed.dead, feed.pending = True, []
             return True, 0
         if 400 <= code < 500:       # a batch the hub will never take: skip it rather than stop the feed
+            feed.refused += len(batch)
+            if batch and not feed.refused_told:         # the first at once, and close says how many in all
+                self.tell(feed.name, f"the hub refused {len(batch)} record(s) ({code}); they are not sent again")
+                feed.refused_told = feed.refused
             return True, batch[-1]["seq"] if batch else 0
         return False, 0

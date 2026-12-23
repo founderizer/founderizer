@@ -262,6 +262,7 @@ class Store(Blobs):
         self.server.server_close()
         self.thread.join()
         self.server = hub.HubServer(("127.0.0.1", 0), SourceHandler)
+        self.server.socket.settimeout(1)      # as in OwnerAPI.setUp
         self.server.busy, self.server.idle = 0, threading.Condition()
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self.thread.start()

@@ -362,6 +362,8 @@ class BlockedAccess(OwnerAPI):
             # owner feature need_talk: the words he reads name the work, never its code
             "why": "Dev's task is blocked: no agent holds repo:acme/billing and it is in no standing of yours.",
             "what_to_do": "Add acme/billing to the GitHub App, then make it grantable.",
+            # a card that names GitHub and is no person's own step says what each press decides (need_lacks_options)
+            "options": ["Let dev have it", "Not now"], "recommended": "Let dev have it",
             "reason": "access", "needs_access": "repo:acme/billing"}))
         need = hub.q1("SELECT * FROM needs ORDER BY id DESC LIMIT 1")
         self.assertEqual(need["by"], "manager")

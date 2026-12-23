@@ -89,8 +89,8 @@ def isolated_python():
     compiled files under PYCACHE all the same (-X pycache_prefix, which -E keeps), never the checkout's __pycache__."""
     return ["-E", "-s", "-X", f"pycache_prefix={PYCACHE}"]
 
-from threads import (CLAUDE_TASK_TOOLS, MAX_LINE, THREAD_ID, CodexFiles, Tailer, Translator, Withheld, complete_rows,
-                     manager_transcript, runner_thread, text_of, when as row_when)
+from threads import (CLAUDE_TASK_TOOLS, LAST_FOR, MAX_LINE, THREAD_ID, CodexFiles, Tailer, Translator, Withheld,
+                     complete_rows, manager_transcript, runner_thread, text_of, when as row_when)
 from usage import Collector, local_model, timestamp
 import acp_programs
 import runner_io
@@ -180,6 +180,23 @@ class Unlisted(list):
     nothing about the windows. A reader that only looks takes it as a list; one that decides asks first
     (Helper.look_sure). why: tmux's own words, for the one that hears of it."""
     why = ""
+
+
+class Rows(list):
+    """The rows of process_table. unsure: why a process of this user can be missing from them, or None. hidden: the rows
+    of the processes whose environment this user may not read (gpg-agent, a user's systemd): they are in no row, as
+    before, and nothing says of them that they belong to a task but their parent (Helper.task_work)."""
+    unsure, hidden = None, ()
+
+
+class Unfinished:
+    """A stop of a browser or screen task that did not end yet (Helper.hold_stop). at: its first try. work: {pid: args}
+    of the programs that it has seen, kept until it ends, also over a new start in its window. sessions: those whose
+    last read it holds back. superseded: a new start came in its window meanwhile."""
+
+    def __init__(self, work=()):
+        self.at, self.work = time.monotonic(), dict(work)
+        self.sessions, self.superseded = set(), False
 
 
 class OutsideHold:
@@ -1175,16 +1192,22 @@ INTERRUPT_FIRST_STEP, INTERRUPT_STEP = 0.05, 0.2
 RETIRE_QUIET = 10           # seconds that the previous runtime's chat must stay quiet before it closes (runtime_switch)
 RUNTIME_HELPERS = ("codex-code-mode",)     # a live Codex session's own helper process
 PROC = "/proc"                              # Linux process files; macOS has none and uses ps
-PS_TIMEOUT = 30         # seconds for a ps or an lsof of process_paths, which can hold npm's lock
+PS_TIMEOUT = 30         # seconds for a ps of process_table, and for a ps or an lsof of process_paths (npm's lock)
 
 
 def process_table(task, generation):
     """[(pid, ppid, args, of_task)] for this user's live processes. of_task: the process environment names this
-    task and hub generation. Children inherit it, so it also finds commands that were re-parented."""
+    task and hub generation. Children inherit it, so it also finds commands that were re-parented. The rows say
+    whether they are whole (Rows.unsure): a process that ended while it was read is none that is missing. Raises
+    Silent when a ps gives no answer at all, or /proc no list: no rows would read as "nothing of it runs"."""
     want = (f"FLEET_TASK={task}", f"FLEET_GENERATION={generation}")
-    rows, uid = [], os.getuid()
+    rows, uid = Rows(), os.getuid()
     if os.path.isdir(PROC):
-        for name in os.listdir(PROC):
+        try:
+            names = os.listdir(PROC)
+        except OSError as e:
+            raise Silent(f"the processes could not be listed: {type(e).__name__}")
+        for name in names:
             if not name.isdigit():
                 continue
             base = os.path.join(PROC, name)
@@ -1195,22 +1218,39 @@ def process_table(task, generation):
                     state, ppid = f.read().decode("utf-8", "replace").rsplit(")", 1)[1].split()[:2]
                 with open(base + "/cmdline", "rb") as f:
                     args = f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
-                with open(base + "/environ", "rb") as f:
-                    env = f.read().decode("utf-8", "replace").split("\0")
-            except (OSError, ValueError):
+                try:
+                    with open(base + "/environ", "rb") as f:
+                        env = f.read().decode("utf-8", "replace").split("\0")
+                except PermissionError:
+                    if state != "Z":
+                        rows.hidden += ((int(name), int(ppid), args, False),)
+                    continue
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except (OSError, ValueError) as e:
+                rows.unsure = f"a process could not be read: {type(e).__name__}"
                 continue
             if state != "Z":
                 rows.append((int(name), int(ppid), args, all(w in env for w in want)))
         return rows
     # macOS: with -E, ps shows a process's environment after its arguments (this user's processes only)
-    plain = subprocess.run(["ps", "-ww", "-U", str(uid), "-o", "pid=,ppid=,stat=,command="], capture_output=True, text=True)
-    with_env = subprocess.run(["ps", "-wwE", "-U", str(uid), "-o", "pid=,command="], capture_output=True, text=True)
+    def ps(*words):
+        try:
+            r = subprocess.run(["ps", *words], capture_output=True, text=True, timeout=PS_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise Silent(f"ps did not answer in {PS_TIMEOUT} seconds")
+        except OSError as e:
+            raise Silent(f"ps did not start: {type(e).__name__}")
+        if r.returncode or not r.stdout.strip():
+            rows.unsure = f"ps failed ({r.returncode})"
+        return r.stdout.splitlines()
+    plain = ps("-ww", "-U", str(uid), "-o", "pid=,ppid=,stat=,command=")
     envs = {}
-    for line in with_env.stdout.splitlines():
+    for line in ps("-wwE", "-U", str(uid), "-o", "pid=,command="):
         parts = line.split(None, 1)
         if len(parts) == 2 and parts[0].isdigit():
             envs[int(parts[0])] = " " + parts[1] + " "
-    for line in plain.stdout.splitlines():
+    for line in plain:
         parts = line.split(None, 3)
         if len(parts) < 3 or not parts[0].isdigit() or parts[2].startswith("Z"):
             continue
@@ -2300,10 +2340,46 @@ def put_mask_file(agent, window, parts, fresh=()):
             failed = type(e).__name__
             with contextlib.suppress(OSError):
                 os.remove(new)
+    told = window in signed_windows(agent) or not RECORD_WINDOW.fullmatch(window)
+    lost = "" if told else f"; {unmarked_line(window)}"
     print(time.strftime("%H:%M:%S"), f"mask file of {window}: not written ({failed}); a helper that starts again "
-          "while its session runs withholds that session's records", flush=True)
+          f"while its session runs withholds that session's records{lost}", flush=True)
     drop_mask_file(agent, window)
     return None
+
+
+def signed_window(agent, name):
+    """The window of a file of SESSIONS that lives as long as its window does: its GitHub tokens, its git credentials, a
+    minted token or its mask. None for any other file. T-15840: while one is there, a helper that starts again knows
+    that this window was there (Helper.first_list)."""
+    return tokens_window(agent, name) or creds_window(agent, name) or mint_window(agent, name) or \
+        mask_window(agent, name)
+
+
+def signed_windows(agent):
+    """The windows of this agent that have such a file (signed_window) besides a mask."""
+    try:
+        return {signed_window(agent, name) for name in os.listdir(SESSIONS) if not mask_window(agent, name)}
+    except OSError:
+        return set()
+
+
+def unmarked_line(window):
+    """The log's line for a session of which no file says that it was there: a helper that starts now knows nothing of
+    it."""
+    return f"a restart now can lose the last records of {window} without a line"
+
+
+def end_file(agent, window, session):
+    """T-15840: the empty file `<agent>.<window>.<session id>.end` of SESSIONS. The window's own files go, and the last
+    records of this session are not all sent yet (Helper.mark_ends): a helper that starts before they are says it."""
+    return os.path.join(SESSIONS, f"{agent}.{window}.{session}.end")
+
+
+def end_parts(agent, name):
+    """(window, session) of an end file (end_file), or None for any other file."""
+    found = re.fullmatch(re.escape(agent) + r"\.([TC]-\d+)\.([0-9a-f-]{36})\.end", name)
+    return found.groups() if found else None
 
 
 def write_mask_file(agent, window, pairs, session=None):
@@ -9656,7 +9732,7 @@ def load_seen(agent):
         return seen, still_running({int(pid): str(args) for pid, args in saved["procs"].items()})
     except FileNotFoundError:
         return None, {}
-    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+    except (OSError, ValueError, AttributeError, TypeError, KeyError, Silent):      # Silent: no ps (process_table)
         return None, {}             # the helper's own file, written whole: nothing else can stand in for it
 
 
@@ -10867,20 +10943,25 @@ class Helper:
         self.ipc_sock = None
         self.ipc_sock_path = None
         self.ipc_thread = None
+        # T-15840: the last records of a session that ended
+        self.stops = {}                 # {window: Unfinished} of the stops that did not end yet (hold_stop)
+        # {window: (attempt option, session, runtime, needs or "locked", needs)} of its last start (start)
+        self.started_sessions = {}
+        self.first_listed, self.first_lock = False, threading.Lock()        # first_list is done
         if self.worker:
             # what the helper passes to a session when it starts, the owner's default included (requested_now)
             self.tailer = Tailer(conf.get("runtime", ""), self.task_windows,
                                  lambda batch: http("POST", f"/helper/events/{agent}", batch, timeout=15), kit=KIT,
                                  requested=self.requested_now, screen_requested=lambda: self.requested_now(screen=True),
                                  runner_requested=lambda: self.requested_now(runner=True), masker=self.window_mask,
-                                 say=self.say)
+                                 say=self.say, unmark=self.unmark_end)
         else:
             # its standing session, whose records stay here, and each answer window of B5's way up, whose records go to
             # the hub as a worker's task's do (manager_records)
             self.tailer = Tailer(conf.get("runtime", ""), lambda: self.manager_windows() + self.task_windows(),
                                  self.manager_records, requested=self.requested_now,
                                  runner_requested=lambda: self.requested_now(runner=True), masker=self.window_mask,
-                                 say=self.say)
+                                 say=self.say, unmark=self.unmark_end)
 
     def moved_away(self):
         """The owner moved this agent to another server (hub.move_agent): its sessions here end, and so does this
@@ -10891,6 +10972,10 @@ class Helper:
         stay where they are."""
         self.say("the owner moved this agent to another server: its sessions and its service here end")
         tmux("kill-session", "-t", f"={self.session}:")
+        tailer = self.__dict__.get("tailer")
+        for window, _ in tailer.open_sessions() if tailer else ():      # no .end file: no helper comes after this one
+            if window != "manager":     # its standing session's records stay on its machine
+                self.say(f"{window}: its last records may not be sent, because this agent moved away")
         if sys.platform != "darwin" and self.own_user():
             stop_browser_units()    # its browser and its screen-sharing server here end too (build plan 04, S2a)
             end = time.monotonic() + BROWSER_MOVED_WAIT
@@ -11131,8 +11216,8 @@ class Helper:
         tailer = getattr(self, "tailer", None)
         if not tailer:
             return False
-        with tailer.lock:
-            translators = [f.translator for f in tailer.feeds.values() if f.name == window]
+        with tailer.lock:       # the newest session alone: one before it can have its feed for longer (Tailer.hold)
+            translators = [f.translator for f in tailer.feeds.values() if f.name == window][-1:]
         # A Codex subagent is a spawn call with its thread that is still open (threads.Translator.codex_activity)
         return any(t.pending or t.shells or t.background or t.inside() or
                    any(thread and call in t.open for call, thread in t.agents.items()) for t in translators)
@@ -11274,6 +11359,9 @@ class Helper:
                 continue
             if self.closing(name):
                 continue
+            stop = self.__dict__.get("stops", {}).get(name)
+            if stop and not stop.superseded and time.monotonic() - stop.at < LAST_FOR:
+                continue        # its stop comes again, and closes it once it knows all its programs (hold_stop)
             pane = int(pid) if pid.isdigit() else None
             try:
                 group = os.getpgid(pane) if pane else None
@@ -11967,6 +12055,9 @@ class Helper:
         learned = self.__dict__.setdefault("forget_learned", {})
         sessions = set(wanted["sessions"]) | learned.get(event, set())
         names = {f"C-{c}" for c in wanted["conversations"]} | {f"T-{t}" for t in wanted["tasks"]}
+        tailer = self.__dict__.get("tailer")
+        for name in names if tailer else ():
+            tailer.forget(name)         # the hub has them no more: no line about their last records
         running = {w[0]: w[3] for w in self.task_windows()}
         live = [w for w in self.look_sure() if w in names or running.get(w) in sessions]
         if live:
@@ -12346,8 +12437,14 @@ class Helper:
         a task window's GitHub tokens (tokens_file) is named by no start command: it stays while its window lives, and
         goes at the first sweep after its window ended, with no minute's wait, so that no token of a task that ended
         stays on the disk. A start writes it on its window's worker just before its window starts, and a sweep passes
-        by each file of a window whose worker has work (window_busy).
+        by each file of a window whose worker has work (window_busy). T-15840: it sweeps nothing before the first sure
+        list (first_list), and before a window's files go, each session of it whose last records are not all sent gets
+        its end file (mark_ends), which stays until they are.
         Then the session logs and runner folders of the tasks and conversations that ended (sweep_runners)."""
+        with contextlib.suppress(Silent, OSError):
+            self.first_list()
+        if not self.__dict__.get("first_listed", True):
+            return
         with TOKENS_LOCK:               # never between a renewal's look at the windows and its write (renew_tokens)
             windows = self.started()
             if windows is None:
@@ -12357,14 +12454,18 @@ class Helper:
                 names = os.listdir(SESSIONS)
             except OSError:
                 names = []
+            tailer, marked = self.__dict__.get("tailer"), set()
+            waits = set(tailer.open_sessions()) if tailer else set()
             for name in names:
                 path = os.path.join(SESSIONS, name)
-                tok_win = tokens_window(self.agent, name) or creds_window(self.agent, name) or \
-                    mint_window(self.agent, name) or mask_window(self.agent, name)
+                tok_win = signed_window(self.agent, name)
                 file_win = tok_win or session_file_window(self.agent, name)
-                if file_win and Helper.window_busy(self, file_win):
+                if file_win and Helper.window_busy(self, file_win) or end_parts(self.agent, name) in waits:
                     continue
                 if name.startswith(self.agent + ".") and name not in used and tok_win not in windows:
+                    if tok_win and tok_win not in marked:
+                        marked.add(tok_win)
+                        Helper.mark_ends(self, tok_win)
                     with contextlib.suppress(OSError):
                         if tok_win or time.time() - os.lstat(path).st_mtime > 60:
                             if name.endswith(".codex") and stat.S_ISDIR(os.lstat(path).st_mode):
@@ -12385,6 +12486,61 @@ class Helper:
         sweep_runners(self.agent, windows)
         if runtime_fact(self.conf.get("runtime"), "driver") == "acp":
             sweep_acp_folders(self.conf.get("runtime"))     # and the own folders of sessions whose windows ended
+
+    def first_list(self):
+        """T-15840: once in the life of a helper, before it starts a session or sweeps a file: its first sure list of
+        windows. Each session of it goes to the record reader (threads.Tailer.register), so that one that ends before
+        the reader's own first list still has its last records sent, with its mask, which is made now, before a sweep
+        can take its file. The masks and the feeds of the helper before are gone, so of a session that ended nothing
+        more is sent: the log gets one line for each window that is gone and has a file of its own (signed_window), and
+        one for each end file, which goes. Raises Silent when tmux gives no list: the caller asks again."""
+        lock = self.__dict__.setdefault("first_lock", threading.Lock())
+        with lock:
+            if self.__dict__.get("first_listed", True):         # a helper that a test made with no start of its own
+                return
+            self.look_sure()                    # its words, when tmux gives no list, are what a requester reads
+            rows = self.task_windows()          # before the names: a window that ends between them has its feed
+            names = {*self.look_sure(), *(row[0] for row in rows)}
+            for row in rows:
+                self.tailer.register(row)       # each of them, before a step that can fail
+            for row in rows:
+                self.window_mask(*row[:4])
+            try:
+                files = sorted(os.listdir(SESSIONS))
+            except FileNotFoundError:
+                files = []
+            ends = [name for name in files if end_parts(self.agent, name)]
+            signed = {w for w in (signed_window(self.agent, name) for name in files) if w and RECORD_WINDOW.fullmatch(w)}
+            for window in sorted((signed & names) - {row[0] for row in rows}):
+                # the helper before started it, and tmux took no option of it (start)
+                self.say(f"{window}: tmux does not say which session runs in it, so none of its records are sent")
+            for window in sorted(signed - names) + [end_parts(self.agent, name)[0] for name in ends]:
+                self.say(f"{window} ended while the helper was away or just before; its last records may not be sent")
+            for name in ends:
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(SESSIONS, name))
+            self.first_listed = True
+
+    def mark_ends(self, window):
+        """T-15840: the files of a window go now, by a sweep or a new start. While they were there, they said to a
+        helper that starts that the window was there (first_list). From now on the end file of each session whose last
+        records are not all sent says it (end_file), until its feed goes (unmark_end). The caller holds
+        TOKENS_LOCK."""
+        tailer = self.__dict__.get("tailer")
+        if not tailer or not RECORD_WINDOW.fullmatch(str(window)):
+            return
+
+        def mark(session):
+            try:
+                os.close(os.open(end_file(self.agent, window, session), os.O_WRONLY | os.O_CREAT, 0o600))
+            except OSError as e:
+                self.say(f"{window}: its end file was not written ({type(e).__name__}); {unmarked_line(window)}")
+        tailer.mark_ends(window, mark)
+
+    def unmark_end(self, window, session):
+        """The last records of a session are all sent, withheld or refused: its end file goes (mark_ends)."""
+        with contextlib.suppress(OSError):
+            os.remove(end_file(self.agent, window, session))
 
     def renew_tokens(self):
         """One round of the renewal of the GitHub tokens of this agent's live task windows (tokens_file), which the
@@ -12831,6 +12987,16 @@ class Helper:
             self.say(text)
 
     def start(self, name, command, attempt=0, generation="", session="", needs=None, config_head=None, options=None):
+        """Start the session of a window. T-15840: the record reader hears of each session of a task or a conversation
+        that started, also when tmux took none of its options (started_sessions, task_windows)."""
+        recorded = bool(RECORD_WINDOW.fullmatch(name))
+        if recorded:
+            self.first_list()
+            stop = self.__dict__.get("stops", {}).get(name)
+            if stop:
+                stop.superseded = True          # its sessions stay held until its programs are dead (check_stops)
+            with TOKENS_LOCK:
+                Helper.mark_ends(self, name)        # before the command, which replaces the window's files
         lifecycle = getattr(self, "lifecycle", None)
         wlock = getattr(self, "window_lock", None)
         klock = getattr(self, "kit_lock", None)
@@ -12867,6 +13033,12 @@ class Helper:
                 popped = self.screens.pop(name, None)
                 if popped is not None:
                     self.last_class[name] = popped.get("class")     # as watch_runners keeps it
+            started = self.__dict__.setdefault("started_sessions", {})
+            started.pop(name, None)
+            if recorded and session:
+                runner = needs and app_server_task(self.conf, needs) or locked
+                started[name] = (f"{generation}:{attempt}", session, "codex_app" if runner else None,
+                                 "locked" if locked else needs or "", needs or "")
             standing = name == "manager" and session      # its session id is its link to its conversation record
             win_opts = dict(options or {})
             if standing:
@@ -12890,11 +13062,13 @@ class Helper:
                 if needs and session and (app_server_task(self.conf, needs) or locked):
                     # The runner started. It can end at once, also before its window has these options, and then no
                     # look at the windows finds it. So the helper keeps that it started this attempt (handle starts
-                    # it one time only), and gives the record reader the session from what it knows: the reader
-                    # then sends the runner's last records as those of a session that ended.
+                    # it one time only).
                     self.screen_attempts[name] = (f"{generation}:{attempt}", False)
-                    self.tailer.register((name, generation, attempt, session, "codex_app",
-                                          "locked" if locked else needs))
+                tailer = self.__dict__.get("tailer")
+                if name in started and tailer:
+                    # and it gives the record reader each session from what it knows: the reader then sends the last
+                    # records of one that ended before a look at the windows found it
+                    tailer.register((name, generation, attempt, session, *started[name][2:4]))
 
     def sweep_desktop(self):
         """The owner's live view of a browser task, on a Mac whose agent can show its screen: one publisher per
@@ -13513,6 +13687,8 @@ class Helper:
         moved this agent to another server (moved_away), and then the helper ends."""
         rhythm = self._advance_rhythm()
         try:
+            with contextlib.suppress(Silent, OSError):          # each start and each sweep asks again (first_list)
+                self.first_list()
             if rhythm:
                 # first, so that neither a step below nor the poll keeps it from running when the hub cannot be
                 # reached: a Node of an older pin that nothing runs any more goes also from a helper that reaches no hub
@@ -13527,6 +13703,7 @@ class Helper:
                 self.doing("sweep")
                 self.sweep_desktop()
                 self.sweep_sessions()
+                self.check_stops()
                 self.retire_old_chat()
                 self.retire_conversations()
             self.step = None            # the poll is the loop's own check-in
@@ -14161,6 +14338,9 @@ class Helper:
     def handle(self, ev):
         kind, task = ev["kind"], ev.get("task")
         extra = ev.get("extra") or {}
+        if kind in ("stop", "task", "conversation"):
+            with contextlib.suppress(OSError):      # T-15840: each can close a window that the reader must know first
+                self.first_list()
         if kind == "chat":
             if not self.worker or not extra.get("generation"):
                 raise Refused("invalid owner chat event")
@@ -14456,7 +14636,9 @@ class Helper:
             desktop, generation = extra.get("needs") in ("browser", "screen"), str(extra.get("generation") or "")
             if task in self.look_sure() and self.closing(task):
                 raise Refused(f"{task}: its turn after the delivery runs; the window closes at its end")
-            before = self.task_work(task, generation, keep_runtime=False) if desktop and generation else {}
+            # T-15840: the last records of its session are read once nothing of the task runs (hold_stop, end_stop); a
+            # step that fails on the way leaves them held, and the event comes again
+            stop = self.hold_stop(task, generation) if desktop and generation else None
             if task in self.look_sure():
                 tmux("kill-window", "-t", f"={self.session}:={task}", check=True)
                 self.say(f"{task}: finished, session closed")
@@ -14464,12 +14646,14 @@ class Helper:
                 raise Refused(f"{task}: its browser has not ended yet")     # build plan 04, D10: the event comes again
             if not steps_end(task):         # B5 piece 4: a browser step ends with its task (Helper.step_browser_end)
                 raise Refused(f"{task}: its browser step has not ended yet")
-            if desktop and generation:
-                quiet, ended, left = self.quiesce(task, generation, keep_runtime=False, also=before)
+            if stop:
+                quiet, ended, left = self.quiesce(task, generation, keep_runtime=False, stop=stop)
                 if not quiet:
                     raise Refused(f"processes of {task} still run: {left}")
                 if ended:
                     self.say(f"{task}: ended {ended} process(es) that the finished task left")
+                if task in self.look_sure():            # a close that tmux did not answer is no close
+                    raise Refused(f"{task}: its window has not closed yet")
             place = task_place(self.agent, generation, task)
             if place and os.path.isdir(place):
                 names = self.look_known()
@@ -14478,6 +14662,8 @@ class Helper:
                 lc = getattr(self, "lifecycle", None)
                 with lc.session_start() if lc else contextlib.nullcontext():
                     drop_place(place, self.say)
+            if stop:
+                self.end_stop(task)
         elif kind in JOB_KINDS:
             # The job counts as outside work BEFORE its ack (begin_outside), so an update that runs (Updating) leaves
             # the event pending for the restarted helper and never holds an acknowledged job in jobs_held. The count
@@ -15542,7 +15728,10 @@ class Helper:
         record reader (threads.Tailer.scan) closes the feed of each window that is not in the list, so an empty list
         of a failed or timed-out read wrote false turn ends for every live session, its next feed's records lost by
         their seq, and the hub's turn-end check could type "continue" into a session that still worked. The scan
-        then changes no feed and tries again at its next interval."""
+        then changes no feed and tries again at its next interval.
+
+        T-15840: a window with no session id whose start this helper did is that start's (started_sessions): tmux did
+        not take its options then, and it gets them now, for this list and for a helper that starts later."""
         r = tmux("list-windows", "-t", f"={self.session}:", "-F",
                  "#{window_name}\t#{@fleet_attempt}\t#{@fleet_session}\t#{@fleet_needs}\t#{@fleet_runner}")
         if unread(r):
@@ -15551,6 +15740,13 @@ class Helper:
         found = []
         for line in r.stdout.splitlines() if r.returncode == 0 else []:
             name, attempt, session, needs, runner = (line.split("\t") + ["", "", "", ""])[:5]
+            known = self.__dict__.get("started_sessions", {}).get(name)
+            if known and not session and attempt in ("", known[0]):
+                attempt, session, needs, runner = known[0], known[1], known[4], known[3]
+                for option, value in (("attempt", attempt), ("needs", needs), ("runner", "locked" if runner == "locked"
+                                      else ""), ("session", session)):          # as start sets them
+                    if value:
+                        tmux("set-option", "-w", "-t", f"={self.session}:={name}", f"@fleet_{option}", value)
             generation, _, number = attempt.rpartition(":")
             if (re.fullmatch(r"T-\d+", name) or CONVERSATION_WINDOW.fullmatch(name)) and \
                     re.fullmatch(r"[0-9a-f-]{36}", session) and number.isdigit():
@@ -16802,11 +16998,15 @@ class Helper:
                 keep.update(kid for kid, args in children.get(pid, []) if any(h in args for h in RUNTIME_HELPERS))
         return keep
 
-    def task_work(self, window, generation, keep_runtime, also=None):
+    def task_work(self, window, generation, keep_runtime, also=None, sure=False):
         """{pid: args} of the task's processes: the session's descendants (by parent links, so also platform
         binaries on macOS, whose environment is hidden), every process whose environment names the task (also
         re-parented ones on Linux), and still-running processes of an earlier snapshot. A paused session keeps
-        its own runtime."""
+        its own runtime. T-15840, sure: the stop of a browser or screen task, which must know them all. It raises Silent
+        when a process could not be read, ps failed, tmux gave no list, or the window is there and its own process is
+        not known. A process whose environment this user may not read is one of the task's when its parent is
+        (Rows.hidden); of any other such process nothing is known, as before. A child of a program of the earlier
+        snapshot is one of the task's too: the window that would show it can be gone."""
         target = f"={self.session}:={window}"
         rows = process_table(window, generation)
         args_of = {pid: args for pid, _, args, _ in rows}
@@ -16816,10 +17016,19 @@ class Helper:
             # A Pause keeps the session's own runtime. With no word of tmux about its window or its pane, that
             # runtime is not known from the task's commands, and it would end with them.
             raise Silent(f"tmux did not say which processes are the session of {window}; nothing of it was ended")
+        if sure:
+            why = getattr(rows, "unsure", None) or ("tmux gave no list" if isinstance(names, Unlisted) else
+                                                    "its window's own process is not known"
+                                                    if window in names and pane is None else None)
+            if why:
+                raise Silent(f"the programs of {window} are not all known ({why}); nothing of it was ended")
+            rows = [*rows, *getattr(rows, "hidden", ())]
+            args_of = {pid: args for pid, _, args, _ in rows}
         found = {pid for pid, _, _, mine in rows if mine}
         if pane is not None:
             found |= descendants(rows, pane) | ({pane} if not keep_runtime else set())
-        found |= {pid for pid, args in (also or {}).items() if args_of.get(pid) == args}
+        known = {pid for pid, args in (also or {}).items() if args_of.get(pid) == args}
+        found = found.union(known, *(descendants(rows, pid) for pid in known if sure))     # its window can be gone
         keep = self.runtime(target, rows) if keep_runtime and pane is not None else set()
         return {pid: args_of[pid] for pid in found - keep - {os.getpid()} if pid in args_of}
 
@@ -16857,17 +17066,82 @@ class Helper:
             last[key] = time.monotonic()
             self.say(text)
 
-    def quiesce(self, window, generation, keep_runtime, also=None):
+    def quiesce(self, window, generation, keep_runtime, also=None, stop=None):
         """End every process of this task (TERM, then KILL), except a paused session's own runtime.
-        Returns (quiet, ended, survivors). A confirmed hold needs quiet."""
+        Returns (quiet, ended, survivors). A confirmed hold needs quiet. stop: the stop of a browser or screen task
+        (hold_stop), whose looks are stop_work's."""
         ended, work = 0, {}
         for _ in range(3):
-            work = self.task_work(window, generation, keep_runtime, also)
+            work = self.stop_work(window, generation, stop) if stop else \
+                self.task_work(window, generation, keep_runtime, also)
             if not work:
                 return True, ended, ""
             left = end_processes(list(work))
             ended += len(work) - len(left)
         return False, ended, ", ".join(f"{pid} {args[:60]}" for pid, args in list(work.items())[:5])
+
+    def hold_stop(self, task, generation):
+        """T-15840: the first part of the stop of a browser or screen task, before its window closes. The record reader
+        holds back the last read of its sessions (threads.Tailer.hold), so that it comes after everything of the task
+        is dead, and the programs of the task are listed, all of them (stop_work). That list is kept until the stop
+        ends (end_stop), and each try adds to it. Raises Silent, with nothing closed, when the list is not sure.
+        Returns the stop."""
+        windows = [w for w in self.task_windows() if w[0] == task]
+        stops = self.__dict__.setdefault("stops", {})
+        stop = stops.get(task)
+        if stop is None or stop.superseded:             # what a stop from before a new start still ends, this one ends
+            stop = stops[task] = Unfinished(stop.work if stop else ())
+        tailer = self.__dict__.get("tailer")
+        if tailer:
+            stop.sessions |= tailer.hold(task, windows)
+        self.stop_work(task, generation, stop)
+        return stop
+
+    def stop_work(self, task, generation, stop):
+        """One look of that stop at the programs of its task, before and after the close of its window. They join the
+        stop's own list: a child on a Mac is found by its parent alone, which the close ends. Raises Silent when they
+        are not all known (task_work, sure). LAST_FOR seconds after the first try of the stop, each look goes on with
+        what it knows, as before, and the log says so: no look keeps a stop for ever, whatever made it fail."""
+        try:
+            work = self.task_work(task, generation, keep_runtime=False, also=stop.work, sure=True)
+        except Exception as e:
+            if time.monotonic() - stop.at < LAST_FOR:
+                raise
+            self.look_sure()                            # tmux itself answers, or nothing goes on
+            self.say_seldom(f"stop {task}", f"{task}: its stop goes on after 1 hour, and programs of it may still run: "
+                                            f"{e if isinstance(e, Silent) else type(e).__name__}")
+            try:
+                work = self.task_work(task, generation, keep_runtime=False, also=stop.work)
+            except Exception:
+                work = {}                               # no list at all (process_table)
+        stop.work.update(work)
+        return work
+
+    def end_stop(self, task):
+        """The last act of that stop: everything of the task is dead, and the last read of its sessions comes."""
+        self.stops.pop(task, None)
+        tailer = self.__dict__.get("tailer")
+        if tailer:
+            tailer.release(task)
+
+    def check_stops(self):
+        """T-15840: a stop that did not end before a new start in its window. Its event does not come again, and its
+        sessions stay held until each program that it knew is dead (or their time is over), while the new session's
+        records go on. One round of the helper's loop."""
+        for task, stop in list(self.__dict__.get("stops", {}).items()):
+            if not stop.superseded or Helper.window_busy(self, task):
+                continue
+            try:
+                rows = process_table(task, "")
+                left = getattr(rows, "unsure", None) or any(
+                    stop.work.get(pid) == args for pid, _, args, _ in [*rows, *getattr(rows, "hidden", ())])
+            except Exception:                                           # it is not known, and the loop goes on
+                left = True
+            if left:
+                self.tailer.hold(task, sessions=stop.sessions)          # the watch of a file goes on (Hold.tried)
+                continue
+            self.stops.pop(task)
+            self.tailer.release(task, stop.sessions)
 
     def request_job(self, task, extra, outside=True):
         """call_api: the vault sends a request for a hub job. It runs in a thread of its own, as a check does, so that

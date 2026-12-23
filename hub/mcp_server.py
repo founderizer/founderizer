@@ -3628,7 +3628,7 @@ def call_tool(agent, name, args, context=None):
     args = dict(args) if isinstance(args, dict) else {}
     sent = dict(args)                   # what the caller wrote, before the fence adds its task_id
     tid, attempt = None, None
-    CALL.context, CALL.heads = context, set()
+    CALL.context, CALL.heads, CALL.patterns = context, set(), {}
     # the conversation window of this call, from the session's own context (its record keeps it: person_remove),
     # and the task of a task session, whatever task the call names (call_record)
     window = int(context[2]) if conversation_context(agent, context) else None
@@ -3784,24 +3784,27 @@ def call_tool(agent, name, args, context=None):
                     t = get_task(tid)                   # its own attempt, never one that a restart made meanwhile
                     if t["attempt"] == attempt:
                         task_started(t)
+                text, said = pattern_said(name, text)       # B-647: a key that nobody registered is in no record
+                kept = pattern_args(agent, name, args)
                 call_record(agent, *(answer_own if answer_own[0] else (tid, attempt)), name, 1,
-                            "[blocked]" if secret_hit(json.dumps(args)) else call_record_args(name, args),
+                            "[blocked]" if secret_hit(json.dumps(args)) else call_record_args(name, kept),
                             # the record keeps the start of the answer only (CALLS_KEPT_WHOLE): a repository's text
                             # stays in GitHub (person access plan, section 3). A read of a file that the hub keeps
                             # sealed keeps its first line only (CALLS_FIRST_LINE: which file, and what the session
                             # got), so that no copy of its text or of a one-time line stays here
-                            text.split("\n", 1)[0] if name in CALLS_FIRST_LINE else
+                            said.split("\n", 1)[0] if name in CALLS_FIRST_LINE else
                             # review plan R1: a verdict and its pair's stay apart in the record too
                             "[verdict kept apart]" if name == "review_verdict" else
-                            text if name in CALLS_KEPT_WHOLE else cut_whole(text, GOOGLE_CALL_KEEP), window, own,
+                            said if name in CALLS_KEPT_WHOLE else cut_whole(said, GOOGLE_CALL_KEEP), window, own,
                             mark)
-                return text, False
+                return text + pattern_told(agent, name, kept), False
         raise ToolError(f"You have no tool named {name}.")
     except ToolError as e:
         diagnostics.refused(known_tool(name))     # the lane "Bug reports": its tool and its place, no words
         # A refusal can quote what the agent wrote. The log keeps the text that the answer and calls.detail keep, so
-        # it holds no login that was registered when the call came (leak_scan reads log.what as it reads the rest).
-        said = mask_secrets(hidden_gone(str(e), agent, name))
+        # it holds no login that was registered when the call came (leak_scan reads log.what as it reads the rest), and
+        # none of the known shapes (pattern_said).
+        text, said = pattern_said(name, mask_secrets(hidden_gone(str(e), agent, name)))
         # B5's way up: an answer session's refusal can quote its person's question, which log.what keeps for every
         # reader: its tool and its task only (calls.detail keeps the words, under the task's mark: history_refusals)
         log(agent, f"{name} refused on {tref(own)}" if answer_own[0] else f"{name} refused: {said}")
@@ -3810,9 +3813,10 @@ def call_tool(agent, name, args, context=None):
         # find it by its start (the head "[conversation C-<n>] " of one that showed a conversation: person_remove)
         call_record(agent, *(answer_own if answer_own[0] else (tid, attempt)), name, 0, call_refused_args(name, args),
                     cut_whole(said, REFUSED_DETAIL), window, own, mark)
-        return said, True
+        pattern_args(agent, name, args)         # for the owner's card: the AI provider has seen a refused key too
+        return text + pattern_told(agent, name), True
     finally:
-        CALL.context = CALL.folder = CALL.mcp = None
+        CALL.context = CALL.folder = CALL.mcp = CALL.patterns = None
         CALL.heads = ()
         CALL.mail_kept = False
 
