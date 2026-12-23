@@ -1071,9 +1071,9 @@ class Conversations(People):
         self.assertEqual([t["name"] for t in hub.tools_for("studio", self.context)],
                          ["read_messages", "read_attachment", "reply", "ask_owner", "request_work", "remind"])
         # studio's Shell box is off (DevOps D5), so its owner chat has F1's list: no way to work or a key, and
-        # message_agent to its reporting line alone
+        # message_agent to its reporting line alone; message_contact comes with contacts.v2, which is off here
         self.assertEqual({t["name"] for t in hub.tools_for("studio", ("test-generation", "owner-chat", "1"))},
-                         set(hub.SHELL_OFF_CHAT))
+                         set(hub.SHELL_OFF_CHAT) - {"message_contact"})
         self.assertEqual([t["name"] for t in hub.tools_for("studio", None) if t["name"] in hub.CONVERSATION_ONLY], [])
         for tool, args in (("deliver_result", {"task_id": "T-1", "outcome": "completed", "what_was_done": "x"}),
                            ("sign_in", {"task_id": "T-1", "login": "bws://x"}),

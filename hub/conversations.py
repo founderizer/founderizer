@@ -4133,12 +4133,23 @@ def chat_send_starts(source):
     return bool(said) and all(r["account"] == origin.get("account") and r["forwarded"] == 0 for r in said)
 
 
+def chat_send_unsaid(source):
+    """True when the owner's message `source` came from a chat app whose bridge did not say whether it is a forward
+    (chat_in.forwarded NULL): each next message from there starts no send either."""
+    return source["hand"] == "chat" and source["connection"] is None and bool(
+        read_rows("SELECT 1 FROM chat_in WHERE request_id=? AND forwarded IS NULL", (source["request_id"],)))
+
+
 def chat_send_check(source):
     """A ToolError when the owner's message `source` starts no send now: a press of Stop closed it, also between the
-    unread warning and the next try, or chat_send_starts."""
+    unread warning and the next try, or chat_send_starts. It asks for the owner's words where they can start one."""
     stopped = read_row("SELECT hand FROM chat_stops WHERE request=?", (source["request_id"],))
     if stopped:
         raise ToolError(chat_stop_refusal(source, stopped["hand"], "Nothing was sent."))
+    if not chat_send_starts(source) and chat_send_unsaid(source):
+        raise ToolError(f"M-{source['event_id']} cannot start a message to a person: it came through a chat app that "
+                        f"does not say here whether a message was forwarded, so the next one from there cannot either. "
+                        f"In your reply, ask the owner to write it to you in the Founderizer app. Nothing was sent.")
     if not chat_send_starts(source):
         raise ToolError(f"M-{source['event_id']} cannot start a message to a person: it came through a connected app, "
                         f"or it was forwarded, or the hub cannot tell who wrote it. In your reply, ask the owner to "
@@ -4208,6 +4219,9 @@ def t_message_contact(agent, a):
     in_chat = chat_context(agent)
     if in_chat:
         chat_send_fields(a)
+    elif a.get("in_reply_to") not in (None, ""):        # refused whole, never sent with the field dropped
+        raise ToolError("in_reply_to of message_contact names the owner's message in your owner chat only: call it "
+                        "again without in_reply_to. Nothing was sent.")
     text = str(a.get("text") or "").strip()
     if not text or len(text) > CONVERSATION_TEXT_MAX:
         raise ToolError(f"text is 1 to {CONVERSATION_TEXT_MAX} characters.")

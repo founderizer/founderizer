@@ -690,7 +690,8 @@ class Provenance(Base):
         chat keeps the owner's whole message as one item, for itself alone, with the owner as the author, or nothing;
         a message too long for an item, and a rule that no such message gives, go to its line, which keeps them."""
         hub.TEAM["agents"]["hand"]["can"] = []          # its Shell box off (support plan F1)
-        self.assertEqual({t["name"] for t in hub.tools_for("hand", CHAT)}, set(hub.SHELL_OFF_CHAT))
+        self.assertEqual({t["name"] for t in hub.tools_for("hand", CHAT)},
+                         set(hub.SHELL_OFF_CHAT) - {"message_contact"})         # which contacts.v2, off here, adds
         route = "pass it with message_agent to lead, which gives you your tasks."
         whole = ("A Shell-off chat keeps the owner's whole message as one item, or nothing: give their message whole "
                  f"as the words. For a message that you cannot keep whole, {route}")

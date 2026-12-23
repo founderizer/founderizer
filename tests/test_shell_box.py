@@ -1488,7 +1488,9 @@ class Tools(Fleet):
         self.assertLess({"keep_instruction", "write_notes", "message_agent", "report_up", "ask_my_requester"},
                         set(self.names("ops", ops)))
         chat = (hub.kv_get("db_id"), "owner-chat", 1)
-        self.assertEqual(sorted(self.names("desk", chat)), H1_CHAT)
+        self.assertEqual(sorted(self.names("desk", chat)), sorted(H1_CHAT + H1_CONTACT))
+        with patch.object(hub, "contacts_v2", lambda: False):
+            self.assertEqual(sorted(self.names("desk", chat)), H1_CHAT)
         self.assertEqual(set(self.names("desk", chat)) & (FORBIDDEN - {"recall", "keep_instruction"}), set())
         for name in ("start_task", "request_secret", "search_history", "read_history"):
             self.assertIn(name, self.names("ops", chat))
@@ -1644,11 +1646,14 @@ class Tools(Fleet):
         rid, review_context = self.task("desk", title="Review the refunds", responsibility=review["id"])
         chat = (hub.kv_get("db_id"), "owner-chat", 1)
         reading = {"windows": [{"label": "5h", "used_percent": 97, "resets_at": None}]}
-        # a person of its list whom it may write to first: its owner chat reads of the people, and has no
-        # message_contact (the review of 18 November 2026 found that tool's name in the chat's text)
+        # a person of its list whom it may write to first: its owner chat reads of the people and of message_contact,
+        # which it has since the offer of board item B-412 (the review of 18 November 2026 found that tool's name in
+        # the text of a chat that did not have it)
         pat = hub.ins("INSERT INTO people(name,role,added) VALUES('Pat','peer',?)", (t0,))
         hub.q("INSERT INTO person_agents(person,agent,added) VALUES(?,'desk',?)", (pat, t0))
         self.assertIn("You may write to these first: Pat", hub.chat_people_text("desk"))
+        self.assertIn("send it from here, with message_contact", hub.chat_people_text("desk"))
+        self.assertIn("message_contact", self.names("desk", chat))
 
         def checked(texts, state):
             for name, (text, where) in texts.items():

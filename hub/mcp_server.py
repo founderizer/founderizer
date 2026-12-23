@@ -642,10 +642,16 @@ TOOLS = [
      "already use. One request_id is one message. With waits=true this task waits, and their next message comes to it "
      "as the answer: the way to ask them to decide. Before a session's first message to a person, and after messages "
      "of their conversation that it has not read, nothing is sent: the answer gives those messages, and the next call, "
-     "with a new request_id, sends the words that go on from them.",
+     "with a new request_id, sends the words that go on from them. In your owner chat it has no task: when the owner "
+     "asks you there to tell a person something, send it in that turn, with in_reply_to and without waits, options, "
+     "draft or mail_choice. Over unread messages, the answer there gives only their count and the latest time: call "
+     "again with the same text and a new request_id. An answer that says \"not sent\" is no send.",
      S({"task_id": TASK_ID, "person": {"type": "string", "description": "P-<id>, or the person's exact name"},
         "text": {"type": "string", "description": "What the person reads, 1 to 4000 characters of plain text"},
         "request_id": REQUEST_ID,
+        "in_reply_to": {"type": "string", "description": "Only in your owner chat, and needed there: the request_id "
+                                                         "of the owner's message that asks for this send, never "
+                                                         "another agent's or a person's message"},
         "waits": {"type": "boolean", "description": "true: this task waits for their next message, which is the "
                                                     "answer"},
         "options": {"type": "array", "items": {"type": "string"},
@@ -2131,10 +2137,13 @@ TOOLS = [
 # end_standing also ends an item of the agent's own (standing_own) on its own word, as a task session does (the owner,
 # 28 November 2026): the design "An agent keeps its own rules", decision 3 ("A wish that you say in an
 # agent's own chat is kept there, in your words, with no task"), slice 4, release two. Release one gave
-# fleet.CHAT_TOOLS the two names first, so that no helper refuses them.
+# fleet.CHAT_TOOLS the two names first, so that no helper refuses them. message_contact (board item B-412) sends the
+# owner's word to a person on the agent's list, with no task: the owner's own message in this chat starts it
+# (chat_send_check), and the chat reads no word of that person's (chat_unread_words). Release 2026.11.1092 gave the
+# helper's two lists its name first.
 CHAT_TOOLS = ("read_messages", "tell_owner", "message_owner", "message_agent", "see_responsibilities", "recall",
               "start_task", "request_secret", "search_history", "read_history", "read_attachment",
-              "keep_instruction", "end_standing")
+              "keep_instruction", "end_standing", "message_contact")
 # KPIs version 2 (4.4): a lead's owner chat, while the setting kpis is on and its Shell box is on, also sets a KPI of
 # its team on the owner's message (asked_by) and reads its team's KPIs (see_history, what="kpis" alone). A worker's
 # chat gets neither. Release A gave fleet.CHAT_TOOLS the two names first, so that no helper refuses them.
@@ -2187,9 +2196,10 @@ SHELL_OFF_BUILT_INS = ("WebSearch",)
 # reporting line alone (shell_line). The owner's own file to it is data in the answer of read_attachment, and gives
 # no reach. Its chat reads no ticket, so it keeps and ends the owner's own lasting wish as each chat does, for itself
 # alone (scope agent), and keeps the owner's whole message as one item, or nothing, never a part that says the
-# opposite (standing_chat, STANDING_WHOLE): the design "An agent keeps its own rules", slice 4, release two.
+# opposite (standing_chat, STANDING_WHOLE): the design "An agent keeps its own rules", slice 4, release two. It also
+# writes to a person on its list when the owner asks for that there, as each chat does (message_contact).
 SHELL_OFF_CHAT = ("read_messages", "tell_owner", "message_owner", "see_responsibilities", "recall",
-                  "read_attachment", "message_agent", "keep_instruction", "end_standing")
+                  "read_attachment", "message_agent", "keep_instruction", "end_standing", "message_contact")
 TYPED_WORD = re.compile(r"[a-z0-9_]{1,40}")                     # one word of a list (H7: report_defect's words too)
 TYPED_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")      # an id: a ticket, an order, a draft; no address
 TYPED_IDS, TYPED_VALUES = 20, 8

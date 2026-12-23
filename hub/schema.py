@@ -2059,10 +2059,10 @@ def chat_people_text(agent):
     record and not from its profile, in three groups (the ones that it may write to first, the ones that it only
     answers, the ones that the owner blocked), then the people of its colleagues' lists (people_elsewhere_text). The
     owner is the reader of this chat, so it names all of them; a task's list names only the ones that message_contact
-    takes (contacts_start_text). The chat itself writes to no person, so the text says which session does, where the
-    list has a person to write to, and it names no tool that the chat of an agent whose Shell box is off does not
-    have (SHELL_OFF_CHAT). "" before contacts.v2, and where no list has a person for this agent to know. Reads only
-    (read_rows)."""
+    takes (contacts_start_text). The chat writes to the first group itself when the owner asks for it (message_contact,
+    board item B-412), and the text says so where that group has a person. It names no tool that the chat of an agent
+    whose Shell box is off does not have (SHELL_OFF_CHAT). "" before contacts.v2, and where no list has a person for
+    this agent to know. Reads only (read_rows)."""
     if not contacts_v2() or role_of(agent) not in ("worker", "lead"):
         return ""
     lists = people_on_lists()
@@ -2079,12 +2079,11 @@ def chat_people_text(agent):
         if people:
             names, left = names_that_fit([person_named(p) for p in people], PEOPLE_CHARS)
             said.append(f"{words}: {names}" + (f", and {left} more, for whom this text has no room" if left else ""))
-    closed = shell_off(agent)
     return ("\nPEOPLE ON YOUR LIST, from the fleet's own record and not from your profile. " + ". ".join(said)
-            + ". They are people, not agents. This chat writes to no person"
-            + ("." if not groups[0][1] else ": your task sessions do." if closed else
-               ": a task that you open with start_task does, with message_contact.")
-            + ("" if closed else " search_history with person gives what you and one of them said.")
+            + ". They are people, not agents. "
+            + ("When the owner asks you in this chat to tell one of the first group something, send it from here, with "
+               "message_contact." if groups[0][1] else "This chat writes to no person.")
+            + ("" if shell_off(agent) else " search_history with person gives what you and one of them said.")
             + "\n" + elsewhere)
 
 

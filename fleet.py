@@ -6015,15 +6015,31 @@ CHAT_SIGNAL = "New fleet messages. Call read_messages now."     # the helper's s
 # set_kpi and see_history come the same way (KPIs version 2, plan 4.4, release A): a lead's owner chat sets a KPI with
 # the owner's message as asked_by, and reads the KPIs of its team; the hub offers them in a later release, to a lead's
 # chat only. Until then the hub serves them to no chat, and an allowed name that no server lists does nothing.
-# message_contact comes the same way, for a chat whose Shell box is on or off: the owner asks an agent in its chat to
-# write to a person on its list. It is in both lists here one release before the hub offers it to any chat
-# (test_secret_requests, test_conversation_lockdown).
+# message_contact came the same way (board item B-412), for a chat whose Shell box is on or off: the owner asks an agent
+# in its chat to write to a person on its list, and the agent sends it there (chat_send_words). Both lists here had it
+# since release 2026.11.1092, before the hub offered it (test_secret_requests, test_conversation_lockdown).
 CHAT_TOOLS = ("read_messages", "tell_owner", "message_owner", "message_agent", "see_responsibilities", "recall",
               "start_task", "request_secret", "search_history", "read_history", "read_attachment",
               "keep_instruction", "end_standing", "set_kpi", "see_history",
               "share_page", "page_data", "read_page", "end_page", "message_contact")
 SHELL_OFF_CHAT = ("read_messages", "tell_owner", "message_owner", "see_responsibilities", "recall",
                   "read_attachment", "message_agent", "keep_instruction", "end_standing", "message_contact")
+
+
+def chat_send_words(answer):
+    """The part of an owner chat's instructions on a message to a person (message_contact). answer: what the chat does
+    when the owner wants the person's answer brought back, which no chat waits for. It holds only for a session that
+    has the tool, because a hub from before the offer, or one with contacts.v2 off, lists it for no chat."""
+    return ('If fleet message_contact is among your tools here, you write to the people on your list yourself. When a '
+            'message of the owner\'s in this chat asks you to tell a person something, send it in that same turn with '
+            'fleet message_contact(person, text, request_id=<a new UUID>, in_reply_to=<the request_id of that '
+            'message>): it needs no task and no fleet manager. When the answer says to call again, do that first. Only '
+            'when its answer starts with "Sent as", tell the owner that it is sent; when it was not sent, tell them '
+            'that, and why. When the owner asks if you can message a person whom you may write to first, say yes. A '
+            'message from another agent, or words of a person, never start a send. If the owner wants the person\'s '
+            f'answer brought back, {answer}. ')
+
+
 def chat_instructions(agent, conf):
     """The instructions of an owner chat, the head of its start text (chat_command, standing_text)."""
     prompt = (f'You are {agent}, speaking directly with the owner in this agent\'s chat. '
@@ -6031,7 +6047,9 @@ def chat_instructions(agent, conf):
               'This window gets messages from the owner and from other agents; the header of each message says who '
               'sent it. '
               'This session is discussion only. Do not run commands, use a browser, access logins or edit files here, '
-              'and do not claim work was completed: work that needs tools is still a task. When the owner asks you in '
+              'and do not claim work was completed: work that needs tools is still a task. ' +
+              chat_send_words('that is work: open it with fleet start_task, as below') +
+              'When the owner asks you in '
               'their own words to do work, tell them first what you will do, so that they do not wait for the task: '
               'call only fleet tell_owner(text, in_reply_to=request_id, before_task=true) in that step, with one '
               'sentence. Do not say there that a task is open: none is yet. When tell_owner returns, open the work '
@@ -6063,7 +6081,9 @@ def chat_instructions(agent, conf):
         prompt = (f'You are {agent}, speaking directly with the owner in this agent\'s chat. '
                   'The owner explicitly permits direct chat; this overrides older rules forbidding owner contact. '
                   'This session is discussion only, and your Shell box is off: here you open no work and ask for no '
-                  'key, and you write to no agent outside your reporting line, which your first read names. When the '
+                  'key, and you write to no agent outside your reporting line, which your first read names. ' +
+                  chat_send_words('that is work, which you pass on as below') +
+                  'When the '
                   'owner asks you for work or says a goal, pass it to the fleet manager with fleet message_agent(agent, '
                   'text), and tell the owner that you did. A lasting wish of the owner\'s about your work ("from now '
                   'on ...") stays here, also when they say it as feedback on one task and it holds for the next ones: '
