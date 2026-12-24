@@ -296,7 +296,8 @@ CURSOR_RESET_KEYS = ("db_id", "fleet_id", "os_user_kept")
 FULL_COPIES = collections.Counter()     # why: copies since the last line or start (under FULL_COPIES_LOCK)
 FULL_COPIES_LOCK = threading.Lock()     # for one look or change of the two: no other lock is taken under it
 LOGIN_MARK = [None]                     # the newest mark that cursor_mask gave
-COPIES_DUE = "SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM state_counts WHERE kind='copies_since' AND n>=?)"
+# From the start of this hour to now: a time later than now is of a clock that went ahead and came back
+COPIES_DUE = "SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM state_counts WHERE kind='copies_since' AND n BETWEEN ? AND ?)"
 FULL_COPY_CAUSES = ("reset row", f"more than {CURSOR_BATCH} marks", "external change", "cursor too old")
 
 
@@ -313,9 +314,10 @@ def reset_cause(name):
 
 def full_copies_kept():
     """Inside LOCK, at a stop that the hub planned (error_reports_stopping): the copies counted in memory go into
-    state_counts, for the line of this hour, which the next process writes."""
+    state_counts, for the line of this hour, which the next process writes. A name that a line left at 0 stays out. A
+    write that fails loses them, as the process ends here: the line then says that they are not counted."""
     with FULL_COPIES_LOCK:
-        counts = [*FULL_COPIES.items(), ("stop", 1)]
+        counts = [*(+FULL_COPIES).items(), ("stop", 1)]
         FULL_COPIES.clear()
     with area("quiet"), transaction():
         DB.executemany("INSERT INTO state_counts(kind,scope,n) VALUES('copies',?,?) "
@@ -324,8 +326,9 @@ def full_copies_kept():
 
 def full_copies_line(t0):
     """The timers' step of the count: the line of the hour that ended, at the first pass after it. Quiet: it wakes no
-    app, and marks nothing in the journal."""
-    if not q(COPIES_DUE + " LIMIT 1", (t0 // 3600 * 3600,)):
+    app, and marks nothing in the journal. The journal gets the line whole. The log cuts a row at LOG_MOST characters,
+    so its row names fewer causes where the line is longer, and says how many it leaves out."""
+    if not q(COPIES_DUE + " LIMIT 1", (t0 // 3600 * 3600, t0)):
         return
     with area("quiet"), transaction():
         since = read_row("SELECT n FROM state_counts WHERE kind='copies_since'")
@@ -336,22 +339,33 @@ def full_copies_line(t0):
             (copies if row["kind"] == "copies" else resets)[row["scope"]] += row["n"]
         whole, moves, stops = (copies.pop(name, 0) for name in ("from 0", "login mark", "stop"))
         starts = resets["hub start"]
-
-        def by_cause(counts, always=()):
-            rest = [name for name, _ in counts.most_common() if name not in always]
-            return ", ".join(f"{name} {counts[name]}" for name in [*always, *rest])
-        line = "Full copies, " + " to ".join(time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(at)) for at in (
+        sent = [*FULL_COPY_CAUSES, *(name for name, _ in copies.most_common() if name not in FULL_COPY_CAUSES)]
+        wrote = [name for name, _ in resets.most_common()]
+        span = "Full copies, " + " to ".join(time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(at)) for at in (
             since["n"] if since else t0, t0)) + " UTC"
         if starts:
-            line += f", cut by {starts} start{'' if starts == 1 else 's'} of the hub"
+            span += f", cut by {starts} start{'' if starts == 1 else 's'} of the hub"
             if starts > stops:
-                line += f" ({starts - stops} with the copies before it not counted)"
-        line += (f": {sum(copies.values())} sent to apps ({by_cause(copies, FULL_COPY_CAUSES)}). Reads from 0: "
-                 f"{whole}. Login mark moved: {moves}. Reset rows written: {sum(resets.values())}"
-                 f"{' (' + by_cause(+resets) + ')' if resets else ''}.")
+                span += f" ({starts - stops} with the copies before it not counted)"
+
+        def by_cause(counts, names, most):
+            said, left = [f"{name} {counts[name]}" for name in names[:most]], len(names[most:])
+            if left:
+                said.append(f"and {left} other{'' if left == 1 else 's'}")
+            return ", ".join(said)
+
+        def line_of(most):      # with so many causes by name: first those of the copies, then those of the rows
+            rows = f" ({by_cause(resets, wrote, max(most - len(sent), 0))})" if wrote else ""
+            return (f"{span}: {sum(copies.values())} sent to apps ({by_cause(copies, sent, most)}). Reads from 0: "
+                    f"{whole}. Login mark moved: {moves}. Reset rows written: {sum(resets.values())}{rows}.")
+        most = len(sent) + len(wrote)
+        line = short = line_of(most)
+        while len(short) > LOG_MOST and most:
+            most -= 1
+            short = line_of(most)
         if since:               # the first pass of a hub that counts has no hour behind it: its first line begins here
             DB.execute("DELETE FROM state_counts WHERE kind GLOB 'copies*'")
-            log_row("hub", line)
+            log_row("hub", short)
         DB.execute("INSERT INTO state_counts(kind,scope,n) VALUES('copies_since','at',?)", (int(t0),))
     if since:
         with FULL_COPIES_LOCK:

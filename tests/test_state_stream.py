@@ -959,6 +959,105 @@ class FullCopies(CursorFixture):
         self.assertIn("Login mark moved: 2.", line)
         self.assertRegex(line, r"Reset rows written: 3 \((kv|mcp_forget|no cause named) 1, .* 1, .* 1\)\.$")
 
+    def rows(self):
+        """The lines of the count in the hub's log, the oldest first."""
+        return [row["what"] for row in hub.q("SELECT what FROM log WHERE what GLOB 'Full copies*' ORDER BY id")]
+
+    def causes(self, names):
+        """One reset row for each of these made-up causes."""
+        for name in names:
+            hub.q("INSERT INTO state_changes(entity_kind,entity_key,op,payload_json,updated_at) "
+                  "VALUES('reset','state','reset',?,1)", (json.dumps({"cause": name}),))
+
+    def test_a_line_that_the_log_would_cut_says_there_how_many_causes_it_leaves_out(self):
+        cut = []
+        for n in range(1, 13):
+            names = [f"made_up_table_{i:02}" for i in range(n)]
+            self.causes(names)
+            printed = self.at_time(self.HOUR + 3600 * n).rstrip("\n")
+            row = self.rows()[-1]
+            with self.subTest(causes=n):
+                self.assertTrue(printed.endswith(f"written: {n} ({', '.join(name + ' 1' for name in names)})."),
+                                "the hub's journal does not have the whole line")
+                self.assertLessEqual(len(row), 400)
+                if len(printed) <= 400:
+                    self.assertEqual(row, printed)
+                    continue
+                cut.append(n)
+                self.assertRegex(row, r", and \d+ others?\)\.$", "the log's row is cut with no word of it")
+                named, left = row[:row.rindex(", and ")], int(row.split()[-2])
+                self.assertTrue(printed.startswith(named + ", "))
+                self.assertEqual(named.count("made_up_table_") + left, n)
+                self.assertGreater(len(f"{named}, {names[n - left]} 1, and {left - 1} others)."), 400,
+                                   "the row has room for one more cause")
+        self.assertIn(12, cut)
+        self.assertNotIn(1, cut)
+
+    def test_the_logs_row_keeps_the_causes_of_the_copies_before_those_of_the_rows(self):
+        rare = ("no journal", "empty journal", "another database", "cursor ahead of the journal",
+                "many rows of older tasks")
+        for name in rare:
+            hub.full_copy(name)
+        self.causes(["+".join(f"a_made_up_function_{i:02}" for i in range(20)), "kv"])
+        printed = self.at_time(self.HOUR + 3600).rstrip("\n")
+        self.assertGreater(len(printed), 700)
+        self.assertEqual(self.rows(), [printed[:printed.index("written: 2 (")] + "written: 2 (and 2 others)."])
+        self.restart(planned=False)                     # and with the longest words before the lists too
+        for name in rare:
+            hub.full_copy(name)
+        printed = self.at_time(self.HOUR + 7200).rstrip("\n")
+        self.assertGreater(len(printed), 400)
+        self.assertLessEqual(len(self.rows()[-1]), 400)
+        self.assertRegex(self.rows()[-1], r"cursor too old 0, .*, and \d others?\)\. Reads .* \(and 1 other\)\.$")
+
+    def test_a_cause_of_an_hour_before_leaves_no_zero_in_a_later_line(self):
+        self.read(db="previous-database")
+        self.assertIn("another database 1", self.line())
+        self.restart(planned=True)
+        self.assertIn(": 0 sent to apps (reset row 0, more than 512 marks 0, external change 0, cursor too old 0). ",
+                      self.at_time(self.HOUR + 7200))
+
+    def test_a_clock_that_went_ahead_and_came_back_stops_no_line(self):
+        for at in (self.HOUR + 86400, self.HOUR + 3600, self.HOUR + 3605, self.HOUR + 7200):
+            with patch.object(hub, "now", lambda: at), contextlib.redirect_stdout(io.StringIO()):
+                hub.tick()
+        self.assertEqual([row[:row.index(" UTC")] for row in self.rows()], [
+            "Full copies, 2027-01-15 08:00:00 to 2027-01-16 08:00:00",
+            "Full copies, 2027-01-16 08:00:00 to 2027-01-15 09:00:00",      # the two times say what the clock did
+            "Full copies, 2027-01-15 09:00:00 to 2027-01-15 10:00:00"])
+
+    def test_a_line_whose_write_fails_loses_nothing_and_counts_nothing_twice(self):
+        self.read(db="previous-database")
+        self.restart(planned=True)
+        self.read()                                     # one copy in the records, and one in memory
+        write = hub.log_row
+
+        def half(agent, what):
+            write(agent, what)
+            raise sqlite3.OperationalError("made up: database or disk is full")
+        with patch.object(hub, "log_row", half), self.assertRaises(sqlite3.OperationalError):
+            self.at_time(self.HOUR + 3600)
+        self.assertEqual(self.rows(), [])
+        line = self.line(self.HOUR + 3605)
+        self.assertIn(", cut by 1 start of the hub: 2 sent to apps (reset row 1, ", line)
+        self.assertIn(", another database 1). ", line)
+        self.assertIn("Reset rows written: 1 (hub start 1).", line)
+        self.assertIn(": 0 sent to apps ", self.at_time(self.HOUR + 7200))
+
+    def test_a_fault_of_the_count_stops_no_stop_of_the_hub(self):
+        self.read(db="previous-database")
+        hub.kv_set("error_reports_running", "made up")
+        hub.q("CREATE TRIGGER made_up_fault BEFORE INSERT ON state_counts WHEN NEW.kind='copies' "
+              "BEGIN SELECT RAISE(ABORT,'made up'); END")
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            self.restart(planned=True)
+        self.assertIn("made up", said.getvalue())       # the fault came, and is said
+        hub.q("DROP TRIGGER made_up_fault")
+        self.assertIsNone(hub.kv_get("error_reports_running"))
+        self.assertIn(", cut by 1 start of the hub (1 with the copies before it not counted): 0 sent to apps ",
+                      self.line())
+
     def test_a_pass_of_the_timers_writes_the_line(self):
         for at in (self.HOUR + 1800, self.HOUR + 3601, self.HOUR + 3606):
             with patch.object(hub, "now", lambda: at), contextlib.redirect_stdout(io.StringIO()):

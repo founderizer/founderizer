@@ -2689,7 +2689,7 @@ def tick():
     step(manager_flag_update, t0)
     step(fault_steps)                   # the lanes "Bug reports" and "Error reports", at a time read under LOCK
     step(licence_sweep, t0)             # Founderizer for Teams: the licence's own poll, only with a licence
-    step(full_copies_line, t0, when=(COPIES_DUE, (t0 // 3600 * 3600,)))     # once an hour: the count of the full copies
+    step(full_copies_line, t0, when=(COPIES_DUE, (t0 // 3600 * 3600, t0)))  # once an hour: the count of the full copies
     step(tick_changes, t0)
     step(owner_work_changes)            # R22's marks that no row journals, for the owner's Mac's deltas
     # The last line of the pass, and the only thing that says the pass reached it (tick_heartbeat). It moves
