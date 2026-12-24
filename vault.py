@@ -12331,10 +12331,13 @@ def egress_tcp_uid(peer, dest):
     return None
 
 
-# The states of a TCP socket that made a connection and is not yet gone (idiag_states bits): SYN_SENT, ESTABLISHED,
-# FIN_WAIT1, FIN_WAIT2, CLOSE_WAIT, LAST_ACK, CLOSING. Not TIME_WAIT, CLOSE, LISTEN or SYN_RECV. A socket that its
-# program closed is in them with uid 0 (FIN_WAIT1, FIN_WAIT2), not with its owner.
-EGRESS_CLIENT_STATES = sum(1 << s for s in (1, 2, 4, 5, 8, 9, 11))
+# The states that a caller's own socket can have while the gate's side of its connection is ESTABLISHED (idiag_states
+# bits): ESTABLISHED, and FIN_WAIT1 when its FIN still waits behind bytes that the gate has not read. In each other
+# state one side has the other's FIN, or there is no connection yet, so such a row is another connection's: above all
+# FIN_WAIT2 of a client that closed while its server holds its own side open, which stays up to a minute with uid 0 and
+# made the gate reset each caller of that listener whose port the NAT changed (B-924). A socket that its program closed
+# has uid 0, not its owner's.
+EGRESS_CALLER_STATES = sum(1 << s for s in (1, 4))
 EGRESS_ESTABLISHED = 1
 
 
@@ -12348,7 +12351,7 @@ def egress_tcp_state(sock):
 
 def egress_tcp_to(family, remote, most=EGRESS_PORT_ROWS):
     """(packed local address, uid) of each TCP socket of this family whose remote end is `remote` (an address and a
-    port), in EGRESS_CLIENT_STATES: one dump of the kernel's table, which the kernel itself filters to the port
+    port), in EGRESS_CALLER_STATES: one dump of the kernel's table, which the kernel itself filters to the port
     (inet_diag bytecode, D_GE and D_LE), with no text of /proc. None when it has more than `most` sockets of that port
     (a connection from it is not placed), False when the dump cannot run."""
     if not EGRESS_LOOKUP.get(socket.IPPROTO_TCP, True):
@@ -12360,7 +12363,7 @@ def egress_tcp_to(family, remote, most=EGRESS_PORT_ROWS):
     port = remote[1]
     code = struct.pack("=BBH", 4, 8, 20) + struct.pack("=BBH", 0, 0, port) \
         + struct.pack("=BBH", 5, 8, 12) + struct.pack("=BBH", 0, 0, port)      # dport >= port, dport <= port
-    req = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 0, 0, EGRESS_CLIENT_STATES) + bytes(36) \
+    req = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 0, 0, EGRESS_CALLER_STATES) + bytes(36) \
         + struct.pack("=III", 0, 0xFFFFFFFF, 0xFFFFFFFF) + struct.pack("=HH", 4 + len(code), 1) + code
     msg = struct.pack("=IHHII", 16 + len(req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 1, 0) + req
     rows, seen = [], 0
@@ -13148,12 +13151,13 @@ class Egress:
         connections come to one port of the gate, so the kernel's NAT gives one another source port when its reply
         would clash with an older connection of that port, still in TIME_WAIT or CLOSE, to another port of this
         machine: then no socket has the peer that the gate sees (T-10592). The one agent user that holds a socket from
-        the peer's address to the original destination in a client's state, as both IP versions; None when there is
-        none, more than one, or the table cannot be read, which is the reset of before. The dial is the same for each
-        user (as the gate, the same checks): the user only names the record and the limit of its flows.
-        A client that closed has no user any more (uid 0), so its row cannot name it: any uid 0 row is None, and so is
-        `conn` when it is not ESTABLISHED after the dumps (it took the caller's FIN or reset). Left open: a reset still
-        on its way to `conn` (SO_LINGER 0). At most EGRESS_PLACES at one time; past it None."""
+        the peer's address to the original destination in a caller's state (EGRESS_CALLER_STATES), as both IP versions;
+        None when there is none, more than one, or the table cannot be read, which is the reset of before. The dial is
+        the same for each user (as the gate, the same checks): the user only names the record and the limit of its flows.
+        `conn` must be ESTABLISHED after the dumps (else it took the caller's FIN or reset): that is what lets the dumps
+        leave out the states that need a FIN of one side. A client that closed has no user any more (uid 0), so its row
+        cannot name it: a uid 0 row in a caller's state (FIN_WAIT1) is None. Left open: a reset still on its way to
+        `conn` (SO_LINGER 0). At most EGRESS_PLACES at one time; past it None."""
         if not self.places.acquire(blocking=False):
             return None
         try:

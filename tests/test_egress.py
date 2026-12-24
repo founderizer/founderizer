@@ -583,7 +583,8 @@ class LocalRemap(unittest.TestCase):
         self.assertEqual(self.dialed, [])
 
     def test_a_caller_that_closed_is_never_another_agent(self):
-        # a closed client's socket (FIN_WAIT) has uid 0: it can be the caller, so the one other agent is not taken
+        # a closed client's socket whose FIN still waits (FIN_WAIT1) has uid 0: it can be the caller, so the one other
+        # agent is not taken
         for tables in ({socket.AF_INET: [(self.V4, 0), (self.V4, 2002)]},
                        {socket.AF_INET: [(self.V4, 2002)], socket.AF_INET6: [(self.MAPPED, 0)]}):
             self.assertEqual(self.connection(tables)[0], ["reset"], tables)
@@ -627,8 +628,6 @@ class LocalRemap(unittest.TestCase):
         for one in clients:
             self.addCleanup(one.close)
         self.assertEqual(vault.egress_tcp_state(clients[0]), vault.EGRESS_ESTABLISHED)
-        clients[0].shutdown(socket.SHUT_WR)
-        self.assertIn(vault.egress_tcp_state(clients[0]), (4, 5))     # FIN_WAIT1, FIN_WAIT2
         self.assertIsNone(vault.egress_tcp_state(types.SimpleNamespace()))
         rows = vault.egress_tcp_to(socket.AF_INET, ("127.0.0.1", port))
         if rows is False:
@@ -637,6 +636,64 @@ class LocalRemap(unittest.TestCase):
         self.assertEqual([row for row in rows if row[1] == os.getuid()], [(self.V4, os.getuid())] * 2)
         self.assertEqual({address for address, uid in rows}, {self.V4})
         self.assertIsNone(vault.egress_tcp_to(socket.AF_INET, ("127.0.0.1", port), most=1))
+
+    def rows_to(self, port, want):
+        """The users in the kernel's dump of the connections to 127.0.0.1:port, but for the gate's own of a machine
+        whose gate runs, once they are `want`, or as they are after 5 seconds: a FIN goes through that gate too."""
+        end = time.monotonic() + 5
+        while True:
+            rows = vault.egress_tcp_to(socket.AF_INET, ("127.0.0.1", port))
+            if rows is False:
+                self.skipTest("no inet_diag dump here")
+            users = sorted(uid for _, uid in rows if uid in (0, os.getuid()))
+            if users == want or time.monotonic() > end:
+                return users
+            time.sleep(.02)
+
+    def held(self):
+        """A listener's port, a client of it, and the listener's side of that connection, which nobody closes."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        client = socket.create_connection(listener.getsockname())
+        self.addCleanup(client.close)
+        side = listener.accept()[0]
+        self.addCleanup(side.close)
+        return listener.getsockname()[1], client, side
+
+    @unittest.skipIf(os.getuid() == 0, "root's own sockets have uid 0 too")
+    def test_a_client_that_closed_and_whose_server_did_not_is_no_row(self):
+        """B-924: its socket stays in FIN_WAIT2 for up to a minute, with uid 0. As a row it made the gate reset each
+        caller of that listener whose port the NAT changed. The gate's side has its FIN, so it is no caller."""
+        port, client, side = self.held()
+        self.assertEqual(self.rows_to(port, [os.getuid()]), [os.getuid()])
+        client.sendall(b"held")
+        self.assertEqual(side.recv(4), b"held")             # a gate between the two has placed it
+        client.close()
+        self.assertEqual(side.recv(1), b"")
+        self.assertEqual(self.rows_to(port, []), [])
+        with socket.create_connection(("127.0.0.1", port)) as caller, \
+                patch.object(self.gate, "is_agent", lambda uid: uid == os.getuid()):
+            self.assertEqual(self.rows_to(port, [os.getuid()]), [os.getuid()])
+            self.assertEqual(self.gate.local_client(caller, ("127.0.0.1", 1), ("127.0.0.1", port)), os.getuid())
+
+    @unittest.skipIf(os.getuid() == 0, "root's own sockets have uid 0 too")
+    def test_a_client_that_closed_behind_unread_bytes_stays_a_row_of_nobody(self):
+        """Its FIN waits behind the bytes that the other side has not read (FIN_WAIT1), so the gate's side can still be
+        ESTABLISHED: it can be the caller, and its row says that nobody is named."""
+        port, client, side = self.held()
+        client.sendall(b"held")
+        self.assertEqual(side.recv(4), b"held")
+        client.setblocking(False)
+        quiet = 0
+        while quiet < 10:                                   # until each buffer on the way is full, and stays so
+            try:
+                client.send(bytes(65536))
+                quiet = 0
+            except BlockingIOError:
+                quiet += 1
+                time.sleep(.02)
+        client.close()
+        self.assertEqual(self.rows_to(port, [0]), [0])
 
 
 class Control(unittest.TestCase):
