@@ -5575,6 +5575,40 @@ CHAT_OPEN = ("(CASE WHEN read_at IS NOT NULL AND " + CHAT_REPLY + " THEN 0 "    
              " THEN 1 ELSE NOT " + CHAT_REPLY + " END)")                        # unread owner's message: its reply
 
 
+# The events that a helper's delivery may still hand out, as far as the event's own row says it. A start (task) and a
+# message (say) wait until their session read them; a quiet message with no time never does (quiet_waits: it comes with
+# the agent's next read, and nothing is typed for it). A chat waits while no branch of CHAT_OPEN that needs no other row
+# ends it, a person's message until its read and its ack, and each other kind until its ack. These are the words of the
+# partial index event_waits, and delivery_rows has them word for word, because SQLite takes a partial index only for its
+# own words. So a round goes through the events that wait, and never through the agent's whole history.
+# They keep every event that the rule can give for every extra that json.dumps writes; a key that stands twice is read
+# differently by SQLite (the first) and by Python (the last), so a writer of events.extra never puts JSON together by
+# hand.
+SAY_WAITS = ("(CASE WHEN json_valid(extra) IS NOT 1 THEN 1 "                    # no extra, or no JSON: the rule decides
+             "WHEN json_type(extra, '$.quiet')='true' AND COALESCE(json_type(extra, '$.wake_after'), 'null')='null' "
+             "THEN 0 ELSE 1 END)")
+CHAT_WAITS = ("(CASE WHEN json_valid(extra) IS NOT 1 THEN 1 "
+              "WHEN " + " OR ".join(CHAT_SET.format(k) for k in CHAT_STOPPED) + " THEN 0 "
+              "WHEN read_at IS NOT NULL THEN NOT (" + " OR ".join(CHAT_TRUE.format(k) for k in CHAT_FLAGS) + ") "
+              "ELSE 1 END)")
+EVENT_WAITS = ("(kind='task' AND read_at IS NULL) OR "
+               "(kind='say' AND read_at IS NULL AND " + SAY_WAITS + ") OR "
+               "(kind='chat' AND " + CHAT_WAITS + ") OR "
+               "(kind='conversation' AND (read_at IS NULL OR helper_ack IS NULL)) OR "
+               "(kind NOT IN ('task','say','chat','conversation') AND helper_ack IS NULL)")
+# What another row says of an event that waits; delivery_rows alone has these words. A chat: CHAT_OPEN. A person's
+# message is over once its session read it, for a helper that waits for that read (conversation_reads); an older helper
+# gets it until its ack. For a worker and a lead, a start and a message of a task that ended, or of no task, are over:
+# no session of theirs reads them any more. The poll's own rule (Handler.events) leaves out each of them too, and it
+# still decides each row that comes.
+CONVERSATION_WAITS = ("(read_at IS NULL OR NOT EXISTS (SELECT 1 FROM machine_status m, "
+                      "json_each(m.data, '$.features') f WHERE m.agent=? AND f.value='conversation_reads'))")
+# The open tasks come from their own index, task_open. With its words alone SQLite takes task_owner_state, which holds
+# `state` too, and goes through every task that the fleet ever had, at each round; the range of the id makes it take
+# task_open. No task has an id below 1.
+TASK_WAITS = f"task IN (SELECT id FROM tasks WHERE {OPEN_TASK} AND id>0)"
+
+
 # Indexed lookups for the unread events. CASE evaluates only the lookup for that kind.
 DELIVERY_ID_KEYS = {"conversation": "conversation", "control": "hold", "check": "check", "login": "login",
                     "deposit": "deposit", "withdraw": "withdraw", **dict.fromkeys(JOB_EVENT_KINDS, "job")}
@@ -5603,14 +5637,20 @@ DELIVERY_TAKEOVER = """CASE WHEN kind='say' AND json_type(NULLIF(events.extra,''
 
 def delivery_rows(agent, worker):
     """The events and their distinct tasks from one WAL snapshot (under LOCK for an in-memory database), and the tasks
-    of them that answer a person's question (B5's way up), whose session is the window T-<id> for each role."""
+    of them that answer a person's question (B5's way up), whose session is the window T-<id> for each role.
+
+    Only the events that wait, through the index event_waits (EVENT_WAITS). An event that another row ends (a message
+    of an ended task, a chat with its reply, a person's message that was read) costs an entry of that index, and no
+    read of its row or its text. Before this index a round went through every event that the agent ever got, and read
+    the whole text of each message and start of its ended tasks, and those tasks too, only for the poll's rule to leave
+    them out: on a fleet of 25 agents after two months, up to 25,700 entries, 742 rows and 0.9 MB in one round, and
+    2,490 rows with 5.8 MB for all agents, where 710 rows waited."""
     with state_moment():
         rows = read_rows(f"SELECT events.*, {DELIVERY_MATCH} AS delivery_match, {DELIVERY_TAKEOVER} AS "
-                         "delivery_takeover FROM events WHERE agent=? AND "
-                         "((kind IN ('task','say') AND read_at IS NULL) OR (kind='chat' AND " + CHAT_OPEN + ") OR "
-                         "(kind='conversation' AND (read_at IS NULL OR helper_ack IS NULL)) OR "
-                         "(kind NOT IN ('task','say','chat','conversation') AND helper_ack IS NULL)) ORDER BY id",
-                         (agent,))
+                         f"delivery_takeover FROM events WHERE agent=? AND ({EVENT_WAITS}) AND "
+                         f"(kind<>'chat' OR {CHAT_OPEN}) AND (kind<>'conversation' OR {CONVERSATION_WAITS})" +
+                         (f" AND (kind NOT IN ('task','say') OR {TASK_WAITS})" if worker else "") + " ORDER BY id",
+                         (agent, agent))         # its events, and its helper's features (CONVERSATION_WAITS)
         answer = f"EXISTS (SELECT 1 FROM kv WHERE k='{ANSWER_KEY}'||tasks.id)"
         held = "EXISTS (SELECT 1 FROM holds WHERE task=tasks.id AND state<>'released')"
         held = held if worker else f"({answer} AND {held})"

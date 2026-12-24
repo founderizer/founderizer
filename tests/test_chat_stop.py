@@ -148,7 +148,8 @@ class ChatStop(test_ui_api.OwnerAPI):
         self.assertEqual(len(self.events("leo", "chat")), 2)            # the message and the line, both in the hub
         # The SQL of the poll is a superset of its own rule: neither gives one of them (CHAT_OPEN).
         self.assertEqual(hub.q(f"SELECT id FROM events WHERE agent='leo' AND kind='chat' AND {hub.CHAT_OPEN}"), [])
-        with unittest.mock.patch.object(hub, "CHAT_OPEN", "1"):     # the poll's own rule alone gives none either
+        # and the poll's own rule alone gives none either (with every chat of the agent in the read: EVENT_WAITS)
+        with unittest.mock.patch.multiple(hub, CHAT_OPEN="1", EVENT_WAITS="kind='chat'"):
             self.assertEqual([e for e in self.polled() if e["kind"] == "chat"], [])
 
     def test_the_next_report_without_a_name_is_for_the_correction(self):

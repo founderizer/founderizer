@@ -900,6 +900,12 @@ def migrate(schema_stepped=False):
         # cursor (agent=? AND id>?) is a range of the index, and a read by agent with no ORDER BY gives its rows
         # in the order of a scan, as before. kind, read_at and helper_ack are tested there, before a row is fetched.
         "CREATE INDEX IF NOT EXISTS event_agent ON events(agent, id, kind, read_at, helper_ack)",
+        # That poll's own index since then: of the events of one agent, the ones that wait (EVENT_WAITS) and no others,
+        # so a round's read stays as small as what waits. The kind, the task and the time of the read are tested there,
+        # before a row is fetched with its text (delivery_rows). Of two indexes that cost it the same, SQLite takes the one
+        # that was made last, and index_step makes an index again when its words change. So a change of the words of
+        # event_agent must change these too: else an old database goes back to event_agent, with the same rows, slower.
+        f"CREATE INDEX IF NOT EXISTS event_waits ON events(agent, id, kind, task, read_at) WHERE {EVENT_WAITS}",
         # The request of one event: the same poll asks for it at each owner chat message, to find the reply.
         "CREATE INDEX IF NOT EXISTS ui_request_event ON ui_requests(event_id)",
         # an agent's owner messages, newest last: the timer's chat_late (every 5 seconds under LOCK, for each worker
