@@ -2,7 +2,7 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds standing items;
 # KPIs; reporting up; the settings check; see_history; costs; circle_sweep; the manager's resume brief.
 
-import collections, datetime, hashlib, json, lifecycle, math, re, uuid, wakeups
+import collections, contextlib, datetime, hashlib, json, lifecycle, math, re, uuid, wakeups
 
 
 # ---------------------------------------------------------------- standing items (AUTONOMY.md P3)
@@ -557,6 +557,89 @@ def standing_end_rows(r, actor, asked_by, why, t0, by_task=None, ref=None):
                    (said, f"standing {iref(r['id'])} of {r['agent']}", t0, manager_name()))
     standing_news_rows(r, lambda reader, apart: standing_end_say(r, why), actor, by_task, t0)
     log_row(actor, f"ended {iref(r['id'])}, as {asked_by} asked{f' in {ref}' if ref else ''}: {why or '-'}")
+
+
+# The pass over what was stored before the check of a write (B-790). ITEM_KEYS_LEFT, kv: how many texts it could not
+# check, so "0" says that it is done
+ITEM_KEYS_LEFT = "item_keys_left"
+ITEM_KEYS_FIELDS = ("words", "measure", "how", "name", "unit", "metric", "agent_part")
+ITEM_KEYS_NAMED = 20            # items that the manager's message names
+
+
+def stored_item_texts():
+    """Each text of the standing items and the KPI changes, ended ones too: (the agent that wrote it, what the manager's
+    message calls it, its table, its row, its fields). A person's or the owner's words were written by the agent that
+    keeps the item."""
+    team = agents()
+    for r in read_rows("SELECT * FROM standing ORDER BY id"):
+        yield (r["author"] if r["author"] in team else r["agent"], iref(r["id"]), "standing", r["id"],
+               {f: r[f] for f in ITEM_KEYS_FIELDS if r[f]})
+        if r["ended_why"]:
+            yield (r["ended_by"] if r["ended_by"] in team else r["agent"], f"the end of {iref(r['id'])}", "standing",
+                   r["id"], {"ended_why": r["ended_why"]})
+    for c in read_rows("SELECT c.id, c.item, c.by, c.words, s.agent FROM kpi_changes c LEFT JOIN standing s ON "
+                       "s.id=c.item ORDER BY c.id"):
+        yield (c["by"] if c["by"] in team else c["agent"] or manager_name(), f"a change of {iref(c['item'])}",
+               "kpi_changes", c["id"], {"words": c["words"]})
+
+
+def settle_item_keys():
+    """At the start, once (kv ITEM_KEYS_LEFT), before the hub answers: a key that nobody registered leaves the standing
+    items and the KPI changes that were stored before the write checked them, as the write treats one now:
+    [REDACTED:<kind>] in its place, also in the history, a log line, and the owner's card to replace it
+    (pattern_alert). The manager reads which item held how many of which kind, and no value. Copies in the records of
+    the calls and in messages of that time stay, so the manager's message says that only a new key ends the matter.
+
+    The card comes first: after a stop between the two, the next start finds the key again, and an equal open card
+    stands for both. A text that the scan could not check stays as it is, the manager hears of it once, and each start
+    tries again. An error stops no start."""
+    try:
+        before = kv_get(ITEM_KEYS_LEFT)
+        if before == "0":
+            return
+        held, clean, unasked, left, read = [], [], 0, 0, 0
+        for who, what, table, row, texts in stored_item_texts():
+            counts, read = collections.Counter(), read + 1
+            try:
+                kept = {f: pattern_counted(text, counts, line=True) for f, text in texts.items()}
+            except Exception:   # noqa: BLE001: whatever it is, its words can quote the text
+                left += 1
+                continue
+            if counts:
+                kinds = {k: counts[k] for k in PATTERN_KINDS if k in counts}
+                asked = pattern_alert(who, what, kinds)
+                unasked += not asked
+                held.append(f"{what} ({who}): " + ", ".join(f"{k} {n}" for k, n in kinds.items()) +
+                            ("" if asked else ", and the hub could not ask the owner to replace it"))
+                clean.append((table, row, kept))
+        say = []
+        if held:
+            say.append(f"Older standing items held a key that the vault does not know, by its kind and how many: "
+                       f"{'; '.join(held[:ITEM_KEYS_NAMED])}"
+                       f"{f'; and {len(held) - ITEM_KEYS_NAMED} more' if len(held) > ITEM_KEYS_NAMED else ''}. The hub "
+                       f"keeps [REDACTED:<kind>] in its place now, and a card asks the owner to replace each one"
+                       f"{f', but for {unasked} of these places' if unasked else ''}. Older messages and records of "
+                       f"calls can still hold it, so only its replacement ends this.")
+        if left and str(left) != before:
+            say.append(f"The hub could not check {left} text(s) of older standing items for keys. They stay as they "
+                       f"are, and each start of the hub tries again.")
+        with transaction():
+            for table, row, kept in clean:
+                DB.execute(f"UPDATE {table} SET {', '.join(f + '=?' for f in kept)} WHERE id=?", (*kept.values(), row))
+                for src in ("standing", "ended") if table == "standing" else ():
+                    history_rewrite(src, row, iref(row))
+            DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                       (ITEM_KEYS_LEFT, str(left)))
+            if say:
+                DB.execute(EVENT, (manager_name(), "say", None, "[hub] " + " ".join(say), now(), "{}"))
+            if read:
+                log_row("hub", f"looked for keys in {read} texts of older standing items: {len(held)} held one, {left} "
+                               f"not checked")
+    except Exception as e:      # a start step never stops the start (main): the next start tries again
+        print_fault()
+        with contextlib.suppress(Exception):
+            log("hub", f"the older standing items were not checked for keys at this start, and the next start tries "
+                       f"again: {type(e).__name__}")
 
 
 def standing_person_rows(pid, why, t0, kept_agents=None):

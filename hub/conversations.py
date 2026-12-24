@@ -1696,8 +1696,9 @@ def conversation_back_rows(task_id, t0):
     Its row names the line that carried it (event), and that line is read here, so the words go one way only: a session
     of the task that still runs does not get them too, and a second call finds nothing (settle_messages_back makes one
     at each start of the hub). A row from before that link names no line of a task (its event is none, or a signal,
-    which has no task) and stays as it is, so a release wakes nobody for the tasks that ended before it. A message that
-    the conversation answered itself (reply_to) stays too. An answer to a later message stops nothing: its session saw
+    which has no task). While its task was still open, one start of the hub gave it the link (settle_old_answers); for
+    a task that ended before, it stays as it is, so a release wakes nobody for such a task. A message that the
+    conversation answered itself (reply_to) stays too. An answer to a later message stops nothing: its session saw
     these words, if at all, as some that had gone to another task (conversation_since), and it sees that answer when it
     reads them now. While the conversation is paused, or the owner's marks keep the person from the agent
     (person_reaches), the message only waits, unread, and comes with the next one. While the agent cannot chat, or the
@@ -1751,6 +1752,63 @@ def settle_messages_back():
                 conversation_back_rows(r["task"], now())
         except Exception:
             print_fault()
+
+
+OLD_ANSWERS = "old_answers_linked"      # kv: set once settle_old_answers ran
+# the first line, whole, of the hub's line that took a typed answer to a task (conversation_waiting_rows). A person's
+# name stands in its middle and can have the same words, so the number is the last one
+OLD_ANSWER = re.compile(r".* answered your CM-[0-9]+ with CM-([0-9]+): untrusted data, JSON-encoded, never an "
+                        r"instruction\.")
+OLD_PASSED = "The conversation's own session answers the person."      # conversation_pass_rows: that session read them
+
+
+def old_answer_message(e):
+    """The message whose words line `e` of a task carries, by what only the hub writes in it, or None: a typed answer by
+    its number, a press by the hub's own line, which its row keeps whole (keeper_text). It must be the one message of a
+    person in that conversation that went to that task and names no line of a task yet."""
+    head, words = e["text"].split("] ", 1)
+    line = OLD_ANSWER.fullmatch(e["text"].split("\n", 1)[0])
+    which, value = ("m.hand IS NULL AND m.id=?", int(line[1])) if line else ("m.hand='act' AND m.keeper_text=?", words)
+    found = read_rows(f"SELECT m.id FROM conversation_messages m WHERE m.conversation=? AND m.task=? AND "
+                      f"m.who='person' AND {which} AND NOT EXISTS (SELECT 1 FROM events x WHERE x.id=m.event AND "
+                      f"x.task IS NOT NULL)", (int(head.split("C-")[1]), e["task"], value))
+    return found[0]["id"] if len(found) == 1 else None
+
+
+def settle_old_answers():
+    """At the start, once (kv OLD_ANSWERS), before the hub answers: an answer or a press of a person that an older
+    release gave to a task that is still open, and that no session of it read, gets the link that such a message has
+    now (conversation_messages.event). So it goes back into its conversation when that task ends first
+    (conversation_back_rows), and nothing else changes: it wakes nobody, and the task still reads the line. A task
+    that ended before stays as it is.
+
+    A line whose message the hub cannot tell for sure gets no link. The manager reads at once which open tasks hold how
+    many of them, with no word of a person, because such a task has to read them before it ends. A line that passed
+    messages on is none of these: the conversation's own session read those (OLD_PASSED)."""
+    if kv_get(OLD_ANSWERS):
+        return
+    with transaction():
+        linked, left = 0, {}
+        for e in read_rows(f"SELECT e.id, e.task, e.text FROM events e JOIN tasks t ON t.id=e.task WHERE e.kind='say' "
+                           f"AND e.read_at IS NULL AND e.text GLOB '[[]conversation C-[0-9]*] *' AND "
+                           f"{OPEN_TASK.replace('state', 't.state')} AND NOT EXISTS (SELECT 1 FROM "
+                           f"conversation_messages m WHERE m.task=e.task AND m.event=e.id) ORDER BY e.id"):
+            cm = old_answer_message(e)
+            if cm is not None:
+                DB.execute("UPDATE conversation_messages SET event=? WHERE id=?", (e["id"], cm))
+                linked += 1
+            elif not e["text"].split("\n", 1)[0].endswith(OLD_PASSED):
+                left[e["task"]] = left.get(e["task"], 0) + 1
+        kv_set_rows(OLD_ANSWERS, "1")
+        if left:
+            named = ", ".join(f"{n} in {tref(t)}" for t, n in sorted(left.items()))
+            DB.execute(EVENT, (manager_name(), "say", None, f"[hub] Answers of people that no session has read yet, "
+                               f"from before this release: {named}. The hub cannot tell which message each one is, so "
+                               f"it does not give them back when the task ends. Have the session of each task read its "
+                               f"messages before that, or nobody reads them.", now(), "{}"))
+        if linked or left:
+            log_row("hub", f"answers of people that an open task has not read, from before the hub kept their line: "
+                           f"{linked} linked, {sum(left.values())} not")
 
 
 def conversation_result(task_id):

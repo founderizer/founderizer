@@ -3520,9 +3520,14 @@ def main():
     settle_action_yes()         # D143: no yes of a name that this team lacks, after the team and its plan's steps
     key_swap_checked()          # and the asks for the owner's word, again after a turn of the manager that failed
     settle_avatars()            # each agent with no avatar its avatar, at first by the apps' rule (UI-API.md 1.426)
+    settle_item_keys()          # once: a key in a standing item of before the check of its write (B-790)
     try:
         settle_ended_sessions()     # T-12849: the credentials of the sessions that ended before this start
     except Exception:           # a fault of it stops no start: the tick's step ends them at its next pass
+        print_fault()
+    try:
+        settle_old_answers()        # once: the answers that an older release gave to a task that is still open (B-595)
+    except Exception:           # a fault of it stops no start: the next one tries again
         print_fault()
     try:
         settle_messages_back()      # the people's messages that a stop of the hub kept with a task that is over

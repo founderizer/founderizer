@@ -6,6 +6,7 @@ helper, no fleet and no AI call.
     python3 -m unittest -v test_standing
 """
 import datetime
+import inspect
 import json
 import unittest
 import uuid
@@ -47,7 +48,7 @@ def at(text):
 def load_tests(loader, _tests, _pattern):
     """Only this file's cases, not the inherited OwnerAPI ones."""
     suite = unittest.TestSuite()
-    for cls in (Keeping, Provenance, Ending, Targets, Keys, Proposals, Sessions, OwnerRoutes):
+    for cls in (Keeping, Provenance, Ending, Targets, Keys, StoredKeys, Proposals, Sessions, OwnerRoutes):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -1241,6 +1242,142 @@ class Keys(Base):
         self.assertEqual((self.item(1)["how"], self.item(1)["ended"]), ("the API", None))
         self.assertIsNone(hub.q1("SELECT 1 FROM standing WHERE id=2"))
         self.assertEqual(stored_places(key), [])
+
+
+class StoredKeys(Base):
+    """A key that nobody registered, in the items that were stored before their writes were checked (B-790): the start's
+    one pass treats it as the write treats a new one."""
+    def before(self, who, name, **args):
+        """A call of the release before the check: its words were kept as they were sent."""
+        with patch.object(hub, "redact_unregistered_secrets", lambda text: (text, ())):
+            return self.ok(who, name, **args)
+
+    def rows(self, table="standing"):
+        return [dict(r) for r in hub.q(f"SELECT * FROM {table} ORDER BY id")]
+
+    def places(self, key):
+        """Where the key still is, beside the log, the calls and the messages of that time: the owner's own message is
+        in the history too, so of the history only the items' own records count for its key."""
+        items = [r["text"] for r in hub.q("SELECT text FROM history WHERE ref LIKE 'I-%'")]
+        own = hub.q1("SELECT 1 FROM events WHERE kind='chat' AND instr(text, ?) > 0", (key,))
+        return [p for p in stored_places(key) if p.split(".")[0] in ("standing", "kpi_changes", "needs", "kv") or
+                p.startswith("history") and not own] + ["history"] * any(key in t for t in items)
+
+    def log(self):
+        return [r["what"] for r in hub.q("SELECT what FROM log ORDER BY id")]
+
+    def old_items(self):
+        """Six items of before, and a KPI with its history. Returns the keys that they hold."""
+        keys = [("ghp_" + rand(36)) for _ in range(6)]
+        self.before("lead", "keep_instruction", scope="team", words=f"The shop takes {keys[0]}")
+        self.before("hand", "keep_instruction", scope="agent", words="Ask before a refund.")
+        self.before("hand", "set_target", measure=f"drafts seen with {keys[1]}", number=90, scope="agent",
+                    how=f"the API with {keys[2]}")
+        self.before("solo", "keep_instruction", scope="agent", words="Write in Spanish")
+        self.before("solo", "end_standing", id="I-4", why=f"Now {keys[3]} does it")
+        m = self.owner_says("hand", f"From now on use {keys[4]} for the deploy.")
+        self.before("hand", "keep_instruction", scope="agent", source=f"M-{m}",
+                    words=f"From now on use {keys[4]} for the deploy")
+        hub.q("INSERT INTO standing(agent,scope,kind,words,name,metric,number,direction,window_days,author_kind,author,"
+              "created) VALUES('hand','agent','kpi','Drafts','drafts','drafts',5,'at_least',7,'agent','lead',?)",
+              (hub.now(),))
+        hub.q("INSERT INTO kpi_changes(item,at,by,words) VALUES(6,?,'lead',?)",
+              (hub.now(), f"changed: how to {keys[5]}"))
+        hub.q("INSERT INTO kpi_changes(item,at,by,words) VALUES(6,?,'owner','changed: the level to 6')", (hub.now(),))
+        for n, key in enumerate(keys):
+            self.assertTrue(self.places(key), f"key {n} is not stored as before")
+        return keys
+
+    def test_the_start_takes_a_key_out_of_each_item_of_before(self):
+        """The bug: only the words of a new write are checked, so a key of before steers each session that reads it."""
+        keys = self.old_items()
+        items, changes, logged = self.rows(), self.rows("kpi_changes"), len(self.log())
+        hub.settle_item_keys()
+        for n, key in enumerate(keys):
+            self.assertEqual(self.places(key), [], f"key {n}")
+        gone = "[REDACTED:github_token]"
+        items[0]["words"] = f"The shop takes {gone}"
+        items[2].update(measure=f"drafts seen with {gone}", how=f"the API with {gone}",
+                        words=f"drafts seen with {gone}: reach 90")
+        items[3]["ended_why"] = f"Now {gone} does it"
+        items[4]["words"] = f"From now on use {gone} for the deploy"
+        changes[0]["words"] = f"changed: how to {gone}"
+        self.assertEqual((self.rows(), self.rows("kpi_changes")), (items, changes))     # and no other field or row
+        self.assertIn(gone, self.ok("hand", "read_history", ref="I-3"))                 # the history reads as they do
+        cards = key_cards()
+        self.assertEqual([c["title"] for c in cards], [f"Replace a key that {who} wrote down" for who in
+                                                       (hub.shown_role(a) for a in ("lead", "hand", "solo"))])
+        self.assertTrue(all("a GitHub token in its memory" in c["why"] for c in cards))
+        told, = [t for t in self.said("manager") if "Older standing items" in t]
+        for one in ("I-1 (lead): github_token 1", "I-3 (hand): github_token 3", "the end of I-4 (solo): github_token 1",
+                    "I-5 (hand): github_token 1", "a change of I-6 (lead): github_token 1"):
+            self.assertIn(one, told)
+        self.assertNotIn("I-2", told)
+        self.assertFalse(any(key[:12] in line for key in keys for line in [told, *self.log()[logged:]]),
+                         "the manager's message or the log holds a key")
+
+    def test_the_pass_runs_once_and_says_nothing_when_no_item_holds_a_key(self):
+        self.before("hand", "keep_instruction", scope="agent", words="Ask  before a refund.")
+        before, said = self.rows(), self.said("manager")
+        hub.settle_item_keys()
+        self.assertEqual((self.rows(), key_cards(), self.said("manager")), (before, [], said))
+        self.assertIn("looked for keys in 1 texts of older standing items: 0 held one, 0 not checked", self.log())
+        with patch.object(hub, "stored_item_texts", side_effect=AssertionError("a second pass")), \
+                patch.object(hub, "print_fault") as fault:
+            hub.settle_item_keys()
+        fault.assert_not_called()
+
+    def test_a_hub_with_no_older_item_starts_without_a_word(self):
+        logged = self.log()
+        hub.settle_item_keys()
+        self.assertEqual((self.log(), hub.kv_get(hub.ITEM_KEYS_LEFT)), (logged, "0"))
+
+    def test_a_card_that_failed_is_counted_also_past_the_places_that_the_message_names(self):
+        self.old_items()
+        with patch.object(hub, "ITEM_KEYS_NAMED", 1), patch.object(hub, "pattern_card", side_effect=RuntimeError):
+            hub.settle_item_keys()
+        told = self.said("manager")[-1]
+        self.assertIn("I-1 (lead): github_token 1, and the hub could not ask the owner to replace it; and 4 more", told)
+        self.assertIn("a card asks the owner to replace each one, but for 5 of these places. Older", told)
+
+    def test_a_stop_before_the_write_loses_nothing_and_asks_the_owner_once(self):
+        keys = self.old_items()
+        before, logged = (self.rows(), self.rows("kpi_changes")), len(self.log())
+        with patch.object(hub, "history_rewrite", side_effect=RuntimeError(keys[0])), patch.object(hub, "print_fault"):
+            hub.settle_item_keys()              # it raises nothing: the hub starts
+        self.assertEqual((self.rows(), self.rows("kpi_changes")), before)
+        self.assertFalse(any(key[:12] in line for key in keys for line in self.log()[logged:]), "the log holds a key")
+        cards = [c["id"] for c in key_cards()]
+        self.assertEqual(len(cards), 3)
+        hub.settle_item_keys()
+        self.assertEqual([p for key in keys for p in self.places(key)], [])
+        self.assertEqual([c["id"] for c in key_cards()], cards)
+        self.assertEqual(len([t for t in self.said("manager") if "Older standing items" in t]), 1)
+
+    def test_a_text_that_the_scan_cannot_check_stays_and_is_named_until_a_start_checks_it(self):
+        keys, scan = self.old_items(), hub.redact_unregistered_secrets
+
+        def broken(text):
+            if keys[0] in text:
+                raise RuntimeError(text)
+            return scan(text)
+        with patch.object(hub, "redact_unregistered_secrets", broken):
+            hub.settle_item_keys()
+            told = self.said("manager")[-1]
+            self.assertTrue("could not check 1 text(s)" in told and "I-3 (hand)" in told and keys[0] not in told)
+            self.assertIn(keys[0], self.item(1)["words"])
+            self.assertEqual([p for key in keys[1:] for p in self.places(key)], [])
+            many = len(self.said("manager"))
+            hub.settle_item_keys()
+            self.assertEqual(len(self.said("manager")), many)       # it is told once, not at each start
+        hub.settle_item_keys()
+        self.assertEqual(self.places(keys[0]), [])
+        self.assertIn("I-1 (lead): github_token 1", self.said("manager")[-1])
+
+    def test_the_start_runs_it_before_the_hub_answers(self):
+        source = inspect.getsource(hub.main)
+        self.assertLess(source.index("settle_history_index()"), source.index("settle_item_keys()"))
+        self.assertLess(source.index("settle_item_keys()"), source.index("hub_server("))
 
 
 class Proposals(Base):

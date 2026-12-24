@@ -2481,6 +2481,18 @@ def pattern_said(name, said):
     return (said if clean == PATTERN_WITHHELD else clean), clean
 
 
+def pattern_counted(text, counts, line=False):
+    """The text without its keys, which are added to `counts`. line: the words are kept as one line, and a key that only
+    this line shows makes the line what stays."""
+    text, found = redact_unregistered_secrets(text)
+    counts.update(dict(found))
+    if line:
+        one, found = redact_unregistered_secrets(" ".join(text.split()))
+        counts.update(dict(found))
+        text = one if found else text
+    return text
+
+
 def pattern_args(agent, name, args):
     """The arguments of a call as its record keeps them: the memory fields clean, or [withheld] when the scan fails, and
     each other one (the ids, which a person's removal finds the record by) as it is. It counts what it finds, also for
@@ -2492,13 +2504,7 @@ def pattern_args(agent, name, args):
 
     def clean(value):
         if isinstance(value, str):
-            text, found = redact_unregistered_secrets(value)
-            counts.update(dict(found))
-            if name in PATTERN_LINES:           # a key that only the line shows: the record keeps the line
-                line, found = redact_unregistered_secrets(" ".join(text.split()))
-                counts.update(dict(found))
-                text = line if found else text
-            return text
+            return pattern_counted(value, counts, line=name in PATTERN_LINES)
         if isinstance(value, dict):
             return {clean(k): clean(v) for k, v in value.items()}
         return [clean(v) for v in value] if isinstance(value, list) else value
