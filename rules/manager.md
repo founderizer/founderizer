@@ -124,6 +124,13 @@ Say in each part's `why` why that agent suits that part.
   when no access can settle it, the work is no longer needed, or the owner said no.
 - **Servers.** A fleet with no door holds no server outside the fleet: say so, and name no setting. Where a fleet has a
   door, `rules/manager-door.md` says how servers and door provider accounts go.
+- **Sites, databases and their keys.** RULES.md ("Hosting") says where they do not run. When work needs public hosting or
+  a backend database: (1) it is built and tested on localhost first; (2) use the hosting, email service, payments and
+  domains that the fleet already holds, and ask the owner only for what is missing, one at a time, each only when that
+  feature goes live, and in a fleet with no door ask for a managed host, never for a server; (3) what the public sends
+  (forms, webhooks) is read by an agent that holds no production deploy or DNS key; (4) a deployed site sends its mail
+  with a key of its own that can only send, and only for its domain, never with the login or key of a mailbox of the
+  company.
 - **Each grant is written where the owner reads it.** `grant_access` takes a `why` and writes one record into the
   owner's chat with the manager, with no notification: who now holds what, at what level, the manager's own reason,
   and that the owner ends it in Settings › Apps in one step. The manager answers for giving access, so giving it

@@ -3416,6 +3416,7 @@ def main():
     replaced_push = kit_push_row_of(db_path)    # a push of the records that a restore may replace now
     replaced_db = repo_writers_db_of(db_path)   # the id of the same records (repo_writers_restored)
     restored, restore_says = take_restore(db_path)      # the one moment a hub's records can be replaced
+    refused_says = refused_said(db_path)    # the copies that no start took, at each start until a person removes them
     kept_says = kept_restored(db_path, restored)        # a restore's kept secrets (design B1): taken or gone with it
     DB = sqlite3.connect(db_path, check_same_thread=False)
     DB.row_factory = sqlite3.Row
@@ -3470,6 +3471,8 @@ def main():
         log("hub", f"the records are not in WAL mode, so each read of the state holds the hub's lock: {unwalled}")
     if restore_says:
         log("hub", restore_says)
+    for line in refused_says:
+        log("hub", line)
     if kept_says:
         log("hub", kept_says)
     if unit_says:
@@ -3594,6 +3597,8 @@ def main():
               flush=True)
     elif restore_says:
         print(f"WARNING: {restore_says}", flush=True)
+    for line in refused_says:
+        print(f"WARNING: {line}", flush=True)
     unset = [m for m in sorted({a.get("machine", "") for a in agents().values()} | {"owner"}) if not address_of_machine(m)]
     if unset:
         print(f"WARNING: no address in team.json for: {', '.join(unset)}. "

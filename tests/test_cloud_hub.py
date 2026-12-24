@@ -702,6 +702,8 @@ class CloudUnixAuthTests(CloudUnixAuthBase):
                 "INSERT INTO cloud_device_certs VALUES(?, 'iphone-1', 'device', 'iphone-1', ?, ?, NULL)",
                 (self.phone_cert["tbs_sha256"], time.time() + 3600, time.time() - 60),
             )
+            conn.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)")
+            conn.execute("INSERT INTO kv VALUES('fleet_id', 'test-fleet')")
             conn.commit()
         marker_file.write_text(json.dumps({"fleet_id": "test-fleet", "keep_replaced": False}), encoding="utf-8")
 

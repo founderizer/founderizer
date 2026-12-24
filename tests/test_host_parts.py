@@ -16,6 +16,7 @@ import re
 import shlex
 import stat
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -24,12 +25,14 @@ import tarfile
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.parse
 import warnings
 from unittest.mock import patch
 
 import door_targets
+import lifecycle
 import releases
 import leftovers
 
@@ -45,7 +48,7 @@ def load_tests(loader, _tests, _pattern):
                                                      Reader, Tripwire, Scripts, NewApp, AppUnitAndSettings, AppRunner,
                                                      AppVhost, ReleaseHelper, ReleaseHealth, Look, LookBoxLive,
                                                      FleetMachine, Health, HealthLive, UserMemory, UserMemoryHealth,
-                                                     UpkeepSwitch, LogShip)
+                                                     UpkeepSwitch, HubUnitForm, HubHealth, HubUnitLive, LogShip)
                                for name in cls.__dict__ if name.startswith("test_"))
     # The release helper again where tarfile has no data filter, as on Debian 12
     suite.addTests(ReleaseHelperWithoutFilter(name) for name in ReleaseHelper.__dict__ if name.startswith("test_"))
@@ -6355,6 +6358,24 @@ class Health(HostCase):
         with patch.object(ROOT, "run", lambda argv, stdin=None, timeout=900, env=None: (127, "df is not on this host")):
             self.assertIn("disk: not read (status 127)", self.call("health"))
 
+    def test_it_says_if_the_outgoing_gate_s_marks_are_on_by_root_s_one_line_alone(self):
+        """Root's step of the gate (vault.py) writes one line: `on`, or `off: ` and the rule that clashes. No file, or
+        any other text, is no yes and no no; and the text is the host's own, so it is cleaned and cut like the rest."""
+        import vault
+        os.makedirs(self.tmp + "/run", exist_ok=True)
+        path, said = "/run/founderizer-egress-caller", "outgoing gate: the kernel's marks for its callers are "
+        self.assertEqual(getattr(vault, "EGRESS_CALLER_WHY", path), path)      # the name comes with vault.py's part
+        unsaid = "outgoing gate: root's step has not said if the kernel's marks for its callers are on"
+        self.assertEqual(self.call("health").splitlines()[-1], unsaid)
+        for text, line in (("on\n", "on"), ("off: nftables ip nat KUBE-MARK-MASQ mark 0x4000\n",
+                                            "off: nftables ip nat KUBE-MARK-MASQ mark 0x4000"),
+                           ("off: a\x1b[2Jb\n", "off: a?[2Jb"), ("off: " + "x" * 900, "off: " + "x" * 195)):
+            self.put(path, text)
+            self.assertEqual(self.call("health").splitlines()[-1], said + line)
+        for text in ("", "on and more\n", "one\n", "yes\n", "off\n"):
+            self.put(path, text)
+            self.assertEqual(self.call("health").splitlines()[-1], unsaid)
+
     def test_a_journal_that_does_not_answer_fails_no_other_part(self):
         def tail_count(argv, keep=ROOT.HEALTH_LINES, timeout=ROOT.HEALTH_WAIT):
             return 124, 0, []
@@ -7799,6 +7820,1660 @@ class AppVhost(AppShape):
         self.assertEqual(self.sticky, {"/etc/nginx/sites-enabled"})
         self.failing, self.nginx = None, [(0, 'nginx: [warn] an old warning')]
         self.assertIn("serves shop.example.com", self.vhost())        # an old warning is not this vhost's
+
+
+class HubUserManager:
+    """The systemd of the hub's user, as a stand-in for hub_systemctl: it reads the unit's file at a daemon-reload, and
+    a restart gives a process that runs by the text that it read then. As the real one does (measured on systemd 255), a
+    reload moves Type at once, and WatchdogUSec only with the next process."""
+
+    def __init__(self, path):
+        self.path, self.asked, self.pid, self.began = path, [], 1200, 50.0
+        self.state, self.answers, self.reads, self.takes = "active", True, True, True
+        self.starts, self.load = lambda text: True, "loaded"        # does the hub come up with this text
+        self.drop_ins, self.fragment, self.at_reload = None, path, lambda: None
+        self.trouble = lambda word: None        # an answer of its own to a question, in place of the right one
+        self.hides = ()                         # the names that its right answer leaves out
+        self.loaded = self.process = self.disk()
+
+    def by_itself(self):
+        "The hub ended, and systemd started it again by itself (Restart=always)."
+        self.process, self.pid = self.loaded, self.pid + 1
+
+    def disk(self):
+        with contextlib.suppress(OSError), open(self.path, encoding="utf-8") as f:
+            return f.read()
+        return None
+
+    def held(self):
+        if self.drop_ins is not None:
+            return self.drop_ins
+        folder = self.path + ".d"
+        return [os.path.join(folder, one) for one in sorted(os.listdir(folder))] if os.path.isdir(folder) else []
+
+    def __call__(self, *words):
+        if not self.reads:
+            return 1, "Failed to connect to bus"
+        self.asked.append(words[0])
+        own = self.trouble(words[0])
+        if own:
+            if words[0] == "show":
+                self.asked.pop()
+            return own
+        if words[0] == "daemon-reload":
+            self.at_reload()
+            if self.takes:
+                self.loaded = self.disk()
+            return (0, "") if self.takes else (1, "no")
+        if words[0] == "restart":
+            assert words == ("restart", "--no-block", "fleet-hub.service"), words
+            self.process, self.pid = self.loaded, self.pid + 1
+            self.answers = self.starts(self.loaded)
+            self.state = "active" if self.answers else "activating"
+            return 0, ""
+        assert words[0] == "show" and words[2] == "fleet-hub.service", words
+        self.asked.pop()
+        loaded, process = self.loaded or "", self.process or ""
+        rows = {"Type": "notify" if "\nType=notify\n" in loaded else "simple",
+                "NotifyAccess": "main" if "\nNotifyAccess=main\n" in loaded else "none",
+                "WatchdogUSec": "1min 30s" if "\nWatchdogSec=90\n" in process else "0", "WatchdogTimestamp": "",
+                "NRestarts": "0", "MainPID": str(self.pid), "ActiveState": self.state,
+                "ActiveEnterTimestamp": "Wed 2026-12-23 00:24:24 UTC",
+                "NeedDaemonReload": "no" if self.loaded == self.disk() else "yes", "FragmentPath": self.fragment,
+                "DropInPaths": " ".join(self.held()), "LoadState": self.load,
+                "ExecMainStartTimestampMonotonic": str(int(self.began * 1e6))}
+        assert words[1] == "--property=" + ",".join(rows), words[1]
+        return 0, "".join(f"{name}={value}\n" for name, value in rows.items() if name not in self.hides)
+
+
+class HubUnitForm(HostCase):
+    """The form hub-unit show|now|before: the unit of the hub's own service, on a hub whose unit has a drop-in file. The
+    hub's user, its systemd and the clock are stand-ins; the unit, its folder and the code that makes its text (this
+    folder's lifecycle.py) are files. HubUnitLive runs the whole way against a real systemd."""
+    PORT = 8765
+    SECRET = "VALUE-9f31c7"                     # the value of each setting here: no answer and no line may hold it
+    SETTING = "FOUNDERIZER_CONTROL_SIGN_SOCKET"
+    GOOD = f"# the hub's signer\n[Service]\nEnvironment={SETTING}=/run/{SECRET}/ask.sock\n"
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.tmp + "/home/hub-user"
+        self.unit = self.home + "/.config/systemd/user/fleet-hub.service"
+        self.drop_in = self.unit + ".d/10-control-signer.conf"
+        self.part = self.home + "/.fleet/pilot.db.restore.part"
+        self.RUNS = self.part + " is there: a restore of the hub's records runs, or was cut before its end"
+        self.GATE = self.RUNS + ". A person decides"        # the restart's own look
+        os.makedirs(os.path.dirname(self.drop_in))
+        os.mkdir(self.home + "/.fleet")
+        os.mkdir(self.tmp + "/passing")
+        self.kit = os.path.dirname(os.path.realpath(lifecycle.__file__))
+        self.release = lifecycle.hub_unit(self.kit, "/usr/bin/python3", self.home)
+        self.earlier = lifecycle.hub_units_before(self.kit, "/usr/bin/python3", self.home)
+        self.write(self.unit, self.earlier[2])
+        self.write(self.drop_in, self.GOOD)
+        self.manager = HubUserManager(self.unit)
+        self.clock, self.systemctl = 1000.0, ROOT.hub_systemctl
+        self.booted = time.time() - self.clock      # the clock of the files goes with the one of the processes
+
+        def sleep(seconds):
+            self.clock += seconds
+        fake = types.SimpleNamespace(monotonic=lambda: self.clock, sleep=sleep, strftime=time.strftime,
+                                     gmtime=time.gmtime, time=lambda: self.booted + self.clock)
+        for patcher in (patch.object(ROOT, "hub_systemctl", lambda *words: self.manager(*words)),
+                        patch.object(ROOT, "hub_answers", lambda port: port == self.PORT and self.manager.answers),
+                        patch.object(ROOT, "time", fake),
+                        patch.object(ROOT.tempfile, "gettempdir", lambda: self.tmp + "/passing"),
+                        patch.object(ROOT.os, "geteuid", lambda uid=os.geteuid() or 1003: uid),
+                        patch.dict(os.environ, {"HOME": self.home})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def write(path, text):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def tree(self):
+        "{path: (its lstat's mode, its bytes or its link's words)} of the home of the hub's user."
+        found = {}
+        for folder, dirs, files in os.walk(self.home):
+            for path in (os.path.join(folder, name) for name in dirs + files):
+                bits = os.lstat(path).st_mode
+                body = os.readlink(path) if stat.S_ISLNK(bits) else None
+                if stat.S_ISREG(bits):
+                    with open(path, "rb") as f:
+                        body = f.read()
+                found[path] = (bits, body)
+        return found
+
+    def run_as_the_hub(self, word):
+        "(exit status, lines) of the part that the hub's user runs. No line of any run holds a setting's value."
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = ROOT.main(["ops-root", "--hub-unit", word, str(self.PORT)])
+        self.assertNotIn(self.SECRET, out.getvalue())
+        lines = out.getvalue().splitlines()
+        if word != "show" and status != 3:
+            self.assertRegex(lines[0], rf"^\d{{4}}-\d\d-\d\d \d\d:\d\d:\d\d hub-unit {word} begins$")
+        return status, lines
+
+    def stops(self, word, why):
+        "A stop: the reason is the last word, and no file changed and systemd was asked for nothing but its state."
+        before = self.tree()
+        status, lines = self.run_as_the_hub(word)
+        self.assertEqual((status, self.manager.asked), (3, []), lines)
+        self.assertRegex(lines[-1], rf"^[0-9: -]{{19}} refused: .*{why}.*\. Nothing changed$")
+        self.assertEqual(self.tree(), before)
+
+    def no_answer(self, word, times, after=0):
+        "systemd gives no answer to so many questions of this word, from its reload number after on."
+        manager, left = self.manager, [times]
+
+        def trouble(asked):
+            if asked == word and left[0] and manager.asked.count("daemon-reload") >= after:
+                left[0] -= 1
+                return 1, "Failed to connect to bus"
+        manager.trouble = trouble
+
+    def fresh(self, text=None):
+        "A hub that runs by this text of its unit; with none, by the text of before the watchdog."
+        self.write(self.unit, text or self.earlier[2])
+        self.write(self.drop_in, self.GOOD)
+        self.manager = HubUserManager(self.unit)
+
+    def restore_begins(self):
+        "The hub's process of this moment starts to write the records of a restore."
+        path = self.home + "/.fleet/pilot.db.restore.part"
+        self.write(path, "")
+        os.utime(path, (self.booted + self.clock + 0.5,) * 2)
+
+    def full_disk(self, after):
+        "From the first question of this word on, no file can be made beside the unit."
+        manager, mkstemp = self.manager, tempfile.mkstemp
+
+        def made(*args, **more):
+            if after in manager.asked:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return mkstemp(*args, **more)
+        return patch.object(ROOT.tempfile, "mkstemp", made)
+
+    def ends(self, word, asked, text, pid, last):
+        "A run that fails: what it asked of systemd, the text and the process that it leaves, and its whole last line."
+        status, lines = self.run_as_the_hub(word)
+        manager = self.manager
+        self.assertEqual((status, manager.asked, manager.pid), (1, asked, pid), lines)
+        self.assertEqual(lines[-1][20:], "failed: " + last)
+        self.assertEqual((manager.disk() == text, manager.loaded == text), (True, True), lines)
+        self.assertEqual([one for one in os.listdir(os.path.dirname(self.unit)) if one[0] == "."], [])
+
+    # -- the door and the host
+
+    def test_the_door_gives_it_to_a_rule_only_server_as_a_rule_that_writes(self):
+        f = ROOT.FORMS["hub-unit"]
+        self.assertEqual((f["kind"], f["write"], f["window"], f["reboot"]), ("rule", True, None, False))
+
+        def decide(level, *args):
+            return door_targets.decide(
+                {"agents": {"ops-one": {"business": "shop", "servers": {"web-1": level}}},
+                 "hosts": {"web-1": {"business": "fleet", "mode": "rule-only", "kind": "fleet"}}},
+                "ops-one", "web-1", "hub-unit", list(args))
+        for word in ("show", "now", "before"):
+            d = decide("fix", word)
+            self.assertEqual((d.kind, d.write, d.form, d.args), ("rule", True, "hub-unit", [word]))
+            self.assertEqual(decide("read", word).kind, "refused")
+        for args in ((), ("show", "now"), ("status",)):         # the door's own table says no: no host is asked
+            self.assertEqual(decide("fix", *args).kind, "refused")
+        with self.assertRaisesRegex(ROOT.Refused, "hub-unit takes nothing on stdin"):
+            self.call("hub-unit", "show", data=b"x")
+
+    def test_it_takes_one_word_and_no_other(self):
+        for args in ([], ["show", "now"], ["now", "now"], ["now", ""], [""], ["NOW"], ["now "], ["back"], ["--now"],
+                     ["fleet-hub.service"], ["../now"]):
+            with self.subTest(args=args), self.assertRaisesRegex(ROOT.Refused, "hub-unit takes one word"):
+                ROOT.check_args("hub-unit", args)
+        for word in ("show", "now", "before"):
+            self.assertEqual(ROOT.check_args("hub-unit", [word]), [word])
+
+    def on_the_hub(self, conf=None, uid=4321):
+        "This host has the file of the hub's server, and pwd knows the hub's user."
+        os.makedirs(self.tmp + "/etc/founderizer-ports", exist_ok=True)
+        os.chmod(self.tmp + "/etc/founderizer-ports", 0o755)
+        self.put("/etc/founderizer-ports/ports.json",
+                 json.dumps({"hub": "hub-user", "hub_port": self.PORT} if conf is None else conf))
+        os.chown(self.tmp + "/etc/founderizer-ports", ROOT.os.geteuid(), -1)
+        os.chown(self.tmp + "/etc/founderizer-ports/ports.json", ROOT.os.geteuid(), -1)
+
+        def getpwnam(name):
+            if name != "hub-user":
+                raise KeyError(name)
+            return types.SimpleNamespace(pw_name=name, pw_uid=uid, pw_dir="/home/hub-user")
+        patcher = patch.object(ROOT.pwd, "getpwnam", getpwnam)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_every_host_but_the_hubs_refuses_it_and_starts_nothing(self):
+        def refused(why):
+            before = self.tree()
+            for word in ("show", "now", "before"):
+                with patch.object(ROOT, "run", side_effect=AssertionError("a program started")), \
+                        self.assertRaisesRegex(ROOT.Refused, f"{why}.*so this host is not taken as the hub's server "
+                                                             "and nothing changed"):
+                    self.call("hub-unit", word)
+            self.assertEqual(self.tree(), before)
+        refused("/etc/founderizer-ports is not on this host")
+        self.on_the_hub()
+        os.chmod(self.tmp + "/etc/founderizer-ports", 0o775)        # its group could change the file
+        refused("not root's alone")
+        os.chmod(self.tmp + "/etc/founderizer-ports", 0o755)
+        os.chmod(self.tmp + "/etc/founderizer-ports/ports.json", 0o666)
+        refused("not root's alone")
+        os.rename(self.tmp + "/etc/founderizer-ports/ports.json", self.tmp + "/etc/real.json")
+        refused("ports.json is not on this host")
+        os.symlink(self.tmp + "/etc/real.json", self.tmp + "/etc/founderizer-ports/ports.json")
+        refused("is a link")
+        os.remove(self.tmp + "/etc/founderizer-ports/ports.json")
+        for conf in ({}, [], {"hub": "nobody-here"}, {"hub": 7}, {"hub": "../hub-user"}, {"hub": None},
+                     {"hub": "hub-user", "hub_port": "8765"}, {"hub": "hub-user", "hub_port": 80},
+                     {"hub": "hub-user", "hub_port": True}):
+            with self.subTest(conf=conf):
+                self.on_the_hub(conf)
+                refused("names no user and port of a hub here")
+        self.put("/etc/founderizer-ports/ports.json", "no json")
+        refused("names no user and port of a hub here")
+        self.on_the_hub(uid=0)
+        refused("names no user and port of a hub here")
+
+    def root_side(self, word, going=(), lines=(), status=0, out="", later=None):
+        """(the answer or the error, the programs that root started) of the form's root side: systemd's answers about
+        the run's state in going (then inactive), and the lines that the journal has of runs; later: from its second
+        read on."""
+        started, states, reads = [], list(going), []
+
+        def run(argv, stdin=None, timeout=900, env=None, *, tail=0):
+            if argv[0] == "journalctl":
+                self.assertIn("_SYSTEMD_UNIT=ops-root-hub-unit.service", argv)
+                reads.append(argv)
+                return 0, "".join(f"{line}\n" for line in (lines if later is None or len(reads) == 1 else later))
+            started.append(argv)
+            return status, out
+
+        def systemctl(*words, timeout=900):
+            self.assertEqual(words, ("show", "--property=ActiveState", "ops-root-hub-unit.service"))
+            state = states.pop(0) if states else "inactive"
+            return (0, f"ActiveState={state}\n") if state else (1, "no answer")
+        with patch.object(ROOT, "run", run), patch.object(ROOT, "systemctl", systemctl):
+            try:
+                return self.call("hub-unit", word), started
+            except (ROOT.Refused, ROOT.Failed) as e:
+                return e, started
+            finally:
+                self.assertEqual(states, [], "the form ended before its run did")
+
+    ENV = ["HOME=/home/hub-user", "XDG_RUNTIME_DIR=/run/user/4321", "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "TZ=UTC"]
+    PROGRAM = ["/usr/bin/python3", "-IS", "/usr/local/sbin/ops-root", "--hub-unit"]
+    BEGINS = "2026-12-28 01:30:00 hub-unit now begins"
+
+    def test_root_starts_the_work_as_the_hubs_user_and_in_a_run_of_its_own(self):
+        """now and before are a service of the system's own that the caller does not hold (--no-block): it goes on when
+        the caller's connection ends. Root starts this file, and no code and no file of the hub's user."""
+        self.on_the_hub()
+        done = "2026-12-28 01:30:09 done: the hub runs with this release's text"
+        said, started = self.root_side("now", ["inactive", "activating", "activating", "active", "inactive"],
+                                       ["2026-12-27 01:00:00 hub-unit now begins", "2026-12-27 01:00:01 failed: old",
+                                        self.BEGINS, "2026-12-28 01:30:01 the unit has this release's text", done])
+        self.assertEqual(started, [[
+            "systemd-run", "--no-block", "--quiet", "--collect", "--unit", "ops-root-hub-unit.service", "--uid",
+            "hub-user", "--property=Type=oneshot", "--property=TimeoutStartSec=900", "--property=NoNewPrivileges=yes",
+            *("--setenv=" + one for one in self.ENV), "--", *self.PROGRAM, "now", "8765"]])
+        self.assertEqual(said, f"{self.BEGINS}\n2026-12-28 01:30:01 the unit has this release's text\n{done}")
+        said, started = self.root_side("show", out="Type=simple\nits text: earlier 3\n", lines=[self.BEGINS, done])
+        self.assertEqual(started, [["runuser", "-u", "hub-user", "--", "env", "-i", *self.ENV, *self.PROGRAM, "show",
+                                    "8765"]])
+        self.assertEqual(said, "Type=simple\nits text: earlier 3\nno run of now or before goes on\nthe newest run in "
+                               f"the journal:\n{self.BEGINS}\n{done}")
+
+    def test_root_touches_nothing_in_the_home_of_the_hubs_user(self):
+        "Bug that this prevents: a link in that home, which its user can make, leads root to another file."
+        self.on_the_hub()
+        seen, real = [], {name: getattr(os, name) for name in ("open", "lstat", "stat", "listdir", "scandir",
+                                                               "readlink")}
+
+        def watch(name):
+            def called(*args, **more):
+                seen.append(str(args[0] if args else "."))
+                return real[name](*args, **more)
+            return called
+        real_open = open
+
+        def opened(path, *args, **more):
+            seen.append(str(path))
+            return real_open(path, *args, **more)
+        patches = [patch.object(ROOT.os, name, watch(name)) for name in real]
+        patches.append(patch("builtins.open", opened))
+        for one in patches:
+            one.start()
+        try:
+            for word in ("show", "now", "before"):
+                self.root_side(word, lines=[self.BEGINS, "2026-12-28 01:30:09 done: x"])
+        finally:
+            for one in patches:
+                one.stop()
+        self.assertTrue([path for path in seen if path.endswith("/ports.json")])    # the watch sees root's reads
+        self.assertEqual([path for path in seen if "hub-user" in path or "fleet-hub" in path], [])
+
+    def test_the_runs_last_word_is_the_answer(self):
+        self.on_the_hub()
+        for last, kind, why in (("refused: a copy of the hub's records runs. Nothing changed", ROOT.Refused,
+                                 "^a copy of the hub's records runs. Nothing changed$"),
+                                ("failed: the way back is done", ROOT.Failed, "failed: the way back is done$"),
+                                ("the unit has this release's text", ROOT.Failed, "the run gave no last word")):
+            with self.subTest(last=last):
+                said, _ = self.root_side("now", ["inactive", "active"], [self.BEGINS, f"2026-12-28 01:30:09 {last}"])
+                self.assertIs(type(said), kind)
+                self.assertRegex(str(said), why)
+        said, _ = self.root_side("before")                      # systemd could not even start it: no line at all
+        self.assertRegex(str(said), "the run gave no last word")
+        self.assertIs(type(said), ROOT.Failed)
+        said, _ = self.root_side("now", status=1, out="Failed to start transient service unit")
+        self.assertEqual((type(said), str(said)), (ROOT.Failed, "Failed to start transient service unit"))
+
+    def test_one_run_at_a_time_and_show_reads_the_run_whose_caller_is_gone(self):
+        self.on_the_hub()
+        for state in ("active", "activating", "deactivating", None):        # None: systemd did not say
+            for word in ("now", "before"):
+                with self.subTest(state=state, word=word):
+                    said, started = self.root_side(word, [state])
+                    self.assertEqual((type(said), started), (ROOT.Refused, []))
+                    self.assertIn("a run of hub-unit goes on here, so this one did nothing", str(said))
+        said, _ = self.root_side("show", ["activating"], [self.BEGINS])
+        self.assertTrue(said.endswith(f"a run of now or before goes on\nthe newest run in the journal:\n"
+                                      f"{self.BEGINS}"), said)
+        back = "2026-12-28 01:32:09 failed: the hub did not start with this release's text. The way back is done"
+        said, _ = self.root_side("show", lines=[self.BEGINS, back])
+        self.assertTrue(said.endswith(f"{self.BEGINS}\n{back}"), said)
+
+    def test_show_says_when_the_newest_run_was_cut(self):
+        """Bug that this prevents: a run that ended with no last word (its time, a kill, a reboot) looked like one that
+        has said all. A line that the journal takes a moment after the run's end is no such run."""
+        self.on_the_hub()
+        cut = "\nthat run ended with no last word (done, refused or failed): something cut it, and the unit can have " \
+              "either text. The rows above give the state now"
+        lines = [self.BEGINS, "2026-12-28 01:30:01 the unit has this release's text"]
+        said, _ = self.root_side("show", lines=lines)
+        self.assertTrue(said.endswith(lines[-1] + cut), said)
+        said, _ = self.root_side("show", ["active"], lines)             # it goes on: its last word comes yet
+        self.assertTrue(said.endswith(lines[-1]), said)
+        done = "2026-12-28 01:30:09 done: the hub runs with this release's text"
+        for last in (done, "2026-12-28 01:30:09 refused: x", "2026-12-28 01:30:09 failed: x"):
+            said, _ = self.root_side("show", lines=[*lines, last])
+            self.assertTrue(said.endswith(last), said)
+        said, _ = self.root_side("show", lines=lines, later=[*lines, done])
+        self.assertTrue(said.endswith(done), said)
+        self.assertTrue(self.root_side("show")[0].endswith("no run is in the journal"))
+        self.assertIn("show waits while now or before runs", ROOT.FORMS["hub-unit"]["help"])
+
+    def test_the_part_of_the_hubs_user_never_runs_as_root(self):
+        before = self.tree()
+        for uid, words in ((0, ["now", "8765"]), (0, ["show", "8765"]), (1003, ["back", "8765"]), (1003, ["now"]),
+                           (1003, ["now", "8765", "x"]), (1003, ["now", "x"]), (1003, [])):
+            out = io.StringIO()
+            with self.subTest(uid=uid, words=words), patch.object(ROOT.os, "geteuid", lambda uid=uid: uid), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(ROOT.main(["ops-root", "--hub-unit", *words]), 3)
+            self.assertIn("never root's", out.getvalue())
+        self.assertEqual((self.tree(), self.manager.asked), (before, []))
+
+    # -- show
+
+    def test_show_gives_the_state_and_the_names_of_the_settings(self):
+        before = self.tree()
+        status, lines = self.run_as_the_hub("show")
+        self.assertEqual((status, self.manager.asked, self.tree()), (0, [], before))
+        digest = hashlib.sha256(self.earlier[2].encode()).hexdigest()
+        self.assertEqual(lines, [
+            "Type=simple", "NotifyAccess=none", "WatchdogUSec=0", "WatchdogTimestamp=", "NRestarts=0", "MainPID=1200",
+            "ActiveState=active", "ActiveEnterTimestamp=Wed 2026-12-23 00:24:24 UTC", "NeedDaemonReload=no",
+            f"FragmentPath={self.unit}", f"DropInPaths={self.drop_in}", f"the file {self.unit}: SHA-256 {digest}",
+            "its text: earlier 3", f"the drop-in {self.drop_in}: [Service], Environment {self.SETTING}",
+            "GET /health: answers", "what a restart would cut: nothing"])
+        for text, which in ((self.release, "release"), (self.earlier[0], "earlier 1"), (self.earlier[1], "earlier 2"),
+                            (self.release + f"Environment=A={self.SECRET}\n", "unknown")):
+            self.write(self.unit, text)
+            self.assertIn(f"its text: {which}", self.run_as_the_hub("show")[1])
+
+    def test_show_says_what_it_finds_where_now_would_stop(self):
+        self.write(self.unit + ".d/20-more.conf", f"[Service]\nNice=5\nEnvironment=B={self.SECRET}\n")
+        elsewhere = self.home + "/elsewhere.conf"
+        self.write(elsewhere, f"[Service]\nMemoryMax={self.SECRET}\n")
+        self.manager.drop_ins = [self.drop_in, elsewhere, "/usr/lib/systemd/user/service.d/10-any.conf"]
+        os.symlink("/etc/hostname", self.unit + ".d/30-link.conf")
+        self.manager.answers = False
+        lines = self.run_as_the_hub("show")[1]
+        self.assertIn(f"the drop-in {self.unit}.d/20-more.conf: [Service], Nice, Environment B", lines)
+        self.assertIn(f"the drop-in {elsewhere}: [Service], MemoryMax", lines)
+        self.assertIn(f"a drop-in: {self.unit}.d/30-link.conf is a link, or no plain file with a text of at most 64 "
+                      "KiB", lines)
+        self.assertFalse([line for line in lines if "10-any.conf:" in line])
+        self.assertIn("GET /health: does not answer", lines)
+        self.manager.reads = False
+        self.assertEqual(self.run_as_the_hub("show")[1][0], "systemd of the hub's user does not answer")
+
+    def test_a_drop_ins_values_are_never_named(self):
+        s = self.SECRET
+        for text, names in (
+                (f'[Service]\nEnvironment="A={s} {s}" B={s}\nEnvironment=C={s}\\\n  D={s}\n',
+                 ["[Service]", "Environment A", "Environment B", "Environment C", "Environment D"]),
+                (f"[Service]\nEnvironment={s}\nEnvironment='A={s}\nEnvironmentFile=/run/{s}\n",
+                 ["[Service]", *["Environment (a name that cannot be read)"] * 2, "EnvironmentFile"]),
+                (f"# {s}\n; {s}\n  # {s}\n[{s}]\n{s}\n{s}=1\n=\n", ["(a line that is no setting)"] * 4),
+                (f"[Service]\n# {s} \\\nEnvironment=A={s}\n", ["[Service]", "Environment A"]),
+                (f"[Service]\r\n# {s}\rNice={s}\r\nEnvironment=A={s} \\\r\n B={s}\0MemoryMax={s}\n",
+                 ["[Service]", "Nice", "Environment A", "Environment B", "MemoryMax"]), ("", [])):
+            with self.subTest(text=text):
+                self.assertEqual(ROOT.hub_settings(text), names)
+                self.assertNotIn(s, str(ROOT.hub_settings(text)))
+
+    # -- now: the stops
+
+    def test_now_stops_at_a_text_that_no_release_wrote(self):
+        for text in (self.earlier[2] + "Nice=5\n", self.earlier[2].replace("Type=simple", "Type=exec"),
+                     self.release.replace(self.home, "/home/other"), self.release * 9):
+            self.write(self.unit, text)
+            self.stops("now", "has a text that no release wrote|gives no text to compare with")
+        code = self.tmp + "/code"
+        os.mkdir(code)
+        for body in (None, f"raise RuntimeError({self.SECRET!r})\n", f"import {self.SECRET.replace('-', '_')}\n",
+                     "hub_unit = None\n"):
+            if body:
+                self.write(code + "/lifecycle.py", body)
+            self.write(self.unit, self.earlier[2].replace(self.kit, code))
+            self.stops("now", "gives no text to compare with")
+        self.write(self.unit, "")
+        self.stops("now", "gives no text to compare with")
+        os.remove(self.unit)
+        self.stops("now", "is a link, or no plain file with a text")
+
+    def test_now_stops_at_a_link_and_at_another_file(self):
+        os.rename(self.unit, self.home + "/real")
+        os.symlink(self.home + "/real", self.unit)
+        self.stops("now", "fleet-hub.service is a link, or no plain file with a text")
+        self.stops("before", "fleet-hub.service is a link, or no plain file with a text")
+        os.remove(self.unit)
+        os.rename(self.home + "/real", self.unit)
+        self.manager.fragment = "/run/user/4321/systemd/transient/fleet-hub.service"
+        self.stops("now", "systemd reads the hub's unit from another file")
+        self.manager.fragment = ""                                  # systemd knows no such unit
+        self.stops("before", "systemd reads the hub's unit from another file")
+        self.manager.fragment = self.unit
+        os.rename(self.unit + ".d", self.home + "/folder")
+        os.symlink(self.home + "/folder", self.unit + ".d")
+        self.stops("now", "fleet-hub.service.d is a link, or no folder")
+        self.stops("before", "fleet-hub.service.d is a link, or no folder")
+        os.remove(self.unit + ".d")
+        os.rename(self.home + "/folder", self.unit + ".d")
+        os.rename(self.drop_in, self.home + "/conf")
+        os.symlink(self.home + "/conf", self.drop_in)
+        self.stops("now", "10-control-signer.conf is a link, or no plain file with a text")
+
+    def test_now_stops_at_a_second_drop_in_and_at_none(self):
+        second = self.unit + ".d/20-more.conf"
+        self.write(second, "[Service]\nNice=5\n")
+        self.stops("now", "10-control-signer.conf is not the only drop-in file")
+        self.manager.drop_ins = [self.drop_in]                      # systemd has not read the second one yet
+        self.stops("now", "10-control-signer.conf is not the only drop-in file")
+        os.remove(second)
+        self.manager.drop_ins = [self.drop_in, "/etc/systemd/user/fleet-hub.service.d/90-other.conf"]
+        self.stops("now", "10-control-signer.conf is not the only drop-in file")
+        self.manager.drop_ins = None
+        os.rename(self.drop_in, self.unit + ".d/11-control-signer.conf")
+        self.stops("now", "10-control-signer.conf is not the only drop-in file")
+        os.remove(self.unit + ".d/11-control-signer.conf")
+        for word in ("now", "before"):                              # such a hub writes its unit itself
+            self.stops(word, "has no drop-in file: such a hub writes its unit itself, at its start")
+        self.write(self.drop_in, self.GOOD)
+        self.manager.drop_ins = [self.drop_in, "/usr/lib/systemd/user/service.d/10-any.conf"]   # of a system package
+        self.assertEqual(self.run_as_the_hub("now")[0], 0)
+
+    def test_now_stops_at_another_setting(self):
+        name, value = self.SETTING, f"/run/{self.SECRET}/ask.sock"
+        for body in (f"[Service]\nEnvironment=FOUNDERIZER_OTHER={value}\n", f"[Service]\nEnvironment={name}2={value}\n",
+                     f"[Service]\nEnvironment={name}={value} B={value}\n",
+                     f"[Service]\nEnvironment={name}={value}\nEnvironment=B={value}\n",
+                     f"[Service]\nEnvironment={name}={value}\nEnvironment={name}={value}\n",
+                     f"[Service]\nEnvironment={name}={value}\nWatchdogSec=0\n",
+                     f"[Service]\nEnvironment={name}={value}\\\n B={value}\n",
+                     f"[Service]\n[Unit]\nEnvironment={name}={value}\n", f"[Unit]\nEnvironment={name}={value}\n",
+                     f"Environment={name}={value}\n", f"[Service]\nEnvironment={name}=\n",
+                     f"[Service]\nEnvironmentFile=/run/{self.SECRET}\n", "[Service]\n", ""):
+            with self.subTest(body=body):
+                self.write(self.drop_in, body)
+                self.stops("now", f"10-control-signer.conf sets something else than {name} alone")
+        for body in (f'[Service]\nEnvironment="{name}={value}"\n', f"\n; x\n[Service]\n\nEnvironment = {name}={value}"):
+            with self.subTest(body=body):
+                self.write(self.unit, self.earlier[2])
+                self.write(self.drop_in, body)
+                self.manager = HubUserManager(self.unit)
+                self.assertEqual(self.run_as_the_hub("now")[0], 0)
+
+    def test_now_stops_while_a_release_a_copy_or_a_restore_runs(self):
+        """A folder counts from the start of the hub's own process on: an older one is what a stopped hub left, and one
+        of another user, or a file or a link with such a name, is no work of the hub."""
+        born = time.time() - self.clock + self.manager.began
+        for folder, name, why in ((self.home + "/.fleet", "founderizer-copy-ab12", "a copy of the hub's records runs"),
+                                  (self.tmp + "/passing", "founderizer-release-ab12", "a release of the hub runs"),
+                                  (self.tmp + "/passing", "founderizer-bundle-ab12", "a release of the hub runs")):
+            path = os.path.join(folder, name)
+            os.mkdir(path)
+            os.chown(path, ROOT.os.geteuid(), -1)
+            self.stops("now", why)
+            self.write(self.unit, self.release)         # which before would change
+            self.manager = HubUserManager(self.unit)
+            self.stops("before", why)
+            self.write(self.unit, self.earlier[2])
+            self.manager = HubUserManager(self.unit)
+            os.utime(path, (born - 60, born - 60))
+            self.assertEqual(ROOT.hub_busy(ROOT.hub_shown()), [])
+            os.utime(path, (born + 60, born + 60))
+            self.assertEqual(ROOT.hub_busy(ROOT.hub_shown()), [why])
+            with patch.object(ROOT.os, "geteuid", lambda: 77):
+                self.assertEqual(ROOT.hub_busy(ROOT.hub_shown()), [])
+            os.rmdir(path)
+            os.symlink("/", path)
+            self.assertEqual(ROOT.hub_busy(ROOT.hub_shown()), [])
+            os.remove(path)
+        for name, why in (("pilot.db.restore", "a restore of the hub's records waits for the hub's next start"),
+                          ("pilot.db.restore.part", re.escape(self.RUNS))):
+            self.write(f"{self.home}/.fleet/{name}", "")
+            self.stops("now", why)
+            os.remove(f"{self.home}/.fleet/{name}")
+        os.rename(self.home + "/.fleet", self.home + "/.gone")
+        self.stops("now", "so a copy or a release would not be seen")
+
+    def test_a_file_is_compared_by_its_bytes_and_as_a_whole(self):
+        """Bugs that this prevents: a unit with other line ends passed as the release's text, a drop-in's setting behind
+        a lone carriage return or a zero byte, each of which ends a line for systemd, was a comment to now, and of a
+        file above the limit only the first part was read."""
+        self.write(self.unit, self.earlier[2].replace("\n", "\r\n"))
+        self.stops("now", "has a text that no release wrote|gives no text to compare with")
+        self.write(self.unit, self.earlier[2].replace("[Install]\n", "[Install]\r\n"))
+        for word in ("now", "before"):
+            self.stops(word, "has a text that no release wrote")
+        with open(self.unit, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        lines = self.run_as_the_hub("show")[1]
+        self.assertIn(f"the file {self.unit}: SHA-256 {digest}", lines)
+        self.assertIn("its text: unknown", lines)
+        self.write(self.unit, self.earlier[2])
+        for body in (f"{self.GOOD}# x\rNice=5\n", f"{self.GOOD}; x\0Nice=5\n",
+                     self.GOOD.replace(".sock", ".so\0Nice=5"), self.GOOD.replace(".sock", ".so\rNice=5")):
+            self.write(self.drop_in, body)
+            self.stops("now", "10-control-signer.conf sets something else than")
+        limit = 64 * 1024
+        self.write(self.drop_in, f"{self.GOOD}#{'x' * limit}\nNice=5\n")
+        self.stops("now", "10-control-signer.conf is a link, or no plain file with a text of at most 64 KiB")
+        self.write(self.drop_in, self.GOOD + "#" * (limit - len(self.GOOD)))        # the last size that is read
+        self.assertEqual(self.run_as_the_hub("now")[0], 0)
+
+    def test_now_stops_when_the_hub_or_its_systemd_does_not_answer(self):
+        self.manager.answers = False
+        self.stops("now", "the hub does not answer GET /health")
+        self.manager.answers, self.manager.reads = True, False
+        self.stops("now", "systemd of the hub's user does not answer")
+        self.stops("before", "systemd of the hub's user does not answer")
+
+    # -- now: the start, and the way back
+
+    def test_now_writes_the_releases_text_and_restarts_the_hub_once(self):
+        os.chmod(self.unit, 0o640)
+        for at, text in enumerate(self.earlier):
+            with self.subTest(earlier=at + 1):
+                self.write(self.unit, text)
+                self.manager, before = HubUserManager(self.unit), self.tree()
+                status, lines = self.run_as_the_hub("now")
+                self.assertEqual((status, self.manager.asked), (0, ["daemon-reload", "restart"]), lines)
+                self.assertEqual(self.tree(), {**before, self.unit: (stat.S_IFREG | 0o640, self.release.encode())})
+                self.assertRegex(lines[-1], "^[0-9: -]{19} done: the hub runs with this release's text$")
+                for row in ("Type=notify", "NotifyAccess=main", "WatchdogUSec=1min 30s", "MainPID=1201",
+                            "NeedDaemonReload=no", "its text: release"):
+                    self.assertIn(row, [line[20:] for line in lines])
+
+    def test_a_second_now_says_so_and_restarts_nothing(self):
+        self.run_as_the_hub("now")
+        self.manager.asked.clear()
+        held, before = os.lstat(self.unit), self.tree()
+        status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, self.manager.asked, self.tree()), (0, [], before))
+        self.assertEqual(os.lstat(self.unit).st_ino, held.st_ino)
+        self.assertRegex(lines[-1], "done: the hub runs with this release's text already: nothing changed and "
+                                    "nothing restarted$")
+        self.manager.answers = False                    # the text is there, and no hub that works: that is not "done"
+        self.stops("now", "the hub does not answer GET /health")
+
+    def test_a_text_that_no_process_runs_by_yet_is_not_already_there(self):
+        """The unit has the release's text and systemd read it, but the hub's process is from before: its watchdog is
+        off (WatchdogUSec=0), so now restarts it. The same when systemd did not read the file yet."""
+        for loads in (True, False):
+            with self.subTest(loads=loads):
+                self.write(self.unit, self.earlier[2])
+                self.manager = HubUserManager(self.unit)
+                self.write(self.unit, self.release)
+                if loads:
+                    self.manager.loaded = self.release
+                status, lines = self.run_as_the_hub("now")
+                self.assertEqual((status, self.manager.asked), (0, ["daemon-reload", "restart"]), lines)
+                self.assertIn("WatchdogUSec=1min 30s", [line[20:] for line in lines])
+
+    def test_a_hub_that_does_not_start_in_time_gets_its_earlier_text_back(self):
+        self.manager.starts = lambda text: text != self.release
+        before, begun = self.tree(), self.clock
+        status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, self.manager.asked), (1, ["daemon-reload", "restart"] * 2), lines)
+        self.assertEqual(self.tree(), before)               # which was the text of before the watchdog
+        self.assertTrue(120 <= self.clock - begun < 130, self.clock - begun)
+        said = [line[20:] for line in lines]
+        self.assertIn("the hub did not answer as a new process within 120 seconds: the way back begins", said)
+        self.assertEqual(said[-1], "failed: the hub did not answer as a new process within 120 seconds. The way back "
+                                   "is done: it runs with the text of before the watchdog")
+        for row in ("WatchdogUSec=0", "MainPID=1202", "its text: earlier 3", "GET /health: answers"):
+            self.assertIn(row, said)
+
+    def test_an_old_process_that_still_answers_is_no_start(self):
+        "A restart that systemd takes and does not do: the hub answers, but as the process of before."
+        manager = self.manager
+
+        def deaf(*words):
+            if words[0] == "restart":
+                manager.asked.append("restart")
+                return 0, ""
+            return manager(*words)
+        with patch.object(ROOT, "hub_systemctl", deaf):
+            status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, manager.asked), (1, ["daemon-reload", "restart"] * 2))
+        self.assertRegex(lines[-1], "the way back failed too: the hub did not answer as a new process within 120 "
+                                    "seconds. The hub needs a person now$")
+        self.fresh()
+        manager = self.manager
+
+        def begins(word):                       # the process of before is the one of the last look, not of the first
+            if word == "show" and manager.asked == ["daemon-reload", word] and manager.pid == 1200:
+                manager.by_itself()
+            return (0, "") if word == "restart" and manager.pid == 1201 and manager.asked.count(word) == 1 else None
+        manager.trouble = begins
+        status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, manager.asked, manager.pid), (1, ["daemon-reload", "restart"] * 2, 1202), lines)
+        self.assertRegex(lines[-1], "The way back is done: it runs with the text of before the watchdog$")
+
+    def test_a_process_that_does_not_stay_is_no_start(self):
+        "An answer counts only of a process that systemd names, and that is still there and active after it."
+        def none(asks):
+            self.manager.pid = 0
+
+        def another(asks):
+            self.manager.pid += asks
+
+        def stops(asks):
+            self.manager.state = "deactivating" if asks else "active"
+        for change in (none, another, stops):
+            with self.subTest(change=change.__name__):
+                self.fresh()
+
+                def starts(text, change=change):
+                    if text == self.release:
+                        change(False)
+                    return True
+
+                def answers(port, change=change):
+                    if self.manager.process == self.release:
+                        change(True)
+                    return True
+                self.manager.starts = starts
+                with patch.object(ROOT, "hub_answers", answers):
+                    status, lines = self.run_as_the_hub("now")
+                self.assertEqual((status, self.manager.asked, self.manager.process),
+                                 (1, ["daemon-reload", "restart"] * 2, self.earlier[2]), lines)
+                self.assertRegex(lines[-1], "The way back is done: it runs with the text of before the watchdog$")
+
+    def test_a_way_back_that_fails_too_says_that_a_person_is_needed(self):
+        self.manager.starts, begun = lambda text: False, self.clock
+        status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, self.manager.asked), (1, ["daemon-reload", "restart"] * 2))
+        self.assertTrue(240 <= self.clock - begun < 260, self.clock - begun)
+        self.assertRegex(lines[-1], "^[0-9: -]{19} failed: the hub did not answer as a new process within 120 seconds, "
+                                    "and the way back failed too: .* The hub needs a person now$")
+        self.assertEqual(self.manager.disk(), self.earlier[2])
+
+    def test_a_look_that_breaks_does_not_stop_the_way_back(self):
+        "Bug that this prevents: an error in the wait for the hub ended the run with the new text and no hub."
+        asked = []
+
+        def answers(port):
+            if self.manager.pid == 1201:
+                asked.append(port)
+                raise MemoryError(self.SECRET)
+            return self.manager.answers
+        with patch.object(ROOT, "hub_answers", answers):
+            status, lines = self.run_as_the_hub("now")
+        self.assertGreater(len(asked), 50)
+        self.assertEqual((status, self.manager.asked), (1, ["daemon-reload", "restart"] * 2))
+        self.assertRegex(lines[-1], "The way back is done")
+
+    def test_nothing_restarts_when_systemd_does_not_take_the_text(self):
+        """The unit's text goes back, and the hub was never restarted: systemd that does not read its units again, one
+        that does not hold the unit as loaded, a drop-in file that came in this moment, and a disk that is full."""
+        def second():
+            self.write(self.unit + ".d/20-more.conf", "[Service]\nNice=5\n")
+
+        for change, why in ((lambda: setattr(self.manager, "takes", False), "systemd did not read its units again"),
+                            (lambda: setattr(self.manager, "load", "bad-setting"), "does not hold .* as loaded"),
+                            (lambda: setattr(self.manager, "at_reload", second), "holds another drop-in file")):
+            with self.subTest(why=why):
+                self.write(self.unit, self.earlier[1])
+                self.manager = HubUserManager(self.unit)
+                change()
+                status, lines = self.run_as_the_hub("now")
+                self.assertEqual((status, set(self.manager.asked)), (1, {"daemon-reload"}), lines)
+                self.assertRegex(lines[-1], rf"failed: .*{why}.*\. The hub was not restarted\. Its (unit|text)")
+                with open(self.unit) as f:
+                    self.assertEqual(f.read(), self.earlier[1])
+        os.remove(self.unit + ".d/20-more.conf")
+        self.manager, before = HubUserManager(self.unit), self.tree()
+        with patch.object(ROOT.os, "replace", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, set(self.manager.asked)), (1, {"daemon-reload"}))
+        self.assertRegex(lines[-1], r"could not be written \(No space left on device\)\. The hub was not restarted\. "
+                                    "Its unit has its text of before$")
+        self.assertEqual(self.tree(), before)               # and no half file stays
+        self.manager.asked.clear()
+        with patch.object(ROOT.tempfile, "mkstemp", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            for word in ("now", "before"):
+                self.stops(word, r"no file could be written beside .* \(No space left on device\)")
+                self.fresh(self.release)
+        # every text is written, and whole, before the first rename, and not the first text alone
+        for of, name, full in ((ROOT.tempfile, "mkstemp", 2), (ROOT.tempfile, "mkstemp", 3), (ROOT.os, "fsync", 2)):
+            with self.subTest(name=name, full=full):
+                self.fresh(self.earlier[1])
+                real, made = getattr(of, name), []
+
+                def one_fails(*args, real=real, made=made, full=full, **more):
+                    made.append(args)
+                    if len(made) == full:
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return real(*args, **more)
+                with patch.object(of, name, one_fails):
+                    self.stops("now", r"no file could be written beside .* \(No space left on device\)")
+                self.assertEqual(len(made), full)
+
+    def test_what_begins_before_the_restart_stops_it(self):
+        """Bug that this prevents: now asked what goes on in the hub, wrote, and restarted, and what began in between
+        was cut. The drop-in file is read again too: its name alone does not say what it sets."""
+        def changed():
+            self.write(self.drop_in, f"[Service]\nEnvironment=OTHER={self.SECRET}\n")
+
+        def linked():
+            os.rename(self.drop_in, self.home + "/elsewhere")
+            os.symlink(self.home + "/elsewhere", self.drop_in)
+
+        def folder(path):
+            def made():
+                os.makedirs(path, exist_ok=True)
+                os.chown(path, ROOT.os.geteuid(), -1)
+            return made
+        for begins, why in ((folder(self.home + "/.fleet/founderizer-copy-ab12"), "a copy of the hub's records runs"),
+                            (folder(self.tmp + "/passing/founderizer-bundle-ab12"), "a release of the hub runs"),
+                            (folder(self.home + "/.fleet/pilot.db.restore.part"),
+                             "a restore of the hub's records runs"),
+                            (changed, "10-control-signer.conf has another text now"),
+                            (linked, "systemd holds another drop-in file|is a link")):
+            with self.subTest(why=why):
+                self.fresh()
+                held = self.tree()
+                self.manager.at_reload = lambda begins=begins: self.manager.asked == ["daemon-reload"] and begins()
+                status, lines = self.run_as_the_hub("now")
+                for path in (self.home + "/.fleet/founderizer-copy-ab12", self.tmp + "/passing/founderizer-bundle-ab12",
+                             self.home + "/.fleet/pilot.db.restore.part"):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.rmdir(path)
+                self.assertEqual((status, self.manager.asked, self.manager.pid), (1, ["daemon-reload"] * 2, 1200),
+                                 lines)
+                self.assertRegex(lines[-1], f"failed: .*({why}).*\\. The hub was not restarted\\. Its unit has its "
+                                            "text of before$")
+                self.assertEqual(self.tree()[self.unit], held[self.unit])
+                if os.path.islink(self.drop_in):
+                    os.remove(self.drop_in)
+        self.fresh()
+        busy, asked = ROOT.hub_busy, []
+
+        def breaks(shown):
+            asked.append(shown)
+            if len(asked) == 2:
+                raise ValueError(self.SECRET)
+            return busy(shown)
+        with patch.object(ROOT, "hub_busy", breaks):
+            status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, self.manager.asked), (1, ["daemon-reload"] * 2), lines)
+        self.assertRegex(lines[-1], "ValueError in the last look before the restart. The hub was not restarted")
+
+    OTHER = "At the last look the hub was another process than before (MainPID 1201, active). Its unit has "
+
+    def test_a_restore_that_begins_later_is_not_cut(self):
+        """Bug that this prevents: the looks before a restart did not hold on each way to it, so a restore that began
+        after the last of them was cut. The restart itself looks now. And the unit keeps the text by which the hub's
+        process runs: under the text of before, systemd ends a process that has the watchdog."""
+        def changed():
+            self.write(self.drop_in, f"[Service]\nEnvironment=OTHER={self.SECRET}\n")
+
+        for begins, why in ((self.restore_begins, self.RUNS),
+                            (changed, "10-control-signer.conf has another text now")):
+            with self.subTest("now, and systemd starts the hub again by itself with the new text", why=why):
+                self.fresh()
+
+                def again(word, manager=self.manager, begins=begins):
+                    if word == "show" and manager.asked == ["daemon-reload", word] and manager.pid == 1200:
+                        manager.by_itself()
+                        begins()
+                self.manager.trouble = again
+                self.ends("now", ["daemon-reload"] * 2, self.release, 1201,
+                          f"{why}. {self.OTHER}this release's text, by which it runs")
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(self.home + "/.fleet/pilot.db.restore.part")
+
+        def copy():
+            os.makedirs(self.home + "/.fleet/founderizer-copy-ab12", exist_ok=True)
+            os.chown(self.home + "/.fleet/founderizer-copy-ab12", ROOT.os.geteuid(), -1)
+        for answers, begins, why in ((True, self.restore_begins, self.RUNS), (False, self.restore_begins, self.GATE),
+                                     (True, copy, "a copy of the hub's records runs")):
+            with self.subTest("before, during its reload", answers=answers, why=why):
+                self.fresh(self.release)
+                self.manager.answers, self.manager.at_reload = answers, begins
+                with self.full_disk(after="daemon-reload"):
+                    self.ends("before", ["daemon-reload"] * 2, self.release, 1200,
+                              f"{why}. The hub was not restarted. Its unit has this release's text")
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(self.home + "/.fleet/pilot.db.restore.part")
+
+    def test_a_way_back_does_not_cut_a_restore(self):
+        """The new hub is silent and a restore runs in it, from before the way back or from one of its tries on. A disk
+        that is full by then changes nothing: the release's text has a second spare."""
+        for tries in (1, 2, 5):
+            with self.subTest(tries=tries):
+                self.fresh()
+                manager = self.manager
+
+                def refuses(word, manager=manager, tries=tries):
+                    if word == "daemon-reload" and manager.asked.count(word) == 1 + tries:
+                        self.restore_begins()
+                    return (1, "") if word == "restart" and manager.asked.count(word) > 1 else None
+                manager.trouble = refuses
+                with patch.object(ROOT, "hub_answers", lambda port, manager=manager: manager.pid == 1200), \
+                        self.full_disk(after="restart"):
+                    self.ends("now", ["daemon-reload", "restart"] * tries + ["daemon-reload"] * 2, self.release, 1201,
+                              f"{self.GATE}. {self.OTHER}this release's text, by which it runs")
+            os.remove(self.home + "/.fleet/pilot.db.restore.part")
+
+    def test_a_restores_file_of_any_age_stops_the_way_back_of_an_active_hub_alone(self):
+        """A file from before the hub's process stops it too: a hub removes such a file before it says that it is ready,
+        so beside an active one it is there only when that failed, and the watchdog ends a hub that hangs. With no
+        active process there is no restore to cut, and the hub would stay down."""
+        part, hidden = self.home + "/.fleet/pilot.db.restore.part", ("ExecMainStartTimestampMonotonic",)
+        for state, hides in (("active", ()), ("activating", ()), ("active", hidden)):
+            with self.subTest(state=state, hides=hides):
+                self.fresh()
+                manager = self.manager
+
+                def cut(word, manager=manager, state=state, hides=hides):
+                    if word == "restart" and manager.asked.count(word) == 1:
+                        self.restore_begins()
+                        manager.began = self.clock + (1 if state == "active" else 0)
+                        if hides:
+                            os.utime(part, (self.booted - 60,) * 2)
+                    if word == "show" and manager.pid == 1201:
+                        manager.state = state
+                manager.hides, manager.trouble = hides, cut
+                with patch.object(ROOT, "hub_answers", lambda port, manager=manager: manager.pid != 1201):
+                    if state == "active":
+                        self.ends("now", ["daemon-reload", "restart"] + ["daemon-reload"] * 2, self.release, 1201,
+                                  f"{self.GATE}. {self.OTHER}this release's text, by which it runs")
+                    else:
+                        self.ends("now", ["daemon-reload", "restart"] * 2, self.earlier[2], 1202, "the hub did not "
+                                  "answer as a new process within 120 seconds. The way back is done: it runs with the "
+                                  "text of before the watchdog")
+            os.remove(part)
+
+    def test_an_error_of_the_disk_is_no_sign_that_no_restore_runs(self):
+        """Bug that this prevents: each look for a restore's file took an error of the disk for "no file", so now
+        changed the unit, and a way back restarted a hub that wrote the records of a restore."""
+        lstat, broken = os.lstat, []
+
+        def looked(path, *args, **more):
+            if broken and path == self.part:
+                raise OSError(errno.EIO, "Input/output error", path)
+            return lstat(path, *args, **more)
+        why = self.part + " could not be looked at (Input/output error), so a restore would not be seen"
+        for word, text in (("now", None), ("before", self.release)):        # the first look, of a hub that answers
+            self.fresh(text)
+            self.restore_begins()
+            held = self.tree()
+            with self.subTest(word), patch.object(ROOT.os, "lstat", looked):
+                broken.append(True)
+                status, lines = self.run_as_the_hub(word)
+                broken.clear()
+                self.assertEqual((status, self.manager.asked), (3, []), lines)
+                self.assertEqual(lines[-1][20:], f"refused: {why}. Nothing changed")
+                self.assertEqual(self.tree(), held)
+        with self.subTest("the way back of now"), patch.object(ROOT.os, "lstat", looked):
+            os.remove(self.part)
+            self.fresh()
+            manager = self.manager
+
+            def cut(word):
+                if word == "restart":
+                    manager.began = self.clock
+                    self.restore_begins()
+                    broken.append(True)
+            manager.trouble = cut
+            with patch.object(ROOT, "hub_answers", lambda port: manager.pid == 1200):
+                self.ends("now", ["daemon-reload", "restart"] + ["daemon-reload"] * 2, self.release, 1201,
+                          f"{why}. A person decides. {self.OTHER}this release's text, by which it runs")
+        with self.subTest("before, of a silent hub"), patch.object(ROOT.os, "lstat", looked):
+            self.fresh(self.release)
+            self.manager.answers = False
+            self.ends("before", ["daemon-reload"] * 2, self.release, 1200, f"{why}. A person decides. The hub was not "
+                      "restarted. Its unit has this release's text")
+
+    def test_a_clock_that_was_set_hides_no_restore(self):
+        """Bug that this prevents: after the server's clock was set forward, the file of a restore that ran looked older
+        than the hub's process, as what a cut restore left, and the way back cut the restore."""
+        manager = self.manager
+
+        def cut(word):
+            if word == "restart":
+                manager.began = self.clock
+                self.restore_begins()
+                self.booted += 180
+        manager.trouble = cut
+        with patch.object(ROOT, "hub_answers", lambda port: manager.pid == 1200):
+            self.ends("now", ["daemon-reload", "restart"] + ["daemon-reload"] * 2, self.release, 1201,
+                      f"{self.GATE}. {self.OTHER}this release's text, by which it runs")
+
+    def test_a_restore_can_begin_at_every_question_of_a_run(self):
+        """The rule of the tests above for each moment: a restore begins at the first question that a run asks of
+        systemd, then at the second, and so on. Once its file is there, no restart is asked for, and the run ends with
+        the same process and with a text of its kind."""
+        part = self.home + "/.fleet/pilot.db.restore.part"
+
+        def one_run(word, silent, late, again, moment):
+            """The number of questions. silent: the hub does not answer with the release's text. late: the restarts
+            whose call ends with 124. again: the question at which systemd starts the hub again by itself."""
+            self.fresh(self.release if word == "before" else None)
+            manager, asked, begun = self.manager, [], []
+
+            def started(_text=None):            # a start removes such a file, as the hub's own does
+                manager.began = self.clock
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(part)
+                return True
+
+            def trouble(question):
+                self.clock += 1
+                asked.append(question)
+                if question == "restart":
+                    self.assertFalse(os.path.lexists(part), "a restart was asked for while a restore ran")
+                if len(asked) == again:
+                    manager.by_itself()
+                    started()
+                if len(asked) == moment:
+                    self.restore_begins()
+                    begun.append(manager.pid)
+                if question == "restart" and asked.count(question) in late:
+                    return 124, ""
+            manager.starts, manager.trouble = started, trouble
+            with patch.object(ROOT, "hub_answers", lambda port: not silent or manager.process != self.release), \
+                    patch.object(ROOT, "HUB_WAIT", 4), patch.object(ROOT, "hub_show", lambda port: []):
+                _status, lines = self.run_as_the_hub(word)      # the rows of show come after the last restart
+            if os.path.lexists(part):
+                self.assertEqual([manager.pid], begun, lines)
+                self.assertEqual("\nWatchdogSec=" in manager.loaded, "\nWatchdogSec=" in manager.process, lines)
+                os.remove(part)
+            return len(asked)
+        for way in (("now", False, (), 0), ("now", True, (), 0), ("now", True, (2, 3), 0), ("now", True, (1,), 5),
+                    ("now", False, (), 3), ("now", True, (), 3), ("now", False, (1,), 3), ("before", False, (), 0),
+                    ("before", False, range(1, 6), 0), ("before", True, (), 0), ("before", True, (1, 2), 0),
+                    ("before", True, (1, 2), 4)):
+            questions = one_run(*way, None)     # with no restore
+            self.assertGreater(questions, 5)
+            for moment in range(1, questions + 1):
+                with self.subTest(way=way, moment=moment):
+                    one_run(*way, moment)
+
+    def test_the_text_that_stays_is_that_of_the_last_process(self):
+        "The hub's process can change once more while its text goes back, or end."
+        def changed(then, at=1):
+            def reload():
+                self.write(self.drop_in, f"[Service]\nEnvironment=OTHER={self.SECRET}\n")
+                if self.manager.asked.count("daemon-reload") == at:
+                    then()
+            return reload
+        why = "10-control-signer.conf has another text now. "
+        self.manager.at_reload = changed(self.manager.by_itself, at=2)
+        self.ends("now", ["daemon-reload"] * 3, self.release, 1201,
+                  f"{why}{self.OTHER}this release's text, by which it runs")
+        self.fresh(self.earlier[1])
+        self.manager.at_reload = changed(lambda: setattr(self.manager, "state", "failed"))
+        self.ends("now", ["daemon-reload"] * 2, self.earlier[1], 1200, why + "At the last look the hub was another "
+                  "process than before (MainPID 1200, failed). Its unit has its text of before")
+        self.fresh()                            # the release's text was there, and the process is from before it
+        self.write(self.unit, self.release)
+        self.manager.at_reload = changed(lambda: None)
+        self.ends("now", ["daemon-reload"] * 2, self.earlier[2], 1200, why + "The hub was not restarted. Its unit has "
+                  "the text of before the watchdog, by which it runs")
+        self.fresh(self.release)                # the text of before was there, and the process is from after it
+        self.write(self.unit, self.earlier[2])
+        self.manager.at_reload = self.restore_begins
+        self.ends("before", ["daemon-reload"] * 2, self.release, 1200, self.RUNS + ". The hub was not restarted. Its "
+                  "unit has this release's text, by which it runs")
+
+    def test_a_restart_whose_call_ran_out_of_time_can_still_come(self):
+        """Bug that this prevents: "systemd did not take the restart. The hub was not restarted", and then it came. And
+        "the hub did not start", of a hub that had started with the new text."""
+        late = "systemd did not answer the restart in time (status 124), so it is not known whether it comes"
+
+        def slow(times, comes=None):
+            "So many calls run out of time; the first restart comes at this question, which is the reload's or show's."
+            manager = self.manager
+
+            def trouble(word):
+                if manager.pid == 1200 and (word, manager.asked.count("daemon-reload")) == (comes, 2):
+                    manager.by_itself()
+                return (124, "") if word == "restart" and manager.asked.count(word) <= times else None
+            manager.trouble = trouble
+        asked = ["daemon-reload", "restart", "daemon-reload"]
+        slow(1)
+        self.ends("now", asked, self.earlier[2], 1200, f"{late}. At the last look the hub was the process of before "
+                                                       "(MainPID 1200, active). Its unit has its text of before")
+        self.fresh()
+        slow(1, "show")
+        self.ends("now", asked, self.earlier[2], 1201, f"{late}. {self.OTHER}its text of before")
+        came = "the restart came, though systemd did not answer it in time (status 124)"
+        self.fresh()
+        slow(1, "daemon-reload")
+        self.ends("now", [*asked, "daemon-reload", "restart"], self.earlier[2], 1202,
+                  f"{came}. The way back is done: it runs with the text of before the watchdog")
+        self.fresh()
+        slow(6, "daemon-reload")
+        self.ends("now", asked + ["daemon-reload", "restart"] * 5, self.earlier[2], 1201,
+                  f"{came}, and the way back failed too: {late}. The hub needs a person now")
+        for answers, asked, text, last in (
+                (True, ["daemon-reload"], self.release, "At the last look the hub was the process of before (MainPID "
+                                                        "1200, active). Its unit has this release's text"),
+                (False, [], self.earlier[2], "The hub needs a person now")):
+            with self.subTest(answers=answers):
+                self.fresh(self.release)
+                self.manager.answers = answers
+                slow(5)
+                self.ends("before", ["daemon-reload", "restart"] * 5 + asked, text, 1200, f"{late}. {last}")
+
+    def test_a_restart_that_systemd_refuses_puts_the_text_back(self):
+        self.no_answer("restart", 1)
+        status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, self.manager.asked), (1, ["daemon-reload", "restart", "daemon-reload"]), lines)
+        self.assertEqual((self.manager.disk(), self.manager.loaded, self.manager.pid), (self.earlier[2],) * 2 + (1200,))
+        self.assertRegex(lines[-1], r"failed: systemd did not take the restart \(status 1\)\. The hub was not "
+                                    r"restarted\. Its unit has its text of before$")
+
+    def test_a_hub_that_started_again_by_itself_is_no_start(self):
+        """Bug that this prevents: the restart's status was not read, and a hub that systemd had started again by itself
+        since the first look counted as the new process: "done", with the old text in the hub."""
+        self.no_answer("restart", 1)
+        self.manager.at_reload = lambda: self.manager.asked == ["daemon-reload"] and self.manager.by_itself()
+        status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, self.manager.asked), (1, ["daemon-reload", "restart", "daemon-reload"]), lines)
+        self.assertRegex(lines[-1], r"\(status 1\)\. At the last look the hub was another process than before "
+                                    r"\(MainPID 1201, active\)\. Its unit has its text of before$")
+
+    def test_a_restart_that_was_done_though_its_call_failed_goes_back(self):
+        self.manager.trouble = lambda word: self.manager.asked == ["daemon-reload", "restart"] and word == "restart" \
+            and (self.manager.by_itself() or (124, ""))
+        status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, self.manager.asked, self.manager.process),
+                         (1, ["daemon-reload", "restart", "daemon-reload", "daemon-reload", "restart"],
+                          self.earlier[2]), lines)
+        self.assertRegex(lines[-1], "The way back is done: it runs with the text of before the watchdog$")
+
+    def test_no_answer_about_the_process_of_before_is_no_restart(self):
+        """Bug that this prevents: a lost answer counted as "no process", so the process of before was a new one, and a
+        restart that systemd had refused was "done"."""
+        self.no_answer("show", 1, after=1)
+        status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, self.manager.asked, self.manager.disk()),
+                         (1, ["daemon-reload"] * 2, self.earlier[2]), lines)
+        self.assertRegex(lines[-1], r"as loaded\. The hub was not restarted\. Its unit has its text of before$")
+        self.fresh()                            # an answer that leaves out the process alone is none either
+        self.manager.at_reload = lambda: setattr(
+            self.manager, "hides", ("MainPID",) if self.manager.asked == ["daemon-reload"] else ())
+        status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, self.manager.asked, self.manager.disk()),
+                         (1, ["daemon-reload"] * 2, self.earlier[2]), lines)
+        self.assertRegex(lines[-1], r"as loaded\. The hub was not restarted\. Its unit has its text of before$")
+        for lost in (1, 2):                     # the first or the second look after a reload
+            with self.subTest(lost=lost):
+                self.fresh(self.release)
+                shows = []
+
+                def trouble(word, lost=lost, shows=shows):
+                    if word == "show" and "daemon-reload" in self.manager.asked:
+                        shows.append(word)
+                    return (1, "") if word == "restart" or word == "show" and len(shows) == lost else None
+                self.manager.trouble = trouble
+                status, lines = self.run_as_the_hub("before")
+                self.assertEqual((status, self.manager.pid, self.manager.asked.count("restart")), (1, 1200, 4), lines)
+                self.assertRegex(lines[-1], r"failed: systemd did not take the restart \(status 1\)\. The hub was not "
+                                            r"restarted\. Its unit has this release's text$")
+                self.assertEqual((self.manager.disk(), self.manager.loaded), (self.release,) * 2)
+
+    def test_a_new_process_that_does_not_run_by_the_text_is_no_start(self):
+        "A process that began before systemd read the new text: it answers, and its watchdog is not the text's."
+        manager = self.manager
+
+        def early(word):
+            if word == "restart":
+                manager.pid += 1                # by_itself, but with the text of its own begin
+                return 0, ""
+        manager.trouble = early
+        status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, manager.asked), (1, ["daemon-reload", "restart"] * 2), lines)
+        self.assertRegex(lines[-1], "The way back is done: it runs with the text of before the watchdog$")
+
+    def test_the_way_back_is_tried_until_systemd_takes_it(self):
+        """Bug that this prevents: one question that systemd did not answer, or a disk that was full by then, ended the
+        way back and left the hub down."""
+        for word in ("daemon-reload", "show", "restart"):
+            for times in (1, 4, 5):
+                with self.subTest(word=word, times=times):
+                    self.fresh(self.earlier[0])
+                    self.manager.starts = lambda text: text != self.release
+                    self.no_answer(word, times, after=2)
+                    begun = self.clock
+                    status, lines = self.run_as_the_hub("now")
+                    self.assertEqual(self.clock - begun, 120 + 5 * min(times, 4))       # a pause before each try
+                    said = [line[20:] for line in lines]
+                    self.assertEqual((status, self.manager.disk()), (1, self.earlier[2]), lines)
+                    self.assertEqual(len([one for one in said if one.endswith("the next try comes in 5 seconds")]),
+                                     min(times, 4))
+                    self.assertEqual(self.manager.asked.count("daemon-reload"), 1 + min(times + 1, 5))
+                    if times < 5:
+                        self.assertRegex(said[-1], "The way back is done: it runs with the text of before the "
+                                                   "watchdog$")
+                        self.assertIn("GET /health: answers", said)
+                    else:
+                        self.assertRegex(said[-1], "the way back failed too: systemd (did|does) .*The hub needs a "
+                                                   "person now$")
+                    self.assertEqual([one for one in os.listdir(os.path.dirname(self.unit)) if one[0] == "."], [])
+        self.fresh(self.earlier[0])
+        self.manager.starts = lambda text: text != self.release
+        with self.full_disk(after="restart"):
+            status, lines = self.run_as_the_hub("now")
+        self.assertEqual((status, self.manager.disk()), (1, self.earlier[2]), lines)
+        self.assertRegex(lines[-1], "The way back is done: it runs with the text of before the watchdog$")
+
+    def test_the_text_of_before_is_put_back_until_systemd_has_it(self):
+        for times in (4, 5):
+            with self.subTest(times=times):
+                self.fresh(self.earlier[1])
+                self.no_answer("daemon-reload", times, after=2)
+                self.manager.at_reload = lambda: self.write(self.unit + ".d/20-more.conf", "[Service]\nNice=5\n")
+                with self.full_disk(after="daemon-reload"):
+                    status, lines = self.run_as_the_hub("now")
+                self.assertEqual((status, self.manager.disk(), set(self.manager.asked), self.manager.pid),
+                                 (1, self.earlier[1], {"daemon-reload"}, 1200), lines)
+                self.assertRegex(lines[-1], r"The hub was not restarted\. " + (
+                    "Its unit has its text of before$" if times < 5 else "Its text of before is not back in force: "
+                    r"systemd did not read its units again\. The hub needs a person now$"))
+                os.remove(self.unit + ".d/20-more.conf")
+
+    def test_every_wait_of_a_run_fits_in_the_runs_own_time(self):
+        """Bug that this prevents: systemd ends the run at its TimeoutStartSec, in the middle of the way back. Here each
+        question to systemd and each look at the hub takes all the time that it may, and most of them fail."""
+        def slow(argv, stdin=None, timeout=900, env=None, *, tail=0):
+            self.clock += timeout
+            return self.manager(*argv[4:])
+
+        def answers_slowly(port):
+            self.clock += ROOT.HUB_LOOK
+            return self.manager.answers
+
+        def scenario(word, taken, texts=0, stays=0, answers=False, begins=0):
+            """The restarts that are refused before one is taken, the looks at the text that is put back, and those at
+            the text that stays after a stop: of a restore that begins at this reload, or of a hub that answers."""
+            self.fresh(self.release if word == "before" else None)
+            self.manager.starts, self.manager.answers = lambda text: False, word == "now" or answers
+            manager, lost, left = self.manager, [], []
+
+            def trouble(asked):
+                reloads, restarts = manager.asked.count("daemon-reload"), manager.asked.count("restart")
+                if asked == "daemon-reload" and reloads == begins:
+                    self.restore_begins()
+                if asked == "restart" and restarts <= taken:
+                    if restarts == 1 and texts:         # the call failed, and the restart was done
+                        manager.by_itself()
+                        manager.answers = False
+                    return 124, ""
+                if asked == "show" and texts and 2 <= reloads and len(lost) < texts:
+                    lost.append(asked)
+                    return 124, ""
+                if asked == "show" and stays and reloads > (begins or taken) and len(left) < stays:
+                    left.append(asked)
+                    return 124, ""
+            manager.trouble, begun = trouble, self.clock
+            with patch.object(ROOT, "hub_systemctl", self.systemctl), patch.object(ROOT, "run", slow), \
+                    patch.object(ROOT, "hub_answers", answers_slowly):
+                status, lines = self.run_as_the_hub(word)
+            self.assertEqual((status, len(lost), len(left)), (1, texts, stays), lines)
+            self.assertRegex(lines[-1], r"\. Its unit has this release's text(, by which it runs)?$" if stays else
+                             "the hub did not answer as a new process within 120 seconds. The hub needs a person now$")
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(self.home + "/.fleet/pilot.db.restore.part")
+            return self.clock - begun
+        times = [scenario("now", 5, 4), scenario("now", 5, 4, stays=4, begins=11), scenario("before", 4),
+                 scenario("before", 4, stays=4, begins=5), scenario("before", 5, stays=4, answers=True)]
+        self.assertTrue(all(700 < one < 900 - 30 for one in times[:2]), times)
+        self.assertTrue(all(500 < one < 900 - 30 for one in times[2:]), times)
+
+    def test_the_runs_last_word_comes_whatever_breaks(self):
+        for broken in ("hub_checked", "hub_put", "hub_show"):
+            with self.subTest(broken=broken), patch.object(ROOT, broken, side_effect=ValueError(self.SECRET)):
+                self.write(self.unit, self.earlier[2])
+                self.manager = HubUserManager(self.unit)
+                status, lines = self.run_as_the_hub("now")
+                self.assertEqual(status, 0 if broken == "hub_show" else 1)
+                self.assertRegex(lines[-1], {"hub_show": "done: the hub runs", "hub_checked": "failed: ValueError in "
+                                             "hub-unit now$", "hub_put": "failed: ValueError in a step of hub-unit"}
+                                 [broken])
+
+    # -- before
+
+    def test_before_goes_back_to_the_text_of_before_the_watchdog(self):
+        self.write(self.unit, self.release)
+        self.manager, before = HubUserManager(self.unit), self.tree()
+        status, lines = self.run_as_the_hub("before")
+        self.assertEqual((status, self.manager.asked), (0, ["daemon-reload", "restart"]), lines)
+        self.assertEqual(self.tree(), {**before, self.unit: (before[self.unit][0], self.earlier[2].encode())})
+        self.assertIn("WatchdogUSec=0", [line[20:] for line in lines])
+        self.assertRegex(lines[-1], "done: the hub runs with the text of before the watchdog$")
+        self.manager.asked.clear()
+        status, lines = self.run_as_the_hub("before")
+        self.assertEqual((status, self.manager.asked), (0, []))
+        self.assertRegex(lines[-1], "already: nothing changed and nothing restarted$")
+
+    def test_before_helps_a_hub_that_does_not_answer(self):
+        """It is the way out of a hub in trouble: no answer of the hub, and what a drop-in sets, do not stop it. What
+        the restart cuts is in the run's lines. It has no second way back."""
+        for name, what in (("", ""), (self.home + "/.fleet/founderizer-copy-ab12", "a copy of the hub's records runs"),
+                           (self.tmp + "/passing/founderizer-release-ab12", "a release of the hub runs"),
+                           (self.home + "/.fleet/pilot.db.restore", "a restore of the hub's records waits for the "
+                                                                    "hub's next start, which takes it")):
+            with self.subTest(what=what):
+                self.fresh(self.release)
+                self.write(self.drop_in, f"[Service]\nEnvironment=OTHER={self.SECRET}\n")
+                if name:
+                    os.mkdir(name)
+                    os.chown(name, ROOT.os.geteuid(), -1)
+                self.manager.answers, begun = False, self.clock
+                status, lines = self.run_as_the_hub("before")
+                self.assertEqual((status, self.manager.asked), (0, ["daemon-reload", "restart"]), lines)
+                self.assertTrue(30 <= self.clock - begun < 40, self.clock - begun)
+                self.assertEqual([line[20:] for line in lines if "does not answer" in line],
+                                 ["the hub does not answer, so the restart does not wait for this: " + what]
+                                 * bool(name))
+                if name:
+                    os.rmdir(name)
+        self.fresh()                                    # its text is in force already, in a hub that hangs
+        self.manager.answers = False
+        status, lines = self.run_as_the_hub("before")
+        self.assertEqual((status, self.manager.asked), (0, ["daemon-reload", "restart"]), lines)
+        self.manager.answers, self.manager.state = False, "failed"      # its text is there, and no hub
+        self.manager.starts, begun = lambda text: False, self.clock
+        self.manager.asked.clear()
+        status, lines = self.run_as_the_hub("before")
+        self.assertEqual((status, self.manager.asked), (1, ["daemon-reload", "restart"]))
+        self.assertTrue(150 <= self.clock - begun < 170)
+        self.assertRegex(lines[-1], "failed: the hub did not answer as a new process within 120 seconds. The hub "
+                                    "needs a person now$")
+
+    def test_before_waits_for_a_hub_that_is_only_slow_to_answer(self):
+        "Bug that this prevents: one look without an answer, in a hub that made a copy, and the restart cut the copy."
+        self.fresh(self.release)
+        os.mkdir(self.home + "/.fleet/founderizer-copy-ab12")
+        until = self.clock + 25
+        with patch.object(ROOT, "hub_answers", lambda port: self.clock >= until):
+            self.stops("before", "a copy of the hub's records runs")
+
+    def test_before_leaves_a_half_restore_in_a_silent_hub_to_a_person(self):
+        """The hub's next start removes such a file and takes the records of before, while the restore's configuration
+        can be in already. With the file gone it goes on."""
+        self.fresh(self.release)
+        self.manager.answers = False
+        self.write(self.home + "/.fleet/pilot.db.restore.part", "")
+        self.stops("before", "a restore of its records was going on. A person decides: hub-unit before goes on when "
+                             ".*/pilot.db.restore.part is gone")
+        os.remove(self.home + "/.fleet/pilot.db.restore.part")
+        self.assertEqual(self.run_as_the_hub("before")[0], 0)
+
+    # -- what the reads stand on
+
+    def test_the_names_are_those_of_the_hubs_own_code(self):
+        import hub
+        import ports
+        self.assertEqual((ROOT.HUB_PORTS, ROOT.HUB_UNIT), (ports.CONF, lifecycle.HUB_UNIT))
+        self.assertEqual(ROOT.HUB_SETTING, hub.CONTROL_SIGN_SOCKET_VAR)
+        self.assertEqual("/".join(ROOT.HUB_RECORDS), hub.DB_DEFAULT)
+        self.assertEqual((hub.COPY_PART, hub.RESTORE_SUFFIX), ("founderizer-copy-", ".restore"))
+        with open(releases.__file__, encoding="utf-8") as f:
+            self.assertEqual(re.findall(r'mkdtemp\(prefix="(founderizer-[^"]+)"', f.read()),
+                             ["founderizer-bundle-", "founderizer-release-"])
+        self.assertIn("\nWatchdogSec=", self.release)
+        self.assertNotIn("\nWatchdogSec=", self.earlier[2])
+
+
+class HubHealth(HostCase):
+    "hub-unit's question to the hub: a real port, found in the kernel's list by its owner, as the hub's user reads it."
+
+    def answers(self, status=200, body=b'{"ok": true, "agents": ["ada"]}', uid=None, listed=True, drip=0.0):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(status if self.path == "/health" else 404)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                with contextlib.suppress(OSError):
+                    for at in range(0, len(body), 1 if drip else 4096):
+                        self.wfile.write(body[at:at + (1 if drip else 4096)])
+                        time.sleep(drip)
+
+            def log_message(self, *_words):
+                pass
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+            port = server.server_address[1]
+            os.makedirs(self.tmp + "/proc/net", exist_ok=True)
+            here = f"{struct.unpack('=I', socket.inet_aton('127.0.0.1'))[0]:08X}:{port:04X}"
+            self.put("/proc/net/tcp", "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   "
+                                      "uid  timeout inode\n" + "".join(
+                f"   {at}: {here} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000 {owner:5} 0 9 1\n"
+                for at, (state, owner) in enumerate([("01", os.geteuid()), ("0A" if listed else "01",
+                                                                            os.geteuid() if uid is None else uid)])))
+            try:
+                return ROOT.hub_answers(port)
+            finally:
+                server.shutdown()
+
+    def test_only_a_hub_of_this_user_that_says_ok_answers(self):
+        self.assertIs(self.answers(), True)
+        self.assertIs(self.answers(listed=False), False)            # a connection is no listener
+        self.assertIs(self.answers(uid=os.geteuid() + 1), False)    # another user's program on the port
+        self.assertIs(self.answers(status=503), False)
+        for body in (b'{"ok": false}', b'{"ok": 1}', b"{}", b"[]", b"ok", b""):
+            with self.subTest(body=body):
+                self.assertIs(self.answers(body=body), False)
+
+    def test_one_look_has_one_limit_for_the_whole_answer(self):
+        """Bug that this prevents: each read of the answer had its own seconds, so a hub that gives a byte at a time
+        held a run, and its way back, as long as it liked."""
+        body = b'{"ok": true, "agents": ["ada"]}'
+        with patch.object(ROOT, "HUB_LOOK", 1, create=True):
+            self.assertIs(self.answers(body=body, drip=0.1), False)
+        with patch.object(ROOT, "HUB_LOOK", 30, create=True):
+            self.assertIs(self.answers(body=body, drip=0.01), True)
+        self.assertEqual(ROOT.HUB_LOOK, 10)
+
+    def test_an_address_for_every_network_is_asked_on_this_host(self):
+        os.makedirs(self.tmp + "/proc/net")
+        me, rest = os.geteuid(), "00000000:0000 0A 00000000:00000000 00:00000000 00000000"
+        order = "=I"
+        six = "".join(f"{one[0]:08X}" for one in struct.iter_unpack(order, socket.inet_pton(socket.AF_INET6,
+                                                                                           "fd00::5")))
+        four = f"{struct.unpack(order, socket.inet_aton('192.0.2.7'))[0]:08X}"
+        self.put("/proc/net/tcp", f"head\n 0: 00000000:223D {rest} {me} 0 1\n 1: {four}:223D {rest} {me} 0 2\n"
+                                  f" 2: {four}:223E {rest} {me} 0 3\n")
+        self.assertEqual(ROOT.hub_listens(8765), ["127.0.0.1", "192.0.2.7"])        # and a host with no IPv6
+        self.put("/proc/net/tcp6", f"head\n 0: {'0' * 32}:223D {rest} {me} 0 4\n 1: {six}:223D {rest} {me} 0 5\n")
+        self.assertEqual(ROOT.hub_listens(8765), ["127.0.0.1", "192.0.2.7", "::1", "fd00::5"])
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0 and shutil.which("systemd-run") and
+                     os.environ.get("FLEET_HUB_UNIT_TEST") == "1",
+                     "some minutes with a real systemd of the test's own: a Linux whose user, not root, has a systemd "
+                     "(FLEET_HUB_UNIT_TEST=1)")
+class HubUnitLive(unittest.TestCase):
+    """hub-unit from its call to its last word against a real systemd: a stand-in hub (it serves /health, and tells
+    systemd that it is ready and that it lives, as the hub does) in a user's systemd of the test's own, whose home and
+    runtime folder are the test's. Root's two programs of the form (runuser, systemd-run --uid) run here as this user;
+    everything after them is as on the hub's server. It takes some minutes, so it runs only when it is asked for:
+    FLEET_HUB_UNIT_TEST=1 python3 -B -m unittest test_host_parts.HubUnitLive"""
+    WAIT = 12                   # HUB_WAIT of the program under test, so that the ways back take seconds
+    SECRET = "VALUE-9f31c7"
+    HUB = '''import http.server, json, os, socket, sys, threading, time
+folder = os.path.dirname(os.path.abspath(__file__))
+with open(folder + "/mode") as f:
+    mode = f.read().strip()
+with open(folder + "/starts", "a") as f:
+    f.write(f"{os.getpid()} {bool(os.environ.get('FOUNDERIZER_CONTROL_SIGN_SOCKET'))}\\n")
+notify = os.environ.get("NOTIFY_SOCKET")
+if mode == "dead" or mode == "deaf" and notify:
+    time.sleep(1 if mode == "dead" else 3600)
+    sys.exit(1)
+
+
+class Hub(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"ok": True}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *words):
+        pass
+
+
+def tell(word):
+    if notify:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(word, "\\0" + notify[1:] if notify.startswith("@") else notify)
+
+
+def live():
+    while True:
+        tell(b"WATCHDOG=1")
+        time.sleep(1)
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", int(open(folder + "/port").read())), Hub)
+tell(b"READY=1")
+threading.Thread(target=live, daemon=True).start()
+server.serve_forever()
+'''
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="hub-unit-live-"))
+        self.addCleanup(self.clean)
+        self.home, self.kit = self.base + "/home", self.base + "/kit"
+        self.unit = self.home + "/.config/systemd/user/fleet-hub.service"
+        for folder in (self.unit + ".d", self.home + "/.fleet", self.kit, self.base + "/tmp"):
+            os.makedirs(folder)
+        os.mkdir(self.base + "/run", 0o700)
+        here = os.path.dirname(os.path.realpath(lifecycle.__file__))
+        for name in os.listdir(here):       # the code's top folder, as a release has it, with a stand-in for the hub
+            if name.endswith(".py") and not name.startswith("test_"):
+                shutil.copy(os.path.join(here, name), self.kit)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.earlier = lifecycle.hub_units_before(self.kit, "/usr/bin/python3", self.home)[2]
+        self.release = lifecycle.hub_unit(self.kit, "/usr/bin/python3", self.home)
+        with open(door_targets.OPS_ROOT.__file__, encoding="utf-8") as f:
+            program = f.read()
+        self.assertEqual(program.count("\nHUB_WAIT = 120 "), 1)
+        program = program.replace("\nHUB_WAIT = 120 ", f"\nHUB_WAIT = {self.WAIT} ")
+        for path, text in ((self.kit + "/hub.py", self.HUB), (self.kit + "/mode", ""),
+                           (self.kit + "/port", str(self.port)), (self.unit, self.earlier),
+                           (self.unit + ".d/10-control-signer.conf",
+                            f"[Service]\nEnvironment=FOUNDERIZER_CONTROL_SIGN_SOCKET=/run/{self.SECRET}\n"),
+                           (self.base + "/ops-root", program)):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        manager = f"hub-unit-live-{os.getpid()}"
+        made = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit={manager}",
+                               "--property=Delegate=yes", "--property=Type=notify", "--property=RuntimeMaxSec=900",
+                               f"--setenv=HOME={self.home}", f"--setenv=XDG_RUNTIME_DIR={self.base}/run",
+                               "/usr/lib/systemd/systemd", "--user", "--unit=basic.target"],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        if made.returncode:
+            self.skipTest(f"this user has no systemd that starts another one: {made.stderr.strip()[-300:]}")
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", manager], timeout=60, capture_output=True)
+        started = self.nested("start", "fleet-hub.service")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.until(lambda: self.nested("show", "--property=ActiveState", "fleet-hub.service").stdout.strip()
+                   == "ActiveState=active" and self.starts())
+
+    def clean(self):
+        with contextlib.suppress(OSError):      # systemd's own closed folder, which rmtree cannot read
+            os.chmod(self.base + "/run/systemd/inaccessible/dir", 0o700)
+        shutil.rmtree(self.base)
+
+    def nested(self, *words):
+        return subprocess.run(["systemctl", "--user", "--no-pager", *words], stdin=subprocess.DEVNULL, text=True,
+                              capture_output=True, timeout=60,
+                              env={"PATH": "/usr/bin:/bin", "HOME": self.home, "XDG_RUNTIME_DIR": self.base + "/run"})
+
+    def until(self, there, seconds=30):
+        until = time.monotonic() + seconds
+        while not there():
+            self.assertLess(time.monotonic(), until, "it did not come in time")
+            time.sleep(0.2)
+
+    def starts(self):
+        "The stand-in hub's processes so far, each with whether it had the drop-in's setting."
+        with contextlib.suppress(OSError), open(self.kit + "/starts") as f:
+            return f.read().splitlines()
+        return []
+
+    def mode(self, word):
+        with open(self.kit + "/mode", "w") as f:
+            f.write(word)
+
+    @staticmethod
+    def call(base, port, word):
+        """The form's answer to one call, its root side run as this user: runuser's program as it is, and systemd-run
+        and its journal at this user's own systemd. Every other word of the form's calls is untouched."""
+        def user(words):
+            words = [f"--setenv=XDG_RUNTIME_DIR={base}/run" if one.startswith("--setenv=XDG_RUNTIME_DIR=") else
+                     f"XDG_RUNTIME_DIR={base}/run" if one.startswith("XDG_RUNTIME_DIR=") else one for one in words]
+            return [f"{base}/ops-root" if one == "/usr/local/sbin/ops-root" else one for one in words]
+
+        def run(argv, stdin=None, timeout=900, env=None, *, tail=0):
+            if argv[0] == "runuser":
+                argv = user(argv[4:])
+                argv.insert(2, f"TMPDIR={base}/tmp")
+            elif argv[0] == "systemd-run":
+                at = argv.index("--uid")
+                argv = user(["systemd-run", "--user", f"--setenv=TMPDIR={base}/tmp", *argv[1:at], *argv[at + 2:]])
+            elif argv[0] == "journalctl":
+                argv = [one.replace("_SYSTEMD_UNIT=", "_SYSTEMD_USER_UNIT=") for one in argv]
+            r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, timeout=timeout)
+            return r.returncode, r.stdout
+        held = types.SimpleNamespace(pw_name="hub-user", pw_uid=4321, pw_dir=base + "/home")
+        with patch.object(ROOT, "run", run), patch.object(ROOT, "hub_here", lambda: (held, port)), \
+                patch.object(ROOT, "systemctl", lambda *words, timeout=900: run(["systemctl", "--user", *words])):
+            try:
+                return "done", ROOT.do_hub_unit({"args": [word]}, None)
+            except (ROOT.Refused, ROOT.Failed) as e:
+                return type(e).__name__, str(e)
+
+    def form(self, word):
+        kind, said = self.call(self.base, self.port, word)
+        self.assertNotIn(self.SECRET, said)
+        return kind, said
+
+    def row(self, said, name):
+        return re.findall(rf"^(?:\d[0-9: -]{{18}} )?{name}=(.*)$", said, re.M)[0]
+
+    def text(self):
+        with open(self.unit, encoding="utf-8") as f:
+            return f.read()
+
+    def test_show_now_now_again_and_before(self):
+        kind, said = self.form("show")
+        self.assertEqual((kind, self.row(said, "Type"), self.row(said, "WatchdogUSec")), ("done", "simple", "0"), said)
+        self.assertIn("\nits text: earlier 3\n", said)
+        self.assertIn(": [Service], Environment FOUNDERIZER_CONTROL_SIGN_SOCKET\nGET /health: answers\nwhat a restart "
+                      "would cut: nothing\n", said)
+        first = self.row(said, "MainPID")
+        kind, said = self.form("now")
+        self.assertEqual((kind, self.text()), ("done", self.release), said)
+        self.assertRegex(said, "done: the hub runs with this release's text$")
+        self.assertEqual([self.row(said, name) for name in ("Type", "NotifyAccess", "WatchdogUSec", "ActiveState",
+                                                            "NeedDaemonReload", "NRestarts")],
+                         ["notify", "main", "1min 30s", "active", "no", "0"])
+        second = self.row(said, "MainPID")
+        self.assertNotEqual(first, second)
+        time.sleep(2.5)
+        kind, later = self.form("show")
+        self.assertNotEqual(self.row(later, "WatchdogTimestamp"), self.row(said, "WatchdogTimestamp"))  # it lives
+        kind, said = self.form("now")
+        self.assertEqual((kind, self.row(said, "MainPID")), ("done", second), said)
+        self.assertRegex(said, "already: nothing changed and nothing restarted$")
+        kind, said = self.form("before")
+        self.assertEqual((kind, self.text()), ("done", self.earlier), said)
+        self.assertEqual([self.row(said, name) for name in ("Type", "WatchdogUSec", "ActiveState")],
+                         ["simple", "0", "active"])
+        self.assertNotIn(self.row(said, "MainPID"), (first, second))
+        self.assertEqual([one.split()[1] for one in self.starts()], ["True"] * 3)   # the drop-in still holds
+
+    def test_a_hub_that_does_not_start_goes_back_by_itself_and_a_dead_one_asks_for_a_person(self):
+        self.mode("deaf")                       # it never says that it is ready, which only the new text asks for
+        kind, said = self.form("now")
+        self.assertEqual((kind, self.text()), ("Failed", self.earlier), said)
+        self.assertRegex(said, "The way back is done: it runs with the text of before the watchdog$")
+        self.assertEqual([self.row(said, name) for name in ("Type", "WatchdogUSec", "ActiveState")],
+                         ["simple", "0", "active"])
+        self.mode("dead")                       # it ends at each start
+        kind, said = self.form("now")
+        self.assertEqual((kind, self.text()), ("Failed", self.earlier), said)
+        self.assertRegex(said, "the way back failed too: .* The hub needs a person now$")
+        self.mode("")
+        kind, said = self.form("before")
+        self.assertEqual(kind, "done", said)
+
+    def test_the_way_back_goes_on_when_the_caller_is_killed(self):
+        self.mode("deaf")
+        caller = subprocess.Popen([sys.executable, "-B", "-c", "import sys, test_host_parts as t; t.HubUnitLive.call("
+                                   "sys.argv[1], int(sys.argv[2]), 'now')", self.base, str(self.port)],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.until(lambda: self.text() == self.release and len(self.starts()) == 2)
+        finally:
+            caller.kill()
+            caller.wait()
+        kind, said = self.form("show")
+        self.assertIn("\na run of now or before goes on\nthe newest run in the journal:\n", said)
+        self.assertRegex(self.form("before")[1], "a run of hub-unit goes on here, so this one did nothing")
+        self.until(lambda: "no run of now or before goes on" in self.form("show")[1], 60)
+        kind, said = self.form("show")
+        self.assertRegex(said, f"failed: the hub did not answer as a new process within {self.WAIT} seconds. The way "
+                               "back is done: it runs with the text of before the watchdog$")
+        self.assertEqual((kind, self.text(), self.row(said, "WatchdogUSec")), ("done", self.earlier, "0"))
+
+    def test_a_frozen_hub_gets_its_way_back(self):
+        "A process that systemd calls active and that takes a connection, and that never answers one."
+        self.assertEqual(self.form("now")[0], "done")
+        frozen = self.row(self.form("show")[1], "MainPID")
+        os.kill(int(frozen), signal.SIGSTOP)
+        kind, said = self.form("now")
+        self.assertEqual((kind, said), ("Refused", "the hub does not answer GET /health. Nothing changed"))
+        kind, said = self.form("before")
+        self.assertEqual((kind, self.text()), ("done", self.earlier), said)
+        self.assertNotEqual(self.row(said, "MainPID"), frozen)
+        self.assertEqual([one for one in os.listdir(os.path.dirname(self.unit)) if one.startswith(".")], [])
 
 
 class LogShip(HostCase):

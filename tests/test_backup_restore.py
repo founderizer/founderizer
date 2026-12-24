@@ -12,6 +12,7 @@ did not write it would leave the new machine with a stranger's team. Nothing her
 call is made.
 """
 import contextlib
+import errno
 import fcntl
 import functools
 import hashlib
@@ -1712,6 +1713,38 @@ class Restore(Fixture):
             hub.DB = db
         self.assertEqual(seen, ["held"])
 
+    def test_a_restore_by_hand_says_on_the_terminal_which_file_has_a_new_name(self):
+        """The hub's log goes with the records at the next start, so a person who restores by hand reads on the terminal
+        where the journal of an earlier copy is now, also when the restore is refused after that move. A restore with
+        nothing to move says nothing of it."""
+        _fleet, data = self.copy_of_a_fleet()
+        copy, journal = os.path.join(self.tmp.name, "copy.zip"), self.path + hub.RESTORE_SUFFIX + "-journal"
+        Path(copy).write_bytes(data)
+        lines, db = [], hub.DB
+        for ends in (0, 1, 0):                  # it goes through; it is refused after the move; nothing to move
+            if len(lines) < 2:
+                Path(journal).write_text(f"journal {len(lines)}")
+            fault = patch.object(hub, "restored_team", side_effect=hub.Refusal(503, "The team cannot be read."))
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as said, fault if ends else contextlib.nullcontext():
+                    self.assertEqual(hub.restore_by_hand(copy, self.path), ends, said.getvalue())
+                lines.append(said.getvalue().splitlines())
+            finally:
+                if hub.DB is not db:
+                    hub.DB.close()
+                    hub.DB = db
+            self.assertFalse(os.path.exists(journal))
+            for side in ("", ".json"):                  # a person takes the staged copy away
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(self.path + hub.RESTORE_SUFFIX + side)
+        moved = [MOVED_NAME.format(journal, f"{self.path}.restore-refused{n}-journal") for n in ("", "-2")]
+        self.assertEqual([[line for line in said if "new name" in line] for said in lines], [moved[:1], moved[1:], []])
+        self.assertEqual([len(said) for said in lines], [3, 2, 2])      # nothing else is new
+        self.assertEqual([Path(f"{self.path}.restore-refused{n}-journal").read_text() for n in ("", "-2")],
+                         ["journal 0", "journal 1"])
+        self.assertEqual([r["what"] for r in hub.q("SELECT what FROM log WHERE what LIKE '%new name%' ORDER BY id")],
+                         moved)
+
     def test_a_new_machine_becomes_the_fleet_that_was_saved(self):
         # The fleet that was saved has Founderizer for Teams. Its licence is a bearer for our own services and comes
         # with the copy, so the restore brings Teams back with no claim (teams-design-1-shop-and-licence.md, 3.15).
@@ -2089,7 +2122,8 @@ class Restore(Fixture):
 
     def test_records_that_went_bad_while_they_waited_are_not_taken(self):
         """The swap at the next start is the one move that cannot be undone, so it is checked again right before
-        it: a half-written or damaged file leaves this hub's own records where they are, and says so."""
+        it: a half-written or damaged file leaves this hub's own records where they are, and says so. The copy stays,
+        under a name that no start takes."""
         _fleet, data = self.copy_of_a_fleet()
         self.new_machine()
         self.assertEqual(self.send(data)[0], 200)
@@ -2100,13 +2134,27 @@ class Restore(Fixture):
         proc, _base = self.start_real_hub()
         said = proc.stdout
         self.assertEqual(self.records().execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
-        self.assertTrue(os.path.exists(staged), "the copy was thrown away instead of kept for another try")
+        self.assertFalse(os.path.exists(staged), "the next start would try it again")
+        aside = self.path + ".restore-refused"
+        self.assertTrue(os.path.exists(aside), "the copy was thrown away")
+        self.assertTrue(os.path.exists(aside + ".json"), "without what the restore asked")
         proc.terminate()
         proc.wait(timeout=20)
         out = said.read()
         self.assertIn("was not taken", out)
+        self.assertIn(f"It is now at {os.path.basename(aside)}, and no later start takes it", out)
         self.assertIn("kept its own records", out)
         self.assertNotIn("Restored:", out)      # and the generation did not turn over on a restore that is not one
+        [named] = hub.refused_said(self.path)
+        self.assertIn(aside + " (", named)
+        self.assertIn(f"WARNING: {named}\n", out)
+        proc, _base = self.start_real_hub()     # and each later start names the copy too, until a person removes it
+        proc.terminate()
+        proc.wait(timeout=20)
+        out = proc.stdout.read()
+        self.assertIn(f"WARNING: {named}\n", out)
+        self.assertNotIn("was not taken", out)
+        self.assertEqual(self.records().execute("SELECT count(*) FROM log WHERE what=?", (named,)).fetchone()[0], 2)
         self.assertEqual(self.records().execute("SELECT v FROM kv WHERE k='db_id'").fetchone()[0],
                          "test-generation")
 
@@ -2252,6 +2300,355 @@ class Restore(Fixture):
         self.assertFalse(os.path.exists(self.path + hub.RESTORE_SUFFIX))
         self.assertFalse(os.path.lexists(self.path + hub.RESTORE_KEPT + ".staged"))
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), before)
+
+    def test_a_hub_whose_refused_copy_cannot_go_aside_waits_for_the_disk(self):
+        """The start itself, in a folder that lets no file move, beside records that a killed hub left with a WAL. The
+        process says one line, does not serve, and writes nothing into the records, their WAL or the copy; it does not
+        end either, because the service would start it again every 5 seconds. When the folder lets the copy go, the same
+        process moves it aside and serves the records of before. The bugs: it runs beside a copy that keeps its name,
+        so a later start puts it in the place of that work; or it has removed the copy; or it ends."""
+        if os.geteuid() == 0:
+            self.skipTest("no folder stops root")
+        folder = Path(self.tmp.name, "locked")
+        folder.mkdir()
+        fresh, aside = str(folder / "fresh.db"), folder / "fresh.db.restore-refused"
+        subprocess.run([sys.executable, "-I", "-c", WAL_KILLED, fresh], check=True)
+        self.assertGreater(os.path.getsize(fresh + "-wal"), 0, "no WAL: the test proves nothing")
+        copy = b"no database, and the last copy that its owner has " * 200
+        Path(fresh + hub.RESTORE_SUFFIX).write_bytes(copy)
+        Path(fresh + hub.RESTORE_SUFFIX + ".json").write_text(json.dumps({"fleet_id": "fleet-a"}))
+        Path(fresh + ".lock").touch()
+
+        def held():                 # -shm is shared memory, which a reader writes too, and holds no record
+            return {one.name: one.read_bytes() for one in folder.iterdir() if not one.name.endswith("-shm")}
+        before, port = held(), free_port()
+        opener, health = urllib.request.build_opener(urllib.request.ProxyHandler({})), f"http://127.0.0.1:{port}/health"
+        folder.chmod(0o500)
+        try:
+            pipe, fds = parent_pipe(self.tmp.name)
+            proc = subprocess.Popen([sys.executable, "-m", "hub", "--host", "127.0.0.1", "--port", str(port), "--db",
+                                     fresh, "--team", os.path.join(self.kit, "team.json"), "--no-cloud-config",
+                                     "--chat-apps", os.path.join(self.tmp.name, "chat-apps"), "--parent-pipe",
+                                     str(pipe)],
+                                    pass_fds=fds, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=KIT,
+                                    env=dict(os.environ, HOME=self.tmp.name))
+            self.real_hubs.append(proc)                 # tearDown stops it
+            said = ""
+            while "does not start" not in said:
+                self.assertTrue(select.select([proc.stdout], [], [], 120)[0], said)
+                line = proc.stdout.readline()
+                self.assertTrue(line, "it ended: " + said)
+                said = line
+            self.assertRegex(said, r"\AThe hub does not start yet: a copy of fleet fleet-a waits beside its records, ")
+            self.assertIn("does not let the hub move it aside (Permission denied). The copy is the file "
+                          f"fresh.db.restore in the folder {folder}, with the files that have .json, ", said)
+            time.sleep(1)
+            self.assertIsNone(proc.poll(), "it ended")
+            with self.assertRaises(OSError):            # no answer; some machines take a connection for any port
+                opener.open(health, timeout=PATIENCE)
+            self.assertEqual(held(), before)
+        finally:
+            folder.chmod(0o700)                         # the disk is repaired, and nobody starts anything
+        deadline = time.monotonic() + 120
+        while True:
+            self.assertIsNone(proc.poll(), "it ended")
+            try:
+                opener.open(health, timeout=PATIENCE).read()
+                break
+            except OSError:
+                self.assertLess(time.monotonic(), deadline, "the hub never answered in 120 seconds")
+                time.sleep(0.2)
+        self.assertEqual(aside.read_bytes(), copy)
+        self.assertFalse(os.path.exists(fresh + hub.RESTORE_SUFFIX))
+        with contextlib.closing(sqlite3.connect(fresh)) as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM t").fetchone()[0], 4000)
+
+    def test_a_journal_that_an_earlier_copy_left_goes_before_a_copy_waits_or_refuses_the_restore(self):
+        """A start did not take a copy, and the disk let the copy go aside but not its journal, so the journal waits
+        under the name that the next copy gets. The bug: SQLite plays it back into that copy at the next start. The
+        restore gives the journal another name; a disk that refuses that refuses the restore, and nothing changed."""
+        _fleet, data = self.copy_of_a_fleet()
+        before = git("rev-parse", "HEAD", cwd=self.kit)
+        left, move = self.path + hub.RESTORE_SUFFIX + "-journal", os.replace
+        Path(left).write_bytes(b"a journal of another copy")
+
+        def stays(source, name):
+            if source == left:
+                raise OSError(errno.EIO, "Input/output error")
+            return move(source, name)
+        with patch.object(hub.os, "replace", stays):
+            code, answer = self.send(data, query="&replace=yes")
+        self.assertEqual(code, 503, answer)
+        self.assertIn("Founderizer cannot clear what an earlier restore left on its disk (Input/output error), so it "
+                      "restores no copy now. Repair the disk", answer["error"])
+        self.assertFalse(os.path.exists(self.path + hub.RESTORE_SUFFIX))
+        self.assertEqual(Path(left).read_bytes(), b"a journal of another copy")
+        self.assertEqual([name for name in os.listdir(self.tmp.name) if hub.REFUSED_SUFFIX in name], [])
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), before)
+        code, answer = self.send(data, query="&replace=yes")
+        self.assertEqual(code, 200, answer)
+        self.assertFalse(os.path.exists(left))
+        self.assertEqual(Path(self.path + ".restore-refused-journal").read_bytes(), b"a journal of another copy")
+        staged = self.path + hub.RESTORE_SUFFIX
+        self.assertTrue(os.path.exists(staged))
+        # And a start that was stopped in its own write leaves the copy and its journal, which are whole only together:
+        # a restore touches neither and says so, also when the disk does not say whether the journal is there
+        with contextlib.closing(sqlite3.connect(staged)) as c:
+            c.execute("CREATE TABLE t(x TEXT)")
+            c.executemany("INSERT INTO t VALUES(?)", [("y" * 200,)] * 4000)
+            c.commit()
+        subprocess.run([sys.executable, "-I", "-c", CRASH, staged], check=True)
+        self.assertTrue(os.path.getsize(left), "the stop left no journal: the test proves nothing")
+        both, real = [Path(p).read_bytes() for p in (staged, left)], os.lstat
+
+        def lstat(path, *args, **how):
+            if path == left:
+                raise OSError(errno.EIO, "Input/output error")
+            return real(path, *args, **how)
+        for fault, says in ((contextlib.nullcontext(), "that copy still waits. Start Founderizer again"),
+                            (patch.object(hub.os, "lstat", lstat),
+                             "left on its disk (Input/output error), so it restores no copy now. Repair the disk")):
+            with self.subTest(says), fault:
+                code, answer = self.send(data, query="&replace=yes")
+                self.assertEqual(code, 503, answer)
+                self.assertIn(says, answer["error"])
+                self.assertEqual([Path(p).read_bytes() for p in (staged, left)], both)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), before)
+        with contextlib.closing(sqlite3.connect(staged)) as c:      # as the next start does: the two give the copy back
+            self.assertEqual(c.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(c.execute("SELECT x, count(*) FROM t GROUP BY x").fetchall(), [("y" * 200, 4000)])
+        self.assertFalse(os.path.exists(left))
+        code, answer = self.send(data, query="&replace=yes")
+        self.assertEqual(code, 200, answer)
+        with contextlib.closing(sqlite3.connect(staged)) as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM sqlite_master WHERE name='t'").fetchone(), (0,))
+
+    def test_a_copy_that_waits_stays_whole_until_the_next_one_has_its_place(self):
+        """A copy waits, and the restore of another one fails on the disk. The bug: the copy that waited went before
+        the other one was in its place, so neither was left."""
+        _fleet, data = self.copy_of_a_fleet()
+        self.assertEqual(self.send(data, query="&replace=yes")[0], 200)
+        staged = self.path + hub.RESTORE_SUFFIX
+        marker, dump, replace = Path(staged + ".json"), json.dump, os.replace
+        with contextlib.closing(sqlite3.connect(staged)) as c:
+            c.execute("CREATE TABLE t(x TEXT)")
+            c.commit()
+        waits, before = Path(staged).read_bytes(), marker.read_bytes()
+        self.assertTrue(json.loads(before)["keep_replaced"])
+
+        def half(what, f, **how):
+            if "keep_replaced" in what:
+                f.write("{")
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return dump(what, f, **how)
+
+        def stays(source, name):
+            if name == staged:
+                raise OSError(errno.EIO, "Input/output error")
+            return replace(source, name)
+        with patch.object(hub.json, "dump", half):          # half a marker would have a start remove the old records
+            self.assertEqual(self.send(data, query="&replace=yes")[0], 500)
+        self.assertEqual((Path(staged).read_bytes() == waits, marker.read_bytes()), (True, before))
+        with patch.object(hub.os, "replace", stays):
+            self.assertEqual(self.send(data, query="&replace=yes")[0], 500)
+        self.assertTrue(os.path.exists(staged) and Path(staged).read_bytes() == waits)
+        self.assertTrue(json.loads(marker.read_bytes())["keep_replaced"])
+        self.assertEqual(self.send(data, query="&replace=yes")[0], 200)
+        with contextlib.closing(sqlite3.connect(staged)) as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM sqlite_master WHERE name='t'").fetchone(), (0,))
+
+    def test_what_a_refusal_could_not_clear_reaches_no_later_copy(self):
+        """A start puts a copy aside with its marker and its journal, and the disk refuses once to take one old name
+        away. The hub serves, and the owner restores another copy. The bug: SQLite played the first copy's journal into
+        that one, which passed the check of the next start as a mix of the two, and its marker was written over the one
+        of the first. A journal that kept its old name gets a free one, and none of the first copy's files changes."""
+        self.work()
+        hub.q("CREATE TABLE t(x TEXT)")
+        with contextlib.closing(sqlite3.connect(self.path)) as c:
+            c.executemany("INSERT INTO t VALUES(?)", [("first" + "y" * 200,)] * 4000)
+            c.commit()
+        first = self.download()[2]
+        hub.q("UPDATE t SET x='later' || substr(x, 6)")
+        later, staged = self.download()[2], self.path + hub.RESTORE_SUFFIX
+        real, remove = sqlite3.connect, os.remove
+
+        def no_answer(path, *args, **how):
+            if path == staged:
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(path, *args, **how)
+
+        def aside():
+            return {name: Path(self.tmp.name, name).read_bytes() for name in os.listdir(self.tmp.name)
+                    if hub.REFUSED_SUFFIX in name}
+        for side in ("-journal", ".json"):
+            with self.subTest(side):
+                code, old = self.send(first, query="&replace=yes")
+                self.assertEqual(code, 200, old)
+                subprocess.run([sys.executable, "-I", "-c", CRASH, staged], check=True)
+                left = [staged + side]
+
+                def once(path, *args, **how):
+                    if path in left:
+                        left.remove(path)
+                        raise OSError(errno.EIO, "Input/output error")
+                    return remove(path, *args, **how)
+                with patch.object(hub.sqlite3, "connect", no_answer), patch.object(hub.os, "remove", once):
+                    self.assertFalse(hub.take_restore(self.path)[0])
+                self.assertEqual((left, os.path.exists(staged), os.path.exists(staged + side)), ([], False, True))
+                before = aside()
+                code, new = self.send(later, query="&replace=yes")
+                self.assertEqual(code, 200, new)
+                self.assertNotEqual(new["made_at"], old["made_at"])
+                self.assertEqual({json.loads(text)["made_at"] for name, text in aside().items()
+                                  if name.endswith(".json")}, {old["made_at"]})      # each marker keeps its copy's date
+                now = aside()
+                self.assertTrue({name: now.get(name) for name in before} == before,
+                                "the restore changed a refused copy or what is beside it")
+                more = [name for name in now if name not in before]     # the journal's old name, now a free one
+                self.assertEqual(len(more), side == "-journal", more)
+                for name in more:
+                    self.assertRegex(name, r"\.restore-refused-\d+-journal\Z")
+                    self.assertIn(now[name], [body for at, body in before.items() if at.endswith("-journal")])
+                with tempfile.TemporaryDirectory(dir=self.tmp.name) as start:       # the next start, on files of its own
+                    for name in os.listdir(self.tmp.name):
+                        if name.startswith(os.path.basename(self.path)):
+                            shutil.copyfile(os.path.join(self.tmp.name, name), os.path.join(start, name))
+                    path = os.path.join(start, os.path.basename(self.path))
+                    self.assertTrue(hub.take_restore(path)[0])
+                    with contextlib.closing(sqlite3.connect(path)) as c:
+                        self.assertEqual(c.execute("SELECT substr(x, 1, 5), count(*) FROM t GROUP BY 1").fetchall(),
+                                         [("later", 4000)])
+
+    def test_a_restore_between_the_moves_of_a_person_gives_the_journal_a_free_name_and_says_it(self):
+        """A person moves a waiting copy to another folder, and the owner restores another copy after the move of the
+        copy and before the move of its journal. The journal and its marker get a free name, which takes the place of no
+        file, and the hub's log and the service's output, which outlives the records that a restore replaces, give the
+        old and the new one: with those two the moved copy is whole. The next start takes the other copy, with nothing
+        of the first in it. The bug: the restore removed the journal, and the moved copy was damaged."""
+        _fleet, data = self.copy_of_a_fleet()
+        staged, lone = self.path + hub.RESTORE_SUFFIX, Path(self.path + ".restore-refused-journal")
+        lone.write_bytes(b"the journal of an older copy")
+        RecordsFile.records(staged, "first", 4000)
+        Path(staged + ".json").write_text(json.dumps({"fleet_id": "fleet-first", "keep_replaced": False}))
+        subprocess.run([sys.executable, "-I", "-c", CRASH, staged], check=True)
+        sides = {side: Path(staged + side).read_bytes() for side in ("-journal", ".json")}
+        self.assertGreater(len(sides["-journal"]), 1000, "the stop left no journal: the test proves nothing")
+        folder, said = tempfile.TemporaryDirectory(), io.StringIO()
+        self.addCleanup(folder.cleanup)
+        to = os.path.join(folder.name, "copy.db")
+        os.replace(staged, to)                                  # the person's first move
+        with contextlib.redirect_stdout(said):
+            code, answer = self.send(data, query="&replace=yes")
+        self.assertEqual(code, 200, answer)
+        self.assertEqual(lone.read_bytes(), b"the journal of an older copy")
+        logged = [r["what"] for r in hub.q("SELECT what FROM log ORDER BY id")]
+        for side, body in sides.items():
+            new = self.path + ".restore-refused-2" + side
+            self.assertTrue(os.path.exists(new), side)
+            line = MOVED_NAME.format(staged + side, new)
+            self.assertEqual((logged.count(line), said.getvalue().splitlines().count(line)), (1, 1), line)
+            self.assertNotIn(new, json.dumps(answer))           # the app gets no new text
+            self.assertTrue(Path(new).read_bytes() == body, side)
+            os.replace(new, to + side)                          # the person's other moves, from where the log says
+        with contextlib.closing(sqlite3.connect(to)) as c:
+            self.assertEqual(c.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(c.execute("SELECT substr(x, 1, 6), count(*) FROM t GROUP BY 1").fetchall(),
+                             [("first-", 4000)])
+        self.assertFalse(os.path.exists(staged + "-journal"))
+        self.assertTrue(json.loads(Path(staged + ".json").read_text())["keep_replaced"])        # the new copy's own
+        hub.DB.close()
+        self.assertTrue(hub.take_restore(self.path)[0])
+        self.connect()
+        self.assertEqual(hub.q1("PRAGMA integrity_check")[0], "ok")
+        self.assertEqual(hub.q1("SELECT count(*) n FROM sqlite_master WHERE name='t'")["n"], 0)
+        self.assertEqual(hub.q1("SELECT title FROM tasks WHERE id=4")["title"], "Write the October report")
+
+    def test_a_refused_restore_writes_nothing_and_the_step_that_it_names_ends_the_refusal(self):
+        """What an earlier copy left can refuse a restore. Then the live records, the copy that waits, the copy that was
+        sent and each other file are the bytes that they were, however often it is tried. And the step that the refusal
+        names ends it: one more start, whether that start takes the copy or cannot read it, or a repaired disk. The bug
+        would be a refusal without an end: a person who did what it says could never restore."""
+        _fleet, data = self.copy_of_a_fleet()
+        sent, folder = os.path.join(self.tmp.name, "sent.zip"), os.path.join(self.tmp.name, "server")
+        Path(sent).write_bytes(data)
+        path = os.path.join(folder, "pilot.db")
+        staged = path + hub.RESTORE_SUFFIX
+        journal, marker, connect = staged + "-journal", staged + ".json", sqlite3.connect
+        start, repair = "Start Founderizer again, then restore", "Repair the disk of its server, then restore"
+
+        def server(waits):
+            """The live records, and a copy that waits with the journal of a stopped start, or that journal alone."""
+            shutil.rmtree(folder, ignore_errors=True)
+            os.mkdir(folder)
+            RecordsFile.records(path, "live", 50)
+            RecordsFile.records(staged, "first", 4000)
+            Path(marker).write_text(json.dumps({"fleet_id": "fleet-first", "keep_replaced": False}))
+            subprocess.run([sys.executable, "-I", "-c", CRASH, staged], check=True)
+            self.assertTrue(os.path.getsize(journal), "the stop left no journal: the test proves nothing")
+            if not waits:
+                os.remove(staged)
+
+        def files():
+            return {at: Path(at).read_bytes() for top, _dirs, names in os.walk(self.tmp.name)
+                    for at in (os.path.join(top, name) for name in names)}
+
+        def disk(call, file=journal):
+            """The disk refuses os.<call> on `file`: the journal, or the marker that goes with it."""
+            real = getattr(os, call)
+
+            def refuses(at, *args, **how):
+                if at == file:
+                    raise OSError(errno.EIO, "Input/output error")
+                return real(at, *args, **how)
+            return patch.object(hub.os, call, refuses)
+
+        def refused(says, fault=contextlib.nullcontext):
+            before = files()
+            for _ in range(3):
+                with fault(), self.assertRaises(hub.Refusal) as refusal:
+                    hub.stage_restore(sent, path, lambda *_a, **_k: self.fail("a refused restore wrote a file"), True)
+                self.assertIn(says, str(refusal.exception))
+            after = files()
+            self.assertEqual(sorted(after), sorted(before))
+            self.assertEqual([at for at in before if after[at] != before[at]], [])
+
+        def no_answer(at, *args, **how):
+            if at == staged:
+                raise sqlite3.OperationalError("disk I/O error")
+            return connect(at, *args, **how)
+
+        def goes_on():
+            """The restore goes through, and the next start has its records whole."""
+            with hub.CODE_KEYED_LOOK:
+                hub.stage_restore(sent, path, hub.commit_kit_file, True)
+            self.assertFalse(os.path.exists(journal))
+            self.assertTrue(hub.take_restore(path)[0])
+            with contextlib.closing(sqlite3.connect(path)) as c:
+                self.assertEqual(c.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                self.assertEqual(c.execute("SELECT title FROM tasks WHERE id=4").fetchall(),
+                                 [("Write the October report",)])
+                self.assertEqual(c.execute("SELECT count(*) FROM sqlite_master WHERE name='t'").fetchone(), (0,))
+        for taken in (True, False):
+            with self.subTest("one more start", taken=taken):
+                server(waits=True)
+                refused(start)
+                with contextlib.nullcontext() if taken else patch.object(hub.sqlite3, "connect", no_answer):
+                    self.assertIs(hub.take_restore(path)[0], taken)
+                goes_on()
+        for call, file in (("lstat", journal), ("replace", journal), ("lstat", marker), ("replace", marker)):
+            with self.subTest("a repaired disk", call=call, file=file):
+                server(waits=False)
+                both = [Path(at).read_bytes() for at in (journal, marker)]
+                refused(repair, lambda call=call, file=file: disk(call, file))
+                goes_on()
+                self.assertEqual([Path(f"{path}.restore-refused{side}").read_bytes() for side in ("-journal", ".json")],
+                                 both)
+        with self.subTest("a repaired disk that then shows a copy that waits"):
+            server(waits=True)
+            refused(repair, lambda: disk("lstat"))
+            refused(start)
+            self.assertTrue(hub.take_restore(path)[0])
+            goes_on()
 
     def test_a_copy_never_brings_a_kept_list_and_a_new_server_shows_none(self):
         """Design 5.2: no copy carries a kept list, a copy that adds one is refused, and a restore onto a new server,
@@ -3031,6 +3428,9 @@ class ByHand(Fixture):
         self.assertIn("not a copy of a fleet", done.stdout)
 
 
+# The line for each file of an earlier copy that a restore gives another name (restore_name_cleared).
+MOVED_NAME = "A file that an earlier copy left beside the records has a new name: {} is now {}."
+
 # A process that dies in the middle of a write that has reached the file: what a stop in the middle of a commit leaves.
 CRASH = """
 import os, sqlite3, sys
@@ -3061,6 +3461,10 @@ time.sleep(1.5)
 """
 
 
+class Stopped(BaseException):
+    """The end of a start in the middle of a step: a kill, or the system's stop."""
+
+
 class RecordsFile(unittest.TestCase):
     """The file of the records belongs to one hub process, and its rollback journal or its WAL belongs to it."""
 
@@ -3071,11 +3475,60 @@ class RecordsFile(unittest.TestCase):
 
     @staticmethod
     def records(path, word, n):
+        """The records of a fleet: without a fleet id a start takes no copy."""
         c = sqlite3.connect(path)
+        c.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)")
+        c.execute("INSERT INTO kv VALUES('fleet_id', ?)", (f"fleet-{word}",))
         c.execute("CREATE TABLE t(x TEXT)")
         c.executemany("INSERT INTO t VALUES(?)", [(f"{word}-" + "y" * 200,) for _ in range(n)])
         c.commit()
         c.close()
+
+    def stage(self, word, fleet=None):
+        """A copy that a restore onto an empty fleet left beside the records, with its marker."""
+        staged = self.path + hub.RESTORE_SUFFIX
+        self.records(staged, word, 50)
+        Path(staged + ".json").write_text(json.dumps({"fleet_id": fleet or f"fleet-{word}", "keep_replaced": False}))
+
+    def no_answer(self):
+        """The disk does not answer SQLite's check of the staged copy."""
+        real = sqlite3.connect
+
+        def connect(path, *args, **how):
+            if path == self.path + hub.RESTORE_SUFFIX:
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(path, *args, **how)
+        return patch.object(hub.sqlite3, "connect", connect)
+
+    def refuses(self, name, times=10 ** 9):
+        """The disk refuses the call os.<name> on the staged copy, the first `times` times."""
+        real, left = getattr(os, name), [times]
+
+        def call(path, *args, **how):
+            if path == self.path + hub.RESTORE_SUFFIX and left[0]:
+                left[0] -= 1
+                raise OSError(errno.EIO, "Input/output error")
+            return real(path, *args, **how)
+        return patch.object(hub.os, name, call)
+
+    def systemd(self, clock, most=1800.0):
+        """time.sleep moves the clock clock[0] alone, and a start that sleeps past `most` seconds ends there, as systemd
+        ends one that is not ready in TimeoutStartSec."""
+        end = clock[0] + most
+
+        def sleep(seconds):
+            clock[0] = min(clock[0] + seconds, end)
+            if clock[0] == end:
+                raise Stopped
+        return patch.object(hub.time, "sleep", sleep)
+
+    def files(self):
+        return {name: Path(self.tmp.name, name).read_bytes() for name in os.listdir(self.tmp.name)}
+
+    def work(self):
+        with contextlib.closing(sqlite3.connect(self.path)) as c:
+            c.execute("INSERT INTO t VALUES(?)", ("later-yyy",))
+            c.commit()
 
     def stopped_in_a_commit(self):
         """The old records, with the hot journal that a stop in the middle of a commit leaves beside them, and a copy
@@ -3131,8 +3584,7 @@ class RecordsFile(unittest.TestCase):
                 c = sqlite3.connect(staged)
                 if wal:
                     c.execute("PRAGMA journal_mode=WAL")
-                c.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)")
-                c.executemany("INSERT INTO kv VALUES(?,?)", [("catalog_had", "{}"), ("fleet_id", "fleet-a")])
+                c.execute("INSERT INTO kv VALUES('catalog_had', '{}')")
                 if holds:
                     c.execute("CREATE TRIGGER no BEFORE DELETE ON kv BEGIN SELECT RAISE(ABORT, 'it stays'); END")
                 c.commit()
@@ -3140,7 +3592,8 @@ class RecordsFile(unittest.TestCase):
                 taken, said = hub.take_restore(self.path)
                 self.assertEqual(taken, not holds, said)
                 self.assertEqual(self.read(self.path), ("ok", [("old-yyyyy", 5) if holds else ("restored-", 50)]))
-                self.assertEqual(os.path.exists(staged), holds)
+                self.assertFalse(os.path.exists(staged))        # one that is not taken goes aside: no start tries it again
+                self.assertEqual(os.path.exists(self.path + ".restore-refused"), holds)
                 if holds:
                     self.assertIn("was not taken, because the hub could not make it ready: it stays.", said)
                     continue
@@ -3148,6 +3601,722 @@ class RecordsFile(unittest.TestCase):
                 with contextlib.closing(sqlite3.connect(self.path)) as c:
                     self.assertEqual(c.execute("SELECT k FROM kv").fetchall(), [("fleet_id",)])
                 os.remove(self.path)
+
+    def test_a_copy_that_one_start_did_not_take_replaces_no_work_of_later(self):
+        """A restore onto an empty fleet left a copy, and the disk does not answer the check of the start: the hub
+        keeps its own records, and people work. The next start, whose check would pass, takes nothing. The bug: the copy
+        keeps its name, so the second start puts it in the place of the work, which nothing keeps, because the fleet
+        was empty when the owner asked."""
+        self.records(self.path, "old", 1)
+        self.stage("first")
+        with self.no_answer():
+            taken, said = hub.take_restore(self.path)
+        self.assertFalse(taken)
+        self.assertIn("fleet-first was waiting beside these records and was not taken", said)
+        self.work()
+        self.assertEqual(hub.take_restore(self.path), (False, None))
+        self.assertEqual(self.read(self.path), ("ok", [("later-yyy", 1), ("old-yyyyy", 1)]))
+        self.assertEqual(self.read(self.path + ".restore-refused"), ("ok", [("first-yyy", 50)]))
+
+    def test_no_start_removes_a_refused_copy(self):
+        """Two restores left a copy each that the start did not take. Both stay, each with its own marker and journal
+        under a name of its own, and the start that takes a third one leaves them as they are, also when it is stopped
+        in front of any of its steps: only a person knows when nobody needs them. The bugs: the second replaced the
+        first; and the start that took a third removed both. A stop in front of the last step leaves the marker of the
+        third, which has its place: it belongs to no refused copy, so it gets no name of one, and the marker of the
+        next restore takes its place."""
+        names = [self.path + ".restore-refused", self.path + ".restore-refused-2"]
+        staged, stops, step, stopped, markers = self.path + hub.RESTORE_SUFFIX, 0, 0, True, []
+        while stopped:
+            step, stopped, calls = step + 1, False, []
+            for name in os.listdir(self.tmp.name):
+                os.remove(os.path.join(self.tmp.name, name))
+            self.records(self.path, "old", 1)
+            for word, name in zip(("first", "other"), names):
+                self.stage(word)
+                Path(self.path + hub.RESTORE_SUFFIX + "-journal").write_bytes(word.encode())
+                with self.no_answer():
+                    taken, said = hub.take_restore(self.path)
+                self.assertFalse(taken)
+                self.assertIn(f"It is now at {os.path.basename(name)}, and no later start takes it", said)
+            refused = {name: body for name, body in self.files().items() if "refused" in name}
+            self.assertEqual(sorted(refused), sorted(os.path.basename(name) + beside for name in names
+                                                     for beside in ("", ".json", "-journal")))
+            self.assertEqual([json.loads(refused[os.path.basename(name) + ".json"])["fleet_id"] for name in names],
+                             ["fleet-first", "fleet-other"])
+            self.assertEqual([refused[os.path.basename(name) + "-journal"] for name in names], [b"first", b"other"])
+            self.stage("final")
+            with self.steps(calls, step, Stopped):
+                try:
+                    self.assertTrue(hub.take_restore(self.path)[0])
+                except Stopped:
+                    stopped, stops = True, stops + 1
+            with self.subTest(step=step, before=calls[-1]):
+                hub.take_restore(self.path)             # the next start, on a disk that answers
+                self.assertEqual(self.read(self.path), ("ok", [("final-yyy", 50)]))
+                left = {name: body for name, body in self.files().items() if "restore" in name}
+                self.assertEqual(self.cleared(), [])        # the next restore, before it writes its own marker
+                self.assertEqual({name: body for name, body in self.files().items() if "restore" in name}, left)
+                if marker := left.pop(os.path.basename(staged) + ".json", None):
+                    self.assertEqual(json.loads(marker)["fleet_id"], "fleet-final")
+                    markers.append(calls[-1])
+                self.assertEqual(left, refused)
+        self.assertGreater(stops, 3)
+        self.assertEqual(markers, [("remove", os.path.basename(staged) + ".json")])
+
+    def test_a_refused_copy_gets_a_free_name_and_only_the_hub_s_user_reads_it(self):
+        """What lies under a name of a refused copy stays as it is, also one file that lost its copy: the next refused
+        copy gets the first name with nothing at all under it. Each of its files is for the hub's own user alone, also
+        the marker, and the second file of a journal on a disk that gives no second names."""
+        self.records(self.path, "old", 1)
+        aside = self.path + ".restore-refused"
+        lone = [aside + "-journal", aside + "-2.json", aside + "-3"]
+        for path in lone:
+            Path(path).write_text(path)
+        for links, name in ((True, aside + "-4"), (False, aside + "-5")):
+            self.stage("first")
+            Path(self.path + hub.RESTORE_SUFFIX + "-journal").write_bytes(b"journal")
+            for beside in (".json", "-journal"):
+                os.chmod(self.path + hub.RESTORE_SUFFIX + beside, 0o644)
+            with self.no_answer(), contextlib.nullcontext() if links else self.no_links():
+                self.assertFalse(hub.take_restore(self.path)[0])
+            self.assertEqual({beside: os.stat(name + beside).st_mode & 0o777 for beside in ("", ".json", "-journal")},
+                             {"": 0o600, ".json": 0o600, "-journal": 0o600})
+            self.assertEqual(self.read(name), ("ok", [("first-yyy", 50)]))
+        self.assertEqual([Path(path).read_text() for path in lone], lone)
+
+    def test_each_start_names_every_refused_copy_with_its_size_and_date(self):
+        """A refused copy stays until a person removes it, so the hub says at every start what lies there: a line for
+        each copy with its name, its size and its date, and which files belong to it. One line for all would lose its
+        end in the hub's log. A folder that does not answer stops no start."""
+        self.records(self.path, "old", 1)
+        self.assertEqual(hub.refused_said(self.path), [])
+        aside = self.path + ".restore-refused"
+        for name, size, when in ((aside + "-10", 5 << 20, 86400 * 3), (aside, 2048, 0), (aside + "-2", 7, 86400)):
+            with open(name, "wb") as f:
+                f.truncate(size)
+            os.utime(name, (when, when))
+        for other in (aside + ".json", aside + "-2-journal", aside + "-2x", self.path + ".restore-kept"):
+            Path(other).touch()
+        said = hub.refused_said(self.path)
+        self.assertEqual(said, [f"a copy of a fleet that no start took is at {copy}. It stays until a person removes "
+                                "it, with the files that have .json, -journal, -wal, -shm after its name."
+                                for copy in (aside + " (2 KB, 1970-01-01 00:00 UTC)",
+                                             aside + "-2 (7 B, 1970-01-02 00:00 UTC)",
+                                             aside + "-10 (5.0 MB, 1970-01-04 00:00 UTC)")])
+        self.assertLess(max(map(len, said)), hub.LOG_MOST)
+        for name in (aside, aside + "-2", aside + "-10"):
+            os.remove(name)
+        self.assertEqual(hub.refused_said(self.path), [])
+        with patch.object(hub.os, "scandir", side_effect=OSError(errno.EIO, "Input/output error")):
+            self.assertEqual(hub.refused_said(self.path), ["the hub could not see which refused copies of a fleet lie "
+                                                           f"in {self.tmp.name}: [Errno 5] Input/output error."])
+
+    def test_a_full_disk_holds_no_start_back_while_it_can_still_give_a_name(self):
+        """A disk with no room takes no more bytes, and a refused copy needs none: it goes aside with its marker and its
+        journal, and the hub starts with its own records. Where such a disk gives no second names either, the start
+        waits, writes nothing and leaves no half file under the name of a refused copy; as soon as there is room, the
+        same start goes on."""
+        def full(source, to, *size):
+            to.write(source.read(1))
+            to.flush()
+            raise OSError(errno.ENOSPC, "No space left on device")
+        staged, aside = self.path + hub.RESTORE_SUFFIX, self.path + ".restore-refused"
+        real = shutil.copyfileobj
+        for links in (True, False):
+            with self.subTest(links=links):
+                for name in os.listdir(self.tmp.name):
+                    os.remove(os.path.join(self.tmp.name, name))
+                self.records(self.path, "old", 1)
+                self.stage("first")
+                Path(staged + "-journal").write_bytes(b"journal")
+                before, slept, out = self.files(), [], io.StringIO()
+
+                def sleep(seconds):
+                    self.assertEqual(self.files(), before)
+                    slept.append(seconds)
+                    if len(slept) == 3:
+                        hub.shutil.copyfileobj = real
+                with patch.object(hub.shutil, "copyfileobj", full), patch.object(hub.time, "sleep", sleep), \
+                        contextlib.redirect_stdout(out), self.no_answer(), \
+                        contextlib.nullcontext() if links else self.no_links():
+                    taken, said = hub.take_restore(self.path)
+                self.assertEqual((taken, slept), (False, [] if links else [5, 10, 20]))
+                self.assertEqual(out.getvalue().count("\n"), 0 if links else 1)
+                self.assertEqual("(No space left on device). The copy is the file " in out.getvalue(), not links)
+                self.assertIn("It is now at pilot.db.restore-refused, and no later start takes it; this hub kept its "
+                              "own records.", said)
+                now = self.files()
+                self.assertEqual(now, {os.path.basename(self.path): before[os.path.basename(self.path)],
+                                       **{os.path.basename(aside) + beside: before[os.path.basename(staged) + beside]
+                                          for beside in ("", ".json", "-journal")}})
+
+    def test_a_copy_that_holds_no_fleet_s_records_is_not_taken(self):
+        """The disk damaged the copy after the restore had checked it, in a way that passes SQLite's own check: an empty
+        file is an empty database to SQLite, and so is a file that lost its rows. The start asks what the restore asked,
+        a fleet id, so such a copy goes aside like each other one, and the hub's own records and the copy of an earlier
+        restore stay as they are. The bug: the empty file takes the place of the records, which nothing keeps, and a
+        hub without agents, tasks or messages starts."""
+        staged, aside = self.path + hub.RESTORE_SUFFIX, self.path + ".restore-refused"
+        lost = {"empty": None, "no table": "DROP TABLE kv", "no row": "DELETE FROM kv",
+                "no id": "UPDATE kv SET v=''", "null": "UPDATE kv SET v=NULL"}
+        for what, change in lost.items():
+            for keep in (False, True, None):
+                with self.subTest(what=what, keep=keep):
+                    for name in os.listdir(self.tmp.name):
+                        os.remove(os.path.join(self.tmp.name, name))
+                    self.records(self.path, "old", 3)
+                    self.stage("first")
+                    with self.no_answer():
+                        self.assertFalse(hub.take_restore(self.path)[0])
+                    before = self.files()
+                    self.stage("other")
+                    marker = Path(staged + ".json")
+                    marker.write_text(json.dumps({"fleet_id": "fleet-other", "keep_replaced": keep}))
+                    if keep is None:
+                        marker.unlink()
+                    if change:
+                        with contextlib.closing(sqlite3.connect(staged)) as c:
+                            c.execute(change)
+                            c.commit()
+                    else:
+                        os.truncate(staged, 0)
+                    damaged = Path(staged).read_bytes()
+                    taken, said = hub.take_restore(self.path)
+                    now = self.files()
+                    self.assertFalse(taken, said)
+                    self.assertEqual({name: now.get(name) for name in before}, before)
+                    self.assertEqual(now[os.path.basename(aside) + "-2"], damaged)
+                    self.assertFalse(os.path.exists(staged))
+                    self.assertIn("was not taken, because it does not hold the records of a fleet: ", said)
+                    self.assertIn("this hub kept its own records.", said)
+
+    def test_a_journal_of_a_copy_that_was_not_taken_is_not_played_back_into_the_next_copy(self):
+        """The start writes in the copy before it takes it, so a disk fault there can leave a journal beside the copy.
+        It goes aside with its copy. One that is there without its copy stays as it is at each start, because a person
+        may be moving the two, and the next restore gives it a free name before its copy comes. The bug: it keeps its
+        name, and SQLite plays it back into the copy of the next restore, which has the same name."""
+        self.records(self.path, "old", 1)
+        staged, aside = self.path + hub.RESTORE_SUFFIX, self.path + ".restore-refused"
+        self.records(staged, "first", 4000)
+        subprocess.run([sys.executable, "-I", "-c", CRASH, staged], check=True)
+        journal = Path(staged + "-journal").read_bytes()
+        self.assertTrue(journal)
+        with self.no_answer():
+            self.assertFalse(hub.take_restore(self.path)[0])
+        self.assertFalse(os.path.exists(staged + "-journal"))
+        self.assertEqual(Path(aside + "-journal").read_bytes(), journal)
+        self.stage("other", fleet="fleet\nother")               # another copy that is not taken, with no journal
+        with self.no_answer():
+            taken, said = hub.take_restore(self.path)
+        self.assertFalse(taken)
+        self.assertIn("a copy of fleet fleet other was waiting beside these records", said)
+        self.assertNotIn("\n", said)
+        self.assertEqual(self.read(aside + "-2"), ("ok", [("other-yyy", 50)]))
+        self.assertEqual(Path(aside + "-journal").read_bytes(), journal)
+        Path(staged + "-journal").write_bytes(journal)          # what a disk fault left there
+        before = self.files()
+        for _ in range(2):
+            self.assertEqual(hub.take_restore(self.path), (False, None))
+            self.assertTrue(self.files() == before, "a start changed a file, and no copy waits")
+        self.assertEqual(len(self.cleared()), 1)                # the next restore, before it writes anything
+        self.assertTrue(self.files() == {name.replace("restore-journal", "restore-refused-3-journal"): body
+                                         for name, body in before.items()})
+        self.stage("final")
+        self.assertTrue(hub.take_restore(self.path)[0])
+        self.assertEqual(self.read(self.path), ("ok", [("final-yyy", 50)]))
+        self.assertEqual([name for name in os.listdir(self.tmp.name)
+                          if "restore" in name and "refused" not in name], [])
+
+    def test_a_copy_and_its_journal_that_no_start_can_take_do_not_stop_later_restores(self):
+        """A start was stopped in its own write, so a copy waits with its journal, and a restore says "Start Founderizer
+        again". That step works: one start ends it, also when the copy or its journal is damaged or the disk does not
+        answer SQLite, and after ten such starts the next restore still goes on. The bug: a copy that no start takes
+        keeps its place, so a person whose records are broken can never restore."""
+        staged = self.path + hub.RESTORE_SUFFIX
+        journal = Path(staged + "-journal")
+
+        def waits():
+            for name in os.listdir(self.tmp.name):
+                os.remove(os.path.join(self.tmp.name, name))
+            self.records(self.path, "old", 1)
+            self.records(staged, "first", 4000)
+            Path(staged + ".json").write_text(json.dumps({"fleet_id": "fleet-first", "keep_replaced": False}))
+            subprocess.run([sys.executable, "-I", "-c", CRASH, staged], check=True)
+            self.assertTrue(journal.stat().st_size, "the stop left no journal: the test proves nothing")
+
+        def refused():
+            with self.assertRaisesRegex(hub.Refusal, r"Start Founderizer again, then restore this copy\.\Z"):
+                hub.restore_name_cleared(staged)
+
+        def goes_on():
+            hub.restore_name_cleared(staged)
+            self.assertEqual([name for name in os.listdir(self.tmp.name)
+                              if name.startswith(os.path.basename(staged)) and "refused" not in name], [])
+        for fault in ("the copy", "the journal", "the disk"):
+            with self.subTest(fault):
+                waits()
+                if fault != "the disk":
+                    damaged = Path(staged) if fault == "the copy" else journal
+                    damaged.write_bytes(b"x" * damaged.stat().st_size)
+                refused()
+                for _ in range(10):
+                    with self.no_answer() if fault == "the disk" else contextlib.nullcontext():
+                        hub.take_restore(self.path)
+                    goes_on()
+                self.stage("final")
+                self.assertTrue(hub.take_restore(self.path)[0])
+                self.assertEqual(self.read(self.path), ("ok", [("final-yyy", 50)]))
+        waits()                 # and a disk that lets the copy go nowhere: each start waits and says what to do, and the
+        both = Path(staged).read_bytes(), journal.read_bytes()      # first one after the repair ends it
+        for _ in range(10):
+            out = io.StringIO()
+            with self.no_answer(), self.refuses("replace"), self.systemd([0.0]), contextlib.redirect_stdout(out), \
+                    self.assertRaises(Stopped):
+                hub.take_restore(self.path)
+            self.assertRegex(out.getvalue(), "repair the disk or make room on it.* The hub tries again by itself")
+            refused()
+            self.assertEqual((Path(staged).read_bytes(), journal.read_bytes()), both)
+        self.assertTrue(hub.take_restore(self.path)[0])
+        self.assertEqual(self.read(self.path), ("ok", [("first-yyy", 4000)]))
+        goes_on()
+
+    def test_a_copy_that_is_not_taken_when_the_records_are_gone_says_where_they_are(self):
+        """A start stopped after the old records went aside and before the copy came, and the next one does not take
+        the copy: this hub did not keep its own records, so the line does not say that it did."""
+        for keep, says in ((True, "; this hub starts with no records, and the ones that it had are at "
+                                  "pilot.db.replaced."), (False, "; this hub starts with no records.")):
+            self.stage("first")
+            marker = Path(self.path + hub.RESTORE_SUFFIX + ".json")
+            marker.write_text(json.dumps(dict(json.loads(marker.read_text()), keep_replaced=keep)))
+            Path(self.path + hub.REPLACED_SUFFIX).write_bytes(b"the records")
+            with self.no_answer():
+                taken, said = hub.take_restore(self.path)
+            self.assertFalse(taken)
+            # and the step that brings the copy back: the app can delete the file that was sent as one of its old copies
+            self.assertTrue(said.endswith(says + " To take that copy, restore again from your own file, and keep a "
+                                                 "second copy of that file in another folder until the restore has gone "
+                                                 "through."), said)
+
+    def test_a_refused_copy_that_cannot_go_aside_stays_and_the_hub_does_not_start(self):
+        """The check of the start fails once, and the disk does not let the copy go aside: the copy can be the last one
+        that its owner has, so nothing removes it, and the start waits until systemd ends it. No byte of the records, of
+        the journal that a stop left beside them, or of the copy changes. One line, also when a fleet id has more, says
+        which file in which folder, that nothing is lost and what to do, and it comes again at each try of the longest
+        wait. A start on a disk that works then takes the copy, or moves it aside whole when its check fails again. The
+        bugs: the hub runs beside a copy that still has its name, so a later start puts it in the place of that work; or
+        it runs and has removed the copy."""
+        staged, aside = self.path + hub.RESTORE_SUFFIX, self.path + ".restore-refused"
+        for passes in (True, False):
+            with self.subTest(passes=passes):
+                for name in os.listdir(self.tmp.name):
+                    os.remove(os.path.join(self.tmp.name, name))
+                self.records(self.path, "old", 4000)
+                subprocess.run([sys.executable, "-I", "-c", CRASH, self.path], check=True)
+                self.assertTrue(os.path.getsize(self.path + "-journal"), "no journal: the test proves nothing")
+                self.stage("first", fleet="fleet\nfirst")
+                before, clock = self.files(), [0.0]
+                for _ in range(3):                                      # the service starts the hub again
+                    out = io.StringIO()
+                    with self.no_answer(), self.refuses("replace"), self.systemd(clock), \
+                            contextlib.redirect_stdout(out), self.assertRaises(Stopped):
+                        hub.take_restore(self.path)
+                    self.assertEqual(self.files(), before)
+                    said = out.getvalue()
+                    line = said.splitlines()[0]
+                    self.assertEqual(said, (line + "\n") * 3)          # at 0:00, 10:35 and 20:35
+                    self.assertTrue(line.startswith("The hub does not start yet: a copy of fleet fleet first waits "
+                                                    "beside its records, "), line)
+                    self.assertTrue(line.endswith(
+                        "and the disk does not let the hub move it aside (Input/output error). The copy is the file "
+                        f"pilot.db.restore in the folder {self.tmp.name}, with the files that have .json, -journal, "
+                        "-wal, -shm after its name. Nothing is lost: that copy and the hub's own records stay as they "
+                        "are. If the hub ran now, a later start could put that copy in the place of newer work. What "
+                        "you can do: repair the disk or make room on it, or let the hub write in that folder again, or "
+                        "move the copy with all its files to another folder. The hub tries again by itself, at most 10 "
+                        "minutes apart, and then starts. Remove the copy only when nobody needs it."), line)
+                with contextlib.nullcontext() if passes else self.no_answer():
+                    self.assertEqual(hub.take_restore(self.path)[0], passes)
+                if passes:
+                    self.assertEqual(self.read(self.path), ("ok", [("first-yyy", 50)]))
+                else:
+                    self.assertEqual(Path(aside).read_bytes(), before[os.path.basename(staged)])
+                    self.assertEqual(self.read(self.path), ("ok", [("old-yyyyy", 4000)]))
+
+    def test_a_disk_that_lets_no_copy_go_aside_does_not_read_it_at_each_try(self):
+        """The service starts the hub again 5 seconds after each end, without end, and each start reads the whole copy
+        for its check: gigabytes. So a start that waits for the disk does not end by itself: it reads the copy once and
+        tries the move alone, 5 seconds later at first and at last every 10 minutes. Ten starts in a row, each ended by
+        systemd, read the copy ten times in five hours, with three lines each. The bug: ten times in a minute."""
+        self.records(self.path, "old", 1)
+        self.stage("first")
+        clock, reads, tries, out = [0.0], [], [], io.StringIO()
+        real, replace = sqlite3.connect, os.replace
+
+        def connect(path, *args, **how):
+            if path == self.path + hub.RESTORE_SUFFIX:
+                reads.append(clock[0])
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(path, *args, **how)
+
+        def move(path, *args, **how):
+            if path == self.path + hub.RESTORE_SUFFIX:
+                tries.append(clock[0])
+                raise OSError(errno.EIO, "Input/output error")
+            return replace(path, *args, **how)
+        with patch.object(hub.sqlite3, "connect", connect), patch.object(hub.os, "replace", move), \
+                contextlib.redirect_stdout(out):
+            for _ in range(10):
+                with self.systemd(clock), self.assertRaises(Stopped):
+                    hub.take_restore(self.path)
+                clock[0] += 5                                               # RestartSec
+        self.assertEqual(reads, [n * 1805.0 for n in range(10)])
+        self.assertEqual([round(b - a) for a, b in zip(tries, tries[1:9])], [5, 10, 20, 40, 80, 160, 320, 600])
+        self.assertEqual(out.getvalue().count("\n"), 30)
+        # the 30 minutes, in a start by the service and in one that a restart in place is
+        self.assertIn("TimeoutStartSec=30min\n", hub.lifecycle.HUB_WATCH)
+        self.assertEqual(hub.WATCHDOG_EXEC_USEC, 1800 * 1000 * 1000)
+
+    def test_a_start_that_waited_for_the_disk_goes_on(self):
+        """The disk refuses twice and then works: the same start goes on, moves the refused copy aside and says so, or
+        takes a copy whose name the disk did not say. Where somebody took the copy away meanwhile, no copy waits,
+        and what that person did not take yet stays."""
+        staged = self.path + hub.RESTORE_SUFFIX
+        for call, gone, ends in (("replace", False, False), ("stat", False, True), ("replace", True, None)):
+            with self.subTest(call=call, gone=gone):
+                for name in os.listdir(self.tmp.name):
+                    os.remove(os.path.join(self.tmp.name, name))
+                self.records(self.path, "old", 1)
+                self.stage("first")
+                if call == "replace":
+                    Path(staged + "-journal").touch()
+                out, slept = io.StringIO(), []
+
+                def sleep(seconds):
+                    slept.append(seconds)
+                    if gone:
+                        os.remove(staged)
+                with self.refuses(call, 1 if gone else 2), patch.object(hub.time, "sleep", sleep), \
+                        contextlib.redirect_stdout(out), \
+                        contextlib.nullcontext() if call == "stat" else self.no_answer():
+                    taken, said = hub.take_restore(self.path)
+                self.assertEqual(out.getvalue().count("\n"), 1)
+                if call == "stat":
+                    self.assertIn("The hub does not start yet: the disk does not say whether a copy of a fleet waits "
+                                  "beside its records (Input/output error). The copy is the file pilot.db.restore in "
+                                  f"the folder {self.tmp.name}, with ", out.getvalue())
+                self.assertEqual((slept, taken), ([5] if gone else [5, 10], bool(ends)))
+                self.assertEqual(said is None, gone)
+                self.assertEqual(self.read(self.path), ("ok", [("first-yyy", 50) if ends else ("old-yyyyy", 1)]))
+                self.assertEqual([side for side in ("", ".json", *hub.SQLITE_SIDE) if os.path.exists(staged + side)],
+                                 [".json", "-journal"] if gone else [])
+                self.assertEqual(os.path.exists(self.path + ".restore-refused"), ends is False)
+
+    def test_a_wait_ends_when_a_person_takes_the_copy_away(self):
+        """The folder lets the hub change nothing, before and after. A person with more rights moves the copy away, with
+        all its files or without them: the same start goes on with its own records at its next try. The bug: a journal
+        that stayed behind, and that the hub cannot move either, keeps it waiting for a copy that is gone."""
+        if os.geteuid() == 0:
+            self.skipTest("no folder stops root")
+        staged = self.path + hub.RESTORE_SUFFIX
+        for left in ((), (".json",), ("-journal",), (".json", "-journal", "-wal")):
+            with self.subTest(left=left):
+                for name in os.listdir(self.tmp.name):
+                    os.remove(os.path.join(self.tmp.name, name))
+                self.records(self.path, "old", 1)
+                self.stage("first")
+                for side in ("-journal", "-wal"):
+                    Path(staged + side).write_bytes(b"side")
+                before, slept, out = self.files(), [], io.StringIO()
+
+                def sleep(seconds):
+                    self.assertEqual((slept, self.files()), ([], before), "it waits on, or it changed a file")
+                    slept.append(seconds)
+                    os.chmod(self.tmp.name, 0o700)
+                    for side in ("", ".json", "-journal", "-wal"):
+                        if side not in left:
+                            os.remove(staged + side)
+                    os.chmod(self.tmp.name, 0o500)
+                os.chmod(self.tmp.name, 0o500)
+                try:
+                    with patch.object(hub.time, "sleep", sleep), contextlib.redirect_stdout(out), self.no_answer():
+                        self.assertEqual(hub.take_restore(self.path), (False, None))
+                finally:
+                    os.chmod(self.tmp.name, 0o700)
+                self.assertEqual((slept, out.getvalue().count("\n")), ([5], 1))
+                self.assertEqual(self.files(), {name: held for name, held in before.items() if name == "pilot.db" or
+                                                name in [f"pilot.db.restore{side}" for side in left]})
+
+    def cleared(self):
+        """The step of the next restore, before it writes anything: the lines that it says."""
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            hub.restore_name_cleared(self.path + hub.RESTORE_SUFFIX)
+        return said.getvalue().splitlines()
+
+    def half_a_move(self):
+        """A copy that waits with its marker and with the journal of a start that was stopped in its own write into it,
+        and the name in another folder to which a person moves the copy, as the hub's line says: with all its files,
+        each in a move of its own."""
+        self.records(self.path, "old", 1)
+        staged = self.path + hub.RESTORE_SUFFIX
+        self.records(staged, "first", 4000)
+        Path(staged + ".json").write_text(json.dumps({"fleet_id": "fleet-first", "keep_replaced": False}))
+        subprocess.run([sys.executable, "-I", "-c", CRASH, staged], check=True)
+        self.assertGreater(os.path.getsize(staged + "-journal"), 1000, "no journal: the test proves nothing")
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        alone = os.path.join(folder.name, "alone.db")
+        shutil.copyfile(staged, alone)
+        with contextlib.suppress(sqlite3.DatabaseError):
+            self.assertNotEqual(self.read(alone), ("ok", [("first-yyy", 4000)]), "it is whole without its journal")
+        return staged, os.path.join(folder.name, "copy.db")
+
+    def rest_of_the_move(self, staged, to):
+        """The person moves the other files too, and the copy is whole at its new place."""
+        for side in ("-journal", ".json"):
+            os.replace(staged + side, to + side)
+        self.assertEqual(json.loads(Path(to + ".json").read_text())["fleet_id"], "fleet-first")
+        self.assertEqual(self.read(to), ("ok", [("first-yyy", 4000)]))
+
+    def test_a_start_between_the_moves_of_a_person_leaves_the_journal_of_the_moved_copy(self):
+        """A person moves a waiting copy to another folder, and the hub starts after the move of the copy and before the
+        move of its journal. The bug: that start found no copy and removed the journal, and the moved copy was
+        damaged."""
+        staged, to = self.half_a_move()
+        os.replace(staged, to)
+        before = self.files()
+        self.assertEqual(hub.take_restore(self.path), (False, None))
+        self.assertTrue(self.files() == before, "the start changed a file of a copy that is gone")
+        self.rest_of_the_move(staged, to)
+
+    def test_a_waiting_start_that_tries_between_the_moves_of_a_person_leaves_the_journal(self):
+        """The disk does not let a refused copy go aside, so the start waits, and its line says to move the copy with
+        all its files. A person does, and the start tries again after the move of the copy and before the move of its
+        journal. It goes on with its own records, and each file that the person did not move yet is as it was. The same
+        on a disk that knows no second names. The bug: it removed the journal, and the moved copy was damaged."""
+        for links in (True, False):
+            with self.subTest(links=links):
+                for name in os.listdir(self.tmp.name):
+                    os.remove(os.path.join(self.tmp.name, name))
+                staged, to = self.half_a_move()
+                before, slept, move = self.files(), [], os.replace
+
+                def person(seconds):
+                    slept.append(seconds)
+                    move(staged, to)
+                with self.no_answer(), self.refuses("replace", 1), patch.object(hub.time, "sleep", person), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.nullcontext() if links else self.no_links():
+                    self.assertEqual(hub.take_restore(self.path), (False, None))
+                self.assertEqual(slept, [5])
+                del before[os.path.basename(staged)]
+                after = {name: body for name, body in self.files().items() if hub.REFUSED_SUFFIX not in name}
+                self.assertTrue(after == before, "the start changed a file of a copy that is gone")
+                self.rest_of_the_move(staged, to)
+
+    def test_what_is_left_of_an_earlier_copy_gets_a_free_name_together_or_stays(self):
+        """Before a restore writes anything: what SQLite kept beside a copy that is gone, and the marker of that copy,
+        go to one name, the first with nothing at all under it, and there is a line for each. A marker alone stays,
+        because the next one takes its place, and beside a copy that waits nothing moves."""
+        staged, aside = self.path + hub.RESTORE_SUFFIX, self.path + ".restore-refused"
+        taken = [aside + "-journal", aside + "-2.json", aside + "-3"]
+        for sides, goes in ((("-journal",), True), ((".json", "-journal"), True), ((".json", "-wal", "-shm"), True),
+                            ((".json", *hub.SQLITE_SIDE), True), ((".json",), False), ((), False), (("",), False),
+                            (("", ".json"), False)):
+            with self.subTest(sides=sides):
+                for name in os.listdir(self.tmp.name):
+                    os.remove(os.path.join(self.tmp.name, name))
+                for path in (self.path, *taken, *(staged + side for side in sides)):
+                    Path(path).write_text(path)
+                before, base = self.files(), os.path.basename(staged)
+                said = self.cleared()
+                moved = {base + side: f"{base}-refused-4{side}" for side in sides if goes}
+                self.assertEqual(self.files(), {moved.get(name, name): body for name, body in before.items()})
+                folder = self.tmp.name + os.sep
+                self.assertEqual(sorted(said), sorted(MOVED_NAME.format(folder + old, folder + new)
+                                                      for old, new in moved.items()))
+
+    def test_a_move_that_fails_leaves_all_names_as_they_were_and_says_none(self):
+        """The marker and the journal go to a free name together or not at all: the disk refuses the second move, so the
+        restore is refused, and the first file has its old name again. Where the disk refuses that too, the file has the
+        new name, and a line gives it. A stop between the two moves leaves the journal to the next restore."""
+        staged, move = self.path + hub.RESTORE_SUFFIX, os.replace
+        marker, new = staged + ".json", self.path + ".restore-refused.json"
+        for back in (True, False):
+            with self.subTest(back=back):
+                for path in (marker, staged + "-journal"):
+                    Path(path).write_text(path)
+                before = self.files()
+
+                def disk(source, name):
+                    if source == staged + "-journal" or name == marker and not back:
+                        raise OSError(errno.EIO, "Input/output error")
+                    return move(source, name)
+                with patch.object(hub.os, "replace", disk), contextlib.redirect_stdout(io.StringIO()) as said, \
+                        self.assertRaisesRegex(hub.Refusal, "cannot clear what an earlier restore left on its disk"):
+                    hub.restore_name_cleared(staged)
+                if back:
+                    self.assertEqual((self.files(), said.getvalue()), (before, ""))
+                else:
+                    self.assertEqual(self.files(), {name.replace("restore.json", "restore-refused.json"): body
+                                                    for name, body in before.items()})
+                    self.assertEqual(said.getvalue(), MOVED_NAME.format(marker, new) + "\n")
+        for name in os.listdir(self.tmp.name):
+            os.remove(os.path.join(self.tmp.name, name))
+        for path in (marker, staged + "-journal"):
+            Path(path).write_text(path)
+        with self.steps([], 2, Stopped()), self.assertRaises(Stopped):
+            self.cleared()
+        self.assertEqual(self.cleared(), [MOVED_NAME.format(staged + "-journal", staged + "-refused-2-journal")])
+        self.assertEqual(self.files(), {os.path.basename(staged) + "-refused.json": marker.encode(),
+                                        os.path.basename(staged) + "-refused-2-journal": f"{staged}-journal".encode()})
+
+    def test_a_file_beside_a_refused_copy_whose_move_fails_keeps_its_name(self):
+        """The copy goes aside, and the disk refuses the move of a file beside it, and would let the hub remove that
+        file. The marker is one that the hub may not read (root's), so it has no second name; the journal has one. Each
+        keeps its old name, and before the next restore writes anything the journal gets a free one, so the next copy
+        comes alone. The bug: the hub removed the old name after the failed move, for the marker the only one."""
+        staged, move, beside = self.path + hub.RESTORE_SUFFIX, os.replace, hub.name_beside
+        for side in (".json", "-journal"):
+            with self.subTest(side):
+                for name in os.listdir(self.tmp.name):
+                    os.remove(os.path.join(self.tmp.name, name))
+                self.half_a_move()
+                before, faults = Path(staged + side).read_bytes(), []
+
+                def named(path, name):
+                    if path == staged + ".json" and side == ".json":
+                        raise PermissionError(errno.EACCES, "Permission denied")
+                    return beside(path, name)
+
+                def disk(source, name):
+                    if source == staged + side and not faults:
+                        faults.append(source)
+                        raise OSError(errno.EIO, "Input/output error")
+                    return move(source, name)
+                with self.no_answer(), patch.object(hub, "name_beside", named), patch.object(hub.os, "replace", disk):
+                    self.assertFalse(hub.take_restore(self.path)[0])
+                self.assertEqual(len(faults), 1)
+                self.assertTrue(os.path.exists(staged + side), "the hub removed the name of a file that did not move")
+                self.assertTrue(Path(staged + side).read_bytes() == before)
+                self.assertEqual(self.read(self.path + ".restore-refused"), ("ok", [("first-yyy", 4000)]))
+                new = self.path + ".restore-refused-2-journal"
+                self.assertEqual(self.cleared(),
+                                 [MOVED_NAME.format(staged + side, new)] if side == "-journal" else [])
+                self.assertFalse(os.path.exists(staged + "-journal"))
+                if side == "-journal":
+                    self.assertTrue(Path(new).read_bytes() == before)
+                self.stage("final")
+                self.assertTrue(hub.take_restore(self.path)[0])
+                self.assertEqual(self.read(self.path), ("ok", [("final-yyy", 50)]))
+
+    def steps(self, calls, step, fault):
+        """Each call that changes a name counts into `calls`, and the one of the number `step` raises `fault` in place of
+        its work."""
+        def counted(real):
+            def call(*args, **how):
+                calls.append((real.__name__, *(os.path.basename(str(name)) for name in args)))
+                if len(calls) == step:
+                    raise fault
+                return real(*args, **how)
+            return call
+        both = contextlib.ExitStack()
+        for module, name in ((hub.os, "replace"), (hub.os, "remove"), (hub.os, "link"), (hub.shutil, "copyfileobj")):
+            both.enter_context(patch.object(module, name, counted(getattr(module, name))))
+        return both
+
+    @staticmethod
+    def no_links():
+        """A disk that knows no second names, or a system that gives none to a file of another user."""
+        def link(*args, **how):
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        return patch.object(hub.os, "link", link)
+
+    def test_a_refused_copy_that_root_left_goes_aside_and_the_hub_starts(self):
+        """Somebody ran the restore by hand as root: this hub may read neither the copy nor its marker, and the system
+        gives it no second name for them. That is no fault of the disk, so the start does not wait: the copy and the
+        marker move aside as they are, and the hub runs with its own records. The bug: a hub that never starts."""
+        if os.geteuid() == 0:
+            self.skipTest("no mode stops root")
+        self.records(self.path, "old", 1)
+        self.stage("first")
+        staged, aside = self.path + hub.RESTORE_SUFFIX, self.path + ".restore-refused"
+        whole = [Path(staged + beside).read_bytes() for beside in ("", ".json")]
+        for beside in ("", ".json"):
+            os.chmod(staged + beside, 0)
+        with self.no_links(), patch.object(hub.time, "sleep", side_effect=AssertionError("it waits")):
+            taken, said = hub.take_restore(self.path)
+        self.assertFalse(taken)
+        self.assertIn("It is now at pilot.db.restore-refused, and no later start takes it; this hub kept its own "
+                      "records.", said)
+        for beside in ("", ".json"):
+            os.chmod(aside + beside, 0o600)
+        self.assertEqual([Path(aside + beside).read_bytes() for beside in ("", ".json")], whole)
+        self.assertEqual([name for name in os.listdir(self.tmp.name) if "restore" in name and "refused" not in name], [])
+        self.assertEqual(self.read(self.path), ("ok", [("old-yyyyy", 1)]))
+
+    def test_a_stop_or_a_fault_at_any_step_of_a_refusal_leaves_the_copy_whole(self):
+        """A copy with a journal of its own is whole only with it, and the disk does not answer the check of the start,
+        so both go aside. In front of each step of that in turn the hub is stopped, or the disk refuses the step once,
+        where an older refused copy lies too: the next start takes the copy whole or has it aside whole, and leaves the
+        older one as it was. A name that a stop left to a file which is aside too, or its copy on a disk that knows no
+        second names, stays at a start, and the next restore gives it a free name, so its copy comes alone. No byte of
+        the journal goes. The bug: a stop after the copy's move left the journal behind, and the next start removed
+        it."""
+        staged, aside = self.path + hub.RESTORE_SUFFIX, self.path + ".restore-refused"
+        whole, places, faults, behind = ("ok", [("first-yyy", 4000)]), set(), 0, set()
+        eio = OSError(errno.EIO, "Input/output error")
+        for fault, again, links in ((Stopped, True, True), (Stopped, False, True), (eio, False, True),
+                                    (Stopped, True, False), (Stopped, False, False), (eio, False, False)):
+            step, calls = 0, [None]
+            while len(calls) >= step:
+                step, calls = step + 1, []
+                for name in os.listdir(self.tmp.name):
+                    os.remove(os.path.join(self.tmp.name, name))
+                self.records(self.path, "old", 1)
+                self.records(aside, "older", 1)
+                older = Path(aside).read_bytes()
+                self.records(staged, "first", 4000)
+                Path(staged + ".json").write_text(json.dumps({"fleet_id": "fleet-first", "keep_replaced": False}))
+                subprocess.run([sys.executable, "-I", "-c", CRASH, staged], check=True)
+                self.assertTrue(os.path.getsize(staged + "-journal"), "no journal: the test proves nothing")
+                sides = {side: Path(staged + side).read_bytes() for side in (".json", "-journal")}
+                with self.no_answer(), patch.object(hub.time, "sleep", lambda seconds: None), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.nullcontext() if links else self.no_links(), self.steps(calls, step, fault):
+                    try:
+                        self.assertFalse(hub.take_restore(self.path)[0])
+                    except Stopped:
+                        self.assertIs(fault, Stopped)
+                faults += len(calls) >= step
+                with self.subTest(step=step, fault=fault, answers=again, links=links, calls=calls):
+                    with contextlib.nullcontext() if again else self.no_answer():
+                        taken = hub.take_restore(self.path)[0]
+                    places.add(taken)
+                    self.assertEqual(self.read(self.path), whole if taken else ("ok", [("old-yyyyy", 1)]))
+                    if not taken:
+                        self.assertEqual(Path(aside).read_bytes(), older)
+                        there = [name for name in os.listdir(self.tmp.name) if re.fullmatch(r".*-refused-\d+", name)]
+                        self.assertEqual(len(there), 1)
+                        there = os.path.join(self.tmp.name, there[0])
+                        for side, body in sides.items():
+                            self.assertTrue(Path(there + side).read_bytes() == body, side)
+                        left = [side for side in ("", ".json", *hub.SQLITE_SIDE) if os.path.lexists(staged + side)]
+                        behind.update(left)
+                        for side in left:
+                            self.assertTrue(Path(staged + side).read_bytes() == sides[side], side)
+                        held = [sorted(body for name, body in self.files().items() if name.endswith("-journal"))]
+                        self.cleared()                          # the next restore, before it writes anything
+                        held.append(sorted(body for name, body in self.files().items() if name.endswith("-journal")))
+                        self.assertTrue(held[0] == held[1], "the bytes of a journal went")
+                        self.assertTrue(set(held[0]) <= {sides["-journal"], b""})       # b"": a stop before the copy
+                        self.assertEqual(self.read(there), whole)
+                    self.assertEqual([name for name in os.listdir(self.tmp.name) if name != "pilot.db.restore.json" and
+                                      name.startswith(os.path.basename(staged)) and "refused" not in name], [])
+                    self.stage("final")
+                    self.assertTrue(hub.take_restore(self.path)[0])
+                    self.assertEqual(self.read(self.path), ("ok", [("final-yyy", 50)]))
+        self.assertEqual((places, faults > 40, behind), ({True, False}, True, {".json", "-journal"}))
 
     def test_a_journal_of_the_old_records_is_not_played_back_into_the_copy(self):
         """Left beside the copy, SQLite played the old journal into it at the first read: "database disk image is

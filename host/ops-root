@@ -42,6 +42,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -1239,6 +1240,7 @@ CHECKS = {
     "hide": lambda a: check_hide(a),
     "user-memory": lambda a: check_user_memory(a),
     "server-upkeep": lambda a: check_upkeep(a),
+    "hub-unit": lambda a: check_hub_unit(a),
     "log-ship": lambda a: check_log_ship(a),
     "log-filter": lambda a: no_args(a, "log-filter"),
     "billing-ops": check_billing,
@@ -2251,9 +2253,9 @@ def do_inventory(req, data):
 # What it never reads: a process's arguments or its environment, and no other file's content, because each of them can
 # hold a key, and a machine of the fleet holds every agent's. It reads counters of /proc and /sys/fs/cgroup, a process's
 # name (the kernel's 15 characters), the kernel's own lines of the journal, which only the kernel and root write, and
-# journald's and systemd-oomd's own lines, by the unit that journald itself names for them. Of one kind of file alone it
-# reads the content, user-memory's own drop-ins, which only root writes, and gives only the digits of their two limits
-# (health_user_caps). A name and a line are what
+# journald's and systemd-oomd's own lines, by the unit that journald itself names for them. Of two kinds of file alone,
+# which only root writes, it reads the content: user-memory's own drop-ins, of which it gives only the digits of their
+# two limits (health_user_caps), and the one line of the outgoing gate's step (health_gate). A name and a line are what
 # the host says: every control character in them is replaced, and each line is cut.
 HEALTH_LINES = 20           # the newest lines of each kind and boot that the answer gives
 HEALTH_LINE = 300           # characters of one line of the journal in the answer
@@ -2263,6 +2265,8 @@ HEALTH_BOOTS = 5
 HEALTH_END = 5              # the last entries of the boot before, one of which is journald's stop after a shutdown
 HEALTH_WAIT = 60            # seconds for one read of the journal: a host that is short of memory answers slowly
 HEALTH_NAME = 32            # characters of a process's or a user's name
+GATE_MARKS = "/run/founderizer-egress-caller"       # vault.py EGRESS_CALLER_WHY: `on`, or `off: ` and why
+GATE_LINE = 200             # characters of it, as many as the gate itself reads
 # The kernel's lines when it is out of memory, each from its first character and with the letters as the kernel
 # writes them: the process that asked, the decision, the process that it ended (for the whole host, "Out of memory",
 # and for one group's limit, "Memory cgroup out of memory") and the memory it freed. Each phrase is longer than a
@@ -2453,10 +2457,19 @@ def health_limits():
         [text for _, text in rows[:HEALTH_USERS]]
 
 
+def health_gate():
+    """If the kernel's marks name the callers of the outgoing gate, by the one line that the gate's step writes as root
+    every 5 minutes. A host with no gate, or with a program of before that line, has no such file: that is no `off`."""
+    said = clean((health_read(GATE_MARKS).splitlines() or [""])[0], GATE_LINE)
+    if not re.fullmatch("on|off: .+", said):
+        return ["outgoing gate: root's step has not said if the kernel's marks for its callers are on"]
+    return [f"outgoing gate: the kernel's marks for its callers are {said}"]
+
+
 @form("health", write=False, help="why this host failed or is slow: the last boots and how the one before ended, "
                                   "memory and swap, the kernel's out-of-memory lines, memory by user and its "
-                                  "limits, the largest processes by name, and the disk; never an argument, an "
-                                  "environment value or a file's content")
+                                  "limits, the largest processes by name, the disk, and if the outgoing gate's "
+                                  "marks are on; never an argument, an environment value or a file's content")
 def do_health(req, data):
     out = []
 
@@ -2524,6 +2537,7 @@ def do_health(req, data):
     part("memory by user", users)
     part("the memory caps of agent users", health_user_caps)   # its own part: a file it cannot read stops no other
     part("disk", disk)
+    part("the outgoing gate's marks", health_gate)
     return "\n".join(out)
 
 
@@ -2765,6 +2779,673 @@ def do_server_upkeep(req, data):
         said += (" A run that follows the switch changes an agent's memory limit at once, and its other settings "
                  "when the agent starts again.")
     return said
+
+
+# ---- the unit of the hub's own service
+
+# A hub whose unit has a drop-in file never writes its unit itself (hub.unit_follows_code): it cannot test a start line
+# that another file can change. A new line of the release's text, such as the watchdog, then waits for a person, and
+# hub-unit is that person's step. The unit, its folder and the hub's code are the hub's user's, so root runs nothing of
+# them and follows no link there. Root reads one file, HUB_PORTS, which is its own. The work is HUB_WORD: this same
+# file, run as the hub's user, which refuses root. A run of now or before is a service of its own (HUB_RUN), because
+# the hub is away for some seconds and the caller can go away with it: the run goes on to its end, its way back too,
+# and its lines stay in the journal, where show reads them. No line of it holds a value of a setting.
+HUB_PORTS = "/etc/founderizer-ports/ports.json"     # ports.CONF: the hub's user and port, on the hub's server alone
+HUB_WORD = "--hub-unit"
+HUB_WORDS = ("show", "now", "before")
+HUB_RUN = "ops-root-hub-unit.service"       # one fixed name, so systemd starts no second run beside the first
+HUB_RUN_SECONDS = 900                       # above the sum of every wait, try and question below
+HUB_UNIT = "fleet-hub.service"              # lifecycle.HUB_UNIT
+HUB_DROP_IN = "10-control-signer.conf"      # the one drop-in under which now writes, with this one setting
+HUB_SETTING = "FOUNDERIZER_CONTROL_SIGN_SOCKET"
+HUB_SETTING_LINE = re.compile(r"Environment\s*=\s*(\"?)" + HUB_SETTING + r"=[^\s\"'\\]+\1")
+HUB_LINE_END = re.compile(r"\r\n|\n\r|[\n\r\0]")  # each of these ends a line of a unit's file (seen in systemd 255)
+HUB_WAIT = 120                              # seconds that the hub has to answer as a new process
+HUB_ASK = 20                                # seconds for one question to systemd
+HUB_LOOK = 10                               # seconds for one whole answer of the hub to GET /health
+HUB_SILENT = 30                             # seconds in which a hub gives no answer before it counts as silent
+HUB_TRIES, HUB_PAUSE = 5, 5                 # the tries of a way back, and the seconds between two of them
+HUB_RECORDS = ("~/.fleet", "pilot.db")      # hub.DB_DEFAULT: a unit of a release names no other records
+HUB_TEXT_MAX = 64 * 1024
+HUB_SHOWN = ("Type", "NotifyAccess", "WatchdogUSec", "WatchdogTimestamp", "NRestarts", "MainPID", "ActiveState",
+             "ActiveEnterTimestamp", "NeedDaemonReload", "FragmentPath", "DropInPaths")
+HUB_ASKED = HUB_SHOWN + ("LoadState", "ExecMainStartTimestampMonotonic")
+HUB_LAST = re.compile(r"[0-9: -]{19} (done|refused|failed): (.*)")
+HUB_LATE = "systemd did not answer the restart in time (status 124), so it is not known whether it comes"
+HubUnit = collections.namedtuple("HubUnit", "path text shown release old drop_in")
+
+
+class HubStop(Exception):
+    """Why the hub is not to be restarted now. It ends the run's tries, and no way back follows: hub_stays gives the
+    last word. shown: what systemd held of the unit at that look, or {}."""
+
+    def __init__(self, why, shown):
+        super().__init__(why)
+        self.shown = shown
+
+
+def check_hub_unit(args):
+    if len(args) != 1 or args[0] not in HUB_WORDS:
+        raise Refused("hub-unit takes one word: show, now or before")
+    return args
+
+
+def hub_here():
+    """(the entry of the hub's user, the hub's port), from the file that root's own step wrote on the hub's server.
+    Refused on each other host, and where another user can change that file."""
+    what = "this host is not taken as the hub's server and nothing changed"
+    roots_alone(os.path.dirname(HUB_PORTS), stat.S_ISDIR, what)
+    roots_alone(HUB_PORTS, stat.S_ISREG, what)
+    try:
+        conf = json.loads(read(HUB_PORTS))
+        name, port = conf["hub"], conf.get("hub_port", 8765)
+        user = pwd.getpwnam(name) if re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", name) else None
+    except (ValueError, TypeError, KeyError, AttributeError):
+        user = port = None
+    if user is None or user.pw_uid == 0 or type(port) is not int or not 1024 < port < 65536:
+        raise Refused(f"{HUB_PORTS} names no user and port of a hub here, so {what}")
+    return user, port
+
+
+def hub_run_going():
+    "Whether a run of now or before goes on. A systemd that does not say it counts as yes."
+    status, out = systemctl("show", "--property=ActiveState", HUB_RUN, timeout=30)
+    return status != 0 or out.strip() not in ("ActiveState=inactive", "ActiveState=failed")
+
+
+def hub_run_lines(since=None):
+    "The lines of the newest run of now or before, from the journal, at most 100; since: only of a run after then."
+    status, out = run(["journalctl", "--no-pager", "--quiet", "-o", "cat", "-n", "100",
+                       *([f"--since=@{since}"] if since else []), f"_SYSTEMD_UNIT={HUB_RUN}"], timeout=60)
+    if status != 0:
+        raise Failed("the journal did not give the lines of hub-unit's run: read them with hub-unit show")
+    lines = [clean(line, 400) for line in out.splitlines()]
+    first = [at for at, line in enumerate(lines) if line.endswith(" begins")]
+    return lines[first[-1]:] if first else lines
+
+
+@form("hub-unit", help="the unit of the hub's service, on the hub's server alone: hub-unit show|now|before; now writes "
+                       "this release's text and restarts the hub, back by itself when it does not start; before goes "
+                       "back; show waits while now or before runs")
+def do_hub_unit(req, data):
+    word, (user, port) = req["args"][0], hub_here()
+    env = {"HOME": user.pw_dir, "XDG_RUNTIME_DIR": f"/run/user/{user.pw_uid}", "PATH": "/usr/bin:/bin",
+           "LANG": "C.UTF-8", "TZ": "UTC"}
+    program = ["/usr/bin/python3", "-IS", SELF, HUB_WORD, word, str(port)]
+    if word == "show":
+        status, out = run(["runuser", "-u", user.pw_name, "--", "env", "-i", *(f"{k}={v}" for k, v in env.items()),
+                           *program], timeout=120)
+        rows = [clean(line, 400) for line in out.splitlines()]
+        if status != 0:
+            raise Failed("\n".join(rows) or f"the read of the hub's unit ended with status {status}")
+        going, lines = hub_run_going(), hub_run_lines()     # in this order: a run that ended before has all its lines
+        if lines and not going and not HUB_LAST.fullmatch(lines[-1]):
+            time.sleep(2)                                   # the journal can take a line a moment after the run's end
+            lines = hub_run_lines() or lines
+            if not HUB_LAST.fullmatch(lines[-1]):
+                lines.append("that run ended with no last word (done, refused or failed): something cut it, and the "
+                             "unit can have either text. The rows above give the state now")
+        return "\n".join([*rows, "a run of now or before goes on" if going else "no run of now or before goes on",
+                          "the newest run in the journal:" if lines else "no run is in the journal", *lines])
+    if hub_run_going():
+        raise Refused("a run of hub-unit goes on here, so this one did nothing: hub-unit show gives its lines")
+    since = int(time.time())
+    status, out = run(["systemd-run", "--no-block", "--quiet", "--collect", "--unit", HUB_RUN, "--uid", user.pw_name,
+                       "--property=Type=oneshot", f"--property=TimeoutStartSec={HUB_RUN_SECONDS}",
+                       "--property=NoNewPrivileges=yes", *(f"--setenv={k}={v}" for k, v in env.items()), "--",
+                       *program], timeout=60)
+    if status != 0:
+        raise Failed(clean(out.strip(), 400) or "systemd-run could not start it")
+    ended, until = 0, time.monotonic() + HUB_RUN_SECONDS + 60
+    while ended < 2 and time.monotonic() < until:       # two readings: at the first, its start can still be queued
+        time.sleep(2)
+        ended = 0 if hub_run_going() else ended + 1
+    lines = hub_run_lines(since)
+    last = HUB_LAST.fullmatch(lines[-1]) if lines else None
+    if last and last[1] == "refused":
+        raise Refused(last[2])
+    if not last or last[1] != "done":
+        raise Failed("\n".join(lines if last else [*lines, "the run gave no last word: read the state with hub-unit "
+                                                          "show before another step"]))
+    return "\n".join(lines)
+
+
+# What follows runs as the hub's user alone (hub_main)
+
+def hub_say(text):
+    with contextlib.suppress(OSError):      # a journal that takes no line stops no way back
+        print(clean(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} {text}", 400), flush=True)
+
+
+def hub_systemctl(*words):
+    "(status, output). A server that cannot start a program in this moment is a systemd that does not answer."
+    try:
+        return run(["systemctl", "--user", "--no-pager", "--no-ask-password", *words], timeout=HUB_ASK,
+                   env={"HOME": os.path.expanduser("~"), "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR", ""),
+                        "TZ": "UTC"})
+    except OSError:
+        return 126, ""
+
+
+def hub_shown():
+    "{property: value} of the hub's unit, as its user's systemd holds it; empty when that does not answer."
+    status, out = hub_systemctl("show", "--property=" + ",".join(HUB_ASKED), HUB_UNIT)
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line) if status == 0 else {}
+
+
+def hub_file(path):
+    """The whole text of a plain file, through no link; Refused otherwise. Every byte of it is in the text, its line
+    ends too, so two texts are equal when their files are."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(HUB_TEXT_MAX + 1) if stat.S_ISREG(os.fstat(fd).st_mode) else None
+        if raw is not None and len(raw) <= HUB_TEXT_MAX:
+            return raw.decode("utf-8")
+    except (OSError, ValueError):
+        pass
+    raise Refused(f"{path} is a link, or no plain file with a text of at most {HUB_TEXT_MAX // 1024} KiB")
+
+
+def hub_texts(text):
+    """(which text this is, the release's text, the text of before the watchdog), by the release's own code
+    (lifecycle.py) in the folder that the unit names. The third of hub_units_before is the newest text with no watchdog,
+    whatever texts later releases add after it."""
+    try:
+        [folder] = [line.partition("=")[2] for line in text.split("\n") if line.startswith("WorkingDirectory=")]
+        [start] = [line.partition("=")[2] for line in text.split("\n") if line.startswith("ExecStart=")]
+        folder = folder.replace(r"\x20", " ").replace("%%", "%")
+        python, home = json.JSONDecoder().raw_decode(start)[0].replace("%%", "%"), os.path.expanduser("~")
+        import importlib.util
+        sys.path.append(folder)     # last: the code's own modules (onboard) come from there, and no standard one
+        try:
+            spec = importlib.util.spec_from_file_location("hub_unit_lifecycle", os.path.join(folder, "lifecycle.py"))
+            code = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(code)
+            release = code.hub_unit(folder, python, home)
+            earlier = code.hub_units_before(folder, python, home)
+            old = code.hub_units_before(os.path.realpath(folder), python, home)[2]
+        finally:
+            sys.path.remove(folder)
+    except Exception as e:      # whatever another release's code does: its words can hold anything, so only its kind
+        raise Refused(f"the code in the unit's folder gives no text to compare with ({type(e).__name__})") from None
+    which = "release" if text == release else f"earlier {earlier.index(text) + 1}" if text in earlier else "unknown"
+    return which, release, old
+
+
+def hub_held(shown):
+    """The drop-in files that systemd holds for the hub's unit, by their real paths. One that a package of the system
+    brought for every service does not count (hub.unit_drop_ins)."""
+    return [os.path.realpath(one) for one in shown.get("DropInPaths", "").split() if not (
+        one.startswith(("/usr/lib/", "/lib/")) and os.path.basename(os.path.dirname(one)) == "service.d")]
+
+
+def hub_there(path):
+    "The drop-in files that lie in the unit's own folder; Refused when that folder is a link."
+    folder = path + ".d"
+    try:
+        if not stat.S_ISDIR(os.lstat(folder).st_mode):
+            raise Refused(f"{folder} is a link, or no folder")
+        return [os.path.join(folder, name) for name in sorted(os.listdir(folder)) if name.endswith(".conf")]
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise Refused(f"{folder} cannot be read ({e.strerror})") from None
+
+
+def hub_settings(text):
+    "What a drop-in sets, by the names alone: a value can be a secret, so none is ever given."
+    rows, lines = [], [line for line in HUB_LINE_END.split(text) if line.strip()[:1] not in ("#", ";")]
+    for line in re.sub(r"\\\n", " ", "\n".join(lines)).split("\n"):
+        key, is_set, value = (part.strip() for part in line.partition("="))
+        if re.fullmatch(r"\[[A-Za-z]{1,20}\]", line.strip()):
+            rows.append(line.strip())
+        elif key == "Environment":
+            try:
+                words = shlex.split(value)
+            except ValueError:
+                words = [""]
+            rows += ["Environment " + (word.partition("=")[0] if re.match(r"[A-Za-z_][A-Za-z0-9_]{0,99}=", word)
+                                       else "(a name that cannot be read)") for word in words]
+        elif line.strip():
+            rows.append(key if is_set and re.fullmatch(r"[A-Z][A-Za-z]{1,40}", key) else "(a line that is no setting)")
+    return rows
+
+
+def hub_listens(port):
+    """The addresses at which this user's own program listens on the port, from the kernel's list: the hub's address is
+    in its team.json, and no code of the hub is needed to find where it answers."""
+    found = []
+    for family, name in ((socket.AF_INET, "/proc/net/tcp"), (socket.AF_INET6, "/proc/net/tcp6")):
+        for line in read(name).splitlines()[1:]:
+            parts = line.split()
+            if len(parts) < 8 or parts[3] != "0A" or parts[7] != str(os.geteuid()):
+                continue
+            address, _, at = parts[1].partition(":")
+            if int(at, 16) == port:
+                raw = b"".join(struct.pack("=I", int(address[i:i + 8], 16)) for i in range(0, len(address), 8))
+                ip = ipaddress.ip_address(raw)
+                found.append(("127.0.0.1" if ip.version == 4 else "::1") if ip.is_unspecified else str(ip))
+    return found
+
+
+def hub_answers(port):
+    """Whether the hub answers GET /health in order, all of it within HUB_LOOK seconds: a socket's own limit is for one
+    read alone, so an answer that comes a byte at a time would hold a run and its way back. The look has a thread of
+    its own, which is left when its time is over. The answer names agents, so nothing of it is given."""
+    said = []
+
+    def look():
+        with contextlib.suppress(Exception):        # its words would come out beside the run's lines
+            for address in hub_listens(port):
+                ask = http.client.HTTPConnection(address, port, timeout=5)
+                with contextlib.suppress(OSError, http.client.HTTPException, ValueError, AttributeError), \
+                        contextlib.closing(ask):
+                    ask.request("GET", "/health")
+                    answer = ask.getresponse()
+                    if answer.status == 200 and json.loads(answer.read(1024 * 1024)).get("ok") is True:
+                        said.append(True)
+                        return
+    one = threading.Thread(target=look, daemon=True)
+    one.start()
+    one.join(HUB_LOOK)
+    return bool(said)
+
+
+def hub_record(end=""):
+    "The path of the hub's records, or of what a restore puts beside them (hub.RESTORE_SUFFIX)."
+    return os.path.join(os.path.expanduser(HUB_RECORDS[0]), HUB_RECORDS[1] + end)
+
+
+def hub_born(shown):
+    "The time of the files here at which the hub's process of shown began."
+    return time.time() - time.monotonic() + int(shown.get("ExecMainStartTimestampMonotonic") or 0) / 1e6
+
+
+def hub_part():
+    """What the one look at a restore's file beside the hub's records says, or None: "not found" alone says that there
+    is none. Its age says nothing, because a server's clock can be set while a restore runs. So what a cut restore left
+    counts too, until the hub's next start removes it."""
+    path = hub_record(".restore.part")
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"{path} could not be looked at ({e.strerror}), so a restore would not be seen"
+    return f"{path} is there: a restore of the hub's records runs, or was cut before its end"
+
+
+def hub_busy(shown):
+    """What goes on in the hub that a restart would cut, one sentence for each. The hub holds it in its memory, so this
+    reads what each leaves on the disk while it runs: a copy its passing folder beside the records (hub.COPY_PART), a
+    restore its file there, and a release its clone (releases.Update). A folder from before the hub's process is what a
+    stopped hub left. A release that only looks or fetches leaves nothing here: a restart cuts nothing of it, and the
+    hub's next look starts it again."""
+    found, born = [], hub_born(shown)
+    if part := hub_part():
+        found.append(part)
+    if os.path.lexists(hub_record(".restore")):
+        found.append("a restore of the hub's records waits for the hub's next start, which takes it")
+    for folder, starts, what in ((os.path.dirname(hub_record()), ("founderizer-copy-",),
+                                  "a copy of the hub's records runs"),
+                                 (tempfile.gettempdir(), ("founderizer-release-", "founderizer-bundle-"),
+                                  "a release of the hub runs")):
+        try:
+            names = [name for name in os.listdir(folder) if name.startswith(starts)]
+        except OSError:
+            found.append(f"{folder} cannot be read, so a copy or a release would not be seen")
+            continue
+        for name in names:
+            with contextlib.suppress(FileNotFoundError):        # it ended in this moment
+                info = os.lstat(os.path.join(folder, name))
+                if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and info.st_mtime >= born:
+                    found.append(what)
+                    break
+    return found
+
+
+def hub_unit_path():
+    return os.path.join(os.path.expanduser("~"), ".config", "systemd", "user", HUB_UNIT)
+
+
+def hub_show(port):
+    "The rows of show: what systemd holds, the file, its drop-ins by the names alone, and what a restart would meet."
+    path, shown = hub_unit_path(), hub_shown()
+    rows = [f"{name}={shown.get(name, '')}" for name in HUB_SHOWN] if shown else ["systemd of the hub's user does not "
+                                                                                  "answer"]
+    try:
+        text = hub_file(path)
+        rows.append(f"the file {path}: SHA-256 {hashlib.sha256(text.encode()).hexdigest()}")
+        rows.append(f"its text: {hub_texts(text)[0]}")
+    except Refused as e:
+        rows.append(f"its text: unknown, {e}")
+    held = hub_held(shown)
+    try:
+        there = hub_there(path)
+    except Refused as e:
+        there = []
+        rows.append(f"the drop-ins: {e}")
+    for one in [*there, *(one for one in held if one not in map(os.path.realpath, there))]:
+        try:
+            rows.append(f"the drop-in {one}: {', '.join(hub_settings(hub_file(one)))}")
+        except Refused as e:
+            rows.append(f"a drop-in: {e}")
+    rows.append(f"GET /health: {'answers' if hub_answers(port) else 'does not answer'}")
+    return [*rows, f"what a restart would cut: {'; '.join(hub_busy(shown)) or 'nothing'}"]
+
+
+def hub_checked(word, port):
+    """Everything that is read before anything changes: the HubUnit, or Refused. before goes back from a hub that is in
+    trouble, so it does not ask for an answer of the hub, and what a drop-in sets does not stop it."""
+    path, shown = hub_unit_path(), hub_shown()
+    text = hub_file(path)
+    if not shown:
+        raise Refused("systemd of the hub's user does not answer")
+    if os.path.realpath(shown.get("FragmentPath") or os.sep) != os.path.realpath(path):
+        raise Refused(f"systemd reads the hub's unit from another file than {path}")
+    which, release, old = hub_texts(text)
+    if which == "unknown":
+        raise Refused(f"{path} has a text that no release wrote")
+    held, there = hub_held(shown), hub_there(path)
+    if not held:
+        raise Refused("the hub's unit has no drop-in file: such a hub writes its unit itself, at its start")
+    drop_in = None
+    if word == "now":
+        only = os.path.join(path + ".d", HUB_DROP_IN)
+        if there != [only] or held != [os.path.realpath(only)]:
+            raise Refused(f"{HUB_DROP_IN} is not the only drop-in file of the hub's unit")
+        drop_in = hub_file(only)
+        lines = [line.strip() for line in HUB_LINE_END.split(drop_in) if line.strip()[:1] not in ("", "#", ";")]
+        if len(lines) != 2 or lines[0] != "[Service]" or not HUB_SETTING_LINE.fullmatch(lines[1]):
+            raise Refused(f"{HUB_DROP_IN} sets something else than {HUB_SETTING} alone: hub-unit show gives the names")
+    return HubUnit(path, text, shown, release, old, drop_in)
+
+
+def hub_runs_by(text, shown):
+    """Whether the hub's process began with this text. WatchdogUSec is the running process's own: a text that systemd
+    read after the process started changes it only at the next start (measured on systemd 255)."""
+    return shown.get("ActiveState") == "active" and \
+        (shown.get("WatchdogUSec", "0") != "0") == ("\nWatchdogSec=" in text)
+
+
+def hub_in_force(text, shown):
+    "Whether the hub's process runs by this text, which its unit has."
+    return shown.get("NeedDaemonReload") == "no" and hub_runs_by(text, shown)
+
+
+def hub_own(at, shown):
+    "The text of this run by which the hub's process began; with no process the text of before, for its next start."
+    return next((text for text in (at.text, at.release, at.old) if hub_runs_by(text, shown)), at.text)
+
+
+def hub_spare(path, text):
+    "A whole file with the text beside the unit, for one rename."
+    fd, spare = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".hub-unit-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(text.encode())
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(spare, stat.S_IMODE(os.lstat(path).st_mode))
+    except BaseException:
+        os.remove(spare)
+        raise
+    return spare
+
+
+@contextlib.contextmanager
+def hub_spares(path, *texts):
+    """{text: its spare files}, one for each time that texts names it, for hub_put. They are written before anything
+    changes, so a disk that is full stops a run at its begin, and a way back needs no more of the disk than a rename."""
+    spares = {text: [] for text in texts}
+    try:
+        try:
+            for text in texts:
+                spares[text].append(hub_spare(path, text))
+        except OSError as e:
+            raise Refused(f"no file could be written beside {path} ({e.strerror})") from None
+        yield spares
+    finally:
+        for one in itertools.chain(*spares.values()):
+            with contextlib.suppress(OSError):
+                os.remove(one)
+
+
+def hub_put(path, text, spares):
+    """The unit gets the whole text by the rename of a spare, where it does not have it yet, and systemd reads it.
+    (what systemd holds of the unit then, None), or ({}, why it does not hold the text as loaded): a restart into such a
+    unit would leave no hub, and one with no such answer could not tell the process of before from a new one."""
+    try:
+        there = hub_file(path) == text
+    except Refused:
+        there = False
+    try:
+        if not there:
+            if not spares.get(text):        # a hub that changes its process again and again can use up a text's spares
+                spares[text] = [hub_spare(path, text)]
+            os.replace(spares[text][-1], path)
+            spares[text].pop()
+    except OSError as e:
+        return {}, f"{path} could not be written ({e.strerror})"
+    if hub_systemctl("daemon-reload")[0] != 0:
+        return {}, "systemd did not read its units again"
+    shown = hub_shown()
+    if shown.get("LoadState") != "loaded" or shown.get("NeedDaemonReload") != "no" or not shown.get("MainPID"):
+        return {}, f"systemd does not hold {path} as loaded"
+    return shown, None
+
+
+def hub_restart(shown):
+    """The one place that asks for a restart of the hub. shown is systemd's answer of just now: HubStop where that
+    process can run a restore, on every path. None when systemd took the restart, or why not. Its end is not waited for:
+    hub_comes does that."""
+    if shown.get("ActiveState") == "active" and (part := hub_part()):
+        raise HubStop(f"{part}. A person decides", shown)
+    status, _ = hub_systemctl("restart", "--no-block", HUB_UNIT)
+    return HUB_LATE if status == 124 else f"systemd did not take the restart (status {status})" if status else None
+
+
+def hub_tries(step, tries=HUB_TRIES):
+    """What step gives, (state, None) or ({}, why), in at most this many tries. In a way back one question that systemd
+    does not answer must not leave the hub down, and no error may end it: its words can hold a value, so only its kind
+    is said. HubStop alone ends it, at once."""
+    for left in reversed(range(tries)):
+        try:
+            shown, why = step()
+        except HubStop:
+            raise
+        except Exception as e:
+            shown, why = {}, f"{type(e).__name__} in a step of hub-unit"
+        if not why or not left:
+            return shown, why
+        hub_say(f"{why}: the next try comes in {HUB_PAUSE} seconds")
+        time.sleep(HUB_PAUSE)
+
+
+def hub_comes(text, old, port):
+    """After a restart that systemd took: HUB_WAIT seconds for the hub to run by the text, as another process than old,
+    and to answer. Whether it came. A look that begins in time counts to its end."""
+    hub_say(f"the restart is asked for; the hub has {HUB_WAIT} seconds to answer")
+    until = time.monotonic() + HUB_WAIT
+    while True:
+        with contextlib.suppress(Exception):    # a look that fails is no answer, and it never stops the way back
+            shown = hub_shown()
+            pid = shown.get("MainPID", "0")
+            if pid not in ("0", old) and hub_in_force(text, shown) and hub_answers(port):
+                shown = hub_shown()             # and it is still there after its answer
+                if shown.get("MainPID") == pid and hub_in_force(text, shown):
+                    hub_say(f"the hub answers as process {pid}")
+                    return True
+        if time.monotonic() >= until:
+            return False
+        time.sleep(2)
+
+
+def hub_goes_back(at, spares, port, answers=False):
+    """The text of before the watchdog, and the restart, tried until systemd took both. None, or why the hub does not
+    run with it. A hub that answers is no hub in trouble, so there it stops, as now does, for all that a restart would
+    cut, and also when systemd took none of the restarts."""
+    def step():
+        shown, why = hub_put(at.path, at.old, spares)
+        busy = hub_busy(shown) if answers and not why else []
+        if busy:
+            raise HubStop("; ".join(busy), shown)
+        return shown, why or hub_restart(shown)
+    shown, why = hub_tries(step)
+    if why and answers:
+        raise HubStop(why, shown)
+    if why:
+        return why
+    hub_say("the unit has the text of before the watchdog")
+    return None if hub_comes(at.old, shown["MainPID"], port) else \
+        f"the hub did not answer as a new process within {HUB_WAIT} seconds"
+
+
+def hub_moved(at, shown):
+    """Why now does not restart the hub after all, or None. What hub_checked read is read again directly before the
+    restart: a copy, a release or a change of the drop-in can have begun since."""
+    try:
+        if hub_held(shown) != hub_held(at.shown):
+            return "systemd holds another drop-in file of the hub's unit now"
+        if hub_file(os.path.join(at.path + ".d", HUB_DROP_IN)) != at.drop_in:
+            return f"{HUB_DROP_IN} has another text now"
+        return "; ".join(hub_busy(shown)) or None
+    except Refused as e:
+        return str(e)
+    except Exception as e:
+        return f"{type(e).__name__} in the last look before the restart"
+
+
+def hub_same(at, shown):
+    "Whether the hub's process is the one of the run's first look."
+    return shown.get("MainPID") == at.shown.get("MainPID") and shown.get("ActiveState") == "active"
+
+
+def hub_left(at, text, shown, why, lost):
+    """The last word of a run that leaves the hub's process as it is: why, what was seen of the process, and which text
+    its unit has, or with lost why it does not have that one."""
+    its = "this release's text" if text == at.release else "its text of before" if text == at.text else \
+        "the text of before the watchdog"
+    if hub_same(at, shown) and why != HUB_LATE:
+        why += ". The hub was not restarted"
+    elif shown:
+        why += (f". At the last look the hub was {'the process of' if hub_same(at, shown) else 'another process than'} "
+                f"before (MainPID {shown.get('MainPID')}, {shown.get('ActiveState')})")
+    if lost:
+        return f"{why}. {its[0].upper()}{its[1:]} is not back in force: {lost}. The hub needs a person now"
+    return f"{why}. Its unit has {its}{', by which it runs' if text != at.text else ''}"
+
+
+def hub_stays(at, spares, stop):
+    """hub_left of a run that asks for no restart any more. The unit gets the text by which the hub's process runs:
+    under a text without the watchdog, systemd takes no word of a process that has one and ends it after WatchdogSec
+    (measured on systemd 255), and that would cut what the stop was for."""
+    seen = stop.shown or at.shown
+
+    def step():
+        nonlocal seen
+        text = hub_own(at, seen)
+        shown, why = hub_put(at.path, text, spares)
+        seen = shown or seen
+        return seen, why or (None if hub_own(at, seen) == text else "the hub has another process now")
+    _, lost = hub_tries(step)
+    return hub_left(at, hub_own(at, seen), seen, str(stop), lost)
+
+
+def hub_now(port):
+    at = hub_checked("now", port)
+    if not hub_answers(port):
+        raise Refused("the hub does not answer GET /health")
+    if at.text == at.release and hub_in_force(at.text, at.shown):
+        return "the hub runs with this release's text already: nothing changed and nothing restarted"
+    busy = hub_busy(at.shown)
+    if busy:
+        raise Refused("; ".join(busy))
+    with hub_spares(at.path, at.release, *dict.fromkeys((at.release, at.text, at.old))) as spares:
+        try:
+            shown, why = hub_tries(lambda: hub_put(at.path, at.release, spares), 1)
+            why = why or hub_moved(at, shown)
+            if why:
+                raise HubStop(why, shown)
+            why = hub_restart(shown)
+            if why:
+                shown, lost = hub_tries(lambda: hub_put(at.path, at.text, spares))
+                if lost or hub_same(at, shown) or hub_in_force(at.text, shown):
+                    raise Failed(hub_left(at, at.text, shown, why, lost))
+                if why == HUB_LATE:
+                    why = "the restart came, though systemd did not answer it in time (status 124)"
+            else:
+                hub_say("the unit has this release's text")
+                if hub_comes(at.release, shown["MainPID"], port):
+                    return "the hub runs with this release's text"
+                why = f"the hub did not answer as a new process within {HUB_WAIT} seconds"
+            hub_say(f"{why}: the way back begins")
+            lost = hub_goes_back(at, spares, port)
+        except HubStop as stop:
+            raise Failed(hub_stays(at, spares, stop)) from None
+    if lost:
+        raise Failed(f"{why}, and the way back failed too: {lost}. The hub needs a person now")
+    raise Failed(f"{why}. The way back is done: it runs with the text of before the watchdog")
+
+
+def hub_before(port):
+    """before is the way out of a hub that hangs, so a silent hub does not stop it. But a hub is silent only after
+    HUB_SILENT seconds: one look can meet a moment in which it does much, such as a copy."""
+    until = time.monotonic() + HUB_SILENT
+    while not (answers := hub_answers(port)) and time.monotonic() < until:
+        time.sleep(3)
+    at = hub_checked("before", port)
+    if answers and at.text == at.old and hub_in_force(at.text, at.shown):
+        return "the hub runs with the text of before the watchdog already: nothing changed and nothing restarted"
+    busy = hub_busy(at.shown)
+    if busy and answers:
+        raise Refused("; ".join(busy))
+    part = hub_record(".restore.part")
+    if os.path.lexists(part):           # the next start of the hub removes it, and its configuration can be in already
+        raise Refused(f"the hub does not answer, and a restore of its records was going on. A person decides: hub-unit "
+                      f"before goes on when {part} is gone")
+    for what in busy:
+        hub_say(f"the hub does not answer, so the restart does not wait for this: {what}")
+    with hub_spares(at.path, *([] if at.text == at.old else [at.old, at.text])) as spares:
+        try:
+            why = hub_goes_back(at, spares, port, answers)
+        except HubStop as stop:
+            raise Failed(hub_stays(at, spares, stop)) from None
+    if why:
+        raise Failed(f"{why}. The hub needs a person now")
+    return "the hub runs with the text of before the watchdog"
+
+
+def hub_main(words):
+    """HUB_WORD, the part of hub-unit that the hub's user runs. It has the rights of the one who runs it and no other,
+    and root never runs it: the release's code, which the hub's user can write, runs in it."""
+    if os.geteuid() == 0 or len(words) != 2 or words[0] not in HUB_WORDS or not re.fullmatch(r"[0-9]{4,5}", words[1]):
+        print(f"refused: {HUB_WORD} is hub-unit's own, and never root's")
+        return 3
+    sys.dont_write_bytecode = True      # the code's folder stays as it is
+    word, port = words[0], int(words[1])
+    if word == "show":
+        print("\n".join(clean(row, 400) for row in hub_show(port)))
+        return 0
+    hub_say(f"hub-unit {word} begins")
+    status = 1
+    try:
+        status, last = 0, "done: " + (hub_now if word == "now" else hub_before)(port)
+    except Refused as e:
+        hub_say(f"refused: {e}. Nothing changed")
+        return 3
+    except Failed as e:
+        last = f"failed: {e}"
+    except Exception as e:      # its words can hold a value, so only its kind
+        last = f"failed: {type(e).__name__} in hub-unit {word}"
+    try:
+        rows = hub_show(port)
+    except Exception as e:
+        rows = [f"the state of the hub's unit cannot be read ({type(e).__name__})"]
+    for row in [*rows, last]:           # the last word comes last, whatever the reads give
+        hub_say(row)
+    return status
 
 
 # ---- the agent's own forms: a host in fix mode only
@@ -7862,6 +8543,8 @@ def keep_drop_ins():
 
 
 def main(argv):
+    if argv[1:2] == [HUB_WORD]:
+        return hub_main(argv[2:])
     if len(argv) == 2 and argv[1] in ("--fire", "--boot"):
         if os.getppid() != 1:
             print(f"refused: {argv[1]} is the rollback timer's own")

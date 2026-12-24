@@ -3414,6 +3414,8 @@ BACKUP_DB = "fleet.sqlite3"         # the members of the copy, by name
 BACKUP_MANIFEST = "fleet.json"
 BACKUP_CONFIG = "config/"           # the owner's own files, under the paths CONFIG_FILES allows
 RESTORE_SUFFIX = ".restore"         # a copy waiting beside the database for the next start to take it
+REFUSED_SUFFIX = ".restore-refused"     # a copy that a start did not take, which no later start tries again
+RESTORE_TRIES = (5, 600)            # seconds between two tries of a step that the disk refuses: first, and at most
 # What a restore takes of a copy (read_bundle), whatever the copy states, and the backup serves no copy that is more
 # (ui_backup), so each copy that the hub serves restores. The Mac app's restore reads a copy before it sends it, with
 # the first three limits (app/Sources/FleetCore/FleetRestore.swift: ZipArchive's guard of the central directory, and its
@@ -5184,8 +5186,72 @@ def stage_restore(path, db_path, commit, replace=False):
         raise
 
 
+def lies_at(path):
+    """Whether anything has the name `path`. Not os.path.lexists, which says "no" for each fault of the disk."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def refused_name(db_path):
+    """The first name of a refused copy (REFUSED_SUFFIX, then with -2, -3 and so on) with nothing under it, and nothing
+    under the names of the files beside such a copy: what gets it takes the place of no earlier file."""
+    aside, n = db_path + REFUSED_SUFFIX, 1
+    while any(lies_at(aside + beside) for beside in ("", ".json", *SQLITE_SIDE)):
+        n += 1
+        aside = f"{db_path}{REFUSED_SUFFIX}-{n}"
+    return aside
+
+
+def restore_name_cleared(staged, say=print):
+    """Before a restore writes anything: nothing that SQLite kept beside an earlier copy stays beside the name
+    `staged`, or SQLite would play it back into the copy that gets the name. When that copy still waits, a start was
+    stopped in its own write, and only the two together are whole: neither is touched, and the restore is refused
+    until a start has settled them. One start does, also for a copy that it cannot take (take_restore: it goes aside,
+    or that start waits for the disk and says why). A disk that does not say what is there refuses the restore too.
+
+    When that copy is gone, nothing here removes what it left: a person may have moved the copy a moment ago, and it is
+    not whole without its journal. It gets a free name (refused_name), together with the marker of that copy, and `say`
+    gets one line for each file, with both names. The marker goes first, so a stop between the moves leaves the journal
+    for the next restore. A disk that refuses a move refuses the restore, and what moved gets its old name again. A
+    marker alone stays, and the one of this restore takes its place."""
+    moved = []
+    try:
+        left = [staged + side for side in SQLITE_SIDE if lies_at(staged + side)]
+        waits = lies_at(staged)
+        if left and not waits:
+            aside = refused_name(staged.removesuffix(RESTORE_SUFFIX))
+            for path in ([staged + ".json"] if lies_at(staged + ".json") else []) + left:
+                new = aside + path.removeprefix(staged)
+                os.replace(path, new)
+                moved.append((path, new))
+    except OSError as e:
+        for path, new in moved[::-1]:
+            with contextlib.suppress(OSError):
+                os.replace(new, path)
+                moved.remove((path, new))
+        raise Refusal(503, f"Founderizer cannot clear what an earlier restore left on its disk ({e.strerror or e}), so "
+                           f"it restores no copy now. Repair the disk of its server, then restore this copy "
+                           f"again.") from None
+    finally:                    # also a file that did not get its old name again
+        for path, new in moved:
+            say(f"A file that an earlier copy left beside the records has a new name: {os.path.abspath(path)} is now "
+                f"{os.path.abspath(new)}.")
+    if waits and left:
+        raise Refusal(503, "Founderizer was stopped while it took an earlier copy, and that copy still waits. Start "
+                           "Founderizer again, then restore this copy.")
+
+
 def bundle_staged(bundle, db_path, commit, replace):
     """stage_restore's work after read_bundle, which leaves the part file to stage_restore on a refusal."""
+    def say(line):
+        """In the hub's log, and in the service's output or on the terminal of a restore by hand: that log goes with the
+        records when the next start takes the copy."""
+        print(line, flush=True)
+        log("hub", line)
+    restore_name_cleared(db_path + RESTORE_SUFFIX, say)
     files, reset = dict(bundle["config"]), []
     files["team.json"] = restored_team(bundle, reset)
     # Before anything is written: this machine's own records of its server, for the start (restored_own). Records
@@ -5235,11 +5301,15 @@ def bundle_staged(bundle, db_path, commit, replace):
         # whatever is under that name, and a hub that died halfway through this write must not leave it half a database
         # to take.
         staged, part = db_path + RESTORE_SUFFIX, bundle["records"]
-        with open(db_path + RESTORE_SUFFIX + ".json", "w", encoding="utf-8") as f:
+        # The marker in one step over the one of an earlier copy that still waits: a start that finds half of it would
+        # take that copy without what the owner asked (keep_replaced), and remove the old records.
+        fd = os.open(staged + ".json.part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump({"fleet_id": bundle["manifest"]["fleet_id"], "made_at": bundle["manifest"].get("made_at"),
                        "keep_replaced": bool(replace), "asked_at": now()}, f)
             f.flush()
             os.fsync(f.fileno())
+        os.replace(staged + ".json.part", staged + ".json")
         # This machine's own records, whole before the copy has its name, and in one step over the file of an earlier
         # copy that still waits: the start that takes the copy reads them.
         fd = os.open(db_path + OWN_SUFFIX + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -5254,6 +5324,101 @@ def bundle_staged(bundle, db_path, commit, replace):
             "removed": sorted(gone), "keep_replaced": bool(replace)}
 
 
+def once_the_disk_does(step, staged, why):
+    """take_restore: `step()`, a move of the copy at `staged` or a look at it that the start cannot go on without, tried
+    again until the disk does it. The start waits here and does not end: the service starts a hub that ended again after
+    5 seconds, without end, and each start reads the whole copy. The wait doubles from the first of RESTORE_TRIES to the
+    second. The first try says in one line what stands in the way and what a person can do, and each try at the longest
+    wait says it again, for a person who opens the log late. systemd ends a start that is not ready after 30 minutes
+    (lifecycle.HUB_WATCH; WATCHDOG_EXEC_USEC after a restart in place), and the next one checks the copy again.
+    FileNotFoundError ends the wait: no copy is there, or a person took it away."""
+    wait, most = RESTORE_TRIES
+    folder, name = os.path.split(os.path.abspath(staged))
+    while True:
+        try:
+            return step()
+        except FileNotFoundError:
+            raise
+        except OSError as e:
+            if wait in RESTORE_TRIES:
+                print(" ".join(f"The hub does not start yet: {why} ({e.strerror or e}). The copy is the file {name} in "
+                               f"the folder {folder}, with the files that have .json, {', '.join(SQLITE_SIDE)} after "
+                               f"its name. Nothing is lost: that copy and the hub's own records stay as they are. If "
+                               f"the hub ran now, a later start could put that copy in the place of newer work. What "
+                               f"you can do: repair the disk or make room on it, or let the hub write in that folder "
+                               f"again, or move the copy with all its files to another folder. The hub tries again by "
+                               f"itself, at most {most // 60} minutes apart, and then starts. Remove the copy only "
+                               f"when nobody needs it.".splitlines()), flush=True)
+        time.sleep(wait)
+        wait = min(2 * wait, most)
+
+
+def name_beside(path, name):
+    """refused_aside: the file at `path` has the name `name` too, whole on the disk; nothing where there is no such file.
+    A disk that knows no second names, and the system for a file of another user (a restore that somebody ran as root),
+    get a copy of it, of mode 600: neither is a fault of the disk that a hub should wait for."""
+    with contextlib.suppress(FileNotFoundError):
+        try:
+            os.link(path, name)
+        except OSError:
+            with open(path, "rb") as source, open(name, "xb", opener=lambda new, how: os.open(new, how, 0o600)) as to:
+                shutil.copyfileobj(source, to, COPY_PIECE)
+                to.flush()
+                os.fsync(to.fileno())
+
+
+def refused_aside(db_path):
+    """Move the copy that waits, which this start does not take, to a name that no start takes, and return that name.
+    Each such copy has a name of its own (refused_name), so none takes the place of an earlier one, which can be the
+    better of the two. What is beside the copy has both names when the copy moves (name_beside), so a stop anywhere here
+    leaves each of them beside it: its marker, without which a start does not know what the owner asked (keep_replaced),
+    and the journal that a stop in a start's own write left, without which the copy is not whole. A marker that this hub
+    may not read told the start nothing, so it only moves, after the copy. An OSError leaves the copy as it was;
+    FileNotFoundError says that a person took it away. No step here removes the only name of a file."""
+    staged, sides, aside = db_path + RESTORE_SUFFIX, (".json", *SQLITE_SIDE), refused_name(db_path)
+    try:
+        for beside in sides:
+            try:
+                name_beside(staged + beside, aside + beside)
+            except PermissionError:
+                if beside != ".json":
+                    raise
+        os.replace(staged, aside)
+    except OSError:
+        os.stat(staged)                     # a person may have taken the copy away and left its journal, say
+        for beside in sides:                # the copy has its own name still: these are the second names of its files
+            with contextlib.suppress(OSError):
+                os.remove(aside + beside)
+        raise
+    for beside in sides:                    # SQLite would play a journal back into the next copy here: one that
+        with contextlib.suppress(OSError):  # stays gets a free name at the next restore (restore_name_cleared)
+            os.replace(staged + beside, aside + beside)     # which does nothing where both are names of one file, so
+            os.remove(staged + beside)      # the old one goes here; a file whose move failed keeps it
+    for beside in ("", *sides):             # they stay until a person removes them: for the hub's own user alone
+        with contextlib.suppress(OSError):
+            os.chmod(aside + beside, 0o600)
+    return aside
+
+
+def refused_said(db_path):
+    """At every start (main): one line for each refused copy beside the records (refused_aside), with its size and the
+    time of its file. Nothing in the hub removes one, so each start says what a person can remove. A line for each copy,
+    because the hub's log cuts a long one (LOG_MOST)."""
+    folder, base = os.path.split(os.path.abspath(db_path))
+    name, lie = re.compile(re.escape(base + REFUSED_SUFFIX) + "(?:-([0-9]+))?"), []
+    try:
+        with os.scandir(folder) as there:
+            for file in there:
+                if found := name.fullmatch(file.name):
+                    st = file.stat(follow_symlinks=False)
+                    when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(st.st_mtime))
+                    lie.append((int(found[1] or 1), f"{file.path} ({size_words(st.st_size)}, {when})"))
+    except (OSError, OverflowError, ValueError) as e:       # lines for a person: no fault here may stop the start
+        return [f"the hub could not see which refused copies of a fleet lie in {folder}: {e}."]
+    return [f"a copy of a fleet that no start took is at {copy}. It stays until a person removes it, with the files "
+            f"that have .json, {', '.join(SQLITE_SIDE)} after its name." for _n, copy in sorted(lie)]
+
+
 def take_restore(db_path):
     """Before the database is opened: a copy that a restore left beside it takes its place. Returns
     (whether it was taken, the line that says what happened); (False, None) when nothing was waiting.
@@ -5262,12 +5427,22 @@ def take_restore(db_path):
     kept as `<database>.replaced` only when the owner asked to replace a fleet that had work — he asked for that
     copy, so the rule about copies on hosts is met — and is removed otherwise, because a fresh hub's empty
     database is worth nothing and the rule says leave nothing behind. It holds the one previous set and not a
-    history: a second replacement writes over it, so two in a row leave only what the second replaced."""
+    history: a second replacement writes over it, so two in a row leave only what the second replaced.
+
+    A copy that does not pass the check here goes aside at once, with its marker (refused_aside): this hub runs on with
+    its own records, so no later start may put the copy in the place of the work since then. It can be the last one that
+    its owner has, so nothing in the hub removes it, also not when a later copy is taken: a person does, when nobody
+    needs it, and each start names it (refused_said). When the disk does not let it go aside, or does not say whether a
+    copy waits, the start waits for the disk (once_the_disk_does): with no hub there is no work that a later start could
+    lose."""
     staged, marker = db_path + RESTORE_SUFFIX, db_path + RESTORE_SUFFIX + ".json"
     with contextlib.suppress(OSError):              # a write that did not finish: it is not a copy, so it goes
         os.remove(db_path + RESTORE_SUFFIX + ".part")
-    if not os.path.exists(staged):
-        return False, None
+    try:                            # not os.path.exists, which says "no" for each fault of the disk
+        once_the_disk_does(lambda: os.stat(staged), staged,
+                           "the disk does not say whether a copy of a fleet waits beside its records")
+    except FileNotFoundError:       # what lies beside that name stays: a person may be moving the copy with all its
+        return False, None          # files, and the next restore gives a journal another name (restore_name_cleared)
     try:
         with open(marker, encoding="utf-8") as f:
             asked = json.load(f)
@@ -5275,7 +5450,8 @@ def take_restore(db_path):
         asked = {}
     # The last gate before a move that cannot be undone. The records passed this check on the way in (read_bundle)
     # and nothing should have touched them since, so a failure here means the disk did, and the hub keeps what it
-    # has and says so rather than putting a broken database in its place.
+    # has and says so rather than putting a broken database in its place. It is that whole check, with the fleet id: an
+    # empty file passes SQLite's own, as an empty database.
     # And the copy's record of the secrets that its catalog has had (catalog_record) goes before the copy moves. It is
     # about the copy's own time and counts for the generation that the copy has until this start gives it a new one: a
     # hub that stops between the two would have the central vault remove by it. A copy that keeps it is not taken.
@@ -5284,7 +5460,11 @@ def take_restore(db_path):
         waiting = sqlite3.connect(staged)
         with contextlib.closing(waiting):
             bad = [str(r[0]) for r in waiting.execute("PRAGMA quick_check")]
-            if bad == ["ok"] and waiting.execute("SELECT 1 FROM sqlite_master WHERE name='kv'").fetchone():
+            if bad == ["ok"]:
+                why = "it does not hold the records of a fleet"
+                row = waiting.execute("SELECT v FROM kv WHERE k='fleet_id'").fetchone()
+                if not row or not row[0]:
+                    raise sqlite3.DatabaseError("no fleet id")
                 why = "the hub could not make it ready"
                 mode = waiting.execute("PRAGMA journal_mode=DELETE").fetchone()[0]     # the change is in the file
                 if mode != "delete":                                                   # that moves, not beside it
@@ -5293,10 +5473,26 @@ def take_restore(db_path):
                 waiting.commit()
     except sqlite3.Error as e:
         bad = [str(e)]
-    if bad != ["ok"]:
-        return False, (f"a copy of fleet {asked.get('fleet_id') or 'unknown'} was waiting beside these records "
-                       f"and was not taken, because {why}: {'; '.join(bad[:3])}. "
-                       f"It is still at {os.path.basename(staged)}; this hub kept its own records.")
+    if bad != ["ok"]:                       # it can fail once, on a disk that did not answer, and pass at the next start
+        check = " ".join("; ".join(bad[:3]).split())        # SQLite says some faults in more than one line
+        fleet = asked.get("fleet_id") or "unknown"
+        try:
+            aside = once_the_disk_does(lambda: refused_aside(db_path), staged,
+                                       f"a copy of fleet {fleet} waits beside its records, {why} ({check}), and the disk "
+                                       f"does not let the hub move it aside")
+        except FileNotFoundError:           # a person took the copy away while this start waited
+            return take_restore(db_path)
+        kept = "this hub kept its own records"
+        if not os.path.exists(db_path):         # an earlier start stopped after they went and before the copy came
+            aged = db_path + REPLACED_SUFFIX
+            kept = "this hub starts with no records" + (
+                f", and the ones that it had are at {os.path.basename(aged)}"
+                if asked.get("keep_replaced") and os.path.exists(aged) else "")
+        return False, " ".join((f"a copy of fleet {fleet} was waiting beside these records and was not taken, because "
+                                f"{why}: {check}. It is now at {os.path.basename(aside)}, and no later start takes "
+                                f"it; {kept}. To take that copy, restore again from your own file, and keep a second "
+                                f"copy of that file in another folder until the restore has gone "
+                                f"through.").splitlines())
     # A stop in the middle of a commit (the restore's own restart can be one) leaves the old records' rollback journal
     # beside them, and SQLite plays a journal back into whatever file has its name when it is next opened: the copy
     # moved in under that name took the old pages and was a malformed database. So the old records take their own
