@@ -103,7 +103,7 @@ def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
     for cls in (Template, Repository, Claim, SecondClaim, AgentUsers, FleetId, VerifyStep, Prompt, PromptThroughSudo,
                 CheckMode, Systems, ZoneData, NoProviderCredential, ProviderToolsRefuse, RuntimeInstall, Firewall,
-                Harden, HardenMemory, AgentsApart, ProcHidden, HardenRestart, HubTcp, NetworkStep, PackageStops,
+                Harden, HardenMemory, AgentsApart, Upkeep, ProcHidden, HardenRestart, HubTcp, NetworkStep, PackageStops,
                 PackageLists, AptUpdate, ReleasesReach, PortStep, OwnerAccess, HubStartNoWait):
         suite.addTests(loader.loadTestsFromTestCase(cls))
     return suite
@@ -3445,6 +3445,44 @@ class HardenMemory(unittest.TestCase):
         self.assertEqual(self.swap(), "this server has swap already (/swapfile)")
         self.assertEqual((self.ran, self.file("/etc/fstab").count("swap sw")), ([], 1))
 
+    def test_a_server_s_own_swappiness_stays_beside_a_new_swap_file(self):
+        """Bug: the step sets vm.swappiness=10 with its new swap file over a value of the server's own: one in another
+        sysctl file, in a file at this step's own name, behind a link there, or one that only the kernel holds."""
+        path, live = self.root / hubsetup.SWAP_SYSCTL.lstrip("/"), self.root / "proc/sys/vm/swappiness"
+        live.parent.mkdir(parents=True)
+        path.parent.mkdir(parents=True)
+        other = path.with_name("99-own.conf")
+
+        def again(value="60\n"):
+            "The server with no swap file again, and what the step then says."
+            for name in (path, other, self.root / "swapfile"):
+                name.unlink(missing_ok=True)
+            (self.root / "etc/fstab").write_text(self.FSTAB)
+            (self.root / "proc/swaps").write_text(self.HEAD)
+            live.write_text(value)
+            del self.ran[:]
+        for case, value, words in (("another file", "60\n", "99-own.conf"), ("its name", "60\n", "60-fleet-swap.conf"),
+                                   ("a link", "60\n", "60-fleet-swap.conf"), ("the kernel", "35\n", "35")):
+            with self.subTest(case):
+                again(value)
+                if case == "another file":
+                    other.write_text("vm.swappiness = 35\n")
+                elif case == "its name":
+                    path.write_text("vm.swappiness = 35\n")
+                elif case == "a link":
+                    path.symlink_to("/dev/null")
+                before = path.read_text() if path.is_file() else None
+                said = self.swap()
+                self.assertIn("added a swap file of 4 GiB (/swapfile)", said)
+                self.assertIn("own setting", said)
+                self.assertIn(words, said)
+                self.assertEqual([script for script in self.ran if script.startswith("sysctl")], [])
+                self.assertEqual(path.read_text() if path.is_file() else None, before)
+                self.assertEqual(path.is_symlink(), case == "a link")
+        again()
+        self.assertEqual(self.swap(), "added a swap file of 4 GiB (/swapfile), as a reserve", "60 is no choice of its own")
+        self.assertEqual(self.file(hubsetup.SWAP_SYSCTL), hubsetup.SWAP_SYSCTL_TEXT)
+
     def test_the_file_is_the_memory_in_whole_gib_and_4_gib_at_most(self):
         for kb, gib in ((954000, 1), (1048576, 1), (1048577, 2), (3910656, 4), (16311184, 4)):
             with self.subTest(kb=kb):
@@ -3846,6 +3884,41 @@ class AgentsApart(unittest.TestCase):
         """Bug: the share's file sorts after ops-root's user-memory file, so a reviewer keeps 75% and not 1,750 MB
         (systemd: of two drop-ins of one unit, the one whose name sorts last decides)."""
         self.assertLess(hubsetup.AGENT_APART, "50-fleet-user-memory.conf")   # ops-root's USER_MEMORY_FILE
+
+    def test_a_memory_limit_of_the_server_s_own_for_one_user_stays(self):
+        """Bug: systemd takes the drop-ins of a unit in the order of their names over all its folders, so the step's
+        40-... with 75% decides over a file of the server's own that sorts before it, for one user or for each."""
+        ours, other = self.unit(f"user-{self.ada}.slice.d"), self.unit(f"user-{self.bob}.slice.d")
+        for path, both in (("/etc/systemd/system/user-.slice.d/10-memory.conf", True),
+                           (f"/etc/systemd/system/user-{self.ada}.slice.d/10-own.conf", False),
+                           ("/usr/local/lib/systemd/system/slice.d/00-each.conf", True),
+                           (f"/run/systemd/system/user-{self.ada}.slice", False)):
+            with self.subTest(path):
+                self.apart()
+                self.assertTrue(ours.exists() and other.exists())
+                own = self.root / path.lstrip("/")
+                own.parent.mkdir(parents=True, exist_ok=True)
+                own.write_text("[Slice]\nMemoryMax=3G\n")
+                self.ran.clear()
+                said = self.apart()
+                self.assertEqual((ours.exists(), other.exists()), (False, not both))
+                self.assertIn("memory limit", said)
+                self.assertIn(f"fleet-ada ({path})", said)
+                self.assertEqual("fleet-bob (" in said, both)
+                self.assertEqual(own.read_text(), "[Slice]\nMemoryMax=3G\n")
+                self.assertTrue(self.unit(f"user@{self.ada}.service.d").exists(), "the other settings are written")
+                self.assertEqual(self.changes(), ["systemctl daemon-reload"], "an earlier run's limit goes at once")
+                self.ran.clear()
+                self.apart()
+                self.assertEqual(self.changes(), [])
+                own.unlink()
+        for name, text in (("10-defaults.conf", "[Slice]\nTasksMax=33%\n#MemoryMax=1G\n"),
+                           ("50-fleet-user-memory.conf", "[Slice]\nMemoryMax=1750M\n")):      # ops-root's own form
+            with self.subTest(name):
+                ours.parent.mkdir(exist_ok=True)
+                ours.with_name(name).write_text(text)
+                self.apart()
+                self.assertIn("MemoryMax=75%", ours.read_text(), "it sets no limit, or it decides by its name")
 
     def test_the_manager_hides_other_users_processes_with_a_private_umask_and_temporary_folder(self):
         """Bug: an agent's processes see every other user's command line in /proc, leave files open to all in the
@@ -4274,7 +4347,7 @@ class AgentsApart(unittest.TestCase):
         server joined before this release, is never kept apart."""
         called = []
         names = ("harden_npm", "harden_tailscale", "harden_swap", "harden_memory", "harden_panic", "harden_watchdog",
-                 "proc_hidden")
+                 "proc_hidden", "shared_job_lock")
         with contextlib.ExitStack() as stack:
             for name in names:
                 stack.enter_context(patch.object(hubsetup, name, return_value=name))
@@ -4284,6 +4357,365 @@ class AgentsApart(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 hubsetup.maintain_machine(hub=False)
         self.assertEqual(called, [(False, hubsetup._shell)])
+
+
+class Upkeep(unittest.TestCase):
+    """Root's maintenance of a server that its owner set up by hand (maintain_machine, own_ssh): the shared heavy-job
+    lock before the settings of each agent's user, the file that switches the upkeep off, and the record that the
+    server's own reading gives. The agents' step and the lock are the real ones, on AgentsApart's server under a folder
+    of the test's own; each other part is a stand-in, but Tailscale's in its own test."""
+
+    unit, mark, manager, started, environ = (AgentsApart.unit, AgentsApart.mark, AgentsApart.manager,
+                                             AgentsApart.started, AgentsApart.environ)
+    BOOT = AgentsApart.BOOT
+    PARTS = ("harden_npm", "harden_tailscale", "harden_swap", "harden_memory", "proc_hidden", "harden_panic",
+             "harden_watchdog")
+    CHANGES = ("systemctl daemon-reload", "systemctl reset-failed", "systemctl start", "systemctl try-restart")
+
+    def setUp(self):
+        AgentsApart.setUp(self)
+        (self.root / "var/lib").mkdir(parents=True)
+        self.pids, self.steps, self.fails = {}, [], {}
+        self.known, self.refuses = set(), set()     # uids: run_managers says what each does
+        self.shared = self.root / "var/lib/fleet-shared"
+        self.record = self.root / "var/lib/fleet-agent-apart/upkeep.json"
+        self.off = self.root / "usr/local/lib/founderizer-hardening/off"
+        self.tailscale, lock, apart = hubsetup.harden_tailscale, hubsetup.shared_job_lock, hubsetup.agents_apart
+
+        def step(name, does=lambda *_: "done"):
+            return lambda *a: self.steps.append(name) or does(*a)
+        for name, does in (*((part, step(part)) for part in self.PARTS), ("agents_apart", step("agents_apart", apart)),
+                           ("shared_job_lock", step("lock", lambda folder: lock(folder, os.getuid())))):
+            patcher = patch.object(hubsetup, name, does)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(hubsetup.shutil, "which", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_managers(self, script, timeout=120):
+        for start, answer in self.fails.items():
+            if script.startswith(start):
+                self.ran.append(script)
+                return answer
+        if script == "systemctl daemon-reload":         # from now on systemd starts a manager with what is there now
+            self.known = {int(uid) for uid in re.findall(r"user@([0-9]+)", " ".join(map(str, self.files())))}
+        found = re.fullmatch(r"systemctl (try-restart|reset-failed \S+; systemctl start) user@([0-9]+)\.service", script)
+        uid = int(found[2]) if found else 0
+        if uid and (found[1] != "try-restart" or uid in self.refuses):
+            self.ran.append(script)
+            self.stop(uid)
+            if uid in self.refuses and uid in self.known:       # it does not start with the settings
+                return 1, "", f"Job for user@{uid}.service failed"
+            self.again(uid, uid * 10, marked=uid in self.known, hidden=uid in self.known)
+            return 0, "", ""
+        return AgentsApart.run_managers(self, script, timeout)
+
+    def stop(self, uid):
+        "Nothing of `uid` runs from now on."
+        for status in list((self.root / "proc").glob("[0-9]*/status")):
+            if f"Uid:\t{uid}\t" in status.read_text():
+                shutil.rmtree(status.parent)
+        self.pids.pop(uid, None)
+
+    def linger(self, *users):
+        "systemd starts the manager of each of `users` with the server."
+        folder = self.root / "var/lib/systemd/linger"
+        folder.mkdir(parents=True, exist_ok=True)
+        for user in users:
+            (folder / user).touch()
+
+    def begin(self, uid):
+        "The command that starts the manager of `uid`."
+        return f"systemctl reset-failed user@{uid}.service; systemctl start user@{uid}.service"
+
+    def upkeep(self, **given):
+        "One run of the maintenance: what it said. `steps` and `ran` hold that run's alone."
+        self.steps.clear()
+        self.ran.clear()
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            hubsetup.maintain_machine(**dict({"own_ssh": True, "run": self.run_managers, "root": str(self.root)}, **given))
+        return said.getvalue()
+
+    def changed(self):
+        return [script for script in self.ran if script.startswith(self.CHANGES)]
+
+    def mounts(self, pid, hidden=True):
+        "The mounts of a manager as the kernel lists them: the server's /proc, then the unit's own over it."
+        (self.root / "proc" / str(pid) / "mountinfo").write_text(
+            "25 30 0:23 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw\n"
+            + ("611 610 0:99 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=invisible\n" if hidden else ""))
+
+    def again(self, uid, pid, *others, marked=True, hidden=True):
+        "The manager of `uid` runs as `pid`: started after its settings were written (`marked`), or long before."
+        self.stop(uid)
+        self.manager(uid, pid, self.mark(uid) if marked else None, *others)
+        self.mounts(pid, hidden)
+
+    def agents(self):
+        return json.loads(self.record.read_text())["agents"]
+
+    def files(self):
+        return {path: path.stat().st_mtime_ns for path in (self.root / "etc/systemd/system").rglob(hubsetup.AGENT_APART)}
+
+    # ---- the shared heavy-job lock
+
+    def test_the_shared_lock_is_in_place_before_any_agent_s_user_gets_its_settings(self):
+        """Bug: from then on no agent sees another's heavy job, and a server with no lock lets two run at once (a server
+        of the fleet had none in December 2026: only the host update's form made it). And a lock that is there is kept."""
+        self.upkeep()
+        self.assertLess(self.steps.index("lock"), self.steps.index("agents_apart"))
+        lock = self.shared / hubsetup.HEAVY_JOB_LOCK
+        self.assertEqual((self.shared.stat().st_mode & 0o777, lock.stat().st_mode & 0o777), (0o755, 0o644))
+        self.assertEqual(len(self.files()), 4)
+        inode = lock.stat().st_ino
+        self.upkeep()
+        self.assertEqual(lock.stat().st_ino, inode, "an agent that holds the lock keeps it")
+
+    def test_a_lock_that_cannot_be_put_in_place_makes_a_new_server_wait(self):
+        """Bug: the agents of a server lose sight of each other's jobs while nothing keeps two heavy ones apart."""
+        self.shared.mkdir()
+        self.shared.chmod(0o777)        # another user can write in it: shared_job_lock leaves it as it is
+        said = self.upkeep()
+        self.assertIn("agents apart waits for the shared heavy-job lock", said)
+        self.assertNotIn("agents_apart", self.steps)
+        self.assertEqual(self.files(), {})
+        self.assertEqual(self.agents(), {"fleet-ada": "no_lock", "fleet-bob": "no_lock"})
+        self.assertEqual(self.steps[-3:], ["proc_hidden", "harden_panic", "harden_watchdog"], "no other part waits")
+        self.shared.chmod(0o755)
+        self.upkeep()
+        self.assertEqual(len(self.files()), 4, "the next run with the lock goes on")
+
+    def test_a_lock_that_goes_missing_takes_nothing_away(self):
+        """Bug: a server whose agents have their settings loses them, or stops looking after them, for a lock."""
+        self.upkeep()
+        self.again(self.ada, 700, (710, "python3"))
+        before = self.files()
+        self.shared.chmod(0o777)
+        said = self.upkeep()
+        self.assertIn("the shared heavy-job lock stays as it is", said)
+        self.assertIn("agents_apart", self.steps)
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.agents()["fleet-ada"], "on")
+
+    # ---- what an owner set by hand
+
+    def test_a_choice_about_tailscale_s_own_updates_stays_on_a_server_set_up_by_hand(self):
+        """Bug: every 15 minutes the upkeep turns on what the server's owner turned off; or a server where nobody chose
+        goes without; or the node's settings, which `debug prefs` prints, come into the log."""
+        for answer, words, sets in (('{"AutoUpdate": {"Check": true, "Apply": false}, "Config": "a node"}', "own setting", False),
+                                    ('{"AutoUpdate": {"Apply": true}}', "updates itself already", False),
+                                    ('{"AutoUpdate": {"Check": true, "Apply": null}}', "updates itself", True),
+                                    ('{"AutoUpdate": null, "Config": "a node"}', "cannot be read", False),
+                                    ('{"AutoUpdate": {"Apply": "a node"}}', "cannot be read", False),
+                                    ("a node, no JSON", "cannot be read", False), ("", "cannot be read", False)):
+            with self.subTest(answer):
+                ran = []
+
+                def run(script, timeout=120):
+                    ran.append(script)
+                    return 0, answer if script == "tailscale debug prefs" else "", ""
+                said = self.tailscale(False, run, True)
+                self.assertIn(words, said)
+                self.assertNotIn("a node", said)
+                self.assertEqual("tailscale set --auto-update" in ran, sets)
+        ran = []
+        self.assertEqual(self.tailscale(False, lambda script, timeout=120: ran.append(script) or (0, "", "")),
+                         "Tailscale updates itself")
+        self.assertEqual(ran, ["tailscale set --auto-update"], "a server that the fleet set up is as before")
+
+    # ---- the switch
+
+    def test_the_switch_takes_the_settings_back_and_leaves_every_agent_able_to_start(self):
+        """Bug: the way back needs the owner's hand on each user; or it ends a running agent's sessions; or an agent whose
+        manager does not run stays without one; or the next run, or a file of the server's own, does not outlive it."""
+        self.upkeep()
+        own = self.unit(f"user@{self.bob}.service.d").with_name("10-own.conf")
+        own.write_text("[Service]\n")
+        self.again(self.bob, 800, (810, "python3"))             # fleet-ada's manager does not run, and should
+        linger = self.root / "var/lib/systemd/linger"
+        linger.mkdir(parents=True)
+        (linger / "fleet-ada").touch()
+        self.off.parent.mkdir(parents=True)
+        self.off.touch()
+        said = self.upkeep()
+        self.assertIn("switched off on this server", said)
+        self.assertEqual(self.steps, [], "no part of the upkeep changes a setting")
+        self.assertEqual(self.files(), {})
+        self.assertEqual([path.name for path in (self.root / "etc/systemd/system").iterdir()], [f"user@{self.bob}.service.d"])
+        self.assertTrue(own.exists())
+        start = f"systemctl reset-failed user@{self.ada}.service; systemctl start user@{self.ada}.service"
+        self.assertEqual(self.changed(), ["systemctl daemon-reload", start])
+        kept = json.loads(self.record.read_text())
+        self.assertIs(kept["off"], True)
+        self.assertEqual(kept["agents"], {"fleet-ada": "switched_off", "fleet-bob": "switched_off_next"})
+        self.upkeep()
+        self.assertEqual(self.changed(), [], "a second run has nothing to do")
+        self.off.unlink()
+        self.upkeep()
+        self.assertEqual(len(self.files()), 4, "without the file the upkeep is on again")
+        self.assertIs(json.loads(self.record.read_text())["off"], False)
+
+    def test_a_way_back_that_stopped_is_finished_by_the_next_run(self):
+        """Bug: systemd does not answer once, or a manager does not start once, and no later run tries again."""
+        self.upkeep()
+        linger = self.root / "var/lib/systemd/linger"
+        linger.mkdir(parents=True)
+        (linger / "fleet-ada").touch()
+        self.off.parent.mkdir(parents=True)
+        self.off.touch()
+        self.fails = {"systemctl daemon-reload": (1, "", "no answer")}
+        self.assertIn("systemd has not read the change yet", self.upkeep())
+        self.fails = {"systemctl reset-failed": (1, "", "failed")}
+        self.assertIn("the manager of fleet-ada did not start yet", self.upkeep())
+        self.fails = {}
+        self.upkeep()
+        self.assertEqual(len(self.changed()), 2, self.changed())
+        self.upkeep()
+        self.assertEqual(self.changed(), [])
+
+    def test_the_switch_leaves_the_hubs_own_updates_running(self):
+        """Bug: a hub whose settings are switched off keeps an old central vault and no one hears of it."""
+        self.off.parent.mkdir(parents=True)
+        self.off.touch()
+        hubs = ("maintain_central_vault", "cloud_gate_from_clone", "cloud_reboot_release")
+        with contextlib.ExitStack() as stack:
+            called = [stack.enter_context(patch.object(hubsetup, name, return_value=None)) for name in hubs]
+            self.upkeep(hub=True, own_ssh=False)
+        self.assertEqual([part.call_count for part in called], [1, 1, 1])
+        self.assertEqual(self.steps, [])
+
+    # ---- a manager that does not run
+
+    def test_a_manager_that_should_run_and_does_not_is_started_by_the_next_run(self):
+        """Bug: a manager that went down (its start failed after a restart of the server, or after the step's own) is
+        passed over as "no manager yet" at every run, so its agent stays away until somebody starts it by hand."""
+        self.linger("fleet-ada")            # fleet-bob's does not start with the server: it is none of the step's
+        said = self.upkeep()
+        self.assertEqual(self.changed(), ["systemctl daemon-reload", self.begin(self.ada)])
+        self.assertIn("fleet-ada, which did not run", said)
+        self.assertEqual(self.agents(), {"fleet-ada": "on", "fleet-bob": "not_running"})
+        self.again(self.bob, 800, (810, "python3"), marked=False, hidden=False)
+        self.stop(self.ada)
+        self.upkeep()
+        self.assertEqual(self.changed(), [self.begin(self.ada)], "one that is at work is left alone")
+        self.assertEqual(self.agents(), {"fleet-ada": "on", "fleet-bob": "waits"})
+        self.upkeep()
+        self.assertEqual(self.changed(), [])
+
+    def test_a_manager_that_does_not_start_keeps_its_settings_and_is_tried_at_each_run(self):
+        """Bug: the step's restart of an idle manager stops it, its start fails, and no later run tries again; or the
+        settings go with that failure, so an agent that makes its own start fail gets out of them; or nobody is told."""
+        self.linger("fleet-ada", "fleet-bob")
+        self.again(self.ada, 700, marked=False, hidden=False)
+        self.again(self.bob, 800, (810, "python3"), marked=False, hidden=False)
+        self.refuses = {self.ada}               # with the settings it does not start, and without them it would
+        said = self.upkeep()
+        self.assertIn("its manager does not start: fleet-ada", said)
+        files, record = self.files(), self.root / hubsetup.APART_WAITING.lstrip("/")
+        self.assertEqual(len(files), 4)
+        for _ in range(2):
+            self.assertNotIn(self.ada, self.pids)
+            self.assertEqual(self.agents(), {"fleet-ada": "not_running", "fleet-bob": "waits"})
+            self.assertIn("its manager does not start: fleet-ada\n", record.read_text())
+            self.upkeep()
+            self.assertEqual((self.changed(), self.files()), ([self.begin(self.ada)], files))
+        self.refuses = set()                    # the cause is gone: the next run brings it back
+        self.assertIn("started the manager of fleet-ada, which did not run", self.upkeep())
+        self.assertEqual((self.agents()["fleet-ada"], self.files()), ("on", files))
+        self.stop(self.ada)
+        self.refuses = {self.ada}
+        self.upkeep()
+        self.off.parent.mkdir(parents=True)     # or root takes the settings back by hand
+        self.off.touch()
+        self.upkeep()
+        self.assertIn(self.ada, self.pids)
+        self.assertEqual(self.files(), {})
+
+    def test_a_manager_that_is_down_starts_with_the_switch_and_when_the_switch_goes(self):
+        """Bug: with the switch on, only the run that takes the settings back starts a manager; and once its start
+        failed there, the switch's file is deleted, and the ordinary run takes the mark of that away and starts
+        nobody."""
+        self.linger("fleet-ada")
+        self.upkeep()
+        self.off.parent.mkdir(parents=True)
+        self.off.touch()
+        self.upkeep()
+        self.stop(self.ada)
+        self.upkeep()
+        self.assertEqual(self.changed(), [self.begin(self.ada)], "a later run, with nothing to take back")
+        self.assertIn(self.ada, self.pids)
+        self.stop(self.ada)
+        self.fails = {"systemctl reset-failed": (1, "", "failed")}
+        self.assertIn("the manager of fleet-ada did not start yet", self.upkeep())
+        self.fails = {}
+        self.off.unlink()
+        self.upkeep()
+        self.assertEqual(self.agents()["fleet-ada"], "on")
+
+    def test_a_manager_that_is_down_starts_while_the_settings_wait_for_the_lock(self):
+        self.linger("fleet-ada")
+        self.shared.mkdir()
+        self.shared.chmod(0o777)
+        self.assertIn("waits for the shared heavy-job lock", self.upkeep())
+        self.assertEqual(self.changed(), [self.begin(self.ada)])
+        self.assertEqual((self.files(), self.agents()["fleet-ada"]), ({}, "no_lock"))
+
+    def test_the_join_s_copy_of_the_step_starts_a_manager_and_never_passes_one_that_does_not_start(self):
+        """Bug: the join's own copy of the step lacks a name that this needs, or a join ends well with an agent whose
+        manager does not run."""
+        self.linger("fleet-ada")
+        space = {}
+        exec(compile(hubsetup._APART_PY.rsplit("print(", 1)[0], "apart", "exec"), space)
+        space["agents_apart"](False, self.run_managers, str(self.root), must=["fleet-ada"])
+        self.assertEqual(self.pids[self.ada], self.ada * 10)
+        self.stop(self.ada)
+        self.refuses = {self.ada}
+        with self.assertRaisesRegex(RuntimeError, "not kept apart: fleet-ada"):
+            space["agents_apart"](False, self.run_managers, str(self.root), must=["fleet-ada"])
+
+    # ---- what the server says of each agent's user
+
+    def test_each_agent_s_word_is_what_its_running_manager_has_and_not_what_the_step_meant(self):
+        """Bug: the reading says "on" of an agent whose manager started before its settings, or where they do not hold."""
+        self.upkeep()
+        self.assertEqual(self.agents(), {"fleet-ada": "not_running", "fleet-bob": "not_running"})
+        self.again(self.ada, 700, (710, "python3"))
+        self.again(self.bob, 800, (810, "python3"), marked=False, hidden=False)
+        self.upkeep()
+        self.assertEqual(self.agents(), {"fleet-ada": "on", "fleet-bob": "waits"})
+        self.again(self.ada, 701, (711, "python3"), hidden=False)       # it has the settings, and sees every process
+        self.again(self.bob, 801, marked=False, hidden=False)           # idle: the step restarts it, and it comes back without
+        self.upkeep()
+        self.assertEqual(self.agents(), {"fleet-ada": "not_held", "fleet-bob": "restart_failed"})
+        (self.root / "proc/701/mountinfo").unlink()
+        self.upkeep()
+        self.assertEqual(self.agents()["fleet-ada"], "unread")
+        self.fails = {"systemctl show": (1, "", "no answer")}
+        self.upkeep()
+        self.assertEqual(self.agents(), {"fleet-ada": "unread", "fleet-bob": "unread"})
+
+    def test_a_step_that_stops_is_said_and_never_read_as_on(self):
+        def stops(*_):
+            raise OSError(28, "No space left on device")
+        with patch.object(hubsetup, "agents_apart", stops):
+            said = self.upkeep()
+        self.assertIn("agents apart stays as it is: this part stopped", said)
+        self.assertEqual(self.agents(), {"fleet-ada": "stopped", "fleet-bob": "stopped"})
+
+    def test_the_record_says_when_it_ran_and_each_word_of_it_has_its_words(self):
+        before = int(time.time())
+        self.upkeep()
+        kept = json.loads(self.record.read_text())
+        self.assertTrue(before <= kept["ran_at"] <= time.time(), kept)
+        self.assertEqual((kept["off"], kept["own_ssh"], self.record.stat().st_mode & 0o777), (False, True, 0o644))
+        source = inspect.getsource(hubsetup.apart_state) + inspect.getsource(hubsetup.maintain_machine)
+        for word in ("on", "waits", "switched_off", "switched_off_next", "no_lock", "stopped", "not_running",
+                     "restart_failed", "not_held", "unread"):
+            self.assertIn(f'"{word}"', source)
+            self.assertIn(word, hubsetup.lifecycle.UPKEEP_STATES)
+        self.assertEqual(len(hubsetup.lifecycle.UPKEEP_STATES), 10)
 
 
 class ProcHidden(unittest.TestCase):
@@ -4527,7 +4959,7 @@ class ProcHidden(unittest.TestCase):
     def test_root_maintenance_takes_the_step(self):
         called = []
         names = ("harden_npm", "harden_tailscale", "harden_swap", "harden_memory", "harden_panic", "harden_watchdog",
-                 "agents_apart")
+                 "agents_apart", "shared_job_lock")
         with contextlib.ExitStack() as stack:
             for name in names:
                 stack.enter_context(patch.object(hubsetup, name, return_value=name))

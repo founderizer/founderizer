@@ -1087,6 +1087,41 @@ class Capacity(OwnerAPI):
             f"{hub.span(180)} ago.", "  w2 (deva): no reading."])
         self.assertNotIn("big", lead.split("\nSERVERS")[1])
 
+    def test_see_capacity_says_for_each_server_and_agent_whether_its_upkeep_settings_hold(self):
+        """Bug: a server that never got root's upkeep looked like every other one, so nobody saw that its agents had none
+        of its settings. A lead reads the agents of its own scope, a contact's session none, and a Mac has no upkeep."""
+        t0 = hub.now()
+        for server, reading in (("vps", {"os": {"name": "Ubuntu 24.04.1 LTS"}, "upkeep": {
+                "timer": True, "ran_at": int(t0) - 300, "off": False, "lock": False,
+                "agents": {"fleet-seo": "on", "fleet-big": "waits"}}}),
+                                ("w2", {"os": {"name": "Ubuntu 24.04.1 LTS"}, "upkeep": {
+                                    "timer": False, "ran_at": None, "off": False, "lock": True, "agents": {}}}),
+                                ("pa", {"os": {"name": "macOS 15.6"}}), ("pb", {"os": {"name": "Ubuntu 24.04.1 LTS"}})):
+            hub.q("INSERT OR REPLACE INTO server_status(server,data,reported) VALUES(?,?,?)",
+                  (server, json.dumps(reading), t0))
+        for agent in ("seo", "big", "deva"):
+            hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES(?,?,?)",
+                  (agent, json.dumps({"access": {"user": "fleet-" + agent}}), t0))
+        hub.TEAM["agents"]["big"]["machine"] = "vps"
+        text, error = self.call("manager", "see_capacity", {})
+        parent = self.create("manager", "pma", why="pma leads seo")
+        lead, lead_error = self.call("pma", "see_capacity", {}, parent)
+        self.assertFalse(error or lead_error, text + lead)
+        block = text.split("\nSERVER UPKEEP")[1]
+        self.assertRegex(block, r"\n  vps: last ran \d+ minutes ago, the shared heavy-job lock is not in place\. "
+                                r"seo on; big waits for a restart\.\n")
+        self.assertIn("\n  w2: the upkeep is not installed. deva off (the upkeep is not installed on this server).\n", block)
+        self.assertIn("\n  pb: not known, its server does not say it. pmb not known.\n", block)
+        self.assertNotIn("\n  pa:", block)
+        own = lead.split("\nSERVER UPKEEP")[1]
+        self.assertIn(" seo on.\n", own)
+        self.assertNotIn("big", own)
+        self.assertNotIn("pmb", own)
+        with patch.object(hub, "contact_session", return_value=True):
+            text, error = self.call("manager", "see_capacity", {})
+        self.assertFalse(error, text)
+        self.assertNotIn("SERVER UPKEEP", text)
+
     def test_a_lead_reads_its_own_allowance_in_the_words_of_the_tools_it_has(self):
         """A lead has no raise_needs_you: its route is its requester. So the same line ends differently."""
         parent = self.create("manager", "pma", why="pma leads seo")
@@ -1278,6 +1313,38 @@ class Capacity(OwnerAPI):
                 with self.subTest(name, changed=key):
                     self.assertTrue(took, f"the change waited for {name}")
                     self.assertEqual(during, before)
+
+    def test_a_reading_of_the_upkeep_names_the_team_of_its_own_moment(self):
+        """The lines on root's upkeep go with the team of their moment too: the hub's own machine, a server's kind and
+        an agent's OS user. The bug: a change that is applied during the read gives a server another one's upkeep, or
+        an agent the state of another user, beside the rows of the team before it."""
+        self.baseline()
+        t0, ubuntu = hub.now(), {"name": "Ubuntu 24.04.1 LTS"}
+        said = {"timer": True, "ran_at": int(t0) - 300, "off": False, "lock": True,
+                "agents": {"fleet-deva": "on", "fleet-new": "waits"}}
+        for server in ("w2", "vps"):
+            hub.q("INSERT OR REPLACE INTO server_status(server,data,reported) VALUES(?,?,?)",
+                  (server, json.dumps({"os": ubuntu, "upkeep": said}), t0))
+        hub.TEAM["servers"] = {"w2": {"kind": "linux", "user": "fleet"}, "vps": {"kind": "mac", "user": "desk"}}
+        self.wal()
+        read, team = self.capacity_reads()["see_capacity"], json.loads(json.dumps(hub.TEAM))
+        agents = json.loads(json.dumps(team["agents"]))
+        agents["deva"]["user"] = "fleet-new"
+        with patch.object(hub, "HUB_KIND", "linux"), \
+                patch.dict(hub.HUB_HARDENING, upkeep=dict(said, timer=False, ran_at=None, agents={})):
+            before = read()
+            self.assertIn("\n  w2: last ran 5 minutes ago. deva on.\n", before[0])
+            for key, value, words in (("hub", {"machine": "pb", "port": 8765}, "\n  pb: the upkeep is not installed."),
+                                      ("servers", {}, "\n  vps: last ran 5 minutes ago."),
+                                      ("agents", agents, "deva waits for a restart")):
+                took, during = self.writer_during(read, lambda: hub.TEAM.update({key: value}))
+                after = read()
+                hub.TEAM[key] = json.loads(json.dumps(team[key]))
+                with self.subTest(changed=key):
+                    self.assertTrue(took, "the change waited for the read")
+                    self.assertEqual(during, before)
+                    self.assertNotIn(words, before[0])
+                    self.assertIn(words, after[0])      # the next answer has the change
 
     def test_a_session_that_ends_just_before_the_capacity_is_read_reads_stop(self):
         """The checks of the session run again under LOCK after the files are read ahead, and the read begins in the

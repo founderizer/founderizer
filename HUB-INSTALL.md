@@ -565,6 +565,23 @@ the checkout and the service of an agent that was added since.
   `/etc/sysctl.d/60-fleet-restart.conf`, then `sysctl -w kernel.panic=0`. To undo the
   watchdog: `systemctl disable fleet-watchdog.service`, delete its file and
   `/etc/systemd/system.conf.d/00-fleet-watchdog.conf`, then `systemctl daemon-reload`.
+- **Server upkeep.** Root's timer `founderizer-ssh-hardening.timer` looks after these settings every 15
+  minutes on each server of the fleet, and after the settings that each agent's own user has there.
+  Where you wrote `/etc/ssh/sshd_config.d/10-fleet-hardening.conf` yourself, it leaves SSH as it is.
+  A memory limit that you set yourself for one agent's user stays, and so does your own
+  `vm.swappiness`. An agent's manager (`user@<uid>.service`) that should run and does not is started by
+  the next run, always with its settings. One that does not start stays down, and `see_capacity` says so.
+  To switch the upkeep off on one server and take the settings of each agent's user back, as root:
+
+  ```sh
+  install -D -m 644 /dev/null /usr/local/lib/founderizer-hardening/off
+  systemctl start founderizer-ssh-hardening.service
+  ```
+
+  Each agent can start before and after that. An agent that runs keeps its settings until the server
+  restarts. The other settings stay: undo them as above. An agent's user still makes no cron or at
+  job (`/etc/cron.deny`, `/etc/at.deny`). To switch the upkeep on again: delete that file. On a cloud
+  hub, start `founderizer-cloud-maintain.service` instead.
 - **The owner's Mac is lost, or it has a new address.** Run the line with `--reclaim`: it
   makes a new code, waits for the new Mac, and changes only `addresses.owner` and the key
   of the owner's Mac. The hub is away for the time of the claim; the part below says what

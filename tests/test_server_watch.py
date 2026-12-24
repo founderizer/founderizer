@@ -33,7 +33,7 @@ OFF_WORDS = ("[hub] The server box needs care: its automatic security updates ar
 
 def load_tests(loader, _tests, _pattern):
     return unittest.TestSuite(case(name) for case in (ServerWatch, HubOwnServer, HardeningRead, UpdatesRead,
-                                                      BrowserRead)
+                                                      BrowserRead, UpkeepRead, UpkeepSaid)
                               for name in case.__dict__ if name.startswith("test_"))
 
 
@@ -1263,6 +1263,173 @@ class UpdatesRead(unittest.TestCase):
     def test_a_mac_keeps_the_fact_as_null(self):
         """A Mac has no unattended-upgrades and reads no systemctl: its reading keeps the null of before."""
         self.assertIsNone(self.reading((1, ""), platform="darwin")["unattended_upgrades"])
+
+
+class UpkeepRead(unittest.TestCase):
+    """What a server says of root's upkeep in its own reading (lifecycle.upkeep): whether its timer is installed, when it
+    last ran, each agent's word and the shared lock, as any user of the server reads them."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="fleet-upkeep-")
+        self.addCleanup(folder.cleanup)
+        self.at = Path(folder.name)
+        self.timer, self.record, self.lock = (self.at / name for name in ("timer", "upkeep.json", "heavy-job.lock"))
+        for name, value in (("UPKEEP_TIMERS", (str(self.at / "none"), str(self.timer))),
+                            ("UPKEEP_RECORD", str(self.record)), ("SHARED_JOB_LOCK", str(self.lock))):
+            patcher = patch.object(lifecycle, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def read(self):
+        return lifecycle.upkeep(owner=os.getuid())
+
+    def test_a_server_with_no_upkeep_says_so(self):
+        """Bug: a server that never got the upkeep reads as any other."""
+        self.assertEqual(self.read(), {"timer": False, "ran_at": None, "off": False, "lock": False, "agents": {}})
+
+    def test_a_run_is_read_with_its_time_and_a_word_for_each_agent(self):
+        self.timer.touch()
+        self.lock.touch()
+        self.record.write_text(json.dumps({"v": 1, "ran_at": 1792564736, "off": True, "own_ssh": True,
+                                           "agents": {"fleet-ada": "on", "fleet-bob": "a_newer_word"}}))
+        self.assertEqual(self.read(), {"timer": True, "ran_at": 1792564736, "off": True, "lock": True,
+                                       "agents": {"fleet-ada": "on", "fleet-bob": "a_newer_word"}})
+
+    def test_a_record_that_cannot_be_read_is_no_run(self):
+        """Bug: a record that is cut in the middle, or of another shape, stops the server's whole reading, or gives an
+        agent a word that no run said."""
+        self.timer.touch()
+        for text in ("", '{"v": 1, "ran_at": 17925', "[]", '{"ran_at": true, "agents": {}}', '{"ran_at": 5, "agents": []}'):
+            self.record.write_text(text)
+            self.assertEqual(self.read(), {"timer": True, "ran_at": None, "off": False, "lock": False, "agents": {}}, text)
+
+    def test_only_roots_own_plain_file_is_the_lock(self):
+        """Bug: a link or another user's file at the lock's path reads as a lock that keeps two heavy jobs apart."""
+        self.lock.touch()
+        self.assertIs(self.read()["lock"], True)
+        self.assertIs(lifecycle.upkeep(owner=os.getuid() + 1)["lock"], False)
+        self.lock.unlink()
+        self.lock.symlink_to(self.timer)
+        self.timer.touch()
+        self.assertIs(self.read()["lock"], False)
+
+    def test_a_linux_server_s_reading_has_it_and_a_mac_s_has_not(self):
+        for platform, there in (("linux", True), ("darwin", False)):
+            life = lifecycle.Lifecycle("/kit", None if there else "box", {"role": "worker", "runtime": "claude"}, None, None,
+                                       run=lambda argv, timeout=20, cwd=None: (1, "", ""), platform_name=platform)
+            self.assertIs("upkeep" in life.security(), there, platform)
+
+
+class UpkeepSaid(ServerWatch):
+    """What the hub keeps and says of it: never "on" without a fresh run that said so."""
+
+    def fact(self, **facts):
+        return dict({"timer": True, "ran_at": int(self.t0) - 300, "off": False, "lock": True,
+                     "agents": {"fleet-ada": "on"}}, **facts)
+
+    def kept(self, server="box"):
+        return json.loads(hub.q1("SELECT data FROM server_status WHERE server=?", (server,))["data"])
+
+    def test_the_hub_keeps_it_apart_from_what_the_owners_apps_read(self):
+        """Bug: the owner's API hands a new fact on, or each run of a timer makes every app read the server again."""
+        _, before = self.servers()
+        self.report(upkeep=self.fact())
+        first = self.kept()
+        self.assertEqual(first["upkeep"], self.fact())
+        self.assertNotIn("upkeep", first["security"])
+        self.report(upkeep=self.fact(ran_at=int(self.t0)))
+        self.assertEqual(hub.said(self.kept()), hub.said(first), "a new run is no news of its own")
+        _, after = self.servers()
+        self.assertEqual(sorted(after["box"]), sorted(before["box"]))
+        self.assertNotIn("upkeep", json.dumps(after["box"]))
+
+    def test_an_older_helper_and_a_wrong_shape_read_as_not_known(self):
+        """Bug: a server whose helper does not say it reads as on; or one wrong value refuses its whole report."""
+        for given in ("absent", None, [], self.fact(timer=None), self.fact(ran_at="now"), self.fact(ran_at=True),
+                      self.fact(agents=[]), self.fact(agents={"fleet ada": "on"}), self.fact(agents={"fleet-ada": "On!"}),
+                      self.fact(agents={f"fleet-{n}": "on" for n in range(65)})):
+            self.report(upkeep=given)
+            self.assertNotIn("upkeep", self.kept(), given)
+        self.assertEqual(hub.upkeep_state(None, "fleet-ada", self.t0)[0], "not known")
+
+    def test_each_state_of_an_agent(self):
+        """On, waits for a restart, off with the reason, or not known."""
+        def state(user="fleet-ada", **facts):
+            return hub.upkeep_state(self.fact(**facts), user, self.t0)
+        self.assertEqual(state(), ("on", ""))
+        self.assertEqual(state(agents={"fleet-ada": "waits"}), ("waits for a restart", ""))
+        for word in ("switched_off", "switched_off_next", "no_lock", "stopped", "not_running", "restart_failed", "not_held"):
+            said, why = state(agents={"fleet-ada": word})
+            self.assertEqual(said, "off", word)
+            self.assertTrue(why, word)
+        self.assertEqual(state(timer=False), ("off", "the upkeep is not installed on this server"))
+        self.assertEqual(state("fleet-bob")[0], "off", "a user that the upkeep did not find")
+        for facts in ({"agents": {"fleet-ada": "unread"}}, {"agents": {"fleet-ada": "a_newer_word"}}, {"ran_at": None},
+                      {"ran_at": int(self.t0) - hub.UPKEEP_STALE - 60}, {"ran_at": int(self.t0) + 3600}):
+            said, why = state(**facts)
+            self.assertEqual(said, "not known", facts)
+            self.assertTrue(why, facts)
+        self.assertEqual(state(None)[0], "not known")
+
+    def helper(self, agent, **facts):
+        "The reading that the helper of `agent` sent."
+        hub.q("INSERT OR REPLACE INTO machine_status (agent, data, reported) VALUES (?,?,?)",
+              (agent, json.dumps({"upkeep": self.fact(**facts)}), self.t0))
+
+    def line(self, *agents):
+        with patch.object(hub, "agent_os_user", lambda team, agent: ("box", f"fleet-{agent}")):
+            return hub.upkeep_line("box", list(agents), list(agents), self.t0)
+
+    def test_the_newest_run_counts_whoever_read_it(self):
+        """Bug: a reading of the server's service from before a run says "on" over a helper's, from after it, that says
+        "off"; or the other way round."""
+        old, new = int(self.t0) - 3000, int(self.t0) - 60
+        self.report(upkeep=self.fact(ran_at=old))
+        self.helper("ada", ran_at=new, agents={"fleet-ada": "restart_failed"})
+        self.assertIn("ada off (", self.line("ada"))
+        self.report(upkeep=self.fact(ran_at=new, agents={"fleet-ada": "waits"}))
+        self.helper("ada", ran_at=old)
+        self.assertIn("ada waits for a restart", self.line("ada"))
+        self.helper("ada", ran_at=None)
+        self.assertIn("ada waits for a restart", self.line("ada"), "a reading with no run is no newer one")
+
+    def test_a_helper_s_reading_speaks_for_its_own_agent_alone(self):
+        """Bug: each agent can write what its own helper says, so one agent's word makes another read as "on"."""
+        both = {"fleet-ada": "on", "fleet-bob": "on"}
+        self.report(upkeep=self.fact(ran_at=int(self.t0) - 600, agents={"fleet-ada": "waits", "fleet-bob": "waits"}))
+        self.helper("ada", ran_at=int(self.t0), agents=both)
+        said = self.line("ada", "bob")
+        self.assertIn("ada on", said)
+        self.assertIn("bob waits for a restart", said)
+        self.assertIn("last ran 10 minutes ago", said, "nor for the server, where its own service says it")
+        hub.q("DELETE FROM server_status WHERE server='box'")
+        said = self.line("ada", "bob")
+        self.assertIn("ada on", said)
+        self.assertIn("bob not known", said)
+
+    def test_a_state_of_another_run_is_said_with_that_run_s_time(self):
+        """Bug: after a run one helper has reported and the other not yet: the line gives the new run's time, and the
+        slower agent's older state reads as if that run had found it."""
+        old, new, both = int(self.t0) - 1000, int(self.t0) - 60, ("fleet-ada", "fleet-bob")
+        self.helper("ada", ran_at=new, agents=dict.fromkeys(both, "on"))
+        self.helper("bob", ran_at=old, agents=dict.fromkeys(both, "waits"))
+        self.assertIn("last ran 60 seconds ago. ada on; bob waits for a restart (by the run 16 minutes ago).",
+                      self.line("ada", "bob"))
+        self.helper("bob", ran_at=old, agents=dict.fromkeys(both, "restart_failed"))
+        self.assertRegex(self.line("ada", "bob"), r"ada on; bob off \(.+; by the run 16 minutes ago\)\.")
+        self.report(upkeep=self.fact(ran_at=old, agents=dict.fromkeys(both, "waits")))
+        self.assertIn("last ran 16 minutes ago. ada on (by the run 60 seconds ago); bob waits for a restart.",
+                      self.line("ada", "bob"), "the same where the server's own service is the slower one")
+        self.report(upkeep=self.fact(ran_at=new, agents=dict.fromkeys(both, "on")))
+        self.assertIn("last ran 60 seconds ago. ada on; bob on.", self.line("ada", "bob"))
+
+    def test_the_hub_reads_its_own_server_too(self):
+        """Bug: the hub's own machine has no server service, so it would read as not known for ever."""
+        own = self.fact(agents={"fleet": "on"})
+        with patch.object(hub.lifecycle, "upkeep", lambda: own):
+            hub.hub_hardening_read(self.t0)
+        self.assertEqual(hub.server_upkeep("hub", []), own)
+        self.assertNotIn("upkeep", hub.HUB_HARDENING["read"], "the owner's API hands that one on whole")
 
 
 if __name__ == "__main__":

@@ -239,6 +239,53 @@ def hardening(run=None):
     return facts
 
 
+# Root's upkeep of a server (hubsetup.maintain_machine, which root's timer runs every 15 minutes) leaves what it did in
+# UPKEEP_RECORD, root's own file that every user reads. Its word for an agent's user is one key of UPKEEP_STATES and no
+# text: (state, why) here are all the words that a person or an agent ever reads of it.
+UPKEEP_RECORD = "/var/lib/fleet-agent-apart/upkeep.json"
+UPKEEP_TIMERS = ("/etc/systemd/system/founderizer-ssh-hardening.timer",
+                 "/etc/systemd/system/founderizer-cloud-maintain.timer")
+UPKEEP_MOST = 64 * 1024                                     # bytes of the record that a reading takes
+SHARED_JOB_LOCK = "/var/lib/fleet-shared/heavy-job.lock"    # hubsetup.shared_job_lock
+UPKEEP_STATES = {
+    "on": ("on", ""),
+    "waits": ("waits for a restart", ""),
+    "switched_off": ("off", "the upkeep is switched off on this server"),
+    "switched_off_next": ("off", "the upkeep is switched off on this server; its manager that runs now keeps them "
+                                 "until its next start"),
+    "no_lock": ("off", "they wait for the server's shared heavy-job lock, which could not be put in place"),
+    "stopped": ("off", "the upkeep's step stopped before it wrote them"),
+    "not_running": ("off", "its manager does not run"),
+    "restart_failed": ("off", "its manager started again and did not take them"),
+    "not_held": ("off", "its manager started with them and they do not hold there"),
+    "unread": ("not known", "the server could not read its manager"),
+}
+
+
+def upkeep(record=None, timers=None, lock=None, owner=0):
+    """What root's upkeep of this Linux server says of itself, for the server's reading (Lifecycle.security): `timer`,
+    whether a timer of it is installed; `ran_at`, when it last ended, in whole seconds since the epoch, or None; `off`,
+    whether it is switched off here (hubsetup.UPKEEP_OFF); `lock`, whether root's shared heavy-job lock is in place; and
+    `agents`, for each agent's user a key of UPKEEP_STATES, or a newer release's. The lock is read here and not taken
+    from the record, so a server whose upkeep never ran names a missing one too. `owner` is root outside the tests."""
+    try:
+        held = os.lstat(lock or SHARED_JOB_LOCK)
+        placed = stat.S_ISREG(held.st_mode) and held.st_uid == owner
+    except OSError:
+        placed = False
+    facts = {"timer": any(os.path.isfile(path) for path in timers or UPKEEP_TIMERS), "ran_at": None, "off": False,
+             "lock": placed, "agents": {}}
+    try:
+        with open(record or UPKEEP_RECORD, encoding="utf-8") as f:
+            kept = json.loads(f.read(UPKEEP_MOST))
+    except (OSError, ValueError):       # no run yet, or a record that is cut or not JSON: no run that counts
+        return facts
+    if isinstance(kept, dict) and type(kept.get("ran_at")) is int and isinstance(kept.get("agents"), dict):
+        facts.update(ran_at=kept["ran_at"], off=kept.get("off") is True,
+                     agents={name: word for name, word in kept["agents"].items() if isinstance(word, str)})
+    return facts
+
+
 # The fleet's own services of a Linux user (`fleet.py service <name>` writes each as fleet-<name>.service). The text of
 # a unit is here and not in fleet.py, because the hub reads the text of its own unit too: at its start it writes the
 # unit again when the file has the text of an earlier release (hub.unit_follows_code), which is how a hub that an
@@ -6556,6 +6603,7 @@ class Lifecycle:
             s["reboot_required"] = os.path.exists("/var/run/reboot-required")
             upgraded = upgraded_at()
             s.update(hardening(self.run), upgraded_at=upgraded, os_updates=os_updates_state(self.run, upgraded))   # the hub reads its own server with it too
+            s["upkeep"] = upkeep()
             try:
                 with open("/etc/ufw/ufw.conf") as f:
                     m = re.search(r"^ENABLED=(\w+)", f.read(), re.M)

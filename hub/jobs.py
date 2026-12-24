@@ -3266,6 +3266,17 @@ def capacity_text(view, filters, needs, restricted=False, parent=None, caller=No
         names_here = ", ".join(shown) + (f" and {others} other agent(s)" if others else "")
         out.append(f"  {machine} ({names_here or 'no agent'}): " + (", ".join(parts) or "no reading") + "." +
                    (f" Read {span(t0 - load['at'])} ago." if parts and t0 - load["at"] >= 60 else ""))
+    if emails:          # never in a session that a contact drives: it says what a server does not hold yet
+        told = []
+        for machine in server_names():
+            on = server_agents(machine)
+            shown = [a for a in on if a in names] if restricted else on
+            if shown or not restricted:
+                told += filter(None, [upkeep_line(machine, on, shown, t0)])
+        if told:
+            out.append("SERVER UPKEEP (root's run every 15 minutes, and whether the settings that it gives each "
+                       "agent's own user hold: on, waits for a restart, off with the reason, or not known)")
+            out += told
     if not restricted:          # grant_access is the manager's; a lead reads capacity to choose, not to grant
         pool, default = view.get("resources") or [], view.get("resource_default")
         # the same plain sentence as rules/manager.md (the coordinator's point of 25 November 2026): a profile from

@@ -843,6 +843,89 @@ def server_load(name, reading, t0):
     return dict(load, at=reading["reported_at"]) if isinstance(load, dict) else None
 
 
+UPKEEP_STALE = 2 * 3600     # seconds after which a run of root's upkeep says nothing: one starts every 15 minutes
+UPKEEP_AHEAD = 600          # how far a server's clock may be ahead of the hub's
+
+
+def upkeep_newest(*said):
+    """Of these readings of root's upkeep (upkeep_status; None: one that does not say it), the one of the newest run,
+    and of two of one run the first."""
+    return max(filter(None, said), key=lambda one: one["ran_at"] or 0, default=None)
+
+
+def upkeep_whole(machine):
+    """What the hub's own read of its own machine, or the server's service, says of root's upkeep of a whole server, or
+    None."""
+    row = q1("SELECT data FROM server_status WHERE server=?", (machine,))
+    hub_own = machine == (team_read().get("hub") or {}).get("machine")
+    return upkeep_newest(HUB_HARDENING.get("upkeep") if hub_own else None,
+                         json.loads(row["data"]).get("upkeep") if row else None)
+
+
+def upkeep_helper(agent):
+    """What an agent's own helper says of it, or None. The agent can write that itself, so it speaks for that agent's
+    user alone."""
+    row = q1("SELECT data FROM machine_status WHERE agent=?", (agent,))
+    return json.loads(row["data"]).get("upkeep") if row else None
+
+
+def server_upkeep(machine, here):
+    """What the reading of the newest run says of root's upkeep of this server, or None (upkeep_whole). Only where
+    neither of those says it, the newest of the helpers of its agents `here` names the run, and no other agent's state."""
+    return upkeep_whole(machine) or upkeep_newest(*map(upkeep_helper, here))
+
+
+def upkeep_state(said, user, t0):
+    """(state, why) of the settings of one agent's OS user: "on", "waits for a restart", "off" with the reason, or "not
+    known". Only a run of the last UPKEEP_STALE seconds says "on": an older helper, a server with no run and an old run
+    never do."""
+    if said is None:
+        return "not known", "its server does not say it"
+    if not said["timer"]:
+        return "off", "the upkeep is not installed on this server"
+    if said["ran_at"] is None:
+        return "not known", "no run of the upkeep is recorded there"
+    if not -UPKEEP_AHEAD <= t0 - said["ran_at"] <= UPKEEP_STALE:
+        return "not known", f"its last run was at {clock(said['ran_at'])}"
+    if user is None:
+        return "not known", "its user is not known"
+    if user not in said["agents"]:
+        return "off", "the upkeep found no agent's user of its name"
+    return lifecycle.UPKEEP_STATES.get(said["agents"][user], ("not known", "a newer release's word"))
+
+
+def upkeep_line(machine, on, shown, t0):
+    """The line of see_capacity on root's upkeep of one server: when it last ran, what the server lacks for it, and each
+    agent of `shown`, with the time of its run where that is another one; `on`: every agent of the server. None for a
+    Mac, which has no such upkeep."""
+    team = team_read()
+    hub_own = machine == (team.get("hub") or {}).get("machine")
+    if (server_kind_of(team, machine) or (HUB_KIND if hub_own else None)) == "mac":
+        return None
+    said, whole, facts = server_upkeep(machine, on), upkeep_whole(machine), []
+    if said is None:
+        facts.append("not known, its server does not say it")
+    elif not said["timer"]:
+        facts.append("the upkeep is not installed")
+    else:
+        facts.append(f"last ran {span(max(0, t0 - said['ran_at']))} ago" if said["ran_at"] is not None else
+                     "no run is recorded")
+    if said and said["off"]:
+        facts.append("switched off on this server")
+    if said and not said["lock"]:
+        facts.append("the shared heavy-job lock is not in place")
+    each = []
+    for agent in shown:
+        named = agent_os_user(team, agent)
+        user = named[1] if named and named[1] != OS_USER_UNKNOWN else os_user_name_own(agent)
+        own = upkeep_newest(whole, upkeep_helper(agent))
+        state, why = upkeep_state(own, user, t0)
+        if own and said and own["ran_at"] not in (None, said["ran_at"]) and state != "not known":
+            why = "; ".join(filter(None, (why, f"by the run {span(t0 - own['ran_at'])} ago")))
+        each.append(f"{agent} {state}" + (f" ({why})" if why and own is not None else ""))
+    return f"  {machine}: {', '.join(facts)}." + (f" {'; '.join(each)}." if each else "")
+
+
 def server_kind_of(team, machine):
     return ((team.get("servers") or {}).get(machine) or {}).get("kind") or \
         server_kind(server_reading(machine, server_agents(machine, team)))
@@ -1028,6 +1111,7 @@ def hub_hardening_read(t0):
     """Outside LOCK, in its own thread: the facts of the hub's own server as the hub's own user reads them
     (lifecycle.hardening), with the time of the pass that asked for them."""
     HUB_HARDENING["read"] = dict(lifecycle.hardening(), at=t0)
+    HUB_HARDENING["upkeep"] = lifecycle.upkeep()        # a key of its own: the owner API hands `read` on whole
 
 
 def hub_hardening_ask(t0):

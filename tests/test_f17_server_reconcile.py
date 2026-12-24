@@ -12,6 +12,7 @@ from unittest.mock import patch
 import door
 import door_targets
 import hubsetup
+import lifecycle
 
 
 class SSHBaseline(unittest.TestCase):
@@ -26,10 +27,10 @@ class SSHBaseline(unittest.TestCase):
             Path(root, "run").mkdir()
             path.write_text("PasswordAuthentication yes\n")
             ops.install_ssh_timer(root_key_login=True)
-            self.assertFalse(keep.exists())
+            self.assertFalse((keep / "baseline").exists() or (keep / "repair").exists())
             path.unlink()
             ops.install_ssh_timer()
-            self.assertFalse(keep.exists())
+            self.assertFalse((keep / "baseline").exists() or (keep / "repair").exists())
             ops.install_ssh_timer(root_key_login=True)
             self.assertEqual((keep / "baseline").read_text(), hubsetup.SSHD_TEXT)
             (keep / "baseline").unlink()
@@ -123,6 +124,137 @@ class SSHBaseline(unittest.TestCase):
             self.assertEqual(Path(root, "etc/npmrc").read_text(), "min-release-age=7\n")
             self.assertEqual(private.read_text(), "cache=./private-cache\n")
             account.assert_not_called()
+
+
+class ServerUpkeep(unittest.TestCase):
+    """The timer of root's upkeep on a server whose SSH file its owner wrote by hand. Bug (found in December 2026 on the
+    fleet's own servers): install_ssh_timer left at such a file before it wrote anything, so that server got no upkeep at
+    all, and nothing said so. The server's files are under a folder of the test's own."""
+
+    HAND = "# written by hand, 12 March\nPasswordAuthentication no\nAllowUsers dana fleet-*\n"
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="fleet-upkeep-")
+        self.addCleanup(folder.cleanup)
+        self.root, self.ops, self.asked, self.ran = folder.name, door_targets.OPS_ROOT, [], []
+        for patcher in (patch.object(self.ops, "ROOT", self.root),
+                        patch.object(self.ops, "systemctl", lambda *a, **_: self.asked.append(a) or (0, ""))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.file, self.keep = Path(self.root + self.ops.SSH_BASELINE), Path(self.root + self.ops.SSH_KEEP)
+        self.units = Path(self.root, "etc/systemd/system")
+        self.service, self.timer = (self.units / (self.ops.SSH_UNIT + end) for end in (".service", ".timer"))
+        for made in (self.file.parent, self.units, Path(self.root, "run")):
+            made.mkdir(parents=True)
+
+    def kit(self, known=True):
+        """Root's kit with a stand-in of hubsetup, which keeps what the maintenance was called with. `known`: a release
+        that knows a server whose SSH file is its owner's own."""
+        kit = Path(self.root, "usr/local/lib/founderizer-kit")
+        kit.mkdir(parents=True, exist_ok=True)
+        (kit / "hubsetup.py").write_text(
+            ("UPKEEP_OFF = 'a file'\n" if known else "") + "import json\ndef maintain_machine(**given):\n"
+            f"    with open({self.root + '/calls'!r}, 'a') as f:\n        f.write(json.dumps(given) + '\\n')\n")
+
+    def calls(self):
+        path = Path(self.root, "calls")
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def machine(self, text):
+        "Runs the maintenance program as the service does, with root's paths under this test's folder."
+        text = text.replace('Path("/', f'Path("{self.root}/').replace("return info", "return True or info")
+        subprocess.run([sys.executable, "-B", "-c", text], check=True, stdin=subprocess.DEVNULL)
+
+    def run_service(self):
+        "Runs each line of the installed service as systemd does, when its condition holds."
+        text = self.service.read_text()
+        condition = next(line.split("=", 1)[1] for line in text.splitlines() if line.startswith("ConditionPathExists="))
+        self.assertTrue(Path(self.root + condition).exists(), "systemd skips a service whose condition does not hold")
+        for line in text.splitlines():
+            if line.startswith("ExecStart="):
+                self.ran.append(line.split()[-1])
+                if self.ran[-1].endswith("/machine.py"):
+                    self.machine(Path(self.root + self.ran[-1]).read_text())
+
+    def facts(self):
+        "The hand-written file, and that it is alone: its bytes, its inode, its mode and when it last changed."
+        held = self.file.stat()
+        return (self.file.read_bytes(), held.st_ino, held.st_mode, held.st_mtime_ns,
+                sorted(path.name for path in self.file.parent.iterdir()))
+
+    def test_a_hand_written_ssh_file_stays_byte_for_byte_and_the_server_gets_the_upkeep(self):
+        """Bug: the server gets no upkeep; or it gets it with the SSH part, which writes over that file."""
+        self.kit()
+        self.file.write_text(self.HAND)
+        self.file.chmod(0o600)
+        before = self.facts()
+        for _ in range(2):
+            self.ops.install_ssh_timer()
+            self.assertTrue(self.service.is_file() and self.timer.is_file(), "the server has no upkeep")
+            self.run_service()
+        self.assertEqual(self.facts(), before)
+        self.assertEqual(self.ran, [self.ops.SSH_KEEP + "/machine.py"] * 2, "no line of the service is SSH's")
+        self.assertEqual(sorted(path.name for path in self.keep.iterdir()), ["machine.py"])
+        self.assertEqual(self.calls(), [{"own_ssh": True}] * 2)
+        self.assertEqual(self.asked.count(("enable", "--now", self.ops.SSH_UNIT + ".timer")), 1, "armed once")
+
+    def test_a_server_with_no_ssh_file_of_the_fleets_gets_the_upkeep_and_no_ssh_file(self):
+        """Bug: a server whose SSH the fleet never set (no file at all) gets no upkeep, or gets the fleet's SSH file."""
+        self.kit()
+        self.ops.install_ssh_timer()
+        self.assertTrue(self.service.is_file(), "the server has no upkeep")
+        self.run_service()
+        self.assertEqual(self.calls(), [{"own_ssh": True}])
+        self.assertEqual(list(self.file.parent.iterdir()), [])
+
+    def test_the_switch_of_a_server_stays_over_each_later_install(self):
+        """Bug: a host update, which installs the timer again, takes the file away that switches the upkeep off."""
+        self.kit()
+        for text in (self.HAND, self.ops.SSH_TEXT):
+            with self.subTest(text.splitlines()[0]):
+                self.file.write_text(text)
+                self.ops.install_ssh_timer()
+                off = Path(self.root + hubsetup.UPKEEP_OFF)
+                off.touch()
+                (self.keep / "machine.py").write_text("an older release's program\n")
+                self.ops.install_ssh_timer()
+                self.assertEqual((self.keep / "machine.py").read_text(), self.ops.MACHINE_REPAIR)
+                self.assertTrue(off.exists())
+                off.unlink()
+
+    def test_a_cloud_hub_keeps_its_own_timer_alone(self):
+        """A cloud hub has no SSH and a timer of its own for the same maintenance: a second one would run beside it."""
+        (self.units / hubsetup.CLOUD_MAINTAIN_TIMER).write_text("[Timer]\n")
+        self.ops.install_ssh_timer()
+        self.assertFalse(self.keep.exists() or self.service.exists() or self.timer.exists())
+        self.assertEqual(self.asked, [])
+
+    def test_the_maintenance_of_a_release_that_does_not_know_such_a_server_stays_away_from_it(self):
+        """Root's program can run an older release's maintenance (its kit is the last one that the server took). Bug: on
+        a server that its owner set up by hand it then writes over that owner's settings; or a server that the fleet
+        manages loses its maintenance; or the hub's own steps run beside a hand-written SSH file."""
+        for baseline, known, called in ((True, True, [{"hub": True}]), (True, False, [{"hub": True}]),
+                                        (False, True, [{"own_ssh": True}]), (False, False, [])):
+            with self.subTest(baseline=baseline, known=known):
+                self.kit(known)
+                Path(self.root, "calls").unlink(missing_ok=True)
+                self.keep.mkdir(parents=True, exist_ok=True)
+                (self.keep / "baseline").unlink(missing_ok=True)
+                if baseline:
+                    (self.keep / "baseline").write_text(self.ops.SSH_TEXT)
+                self.machine(self.ops.MACHINE_REPAIR)
+                self.assertEqual(self.calls(), called)
+
+    def test_the_reading_looks_where_the_upkeep_writes(self):
+        """Each file has one name in two programs that cannot import each other. Bug: one moves, and every server reads
+        as one with no upkeep, or a cloud hub gets a second timer."""
+        units = "/etc/systemd/system/"
+        self.assertEqual(lifecycle.UPKEEP_TIMERS, (units + self.ops.SSH_UNIT + ".timer",
+                                                   units + hubsetup.CLOUD_MAINTAIN_TIMER))
+        self.assertEqual(self.ops.CLOUD_UPKEEP, units + hubsetup.CLOUD_MAINTAIN_TIMER)
+        self.assertEqual(lifecycle.SHARED_JOB_LOCK, hubsetup.SHARED_LOCKS + "/" + hubsetup.HEAVY_JOB_LOCK)
+        self.assertEqual(os.path.dirname(lifecycle.UPKEEP_RECORD), hubsetup.APART_STATE)
+        self.assertEqual(os.path.dirname(hubsetup.UPKEEP_OFF), self.ops.SSH_KEEP)
 
 
 class CentralVaultRelease(unittest.TestCase):

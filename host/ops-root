@@ -7645,6 +7645,7 @@ def call(req, data=None):
 # The install and the signed host update use the same local repair. A timer only repairs a
 # baseline that root has already set. It cannot turn a password-only installation into a key-only one.
 SSH_BASELINE = "/etc/ssh/sshd_config.d/10-fleet-hardening.conf"
+CLOUD_UPKEEP = "/etc/systemd/system/founderizer-cloud-maintain.timer"      # hubsetup.CLOUD_MAINTAIN_TIMER
 SSH_TEXT = ("# Founderizer's join writes this file (hubsetup.py harden): SSH takes keys only, and no X11 forwarding.\n"
             "PasswordAuthentication no\nKbdInteractiveAuthentication no\nX11Forwarding no\n")
 SSH_SERVICE = f"""[Unit]
@@ -7659,6 +7660,17 @@ ExecStart=-/bin/sh {SSH_KEEP}/repair
 ExecStart=/usr/bin/python3 -I {SSH_KEEP}/machine.py
 # above the central vault's two root steps of 15 minutes each on the hub's machine (maintain_central_vault), with the
 # rest of the maintenance beside them
+TimeoutStartSec=40min
+"""
+# Where the server's SSH file is its owner's own (install_ssh_timer), the same unit runs the maintenance alone:
+# no baseline, no repair script and no line that would run one are on that server.
+MACHINE_SERVICE = f"""[Unit]
+Description=Founderizer's upkeep of this server
+ConditionPathExists={SSH_KEEP}/machine.py
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I {SSH_KEEP}/machine.py
 TimeoutStartSec=40min
 """
 SSH_TIMER = """[Unit]
@@ -7739,8 +7751,13 @@ if not trusted_tree(kit):
     sys.exit("the root kit has a file that root does not control")
 sys.path.insert(0, str(kit))
 import hubsetup
-if hasattr(hubsetup, "maintain_machine"):
-    hubsetup.maintain_machine(hub=hub_kit.is_dir() and trusted_path(hub_kit))
+if Path("/usr/local/lib/founderizer-hardening/baseline").is_file():
+    if hasattr(hubsetup, "maintain_machine"):
+        hubsetup.maintain_machine(hub=hub_kit.is_dir() and trusted_path(hub_kit))
+# A server whose SSH file is its owner's own takes the upkeep from the first release that knows such a server: an
+# older one would write over what that owner set by hand. The hub's own steps stay out there.
+elif hasattr(hubsetup, "UPKEEP_OFF"):
+    hubsetup.maintain_machine(own_ssh=True)
 """
 
 # The timer runs under root. Its inputs are root's approved file and the server's own root
@@ -7780,8 +7797,11 @@ fi
 
 
 def install_ssh_timer(*, root_key_login=False):
-    """Arm the local timer after the installer approved key-only SSH, or on an upgraded fleet host
-    that already has that exact baseline. A repeat can repair a partial install."""
+    """Arm the local timer of root's upkeep. A repeat can repair a partial install. Its SSH part comes
+    only after the installer approved key-only SSH, or on an upgraded fleet host that already has that
+    exact baseline. On every other server (its SSH file is its owner's own, or is not there) the timer
+    runs the machine's maintenance alone, and SSH stays byte for byte as it is: until December 2026
+    such a server got no timer at all, and nothing said so."""
     # Before this timer existed, the installer marked its config with the first line of SSH_TEXT.
     # A missing or unfamiliar file alone is no proof that an earlier install allowed keys only.
     # A new install can lose its first check while a package update restarts sshd. When the installer
@@ -7789,12 +7809,16 @@ def install_ssh_timer(*, root_key_login=False):
     first_install = root_key_login and not os.path.lexists(P(SSH_BASELINE))
     previously_approved = (read(SSH_BASELINE).startswith(SSH_TEXT.splitlines()[0] + "\n")
                            or read(SSH_KEEP + "/baseline") == SSH_TEXT)
-    if not first_install and not previously_approved:
-        return
+    approved = first_install or previously_approved
+    # A baseline of an earlier text is an approval too: its unit keeps both lines, and its files stay.
+    ours = approved or os.path.lexists(P(SSH_KEEP + "/baseline"))
+    if not ours and os.path.lexists(P(CLOUD_UPKEEP)):
+        return          # a cloud hub has no SSH, and a timer of its own for the same maintenance
     unit = "/etc/systemd/system/" + SSH_UNIT
-    wanted = [(SSH_KEEP + "/baseline", SSH_TEXT, 0o644), (SSH_KEEP + "/repair", SSH_REPAIR, 0o700),
-              (SSH_KEEP + "/machine.py", MACHINE_REPAIR, 0o700),
-              (unit + ".service", SSH_SERVICE, 0o644), (unit + ".timer", SSH_TIMER, 0o644)]
+    wanted = [(SSH_KEEP + "/baseline", SSH_TEXT, 0o644), (SSH_KEEP + "/repair", SSH_REPAIR, 0o700)] if approved else []
+    wanted += [(SSH_KEEP + "/machine.py", MACHINE_REPAIR, 0o700),
+               (unit + ".service", SSH_SERVICE if ours else MACHINE_SERVICE, 0o644),
+               (unit + ".timer", SSH_TIMER, 0o644)]
     os.makedirs(P(SSH_KEEP), mode=0o755, exist_ok=True)
     changed = False
     for path, text, bits in wanted:

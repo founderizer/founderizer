@@ -287,10 +287,10 @@ class HelperRoutes:
             return self.json(400, {"error": f"invalid status: {e}"})
         reading = {k: data[k] for k in ("revision", "os", "security", "runtimes", "access", "features", "load")}
         # one OS user for each agent: whom each agent here runs as; on Linux the agents' browser parts and the room
-        # for them (plan 04); its last start check of a release (lifecycle.keep_start_check); the revision that it
-        # moves to now, while it is in the middle of an update (server.Service.update); and the hub's revision that it
-        # knew as it read
-        reading.update({k: data[k] for k in ("agents", "browser", "room", "start_check", "updating", "heard")
+        # for them (plan 04); its last start check of a release (lifecycle.keep_start_check); what it says of root's
+        # upkeep (lifecycle.upkeep); the revision that it moves to now, while it is in the middle of an update
+        # (server.Service.update); and the hub's revision that it knew as it read
+        reading.update({k: data[k] for k in ("agents", "browser", "room", "start_check", "upkeep", "updating", "heard")
                         if data.get(k) is not None})
         if secret_hit(json.dumps(reading)):
             return self.json(422, {"error": "registered login refused"})

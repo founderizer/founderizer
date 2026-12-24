@@ -3095,6 +3095,21 @@ def use_reading(value):
     return {"cpu_percent": figure(value.get("cpu_percent"), False), "memory": figure(value.get("memory"))}
 
 
+def upkeep_status(value):
+    """What a Linux server says of root's upkeep of it (lifecycle.upkeep), or None. An older helper sends none, and a
+    value of another shape is dropped whole and never refuses the report: both read as "not known" (upkeep_state). It is
+    kept beside `security` and not in it, because the owner API hands that object on whole. An agent's word is a key of
+    lifecycle.UPKEEP_STATES or a newer release's, never a text of the server's."""
+    if not isinstance(value, dict) or not all(isinstance(value.get(k), bool) for k in ("timer", "off", "lock")):
+        return None
+    ran, users = value.get("ran_at"), value.get("agents")
+    if not (ran is None or type(ran) is int and 0 <= ran < 2 ** 40) or not isinstance(users, dict) \
+            or len(users) > 64 or not all(SSH_USER.match(name) and isinstance(word, str)
+                                          and re.fullmatch(r"[a-z_]{1,24}", word) for name, word in users.items()):
+        return None
+    return {"timer": value["timer"], "ran_at": ran, "off": value["off"], "lock": value["lock"], "agents": dict(users)}
+
+
 def start_check_status(value):
     """The result of a machine's last start check of a release (lifecycle.keep_start_check), as a helper's report and a
     server service's reading carry it, or None. Like load_reading, an optional field of a newer machine: a value of
@@ -3362,6 +3377,7 @@ def validate_status(data):
             **{k: v for k, v in (("browser", browser_status(data.get("browser"))),
                                  ("room", room_status(data.get("room"))),
                                  ("start_check", start_check_status(data.get("start_check"))),
+                                 ("upkeep", upkeep_status(sec.get("upkeep"))),
                                  *((name, data[name] if isinstance(data.get(name), str) and
                                     COMMIT_ID.fullmatch(data[name]) else None) for name in ("updating", "heard")))
                if v is not None}}

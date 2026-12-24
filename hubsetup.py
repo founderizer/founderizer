@@ -1752,10 +1752,23 @@ def harden_npm(service_user, check, root="", account=None):
         ", ".join(added) + ")"
 
 
-def harden_tailscale(check, run):
-    """Tailscale updates itself, which is its own setting for a new device of a new tailnet. The words of what it did."""
+def harden_tailscale(check, run, own=False):
+    """Tailscale updates itself, which is its own setting for a new device of a new tailnet. The words of what it did.
+    `own`: a server that its owner set up by hand (maintain_machine's own_ssh). There a choice that somebody made stays,
+    on or off, and so does one that cannot be read; only a server where nobody chose gets them."""
     if check:
         return "would turn on Tailscale's own updates"
+    if own:
+        code, out, _err = run("tailscale debug prefs")      # its output is never said: it holds the node's settings
+        try:
+            chosen = json.loads(out)["AutoUpdate"]["Apply"] if code == 0 else "unread"
+        except (ValueError, KeyError, TypeError):
+            chosen = "unread"
+        if chosen is not None:
+            return {True: "Tailscale updates itself already",
+                    False: "Tailscale's own updates stay off: this server's own setting"}.get(
+                chosen if isinstance(chosen, bool) else None,
+                "Tailscale's own updates stay as they are: its settings cannot be read")
     code, out, err = run("tailscale set --auto-update")
     if code != 0:
         return f"Tailscale's own updates stay as they are: {(err or out).strip()[-200:] or 'tailscale did not answer'}"
@@ -1780,6 +1793,7 @@ SWAP_SPARE = 5 << 30                    # the free disk space that stays beside 
 SWAP_SYSTEMS = ("ext2/ext3", "ext4")    # `stat -f -c %T /`: where a file that fallocate made can be swap
 FSTAB = "/etc/fstab"
 SWAP_SYSCTL = "/etc/sysctl.d/60-fleet-swap.conf"
+SWAPPINESS = ("vm.swappiness", "/proc/sys/vm/swappiness", "60")     # the key, the kernel's word, and its default
 SWAP_SYSCTL_TEXT = (
     "# Founderizer writes this file (hubsetup.py harden) with its swap file, /swapfile: the kernel takes that swap\n"
     "# as a reserve for a moment of full memory, and not as working memory.\n"
@@ -1946,13 +1960,29 @@ def disk_free(path):
     return st.f_bavail * st.f_frsize
 
 
+def own_swappiness(root=""):
+    """What sets vm.swappiness on this server besides this step's own text, or None: another sysctl file
+    (system_sysctl_setting), a file of another text or a link at this step's name, or, with no file of this step's, a
+    kernel that holds another value than its default. The swap file's step then leaves the kernel's value alone."""
+    (key, live, default), path = SWAPPINESS, root + SWAP_SYSCTL
+    own = system_sysctl_setting(key, SWAP_SYSCTL, root)
+    if own or os.path.islink(path):
+        return own or SWAP_SYSCTL
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return SWAP_SYSCTL if f.read() != SWAP_SYSCTL_TEXT else None
+    except FileNotFoundError:
+        now = sysctl_value(root + live)
+        return f"the kernel holds {now}" if now not in (None, default) else None
+
+
 def harden_swap(check, run, root=""):
     """A swap file for a server that has no swap: as large as its memory, 4 GiB at most, with its line in /etc/fstab
     and the kernel told to keep it as a reserve. A server that has swap, names one in /etc/fstab or has a file at that
     name keeps what it has, and so does one whose disk or file system cannot take the file: the limit of harden_memory
-    protects that server alone. The file is made for root only before it has any size, and only where nothing is at
-    its name; whatever stops a later step takes the swap and the file away again, and the table's line is written
-    last and whole. The words of what it did."""
+    protects that server alone. A swappiness of the server's own stays too (own_swappiness). The file is made for root
+    only before it has any size, and only where nothing is at its name; whatever stops a later step takes the swap and
+    the file away again, and the table's line is written last and whole. The words of what it did."""
     active = swap_now(root)
     if active is None:
         return "swap stays as it is: this system does not say what swap it has"
@@ -2021,6 +2051,10 @@ def harden_swap(check, run, root=""):
             return "no swap file: " + (str(e) if isinstance(e, SwapStep) else
                                        f"a step stopped ({type(e).__name__}: {one_line(str(e)) or 'no words'})")
     try:                # the swap is on and the table names it: a fault of the kernel's setting takes nothing back
+        own = own_swappiness(root)
+        if own:
+            return (f"added a swap file of {size >> 30} GiB ({SWAP_FILE}); how much the kernel uses it is this "
+                    f"server's own setting ({SWAPPINESS[0]}: {own})")
         os.makedirs(os.path.dirname(root + SWAP_SYSCTL), mode=0o755, exist_ok=True)
         put_file(root + SWAP_SYSCTL, SWAP_SYSCTL_TEXT, 0o644, *((0, 0) if not root else ()))
         run(f"sysctl -q -p {SWAP_SYSCTL}")
@@ -2127,6 +2161,8 @@ def harden_memory(check, run, root=""):
 #     program that takes its temporary files where TMPDIR says leaves none in the shared /tmp; FLEET_AGENT_APART is the
 #     mark of the drop-in's text (apart_mark), by which this step knows a manager that runs with it. No UMask=: Ubuntu's
 #     pam_umask sets 0002 after it (Tess T-12928 finding 1), so the helper sets its own (fleet.private_umask).
+# A file of the server's own that sets a memory limit for one agent's user decides (apart_memory): this step then writes
+# no limit for that user, because systemd takes the drop-ins of a unit in the order of their names over all its folders.
 # The limits are written for every agent user, also one whose ~/.tmp is not a folder of its own (a file, a link): that
 # manager gets no TMPDIR, and the user is named in APART_WAITING (finding 7). Every other user (root, the hub's, the
 # vault's, the egress gate's, a login) keeps the whole /proc. ProtectProc and TMPDIR hold from the next start of that
@@ -2135,7 +2171,9 @@ def harden_memory(check, run, root=""):
 # this step starts again a manager that runs without them when nothing of its agent runs, and only then, because a
 # restart would end the agent's sessions; it reads the manager again after that restart, and never restarts it a
 # second time for the same text (APART_RESTARTED), so a restart that does not give them is said and not repeated every
-# run. A busy manager, or one that cannot be read, waits for its next start (finding 6). Each such user is named in
+# run. A busy manager, or one that cannot be read, waits for its next start (finding 6). A manager that should run (its
+# user lingers, or this step's restart took it down) and does not is started, at every run, and with its drop-in always:
+# an agent that makes its own start fail must not get out of the settings by it. Each such user is named in
 # APART_WAITING. The join takes the step for the users it made (agents_apart_new), root's maintenance
 # (maintain_machine) for every user. The slice's limit holds at systemd's next reload, which this step makes, and makes
 # again at each run until one succeeds (APART_RELOAD, finding 8).
@@ -2154,6 +2192,8 @@ APART_STATE = "/var/lib/fleet-agent-apart"              # root's own, mode 755 (
 APART_WAITING = APART_STATE + "/waiting"    # the agent users that are not wholly apart yet, one line of why for each
 APART_RESTARTED = APART_STATE + "/restarted"    # "<uid> <mark>": a manager this step restarted for that text
 APART_RELOAD = APART_STATE + "/reload"      # there while systemd has not read a change of this step's
+APART_LINGER = "/var/lib/systemd/linger"    # one file for each user whose manager systemd starts with the server
+APART_FLEET = (AGENT_APART, "50-fleet-user-memory.conf")    # the fleet's own drop-ins of a slice: this, and ops-root's
 APART_JOBS = APART_STATE + "/jobs"          # the cron and at jobs that agent users made before APART_DENY
 APART_DENY = ("/etc/cron.deny", "/etc/at.deny")
 APART_ALLOW = ("/etc/cron.allow", "/etc/at.allow")      # where one is there, cron or at reads it and not the deny file
@@ -2170,6 +2210,29 @@ def apart_texts(home, tmp=True):
     mark = hashlib.sha256(body.encode()).hexdigest()[:16]
     return (head + "[Slice]\nMemoryAccounting=yes\nMemoryMax=" + AGENT_MEMORY + "\n",
             head + body + f"Environment=FLEET_AGENT_APART={mark}\n")
+
+
+def apart_memory(uid, root=""):
+    """The file of the server's own that sets a memory limit for the slice of the user `uid`, or None: a drop-in for
+    that user, for each user (user-.slice.d) or for each slice, or the unit itself, in each place that systemd reads
+    (MEMORY_PLACES), whatever limit it sets, as own_memory_limits reads those of all users together."""
+    for place in MEMORY_PLACES:
+        paths = [f"{place}/user-{uid}.slice"]
+        for folder in (f"{place}/user-{uid}.slice.d", f"{place}/user-.slice.d", f"{place}/slice.d"):
+            try:
+                names = sorted(os.listdir(root + folder))
+            except OSError:
+                continue
+            paths += [f"{folder}/{name}" for name in names
+                      if name.endswith(".conf") and not name.startswith(".") and name not in APART_FLEET]
+        for path in paths:
+            try:
+                with open(root + path, encoding="utf-8", errors="replace") as f:
+                    if re.search(r"(?m)^\s*Memory(Max|Limit)\s*=", f.read()):
+                        return path
+            except OSError:
+                continue
+    return None
 
 
 def apart_mark(text):
@@ -2304,6 +2367,24 @@ def apart_manager(uid, mark, run, root=""):
     return pid, has, sorted(others)
 
 
+def apart_start(uid, run):
+    """Starts the manager of `uid`, which does not run; reset-failed, because systemd starts no unit that failed too
+    often. Who asks reads the manager after it."""
+    unit = f"user@{uid}.service"
+    run(f"systemctl reset-failed {unit}; systemctl start {unit}")
+
+
+def apart_away(path, root=""):
+    """Takes this step's drop-in `path` away, and its folder when nothing of the server's own is in it. The mark comes
+    first (Tess T-12989 finding 3): a run that stops leaves the reload due."""
+    apart_put(root + APART_RELOAD, "systemd has not read a change of agents_apart yet\n")
+    os.remove(path)
+    try:
+        os.rmdir(os.path.dirname(path))
+    except OSError:
+        pass
+
+
 def apart_started(pid, root=""):
     "When process `pid` started, in seconds since the epoch: /proc/stat's btime and field 22 of /proc/<pid>/stat."
     with open(f"{root}/proc/stat", encoding="ascii", errors="replace") as f:
@@ -2425,6 +2506,8 @@ def agents_apart(check=False, run=None, root="", accounts=None, must=()):
     drop-ins (its environment has not their mark: lingering started it before them, as for a user of Add agent's
     fleet-agent-user) starts again when nothing of its agent runs, and is read again after it; one whose agent runs,
     or that cannot be read, waits for its next start, and is never stopped here: that would end the agent's sessions.
+    A manager that should run and does not (its user lingers, or this step's restart took it down) is started, at every
+    run. One that does not start stays down with its drop-in and is named: UPKEEP_OFF is the way back, by root's hand.
     Each user that is not wholly apart is named in the words and in APART_WAITING, which Felix's reading reads.
     `must`: users that the join just made, for whom a wait or a missing part is a fault (RuntimeError, after the rest
     is done). The words of what it did."""
@@ -2432,7 +2515,7 @@ def agents_apart(check=False, run=None, root="", accounts=None, must=()):
         subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)))
     accounts = apart_accounts(root) if accounts is None else accounts
     units = root + APART_UNITS
-    done, notmp, changed, kept = [], [], [], []
+    done, notmp, changed, kept, limited = [], [], [], [], []
     for name, uid, gid, home in accounts:
         if not re.fullmatch(APART_HOME, home):
             why = f"its home {home!r} is not one that the fleet makes"
@@ -2445,17 +2528,22 @@ def agents_apart(check=False, run=None, root="", accounts=None, must=()):
         if not tmp:
             notmp.append((name, why))
         slice_text, manager_text = apart_texts(home, tmp)
-        files = ((f"{units}/user-{uid}.slice.d/{AGENT_APART}", slice_text),
+        own = apart_memory(uid, root)
+        if own:
+            limited.append(f"{name} ({own})")
+        files = ((f"{units}/user-{uid}.slice.d/{AGENT_APART}", None if own else slice_text),    # None: no such file
                  (f"{units}/user@{uid}.service.d/{AGENT_APART}", manager_text))
         for path, text in files:
             try:
                 with open(path, encoding="utf-8") as f:
                     same = f.read() == text
             except FileNotFoundError:
-                same = False
+                same = text is None
             if not same:
                 changed.append(path)
-                if not check:       # the mark before the change (Tess T-12989 finding 3): a stop leaves the reload due
+                if not check and text is None:
+                    apart_away(path, root)
+                elif not check:     # the mark before the change (Tess T-12989 finding 3): a stop leaves the reload due
                     apart_put(root + APART_RELOAD, "systemd has not read a change of agents_apart yet\n")
                     apart_put(path, text)
         done.append(name)
@@ -2471,16 +2559,13 @@ def agents_apart(check=False, run=None, root="", accounts=None, must=()):
         if number and int(number[1]) not in uids and os.path.lexists(path):
             changed.append(path)
             if not check:
-                apart_put(root + APART_RELOAD, "systemd has not read a change of agents_apart yet\n")
-                os.remove(path)
-                try:
-                    os.rmdir(f"{units}/{folder}")       # only when empty: a file of the server's own stays
-                except OSError:
-                    pass
+                apart_away(path, root)
     jobs, job_words = apart_jobs(done, uids, check, root) if done else (0, [])
     words = ("would keep " if check else "keeps ") + (", ".join(done) or "no agent user") + " apart"
     if notmp:
         words += "; no private temporary folder: " + "; ".join(f"{n} ({why})" for n, why in notmp)
+    if limited:
+        words += "; the memory limit is this server's own: " + ", ".join(limited)
     if check:
         count = len(changed) + jobs
         return words + (f" ({count} files would change)" if count else "")
@@ -2495,47 +2580,64 @@ def agents_apart(check=False, run=None, root="", accounts=None, must=()):
         words += ": the memory limit holds now"
     words += "".join("; " + w for w in job_words)
     restarted = apart_lines(root + APART_RESTARTED)
-    started, waiting, failed, still = [], [], [], set()
+    started, up, waiting, failed, down, still = [], [], [], [], [], set()
     for name, uid, mark in kept:
+        due = os.path.lexists(f"{root}{APART_LINGER}/{name}")       # its manager should run
         pid, has, others = apart_manager(uid, mark, run, root)
         if pid is None:             # systemd cannot say: a wait, never "no manager"
             waiting.append(name)
             continue
-        if not pid or has:          # no manager yet (its first start has them), or one that has them
+        if pid and not has:
+            if has is None or others is None or others:
+                waiting.append(name)
+                continue
+            if f"{uid} {mark}" in restarted:    # restarted once for this text already: never again for it
+                failed.append(name)
+                still.add(f"{uid} {mark}")
+                continue
+            code, _out, _err = run(f"systemctl try-restart user@{uid}.service")
+            pid, has, _others = apart_manager(uid, mark, run, root)
+            if pid != 0 and not has:            # None: systemd cannot say, so no success
+                failed.append(name)
+                still.add(f"{uid} {mark}")
+                continue
+            if pid or code == 0 and not due:
+                started.append(name)
+                continue
+            due = True              # that restart took it down
+        if pid or not due:          # one that has them, or no manager yet (its first start has them)
             continue
-        if has is None or others is None or others:
-            waiting.append(name)
-            continue
-        if f"{uid} {mark}" in restarted:        # restarted once for this text already: never again for it
+        apart_start(uid, run)
+        pid, has, _others = apart_manager(uid, mark, run, root)
+        if pid != 0 and not has:
             failed.append(name)
             still.add(f"{uid} {mark}")
-            continue
-        code, _out, _err = run(f"systemctl try-restart user@{uid}.service")
-        again, has, _others = apart_manager(uid, mark, run, root) if code == 0 else (0, False, [])
-        if code == 0 and (again == 0 or has):      # None: systemd cannot say, so no success
-            started.append(name)
-        else:
-            failed.append(name)
-            still.add(f"{uid} {mark}")
+        else:                       # down: with its drop-in, and the next run tries it again
+            (up if pid else down).append(name)
     if still:
         apart_put(root + APART_RESTARTED, "".join(line + "\n" for line in sorted(still)))
     elif os.path.lexists(root + APART_RESTARTED):
         os.remove(root + APART_RESTARTED)
-    apart_record(root, notmp, waiting, failed)
+    apart_record(root, notmp, waiting, failed, down)
     if started:
         words += "; started the idle manager of " + ", ".join(started) + " again, which now has them"
+    if up:
+        words += "; started the manager of " + ", ".join(up) + ", which did not run"
+    if down:
+        words += "; apart: its manager does not start: " + ", ".join(down)
     if failed:
         words += "; apart: its manager's restart did not give them: " + ", ".join(failed)
     if waiting:
         words += "; apart: waits for its manager's restart: " + ", ".join(waiting)
-    apart_must(must, [n for n, _w in notmp] + waiting + failed)
+    apart_must(must, [n for n, _w in notmp] + waiting + failed + down)
     return words
 
 
-def apart_record(root, notmp, waiting, failed):
+def apart_record(root, notmp, waiting, failed, down):
     """APART_WAITING: one line for each agent user that is not wholly apart, or no file when none is."""
     path = root + APART_WAITING
     lines = ([f"apart: no private temporary folder: {name} ({why})\n" for name, why in notmp]
+             + [f"apart: its manager does not start: {name}\n" for name in down]
              + [f"apart: its manager's restart did not give them: {name}\n" for name in failed]
              + [f"apart: waits for its manager's restart: {name}\n" for name in waiting])
     if lines:
@@ -2551,14 +2653,111 @@ def apart_must(must, short):
         raise RuntimeError("not kept apart: " + ", ".join(missed))
 
 
+# ---------------------------------------------------------------- the upkeep's switch and its record
+
+# Root's upkeep (maintain_machine) is switched off on one server by a file of root's, which stays there over each host
+# update and each repair of the timer (ops-root's install_ssh_timer writes other files of that folder and removes none):
+#   install -D -m 644 /dev/null /usr/local/lib/founderizer-hardening/off
+#   systemctl start founderizer-ssh-hardening.service
+# That run takes the settings of each agent's user back (upkeep_off), and no later run writes one until the file is
+# deleted. The hub's own updates (maintain_central_vault, cloud_gate_from_clone) go on: they are no setting.
+UPKEEP_OFF = "/usr/local/lib/founderizer-hardening/off"
+
+
+def apart_down(run, root=""):
+    """Starts each agent user's manager that should run (its user lingers) and does not, with what its drop-ins say
+    now. The names of those that still do not run, or that cannot be read. agents_apart does the same with its own
+    texts; this is for a run that does not take that step (upkeep_off, a missing lock)."""
+    down = []
+    for name, uid, _gid, _home in apart_accounts(root):
+        if not os.path.lexists(f"{root}{APART_LINGER}/{name}"):
+            continue
+        pid = apart_manager(uid, "", run, root)[0]
+        if pid == 0:
+            apart_start(uid, run)
+            pid = apart_manager(uid, "", run, root)[0]
+        if not pid:
+            down.append(name)
+    return down
+
+
+def upkeep_off(run, root=""):
+    """The way back of agents_apart while UPKEEP_OFF is there: no agent's user keeps its drop-ins, systemd reads that,
+    and a manager that should run and does not (its user lingers) starts, at every run, so an agent is never left
+    without one. A manager that runs is left alone, because a restart would end its agent's sessions, and it keeps what
+    it started with until its next start. APART_RELOAD stands until all of it succeeded, so the next run finishes a run
+    that stopped; with nothing to take back and nothing due, it only reads the managers. The names in APART_DENY, the
+    jobs in APART_JOBS and the host's /proc of a reviewer's server (proc_hidden) stay as they are. The words of what it
+    did."""
+    units, due = root + APART_UNITS, root + APART_RELOAD
+    for folder in sorted(os.listdir(units)):
+        path = f"{units}/{folder}/{AGENT_APART}"
+        if re.fullmatch(r"user(?:-|@)[0-9]{1,10}\.(?:slice|service)\.d", folder) and os.path.lexists(path):
+            apart_away(path, root)
+    words = "switched off on this server: its settings stay as they are, and no agent's user has settings of its own"
+    if os.path.lexists(due):
+        code, out, err = run("systemctl daemon-reload")
+        if code != 0:
+            return f"{words}; systemd has not read the change yet ({one_line(err or out) or 'no words'})"
+    down = apart_down(run, root)
+    if down:
+        return f"{words}; the manager of " + ", ".join(down) + " did not start yet: the next run tries again"
+    for path in (due, root + APART_WAITING, root + APART_RESTARTED):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+    return words
+
+
+def apart_hidden(pid, root=""):
+    "Whether the process `pid` has a /proc of its own that hides the others, by its mounts; None: they cannot be read."
+    try:
+        with open(f"{root}/proc/{pid}/mountinfo", encoding="utf-8", errors="replace") as f:
+            last = [line for line in f if line.split()[4:5] == ["/proc"]][-1]       # the last mount there is on top
+    except (OSError, IndexError):
+        return None
+    return bool(re.search(r"\bhidepid=(?:invisible|2)\b", last))
+
+
+def apart_state(uid, held, run, root=""):
+    """The key of lifecycle.UPKEEP_STATES that is true of the agent user `uid` now, from its drop-in and from its
+    manager that runs, never from what the step meant to do. `held`: why this run wrote no drop-in, or None."""
+    try:
+        with open(f"{root}{APART_UNITS}/user@{uid}.service.d/{AGENT_APART}", encoding="utf-8") as f:
+            mark = apart_mark(f.read())
+    except (OSError, ValueError, TypeError):        # no file, or one that is not this step's
+        mark = None
+    pid, has, _others = apart_manager(uid, mark or "", run, root)
+    hidden = apart_hidden(pid, root) if pid else None
+    if mark is None:
+        return "switched_off_next" if held == "switched_off" and hidden else held or "stopped"
+    if pid is None:
+        return "unread"
+    if not pid:
+        return "not_running"
+    if has is None or hidden is None:
+        return "unread"
+    if has:
+        return "on" if hidden else "not_held"
+    return "restart_failed" if f"{uid} {mark}" in apart_lines(root + APART_RESTARTED) else "waits"
+
+
+def upkeep_record(off, own_ssh, held, run, root=""):
+    """Writes lifecycle.UPKEEP_RECORD, what the server's own reading says of this run (lifecycle.upkeep)."""
+    agents = {name: apart_state(uid, held, run, root) for name, uid, _gid, _home in apart_accounts(root)}
+    apart_put(root + lifecycle.UPKEEP_RECORD, json.dumps(
+        {"v": 1, "ran_at": int(time.time()), "off": off, "own_ssh": own_ssh, "agents": agents}) + "\n")
+
+
 _APART_PY = ("import errno,hashlib,os,re,subprocess,tempfile\n"
              + "".join(f"{name} = {globals()[name]!r}\n" for name in (
                  "AGENT_GROUP", "AGENT_APART", "AGENT_MEMORY", "AGENT_TMP", "APART_UNITS", "APART_BROWSERS",
-                 "APART_HOME", "APART_STATE", "APART_WAITING", "APART_RESTARTED", "APART_RELOAD", "APART_JOBS",
-                 "APART_DENY", "APART_ALLOW", "APART_DENY_SHUT", "APART_SPOOLS"))
+                 "APART_HOME", "APART_STATE", "APART_WAITING", "APART_RESTARTED", "APART_RELOAD", "APART_LINGER",
+                 "APART_FLEET", "MEMORY_PLACES", "APART_JOBS", "APART_DENY", "APART_ALLOW", "APART_DENY_SHUT",
+                 "APART_SPOOLS"))
              + "".join(inspect.getsource(part) for part in (
-                 apart_texts, apart_mark, apart_accounts, apart_tmp, stat_dir, apart_put, apart_manager, apart_started,
-                 apart_keep, apart_jobs, apart_lines, agents_apart, apart_record, apart_must))
+                 apart_texts, apart_memory, apart_mark, apart_accounts, apart_tmp, stat_dir, apart_put, apart_manager,
+                 apart_start, apart_away, apart_started, apart_keep, apart_jobs, apart_lines, agents_apart, apart_record,
+                 apart_must))
              + "import sys\nprint('fleet: ' + agents_apart(must=sys.argv[1:]))\n")
 
 
@@ -2879,29 +3078,63 @@ def harden(service_user="fleet", check=False, run=None, root="", account=None):
     return said
 
 
-def maintain_machine(hub=False):
+def maintain_machine(hub=False, own_ssh=False, run=None, root=""):
     """Run the system settings from root's signed kit. Root never reads or writes a service user's
     .npmrc during a maintenance pass. Install still sets that file when it makes the account. On the
     hub's machine (`hub`: root's own clone is there), the central vault takes the hub's signed release
     too (maintain_central_vault), and so does a cloud hub's gate after it, in a program of root's clone
-    (cloud_gate_from_clone), whose first hour's restart hold ends here as well (cloud_reboot_release)."""
-    steps = (("npm", harden_npm, ("fleet", False, "", False)),
-             ("Tailscale", harden_tailscale, (False, _shell)),
-             ("swap", harden_swap, (False, _shell)),
-             ("memory", harden_memory, (False, _shell)),
-             ("agents apart", agents_apart, (False, _shell)),
-             ("the host's /proc", proc_hidden, (False, _shell)),
-             ("restart", harden_panic, (False, _shell)),
-             ("watchdog", harden_watchdog, (False, _shell)))
+    (cloud_gate_from_clone), whose first hour's restart hold ends here as well (cloud_reboot_release).
+
+    `own_ssh`: the server's SSH file is its owner's own (ops-root's MACHINE_REPAIR). No step here reads or writes SSH,
+    each step leaves a setting that somebody made by hand, and Tailscale's own updates stay as that owner chose them.
+    UPKEEP_OFF switches the settings off on this server (upkeep_off).
+
+    The shared heavy-job lock (shared_job_lock) comes before each agent's user gets settings of its own: from then on no
+    agent sees another's job, and the lock alone keeps two heavy ones apart. Where it cannot be put in place, a server
+    that has no such settings yet waits for it, and one that has them keeps them: the reading names the lock on both.
+    Each run leaves its record for the server's own reading (upkeep_record). `run` and `root` are for the tests."""
+    run = run or _shell
+    at = (False, run) + ((root,) if root else ())
+    off = os.path.lexists(root + UPKEEP_OFF)
+    held = "switched_off" if off else "no_lock"     # why an agent's user has no settings of its own after this run
+
+    def lock():
+        nonlocal held
+        placed = shared_job_lock(root + SHARED_LOCKS if root else None)
+        held = "stopped"
+        return f"the shared heavy-job lock is in place ({placed})"
+
+    def apart():
+        nonlocal held
+        if held == "no_lock" and not glob.glob(f"{root}{APART_UNITS}/user@*.service.d/{AGENT_APART}"):
+            down = apart_down(run, root)        # an agent runs, whatever its settings wait for
+            return "agents apart waits for the shared heavy-job lock" + (
+                "; the manager of " + ", ".join(down) + " did not start yet: the next run tries again" if down else "")
+        said = agents_apart(*at)
+        held = None
+        return said
+    steps = (("the upkeep", upkeep_off, (run, root)),) if off else (
+        ("npm", harden_npm, ("fleet", False, root, False)),
+        ("Tailscale", harden_tailscale, (False, run) + ((True,) if own_ssh else ())),
+        ("swap", harden_swap, at),
+        ("memory", harden_memory, at),
+        ("the shared heavy-job lock", lock, ()),
+        ("agents apart", apart, ()),
+        ("the host's /proc", proc_hidden, at),
+        ("restart", harden_panic, at),
+        ("watchdog", harden_watchdog, at))
     for name, part, arguments in steps:
         say(harden_part(name, part, *arguments))
+    fault = harden_part("the upkeep's record", upkeep_record, off, own_ssh, held, run, root)
+    if fault:
+        say(fault)
     # The Linux installers and ServerLibraries require libatomic1.
-    if shutil.which("apt-get"):
+    if not off and shutil.which("apt-get"):
         missing = [package for package in ("libatomic1",)
-                   if _shell("dpkg-query -W -f='${Status}' " + package)[1].strip() != "install ok installed"]
+                   if run("dpkg-query -W -f='${Status}' " + package)[1].strip() != "install ok installed"]
         if missing:
-            code, out, err = _shell("DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=30"
-                                    " install -y --no-install-recommends --no-remove " + " ".join(missing), timeout=300)
+            code, out, err = run("DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=30"
+                                 " install -y --no-install-recommends --no-remove " + " ".join(missing), timeout=300)
             if code:
                 say("a required package is still missing: " + one_line(err or out))
     if hub:
