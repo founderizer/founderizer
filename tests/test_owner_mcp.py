@@ -8974,6 +8974,55 @@ class CopyWithAccessKey(unittest.TestCase):
             return str(refused)
         return None
 
+    @staticmethod
+    @contextlib.contextmanager
+    def listing_says(disk, kind_of=lambda name, kind: kind, broken=()):
+        """Each folder of the walk of the links lies on the file system `disk` (`owner_mcp.file_system`; or
+        `disk(folder)`), whose listing calls an entry `kind_of(name, its true kind)`: "file", "folder", "link", or None
+        for an unknown kind. Gives the names that the walk asked by their lstat. The listing of ~/.local/share breaks
+        off with the first of `broken`."""
+        real, asked = os.scandir, []
+
+        class Entry:
+            def __init__(self, entry):
+                kind = "link" if entry.is_symlink() else "folder" if entry.is_dir() else "file"
+                self.name, self.entry, self.kind = entry.name, entry, kind_of(os.fsdecode(entry.name), kind)
+
+            def is_file(self, *, follow_symlinks=True):
+                return self.kind == "file"
+
+            def is_dir(self, *, follow_symlinks=True):
+                return self.kind == "folder"
+
+            def is_symlink(self):
+                return self.kind == "link"
+
+            def stat(self, *, follow_symlinks=True):
+                asked.append(os.fsdecode(self.name))
+                return self.entry.stat(follow_symlinks=follow_symlinks)
+
+        class Listing:
+            def __init__(self, folder):
+                self.folder = owner_mcp.opened_path(folder, "") if isinstance(folder, int) else folder
+                self.listing = real(folder)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.listing.close()
+
+            def __iter__(self):
+                for entry in self.listing:
+                    yield Entry(entry)
+                    if broken and self.folder.endswith(b"/.local/share"):
+                        raise broken[0]
+
+        def name_of(handle):
+            return disk(owner_mcp.opened_path(handle, "")) if callable(disk) else disk
+        with patch.object(owner_mcp.os, "scandir", Listing), patch.object(owner_mcp, "file_system", name_of):
+            yield asked
+
     def test_a_folder_of_a_place_is_a_macs_library_by_what_it_holds(self):
         """attach_file, read_attachment and take_backup take no file below a folder of a place that is a Mac's Library
         by what it holds right under it, whatever the next name of the path (the coordinator's BK14-M1, the Door area's
@@ -9151,11 +9200,12 @@ class CopyWithAccessKey(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in (home / "Documents").iterdir()), ["gh", "git"])
 
     def test_the_walk_of_the_links_refuses_what_it_cannot_read_whole(self):
-        """The walk of the links of the home's settings refuses a call, with words, past its most entries or seconds
-        (LINKS_TOO_MANY, so a home too large to read is no home with no link) and when a folder of LINK_STRICT does not
-        list (~/Library/Preferences, ~/.config), while a deeper folder that does not list is passed (the Door area's
-        ruling on its MUST A for e78102e7c). A bug here sends or writes a file with the links half read, or refuses
-        each call of a Mac where one folder of an app's own settings is closed to this process."""
+        """The walk of the links of the home's settings refuses a call, with words, past its most folders and links
+        (LINKS_TOO_MANY) or seconds (LINKS_TOO_SLOW), so a home too large to read is no home with no link, and when a
+        folder of LINK_STRICT does not list (~/Library/Preferences, ~/.config), while a deeper folder that does not list
+        is passed (the Door area's ruling on its MUST A for e78102e7c). A bug here sends or writes a file with the links
+        half read, or refuses each call of a Mac where one folder of an app's own settings is closed to this process;
+        or the refusal at a limit does not say which of the two it is, or names a deeper folder than the home's own."""
         scratch = pathlib.Path(tempfile.mkdtemp(prefix="link-budget-"))
         self.addCleanup(shutil.rmtree, str(scratch), True)
         home = scratch / "home"
@@ -9166,9 +9216,12 @@ class CopyWithAccessKey(unittest.TestCase):
         place = home / "Documents" / "a.txt"
         with self.file_tools(home) as sent:
             with patch.object(owner_mcp, "LINK_WALK_MOST", 3):
-                self.assertEqual(self.said("attach_file", place), f"{place} {owner_mcp.LINKS_TOO_MANY}")
-            with patch.object(owner_mcp, "LINK_WALK_SECONDS", -1):
-                self.assertEqual(self.said("read_attachment", place), f"{place} {owner_mcp.LINKS_TOO_MANY}")
+                self.assertEqual(self.said("attach_file", place),        # at ~/.local/share
+                                 f"{place} {owner_mcp.LINKS_TOO_MANY.format(folder='~/.local')}")
+            for disk, stopped in ((b"apfs", "~/.config"), (b"smbfs", "~")):     # a share: at its first entry's lstat
+                with self.subTest(disk), self.listing_says(disk), patch.object(owner_mcp, "LINK_WALK_SECONDS", -1):
+                    self.assertEqual(self.said("read_attachment", place),
+                                     f"{place} {owner_mcp.LINKS_TOO_SLOW.format(folder=stopped)}")
             (home / ".local" / "share").chmod(0)       # deeper: passed (this runs as no root)
             self.addCleanup((home / ".local" / "share").chmod, 0o700)
             self.assertIsNone(self.said("attach_file", place))
@@ -9191,10 +9244,169 @@ class CopyWithAccessKey(unittest.TestCase):
                 self.assertEqual(self.said("attach_file", other / "Documents" / "a.txt"),
                                  f"{other / 'Documents' / 'a.txt'} {owner_mcp.LINKS_UNREAD.format(folder='~/.CONFIG')}")
         self.assertEqual(sent.count(("POST", "/ui/attachments")), 1)
+        # the words of the two limits say the limits that the walk has
+        self.assertIn(f" {owner_mcp.LINK_WALK_MOST:,} folders and links", owner_mcp.LINKS_TOO_MANY)
+        self.assertIn(f" {owner_mcp.LINK_WALK_SECONDS} seconds ", owner_mcp.LINKS_TOO_SLOW)
+
+    def test_plain_files_do_not_use_up_the_walk(self):
+        """A plain file (a pipe and a socket too) is passed by the listing alone and does not count, so a home whose
+        settings hold more of them than LINK_WALK_MOST is still read whole, and a link among them still refuses its
+        target; folders and links past the limit refuse. A bug here refuses each file of a Mac where a program keeps
+        hundreds of thousands of files in ~/.codex or ~/.cache, or sends git's settings because their link lies among
+        many files."""
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="link-files-"))
+        self.addCleanup(shutil.rmtree, str(scratch), True)
+        home = scratch / "home"
+        docs, many = home / "Documents", home / ".codex" / "sessions"
+        for folder in (docs / "dotfiles" / "git", many, home / ".config", home / "Library"):
+            folder.mkdir(parents=True)
+        for number in range(60):
+            (many / f"f{number:02d}").write_bytes(b"")
+            (home / ".config" / f"f{number:02d}").write_bytes(b"")
+        os.mkfifo(many / "pipe")
+        (docs / "a.txt").write_bytes(b"x\n")
+        (docs / "dotfiles" / "git" / "config").write_bytes(b"[core]\n")
+        (home / ".config" / "f30-git").symlink_to(docs / "dotfiles" / "git")
+        settings = docs / "dotfiles" / "git" / "config"
+        # ~/.codex, ~/.codex/sessions, ~/.config, its link and ~/Library: five, and 121 files
+        with self.file_tools(home) as sent, patch.object(owner_mcp, "LINK_WALK_MOST", 5), \
+                self.listing_says(b"apfs") as asked:
+            self.assertIsNone(self.said("attach_file", docs / "a.txt"))
+            self.assertIsNone(self.said("read_attachment", docs / "new.txt"))
+            for tool in ("attach_file", "read_attachment"):
+                self.assertEqual(self.said(tool, settings),
+                                 f"{settings} {owner_mcp.LINK_LEADS.format(link='~/.config/f30-git')}")
+            went = len(sent)
+            for kind in ("folder", "link"):
+                (many / kind).mkdir() if kind == "folder" else (home / ".codex" / "l").symlink_to(docs / "gone")
+                with self.subTest(kind):            # a sixth: a folder of the last level is not read and does not count
+                    self.assertEqual(self.said("attach_file", docs / "a.txt"), None if kind == "folder" else
+                                     f"{docs / 'a.txt'} {owner_mcp.LINKS_TOO_MANY.format(folder='~/Library')}")
+        self.assertEqual(len([one for one in sent[went:] if one[0] == "POST"]), 1)
+        self.assertEqual(asked, [])                 # a Mac's own disk: no lstat of an entry whose kind the listing says
+
+    def test_the_time_of_the_walk_ends_inside_one_folder(self):
+        """The walk reads its time in the listing of a folder (every LINK_TIME_EVERY entries), at each folder that it
+        does not go into and at each entry that it asks by its lstat, not only at the folders and links that it reads.
+        A bug here lets one folder of a million plain files or of empty folders, or a slow share of the network, hold a
+        call far past LINK_WALK_SECONDS."""
+        for kind, disk in (("files", b"apfs"), ("folders", b"apfs"), ("files on a share", b"smbfs")):
+            home = pathlib.Path(tempfile.mkdtemp(prefix="link-time-"))
+            self.addCleanup(shutil.rmtree, str(home), True)
+            (home / ".codex" / "sessions").mkdir(parents=True)
+            for number in range(200 if kind == "files" else 30):
+                one = home / ".codex" / "sessions" / f"n{number:03d}"
+                one.mkdir() if kind == "folders" else one.write_bytes(b"")
+            clock = iter(range(10 ** 6))                    # each look at the clock is a second later than the last
+            with self.subTest(kind), patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                    self.listing_says(disk), \
+                    patch.object(owner_mcp, "LINK_TIME_EVERY", 10 if kind == "files" else 1000), \
+                    patch.object(owner_mcp.time, "monotonic", lambda: float(next(clock))):
+                with self.assertRaises(owner_mcp.Refused) as refused:
+                    owner_mcp.home_links("x")
+                self.assertEqual(str(refused.exception), f"x {owner_mcp.LINKS_TOO_SLOW.format(folder='~/.codex')}")
+
+    def test_the_walk_asks_an_entry_whose_kind_the_listing_does_not_say(self):
+        """An entry of a listing whose kind is unknown (a disk that names no kinds, a whiteout) is read by its lstat, so
+        a link there is found and a folder walked, while a plain file still does not count; and a listing that breaks
+        off, by any error and also in a folder that is not of LINK_STRICT, refuses. A bug here takes such a link for a
+        file and sends or writes the settings that it leads to."""
+        home = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix="link-kinds-")))
+        self.addCleanup(shutil.rmtree, str(home), True)
+        for folder in ("Documents/fish", "Documents/bin", ".config", ".local/share/app"):
+            (home / folder).mkdir(parents=True)
+        (home / ".config" / "fish").symlink_to(home / "Documents" / "fish")
+        (home / ".local" / "share" / "app" / "bin").symlink_to(home / "Documents" / "bin")
+        for number in range(9):
+            (home / ".config" / f"f{number}").write_bytes(b"")
+        broken = []                                         # what the listing of ~/.local/share raises
+        place = home / "Documents" / "a.txt"
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), patch.object(owner_mcp, "LINK_WALK_MOST", 7), \
+                self.listing_says(b"apfs", lambda name, kind: None, broken):
+            self.assertEqual([(shown, target) for shown, target, *_ in owner_mcp.home_links(place)],
+                             [("~/.config/fish", os.fsencode(home / "Documents" / "fish")),
+                              ("~/.local/share/app/bin", os.fsencode(home / "Documents" / "bin"))])
+            for code in (errno.EIO, errno.EACCES, errno.EPERM, errno.ENOENT, errno.ENOTDIR):
+                broken[:] = [OSError(code, os.strerror(code))]
+                with self.subTest(code=code), self.assertRaises(owner_mcp.Refused) as refused:
+                    owner_mcp.home_links(place)
+                self.assertEqual(str(refused.exception),
+                                 f"{place} {owner_mcp.LINKS_UNREAD.format(folder='~/.local/share')}")
+
+    def test_the_walk_believes_a_listing_only_on_a_macs_own_disk(self):
+        """The walk takes an entry's kind from the listing only in a folder on APFS or HFS+ (LINK_KIND_DISKS). On any
+        other file system, and where fstatfs does not answer, it asks each entry by its lstat: Apple's SMB client lists
+        a link as a plain file, or as a folder. A bug here sends and replaces git's settings on a home on a share, where
+        ~/.config leads to ~/Documents/dotfiles, or asks each plain file of a Mac's own disk again."""
+        home = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix="link-share-")))
+        self.addCleanup(shutil.rmtree, str(home), True)
+        for folder in ("Documents/dotfiles/git", "Documents/hooks", ".codex/sessions/folder", "Library"):
+            (home / folder).mkdir(parents=True)
+        for file in (".codex/sessions/f", "Documents/a.txt", "Documents/dotfiles/git/config", "Documents/hooks/run"):
+            (home / file).write_bytes(b"x\n")
+        (home / ".config").symlink_to(home / "Documents" / "dotfiles")
+        (home / ".codex" / "sessions" / "hooks").symlink_to(home / "Documents" / "hooks")   # with no level left
+        led = {"~/.config": home / "Documents" / "dotfiles" / "git" / "config",
+               "~/.codex/sessions/hooks": home / "Documents" / "hooks" / "run"}
+        for called in ("file", "folder"):                   # what the listing calls each link
+
+            def says(name, kind):
+                return called if kind == "link" and (called == "file" or name == "hooks") else kind
+            for disk in (b"smbfs", b"nfs", b"macfuse", b"apfs2", b"APFS", b"", None):
+                with self.subTest(called=called, disk=disk), self.file_tools(home) as sent, \
+                        self.listing_says(disk, says) as asked, patch.object(owner_mcp, "LINK_WALK_MOST", 6):
+                    # ~/.codex, ~/.codex/sessions, its link, ~/.config, its git and ~/Library: six, and no plain file
+                    for link, place in led.items():
+                        for tool in ("attach_file", "read_attachment"):
+                            self.assertEqual(self.said(tool, place),
+                                             f"{place} {owner_mcp.LINK_LEADS.format(link=link)}")
+                    self.assertEqual(sent, [])
+                    asked.clear()
+                    self.assertEqual([link[0] for link in owner_mcp.home_links("x")], sorted(led))
+                    self.assertEqual(sorted(asked), [".codex", ".config", "Documents", "Library", "config", "f",
+                                                     "folder", "git", "hooks", "sessions"])
+            for disk in owner_mcp.LINK_KIND_DISKS:          # believed as it stands, and no entry is asked again
+                with self.subTest(called=called, disk=disk), self.listing_says(disk, says) as asked, \
+                        patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)):
+                    self.assertEqual([link[0] for link in owner_mcp.home_links("x")],
+                                     [] if called == "file" else ["~/.config"])
+                    self.assertEqual(asked, [])
+
+            def one_share(folder):                          # a share that is mounted at a folder of a Mac's own disk
+                return b"smbfs" if folder.endswith(b"/.codex/sessions") else b"apfs"
+            with self.subTest(called=called, disk="mixed"), self.listing_says(one_share, says) as asked, \
+                    patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)):
+                self.assertEqual([link[0] for link in owner_mcp.home_links("x")],
+                                 ["~/.codex/sessions/hooks"] + ([] if called == "file" else ["~/.config"]))
+                self.assertEqual(sorted(asked), ["f", "folder", "hooks"])
+        self.assertEqual(owner_mcp.LINK_KIND_DISKS, (b"apfs", b"hfs"))
+
+    def test_the_file_system_of_an_open_folder(self):
+        """`file_system` names the file system of an open folder from the system's own struct statfs, and none where
+        fstatfs does not answer, on a system that is no Mac, and for a union mount, whose folders list the entries of
+        the folder under it too. A bug here reads another field, so the walk believes no listing (a home of a million
+        plain files is refused) or the listing of a share."""
+        handle = os.open("/", os.O_RDONLY)
+        self.addCleanup(os.close, handle)
+        self.assertEqual(owner_mcp.file_system(handle), b"apfs" if sys.platform == "darwin" else None)
+        self.assertIsNone(owner_mcp.file_system(-1))
+
+        def disk(name, flags):
+            def call(asked, found):
+                self.assertEqual(asked, handle)
+                found.raw = struct.pack("<64xII16s", flags, 0, name).ljust(len(found), b"/")
+                return 0
+            return call
+        for name, flags, said in ((b"apfs", owner_mcp.MNT_LOCAL, b"apfs"), (b"smbfs", 0, b"smbfs"),
+                                  (b"sixteen-letters-", 0, b"sixteen-letters-"),
+                                  (b"hfs", owner_mcp.MNT_LOCAL | owner_mcp.MNT_UNION, None)):
+            with self.subTest(name), patch.object(owner_mcp, "FSTATFS", [disk(name, flags)]), \
+                    patch.object(owner_mcp.sys, "platform", "darwin"):
+                self.assertEqual(owner_mcp.file_system(handle), said)
 
     def test_the_walk_reads_link_targets_and_deep_settings_and_no_volume(self):
         """The walk reads the target of a link to a folder as that folder (~/.config -> ~/Documents/cfg, and
-        cfg/fish -> ~/Documents/fishshared: Vault's V1 on round 15), once for each folder (a loop ends); lstats each
+        cfg/fish -> ~/Documents/fishshared: Vault's V1 on round 15), once for each folder (a loop ends); lists each
         name of LINK_SKIP, so a link there counts (~/.config/developer: Vault's V6); reads ~/.config, ~/.local and
         ~/.oh-my-zsh to four levels (the Door area's SHOULD 2) and ~/.cache's entries (its MUST 1: Hugging Face's
         cache moved to a disk with its token); never reads a target under /Volumes, /net or /Network (a stand-in here),
@@ -9232,28 +9444,27 @@ class CopyWithAccessKey(unittest.TestCase):
                 read.append(os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else "")
                 return call(path, *args, **kwargs)
             return one
-        def watched_list(path):
-            listed.append(os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else "")
-            return real_list(path)
-        real_list, mounted = os.listdir, (str(volumes / "T7"),)  # T7 is a mounted disk; Recovery is a folder
+        def watched_open(path, *args, **keys):
+            listed.append(os.fsdecode(path))
+            return real_open(path, *args, **keys)
+        real_open, mounted = os.open, (str(volumes / "T7"),)    # T7 is a mounted disk; Recovery is a folder
         with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
                 patch.object(owner_mcp, "VOLUME_ROOTS", owner_mcp.VOLUME_ROOTS + (os.fsencode(volumes),)), \
                 patch.object(owner_mcp, "MOUNTS_FOR_TESTS", mounted), \
-                patch.object(owner_mcp.os, "listdir", watched_list), \
+                patch.object(owner_mcp.os, "open", watched_open), \
                 patch.object(owner_mcp.os, "lstat", watched(os.lstat)), \
                 patch.object(owner_mcp.os, "stat", watched(os.stat)):
             links = {shown: target for shown, target, *_ in owner_mcp.home_links(docs / "a.txt")}
         self.assertEqual(sorted(links), ["~/.cache/alias", "~/.cache/huggingface", "~/.config", "~/.config/developer",
                                          "~/.config/fish", "~/.config/loop", "~/.local/share/app/bin",
                                          "~/.oh-my-zsh/custom/plugins/p", "~/.volumes"])
+        self.assertIn(str(docs / "fishshared"), listed)     # the watch sees the folders that the walk opens to list
         self.assertEqual([path for path in listed if path == str(volumes) or path.startswith(str(volumes) + "/") or
                           "/Containers/com.example" in path], [])
         self.assertEqual((links["~/.cache/huggingface"], links["~/.cache/alias"]),
                          (os.fsencode(volumes / "T7" / "huggingface"), os.fsencode(volumes / "T7" / "alias")))
-        self.assertEqual([path for path in read if path.startswith(str(volumes / "T7")) or
-                          "/Calendars/" in path + "/" or "/AddressBook/" in path + "/"],
-                         [str(home / "Library" / "Application Support" / "AddressBook"),
-                          str(home / "Library" / "Calendars")])        # each by its lstat alone
+        self.assertEqual([path for path in read + listed if path.startswith(str(volumes / "T7")) or
+                          "/Calendars/" in path + "/" or "/AddressBook/" in path + "/"], [])
         with self.file_tools(home) as sent, \
                 patch.object(owner_mcp, "VOLUME_ROOTS", owner_mcp.VOLUME_ROOTS + (os.fsencode(volumes),)), \
                 patch.object(owner_mcp, "MOUNTS_FOR_TESTS", mounted), \
@@ -9499,14 +9710,59 @@ class CopyWithAccessKey(unittest.TestCase):
         program refuses a place that the other takes."""
         for name, fold in (("Cafe\u0301", "caf\u00e9"), ("\u00c9COLE", "\u00c9cole"), ("U\u017fers", "users"),
                            ("\u212Aeychains", "keychains"), ("Pref\u200cerences", "preferences"),
-                           ("STRA\u00dfE", "strasse"), ("\u039f\u03a3", "\u039f\u03a3"), ("Library 2", "library 2")):
+                           ("STRA\u00dfE", "strasse"), ("\u039f\u03a3", "\u039f\u03a3"), ("Library 2", "library 2"),
+                           # every letter of the table, those that become ASCII and those that go
+                           ("A\u017f\u212a\ufb00\ufb01\ufb02\ufb03\ufb04\ufb05\ufb06\u00df\u1e9eB",
+                            "askfffiflffifflststssssb"),
+                           ("a\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u206a\u206b\u206c\u206d\u206e"
+                            "\u206f\ufeffZ", "az"),
+                           # combining marks: put together, in their order, and right after a "/"
+                           ("E\u0323\u0302/e\u0302\u0323", "\u1ec6/\u1ec7"), ("X/\u0301E/\u0338=", "x/\u0301e/\u0338="),
+                           ("~/\u0301/Pac\u212aage\u017f", "~/\u0301/packages"),
+                           # other scripts: composed, and no letter's case folded
+                           ("\u0418\u0306/\u1112\u1161\u11ab/\u304b\u3099/\u65e5\u672c",
+                            "\u0419/\ud55c/\u304c/\u65e5\u672c"),
+                           ("\U0001f600 A", "\U0001f600 a")):
             with self.subTest(name):
                 self.assertEqual(owner_mcp.name_fold(name.encode()), fold.encode())
+                # the walk of the links folds the names of a path one by one: the same as one fold of the path
+                self.assertEqual([owner_mcp.name_fold(part) for part in name.encode().split(b"/")],
+                                 fold.encode().split(b"/"))
+        # bytes that are no UTF-8 stay as they are here, beside a "/" too (each is U+FFFD in the program inside the app)
+        self.assertEqual(owner_mcp.name_fold(b"Caf\xe9/\xc5/\xbfS\xff"), b"caf\xe9/\xc5/\xbfs\xff")
         # the spelling compare of a target that is not there yet: the full case fold, one table for both programs in
         # the parity fixture (PARITY_CASE_FOLDS, its "case_spelling": the Door area's SHOULD 6 on round 17)
         for name, fold in PARITY_CASE_FOLDS:
             with self.subTest(name):
                 self.assertEqual(owner_mcp.case_spelling(name.encode()), fold.encode())
+
+    def test_the_walk_knows_its_folders_in_each_letter_and_reads_the_home_once(self):
+        """The walk knows a folder of LINK_DEEPER, LINK_SKIP and LINK_SHALLOW by the `name_fold` of each name as it goes
+        down: in the letters of FOLDS (JetBrain\u017f, Cache\u017f), in another case (.CACHE), and below a name that
+        starts with a combining mark. A bug here sends the settings that a link in the first leads to, or walks the
+        others whole, or goes deeper than LINK_DEEPER_LEVELS. And it folds no path and resolves the home and the
+        owner's places once, not again for each link: a home of 70,000 folders and links took the program inside the
+        app past LINK_WALK_SECONDS."""
+        home = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix="link-names-")))
+        self.addCleanup(shutil.rmtree, str(home), True)
+        plugins = "Library/Application Support/JetBrain\u017f/\u0301Idea/PLUGIN\u017f"
+        for folder in ("Documents/repo/.git", f"{plugins}/p/q", "Library/Cache\u017f/a", "Library/Other/a", ".CACHE/a"):
+            (home / folder).mkdir(parents=True)
+        for link in (f"{plugins}/p/lib", f"{plugins}/p/q/no", "Library/Cache\u017f/a/no", "Library/Other/a/yes",
+                     ".CACHE/yes", ".CACHE/a/no"):
+            (home / link).symlink_to(home / "Documents" / "repo")
+        for number in range(20):
+            (home / ".CACHE" / f"z{number:02d}").symlink_to(home / "Documents" / "repo")
+        folds, reads, fold, real = [], [], owner_mcp.name_fold, os.path.realpath
+        with patch.object(owner_mcp, "HOME_FOR_TESTS", str(home)), \
+                patch.object(owner_mcp, "name_fold", lambda name: folds.append(name) or fold(name)), \
+                patch.object(owner_mcp.os.path, "realpath", lambda path: reads.append(path) or real(path)):
+            links = owner_mcp.home_links(home / "Documents" / "a.txt")
+        self.assertEqual([link[0] for link in links if "/z" not in link[0]],
+                         ["~/.CACHE/yes", f"~/{plugins}/p/lib", "~/Library/Other/a/yes"])
+        self.assertEqual([link[3] for link in links], [os.fsencode(home / "Documents" / "repo")] * 23)
+        self.assertEqual([os.fsdecode(name) for name in folds if name.startswith(b"~")], list(owner_mcp.LINK_STRICT))
+        self.assertEqual(sorted(reads), sorted([str(home)] + [str(home / root) for root in owner_mcp.WRITE_FOLDERS]))
 
     def test_no_file_is_written_in_the_git_work_tree_of_a_links_target(self):
         """read_attachment, take_backup and attach_file write and send no file in the git work tree that holds a target
@@ -10712,7 +10968,7 @@ class Table(unittest.TestCase):
                 def __new__(cls, handle, name, value, size, position, options):
                     marked.append((os.fstat(handle).st_ino, name, value, size))
                     return 0
-        disk = patch.object(owner_mcp, "open_disk", lambda handle: (False, os.fstat(handle).st_dev))   # no fstatfs
+        disk = patch.object(owner_mcp, "open_disk", lambda handle: (False, os.fstat(handle).st_dev, None))   # no fstatfs
         mounts = patch.object(owner_mcp, "mount_points", lambda place: [])                              # no getfsstat
         with patch.object(owner_mcp.sys, "platform", "darwin"), patch("ctypes.CDLL", lambda *a, **k: Library), disk, \
                 mounts:

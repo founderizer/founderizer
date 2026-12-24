@@ -113,14 +113,25 @@ class WithGate(unittest.TestCase):
                               log=self.lines.append, **limits)
         self.thread = threading.Thread(target=self.gate.serve_forever, daemon=True)
         self.thread.start()
-        self.addCleanup(self.thread.join, 5)
-        self.addCleanup(self.gate.close)
+        self.addCleanup(self.stop_gate)
+
+    def stop_gate(self):
+        """Linux keeps a thread that waits in accept() there when another one closes the socket: without the shutdown
+        each test waited the join's whole 5 seconds."""
+        try:
+            self.gate.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:                 # macOS: a listener has no connection to end
+            pass
+        self.gate.close()
+        self.thread.join(5)
 
     def send(self, raw, wait=5):
         return ask(self.gate.port, raw, wait)
 
 
 class Forwarding(WithGate):
+    gate_limits = {"head_time": 10, "body_time": 10}    # no test here is about time: a busy server's pause is no 408
+
     def test_each_route_is_forwarded(self):
         for method, target in ROUTES:
             body = b'{"jsonrpc": "2.0"}' if method == "POST" else b""

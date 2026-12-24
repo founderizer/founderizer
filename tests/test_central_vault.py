@@ -4,8 +4,8 @@ A fake central vault serves the socket protocol (one JSON line in, one line out)
 `hub.CFG["central_vault"]` points at it. The hub reads its status, serves `central_vault` only while that read is ok
 and fresh, passes the owner's own commands through, delivers to each pinned machine only what its agents hold, takes
 back what nobody there holds any more, and carries the vault's sealed store in a copy of the fleet. The fake looks,
-at every request, whether any thread holds the hub's LOCK: none may. `hubsetup.py central-vault` is run against a
-stand-in machine that writes into a temporary root and runs nothing.
+at every request, whether a thread keeps the hub's LOCK (for 2 seconds): none may. `hubsetup.py central-vault` is run
+against a stand-in machine that writes into a temporary root and runs nothing.
 """
 import base64
 import contextlib
@@ -96,7 +96,7 @@ def load_tests(loader, _tests, _pattern):
 
 class FakeCentral:
     """A central vault that speaks the socket protocol on a temporary socket. It keeps every request it was sent, and
-    while it answers one it looks whether any thread holds hub.LOCK, which none may (hub.central_call)."""
+    while it answers one it looks whether a thread keeps hub.LOCK, which none may (hub.central_call)."""
 
     def __init__(self, path, fleet):
         self.path, self.fleet = path, fleet
@@ -133,7 +133,9 @@ class FakeCentral:
                         break
                     data += chunk
                 request = json.loads(data)
-                if hub.LOCK.acquire(blocking=False):
+                # a wait, not one look: a web request sends its answer just before it lets LOCK go, and the test may be
+                # here by then. A caller that holds LOCK while it asks is still seen: it waits for this answer
+                if hub.LOCK.acquire(timeout=2):
                     hub.LOCK.release()
                 else:
                     self.locked.append(request.get("op"))

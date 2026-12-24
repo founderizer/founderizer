@@ -384,8 +384,7 @@ class Cancel(RunnerTest):
         runner = self.runner("DEAF job", env={"STAND_SIGINT": "exit"})
         until(lambda: self.state().get("state") == "running" and self.stand.notes("stdin"))
         runner_io.post(self.stand.folder, "cancel")
-        until(lambda: self.state().get("cancels") == 1)
-        self.assertEqual(self.state()["state"], "idle")
+        until(lambda: self.state().get("cancels") == 1 and self.state().get("state") == "idle")    # idle comes second
         runner_io.post(self.stand.folder, "line", "go on")
         until(lambda: len(self.stand.notes("argv")) == 2)
         argv = self.stand.notes("argv")[1]["argv"]

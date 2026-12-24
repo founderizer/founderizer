@@ -41,6 +41,7 @@ import concurrent.futures
 import contextlib
 import errno
 import fcntl
+import functools
 import hashlib
 import http.client
 import http.server
@@ -233,6 +234,8 @@ FOLDS = ((b"\xc5\xbf", b"s"), (b"\xe2\x84\xaa", b"k"), (b"\xef\xac\x80", b"ff"),
                                              0xFEFF))
 MNT_LOCAL = 0x1000              # statfs's flag of a disk of this Mac: no share of the network (SMB, AFP, NFS)
 MNT_DONTBROWSE = 0x100000       # statfs's flag of a volume that Finder does not show (Recovery, Preboot, VM)
+MNT_UNION = 0x20                # statfs's flag of a mount whose folders list the entries of the folder under it too
+FSTATFS = []                    # the system's fstatfs, looked up once (`open_disk`): the walk asks it for each folder
 # What read_attachment puts on the file that it writes, as a browser does on a download: Gatekeeper then checks a
 # program in it, also one that Archive Utility unpacks from it, before it first runs (the Door area's read).
 QUARANTINE = b"com.apple.quarantine"
@@ -275,10 +278,13 @@ NO_READ_HERE = ("is not in a place where the owner tools read a file to send: ~/
 # which as links of the settings would take every file of those two places. ~/Desktop and ~/Documents themselves are no
 # entries of the walk: iCloud's Desktop and Documents and a cloud provider's backup of folders make them links into
 # iCloud Drive or ~/Library/CloudStorage, and they are the owner's places, not settings. Each other link to a whole
-# place of the owner's, or to a folder above one, counts (the Door area's ruling on round 15). It stops with a refusal
-# past LINK_WALK_MOST entries or LINK_WALK_SECONDS (LINKS_TOO_MANY), about ten times what one owner's Mac holds (25,000
-# entries, read in 0.3 to 2 s, on 29 November 2026); the time is read between entries, so one lstat that blocks (a home
-# on a share of the network) is not cut.
+# place of the owner's, or to a folder above one, counts (the Door area's ruling on round 15). On a disk of
+# LINK_KIND_DISKS the listing says what each entry is: a plain file is passed there, with no lstat and no name kept, and
+# so is a folder with no level left. On any other (a share of the network, a disk that names no kinds) each entry is
+# asked by its lstat: Apple's SMB client lists a link as a plain file, or as a folder.
+# The walk stops with a refusal past LINK_WALK_MOST links and folders (LINKS_TOO_MANY) or LINK_WALK_SECONDS
+# (LINKS_TOO_SLOW); the time is read at each of them, at each lstat of an entry and at every LINK_TIME_EVERY entries of
+# a listing, so one lstat that blocks (a home on a share of the network) is not cut.
 LINK_DOT_DEPTH, LINK_LIBRARY_DEPTH = 2, 4
 LINK_DOT_DEEP = {b".config": 4, b".local": 4, b".oh-my-zsh": 4, b".vim": 4, b".emacs.d": 4}
 LINK_STRICT = ("~", "~/.config", "~/.ssh", "~/Library", "~/Library/LaunchAgents", "~/Library/Preferences")
@@ -302,7 +308,8 @@ LINK_STORES = ("Library/Application Support/MobileSync/Backup", "Library/Message
                "Library/Containers/com.apple.mail", "Library/Containers/com.apple.Safari",
                "Library/Group Containers/group.com.apple.notes") + \
     tuple("Library/" + name for name in LIBRARY_CHILD_NAMES)
-LINK_WALK_MOST, LINK_WALK_SECONDS = 300_000, 15
+LINK_WALK_MOST, LINK_WALK_SECONDS, LINK_TIME_EVERY = 300_000, 15, 1000
+LINK_KIND_DISKS = (b"apfs", b"hfs")                 # the file systems whose listing the walk believes (`file_system`)
 # The folders under which a link's target is never read, only taken by its words (`volume_free_path`): a removable
 # disk and a share of the network, whose read can ask the owner for a grant or wait for a server (the Door area's
 # MUST 2 on round 15).
@@ -325,9 +332,15 @@ LINKS_UNREAD = ("cannot be checked on this Mac: {folder} cannot be listed, so th
                 "there leads to this place. So nothing was sent or written.")
 MOUNTS_UNREAD = ("cannot be checked on this Mac: the table of the disks and shares that this Mac mounts cannot be read,"
                  " so this tool cannot tell which links lead to one. So nothing was sent or written.")
-LINKS_TOO_MANY = ("cannot be checked on this Mac: the folders of the home's settings hold more entries than this tool "
-                  "reads in one call, so it cannot tell whether a link there leads to this place. So nothing was sent "
-                  "or written.")
+# The two limits of the walk (LINK_WALK_MOST, LINK_WALK_SECONDS), each with the home's own entry that it stopped in
+# ("~/.codex", "~/Library"), never a deeper name.
+LINKS_TOO_MANY = ("cannot be checked on this Mac: the folders of the home's settings hold more than 300,000 folders "
+                  "and links, more than this tool reads in one call (it stopped in {folder}), so it cannot tell "
+                  "whether a link there leads to this place. So nothing was sent or written.")
+LINKS_TOO_SLOW = ("cannot be checked on this Mac: the folders of the home's settings took longer than 15 seconds to "
+                  "read (it stopped in {folder}), so this tool cannot tell whether a link there leads to this "
+                  "place. So nothing was sent or written. Try the same call once more: a second read is often "
+                  "faster.")
 # The folder where the Founderizer app keeps its copies of this fleet (a copy of a release before Q-R01 holds the
 # fleet's access key; VAULT.md, limit 33). The app
 # writes the folder's real path for the owner tools: one line in COPIES_FILE of the home (`user_home`), the path after
@@ -3478,8 +3491,8 @@ def holds_key(place, real, data):
     home = user_home()
     # each folder resolved as the walk resolves a link's target, never read past a part on a removable disk or a share
     # (an automount: the coordinator's BK16-S1)
-    mounts = mount_points(place)
-    folders = [volume_free_path(os.fsencode(os.path.join(home, folder)), home, mounts)[0]
+    ground = LinkGround(home, mount_points(place))
+    folders = [volume_free_path(os.fsencode(os.path.join(home, folder)), ground)[0]
                for folder in KEY_FOLDERS + (".founderizer",) + KEY_SYSTEM_FOLDERS]
     ssh = folders[0]
     public = os.path.basename(real).lower().endswith(b".pub")
@@ -3872,7 +3885,9 @@ def given_path(place):
 def folded(word):
     """`word` (in lower case ASCII) with each letter of FOLDS made the ASCII that a Mac's disk takes it as. The
     sequences are whole UTF-8 letters and what they become is ASCII, so the order of the replacements does not
-    matter."""
+    matter. A word of ASCII alone has none: the walk of `home_links` folds the name of each folder that it reads."""
+    if word.isascii():
+        return word
     for letter, ascii_form in FOLDS:
         word = word.replace(letter, ascii_form)
     return word
@@ -3971,33 +3986,62 @@ def home_links(place):
     walk of lstat alone, sorted by name in each folder (LINK_DOT_DEPTH, LINK_DOT_DEEP, LINK_LIBRARY_DEPTH, LINK_SKIP,
     LINK_SHALLOW, LINK_STORES; the Door area's MUST A and C on e78102e7c): the home's own entries that start with a dot,
     each such folder, ~/Library itself and its folders, and LINK_STORES, each entry that the walk reaches counted as a
-    link when it is one, a name of LINK_SKIP too. The target of a link to a folder is walked as the folder would be, to
-    the same depth, and never on a volume (`link_facts`; Vault's V1 on round 15); each folder (by its (st_dev, st_ino))
-    is walked again when the walk reaches it with more levels left than before (~/.lib -> ~/Library, first: Vault's
-    MEDIUM 1 on round 16); a folder of LINK_DEEPER gets LINK_DEEPER_LEVELS more. One walk for each call of a tool. A
-    folder that is not there has none; one of LINK_STRICT (in any case, `folded`) that does not list refuses
-    (LINKS_UNREAD), another that does not list for its rights is passed; past LINK_WALK_MOST entries or
-    LINK_WALK_SECONDS the call refuses (LINKS_TOO_MANY). `place`: the path of the call, for the words."""
-    home, found, seen, count, walked, mounts = user_home(), [], set(), [0], {}, mount_points(place)
-    started = time.monotonic()
+    link when it is one, a name of LINK_SKIP too. The listing says what each entry is on a disk of LINK_KIND_DISKS, and
+    on any other its lstat: a plain file, and a folder that the walk does not go into, are passed there. The target of
+    a link to a folder is walked as the folder would be, to the same depth, and never on a volume (`link_facts`;
+    Vault's V1 on round 15); each folder (by its (st_dev, st_ino)) is walked again when the walk reaches it with more
+    levels left than before (~/.lib -> ~/Library, first: Vault's MEDIUM 1 on round 16); a folder of LINK_DEEPER gets
+    LINK_DEEPER_LEVELS more. One walk for each call of a tool. A folder that is not there has none; one of LINK_STRICT
+    (in any case, `folded`) that does not list refuses (LINKS_UNREAD), another that does not list for its rights is
+    passed, and a listing that breaks off refuses; past LINK_WALK_MOST links and folders (LINKS_TOO_MANY) or
+    LINK_WALK_SECONDS (LINKS_TOO_SLOW) the call refuses. `place`: the path of the call, for the words."""
+    home, found, seen, count, walked = user_home(), [], set(), [0], {}
+    ground, started = LinkGround(home, mount_points(place)), time.monotonic()
     strict = {name_fold(os.fsencode(name)) for name in LINK_STRICT}
     deep = [name_fold(os.fsencode(pattern)).split(b"/") for pattern in LINK_DEEPER]
-    homes = [os.fsencode(form) for form in dict.fromkeys((home, os.path.realpath(home)))]
 
     def note(shown, entry):
         if shown in seen:
             return None
         seen.add(shown)
-        facts = link_facts(entry, home, mounts)
+        facts = link_facts(entry, ground)
         if facts is not None:
             found.append((shown,) + facts)
         return facts
 
-    def entries(folder, shown):
-        """The names in `folder` (sorted bytes), [] for one that is not there or (outside LINK_STRICT) not open to
-        this process."""
+    def limit(words, shown):
+        """The refusal at a limit of the walk, in `shown`: its words name the home's own entry alone."""
+        return Refused(f"{place} {words.format(folder='/'.join(shown.split('/')[:2]))}")
+
+    def in_time(shown):
+        if time.monotonic() - started > LINK_WALK_SECONDS:
+            raise limit(LINKS_TOO_SLOW, shown)
+
+    def folder_or_link(entry, believed, shown):
+        """True for a folder of a listing, False for a link, None for the rest, which the walk passes. Where the listing
+        is `believed`, it says the kind, and only an entry of an unknown or another kind (no file, folder or link) is
+        asked by its lstat; else each entry is."""
         try:
-            return sorted(os.listdir(folder))
+            if believed:
+                if entry.is_file(follow_symlinks=False):
+                    return None
+                if entry.is_dir(follow_symlinks=False):
+                    return True
+                if entry.is_symlink():
+                    return False
+            in_time(shown)
+            mode = entry.stat(follow_symlinks=False).st_mode
+        except OSError:
+            return None                             # gone since the list, or not open to this process
+        return True if stat.S_ISDIR(mode) else False if stat.S_ISLNK(mode) else None
+
+    def entries(folder, shown):
+        """The folders and links in `folder`, [(name, whether it is a folder)], sorted by the names' bytes; [] for a
+        folder that is not there or (outside LINK_STRICT) not open to this process. The open folder itself says on which
+        file system it lies, each folder anew: a share can be mounted at any of them."""
+        names = []
+        try:
+            handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
         except (FileNotFoundError, NotADirectoryError):
             return []
         except PermissionError:
@@ -4006,55 +4050,74 @@ def home_links(place):
             raise Refused(f"{place} {LINKS_UNREAD.format(folder=shown)}") from None
         except OSError:
             raise Refused(f"{place} {LINKS_UNREAD.format(folder=shown)}") from None
+        try:
+            believed = file_system(handle) in LINK_KIND_DISKS
+            with os.scandir(handle) as listing:     # an entry's lstat goes by `handle`: open until the last one
+                for number, entry in enumerate(listing, 1):
+                    if number % LINK_TIME_EVERY == 0:
+                        in_time(shown)
+                    is_folder = folder_or_link(entry, believed, shown)
+                    if is_folder is not None:
+                        names.append((os.fsencode(entry.name), is_folder))
+        except OSError:                             # the listing broke off: a link can be in the rest
+            raise Refused(f"{place} {LINKS_UNREAD.format(folder=shown)}") from None
+        finally:
+            os.close(handle)
+        return sorted(names)
 
-    def inside(folder, name, shown, levels):
-        """The entries of `folder` (a folder of the walk, or a link's target), each to `levels` less one; none in
-        LINK_SHALLOW deeper than its entries, and none of LINK_SKIP deeper than itself."""
-        below = 0 if name_fold(name) in LINK_SHALLOW else levels - 1
-        for child in entries(folder, shown):
-            visit(os.path.join(folder, child), child, shown + "/" + os.fsdecode(child),
-                  0 if name_fold(child) in LINK_SKIP else below)
+    def inside(folder, keys, shown, levels):
+        """The links and folders of `folder` (a folder of the walk, or a link's target), each to `levels` less one, or
+        to LINK_DEEPER_LEVELS in a folder of LINK_DEEPER (also for a link: the Door area's SHOULD 2); none in
+        LINK_SHALLOW deeper than its entries, and none of LINK_SKIP deeper than itself. A folder with no level left is
+        not read, so it is passed here. `keys`: the names of `shown` below the home, each `name_fold`, so that the walk
+        folds each name once and no path."""
+        below = 0 if keys[-1] in LINK_SHALLOW else levels - 1
+        for child, is_folder in entries(folder, shown):
+            names = (*keys, name_fold(child))
+            left = max(0 if names[-1] in LINK_SKIP else below, LINK_DEEPER_LEVELS if deeper(names) else 0)
+            if left or not is_folder:
+                visit(os.path.join(folder, child), names, shown + "/" + os.fsdecode(child), left)
+            else:
+                in_time(shown)
 
-    def deeper(shown):
-        """Whether the folder `shown` ("~/...") is one of LINK_DEEPER, each part matched (`name_fold`, a "*" in a part
-        for any letters)."""
-        parts = name_fold(os.fsencode(shown)).split(b"/")
-        return any(len(parts) == 1 + len(pattern) and parts[0] == b"~" and
-                   all(part_matches(want, have) for want, have in zip(pattern, parts[1:])) for pattern in deep)
+    def deeper(names):
+        """Whether the folder with the `names` (below the home, each `name_fold`) is one of LINK_DEEPER, each part
+        matched (a "*" in a part for any letters)."""
+        return any(len(names) == len(pattern) and all(map(part_matches, pattern, names)) for pattern in deep)
 
     def away(target):
         """Whether a link's target lies at or under a folder of VOLUME_ROOTS, out of the home: no folder there is
         walked (the coordinator's BK16-S2)."""
         return any(part_under(target, root) is not None for root in VOLUME_ROOTS) and \
-            all(part_under(target, form) is None for form in homes)
+            all(part_under(target, form) is None for form in ground.homes)
 
-    def visit(entry, name, shown, levels):
+    def visit(entry, keys, shown, levels):
         count[0] += 1
-        if count[0] > LINK_WALK_MOST or time.monotonic() - started > LINK_WALK_SECONDS:
-            raise Refused(f"{place} {LINKS_TOO_MANY}")
+        if count[0] > LINK_WALK_MOST:
+            raise limit(LINKS_TOO_MANY, shown)
+        in_time(shown)
         try:
             info = os.lstat(entry)
         except OSError:
             return                                  # gone since the list, or not open to this process
-        levels = max(levels, LINK_DEEPER_LEVELS if deeper(shown) else 0)   # also for a link (the Door area's SHOULD 2)
         if stat.S_ISLNK(info.st_mode):
             facts = note(shown, entry)
             # its target, as the folder would be: only one that is there and on no volume has its (st_dev, st_ino)
             if levels > 0 and facts is not None and facts[1] is not None and walked.get(facts[1], 0) < levels and \
                     not away(facts[0]) and os.path.isdir(facts[0]):
                 walked[facts[1]] = levels
-                inside(facts[0], name, shown, levels)
+                inside(facts[0], keys, shown, levels)
         elif stat.S_ISDIR(info.st_mode):
             if levels > 0 and walked.get((info.st_dev, info.st_ino), 0) < levels:
                 walked[(info.st_dev, info.st_ino)] = levels
-                inside(entry, name, shown, levels)
+                inside(entry, keys, shown, levels)
     where = os.fsencode(home)
-    for name in entries(where, "~"):
+    for name, _ in entries(where, "~"):
         if name.startswith(b"."):
             key = name_fold(name)
-            visit(os.path.join(where, name), name, "~/" + os.fsdecode(name),
+            visit(os.path.join(where, name), (key,), "~/" + os.fsdecode(name),
                   0 if key in LINK_SKIP else LINK_DOT_DEEP.get(key, LINK_DOT_DEPTH))
-    visit(os.path.join(where, b"Library"), b"Library", "~/Library", LINK_LIBRARY_DEPTH)
+    visit(os.path.join(where, b"Library"), (b"library",), "~/Library", LINK_LIBRARY_DEPTH)
     for store in LINK_STORES:
         entry = os.path.join(where, os.fsencode(store))
         with contextlib.suppress(OSError):
@@ -4072,56 +4135,67 @@ def part_matches(pattern, name):
     return len(name) >= len(before) + len(after) and name.startswith(before) and name.endswith(after)
 
 
-def link_facts(entry, home, mounts):
+class LinkGround:
+    """What `link_facts` and `volume_free_path` need of the home `home` and of the table of mounts `mounts`
+    (`mount_points`), read once for each walk and not again for each link: `homes`, the home as given and by its real
+    path; `mounts`, each `name_fold`; `own_disks`, the disk that holds the home (the Door area's SHOULD 8 on round 17):
+    a mount under a root of VOLUME_ROOTS at or above the home; `roots`, the places of the owner's (WRITE_FOLDERS), each
+    as given and by its real path, read when a link first needs them. Nothing of it is kept for another walk."""
+
+    def __init__(self, home, mounts):
+        self.home = home
+        self.homes = [os.fsencode(form) for form in dict.fromkeys((home, os.path.realpath(home)))]
+        self.mounts = [name_fold(mount) for mount in mounts]
+        self.own_disks = [mount for mount in self.mounts
+                          if any(part_under(mount, name_fold(root)) not in (None, b"") for root in VOLUME_ROOTS) and
+                          any(part_under(name_fold(form), mount) is not None for form in self.homes)]
+
+    @functools.cached_property
+    def roots(self):
+        places = [os.path.join(self.home, root) for root in WRITE_FOLDERS]
+        return [os.fsencode(form) for place in places for form in dict.fromkeys((place, os.path.realpath(place)))]
+
+
+def link_facts(entry, ground):
     """(the target in bytes, its (st_dev, st_ino) or None, the git work tree that holds it or None, the tree's
     (st_dev, st_ino) or None) of the link `entry`, or None where it is no link any more. A link to a whole place of
     the owner's (a root of WRITE_FOLDERS, or a folder above one) counts as any link: its target takes no file (the
     Door area's ruling on round 15), but a link to the home or a folder above it (the home, /Users, /: Wine's
     dosdevices/z:) is no link, as it would take every path (the Door area's SHOULD 3 on round 16). The target is
     resolved part by part, and a part on a removable disk or a share is never read: from there the target is its
-    words, with no identity and no tree (`volume_free_path`, with the table of mounts `mounts`). The tree: the
+    words, with no identity and no tree (`volume_free_path`; `ground`: the walk's `LinkGround`). The tree: the
     nearest folder at or above the target (its folder, for a file) that holds .git, below the home and below the root
     (LINK_TREE), and none at or above a place of the owner's, so that one link of the settings does not take all of
     ~/Documents (the Door area's SHOULD 6 on round 15)."""
     if not os.path.islink(entry):
         return None
-    target, outside = volume_free_path(entry, home, mounts)
+    target, outside = volume_free_path(entry, ground)
     if outside:
         return target, None, None, None
-    if any(part_under(os.fsencode(form), target) is not None for form in dict.fromkeys((home, os.path.realpath(home)))):
+    if any(part_under(form, target) is not None for form in ground.homes):
         return None                                 # the home, /Users or / itself (Wine's dosdevices/z:): no link
     tree, folder = None, target if os.path.isdir(target) else os.path.dirname(target)
-    homes = [os.fsencode(form) for form in dict.fromkeys((home, os.path.realpath(home)))]
-    while folder != os.path.dirname(folder) and all(part_under(folder, form) != b"" for form in homes):
+    while folder != os.path.dirname(folder) and all(part_under(folder, form) != b"" for form in ground.homes):
         if os.path.lexists(os.path.join(folder, b".git")):
             tree = folder
             break
         folder = os.path.dirname(folder)
-    roots = [os.fsencode(form) for root in WRITE_FOLDERS
-             for form in dict.fromkeys((os.path.join(home, root), os.path.realpath(os.path.join(home, root))))]
-    if tree is not None and any(part_under(root, tree) is not None for root in roots):
+    if tree is not None and any(part_under(root, tree) is not None for root in ground.roots):
         tree = None
     return target, identity(target), tree, identity(tree) if tree is not None else None
 
 
-def volume_free_path(path, home, mounts):
+def volume_free_path(path, ground):
     """`os.path.realpath` of the absolute path `path` (bytes), resolved part by part as it resolves one, but a part on a
     removable disk or a share is never read (no lstat, no readlink, no stat): one under an automount (AUTOMOUNT_ROOTS:
-    /net, /Network, /home), and one under /Volumes at or below a folder that the table of mounts lists (`mounts`, from
-    `mount_points`); from there the rest is the link's words (`os.path.normpath`), so that a link to such a disk asks
-    for no access and waits for no server (the Door area's MUST 2 on round 15). Another folder of /Volumes is read as
-    any folder: /Volumes/Macintosh HD is a link to / (the Door area's SHOULD 1 and Vault's LOW 3 on round 16). The home
-    `home`, the folders above it and those in it are read, a home on such a disk too (Vault's MEDIUM 2, the Door area's
-    MUST on round 16). At LINK_CHAIN_MOST links the rest is its words too, and where a link is gone before its
-    readlink, the rest stands as it is. (the path, whether it is judged by its words)."""
+    /net, /Network, /home), and one under /Volumes at or below a folder that the table of mounts lists (`ground`, a
+    `LinkGround`); from there the rest is the link's words (`os.path.normpath`), so that a link to such a disk asks for
+    no access and waits for no server (the Door area's MUST 2 on round 15). Another folder of /Volumes is read as any
+    folder: /Volumes/Macintosh HD is a link to / (the Door area's SHOULD 1 and Vault's LOW 3 on round 16). The home,
+    the folders above it and those in it are read, a home on such a disk too (Vault's MEDIUM 2, the Door area's MUST on
+    round 16). At LINK_CHAIN_MOST links the rest is its words too, and where a link is gone before its readlink, the
+    rest stands as it is. (the path, whether it is judged by its words)."""
     resolved, rest, links = b"/", [part for part in path.split(b"/") if part not in (b"", b".")], 0
-    homes = [os.fsencode(form) for form in dict.fromkeys((home, os.path.realpath(home)))]
-    folds = [name_fold(mount) for mount in mounts]
-    # the disk that holds the home is the home's own (the Door area's SHOULD 8 on round 17): a mount under a root of
-    # VOLUME_ROOTS at or above the home
-    own_disks = [mount for mount in folds if any(part_under(mount, name_fold(root)) not in (None, b"")
-                                                 for root in VOLUME_ROOTS) and
-                 any(part_under(name_fold(form), mount) is not None for form in homes)]
     while rest:
         name = rest.pop(0)
         if name == b"..":
@@ -4129,14 +4203,16 @@ def volume_free_path(path, home, mounts):
             continue
         candidate = os.path.join(resolved, name)
         roots = [root for root in VOLUME_ROOTS if part_under(candidate, root) not in (None, b"")]
-        folded_candidate = name_fold(candidate)
-        own = any(part_under(form, candidate) is not None or part_under(candidate, form) is not None
-                  for form in homes) or any(part_under(folded_candidate, disk) is not None for disk in own_disks)
-        if roots and not own and any(root in AUTOMOUNT_ROOTS or
-                                     any(part_under(mount, name_fold(root)) not in (None, b"") and
-                                         part_under(folded_candidate, mount) is not None for mount in folds)
-                                     for root in roots):
-            return os.path.normpath(os.path.join(candidate, *rest)), True
+        if roots:
+            folded_candidate = name_fold(candidate)
+            own = any(part_under(form, candidate) is not None or part_under(candidate, form) is not None
+                      for form in ground.homes) or \
+                any(part_under(folded_candidate, disk) is not None for disk in ground.own_disks)
+            if not own and any(root in AUTOMOUNT_ROOTS or
+                               any(part_under(mount, name_fold(root)) not in (None, b"") and
+                                   part_under(folded_candidate, mount) is not None for mount in ground.mounts)
+                               for root in roots):
+                return os.path.normpath(os.path.join(candidate, *rest)), True
         try:
             info = os.lstat(candidate)
         except OSError:
@@ -4367,26 +4443,37 @@ def mac_store(word, held):
 
 
 def open_disk(handle):
-    """(local, device) of an open file or folder, as `local_disk` and `device_of` read them for a path, but from the
-    open one (fstatfs, fstat) and not by its path again (the Door area's nit 2 on b4296c17f); no device where fstat
-    does not answer, which `write_refused` refuses."""
+    """(local, device, file system) of an open file or folder: the first two as `local_disk` and `device_of` read them
+    for a path, but from the open one (fstatfs, fstat) and not by its path again (the Door area's nit 2 on b4296c17f);
+    no device where fstat does not answer, which `write_refused` refuses. The third is `file_system`'s."""
     try:
         device = os.fstat(handle).st_dev
     except OSError:
         device = None
     if sys.platform != "darwin":
-        return False, device
+        return False, device, None
     import ctypes
-    libc = ctypes.CDLL(None, use_errno=True)
-    try:
-        call = libc["fstatfs$INODE64"]              # the form of struct statfs that has f_flags at byte 64
-    except AttributeError:
-        call = libc["fstatfs"]                      # Apple silicon has only that form
-    call.argtypes, call.restype = [ctypes.c_int, ctypes.c_void_p], ctypes.c_int
+    if not FSTATFS:
+        libc = ctypes.CDLL(None, use_errno=True)
+        try:
+            call = libc["fstatfs$INODE64"]          # the form of struct statfs that has f_flags at byte 64
+        except AttributeError:
+            call = libc["fstatfs"]                  # Apple silicon has only that form
+        call.argtypes, call.restype = [ctypes.c_int, ctypes.c_void_p], ctypes.c_int
+        FSTATFS.append(call)
     found = ctypes.create_string_buffer(4096)
-    if call(handle, found) != 0:
-        return False, device
-    return struct.unpack_from("<I", found.raw, 64)[0] & (MNT_LOCAL | MNT_DONTBROWSE) == MNT_LOCAL, device
+    if FSTATFS[0](handle, found) != 0:
+        return False, device, None
+    flags = struct.unpack_from("<I", found.raw, 64)[0]
+    name = None if flags & MNT_UNION else found.raw[72:88].split(b"\0", 1)[0]      # f_fstypename, 16 bytes
+    return flags & (MNT_LOCAL | MNT_DONTBROWSE) == MNT_LOCAL, device, name
+
+
+def file_system(handle):
+    """The name of the file system that alone fills the listing of the open folder `handle`, in bytes (b"apfs",
+    b"smbfs"); None where fstatfs does not answer, on a system that is no Mac, and for a union mount (MNT_UNION),
+    which lists the entries of the folder under it too, from whatever file system that one is."""
+    return open_disk(handle)[2]
 
 
 def local_disk(path):

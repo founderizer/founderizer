@@ -1552,9 +1552,16 @@ plain file name in that folder:**
     which as links of the settings would take every file of those two places). `~`, `~/.config`,
     `~/.ssh`, `~/Library`, `~/Library/LaunchAgents` or `~/Library/Preferences` that does not list
     refuses; a deeper folder that does not list for its rights (macOS's privacy rules, with no Full
-    Disk Access) is passed; past 300,000 entries or 15 seconds the call refuses ("the folders of the
-    home's settings hold more entries than this tool reads in one call"; one owner's Mac held 25,000
-    entries, read in 0.3 to 2 s on 29 November 2026; the Door area's ruling on its MUST A). So
+    Disk Access) is passed; past 300,000 folders and links, or past 15 seconds, the call refuses and
+    names the home's own entry that it stopped in, such as `~/.codex` ("hold more than 300,000
+    folders and links", "took longer than 15 seconds to read"; the Door area's ruling on its MUST A).
+    A plain file, and a folder that has no level left and so is not read, do not count. On a Mac's
+    own disk (`apfs`, `hfs`) the listing says what each entry is, and a plain file is passed there: a
+    made-up home of 2,000,000 entries, 1,900,000 of them plain files, took 3 to 7 s on 24 December
+    2026, and 12 to 15 s, which is at the limit, with none of it in the file cache. On any other file
+    system each entry is asked by its lstat, because the listing can call a link a file or a folder
+    there (Apple's SMB client does); so a home on a share of the network takes the time of one
+    question for each entry, and past the 15 seconds the call refuses. So
     `~/Documents/dotfiles/git/config` is git's own when `~/.config` leads to `~/Documents/dotfiles`.
     The home of these places is the one of the user's record (`pwd`, `OwnerChannel.userHome`), not
     `$HOME`, so a `HOME` that a process of the agent's sets moves no place (the Door area's MUST 1);
