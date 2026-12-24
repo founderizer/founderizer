@@ -187,6 +187,7 @@ class Decision:
         self.target = more.get("target")
         self.form, self.args = more.get("form"), more.get("args") or []
         self.host, self.window, self.reboot = more.get("host"), more.get("window"), more.get("reboot", False)
+        self.hours = more.get("hours")          # (from, to) in UTC: a form's own hours, beside the owner's windows
         self.business = more.get("business")
         self.write = more.get("write", kind in ("rule", "own", "full"))
         self.route, self.needs, self.level = more.get("route"), more.get("needs"), more.get("level")
@@ -3195,10 +3196,10 @@ def sources_fix(access, entry, repo, target, names, report, lookups):
 
 def sources_retire(access, entry, repo, target, path, lookups):
     """The decision on a commit that gives one old Argo CD file the name <file>.retired, with the same bytes: always the
-    owner's (kind full), for this path and these bytes, because no read of git says that no cluster runs what the file
-    holds. Whatever git does say against it is refused with no card. The words of the card name the file and its
-    Applications, and never a line of it: such a file can hold a Secret. No object of the file is kept as removed by
-    this commit (commit_objects), so a later prune of one stays the owner's."""
+    owner's (kind full), for this path, these bytes and the two lists of its card, because no read of git says that no
+    cluster runs what the file holds. Whatever git does say against it is refused with no card. The words of the card
+    name the file and its Applications, and never a line of it: such a file can hold a Secret. No object of the file is
+    kept as removed by this commit (commit_objects), so a later prune of one stays the owner's."""
     live, new = LIVE_FOLDERS.get(hashlib.sha256(repo.casefold().encode()).hexdigest()), path + RETIRED
     if not live:
         return refused(f"the door's code names no folder of the live Applications of {repo}, so it retires no file "
@@ -3260,9 +3261,10 @@ def sources_retire(access, entry, repo, target, path, lookups):
                          f"no more. It holds {len(names)} Application{'s' if len(names) != 1 else ''}: "
                          f"{', '.join(names)}. The door reads git and not the cluster: this is right only when the "
                          f"cluster has none of these Applications any more{bare}, because key records can pass after "
-                         f"it.{both} It looks for no workflow or script that names the file, and for no name or "
-                         f"namespace that an ApplicationSet or a kustomization makes. It makes no "
-                         f"secret safe: one that the file holds is as open as before, until its key is changed",
+                         f"it.{both} It looks for no workflow or script that names the file, and for no "
+                         f"Application, name or namespace that an ApplicationSet, a kustomization, a chart, another "
+                         f"repository or another revision makes. It makes no secret safe: one that the file holds is "
+                         f"as open as before, until its key is changed",
                  target=target, window="deploy", plan=plan)
     if owner_change(report, files):         # with_owner shows lines of the file, which this card never does
         d.why += f"; and the commit changes what {DOOR_DECLARATION} gives the owner"
@@ -3275,9 +3277,10 @@ def sources_retire(access, entry, repo, target, path, lookups):
     if d.kind != "refused" and size > CARD_WORDS:             # a card that is cut leaves a name out of the yes
         return refused(f"{path} holds {len(names)} Applications, and the words of its card take {size} characters. A "
                        f"card shows {CARD_WORDS} at most", target=target)
-    if d.kind != "refused":     # the agent sent no bytes: the owner's yes is to each byte that the door commits
-        d.note = CARD_NOTE
-        d.hash_content = b"".join(p.encode() + b"\0" + (data or b"") + b"\0" for p, data, _mode in d.plan["files"])
+    if d.kind != "refused":     # the agent sent no bytes: the owner's yes is to each byte that the door commits, and to
+        d.note = CARD_NOTE      # the two lists of what git holds elsewhere
+        d.hash_content = b"".join(p.encode() + b"\0" + (data or b"") + b"\0" for p, data, _mode in d.plan["files"]) + \
+            json.dumps([twice, unclear]).encode()
     return d
 
 

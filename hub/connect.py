@@ -694,7 +694,7 @@ def cursor_task(row, mobile, limits=None):
     return task
 
 
-def cursor_value(kind, key, task_before, befores, mobile, limits=None, pages=False, pictured=True):
+def cursor_value(kind, key, task_before, befores, mobile, limits=None, pages=False, pictured=None):
     """The row as it belongs to this snapshot shape. None removes a deleted or out-of-window row. limits: a function
     that gives limit_reads' answer of this delta, read at its first call (cursor_delta). pages: pages_for of the app
     that reads it: a report carries its artifacts only then."""
@@ -756,7 +756,7 @@ def cursor_value(kind, key, task_before, befores, mobile, limits=None, pages=Fal
     return dict(row)
 
 
-def cursor_mobile_fields(keys, names, at, pictured=True):
+def cursor_mobile_fields(keys, names, at, pictured=None):
     kinds = {kind for kind, _ in keys}
     heads = []
     for name in sorted(names & agents().keys()):
@@ -1514,7 +1514,7 @@ def briefing_rows(at):
                       "title": view["title"], "why": view["why"], "recommended": view.get("recommended"),
                       "options": view["options"], "details": view.get("details"),
                       "door_script": view.get("door_script"),
-                      "has_pictures": any(view.get("pictures") or []),
+                      "has_pictures": any(view.get("pictures") or view.get("files") or []),
                       "has_proposal": view.get("proposal") is not None,
                       "task": view.get("task")})
     # agents: the roster in its order, each as GET /ui/state shows it (agent_view), Stop's message where there is one

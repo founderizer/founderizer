@@ -229,6 +229,9 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "need_pictures",     # the owner, 20 November 2026 ("the idea would be that Needs You shows multiple
                                     # options as images too"): this hub reads X-Fleet-Draws, and an item can have
                                     # `pictures`, one for each option (UI-API.md 1.285)
+               "need_files",        # the owner's design A of the cards with pictures (B-72): an item can have `files`,
+                                    # 1 to 40 pictures or one PDF that stand on no option, for each app that says
+                                    # need_files in X-Fleet-Draws (api/changes/need_files.md)
                "need_steps",        # the owner, 28 November 2026 ("B: steps": "For the same question, one card can be
                                     # enough"): an item can have `steps`, two or three questions of one job that the
                                     # owner answers in order on one card, and POST /ui/needs/<id> takes `steps`, while

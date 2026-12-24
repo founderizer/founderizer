@@ -4247,7 +4247,7 @@ class AgentFiles(ChatApps):
                          "failed")
 
     def test_an_agent_sends_up_at_most_20_loose_files_an_hour_and_a_gone_file_is_gone_for_the_bridge(self):
-        with patch.object(hub, "CHAT_FILE_LOOSE", 2):
+        with patch.object(hub, "CHAT_FILE_LOOSE", 2), patch.object(hub, "NEED_FILES_MAX", 2):     # the manager's own
             self.attach()
             self.attach()
             text, error = hub.call_tool("manager", "attach_file", {"name": "c.pdf"}, None)

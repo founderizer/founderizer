@@ -2836,12 +2836,14 @@ ATTACH_UTF16 = "a text file must be UTF-8; this one is UTF-16"
 # An agent's file that a report or a conversation message carries (CHAT-APPS.md 20, `carried`) stays as long as a file
 # of the owner's message, counted from when that message took it. A file of a steer (owner API 1.223) has no
 # ui_requests row, so it counts from its upload, which is at most ATTACH_WAIT before the steer that took it.
-# The picture of an option of a Needs-you item (owner API 1.285, attachments.need) does not go while that item has no
-# answer, whatever its age: the card would lose its pictures while the owner still chooses. After the answer it goes
-# as a carried file, counted from when the item took it.
+# A file of a Needs-you item (attachments.need: the picture of an option, owner API 1.285, or one of the item's own
+# files, B-72) does not go while that item has no answer, whatever its age: the card would lose it while the owner still
+# chooses. After the answer it stays for the whole retention, counted from the answer when that is later than the time
+# above: a card answered on day 91 still shows what the owner chose from.
 ATTACH_GOING = ("FROM attachments a LEFT JOIN ui_requests r ON r.request_id=a.message "
                 "WHERE a.kept IS NULL AND ((a.message IS NULL AND a.carried IS NULL AND a.created<?) "
-                "OR ((a.message IS NOT NULL OR a.carried IS NOT NULL) AND COALESCE(r.created, a.carried, a.created)<?))"
+                "OR ((a.message IS NOT NULL OR a.carried IS NOT NULL) AND MAX(COALESCE(r.created, a.carried, "
+                "a.created), COALESCE((SELECT n.answered FROM needs n WHERE n.id=a.need), 0))<?))"
                 " AND NOT EXISTS (SELECT 1 FROM needs n WHERE n.id=a.need AND n.answer IS NULL)")
 ATTACH_LOCK = threading.Lock()
 ATTACH_LINKS = {}                           # token -> one right to download one attachment, one time
@@ -3091,9 +3093,10 @@ def attachment_keep():
 
 def attachment_sweep(t0):
     """What the hub lets go, on its own tick. A row goes when no message carries it and its upload is older than an
-    hour, or when the message that carries it is older than the retention. A file goes when no row names it any more
-    and nothing wrote it in the last hour, so bytes that two rows share stay until the last of those rows goes, and a
-    file that no row ever named goes the same way. The log says how many, never which: a name is the owner's."""
+    hour, or when the message that carries it, and the answer of its item, are older than the retention (ATTACH_GOING). A
+    file goes when no row names it any more and nothing wrote it in the last hour, so bytes that two rows share stay
+    until the last of those rows goes, and a file that no row ever named goes the same way. The log says how many, never
+    which: a name is the owner's."""
     if t0 - float(kv_get("attachment_sweep_at") or 0) < ATTACH_SWEEP_EVERY:
         return
     kv_set("attachment_sweep_at", t0)
@@ -3103,7 +3106,8 @@ def attachment_sweep(t0):
         # an item one of whose pictures goes has no pictures any more (need_view gives all or none), and this write
         # moves the mark of its block of older rows, so that no app keeps tiles that never load (owner API 1.285)
         with transaction():
-            DB.execute(f"UPDATE needs SET pictures=NULL WHERE pictures IS NOT NULL AND id IN "
+            DB.execute(f"UPDATE needs SET pictures=NULL, card_files=NULL WHERE (pictures IS NOT NULL OR card_files "
+                       f"IS NOT NULL) AND id IN "
                        f"(SELECT a.need {ATTACH_GOING})", old)
             id_floor_rows("attachments")        # the number of a file that goes is never given again
             DB.execute(f"DELETE FROM attachments WHERE id IN (SELECT a.id {ATTACH_GOING})", old)

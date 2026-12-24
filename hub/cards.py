@@ -755,9 +755,9 @@ SIGN_IN_ASK = ('raise_needs_you with sign_in "{agent}" asks them, with the hub\'
                'open.')
 # the fields that an item with sign_in leaves out: it is no other kind of card. A title and a what_to_do, which the
 # tool's schema asks for, are taken and not shown: the hub's own words take their place, as Give's step does
-NEED_SIGN_IN_ONLY = ("options", "multi", "details", "recommended", "pictures", "needs_access", "needs_agent",
-                     "needs_level", "owner_words", "door_call", "door_host", "door_script", "github_app", "add_device",
-                     "github_key", "key_swap_server", "door_auto")
+NEED_SIGN_IN_ONLY = ("options", "multi", "details", "recommended", "pictures", "files", "needs_access",
+                     "needs_agent", "needs_level", "owner_words", "door_call", "door_host", "door_script",
+                     "github_app", "add_device", "github_key", "key_swap_server", "door_auto")
 # what a why beside the hub's step of a sign-in may not hold, because the owner would type it or open it there, nor the
 # manager's reply under that card (t_discuss_need): any "://" before the email addresses go (so also a web address whose
 # user part reads as one: "https://owner@evil.com/device"), a web address (CARD_WEBSITE), a host with a path
@@ -1104,7 +1104,17 @@ def t_raise_needs_you(agent, a):
     if pictures and (give is not None or any(a.get(kind) is not None for kind in (
             "door_call", "door_host", "github_app", "add_device", "github_key", "key_swap_server"))):
         raise ToolError("pictures go on a plain choice: leave them out of this item. Nothing was raised.")
-    why_not = chat_files_refused(agent) if pictures else None
+    # B-72: files that stand on no option. None: nothing said, so the files of its questions come by themselves
+    # (question_files); [] is the manager's own none
+    named_files = None if a.get("files") is None else picture_ids(
+        a["files"], "Nothing was raised.", "files", NEED_FILES_MAX, "pictures, or one PDF,")
+    if named_files and pictures:
+        raise ToolError("A card has pictures, one over each option, or files, which stand on no option, and never "
+                        "both: leave one of the two out. Nothing was raised.")
+    if named_files and (give is not None or any(a.get(kind) is not None for kind in (
+            "door_call", "door_host", "github_app", "add_device", "github_key", "key_swap_server"))):
+        raise ToolError("files go on a plain item: leave them out of this one. Nothing was raised.")
+    why_not = chat_files_refused(agent) if pictures or named_files else None
     if why_not:
         raise ToolError(f"Refused: {why_not}. Nothing was raised.")
     # owner feature need_talk: a short card, its long part behind Details, options that combine, and the item that
@@ -1437,7 +1447,8 @@ def t_raise_needs_you(agent, a):
             if give is None and not sign_in and not hub_kind else None
         if lacks:
             raise ToolError(lacks)
-        twin = need_twin(agent, old, title, why, todo, details, options, recommended, multi, asked_ids, ask, scope) \
+        twin = need_twin(agent, old, title, why, todo, details, options, recommended, multi, asked_ids, ask, scope,
+                         named_files) \
             if give is None and not fixed and not sign_in and not steps and not pictures and prop_arg is None \
             else None
         if twin is not None:
@@ -1525,6 +1536,14 @@ def t_raise_needs_you(agent, a):
         # and no other item takes one between this check and the take (need_takes_pictures)
         t0 = now()
         picture_files = picture_rows(pictures, card_picture(agent, t0, old), "Nothing was raised.")
+        may_show, file_sizes = card_picture(agent, t0, old, files=True), {}
+        plain = give is None and not fixed and not sign_in and not pictures
+        by_itself = question_files(agent, qus, may_show, old) if plain and named_files is None else []
+        card_files, chat_alone = question_files_fit(by_itself, may_show, file_sizes) if by_itself else (
+            picture_rows(named_files or (), may_show, "Nothing was raised.", "files", True, file_sizes), [])
+        # a list that somebody settled stays settled, also when it is empty now: with nothing kept, the next replace
+        # would take back each file of its questions that the manager had left out (question_files)
+        settled = named_files is not None or plain and old is not None and need_files_kept(old) is not None
         # owner API 1.427 (the owner, 2 December 2026: "Yes, closed fold inside Details"): keep each asking agent's
         # own words in its own field (question_quotes -> asked_questions), whole and never clipped mid-sentence,
         # instead of appending them into details. Still skipped where details already quote the whole question
@@ -1551,14 +1570,16 @@ def t_raise_needs_you(agent, a):
         if door_host:           # one job on one server is one card, and a second open card of it needs replaces
             door_card_open(door_call, door_host, asking, old)
         # one write: an app that does not draw the pictures shows the card in words, so its files stand in the chat
-        # before it, and neither the message nor the card is ever there without the other
+        # before it, and neither the message nor the card is ever there without the other; the item that it replaces
+        # is closed in the same write, so there are never two open cards, the old one without its files
         with transaction():
-            sent = card_files_to_chat(agent, title, picture_files, t0) if app_not_drawing(NEED_PICTURES) else []
+            sent = card_files_to_chat(agent, title, chat_alone + ((picture_files or card_files) if app_not_drawing(
+                NEED_PICTURES if picture_files else NEED_FILES) else []), t0)
             nid = ins("INSERT INTO needs(id,title,why,todo,raised,by,options,question,door_call,door_host,github_app,"
                       "add_device,github_key,details,multi,door_script,door_task,door_task_id,key_swap_server,give_agent,"
                       "give_level,give_repos,give_resource,recommended,pictures,sign_in_agent,sign_in_runtime,"
-                      "sign_in_server,questions,step_list,question_quotes,proposal,door_auto) "
-                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      "sign_in_server,questions,step_list,question_quotes,proposal,door_auto,card_files) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (unused_id("needs"), title, why, todo, t0, agent, options, qu["id"] if qu else None, door_call,
                        door_host, github_app, 1 if add_device else None, github_key, details or None,
                        1 if multi else None, door_script, door_task, asking["id"] if asking else None, key_swap_server,
@@ -1571,23 +1592,25 @@ def t_raise_needs_you(agent, a):
                        json.dumps([each["id"] for each in qus]) if len(qus) > 1 else None,
                        need_step_list(steps) if steps else None,
                        json.dumps(question_quotes, ensure_ascii=False) if question_quotes else None,
-                       proposal_json, door_auto))
-            need_takes_pictures(nid, picture_files, t0, old)
-        # owner feature asks: the ask that the agent named, else the ask of the item that this one replaces, else the
-        # ask of the task whose question it carries to the owner
-        if not ask and old:
-            ask = old["ask"]
-        for source in [each["task"] for each in qus] + [asking["id"] if asking else None]:
-            if not ask and source:      # the task whose question it carries, or whose run the door refused
-                asking_task = q1("SELECT ask FROM tasks WHERE id=?", (source,))
-                ask = asking_task["ask"] if asking_task else None
-        if ask:
-            q("UPDATE needs SET ask=? WHERE id=?", (ask, nid))
-        q("UPDATE needs SET fold_scope=? WHERE id=?", (scope, nid))
-        if old:                 # the old item leaves Needs you, and the record of an earlier discussion moves along
-            q("UPDATE needs SET answer=?, answered=?, answered_by=?, replaced_by=? WHERE id=? AND answer IS NULL",
-              (f"Replaced by {shown_role(agent)} with a new item: {title}", now(), agent, nid, old["id"]))
-            q("UPDATE need_talk SET need=? WHERE need=?", (nid, old["id"]))
+                       proposal_json, door_auto, json.dumps([[r["id"], *file_sizes[r["id"]]] for r in card_files]
+                                                           + [[r["id"], None, None, "chat"] for r in chat_alone])
+                       if card_files or settled else None))
+            need_takes_pictures(nid, picture_files or card_files, t0, old)
+            # owner feature asks: the ask that the agent named, else the ask of the item that this one replaces, else
+            # the ask of the task whose question it carries to the owner
+            if not ask and old:
+                ask = old["ask"]
+            for source in [each["task"] for each in qus] + [asking["id"] if asking else None]:
+                if not ask and source:      # the task whose question it carries, or whose run the door refused
+                    asking_task = q1("SELECT ask FROM tasks WHERE id=?", (source,))
+                    ask = asking_task["ask"] if asking_task else None
+            if ask:
+                q("UPDATE needs SET ask=? WHERE id=?", (ask, nid))
+            q("UPDATE needs SET fold_scope=? WHERE id=?", (scope, nid))
+            if old:                 # the old item leaves Needs you, and the record of an earlier discussion moves along
+                q("UPDATE needs SET answer=?, answered=?, answered_by=?, replaced_by=? WHERE id=? AND answer IS NULL",
+                  (f"Replaced by {shown_role(agent)} with a new item: {title}", now(), agent, nid, old["id"]))
+                q("UPDATE need_talk SET need=? WHERE need=?", (nid, old["id"]))
     if reason:
         log(agent, f"raised N-{nid} for the reason {reason}")      # what each card was for, to count them later
     if beside:                  # P7 4.2: the manager's word that it is another need, for the record of the cards
@@ -1617,10 +1640,27 @@ def t_raise_needs_you(agent, a):
     if picture_files:           # owner API 1.285: which picture stands over which option
         picks += " The card shows each picture over its option: " + ", ".join(
             f"A-{row['id']} over \"{option}\"" for row, option in zip(picture_files, json.loads(options))) + "."
-        if sent:
-            picks += (" One of the owner's apps shows this card in words alone, so the hub also put " + ", ".join(
-                f"A-{i}" for i in sent) + " in your chat with the owner, just before the card, under its title. Do "
-                "not send them again.")
+    if card_files:
+        picks += (" The card shows " + ", ".join(f"A-{r['id']}" for r in card_files) + ", which stand" +
+                  ("s" if len(card_files) == 1 else "") + " on no option.")
+    if named_files is None:     # the manager named none of them, so it reads which ones the owner does not see
+        shown = {r["id"] for r in (picture_files or card_files) + chat_alone}
+        hidden = [f"A-{r['id']}" for each in qus for r in question_pictures(each) if r["id"] not in shown]
+        if hidden:
+            picks += f" The card does not show {', '.join(hidden)}, which came with its question."
+    if chat_alone:              # a file goes to the chat one time (card_files_to_chat): `sent` has the ones of this card
+        new, before = ([f"A-{r['id']}" for r in chat_alone if (r["id"] in sent) is went] for went in (True, False))
+        picks += (" The files of its questions do not go on one card together (a PDF goes alone, and a card has at most "
+                  f"{NEED_FILES_MAX} pictures and {NEED_FILES_BYTES / 1e6:g} MB), so " + (
+                      f"the hub put {', '.join(new)} in your chat with the owner, just before the card, under its title."
+                      if new else "the card does not show them.") +
+                  (f" Sent with an earlier message already, and not again now: {', '.join(before)}." if before else "") +
+                  " Do not send them again. To show some of them on the card, raise it with replaces and files.")
+        sent = [i for i in sent if i not in {r["id"] for r in chat_alone}]
+    if sent:
+        picks += (" One of the owner's apps shows this card in words alone, so the hub also put " + ", ".join(
+            f"A-{i}" for i in sent) + " in your chat with the owner, just before the card, under its title. Do "
+            "not send them again.")
     linked = (f" It is for Q-{qu['id']}: the owner's answer goes to {qu['asker']} as the answer of Q-{qu['id']} by "
               f"itself, and if Q-{qu['id']} is answered another way or {tref(qu['task'])} ends first, N-{nid} "
               f"closes by itself. If an agent does the work first, answer Q-{qu['id']} yourself with what was done, "
@@ -1735,7 +1775,7 @@ def need_replaced(agent, nid, door_host=None):
     return need
 
 
-def need_twin(agent, old, title, why, todo, details, options, recommended, multi, asked_ids, ask, scope):
+def need_twin(agent, old, title, why, todo, details, options, recommended, multi, asked_ids, ask, scope, files=None):
     """The open plain card of `agent` that a raise with these words would only repeat, or None (plan A-604, section 2,
     "keep one current version per decision"). `old`: the card that the raise replaces, which is then the only one that
     it can repeat. A repeat is the same asker, the same questions (none, or the very same ones: two questions are never
@@ -1746,7 +1786,8 @@ def need_twin(agent, old, title, why, todo, details, options, recommended, multi
     never a twin. scope: the reason, needs_access in its own letter case, needs_level and the trimmed also as JSON, the
     same as the card's fold_scope: a second card of one job (also) folds only into one with the same also, and a card
     with none, or with a scope of an earlier form (raised before the hub kept it whole), is never a twin, as its scope
-    is not known."""
+    is not known. files: the ids that `files` of the raise names, which are those of a twin, in its order; None when it
+    says nothing of them (question_files), as the card that stays has its own."""
     def same(x, y):
         return str(x or "").strip() == str(y or "").strip()
     if not ask and old:         # as the insert of raise_needs_you inherits it
@@ -1772,6 +1813,8 @@ def need_twin(agent, old, title, why, todo, details, options, recommended, multi
                                            (row["recommended"], recommended), (row["details"], details))):
             continue
         if bool(row["multi"]) != bool(multi):
+            continue
+        if files is not None and [aid for aid, _, _ in need_files_kept(row) or ()] != list(files):
             continue
         mine = [str(o).strip() for o in json.loads(row["options"])] if row["options"] else []
         if mine != ([str(o).strip() for o in json.loads(options)] if options else []):

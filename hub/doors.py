@@ -1805,6 +1805,9 @@ def door_record_read(t0):
                    f"again. The hub reads it from its first line, after its own {top['n']}.")
         return 0
     opened = []         # the repositories that the door made, read now for the first time: door_openings
+    # what the door says of a power-off-on with no call to answer: its last line of each target in this read
+    last_word = {str(e.get("target")): e["n"] for e in rows[:DOOR_PAGE]
+                 if e.get("action") == "power-off-on" and e.get("via") == "door"}
     with transaction():
         for e in rows[:DOOR_PAGE]:
             made = e.get("made") if isinstance(e.get("made"), str) and GITHUB_FULL_NAME.fullmatch(
@@ -1820,6 +1823,15 @@ def door_record_read(t0):
                                (base + e["n"], float(e.get("ts") or t0), str(e.get("caller"))[:64],
                                 str(e.get("target"))[:120], str(e.get("action"))[:40], str(e.get("kind"))[:16],
                                 str(e.get("outcome"))[:16], str(e.get("why") or "")[:300], made, call, task)).rowcount
+            late = t0 - float(e.get("ts") or t0)
+            if added and e.get("action") == "power-off-on" and e.get("via") == "door" and \
+                    (late < 86400 or last_word[str(e.get("target"))] == e["n"]):
+                # a server that the door left off, and the end of that. Of the lines that the hub reads a day late,
+                # or of a record that it reads anew, the last one with its age: the server can be off still
+                event_rows([(manager_name(), "say", None, f"[hub] The door on a power-off-on of "
+                             f"{str(e.get('caller'))[:64]}, {str(e.get('target'))[:120]}"
+                             f"{f', {span(late)} ago' if late >= 86400 else ''}: "
+                             f"{str(e.get('why') or '')[:300]}", None)], t0)
             if added and made and str(e.get("outcome"))[:16] == "done":     # door_made's own rule
                 opened.append({"repo": made.lower(), "caller": str(e.get("caller"))[:64]})
         if opened:          # with their lines, all or none: door_open_waiting opens their records after this commit
@@ -1962,9 +1974,11 @@ def history_door(a, days, start, before):
         lines += [f"{r['caller']}'s own call{' that failed' if outcome == 'failed' else ''}: "
                   f"{r['target']} {r['action']} ({r['why'].removeprefix(said.format(r['caller']))})"
                   for r in rows if r["kind"] == "own" and r["outcome"] == outcome][-20:]
-    # an uncordon that failed leaves a node closed: its line names the node (door_targets.NODE_WORKFLOWS)
-    lines += [f"{r['caller']}'s {r['action']} that failed: {r['target']} ({r['why']})" for r in rows
-              if r["kind"] == "rule" and r["action"] in ("cordon", "uncordon") and r["outcome"] == "failed"][-20:]
+    # an uncordon that failed leaves a node closed: its line names the node (door_targets.NODE_WORKFLOWS). A
+    # power-off-on that failed can leave a server off: its line names the server. Each has its own last 20
+    for actions in (("cordon", "uncordon"), ("power-off-on",)):
+        lines += [f"{r['caller']}'s {r['action']} that failed: {r['target']} ({r['why']})" for r in rows
+                  if r["kind"] == "rule" and r["action"] in actions and r["outcome"] == "failed"][-20:]
     lines += [f"refused: {r['caller']} {r['target']} {r['action']}: {r['why']}" for r in rows
               if r["kind"] == "refused"][-20:]
     # a work key that the door could not make for itself: the calls of that account stop until it can

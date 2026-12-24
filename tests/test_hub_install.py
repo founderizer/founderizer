@@ -2561,10 +2561,12 @@ class OwnerAccess(unittest.TestCase):
         self.assertIn('read("k", "-F \\(OwnerAccessKey.comment)", ', text)
         self.assertIn('read("r", ".", ', text)
         self.keys.parent.mkdir(parents=True)
+        quoted = "'" + str(self.keys) + "'"         # as InstallPlan.quote does it, also for a name that needs no quotes
+        self.assertNotIn("'", str(self.keys))
         line = self.LINE.strip().encode()
         for what in ("-F founderizer-owner-access", "."):
             program = (step.replace("\\(name)", "k").replace("\\(what)", what)
-                       .replace("\\(file)", shlex.quote(str(self.keys))))
+                       .replace("\\(file)", quoted).replace('\\"', '"'))
             self.assertNotIn("\\", program)
             for held in (line, b"a\0b\n" + line, line + b"\n\0\0", b"Andr\xe9\n" + line, line + b" Andr\xe9"):
                 self.keys.write_bytes(held + b"\n")
@@ -2576,15 +2578,28 @@ class OwnerAccess(unittest.TestCase):
                         self.assertIn(line, said.stdout)
         self.keys.unlink()
 
-        def look(program):
+        def look(program, path="/usr/bin:/bin"):
             said = subprocess.run(["/bin/sh", "-c", program + "echo \"end:$r\""], capture_output=True, text=True,
-                                  env={"PATH": "/usr/bin:/bin"}, timeout=30)
+                                  env={"PATH": path}, timeout=30)
             return said.returncode, said.stdout
         read = (step.replace("\\(name)", "r").replace("\\(what)", ".")
-                .replace("\\(file)", shlex.quote(str(self.keys))))
+                .replace("\\(file)", quoted).replace('\\"', '"'))
         self.assertEqual(look(read), (0, "end:\n"), "a file that is not there shows nothing")
+        # An `ls` that did not run (it lacks a library, or it is no program of this machine) can say the words of an absent
+        # file, about its library or another file, with any status: no look, or a server with an old key reads as a new one.
+        broken = Path(self.root, "broken")
+        broken.mkdir()
+        library, keys = "ls: libselinux.so.1: cannot open shared object file", str(self.keys)
+        for ends, words, want in ((127, library, 14), (126, library, 14), (2, library, 14), (1, library, 14),
+                                  (2, f"ls: {keys}.old", 14), (2, f"ls: cannot access '{keys}.old'", 14),
+                                  (2, f"ls: cannot access '/mnt{keys}'", 14), (2, f"ls: {keys}", 0),
+                                  (2, f"ls: cannot access {keys}", 0), (2, f"ls: cannot access '{keys}'", 0)):
+            with self.subTest(ends=ends, words=words):
+                (broken / "ls").write_text(f'#!/bin/sh\necho "{words}: No such file or directory" >&2\nexit {ends}\n')
+                (broken / "ls").chmod(0o755)
+                self.assertEqual(look(read, f"{broken}:/usr/bin:/bin"), (want, "" if want else "end:\n"))
         whole = re.search(r'(?m)"(\[ -n .* exit 14; )"$', text).group(1).replace('\\"', '"')
-        whole = read + whole.replace("\\(InstallPlan.quote(list))", shlex.quote(str(self.keys)))
+        whole = read + whole.replace("\\(InstallPlan.quote(list))", quoted)
         self.assertNotIn("\\", whole)
         self.assertEqual(look(whole), (0, "end:\n"))
         for held, want in ((b"", (0, "end:\n")), (b"SHA256:a\n", (0, "end:SHA256:a\n")), (b"\n\n", (14, "")),

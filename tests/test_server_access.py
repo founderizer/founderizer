@@ -1366,6 +1366,51 @@ class DoorTokens(Access):
         self.assertEqual((last_record(), hub.kv_get("door_record_base")), ("/record?after=2", "3"))
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM door_record")["n"], 6)
 
+    def test_the_manager_hears_what_the_door_says_of_a_server_that_it_turned_off(self):
+        """The door goes on alone with a power-off-on that broke off (door.py, end_off_on): its words have no caller,
+        so the hub tells the manager each of them once. The words of a call go to its caller, and tell nobody."""
+        t0 = hub.now()
+
+        def line(n, **more):
+            return dict({"n": n, "ts": t0 - 5, "caller": "vps", "target": "hetzner:main", "action": "power-off-on",
+                         "kind": "rule", "outcome": "failed", "why": f"cp-{n} IS OFF", "via": "door"}, **more)
+        lines = [line(1), line(2, via="agent"), line(3, action="restart"), line(4, ts=t0 - 90000),
+                 line(5, outcome="done", why="cp-1 is on again")]
+        StubDoor.answers["/record"] = (200, {"entries": lines, "last": 5})
+        hub.DOOR.update(read_at=0.0, error=None, misses=0)
+        for later in (0, 100):                              # the hub reads its last line again
+            hub.door_sweep(t0=t0 + later)
+        said = [r["text"] for r in hub.q("SELECT text FROM events WHERE agent='manager' AND kind='say' AND "
+                                         "text LIKE '%power-off-on%' ORDER BY id")]
+        self.assertEqual(said, ["[hub] The door on a power-off-on of vps, hetzner:main: cp-1 IS OFF",
+                                "[hub] The door on a power-off-on of vps, hetzner:main: cp-1 is on again"])
+        StubDoor.answers["/record"] = (200, {"entries": [
+            line(n, action="uncordon", target="gitops:acme/cluster", via="agent") for n in range(6, 40)], "last": 39})
+        hub.door_sweep(t0=t0 + 200)
+        self.assertEqual(hub.q1("SELECT COUNT(*) c FROM door_record WHERE action='uncordon'")["c"], 34)
+        self.assertIn("vps's power-off-on that failed: hetzner:main (cp-1 IS OFF)",     # they do not push it out
+                      hub.t_see_history("manager", {"what": "door", "window": 7}))
+
+    def test_a_hub_that_was_away_for_days_still_hears_of_a_server_that_is_off(self):
+        """Of the lines that it reads that late, the last one of each target: an earlier one says what is over."""
+        t0 = hub.now()
+
+        def line(n, target, outcome, why, hours):
+            return {"n": n, "ts": t0 - hours * 3600, "caller": "vps", "target": target, "action": "power-off-on",
+                    "kind": "rule", "outcome": outcome, "why": why, "via": "door"}
+        StubDoor.answers["/record"] = (200, {"entries": [
+            line(1, "hetzner:main", "failed", "cp-1 IS OFF", 80), line(2, "hetzner:two", "failed", "cp-9 IS OFF", 79),
+            line(3, "hetzner:two", "done", "cp-9 is on again", 78),
+            line(4, "hetzner:main", "failed", "the door stops after a day: cp-1 was off", 56)], "last": 4})
+        hub.DOOR.update(read_at=0.0, error=None, misses=0)
+        for later in (0, 100):
+            hub.door_sweep(t0=t0 + later)
+        said = [r["text"] for r in hub.q("SELECT text FROM events WHERE agent='manager' AND kind='say' AND "
+                                         "text LIKE '%power-off-on%' ORDER BY id")]
+        self.assertEqual(said, ["[hub] The door on a power-off-on of vps, hetzner:two, 3 days ago: cp-9 is on again",
+                                "[hub] The door on a power-off-on of vps, hetzner:main, 2 days ago: the door stops "
+                                "after a day: cp-1 was off"])
+
     def test_a_refusal_in_the_read_that_brings_full_access_is_told(self):
         """The door's record and its word of the modes come in one read. The hub keeps the read's lines before it takes
         the word, so a root script that the door refused just before it took the owner's Full access is in the record

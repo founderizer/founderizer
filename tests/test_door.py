@@ -33,6 +33,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -143,7 +144,7 @@ def load_tests(loader, _tests, _pattern):
                                                     StoreKeyRendered, StoreKeyRecords, RepoReach, LongLines,
                                                     ErrorLines, YamlTags, RenderBoxUnit, RenderBoxLive, FolderWrites,
                                                     GitHubTree, WorkflowForm, WorkflowFormRun, Sources,
-                                                    RetiredFiles)
+                                                    RetiredFiles, PowerOffOn)
                               for name in cls.__dict__ if name.startswith("test_"))
 
 
@@ -6150,6 +6151,577 @@ def provider_http(stubs):
                 return answer
         return stubs.http(method, url, headers, data)
     return http
+
+
+class CloudServers:
+    """Hetzner's servers as they change with time, for power-off-on: a request changes a server after some seconds of
+    this stand-in's own clock, which only sleep() moves. `sent` holds each write, `log` every request."""
+    API = "https://api.hetzner.cloud/v1"
+
+    def __init__(self):
+        self.t = 1_767_000_000.0
+        self.servers = {1: "cp-1", 2: "cp-2", 3: "cp-3", 42: "web-1"}
+        self.status = dict.fromkeys(self.servers, "running")
+        self.due = []                   # (the time, the server, its next status)
+        self.shutdown, self.poweron = 20, 8         # seconds until it takes effect, None for never
+        self.answers = {}               # an action's answers in place of its effect, first to last
+        self.reads = []                 # the answers of the next reads of one server
+        self.lists = []                 # the servers of the next pages of the list, by id
+        self.per_page, self.sent, self.log = 50, [], []
+        self.slept = lambda: None       # what a test does while a call waits
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+        for at, one, status in [d for d in self.due if d[0] <= self.t]:
+            self.due.remove((at, one, status))
+            self.status[one] = status
+        self.slept()
+
+    def one(self, i):
+        return {"id": i, "name": self.servers[i], "status": self.status[i]}
+
+    def http(self, method, url, headers, data):
+        self.log.append((method, url[len(self.API):]))
+        path, _, query = url[len(self.API):].partition("?")
+        if method == "GET" and path == "/servers":
+            page = int(dict(urllib.parse.parse_qsl(query)).get("page", 1))
+            if self.lists:
+                return 200, {"servers": [self.one(i) for i in self.lists.pop(0)],
+                             "meta": {"pagination": {"next_page": page + 1 if self.lists else None}}}
+            ids, end = sorted(self.servers), page * self.per_page
+            return 200, {"servers": [self.one(i) for i in ids[end - self.per_page:end]],
+                         "meta": {"pagination": {"next_page": page + 1 if end < len(ids) else None}}}
+        i = int(path.split("/")[2])
+        if method == "GET":
+            if self.reads:
+                return self.reads.pop(0)
+            return (200, {"server": self.one(i)}) if i in self.servers else (404, {"error": {"code": "not_found"}})
+        action = path.rsplit("/", 1)[1]
+        self.sent.append((round(self.t), self.servers[i], action))
+        if self.answers.get(action):
+            return self.answers[action].pop(0)
+        after = getattr(self, action)
+        if after is not None:
+            self.due.append((self.t + after, i, "running" if action == "poweron" else "off"))
+        return 201, {"action": {"id": 13, "status": "running", "error": None}}
+
+    def actions(self):
+        return [action for _, _, action in self.sent]
+
+    @staticmethod
+    def marks(project="one", servers=((1, "cp-1"), (2, "cp-2"), (3, "cp-3"))):
+        return frozenset(hashlib.sha256(f"hetzner:{project}/{name}/{i}".encode()).hexdigest() for i, name in servers)
+
+
+class PowerOffOn(DoorCase):
+    """power-off-on through the whole door: who may call it and when, one call at a time, and a server that the door
+    turned off comes back also when the door stops in the middle, or when Hetzner does not turn it on at first."""
+    clock_at = datetime.datetime(2026, 12, 24, 1, 0, tzinfo=datetime.timezone.utc)
+
+    def setUp(self):
+        super().setUp()
+        self.cloud = CloudServers()
+        for patcher in (patch.object(door_providers, "HZ_OFF_ON", self.cloud.marks(), create=True),
+                        patch.object(door, "now", self.cloud.now), patch.object(door.time, "sleep", self.cloud.sleep)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.door.http = self.cloud.http
+
+    def off_on(self, name="cp-1", caller=ONE):
+        return self.call(caller, "hetzner:one", "power-off-on", name)
+
+    def new_door(self):
+        return door.Door(conf={"address": "127.0.0.1"}, http=self.cloud.http, ssh=self.stubs.ssh,
+                         clock=lambda: self.clock_at)
+
+    def record(self):
+        return self.door.record.after(0)
+
+    def test_the_agent_that_holds_the_project_turns_a_listed_server_off_and_on(self):
+        got = self.off_on()
+        self.assertEqual((got["ok"], got["kind"]), (True, "rule"), got)
+        self.assertIn("cp-1 is on again", got["out"])
+        self.assertEqual((self.cloud.actions(), self.cloud.status[1]), (["shutdown", "poweron"], "running"))
+        self.assertEqual(self.door.off_on(), {})
+        self.assertEqual([(e["action"], e["outcome"]) for e in self.record()], [("power-off-on", "done")])
+
+    def test_the_record_says_of_a_call_that_sent_nothing_that_it_sent_nothing(self):
+        self.off_on("web-1")
+        self.cloud.status[2] = "off"
+        self.off_on()
+        self.cloud.status[2], self.cloud.answers["shutdown"] = "running", [(423, {"error": {"message": "its words"}})]
+        self.off_on()
+        lines = self.record()
+        self.assertEqual({e["outcome"] for e in lines}, {"failed"})
+        for line, words in zip(lines, ("web-1 is none of the servers that this release lists for one, by name and id: "
+                                       "nothing was sent", "cp-2 is off: nothing was sent",
+                                       "refused to shut cp-1 down (423): nothing changed, and it still runs"),
+                               strict=True):
+            self.assertIn(words, line["why"])
+            self.assertNotIn("its words", line["why"])
+
+    def test_an_agent_without_the_project_is_refused(self):
+        got = self.off_on(caller=TWO)
+        self.assertEqual((got["ok"], got["kind"], self.cloud.log), (False, "refused", []), got)
+        got = self.off_on(caller=STRANGER)
+        self.assertEqual((got["ok"], got["kind"], self.cloud.log), (False, "refused", []), got)
+
+    def test_it_starts_only_in_its_own_hours_whatever_windows_the_owner_s_file_has(self):
+        every = json.loads(json.dumps(ACCESS))
+        every["windows"] = [{"forms": ["reboot"], "only": [["00:00", "23:59"]]}]
+        for access in (ACCESS, every):
+            self.write_access(access)
+            for hour, minute, runs in ((23, 59, False), (0, 0, True), (2, 59, True), (3, 0, False), (12, 0, False)):
+                with self.subTest(hour=hour, minute=minute, windows=len(access["windows"])):
+                    self.clock_at = datetime.datetime(2026, 12, 24, hour, minute, tzinfo=datetime.timezone.utc)
+                    del self.cloud.log[:]
+                    got = self.off_on()
+                    self.assertEqual(got["ok"], runs, got)
+                    if not runs:
+                        self.assertEqual((got["kind"], got["route"], self.cloud.log), ("refused", "window", []))
+                        self.assertIn("starts only from 00:00 to 03:00 UTC", got["why"])
+
+    def test_a_window_of_the_owner_s_holds_it_too(self):
+        data = json.loads(json.dumps(ACCESS))
+        data["windows"] = [{"hosts": ["hetzner:one"], "forms": ["reboot"], "deny": [["00:30", "01:30"]]}]
+        self.write_access(data)
+        got = self.off_on()
+        self.assertEqual((got["kind"], got["route"], self.cloud.log), ("refused", "window", []), got)
+        self.assertIn("a reboot on hetzner:one is not allowed now, inside a window of the owner's policy "
+                      "(00:30-01:30 UTC)", got["why"])           # its holder cannot read the owner's file
+
+    def test_the_owner_s_window_and_its_own_hours_hold_at_one_moment(self):
+        """A clock that moves on at each read: 23:59 is inside the owner's window alone, 00:00 inside the hours."""
+        data = json.loads(json.dumps(ACCESS))
+        data["windows"] = [{"forms": ["reboot"], "only": [["23:00", "00:00"]]}]
+        self.write_access(data)
+        first = datetime.datetime(2026, 12, 23, 23, 59, 59, 999000, tzinfo=datetime.timezone.utc)
+        times = [first]
+        self.door.clock = lambda: times.append(times[-1] + datetime.timedelta(milliseconds=1)) or times[-2]
+        got = self.off_on()
+        self.assertEqual((got["kind"], got["route"], self.cloud.log), ("refused", "window", []), got)
+
+    def test_no_window_holds_the_power_on(self):
+        """A call of 02:59: the hours end and the owner's file forbids each reboot while the server goes off. The call
+        turns it on, and so does the sweep when the door stopped in the middle."""
+        class Killed(BaseException):
+            pass
+
+        closed = json.loads(json.dumps(ACCESS))
+        closed["windows"] = [{"forms": ["reboot"], "deny": [["00:00", "23:59"]]}]
+        for stops in (False, True):
+            with self.subTest(stops=stops):
+                self.write_access(ACCESS)
+                self.clock_at = datetime.datetime(2026, 12, 24, 2, 59, tzinfo=datetime.timezone.utc)
+
+                def later():
+                    self.write_access(closed)
+                    self.clock_at = datetime.datetime(2026, 12, 24, 3, 1, tzinfo=datetime.timezone.utc)
+                    if stops and self.cloud.status[1] == "off":
+                        raise Killed
+                self.cloud.slept = later
+                if stops:
+                    with self.assertRaises(Killed):
+                        self.off_on()
+                    self.cloud.slept = lambda: None
+                    self.assertEqual(self.cloud.actions(), ["shutdown"])
+                    self.door = self.new_door()
+                    for _ in range(4):
+                        door.off_on_sweep(self.door, once=True)
+                        self.cloud.sleep(30)
+                else:
+                    self.assertTrue(self.off_on()["ok"])
+                self.assertEqual((self.cloud.actions(), self.cloud.status[1]), (["shutdown", "poweron"], "running"))
+                self.assertEqual((self.door.off_on(), self.off_on()["route"]), ({}, "window"))
+                del self.cloud.sent[:]
+
+    def test_a_second_one_is_refused_while_the_first_is_not_back(self):
+        inside = []
+
+        def second():
+            if len(inside) < 40:
+                before = list(self.cloud.log)
+                inside.append((self.off_on("cp-2"), self.off_on("cp-1")))
+                self.assertEqual(self.cloud.log, before)        # the door asked Hetzner nothing for them
+        self.cloud.slept = second
+        self.assertTrue(self.off_on()["ok"])
+        self.assertGreater(len(inside), 3)
+        for pair in inside:
+            for got in pair:
+                self.assertFalse(got["ok"])
+                self.assertIn("has not ended: nothing was sent", got["why"])
+        self.assertEqual({name for _, name, _ in self.cloud.sent}, {"cp-1"})
+        self.cloud.slept = lambda: None
+        self.assertTrue(self.off_on("cp-2")["ok"])              # and now the next one may go
+
+    def test_a_door_that_stops_in_the_middle_turns_the_server_on_when_it_is_back(self):
+        class Killed(BaseException):
+            pass
+
+        for most in range(1, 7):        # after each wait of a call that takes about 35 seconds
+            with self.subTest(waits=most):
+                waits = []
+
+                def killed():
+                    waits.append(1)
+                    if len(waits) == most:
+                        raise Killed
+                self.cloud.slept = killed
+                with self.assertRaises(Killed):
+                    self.off_on()
+                self.cloud.slept = lambda: None
+                self.cloud.sleep(40)
+                self.door = self.new_door()
+                got = self.off_on("cp-2")                       # the new door knows of the open call
+                self.assertIn("an earlier call has not ended: cp-1", got["why"])
+                self.assertNotIn("cp-2", {name for _, name, _ in self.cloud.sent})
+                for _ in range(4):
+                    door.off_on_sweep(self.door, once=True)
+                    self.cloud.sleep(30)
+                self.assertEqual((self.cloud.status[1], self.door.off_on()), ("running", {}))
+                self.assertEqual(self.cloud.actions(), ["shutdown", "poweron"])
+                last = self.record()[-1]
+                self.assertEqual((last["caller"], last["outcome"], last["via"]), ("ops-one", "done", "door"), last)
+                self.assertIn("cp-1 is on again", last["why"])
+                del self.cloud.sent[:]
+
+    def test_a_server_that_does_not_come_on_is_said_loudly_and_the_door_goes_on(self):
+        self.cloud.answers["poweron"] = [(503, "busy")] * 60
+        got = self.off_on()
+        self.assertFalse(got["ok"])
+        self.assertIn("cp-1 IS OFF", got["why"])
+        self.assertIn("Hetzner says off", got["why"])
+        [line] = self.record()
+        self.assertEqual(line["outcome"], "failed")
+        self.assertIn("cp-1 IS OFF", line["why"])
+        self.assertIn("the owner can turn it on", line["why"])
+        self.assertIn("has not ended", self.off_on("cp-2")["why"])
+        tries = len(self.cloud.sent)
+        for _ in range(100):
+            door.off_on_sweep(self.door, once=True)
+            self.cloud.sleep(30)
+        self.assertGreater(len(self.cloud.sent), tries)
+        self.assertEqual((self.cloud.status[1], self.door.off_on()), ("running", {}))
+        lines = [e for e in self.record() if e.get("via") == "door"]
+        self.assertEqual([e["outcome"] for e in lines], ["failed", "done"])     # said once more, and not 60 times
+        self.assertIn("cp-1 IS OFF", lines[0]["why"])
+        self.assertTrue(self.off_on("cp-2")["ok"])
+
+    def test_after_a_restart_the_door_says_once_that_the_server_is_off(self):
+        door.write_json(door.OFF_ON_FILE, {"hetzner:one": {"server": "cp-1", "id": 1, "agent": "ops-one", "sent": True,
+                                                           "asked": self.cloud.now()}})
+        self.cloud.status[1], self.cloud.poweron = "off", None
+        for _ in range(40):
+            door.off_on_sweep(self.door, once=True)
+            self.cloud.sleep(30)
+        self.assertEqual(set(self.cloud.actions()), {"poweron"})
+        [line] = self.record()
+        self.assertEqual((line["outcome"], line["via"]), ("failed", "door"))
+        self.assertIn("cp-1 IS OFF", line["why"])
+        self.cloud.t += door_providers.HZ_OFF_ON_END
+        door.off_on_sweep(self.door, once=True)
+        self.assertEqual(self.door.off_on(), {})
+        self.assertIn("stops after a day: cp-1 was off, and has not run since", self.record()[-1]["why"])
+
+    def test_a_door_that_stops_before_the_record_has_its_words_says_them_when_it_is_back(self):
+        """Each write that can break off: the line of the record, and the note right after it."""
+        for broken in ("record.add", "keep_off_on"):
+            for t_off, words in ((door_providers.HZ_ON_WAIT, "cp-1 IS OFF"),
+                                 (door_providers.HZ_OFF_ON_END, "after a day")):
+                with self.subTest(broken=broken, words=words):
+                    at = self.cloud.now() - t_off
+                    note = {"server": "cp-1", "id": 1, "agent": "ops-one", "sent": True, "asked": at, "off": at,
+                            "on": self.cloud.now()}
+                    door.write_json(door.OFF_ON_FILE, {"hetzner:one": note})
+                    self.cloud.status[1], before = "off", len(self.record())
+                    thing = self.door.record if broken == "record.add" else self.door
+                    with patch.object(thing, broken.rpartition(".")[2], side_effect=OSError("stopped here")):
+                        door.off_on_sweep(self.door, once=True)
+                    self.assertEqual(self.door.off_on(), {"hetzner:one": note})
+                    self.door = self.new_door()
+                    door.off_on_sweep(self.door, once=True)
+                    lines = self.record()[before:]
+                    self.assertEqual(len(lines), 1 if broken == "record.add" else 2)
+                    self.assertIn(words, lines[-1]["why"])
+
+    def test_the_words_of_a_server_that_is_off_fit_whole_in_one_field_of_the_record(self):
+        note = {"server": "a" * 40, "id": 1, "asked": 0, "state": "initializing", "no": 423,
+                "read": "no answer"}
+        for more in ({"off": 0}, {"off": 0, "seen": 600}, {}, {"seen": 600}):
+            with self.subTest(more=more):
+                _, words = door_providers.hz_overdue(dict(note, **more), 600)
+                self.assertLessEqual(len(words), door.RECORD_TEXT)
+
+    def test_the_sweep_leaves_a_call_that_runs_alone(self):
+        self.cloud.slept = lambda: door.off_on_sweep(self.door, once=True)
+        self.assertTrue(self.off_on()["ok"])
+        self.assertEqual(self.cloud.actions(), ["shutdown", "poweron"])
+        self.assertEqual(len(self.record()), 1)
+
+    def test_the_door_ends_its_call_also_when_the_agent_lost_the_project_and_waits_for_a_key(self):
+        note = {"hetzner:one": {"server": "cp-1", "id": 1, "agent": "ops-one", "sent": True, "asked": self.cloud.now()}}
+        door.write_json(door.OFF_ON_FILE, note)
+        self.cloud.status[1] = "off"
+        data = json.loads(json.dumps(ACCESS))
+        data["agents"]["ops-one"]["providers"].remove("hetzner:one")
+        self.write_access(data)
+        self.assertEqual(self.off_on("cp-2")["kind"], "refused")
+        with patch.object(self.door, "secret", side_effect=door.Refused("no value yet")):
+            door.off_on_sweep(self.door, once=True)
+        self.assertEqual((self.cloud.sent, self.door.off_on()["hetzner:one"]["server"]), ([], "cp-1"))
+        door.off_on_sweep(self.door, once=True)
+        self.cloud.sleep(30)
+        door.off_on_sweep(self.door, once=True)
+        self.assertEqual((self.cloud.status[1], self.door.off_on()), ("running", {}))
+
+    def test_the_sweep_cuts_the_power_of_no_server(self):
+        """A full disk leaves the first note behind a call that ended well: the server runs, and the sweep only
+        watches it."""
+        whole, writes = door.write_json, []
+
+        def full(path, data, *a, **more):
+            if path == door.OFF_ON_FILE:
+                writes.append(1)
+                if len(writes) > 1:
+                    raise OSError("no space left on device")
+            return whole(path, data, *a, **more)
+        with patch.object(door, "write_json", full):
+            self.assertTrue(self.off_on()["ok"])
+        self.assertEqual(self.door.off_on()["hetzner:one"]["server"], "cp-1")
+        self.door = self.new_door()                             # this one did not see the call end
+        self.assertEqual(self.door.off_on_late, {})
+        del self.cloud.sent[:]
+        for _ in range(door_providers.HZ_LATE // 30 + 2):
+            door.off_on_sweep(self.door, once=True)
+            self.cloud.sleep(30)
+        self.assertEqual((self.cloud.sent, self.cloud.status[1], self.door.off_on()), ([], "running", {}))
+        self.assertIn("the door did not see cp-1 go off, and Hetzner says that it runs", self.record()[-1]["why"])
+
+    def test_a_server_that_the_door_cannot_see_is_said_as_off_and_one_missed_read_is_not(self):
+        for blind, words in ((True, "take cp-1 as OFF"), (False, "the door did not see cp-1 go off in 5 minutes")):
+            with self.subTest(blind=blind):
+                door.write_json(door.OFF_ON_FILE, {"hetzner:one": {"server": "cp-1", "id": 1, "agent": "ops-one",
+                                                                   "asked": self.cloud.now()}})
+                before, no_key = len(self.record()), patch.object(self.door, "secret",
+                                                                  side_effect=door.Refused("no value yet"))
+                for i in range(20):
+                    with no_key if blind or i == 10 else contextlib.nullcontext():
+                        door.off_on_sweep(self.door, once=True)
+                    self.cloud.sleep(30)
+                [line] = self.record()[before:]
+                self.assertEqual((line["outcome"], line["via"]), ("failed", "door"))
+                self.assertIn(words, line["why"])
+        self.assertEqual(self.cloud.sent, [])
+
+    def test_the_sweep_takes_over_what_the_call_saw_last(self):
+        self.cloud.answers["shutdown"] = [(502, "?")]
+        self.assertIn("the door did not see cp-1 go off in 5 minutes", self.off_on()["why"])
+        with patch.object(self.door, "secret", side_effect=door.Refused("no value yet")):
+            door.off_on_sweep(self.door, once=True)             # its first read is missed: the call saw it run just now
+        self.assertIn("the door did not see cp-1 go off in 5 minutes", self.record()[-1]["why"])
+
+    def test_a_server_that_hangs_in_its_shutdown_is_watched_for_an_hour_and_then_the_next_call_may_go(self):
+        self.cloud.shutdown = None
+        got = self.off_on()
+        self.assertFalse(got["ok"])
+        self.assertIn("Hetzner says running. It cuts no power", got["why"])
+        self.cloud.sleep(30)
+        for name in ("cp-1", "cp-2"):
+            self.assertIn("an earlier call has not ended: cp-1", self.off_on(name)["why"])
+        for _ in range(door_providers.HZ_LATE // 30):
+            door.off_on_sweep(self.door, once=True)
+            self.cloud.sleep(30)
+        self.assertEqual((self.cloud.actions(), self.door.off_on()), (["shutdown"], {}))
+        lines = [e["why"] for e in self.record() if e.get("via") == "door"]
+        self.assertEqual([words[:33] for words in lines],
+                         ["the door did not see cp-1 go off ", "the door did not see cp-1 go off,"])
+        self.cloud.shutdown = 20
+        self.assertTrue(self.off_on("cp-2")["ok"])
+
+    def test_an_answer_that_breaks_off_ends_no_round_of_the_sweep(self):
+        at = self.cloud.now() - door_providers.HZ_ON_WAIT
+        door.write_json(door.OFF_ON_FILE, {"hetzner:one": {"server": "cp-1", "id": 1, "agent": "ops-one", "asked": at,
+                                                           "off": at}})
+        with patch.object(door_providers, "hz_go_on", side_effect=ValueError("half an answer")):
+            door.off_on_sweep(self.door, once=True)
+        self.assertIn("cp-1 IS OFF", self.record()[-1]["why"])
+
+    def test_the_caller_hears_of_a_server_that_is_off_also_when_the_record_takes_no_line(self):
+        self.cloud.poweron = None
+        with patch.object(self.door.record, "add", side_effect=OSError("no space left on device")):
+            got = self.off_on()
+            self.assertEqual((got["ok"], got["n"]), (False, None))
+            self.assertIn("cp-1 IS OFF", got["why"])
+            self.assertIn("could not write this in its record: report it yourself", got["why"])
+            with self.assertRaises(OSError):                    # any other call ends as before
+                self.call(ONE, "hetzner:one", "servers")
+
+    def test_a_note_that_the_sweep_cannot_write_is_kept_for_its_next_round(self):
+        """Else each round takes the server as off since now, and says nothing, or says the same line each time."""
+        at = self.cloud.now()
+        door.write_json(door.OFF_ON_FILE, {"hetzner:one": {"server": "cp-1", "id": 1, "agent": "ops-one", "asked": at}})
+        self.cloud.status[1], self.cloud.poweron = "off", None
+        with patch.object(door, "write_json", side_effect=OSError("no space left on device")):
+            for _ in range(40):
+                door.off_on_sweep(self.door, once=True)
+                self.cloud.sleep(30)
+        [line] = self.record()
+        self.assertIn("cp-1 IS OFF", line["why"])
+        self.assertNotIn("off", self.door.off_on()["hetzner:one"])
+        door.off_on_sweep(self.door, once=True)
+        self.assertEqual((set(self.door.off_on()["hetzner:one"]["said"]), len(self.record())), ({"on"}, 1))
+        self.assertEqual(self.door.off_on_late, {})
+        self.door.off_on_late["hetzner:one"] = {"server": "cp-2", "id": 2, "agent": "ops-one", "asked": at - 9}
+        door.off_on_sweep(self.door, once=True)                 # one of an earlier call is not this call's
+        self.assertEqual(self.door.off_on()["hetzner:one"]["server"], "cp-1")
+
+    def test_a_first_note_that_the_disk_refuses_leaves_nothing_behind(self):
+        with patch.object(door, "write_json", side_effect=OSError("no space left on device")):
+            self.assertIn("the disk of the door's machine took no note of this call (OSError): nothing was sent",
+                          self.off_on()["why"])
+        self.assertEqual((self.cloud.sent, self.door.off_on(), self.door.off_on_late), ([], {}, {}))
+
+    def test_nothing_goes_out_before_the_first_note_has_its_name_on_the_disk(self):
+        """The note is in its file, and its folder did not sync: a power cut of the door's machine can take it back,
+        and then a server that is off has nobody who knows of it."""
+        fsync, broken = os.fsync, [True]
+
+        def sync(fd):
+            if broken and stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("this folder does not sync")
+            return fsync(fd)
+        with patch.object(door.os, "fsync", sync):
+            self.assertIn("took no note of this call (OSError): nothing was sent", self.off_on()["why"])
+            self.assertEqual((self.cloud.sent, self.door.off_on(), self.door.off_on_late), ([], {}, {}))
+            broken.clear()
+            self.cloud.slept = lambda: broken.append(True)      # from the shutdown on, no write stops the call
+            self.assertTrue(self.off_on()["ok"])
+        self.assertEqual((self.cloud.actions(), self.door.off_on()), (["shutdown", "poweron"], {}))
+
+    def test_a_call_that_ended_with_a_full_disk_is_said_once_and_only_dropped_later(self):
+        """Neither the call's end nor the sweep's own is followed by another word or request of the sweep."""
+        whole = door.write_json
+
+        def full(path, data, *a, **more):
+            if not data and path == door.OFF_ON_FILE:
+                raise OSError("no space left on device")
+            return whole(path, data, *a, **more)
+        for by_sweep in (False, True):
+            with self.subTest(by_sweep=by_sweep):
+                del self.cloud.sent[:]
+                before = len(self.record())
+                with patch.object(door, "write_json", full):
+                    if by_sweep:
+                        whole(door.OFF_ON_FILE, {"hetzner:one": {"server": "cp-1", "id": 1, "agent": "ops-one",
+                                                                 "asked": self.cloud.now()}})
+                        self.cloud.status[1] = "off"
+                    else:
+                        self.assertTrue(self.off_on()["ok"])
+                    for _ in range(5):
+                        door.off_on_sweep(self.door, once=True)
+                        self.cloud.sleep(30)
+                    self.assertIn("hetzner:one", self.door.off_on())
+                    self.assertIn("the last call, for cp-1, has ended, and the disk", self.off_on("cp-2")["why"])
+                    sent, self.cloud.status[1] = list(self.cloud.sent), "off"   # somebody turns it off on purpose
+                    door.off_on_sweep(self.door, once=True)
+                door.off_on_sweep(self.door, once=True)
+                self.assertEqual((self.door.off_on(), self.door.off_on_late, self.cloud.sent), ({}, {}, sent))
+                self.assertEqual([e["outcome"] for e in self.record()[before:]], ["done", "failed"])    # and cp-2's
+                self.cloud.status[1] = "running"
+
+    def test_an_end_that_the_record_takes_no_line_of_asks_hetzner_nothing_more(self):
+        self.door.keep_off_on("hetzner:one", {"server": "cp-1", "id": 1, "agent": "ops-one", "asked": self.cloud.now()})
+        self.cloud.status[1] = "off"
+        with patch.object(self.door.record, "add", side_effect=OSError("no space left on device")):
+            for _ in range(4):
+                door.off_on_sweep(self.door, once=True)
+                self.cloud.sleep(30)
+            self.assertEqual((self.cloud.actions(), self.cloud.status[1]), (["poweron"], "running"))
+            self.assertIn("the last call, for cp-1, has ended, and the disk", self.off_on("cp-2")["why"])
+            self.cloud.status[1], asked = "off", len(self.cloud.log)            # somebody turns it off on purpose
+            door.off_on_sweep(self.door, once=True)
+        door.off_on_sweep(self.door, once=True)
+        self.assertEqual((len(self.cloud.log), self.door.off_on(), self.door.off_on_late), (asked, {}, {}))
+        [line] = self.record()
+        self.assertEqual((line["outcome"], line["via"]), ("done", "door"))
+        self.assertIn("cp-1 is on again", line["why"])
+
+    def test_what_the_sweep_saw_last_is_kept_also_when_the_record_takes_no_line(self):
+        self.door.keep_off_on("hetzner:one", {"server": "cp-1", "id": 1, "agent": "ops-one", "asked": self.cloud.now()})
+        self.cloud.sleep(290)
+        with patch.object(self.door.record, "add", side_effect=OSError("no space left on device")):
+            for _ in range(6):
+                door.off_on_sweep(self.door, once=True)
+                self.cloud.sleep(30)
+        with patch.object(self.door, "secret", side_effect=door.Refused("no value yet")):
+            door.off_on_sweep(self.door, once=True)             # one missed read: the last one was good
+        [line] = self.record()
+        self.assertIn("the door did not see cp-1 go off in 5 minutes", line["why"])
+
+    def test_a_line_that_broke_off_takes_no_later_line_with_it(self):
+        self.door.record.add(caller="one")
+        with open(self.root + door.RECORD_FILE, "a") as f:
+            f.write('{"caller": "tw')
+        self.door.record.add(caller="three")
+        self.door.record.add(caller="four")
+        self.assertEqual([e["caller"] for e in self.record()], ["one", "three", "four"])
+        with open(self.root + door.RECORD_FILE, "rb") as f:
+            self.assertEqual(f.read().count(b"\n"), 4)          # and a whole file gets no empty line
+
+    def test_the_note_is_on_the_disk_with_its_name(self):
+        done, fsync, replace = [], os.fsync, os.replace
+        with patch.object(door.os, "fsync", lambda fd: (done.append(stat.S_ISDIR(os.fstat(fd).st_mode)), fsync(fd))), \
+                patch.object(door.os, "replace", lambda *a: (done.append("replace"), replace(*a))):
+            self.door.keep_off_on("hetzner:one", {"server": "cp-1"})
+        self.assertEqual(done, [False, "replace", True])
+
+        def no_folder(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("this folder does not sync")
+        with patch.object(door.os, "fsync", no_folder):         # the file is in place then: the write did not fail
+            self.door.keep_off_on("hetzner:one", {"server": "cp-2"})
+        self.assertEqual(self.door.off_on(), {"hetzner:one": {"server": "cp-2"}})
+
+    def test_a_note_that_the_door_cannot_read_refuses_the_next_call(self):
+        with open(self.root + door.OFF_ON_FILE, "w") as f:
+            f.write('{"hetzner:one": {"ser')
+        got = self.off_on()
+        self.assertFalse(got["ok"])
+        self.assertIn("cannot read its note", got["why"])
+        self.assertEqual(self.cloud.sent, [])
+        for _ in range(2):                                      # and once more when it breaks again after a repair
+            with open(self.root + door.OFF_ON_FILE, "w") as f:
+                f.write('{"hetzner:one": {"ser')
+            before = len(self.record())
+            for _ in range(3):
+                door.off_on_sweep(self.door, once=True)         # the sweep goes on, and the record has it once
+            [line] = self.record()[before:]
+            self.assertEqual((line["caller"], line["outcome"]), ("door", "failed"))
+            self.assertIn("a server may be off, and the door does not know which one. It turns none on until ",
+                          line["why"])
+            self.cloud.sleep(3600)
+            for _ in range(3):
+                door.off_on_sweep(self.door, once=True)         # and once more each hour
+            self.assertEqual([e["why"] for e in self.record()[before:]], [line["why"]] * 2)
+            os.remove(self.root + door.OFF_ON_FILE)
+            door.off_on_sweep(self.door, once=True)
+
+    def test_the_service_starts_the_sweep(self):
+        started = []
+
+        class Thread:
+            def __init__(self, target=None, args=(), daemon=None):
+                started.append(target)
+
+            def start(self):
+                pass
+        with patch.object(door, "DoorServer") as server, patch.object(door.threading, "Thread", Thread):
+            server.return_value.serve_forever.side_effect = KeyboardInterrupt
+            door.serve(self.door, "127.0.0.1", 0)
+        self.assertIn(door.off_on_sweep, started)
 
 
 class MadeDeletes(DoorCase):
@@ -16419,7 +16991,8 @@ class RetiredFiles(Sources):
                       "2 Applications: argocd/gone-a, argocd/gone-b.", "git and not the cluster",
                       "makes no secret safe",
                       "the cluster has none of these Applications any more", "no workflow or script",
-                      "for no name or namespace that an ApplicationSet or a kustomization makes"):
+                      "for no Application, name or namespace that an ApplicationSet, a kustomization, a chart, another "
+                      "repository or another revision makes"):
             self.assertIn(words, got["why"])
         for words in ("inline-word", "old-key", "github.com", "by hand", "kept:"):
             self.assertNotIn(words, json.dumps(got))
@@ -16442,7 +17015,8 @@ class RetiredFiles(Sources):
 
     def test_the_owners_yes_is_to_one_file_and_its_bytes(self):
         """The bug: a yes to one card that lets another file, or other bytes, through. A change elsewhere in git asks
-        for no second card: the door made each of its checks again on the new head."""
+        for no second card: the door made each of its checks again on the new head. The next bug: it let through a list
+        of the card that is no more the one that he said yes to."""
         self.head(self.old)
         call = self.card()["call"]
         self.yes(call)
@@ -16455,8 +17029,21 @@ class RetiredFiles(Sources):
             with self.subTest(what=what):
                 self.head(dict(self.old, **more))
                 self.assertNotEqual(self.card(path)["call"], call)
+        old_too = {"_config/old/more.yaml": self.spaced("gone-a", "argocd")}
+        live_too = {"_config/live/more.yaml": self.spaced("gone-a", "argocd")}
+        for what, more in (
+                ("a live file that holds one of its Applications", live_too),
+                ("another old file that holds one", old_too),
+                ("one that holds the other", {"_config/old/more.yaml": self.spaced("gone-b", "argocd")})):
+            with self.subTest(what=what):
+                self.head(dict(self.old, **more))
+                self.assertNotEqual(self.card()["call"], call)
         self.assertEqual(self.plans, [])
-        self.head(dict(self.old, **{"README.md": "news\n"}))
+        self.head(dict(self.old, **old_too))
+        call = self.card()["call"]
+        self.head(dict(self.old, **live_too))
+        self.assertNotEqual(self.card()["call"], call)      # the same name, in the other list
+        self.head(dict(self.old, **{"README.md": "news\n", "_config/live/more.yaml": self.spaced("new", "argocd")}))
         got = self.retire()
         self.assertEqual((got["ok"], got["kind"]), (True, "approved"), got)
 
@@ -16649,6 +17236,29 @@ class RetiredFiles(Sources):
                       "one, but only as that file gives it: look at its source there."):
             self.assertIn(words, why)
 
+    def test_the_card_says_which_sources_the_door_does_not_look_into(self):
+        """The bug: an Application whose source the tree does not show can make one of the old file's Applications, and
+        the card had no word on it: it named an ApplicationSet and a kustomization alone."""
+        chart = "apiVersion: v2\nname: {}\nversion: 1.0.0\n".format
+        values = "applications:\n  gone-a:\n    namespace: argocd\n"
+        inline = "    helm:\n      valuesObject:\n        " + values.replace("\n  ", "\n          ")
+        other = SITE.replace("one-org", "other-org")
+        for what, source, more in (
+                ("a chart of a Helm repository", "  source:\n    repoURL: https://charts.example.com\n    chart: apps\n"
+                 "    targetRevision: 1.0.0\n" + inline, {}),
+                ("a chart whose dependency the tree does not hold", SITE.replace("apps/site", "charts/more"), {
+                    "charts/more/Chart.yaml": chart("more") + "dependencies:\n  - name: apps\n    version: 1.0.0\n"
+                                              "    repository: https://charts.example.com\n",
+                    "charts/more/values.yaml": "apps:\n  " + values.replace("\n  ", "\n    ")}),
+                ("a folder of another repository", other, {}),
+                ("a folder of another revision", SITE.replace("master", "v1"), {}),
+                ("a folder that is not in the tree", SITE.replace("apps/site", "not/here"), {})):
+            with self.subTest(what=what):
+                self.head(dict(self.old, **{"_config/live/more.yaml": argo_app("more", source)}, **more))
+                self.assertIn("It looks for no workflow or script that names the file, and for no Application, name or "
+                              "namespace that an ApplicationSet, a kustomization, a chart, another repository or "
+                              "another revision makes.", self.card()["why"])
+
     def test_the_card_says_that_a_set_leaves_its_applications(self):
         """The bug: the card asked for the names of the file alone. A set can go from a cluster while the Applications
         that it made stay, and the file names none of them."""
@@ -16690,6 +17300,8 @@ class RetiredFiles(Sources):
         same, unclear = "in the same namespace: {}.", "git does not say whether the cluster has it from there: {}."
         boot, at = "boot/kustomization.yaml", "_config/live/more.yaml"
         options = SITE.replace("apps/site", "boot") + "    kustomize:\n      "
+        gone = SITE.replace("apps/site", "not/here") + "    kustomize:\n      "
+        written = "namespace: team-a\n"
         listed = "resources:\n  - ../_config/live/child.yaml\n"
         taken = {"_config/live/child.yaml": argo_app("child", SITE), boot: listed}
         # the live folder by a name that the tree does not show: git does not say what such a base gives
@@ -16751,6 +17363,31 @@ class RetiredFiles(Sources):
                 ("the options of a source, for an address", self.beside("child", "team-a", dict(taken, **{
                     boot: far(address), at: argo_app("all", options + "namespace: team-a\n")})),
                  "team-a/child", unclear),
+                ("a component of another repository, for an address", self.beside("child", "team-a", dict(taken, **{
+                    boot: far(address) + "components:\n  - https://github.com/other-org/parts//team-a?ref=main\n"})),
+                 "team-a/child", unclear),
+                ("the same component in other letters", self.beside("child", "team-a", dict(taken, **{
+                    boot: far(address) + "Components:\n  - https://github.com/other-org/parts//team-a?ref=main\n"})),
+                 "team-a/child", unclear),
+                ("the options of a source whose folder is not in the tree", self.beside("child", "team-a", dict(
+                    taken, **{at: argo_app("all", gone + written)})), "team-a/child", unclear),
+                ("the same for a folder of another repository", self.beside("child", "team-a", dict(taken, **{
+                    boot: far("map.yaml"), "boot/map.yaml": PLAIN_MAP,
+                    at: argo_app("all", options.replace("one-org", "other-org") + written)})),
+                 "team-a/child", unclear),
+                ("the same for a folder of another revision", self.beside("child", "team-a", dict(taken, **{
+                    boot: far("map.yaml"), "boot/map.yaml": PLAIN_MAP,
+                    at: argo_app("all", options.replace("master", "v1") + written)})),
+                 "team-a/child", unclear),
+                ("a part of a name that such a source writes", self.beside("a-child", "argocd", dict(taken, **{
+                    "_config/live/a.yaml": argo_app("a-child", SITE),
+                    at: argo_app("all", gone + "namePrefix: a-\n")})), "argocd/a-child", unclear),
+                ("a patch of such a source", self.beside("child", "team-a", dict(taken, **{at: argo_app(
+                    "all", gone + "patches:\n        - target:\n            kind: Application\n          patch: " +
+                    """'[{"op": "replace", "path": "/metadata/namespace", "value": "team-a"}]'\n""")})),
+                 "team-a/child", unclear),
+                ("a label of such a source", self.beside("child", "argocd", dict(taken, **{at: argo_app(
+                    "all", gone + "commonLabels:\n        a: b\n")})), "argocd/child", same),
                 ("an address with no name written", self.beside("child", "argocd", dict(taken, **{
                     boot: far(address)})), "argocd/child", same),
                 ("a namespace for files of the tree alone", self.beside("child", "argocd", dict(taken, **{

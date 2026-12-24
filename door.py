@@ -129,6 +129,7 @@ SSH_KEY = STATE + "/ssh/id_ed25519"         # the door's SSH key to the second s
 AWS_TOKEN_FILE = "/opt/machine-id/jwt_svid"  # the door's own Teleport bot writes its JWT-SVID here (plan 5.4)
 RENDERED_FILE = STATE + "/rendered.json"    # the GitOps repositories whose commits this door has rendered
 SOURCES_FILE = STATE + "/sources.json"      # the Applications whose source a fix typed, until their apply passed
+OFF_ON_FILE = STATE + "/off-on.json"        # the server of each project that a power-off-on has not brought back yet
 APPROVALS_FILE = STATE + "/approvals.json"  # the owner's signed yeses for exact calls that are his, from the hub
 APPROVED_FILE = STATE + "/approved.json"    # the yeses that were used: each lets its one call through once
 APPROVAL_DAYS = 7                           # a signed yes older than this lets nothing through
@@ -688,10 +689,11 @@ def read_json(path, default):
         return default
 
 
-def write_json(path, data, mode=0o600, group=None, sync=False):
+def write_json(path, data, mode=0o600, group=None, sync=False, named=False):
     """The file, replaced whole. group: root's file for that group, set before the replace, so that no reader of the
-    group finds a file that it cannot read yet. sync: its bytes are on the disk before the replace, for a file that a
-    power cut must not leave empty."""
+    group finds a file that it cannot read yet. sync: its bytes are on the disk before the replace, and its name after
+    it, for a file that a power cut must not leave empty or old. The file is whole and in place by then, so a folder
+    that does not sync fails no write, unless the caller goes on only with the name on the disk too (named)."""
     folder = os.path.dirname(P(path))
     os.makedirs(folder, mode=0o700, exist_ok=True)
     fd, temp = tempfile.mkstemp(dir=folder, prefix=".door-")
@@ -706,6 +708,16 @@ def write_json(path, data, mode=0o600, group=None, sync=False):
                 os.fsync(f.fileno())
         os.chmod(temp, mode)
         os.replace(temp, P(path))
+        if sync:
+            try:
+                fd = os.open(folder, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                if named:
+                    raise
     finally:
         with contextlib.suppress(OSError):
             os.remove(temp)
@@ -1326,7 +1338,8 @@ def window_refusal(access, host, window, t=None):
         if window not in (w.get("forms") or []) or (w.get("hosts") and host not in w["hosts"]):
             continue
         if w.get("deny") and in_window(w["deny"], t):
-            return f"a {window} on {host} is not allowed now, inside a window of the owner's policy"
+            return f"a {window} on {host} is not allowed now, inside a window of the owner's policy " \
+                   f"({', '.join('-'.join(s) for s in w['deny'])} UTC)"
         if w.get("only") and not in_window(w["only"], t):
             return f"a {window} on {host} runs only inside its window ({', '.join('-'.join(s) for s in w['only'])} " \
                    f"UTC)"
@@ -1599,8 +1612,10 @@ class Record:
             self.last += 1
             entry = dict(entry, n=self.last, ts=round(now(), 3))
             os.makedirs(os.path.dirname(P(self.path)), mode=0o700, exist_ok=True)
-            with open(P(self.path), "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, sort_keys=True) + "\n")
+            with open(P(self.path), "ab+") as f:
+                # a line that a full disk broke off ends first: it takes no whole line with it
+                torn = f.seek(0, os.SEEK_END) and f.seek(-1, os.SEEK_END) is not None and f.read(1) != b"\n"
+                f.write(b"\n" * torn + json.dumps(entry, sort_keys=True).encode() + b"\n")
                 f.flush()
                 os.fsync(f.fileno())
             return self.last
@@ -1650,6 +1665,8 @@ class Door:
         self.lock = threading.Lock()
         self.names_lock = threading.Lock()      # one thread at a time brings the record of first names up to date
         self.host_locks, self.business_locks, self.repo_locks, self.tunnel_locks = {}, {}, {}, {}
+        self.off_on_lost = None                 # when this process last said that it cannot read off-on.json
+        self.off_on_late = {}                   # target -> a newer note than the disk's: a full disk took no write
         self.key_locks, self.key_failures = {}, {}      # one call of an account makes its work key; what failed last
         self.access_cache = (None, None)
         self.manage_peers = False         # the service enables this before it accepts a call
@@ -2162,7 +2179,10 @@ class Door:
         except (Refused, door_providers.Stop) as e:
             d = door_targets.refused(f"the door could not check this call: {e}", target=target, route="again")
         if d.kind != "refused" and d.write:
-            why = window_refusal(access, d.host or target, d.window, self.clock())
+            at = self.clock()       # one moment for both: two windows that only touch have none in common
+            why = window_refusal(access, d.host or target, d.window, at)
+            if d.hours and not in_window([d.hours], at):
+                why = f"{op} starts only from {d.hours[0]} to {d.hours[1]} UTC"
             if why:
                 d = door_targets.refused(why, target=d.target, route="window")
         if getattr(d, "hash_content", None) is not None:
@@ -2223,7 +2243,8 @@ class Door:
             ok, outcome = True, "done"
         except (Refused, door_providers.Stop) as e:
             ok, outcome, out = False, "failed", str(e)
-            ran = str(e) if isinstance(e, RunFailed) else None
+            # of a power-off-on, whether it sent anything: the words are the door's own, never a provider's answer
+            ran = str(e) if isinstance(e, RunFailed) or "off_on" in (d.plan or {}) else None
             log = e.log if isinstance(e, RunFailed) else None
             unnamed = e.recorded if isinstance(e, NoFolder) else None
         made = ((d.plan or {}).get("repo_new") or {}).get("name") if ok else None     # N3: what the call made
@@ -2235,11 +2256,17 @@ class Door:
             ran = f"{d.why}. {ran}"
         elif ran:
             ran = f"{ran}. {d.why}"
-        n = self.record.add(caller=agent, target=target, action=op, kind=d.kind, outcome=outcome,
-                            why=(unnamed or ran or (d.why if ok else said(d.why)))[:300],
-                            sha256=sha,
-                            **({"made": made} if made else {}),
-                            **noted)
+        try:
+            n = self.record.add(caller=agent, target=target, action=op, kind=d.kind, outcome=outcome,
+                                why=(unnamed or ran or (d.why if ok else said(d.why)))[:300],
+                                sha256=sha,
+                                **({"made": made} if made else {}),
+                                **noted)
+        except OSError:
+            if "off_on" not in (d.plan or {}):
+                raise
+            # the caller hears of a server that is off also when the door's disk is full
+            n, out = None, f"{out}. The door could not write this in its record: report it yourself"
         # the failed steps' log lines go to the caller alone: the repository's text, never in the record (RunFailed)
         return {"ok": ok, "kind": d.kind, "out" if ok else "why": out, "n": n, **({"log": log} if log is not None else {})}
 
@@ -2259,7 +2286,15 @@ class Door:
         """What a decision runs: a host form through its second sshd, or a provider's plan. A write on one host waits
         for the one before it, and a reboot-class call holds its business until the host answers again. A repo-new or
         a repo-delete holds its repository's lock (new-projects plan N3), runner-new its repository's and then its
-        host's (N6), and a tunnel route its tunnel's (N7)."""
+        host's (N6), and a tunnel route its tunnel's (N7). A power-off-on waits for none: it is refused."""
+        if "off_on" in (d.plan or {}):
+            lock = self.held(self.host_locks, "off-on:" + d.target)
+            if not lock.acquire(blocking=False):
+                raise Refused(f"an earlier {op} of {d.target} has not ended: nothing was sent")
+            try:
+                return door_providers.execute(d.plan, dict(self.provider_ctx(access, d.target), agent=agent))
+            finally:
+                lock.release()
         tunnel = (d.plan or {}).get("tunnel")
         if tunnel:          # N7: a tunnel's whole configuration, which a route reads and writes, one call at a time
             with self.held(self.tunnel_locks, tunnel.lower()):
@@ -2289,6 +2324,95 @@ class Door:
                         return out
                 return self.act(access, d, op, args, content)
         return self.act(access, d, op, args, content)
+
+    def off_on(self):
+        """The door's note of each power-off-on that has not ended, by target. A file that is there and cannot be read
+        is no empty one: a call that nobody knows of may have left a server off."""
+        try:
+            with open(P(OFF_ON_FILE), encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as e:
+            raise Refused(f"the door cannot read its note of the last power-off-on ({type(e).__name__})") from None
+
+    def keep_off_on(self, target, note):
+        """The note of a target, or None to drop it. What a full disk refuses stays in off_on_late for the sweep: the
+        newer note, or that the call has ended and only its note is left to drop (`done`, from end_off_on: its words
+        too). A first note that was refused does not, and it leaves the file again: its call sends nothing. It counts
+        only with its name on the disk, because a power cut that takes it back leaves a server off that nobody knows."""
+        with self.lock:
+            held = self.off_on()
+            was = held.pop(target, None)
+            if note is not None:
+                held[target] = note
+            if was is not None:
+                self.off_on_late[target] = dict(was, ended=True) if note is None else note
+            first = was is None and note is not None
+            try:
+                write_json(OFF_ON_FILE, held, sync=True, named=first)
+            except OSError:
+                if first:
+                    del held[target]
+                    with contextlib.suppress(OSError):
+                        write_json(OFF_ON_FILE, held, sync=True)
+                raise
+            self.off_on_late.pop(target, None)
+
+    def off_on_note(self, target):
+        """The note of a target, or None: the newer one in off_on_late, when that one is of the same call."""
+        note, held = self.off_on().get(target), self.off_on_late.get(target)
+        return held if note and held and held["asked"] == note["asked"] else note
+
+    def end_off_on(self):
+        """One step of each power-off-on that this door has noted and that no call runs now: the door stopped in it, or
+        the call gave up with the server off. It asks for no grant and no list any more, because the door itself turned
+        that server off. The record gets the words before the note changes: a door that stops between the two says
+        them twice, and never not at all."""
+        try:
+            targets = list(self.off_on())
+        except Refused as e:
+            if self.off_on_lost is None or now() - self.off_on_lost >= door_providers.HZ_LATE:
+                self.record.add(caller="door", target="hetzner", action="power-off-on", kind="rule", outcome="failed",
+                                via="door", why=f"{e}: a server may be off, and the door does not know which one. It "
+                                                f"turns none on until {OFF_ON_FILE} on its machine can be read again")
+                self.off_on_lost = now()
+            raise
+        self.off_on_lost = None
+        for target in targets:
+            lock = self.held(self.host_locks, "off-on:" + target)
+            if not lock.acquire(blocking=False):
+                continue
+            try:
+                note = self.off_on_note(target)
+                if note is None:
+                    continue
+                if note.get("ended"):
+                    self.keep_off_on(target, None)
+                    continue
+                done = note.get("done")         # an end that the record took no line of: only its words are left
+                try:
+                    if not done:
+                        ctx = self.provider_ctx(self.access(), target)
+                        done = door_providers.hz_go_on(
+                            note, door_providers.open_session("hetzner", ctx["credentials"], ctx), ctx)
+                except Exception as e:  # noqa: BLE001   no key now, or half an answer: the next round tries again
+                    note["read"] = "no answer"
+                    door_diag("off-on", type(e).__name__)
+                late = None if done else door_providers.hz_overdue(note, now())
+                if not done and now() - note["asked"] >= door_providers.HZ_OFF_ON_END:
+                    done = False, f"the door stops after a day: {door_providers.hz_far(note, now())}. Report it now: " \
+                                  f"the owner looks at it in Hetzner's console"
+                self.off_on_late[target] = dict(note, done=done) if done else note
+                if done or late:
+                    self.record.add(caller=note["agent"], target=target, action="power-off-on", kind="rule",
+                                    outcome="done" if done and done[0] else "failed", via="door",
+                                    why=done[1] if done else late[1])
+                if late and not done:
+                    note["said"] = dict(note.get("said", {}), **{late[0]: now()})
+                self.keep_off_on(target, None if done else note)
+            finally:
+                lock.release()
 
     def backup_head(self, access, d):
         """backup-script-install, right before its bytes go to the host: the branch still has the head that the
@@ -2708,7 +2832,9 @@ class Door:
                 "keep_key_kind": lambda mark, key: self.keep_key_kind(target, mark, key),
                 "work_key": lambda: self.work_key(target),
                 "keep_work_key": lambda made: self.keep_work_key(target, made),
-                "key_lock": self.held(self.key_locks, target), "now": now,
+                "key_lock": self.held(self.key_locks, target), "now": now, "sleep": time.sleep,
+                "off_on": lambda: self.off_on_note(target),
+                "keep_off_on": lambda note: self.keep_off_on(target, note),
                 "said": lambda action, outcome, why: self.key_said(target, action, outcome, why),
                 "keep": lambda kind, value, about=None: self.forget_minted(value) if kind == "revoked" else
                 self.keep_minted(value, about),
@@ -4763,6 +4889,7 @@ def serve(door=None, address=None, port=None):
         threading.Thread(target=vault_sweep, args=(door,), daemon=True).start()
         threading.Thread(target=host_sweep, args=(door,), daemon=True).start()
         threading.Thread(target=peer_sweep, args=(door,), daemon=True).start()
+        threading.Thread(target=off_on_sweep, args=(door,), daemon=True).start()
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
@@ -5033,6 +5160,19 @@ def host_sweep(door, once=False):
         if once:
             return
         time.sleep(60)
+
+
+def off_on_sweep(door, once=False):
+    """end_off_on every 30 seconds, in a thread of its own, from the door's start on: a door that took its own release
+    in the middle of a power-off-on turns that server on again at once."""
+    while True:
+        try:
+            door.end_off_on()
+        except Exception as e:      # noqa: BLE001
+            door_diag("off-on", type(e).__name__)
+        if once:
+            return
+        time.sleep(30)
 
 
 def item_secret(text):

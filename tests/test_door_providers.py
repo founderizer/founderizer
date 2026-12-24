@@ -5,6 +5,8 @@ answer and no request of an agent's carries the door's tokens or a key that the 
 comes later, at the plan's step X3."""
 import base64
 import calendar
+import hashlib
+import http.client
 import json
 import time
 import unittest
@@ -13,14 +15,16 @@ from unittest.mock import patch
 
 import door_providers
 import door_targets
-from test_door import ACCESS, TUNNEL, ZONE
+from test_door import ACCESS, TUNNEL, ZONE, CloudServers
+
+SHIPPED_OFF_ON = getattr(door_providers, "HZ_OFF_ON", None)     # as the code ships it, before a patch
 
 SUB = "00000000-0000-4000-8000-000000000000"
 
 
 def load_tests(loader, _tests, _pattern):
     return unittest.TestSuite(cls(name) for cls in (Backblaze, Cloudflare, GitHub, Hetzner, AWS, Azure, Tailscale,
-                                                         NotListed)
+                                                         NotListed, PowerOffOn)
                               for name in cls.__dict__ if name.startswith("test_"))
 
 
@@ -1051,6 +1055,377 @@ STS = (("POST", "https://sts.eu-central-1.amazonaws.com/"),
              "</AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"))
 SIGNED = r"^AWS4-HMAC-SHA256 Credential=ASIASESSION/\d{8}/eu-central-1/%s/aws4_request, " \
          r"SignedHeaders=%s;host;x-amz-date;x-amz-security-token, Signature=[0-9a-f]{64}$"
+
+
+class PowerOffOn(Provider):
+    """power-off-on, step by step against servers that change with time (test_door.CloudServers). What the door does
+    around it, with the hours, the grant, a second call and a restart, is test_door.PowerOffOn's."""
+    target = "hetzner:one"
+
+    def setUp(self):
+        self.cloud, self.note, self.kept = CloudServers(), None, []
+        patcher = patch.object(door_providers, "HZ_OFF_ON", self.cloud.marks(), create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def keep(self, note):
+        self.note = None if note is None else dict(note)
+        self.kept.append((len(self.cloud.sent), self.note))
+
+    def ctx(self, **more):
+        return dict({"credentials": {"secret": "ref"}, "http": self.cloud.http, "secret": lambda ref: "token",
+                     "agent": "ops-one", "now": self.cloud.now, "sleep": self.cloud.sleep,
+                     "off_on": lambda: self.note, "keep_off_on": self.keep}, **more)
+
+    def run_it(self, name="cp-1", **more):
+        d = self.decide("power-off-on", name)
+        self.assertEqual(d.kind, "rule", d.why)
+        return door_providers.execute(d.plan, self.ctx(**more))
+
+    def refuses(self, words, name="cp-1"):
+        with self.assertRaisesRegex(door_providers.Stop, words):
+            self.run_it(name)
+        self.assertEqual(self.cloud.sent, [])
+
+    def test_a_shutdown_then_power_on_after_hetzner_says_off(self):
+        d = self.decide("power-off-on", "cp-1")
+        self.assertEqual((d.kind, d.write, d.window, d.hours, d.target, d.host),
+                         ("rule", True, "reboot", ("00:00", "03:00"), "hetzner:one", None))
+        out = self.run_it()
+        self.assertEqual(self.cloud.actions(), ["shutdown", "poweron"])
+        self.assertIn("cp-1 is on again, and Hetzner says running: it ran again", out)
+        self.assertEqual((self.cloud.status[1], self.note), ("running", None))
+        self.assertEqual({name for _, name, _ in self.cloud.sent}, {"cp-1"})
+        self.assertEqual((self.kept[0][0], self.kept[0][1]["server"]), (0, "cp-1"))     # noted before the first request
+        self.assertEqual([sent for sent, note in self.kept if note and "off" in note][0], 1)    # off: before the last
+
+    def test_a_server_that_hangs_in_its_shutdown_stays_on_and_its_power_is_never_cut(self):
+        self.cloud.shutdown = door_providers.HZ_OFF_WAIT - 10
+        self.assertIn("is on again", self.run_it())
+        self.assertEqual(self.cloud.actions(), ["shutdown", "poweron"])
+        self.cloud.shutdown = None
+        for shows in ("running", "stopping"):
+            with self.subTest(shows=shows):
+                del self.cloud.sent[:]
+                self.cloud.status[1], self.note, whole = "running", None, CloudServers.http
+                self.cloud.http = lambda method, url, headers, data, shows=shows: (
+                    200, {"server": dict(self.cloud.one(1), status=shows)}) if url.endswith("/servers/1") else \
+                    whole(self.cloud, method, url, headers, data)
+                asked = self.cloud.now()
+                with self.assertRaisesRegex(door_providers.NotOn, f"did not see cp-1 go off in 5 minutes: Hetzner says "
+                                                                  f"{shows}. It cuts no power"):
+                    self.run_it()
+                self.assertEqual(self.cloud.now() - asked, 300)
+                for _ in range(100):                                    # and the sweep's steps cut none either
+                    door_providers.hz_go_on(self.note, {"base": self.cloud.API, "headers": {}}, self.ctx())
+                    self.cloud.sleep(30)
+                self.assertEqual(self.cloud.actions(), ["shutdown"])
+
+    def test_a_server_that_goes_off_unseen_is_still_turned_on(self):
+        self.cloud.shutdown = 100
+        self.cloud.reads = [(503, {})] * 14
+        self.assertIn("cp-1 is on again", self.run_it())
+        self.assertEqual(self.cloud.actions(), ["shutdown", "poweron"])
+
+    def test_every_other_server_is_refused_with_nothing_sent(self):
+        self.refuses("web-1 is none of the servers that this release lists for one", "web-1")
+        self.refuses("nowhere is none of the servers", "nowhere")
+        self.cloud.servers[9] = self.cloud.servers.pop(1)       # a new server under the old name
+        self.cloud.status[9] = "running"
+        self.refuses("cp-1 is none of the servers")
+        with patch.object(door_providers, "HZ_OFF_ON", self.cloud.marks("two")):        # the same three, elsewhere
+            self.refuses("cp-2 is none of the servers", "cp-2")
+
+    def test_the_names_and_words_that_it_takes(self):
+        for args, content in (([], None), (["cp-1", "cp-2"], None), (["cp-1/../2"], None), (["cp-1?x=1"], None),
+                              ([""], None), (["cp-1"], b"force")):
+            with self.subTest(args=args, content=content):
+                d = self.decide("power-off-on", *args, content=content)
+                self.assertEqual((d.kind, d.why), ("refused", door_providers.HZ_OFF_ON_FORM))
+        self.assertIn("never list", self.decide("power-off-on", "site-1").why)
+        for word in ("00:00 to 03:00 UTC", "other two control servers are Ready, vote in etcd and lose no CPU time",
+                     "is paused", "only after the last is Ready again in the cluster, not only running at Hetzner",
+                     "stayed Ready for 30 minutes", "not Ready 15 minutes after the call, start no other server",
+                     "It never cuts the power", "The door cannot read the cluster"):
+            self.assertIn(word, door_providers.HZ_OFF_ON_FORM)
+
+    def test_each_other_listed_server_and_the_server_itself_must_run(self):
+        for one in (1, 2, 3):
+            for status in ("off", "starting", "stopping", "initializing", "migrating", "rebuilding", "unknown", None):
+                with self.subTest(one=one, status=status):
+                    self.cloud.status[one] = status
+                    self.refuses(f"each listed server must run at Hetzner first, and cp-{one} is {status}")
+                    self.cloud.status[one] = "running"
+        self.cloud.status[42] = "off"               # a server that is not listed does not count
+        self.assertIn("cp-1 is on again", self.run_it())
+
+    def test_a_listed_server_that_is_gone_or_a_list_that_did_not_come_refuses(self):
+        del self.cloud.servers[3]
+        self.refuses("Hetzner shows 2 of the 3 listed servers")
+        self.cloud.servers[3] = "cp-3"
+        self.cloud.status[3] = "off"                # and the list shows another one twice, on two pages
+        self.cloud.lists = [[1, 2], [2, 42]]
+        self.refuses("Hetzner shows 2 of the 3 listed servers")
+        self.cloud.status[3] = "running"
+        whole = self.cloud.http
+        for answer in ((500, "no"), (200, "no JSON"), (200, {"servers": None}), (599, "cannot reach")):
+            with self.subTest(answer=answer):
+                self.cloud.http = lambda *a, answer=answer: answer
+                self.refuses("could not read the servers")
+        self.cloud.http = whole
+        self.cloud.per_page = 1                     # and it reads every page of the list
+        self.assertIn("cp-3 is on again", self.run_it("cp-3"))
+
+    def test_an_open_call_refuses_the_next_one(self):
+        self.note = {"server": "cp-2", "id": 2, "agent": "ops-one", "asked": self.cloud.now()}
+        self.refuses("an earlier call has not ended: cp-2 was asked to shut down")
+        self.note["off"] = 1
+        self.refuses("an earlier call has not ended: cp-2 was off")
+        self.assertEqual(self.cloud.log, [])
+
+    def test_a_door_that_stood_still_after_its_look_at_the_servers_sends_nothing(self):
+        """Another listed server can be down by then, and the hours can be over."""
+        keep, wait = self.keep, [61]
+
+        def slow(note):
+            keep(note)
+            self.cloud.t += wait.pop() if wait else 0
+        self.keep = slow
+        self.refuses("more than 60 seconds went by since the door looked at the servers: nothing was sent")
+        self.assertIsNone(self.note)
+        wait.append(60)
+        self.assertIn("cp-1 is on again", self.run_it())
+
+    def test_an_answer_that_breaks_off_is_no_answer_and_ends_no_call(self):
+        """http() of the door lets it through: IncompleteRead is no OSError."""
+        whole, asked = self.cloud.http, []
+
+        def cut(method, url, headers, data):
+            got = whole(method, url, headers, data)
+            asked.append(method)
+            if len(asked) > 1 and (method == "POST" or len(asked) % 3 == 0):
+                raise http.client.IncompleteRead(b"{")
+            return got
+        self.cloud.http = cut
+        self.assertIn("cp-1 is on again", self.run_it())
+        self.assertEqual((self.cloud.actions(), self.note), (["shutdown", "poweron"], None))
+
+        def none(*_):
+            raise http.client.IncompleteRead(b"{")
+        del self.cloud.sent[:]
+        self.cloud.http = none
+        self.refuses("could not read the servers of this project .599.: nothing was sent")
+
+    def test_a_shutdown_that_hetzner_refuses_changes_nothing(self):
+        for status in (401, 403, 409, 423, 429):
+            with self.subTest(status=status):
+                self.cloud.answers["shutdown"] = [(status, {"error": {"code": "x"}})]
+                with self.assertRaisesRegex(door_providers.Stop, f"refused to shut cp-1 down .{status}.: nothing"):
+                    self.run_it()
+                self.assertEqual((self.cloud.actions(), self.note), (["shutdown"], None))
+                del self.cloud.sent[:]
+
+    def test_an_unclear_answer_to_the_shutdown_ends_no_call_and_the_server_still_comes_back(self):
+        for answer in ((408, "?"), (502, "?"), (599, "?"), (201, {}), (201, "text")):
+            with self.subTest(answer=answer):
+                self.cloud.answers["shutdown"] = [answer]
+                self.cloud.due.append((self.cloud.t + 200, 1, "off"))       # Hetzner had taken it
+                self.assertIn("cp-1 is on again", self.run_it())
+                self.assertEqual(self.cloud.actions(), ["shutdown", "poweron"])
+                del self.cloud.sent[:]
+
+    def test_a_power_on_that_fails_is_sent_again(self):
+        self.cloud.answers["poweron"] = [(423, {"error": {"code": "locked"}}), (500, "no"), (599, "cannot reach")]
+        self.cloud.reads = [(599, "cannot reach"), (200, "text"), (500, {}), (200, {"server": None})]
+        out = self.run_it()
+        self.assertIn("cp-1 is on again", out)
+        self.assertIn("the door had to ask 4 times to turn it on", out)
+        self.assertEqual(self.cloud.actions(), ["shutdown"] + ["poweron"] * 4)
+        self.assertNotIn("had to ask", self.run_it())
+
+    def test_an_answer_about_another_server_is_no_answer(self):
+        """Neither its "off" nor its "running" is this server's: power on follows the first, the end the second."""
+        self.cloud.shutdown = 60
+        self.cloud.reads = [(200, {"server": dict(self.cloud.one(2), status="off")})] * 3
+        self.assertIn("cp-1 is on again", self.run_it())
+        self.assertGreaterEqual(self.cloud.sent[1][0] - self.cloud.sent[0][0], 60)
+        self.cloud.poweron = None
+        whole = self.cloud.http
+
+        def swapped(method, url, headers, data):
+            got = whole(method, url, headers, data)
+            return (200, {"server": self.cloud.one(2)}) if self.cloud.status[1] == "off" and "poweron" in \
+                self.cloud.actions()[-1:] and method == "GET" else got
+        del self.cloud.sent[:]
+        self.cloud.http = swapped
+        with self.assertRaisesRegex(door_providers.NotOn, "cp-1 IS OFF, or does not run: the door cannot read it at "
+                                                          "Hetzner .200."):
+            self.run_it()
+
+    def test_a_server_that_stays_off_is_said_plainly(self):
+        self.cloud.poweron = None
+        with self.assertRaisesRegex(door_providers.NotOn, "cp-1 IS OFF, or does not run: Hetzner says off, 10 minutes "
+                                                          "after it went off. The door tries for a day"):
+            self.run_it()
+        self.assertGreater(self.cloud.actions().count("poweron"), 15)
+        self.assertEqual(self.note["server"], "cp-1")           # the sweep goes on with it
+        self.assertNotIn("said", self.note)                     # and says it too, if this door stops before the record
+
+    def test_a_power_on_that_hetzner_refuses_is_said_with_its_answer(self):
+        self.cloud.answers["poweron"] = [(423, {"error": {"code": "locked"}})] * 60
+        with self.assertRaisesRegex(door_providers.NotOn, "Hetzner says off, and answered 423 to the door's last"):
+            self.run_it()
+
+    def test_a_server_that_does_not_go_off_is_said_plainly_and_gets_no_power_on(self):
+        self.cloud.shutdown = None
+        with self.assertRaisesRegex(door_providers.NotOn, "the door did not see cp-1 go off in 5 minutes: Hetzner "
+                                                          "says running"):
+            self.run_it()
+        self.assertEqual(self.cloud.actions(), ["shutdown"])
+        note, session = self.note, {"base": self.cloud.API, "headers": {}}
+        self.assertIsNone(door_providers.hz_go_on(note, session, self.ctx()))   # it can still go off late
+        self.cloud.sleep(door_providers.HZ_LATE)
+        ok, words = door_providers.hz_go_on(note, session, self.ctx())
+        self.assertFalse(ok)
+        self.assertIn("the door did not see cp-1 go off, and Hetzner says that it runs", words)
+        self.assertNotIn("poweron", self.cloud.actions())
+
+    def test_one_late_running_does_not_end_the_watch(self):
+        self.cloud.status[1], self.cloud.reads = "off", [(200, {"server": self.cloud.one(1)})]      # as it was before
+        self.cloud.reads[0][1]["server"]["status"] = "running"
+        note = {"server": "cp-1", "id": 1, "asked": self.cloud.now() - door_providers.HZ_LATE}
+        session = {"base": self.cloud.API, "headers": {}}
+        self.assertIsNone(door_providers.hz_go_on(note, session, self.ctx()))
+        self.assertIsNone(door_providers.hz_go_on(note, session, self.ctx()))
+        self.assertEqual(self.cloud.actions(), ["poweron"])
+        for first in ((503, {}), (200, {"server": {"id": 1, "status": "stopping"}})):       # nor the second read alone
+            with self.subTest(first=first):
+                self.cloud.status[1], self.cloud.reads = "running", [first]
+                note = {"server": "cp-1", "id": 1, "asked": self.cloud.now() - door_providers.HZ_LATE}
+                self.assertIsNone(door_providers.hz_go_on(note, session, self.ctx()))
+
+    def test_a_server_that_goes_off_late_is_turned_on(self):
+        self.cloud.shutdown = None
+        with self.assertRaises(door_providers.NotOn):
+            self.run_it()
+        self.cloud.status[1] = "off"
+        note, session = self.note, {"base": self.cloud.API, "headers": {}}
+        self.assertIsNone(door_providers.hz_go_on(note, session, self.ctx()))
+        self.cloud.sleep(30)
+        ok, words = door_providers.hz_go_on(note, session, self.ctx())
+        self.assertEqual((ok, self.cloud.actions()[-1]), (True, "poweron"), words)
+
+    def test_one_wrong_running_does_not_end_the_call(self):
+        self.cloud.poweron, whole = None, self.cloud.http
+
+        def flickers(method, url, headers, data):       # then each second read of a server that is off says running
+            got = whole(method, url, headers, data)
+            if method == "GET" and "poweron" in self.cloud.actions() and len(self.cloud.log) % 2:
+                return 200, {"server": dict(self.cloud.one(1), status="running")}
+            return got
+        self.cloud.http = flickers
+        with self.assertRaisesRegex(door_providers.NotOn, "cp-1 IS OFF"):
+            self.run_it()
+
+    def test_one_wrong_off_turns_nothing_on(self):
+        """A server that still shuts down would get a power on, run on in two reads, end the call and go off after."""
+        self.cloud.shutdown = 60
+        self.cloud.reads = [(200, {"server": dict(self.cloud.one(1), status="off")})]
+        self.assertIn("cp-1 is on again", self.run_it())
+        self.assertEqual(self.cloud.actions(), ["shutdown", "poweron"])
+        self.assertGreaterEqual(self.cloud.sent[1][0] - self.cloud.sent[0][0], 60)
+
+    def test_a_server_that_the_door_cannot_read_is_said_as_off(self):
+        self.cloud.shutdown = None
+        for since, words in ((0, "take cp-1 as OFF"), (180, "take cp-1 as OFF"),
+                             (290, "did not see cp-1 go off in 5 minutes: Hetzner says running")):  # one read of many
+            with self.subTest(since=since):
+                asked, whole = self.cloud.now(), CloudServers.http
+                self.cloud.http = lambda method, url, headers, data, asked=asked, since=since: (503, {}) if \
+                    url.endswith("/servers/1") and self.cloud.now() - asked >= since else \
+                    whole(self.cloud, method, url, headers, data)
+                with self.assertRaisesRegex(door_providers.NotOn, words) as said:
+                    self.run_it()
+                self.assertEqual("Report it now" in str(said.exception), "as OFF" in words)
+                self.assertEqual("take it as OFF" in door_providers.hz_far(self.note, self.cloud.now()),
+                                 "as OFF" in words)
+                self.note = None
+
+    def test_the_door_says_that_it_is_blind_two_minutes_after_its_last_good_read(self):
+        note = {"server": "cp-1", "id": 1, "asked": 0}
+        for more, at in (({}, 0), ({"seen": 100}, 100), ({"seen": 1000}, 1000)):
+            with self.subTest(more=more):
+                late = door_providers.hz_overdue(dict(note, said={"off": 1}, **more), at + 119)
+                self.assertIsNone(late)
+                half, words = door_providers.hz_overdue(dict(note, said={"off": 1}, **more), at + 120)
+                self.assertEqual((half, words[:18]), ("blind", "take cp-1 as OFF: "))
+        # once more when it saw the server in between, and at most once an hour
+        for seen, at, again in ((80, 9000, False), (200, 3700, True), (200, 3699, False), (3600, 3719, False),
+                                (3600, 3720, True)):
+            with self.subTest(seen=seen, at=at):
+                late = door_providers.hz_overdue(dict(note, said={"off": 1, "blind": 100}, seen=seen), at)
+                self.assertEqual(late is not None and late[0] == "blind", again)
+        asked, whole = self.cloud.now(), self.cloud.http
+        self.cloud.http = lambda method, url, *a: (503, {}) if url.endswith("/servers/1") else whole(method, url, *a)
+        with self.assertRaisesRegex(door_providers.NotOn, "take cp-1 as OFF"):
+            self.run_it()
+        self.assertEqual(self.cloud.now() - asked, 120)
+
+    def test_a_note_that_cannot_be_written_keeps_no_server_off(self):
+        def full(note):
+            if note and "off" in note:
+                raise OSError("no space left on device")
+            self.keep(note)
+        self.assertIn("cp-1 is on again", self.run_it(keep_off_on=full))
+        self.assertTrue(all("off" not in (note or {}) for _, note in self.kept))        # nothing of it was written
+
+        def full_after(note):
+            if self.cloud.sent:
+                raise OSError("no space left on device")
+            self.keep(note)
+        del self.cloud.sent[:]
+        self.assertIn("cp-1 is on again", self.run_it(keep_off_on=full_after))      # the end of the note is no failure
+        self.note = None
+        self.cloud.answers["shutdown"] = [(423, {})]
+        del self.cloud.sent[:]
+        with self.assertRaisesRegex(door_providers.Stop, "refused to shut cp-1 down"):
+            self.run_it(keep_off_on=full_after)
+        self.note = None
+
+        def full_at_first(note):
+            raise OSError("no space left on device")
+        del self.cloud.sent[:]
+        with self.assertRaisesRegex(door_providers.Stop, "took no note of this call .OSError.: nothing was sent"):
+            self.run_it(keep_off_on=full_at_first)
+        self.assertEqual(self.cloud.sent, [])                   # no note, no request
+
+    def test_one_not_found_does_not_end_the_call_and_a_server_that_is_gone_is_said(self):
+        self.cloud.reads = [(404, {"error": {"code": "not_found"}})] * 5
+        self.assertIn("cp-1 is on again", self.run_it())
+        self.cloud.slept = lambda: self.cloud.servers.pop(1, None)
+        with self.assertRaisesRegex(door_providers.NotOn, "take cp-1 as OFF: it was asked to shut down, and the door "
+                                                          "cannot read it at Hetzner .404."):
+            self.run_it()
+        self.assertEqual(self.note["server"], "cp-1")
+
+    def test_the_form_opens_no_other_write_on_a_listed_server(self):
+        self.assertEqual(self.decide("power-cycle", "cp-1").kind, "refused")
+        self.assertEqual(self.decide("change", "PUT", "/servers/1", "cp-1", content=b'{"labels": {}}').kind, "refused")
+        for action in ("shutdown", "poweroff", "poweron", "reset", "change_protection"):
+            with self.subTest(action=action):
+                d = self.decide("change", "POST", f"/servers/1/actions/{action}", content=b"{}")
+                with self.assertRaisesRegex(door_providers.Stop, "holds at Fix"):
+                    door_providers.execute(d.plan, self.ctx())
+        self.assertEqual(self.cloud.sent, [])
+
+    def test_the_release_names_three_servers_by_fingerprint_and_three_hours(self):
+        """The three as one more fingerprint: another server in the release changes this line as well."""
+        self.assertEqual(len(SHIPPED_OFF_ON), 3)
+        for mark in SHIPPED_OFF_ON:
+            self.assertRegex(mark, r"\A[0-9a-f]{64}\Z")
+        self.assertEqual(hashlib.sha256("\n".join(sorted(SHIPPED_OFF_ON)).encode()).hexdigest(),
+                         "05e768b348ed9eff0bc368f53b3437c4b12308ef0c856387ad8753f7ec22a6e2")
+        self.assertEqual(door_providers.HZ_OFF_ON_HOURS, ("00:00", "03:00"))
 
 
 class AWS(Provider):

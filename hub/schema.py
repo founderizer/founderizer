@@ -432,6 +432,9 @@ def migrate(schema_stepped=False):
                         # CHAT-APPS.md 20: the agent that sent the file up (null: the owner's), the report or the
                         # conversation message that carries it to a chat, and when that message took it
                         "agent": "TEXT", "report": "INTEGER", "cm": "INTEGER", "carried": "REAL",
+                        # B-72: the place of a card's file in its message in the chat, which keeps the order of the
+                        # card (card_files_to_chat); null for each other file, which stands by its id
+                        "place": "INTEGER",
                         # owner API 1.285: the question that took the file as one of its pictures (ask_my_requester
                         # pictures), with `carried` as the time of that take; and the Needs-you item that has it as
                         # the picture of one of its options (raise_needs_you pictures). A question's picture can have
@@ -557,6 +560,10 @@ def migrate(schema_stepped=False):
                   # owner API 1.285: the ids of the pictures of the item's options, in the order of `options`, as a
                   # JSON list (raise_needs_you pictures; attachments.need names the item back)
                   "pictures": "TEXT",
+                  # B-72: the files of the item, which stand on no option, as a JSON list of [id, width, height] in
+                  # the order of the card, so that a read of the state opens no file (need_files_kept); [id, null, null,
+                  # "chat"] is a file that stands in the chat alone, because it did not fit the card (question_files_fit)
+                  "card_files": "TEXT",
                   # Founderizer for Teams (decision D72 a): the person of a join item, which the hub sets at its raise
                   "person": "INTEGER",
                   # owner API 1.316 (need_updates): the time of the owner's message under the card while the card

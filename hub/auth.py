@@ -2239,9 +2239,12 @@ def keep_owner_computer(digest, kind, can):
 #   - each read says it again, so a restore, a new key and a new enrollment repair themselves at the next read, and a
 #     read of an app of before, which has no header, takes the word back (draws_heard).
 # The hub keeps what each app said in app_draws, with the key that the read came with and the generation, and asks
-# apps_draw(name) before it takes what only such an app shows. No word of this goes to the owner.
+# apps_draw(name) before it takes what only such an app shows. Pictures and files of an item it always takes (B-72):
+# each app gets them by its own word, and for an app that did not say it they stand in the chat before the card
+# (card_files_to_chat). No word of this goes to the owner.
 DRAWS_HEADER = "X-Fleet-Draws"
 APP_DRAWS = {"need_pictures": "pictures as the options of a Needs-you item",     # name -> what such an app draws
+             "need_files": "the files of a Needs-you item: pictures or a PDF, with no option each",     # B-72
              # the Mac only: its first answer is the owner key's signed Auto of the server (door_auto_given)
              "door_auto": "the card Set <server> back to Auto?",
              # the Mac only, and a word of readiness that opens nothing: the press still needs the signed grant itself

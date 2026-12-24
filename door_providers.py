@@ -45,6 +45,9 @@ with the rights that these forms need, which Cloudflare ends after a day, and no
     ops github:<owner> pull-request <repo> <head> <base> <title>   rule
     ops hetzner:<project> servers | server <name> | firewalls | volumes | ips
     ops hetzner:<project> power-cycle <server>                     rule, for a server that the agent holds
+    ops hetzner:<project> power-off-on <server>                    rule: off and on again, only for the servers whose
+                                                                   fingerprints the release holds (HZ_OFF_ON), one at
+                                                                   a time, from 00:00 to 03:00 UTC
     ops hetzner:<project> change <METHOD> <path> <server>          own call: a held server's firewall, protection, label
     ops hetzner:<project> change <METHOD> <path>                   own call (D25); a write that names a server only
                                                                    for a server that the agent holds at Fix
@@ -635,6 +638,15 @@ def hetzner(access, agent, project, op, args, content, lookups):
                         plan={"provider": "hetzner", "account": project, "steps": [
                             step("GET", "/servers", query={"name": args[0]}, keep="server_id", need="one_server"),
                             step("POST", "/servers/{server_id}/actions/reset")]})
+    if op == "power-off-on":
+        if len(args) != 1 or not NAME.fullmatch(args[0]) or content:
+            return refused(HZ_OFF_ON_FORM)
+        if args[0] in ((access.get("never") or {}).get("hosts") or []):
+            return refused(f"{args[0]} is on the owner's never list")
+        # the name alone says nothing yet: hz_off_on reads the project's servers, and refuses one that is not listed
+        return Decision("rule", f"{args[0]} off and on again at Hetzner, if the release lists it",
+                        target=f"hetzner:{project}", window="reboot", hours=HZ_OFF_ON_HOURS,
+                        plan={"provider": "hetzner", "account": project, "steps": [], "off_on": args[0]})
     if op == "change" and len(args) == 3:
         if args[0] not in ("POST", "PUT") or args[2] not in hz_held(access, agent):
             return refused("change takes the method, the path and the server it is for, which this agent holds at Fix")
@@ -663,6 +675,52 @@ def hetzner(access, agent, project, op, args, content, lookups):
                       "SSH key" if server_made and not (body or {}).get("ssh_keys") else None)
         return hz_disks(access, agent, d) if d.kind == "own" else d
     return refused(f"{op} is not listed for Hetzner")
+
+
+# ---- power-off-on: a listed server off and on again
+#
+# 23 December 2026. A cluster's control server lost seconds of every two minutes on its machine at Hetzner. A reset
+# (power-cycle) starts the server again on the same machine; only a server that was off can start on another one. The
+# servers of that cluster are no hosts of the door, so no agent holds one at Fix, and they stay so: this form opens no
+# other write on them. The release names each server that the form takes, and nothing else does: not the call, not the
+# access file and not the hub. So a longer list, other hours or another step is a release that the owner approved.
+#
+# Each entry is the SHA-256 of hetzner:<project>/<name>/<id>, with the id that Hetzner gave the server. The names are
+# the owner's business, which no published byte holds (publish.NEVER), and with the id in it a new server under an old
+# name is not the listed one, and a name alone cannot be tried against the entry. All entries are one group: while one
+# of them goes off and on, each other one runs.
+HZ_OFF_ON = frozenset({
+    "a244879a3470e559e67faa8e7a3eb2ee433ca2a4bfec1eb0982d3bebacf9a805",
+    "909831ae209e5365d99a0b76788f5052fe696fc1e5b13d1996574ba4d5c8cab8",
+    "ff0f5fd27c77fb436a398cef8f2807c4ec3d5e354016c9f729ee3d7b0c072592"})
+HZ_OFF_ON_HOURS = ("00:00", "03:00")    # UTC, in which a call may start, whatever windows the owner's file has
+HZ_OFF_WAIT = 300       # seconds in which the server must shut itself down, before the call ends and says so
+HZ_ON_WAIT = 600        # seconds from off in which it must run again, before the call ends and says that it is off
+HZ_LOOK = 60            # seconds from the look at the servers in which the request to shut down goes out, or none does
+HZ_AGAIN = 30           # seconds before the door sends the same request once more
+HZ_POLL = 5             # seconds between two reads of the server
+HZ_BLIND = 120          # seconds after the last good read after which the door says that it cannot see the server
+HZ_LATE = 3600          # seconds after the request to shut down in which it can still go off
+HZ_OFF_ON_END = 24 * 3600       # seconds after which the door stops trying, and says so
+HZ_OFF_ON_FORM = (
+    "power-off-on takes one argument, the name of a server that the door's release lists for this project, and no "
+    "content. It asks Hetzner to shut the server down, turns it on again once it is off and waits until Hetzner says "
+    "running, which takes 15 minutes at most. It never cuts the power: a server that does not shut itself down in 5 "
+    "minutes stays on, and the call says so. It starts from 00:00 to 03:00 UTC, outside of what the owner's windows "
+    "refuse for a reboot, while each other listed server runs at Hetzner and no earlier call is open. The power on "
+    "waits for no window. The door cannot read the cluster, so read it yourself. Before each call: "
+    "the other two control servers are Ready, vote in etcd and lose no CPU time to their machine, and nothing else "
+    "restarts a server now: the tool that reboots nodes is paused, not only without a lock. One server at a time: the "
+    "next one only after the last is Ready again in the cluster, not only running at Hetzner, and has stayed Ready "
+    "for 30 minutes. A server that runs at Hetzner can stay dark in the cluster: when it is not Ready 15 minutes "
+    "after the call, start no other server and report it, because the cluster then has no spare. When a call breaks "
+    "off with no answer, the door ends it by itself. Read server <name> every minute, and report it at once when it "
+    "does not run after 10 minutes")
+
+
+def hz_mark(project, server):
+    """The entry of HZ_OFF_ON that a server of this project would have."""
+    return hashlib.sha256(f"hetzner:{project}/{server.get('name')}/{server.get('id')}".encode()).hexdigest()
 
 
 HZ_PATH = re.compile(r"/(servers|firewalls|volumes|primary_ips|floating_ips|networks|load_balancers|certificates|"
@@ -1326,6 +1384,10 @@ class Stop(Exception):
     """A step that cannot go on: its condition failed, or the provider refused."""
 
 
+class NotOn(Stop):
+    """A power-off-on that ended with the server off, or not known to run."""
+
+
 def execute(plan, ctx):
     """Run one plan and give the text the agent reads: the provider's answers, with what the door keeps taken out."""
     provider, conf = plan["provider"], ctx["credentials"]
@@ -1340,6 +1402,8 @@ def execute(plan, ctx):
     if "app_setting" in plan:
         return azure_setting(plan, ctx)
     session = open_session(provider, conf, ctx, plan)
+    if "off_on" in plan:
+        return hz_off_on(plan, session, ctx)
     said, kept = [], {}
     for s in plan["steps"]:
         if provider == "aws":
@@ -1376,6 +1440,182 @@ def execute(plan, ctx):
             continue
         said.append(short(answer, 4000))
     return "\n".join(said) or "done"
+
+
+def hz_ask(session, ctx, method, path):
+    """(status, the answer as a dict) of one request to Hetzner: a text or a list in place of an object is empty. An
+    answer that broke off is no answer (599), as one that never came: the call goes on, and its caller hears its end."""
+    try:
+        status, answer = ctx["http"](method, session["base"] + path, dict(session["headers"]), None)
+    except Exception:  # noqa: BLE001   an answer cut short (http.client.IncompleteRead) or any other fault
+        return 599, {}
+    return status, answer if isinstance(answer, dict) else {}
+
+
+def hz_servers(session, ctx):
+    """Every server of the project, over all pages. A page that did not come is no list."""
+    found, page = [], 1
+    while page:
+        status, answer = hz_ask(session, ctx, "GET", f"/servers?per_page=50&page={page}")
+        if status != 200 or not isinstance(answer.get("servers"), list):
+            raise Stop(f"the door could not read the servers of this project ({status}): nothing was sent")
+        found += [s for s in answer["servers"] if isinstance(s, dict)]
+        meta = answer.get("meta")
+        pages = meta.get("pagination") if isinstance(meta, dict) else None
+        after = pages.get("next_page") if isinstance(pages, dict) else None
+        page = after if type(after) is int and page < after <= 40 else None
+    return found
+
+
+def hz_off_on(plan, session, ctx):
+    """One listed server off and on again. It sends nothing before every check of this moment holds, and it notes the
+    server in the door's state before its first request, so that a door that stops here ends the call when it is back
+    (door.off_on_sweep). door.run lets one call of a project in at a time."""
+    project, name = plan["account"], plan["off_on"]
+    note = ctx["off_on"]()
+    if note and (note.get("ended") or note.get("done")):
+        raise Stop(f"the last call, for {note['server']}, has ended, and the disk of the door's machine took no note "
+                   f"of that: it is full. The next call can go when it has room: nothing was sent")
+    if note:
+        far = hz_far(note, ctx["now"]())
+        raise Stop(f"an earlier call has not ended: {far}. The door ends it by itself: nothing was sent")
+    looked = ctx["now"]()
+    listed = [s for s in hz_servers(session, ctx) if hz_mark(project, s) in HZ_OFF_ON]
+    one = next((s for s in listed if s["name"] == name), None)
+    if one is None:
+        raise Stop(f"{name} is none of the servers that this release lists for {project}, by name and id: nothing "
+                   f"was sent. {HZ_OFF_ON_FORM}")
+    shown = {hz_mark(project, s) for s in listed}       # a list that moves between two pages can show one server twice
+    if shown != HZ_OFF_ON:
+        raise Stop(f"Hetzner shows {len(shown)} of the {len(HZ_OFF_ON)} listed servers: a server that was made new "
+                   f"takes a new release. Nothing was sent")
+    waits = sorted(f"{s['name']} is {str(s.get('status'))[:40]}" for s in listed if s.get("status") != "running")
+    if waits:
+        raise Stop(f"each listed server must run at Hetzner first, and {', '.join(waits)}: nothing was sent")
+    note = {"server": name, "id": one["id"], "agent": ctx["agent"], "asked": ctx["now"]()}
+    try:
+        ctx["keep_off_on"](note)
+    except OSError as e:
+        raise Stop(f"the disk of the door's machine took no note of this call ({type(e).__name__}): nothing was "
+                   f"sent") from None
+    if ctx["now"]() - looked > HZ_LOOK:     # the door stood still: another server can be down by now
+        hz_keep(ctx, None)
+        raise Stop(f"more than {HZ_LOOK} seconds went by since the door looked at the servers: nothing was sent. Send "
+                   f"the call again")
+    status, _ = hz_ask(session, ctx, "POST", f"/servers/{one['id']}/actions/shutdown")
+    if hz_no(status):
+        hz_keep(ctx, None)
+        raise Stop(f"Hetzner refused to shut {name} down ({status}): nothing changed, and it still runs")
+    while True:
+        done = hz_go_on(note, session, ctx)
+        if done and done[0]:
+            hz_keep(ctx, None)
+            return done[1]
+        late = (None, done[1]) if done else hz_overdue(note, ctx["now"]())
+        if late:                # the note stays: the door's sweep goes on with the server, and says this once more
+            hz_keep(ctx, note)
+            raise NotOn(late[1])
+        ctx["sleep"](HZ_POLL)
+
+
+def hz_no(status):
+    """True for a clear no of Hetzner. Any other answer than a yes can be a yes that did not arrive."""
+    return 400 <= (status or 0) < 500 and status != 408
+
+
+def hz_keep(ctx, note):
+    """The door's note of the server, or None to drop it. A full disk stops no step here: the first note is on the disk
+    before the first request, and the door's sweep goes on from that one."""
+    with contextlib.suppress(Exception):
+        ctx["keep_off_on"](note)
+
+
+def hz_state(note, session, ctx):
+    """One read of the noted server: its status, or None for an answer that is not about this server."""
+    status, answer = hz_ask(session, ctx, "GET", f"/servers/{note['id']}")
+    one = answer.get("server")
+    state = one.get("status") if status == 200 and isinstance(one, dict) and one.get("id") == note["id"] else None
+    note["read"] = status
+    if state:
+        note["state"], note["seen"] = str(state)[:40], ctx["now"]()
+    return state
+
+
+def hz_go_on(note, session, ctx):
+    """One step of a noted call: a read of the server, and the one request that it needs now. None while the call goes
+    on, else (True when the server is on again, the words of its end), and the caller drops the note. The door powers a
+    server on only when Hetzner said that it is off, and says that it is on again only when it ran after that. Each of
+    the two, and each end, takes two reads in a row, and a 404 is no end: one wrong answer must not leave a server off.
+    It never cuts the power: between the last look and the cut, somebody else can have turned the server on again."""
+    state, at, name = hz_state(note, session, ctx), ctx["now"](), note["server"]
+    if "off" not in note:
+        if state == "off":
+            ctx["sleep"](HZ_POLL)
+            if hz_state(note, session, ctx) != "off":
+                return None
+            note["off"] = round(at)
+            hz_keep(ctx, note)      # before the power on: a door that stops right after it knows why the server runs
+        elif state == "running" and at - note["asked"] >= HZ_LATE:
+            ctx["sleep"](HZ_POLL)
+            if hz_state(note, session, ctx) != "running":
+                return None
+            return False, f"the door did not see {name} go off, and Hetzner says that it runs. Check it in the " \
+                          f"cluster, because it was asked to shut down. The door watches it no more"
+        else:
+            return None
+    if state == "off":
+        if at - note.get("on", 0) >= HZ_AGAIN:
+            note["on"], note["tries"] = round(at), note.get("tries", 0) + 1
+            said, _ = hz_ask(session, ctx, "POST", f"/servers/{note['id']}/actions/poweron")    # the reads say the rest
+            note["no"] = said if said >= 300 else None
+            hz_keep(ctx, note)
+        return None
+    if state != "running":
+        return None
+    ctx["sleep"](HZ_POLL)
+    if hz_state(note, session, ctx) != "running":
+        return None
+    how = f"the door had to ask {note['tries']} times to turn it on, and " if note.get("tries", 0) > 1 else ""
+    return True, f"{name} is on again, and Hetzner says running: {how}it ran again {round(at - note['off'])} " \
+                 f"seconds after it was off. Running is not Ready: read it in the cluster, and start no other server " \
+                 f"before it is Ready there and has stayed so for 30 minutes"
+
+
+def hz_blind(note, at):
+    """True when the door has had no good read of the noted server for a while: it can be off, and nobody sees it."""
+    return at - note.get("seen", note["asked"]) >= HZ_BLIND
+
+
+def hz_far(note, at):
+    """How far a noted call is, in words."""
+    if "off" in note:
+        return f"{note['server']} was off, and has not run since"
+    if hz_blind(note, at):
+        return f"{note['server']} was asked to shut down, and the door cannot read it at Hetzner: take it as OFF"
+    return f"{note['server']} was asked to shut down, and has not been off yet"
+
+
+def hz_overdue(note, at):
+    """(which half, the words) of a noted call that takes longer than it may, or None. The door goes on with the call
+    all the same. note["said"] holds the halves that the door's sweep has said, each with its time: that it cannot
+    read the server is said once more when good reads came between, and at most once an hour."""
+    name, blind = note["server"], hz_blind(note, at)
+    half, since, most = ("on", note["off"], HZ_ON_WAIT) if "off" in note else \
+        ("blind", note.get("seen", note["asked"]), HZ_BLIND) if blind else ("off", note["asked"], HZ_OFF_WAIT)
+    said = note.get("said", {}).get(half)
+    if at - since < most or said and not (half == "blind" and since > said and at - said >= HZ_LATE):
+        return None
+    says = f"the door cannot read it at Hetzner ({note.get('read')})" if blind else f"Hetzner says {note.get('state')}"
+    if note.get("no"):
+        says += f", and answered {note['no']} to the door's last request"
+    now_do = "Report it now: beside the door, only the owner can turn it on, in Hetzner's console"
+    if half == "on":
+        return half, f"{name} IS OFF, or does not run: {says}, {most // 60} minutes after it went off. The door " \
+                     f"tries for a day. {now_do}"
+    if half == "blind":
+        return half, f"take {name} as OFF: it was asked to shut down, and {says}. The door tries for a day. {now_do}"
+    return half, f"the door did not see {name} go off in {most // 60} minutes: {says}. It cuts no power. The server " \
+                 f"can still go off: the door watches it for an hour, and turns it on then"
 
 
 def cf_rows(answer):

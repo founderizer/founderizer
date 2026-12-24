@@ -2098,10 +2098,12 @@ def unread_kustomization(kustomize):
     return None
 
 
-def bases_shown(kustomize):
-    """True when the tree shows each base of each kustomization: a file of it, or one of its Kustomize folders. Where it
-    does not (an address, a file that is not there, a path that the box does not follow), git does not say which
-    objects the kustomization takes. Kustomize reads its keys in any case, so they count so here."""
+def bases_hidden(kustomize):
+    """The keys of KUSTOMIZE_BASES with a base that the tree does not show as a file of it or one of its Kustomize
+    folders: an address, a file that is not there, a path that the box does not follow. Git does not say then which
+    objects the kustomization takes, and for a component also not which names it writes. Kustomize reads its keys in any
+    case, so they count so here."""
+    hidden = set()
     for folder, doc in kustomize.docs.items():
         for key, items in doc.items():
             if str(key).casefold() not in KUSTOMIZE_BASES or items is None:
@@ -2110,8 +2112,8 @@ def bases_shown(kustomize):
                 path = inside(folder, item)
                 if path is None or ADDRESS.match(item) or \
                         path not in kustomize.files and not is_file(kustomize.tree, path):
-                    return False
-    return True
+                    hidden.add(str(key).casefold())
+    return hidden
 
 
 def retired(own, apps, ends, path, wanted, held, kustomize):
@@ -2135,11 +2137,13 @@ def retired(own, apps, ends, path, wanted, held, kustomize):
     if any(kustomize.unit(folder) and changes_application(kustomize, folder, files) for folder in kustomize.files):
         raise Held(f"a kustomization of the repository {changed}")
     # True when Kustomize gives an Application of another file a namespace or a name that the file does not write, or
-    # can give one to an Application of a base that the tree does not show
-    leaves, shown = KUSTOMIZE_LEAVES - KUSTOMIZE_NAMES, bases_shown(kustomize)
+    # can give one to an Application of a base that the tree does not show. A source's own options count for any folder:
+    # it can be of another repository or revision, or not in the tree
+    leaves, hidden = KUSTOMIZE_LEAVES - KUSTOMIZE_NAMES, bases_hidden(kustomize)
     plain = {key.casefold() for key in leaves}
     moved = any(changes_application(kustomize, folder, files, leaves=leaves) for folder in kustomize.files) or \
-        not shown and any(str(key).casefold() not in plain for doc in kustomize.docs.values() for key in doc)
+        "components" in hidden or \
+        hidden and any(str(key).casefold() not in plain for doc in kustomize.docs.values() for key in doc)
 
     def called(app):
         meta = app.get("metadata") if isinstance(app.get("metadata"), dict) else {}
@@ -2164,9 +2168,7 @@ def retired(own, apps, ends, path, wanted, held, kustomize):
             if isinstance(options, dict) and options.get("patches") and \
                     changes_application(kustomize, folder, files, patched=True):
                 raise Held(f"{name} {changed}")
-            moved = moved or isinstance(options, dict) and (
-                bool(KUSTOMIZE_NAMES & set(options)) and changes_application(kustomize, folder, files, patched=True) or
-                not shown and bool((KUSTOMIZE_NAMES | {"patches"}) & set(options)))
+            moved = moved or isinstance(options, dict) and bool((KUSTOMIZE_NAMES | {"patches"}) & set(options))
             for value in named_values(source):
                 if not isinstance(value, str):
                     raise Held(f"{name} takes values from a file that only a cluster knows")

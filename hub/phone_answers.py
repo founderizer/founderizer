@@ -38,14 +38,17 @@ SQLITE_INT_MAX = 2 ** 63 - 1     # the largest id that SQLite binds
 # press stays.
 DECISION_KEYS = ("title", "why", "details", "todo", "options", "multi", "kind", "door_call", "door_host", "door_auto",
                  "door_script", "github_app", "add_device", "give_agent", "give_level", "give_repos", "give_resource",
-                 "run_command", "run_on", "proposal", "secret", "team_plan", "pictures", "step_list", "conversation")
+                 "run_command", "run_on", "proposal", "secret", "team_plan", "pictures", "card_files", "step_list",
+                 "conversation")
 
 
 def decision_version(need):
     """The card's decision version: 16 hex digits of what it asks and what its options do (DECISION_KEYS), which the
-    phone gives back with a press and the hub compares for equality alone. A row or a dict."""
+    phone gives back with a press and the hub compares for equality alone. A row or a dict. A card that holds nothing in
+    `card_files` has the version that it had before that column was there (B-72), so a press of a card that was open
+    when the hub took the column still counts."""
     keys = need.keys()
-    said = {k: need[k] for k in DECISION_KEYS if k in keys}
+    said = {k: need[k] for k in DECISION_KEYS if k in keys and (k != "card_files" or need[k] is not None)}
     return hashlib.sha256(json.dumps(said, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
@@ -77,8 +80,8 @@ def ping_buttons(need, seal, reply, buttons):
 
 def phone_buttons_ok(need):
     """Whether a ping may carry the card's options as buttons, apart from the length of their words (ping_payload):
-    not for a card that carries its grant, the door's card of a run, a card with pictures, a card whose first option
-    starts on the Mac, a card with steps, a card of several choices, or a card with a draft email."""
+    not for a card that carries its grant, the door's card of a run, a card with pictures or files, a card whose first
+    option starts on the Mac, a card with steps, a card of several choices, or a card with a draft email."""
     keys = need.keys()
     # the lane "Give on a card": no buttons for an item that carries its grant, whose Give the phone does not press;
     # the lane "Give on the iPhone" (owner API 1.247): none for the door's card of a run either, whose Run it once
@@ -87,7 +90,7 @@ def phone_buttons_ok(need):
     door_run = "door_host" in keys and need["door_host"]
     # owner API 1.285: and none for an item with pictures. A button on a notice shows words alone, and the owner must
     # not choose an ad that they did not see: a tap opens the card, which shows the pictures.
-    pictured = "pictures" in keys and need["pictures"]
+    pictured = "pictures" in keys and need["pictures"] or need_files_kept(need)      # and one with files (B-72)
     # and none for a GitHub App card or an Add device card, whose first option starts on the Mac (a GitHub page, the
     # Add device picture): a press of it on the lock screen closed the card and started nothing; nor for the card
     # "Set <server> back to Auto?", whose first option only the owner key on the Mac signs (a phone's press is a 409)

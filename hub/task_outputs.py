@@ -1136,7 +1136,7 @@ def t_ask_my_requester(agent, a):
     why = chat_files_refused(agent) if ids else None
     if why:
         raise ToolError(f"Refused: {why}. Nothing was asked.")
-    pictures = picture_rows(ids, own_picture(agent, t0), "Nothing was asked.")
+    pictures = picture_rows(ids, own_picture(agent, t0), "Nothing was asked.", pdf=True)
     held = json.dumps([row["id"] for row in pictures]) if pictures else None
     with_them = picture_words(pictures)
     if shell_off(agent):        # people.apart went off after this call was let through: its free words go nowhere

@@ -385,12 +385,11 @@ TOOLS = [
                         "repository at deploy. Leave it out when any level of it does."},
         # owner API 1.285; tools_for takes the field away from a session that can send no file up
         "pictures": {"type": "array", "items": {"type": "string"}, "maxItems": NEED_PICTURES_MAX,
-                     "description": f"Pictures that your requester must see to answer, for example the designs to "
-                                    f"choose between: at most {NEED_PICTURES_MAX}, each a PNG or JPEG picture that "
-                                    f"you sent up with attach_file in the last hour, at most "
+                     "description": f"Pictures that your requester must see to answer, such as the designs to "
+                                    f"choose between, or one PDF: at most {NEED_PICTURES_MAX}, each a PNG or JPEG "
+                                    f"that you sent up with attach_file in the last hour, at most "
                                     f"{NEED_PICTURE_BYTES / 1e6:g} MB and {NEED_PICTURE_SIDE:,} pixels a side, by its "
-                                    f"id, for example [\"A-41\", \"A-42\"]. Say in the question which picture is "
-                                    f"which. Your requester sees each one with read_attachment."},
+                                    f"id, for example [\"A-41\"]. Say in the question which is which."},
         # owner API 1.432; tools_for strips this while an app does not draw proposals
         "proposal": {"type": "object",
                      "description": "Card proposal (no default): {kind:'change',where,changes:[{name,old,new}]}, the "
@@ -1000,15 +999,19 @@ TOOLS = [
         # owner API 1.285; an app of the owner's that does not draw them has the files in the chat (card_files_to_chat)
         "pictures": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": NEED_PICTURES_MAX,
                      "description": f"One picture for each option, in the order of options, when the owner chooses "
-                                    f"between things that they must see (ads, designs): 1 to {NEED_PICTURES_MAX} "
-                                    f"ids, for example [\"A-41\", \"A-42\", \"A-43\"]. Each is a PNG or JPEG "
-                                    f"picture of at most {NEED_PICTURE_BYTES / 1e6:g} MB and {NEED_PICTURE_SIDE:,} "
-                                    f"pixels a side: one that you sent up with attach_file in the last hour, or a "
-                                    f"picture of a question that is with you. Look at each one with read_attachment "
-                                    f"first. Each option's words name its picture, so that "
-                                    f"the answer reads right with no picture: \"Dark, the bottle\", never \"Option "
-                                    f"1\". With pictures, one option is enough. Not on an item with needs_agent, "
-                                    f"door_call, door_host, github_app, add_device, github_key or key_swap_server."},
+                                    f"between things that they must see: 1 to {NEED_PICTURES_MAX} ids, for example "
+                                    f"[\"A-41\", \"A-42\"]. Each is a PNG or JPEG picture of at most "
+                                    f"{NEED_PICTURE_BYTES / 1e6:g} MB and {NEED_PICTURE_SIDE:,} pixels a side: one "
+                                    f"that you sent up with attach_file in the last hour, or a picture of a question "
+                                    f"that is with you. Look at each one with read_attachment first. Each option's "
+                                    f"words name its picture, so the answer reads right without it: \"Dark, the "
+                                    f"bottle\", never \"Option 1\". With pictures, one option is enough. Only on a "
+                                    f"plain choice."},
+        # B-72: the files that stand on no option (question_files, need_files_view)
+        "files": {"type": "array", "items": {"type": "string"}, "maxItems": NEED_FILES_MAX,
+                  "description": f"What the owner must see, on no option: at most {NEED_FILES_MAX} pictures with the "
+                                 f"limits of pictures, or one PDF. A question's files come by themselves: give "
+                                 f"files only to choose, or [] for none. Never with pictures."},
          # owner API 1.432; tools_for strips this while an app does not draw proposals
          "proposal": {"type": "object",
                       "description": "Proposal (omit if question_id has one): {kind:'change',where,"
@@ -3130,10 +3133,11 @@ def tools_for(agent, context=None, cut=True):
     # refuses it there all the same.
     # Owner API 1.285: nor has its ask_my_requester any `pictures`, which are files of the agent's too.
     if shell_off(agent) or (not chat and not any(t["name"] == "attach_file" for t in tools)):
-        gone = dict({name: "files" for name in CHAT_FILE_TOOLS}, **{name: "pictures" for name in PICTURE_TOOLS})
+        gone = dict({name: ("files",) for name in CHAT_FILE_TOOLS}, ask_my_requester=("pictures",),
+                    raise_needs_you=("pictures", "files"))
         tools = [dict(t, inputSchema=dict(t["inputSchema"], properties={k: v for k, v in
                                                                          t["inputSchema"]["properties"].items()
-                                                                         if k != gone[t["name"]]}))
+                                                                         if k not in gone[t["name"]]}))
                  if t["name"] in gone else t for t in tools]
     # The guard of an item's steps (owner API 1.404): raise_needs_you has no `steps`, and no word of them in
     # what_to_do, while the app on the owner's computer or the app on one owner device did not say that it draws them
@@ -3171,7 +3175,8 @@ def tools_for(agent, context=None, cut=True):
     # that tool: no other session reads of a field that it does not have.
     takes = [t["name"] for t in tools if t["name"] in PICTURE_TOOLS and "pictures" in t["inputSchema"]["properties"]]
     if takes:
-        more = {"attach_file": PICTURES_ALSO.format(" or of ".join(takes)), "ask_my_requester": PICTURES_WHEN}
+        more = {"attach_file": PICTURES_ALSO.format(" or in ".join(f"{PICTURE_TOOLS[n]} of {n}" for n in takes)),
+                "ask_my_requester": PICTURES_WHEN}
         tools = [dict(t, description=t["description"] + more[t["name"]])
                  if t["name"] in more and (t["name"] in takes or t["name"] == "attach_file") else t for t in tools]
     # Door's reads of Grok's piece 1, rounds 2 and 3: an owner chat gets its tools with no annotation. A program may
