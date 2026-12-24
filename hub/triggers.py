@@ -502,6 +502,31 @@ def owner_read_number(query, key, low, high):
     return int(value)
 
 
+NOTES_PAGE_MOST = 50     # versions of the notes in one page of GET /ui/notes/<agent> (owner feature memory_paging)
+
+
+def memory_paging(query, most, cursor, search=None):
+    """The paging words of GET /ui/notes/<agent> and /ui/memory/<agent> that the call gave (owner feature
+    memory_paging), as the keywords of notes_view and memory_view: limit from 1 to `most`, the cursor a whole number
+    from 1, and the search (memory only) from 1 to MEMORY_SEARCH_MOST characters. None given: {}."""
+    given = [word for word in ("limit", cursor, search) if word and word in query]     # each read before any check
+    words = {}
+    if "limit" in given:
+        words["limit"] = owner_read_number(query, "limit", 1, most)
+    if cursor in given:
+        words[cursor] = owner_read_number(query, cursor, 1, 2 ** 63 - 1)
+    if search in given:
+        if not 1 <= len(query[search]) <= MEMORY_SEARCH_MOST or not query[search].strip():
+            raise Refusal(400, f"{search} must be from 1 to {MEMORY_SEARCH_MOST} characters")
+        if len(memory_q_terms(query[search])) > MEMORY_TERMS_MOST:
+            raise Refusal(400, f"{search} must hold at most {MEMORY_TERMS_MOST} different words")
+        words["words"] = query[search]
+    return words
+
+
+MEMORY_SEARCH_MOST = 200
+
+
 def owner_read_flag(query, key, default=False):
     """A 0|1 parameter: its value, or `default` when the call did not give it."""
     if key not in query:

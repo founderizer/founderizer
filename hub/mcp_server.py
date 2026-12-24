@@ -217,11 +217,13 @@ def tools_listed(agent, context=None):
     a fixed list of its own gets it whole. The same packs give the same bytes, so two tasks of one agent with the same
     packs list the same tools, in the order of TOOLS."""
     tools = tools_for(agent, context)
-    # The task session of a runtime that gets its task in its first read_messages answer (the fact task_opening): that
-    # start has no limit, because it holds each standing item whole (start_text).
-    if session_place(agent, context)[0] == "task" and \
-            runtime_fact(agents()[agent].get("runtime"), "task_opening") == "read":
-        tools = [dict(t, _meta=LONG_ANSWER) if t["name"] == "read_messages" else t for t in tools]
+    # Two answers that a session works from, for the runtime that gets its task in its first read_messages answer (the
+    # fact task_opening): that one, in a task session, whose start has no limit, because it holds each standing item
+    # whole (start_text); and that of enable_capabilities, with the rules and the schemas of each pack that it turns on.
+    if runtime_fact(agents()[agent].get("runtime"), "task_opening") == "read":
+        whole = ("read_messages", "enable_capabilities") if session_place(agent, context)[0] == "task" else \
+            ("enable_capabilities",)
+        tools = [dict(t, _meta=LONG_ANSWER) if t["name"] in whole else t for t in tools]
     if not lean_session(agent, context, tools):
         return tools
     shown = set(CORE_TOOLS) | pack_tools(auto_packs(agent, context) | set(session_packs(agent, context)))
@@ -3676,9 +3678,10 @@ def call_tool(agent, name, args, context=None):
         # refused in the words of a direct call.
         if name == "call_capability" and any(t["name"] == name for t in tools_for(agent, context)):
             inner, inner_args = capability_call(sent)
-            if inner == "read_messages":        # only its own entry in the list lets a long answer through (LONG_ANSWER)
-                raise ToolError("Call read_messages itself, not through call_capability: it is in your tool list, and "
-                                "a long answer of it reaches you whole only that way. Nothing was read.")
+            undone = {"read_messages": "Nothing was read.", "enable_capabilities": "No pack was turned on."}.get(inner)
+            if undone:              # only the tool's own entry in the list lets a long answer through (LONG_ANSWER)
+                raise ToolError(f"Call {inner} itself, not through call_capability: it is in your tool list, and "
+                                f"a long answer of it reaches you whole only that way. {undone}")
             diagnostics.counted_as("tool ", known_tool, inner)      # one call, of the inner tool
             return call_tool(agent, inner, inner_args, context)
         conversation = conversation_context(agent, context)

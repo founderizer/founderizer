@@ -9,6 +9,7 @@ history; a session starts with every lesson that matches its work inside one bou
 the lessons that the work contradicted, and no clock adds one (decision 39). The rows of earlier rounds stay readable.
 """
 import datetime
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -18,11 +19,15 @@ import subprocess
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import hub
+import owner_mcp
 from test_secrets import key_cards, one_of_each, pem, rand, register, stored_places
 from test_ui_api import OwnerAPI
 from leftovers import ROOT, hub_source
@@ -70,9 +75,9 @@ def at(text, zone=MADRID):
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (Writing, Reading, Removal, Closest, CloseFromWork, Duplicates, OrderBlocks, Keeping, Evidence,
-                Review, Dream, OldRows, Migration, StartText, KnowledgeWrite, Keys, Shown, NotesBase, NotesAtStart,
-                Outside):
+    for cls in (Writing, Reading, Removal, Closest, CloseFromWork, Duplicates, OrderBlocks, LegacyWire, NotesPaging,
+                MemoryPaging, OwnerMcpNotes, Keeping, Evidence, Review, Dream, OldRows, Migration,
+                StartText, KnowledgeWrite, Keys, Shown, NotesBase, NotesAtStart, Outside):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -828,6 +833,12 @@ def ids_in(text):
 
 class Upkeep(Base):
     """Agent memory hygiene (the owner's brief, 21 December 2026): what the classes below share."""
+    def notes(self, n, agent="vps"):
+        with hub.LOCK, hub.transaction():
+            for k in range(1, n + 1):
+                self.clock += 60
+                hub.notes_save(agent, f"Notes, version {k}.", f"work {k}", agent, self.clock, task=self.task)
+
     def work(self, text, about="acme/web", prevents="A broken deploy.", agent="vps", **more):
         with hub.LOCK, hub.transaction():
             return hub.memory_from_work(agent, text, prevents, about, self.clock, task=self.task, **more)
@@ -956,7 +967,7 @@ class OrderBlocks(Upkeep):
         self.assertNotIn("one (1)", tags)
         for said in ("merge", "write_skill", "write_knowledge", "docs"):
             self.assertIn(said, tags)
-        for said in ("Forget", "shipd", "worker-8", "Leave a rule that is still right alone"):
+        for said in ("Forget", "that is gone", "Leave a rule that is still right alone"):
             self.assertIn(said, turn)
         self.assertTrue(10 <= hub.MEMORY_TURN <= 15)
         n = hub.MEMORY_TURN
@@ -1002,6 +1013,283 @@ class OrderBlocks(Upkeep):
         self.assertIn(", ".join(hub.mref(i) for i in first), t["details"])
         self.assertNotIn("Lesson 0 on", t["details"])
         self.assertTrue(hub.kv_get(hub.MEMORY_TURN_KEY + "vps"))
+
+
+def fetch(test, path):
+    """The raw bytes of one owner GET, and its status."""
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(test.base + path, headers={"X-Fleet-Client": "founderizer-swift/1/test"})
+    try:
+        with op.open(req, timeout=60) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as response:
+        with response:
+            return response.code, response.read()
+
+
+class LegacyWire(Upkeep):
+    """No paging word: the bytes of origin/main d84e22cf2 on the same records. The digests were taken there."""
+
+    NOTES_SHA256 = "18e632b33601d52c3ea96befde86ff351a113446371735d8e06824d981c70287"
+    MEMORY_SHA256 = "db63a4fad4e9a00b3c0ecf7df543478e90bdd74dc256cf7de402766e2e6dcd67"
+
+    def records(self):
+        self.notes(3)
+        for k in range(3):
+            self.clock += 60
+            self.work(f"Lesson {k}: the smoke of acme/web runs {k + 1} checks.", about=f"tag{k}")
+
+    def test_notes_and_memory_without_paging_words_are_the_bytes_of_before(self):
+        self.records()
+        status, notes = fetch(self, "/ui/notes/vps?db=test-generation")
+        self.assertEqual(status, 200, notes)
+        self.assertEqual(hashlib.sha256(notes).hexdigest(), self.NOTES_SHA256, notes)
+        status, memory = fetch(self, "/ui/memory/vps?db=test-generation")
+        self.assertEqual(status, 200, memory)
+        self.assertEqual(hashlib.sha256(memory).hexdigest(), self.MEMORY_SHA256, memory)
+        # and the functions of the routes give no new key without a paging word
+        self.assertEqual(set(hub.notes_view("vps")), {"agent", "text", "revision", "versions"})
+        self.assertEqual(set(hub.memory_view("vps")), {"agent", "total", "lessons"})
+
+
+class NotesPaging(Upkeep):
+    def page(self, query):
+        return self.request(f"/ui/notes/vps?db=test-generation&{query}")
+
+    def test_notes_page_newest_first_with_a_cursor_and_the_standing_notes_in_every_page(self):
+        self.notes(13)
+        code, first = self.page("limit=5")
+        self.assertEqual(code, 200, first)
+        self.assertEqual((first["text"], first["revision"], first["total_versions"]), ("Notes, version 13.", 13, 13))
+        self.assertEqual([v["revision"] for v in first["versions"]], [13, 12, 11, 10, 9])
+        self.assertEqual(first["next_before_revision"], 9)
+        code, second = self.page("limit=5&before_revision=9")
+        self.assertEqual([v["revision"] for v in second["versions"]], [8, 7, 6, 5, 4])
+        self.assertEqual((second["text"], second["revision"], second["next_before_revision"]),
+                         ("Notes, version 13.", 13, 4))
+        code, last = self.page("limit=5&before_revision=4")
+        self.assertEqual([v["revision"] for v in last["versions"]], [3, 2, 1])
+        self.assertIsNone(last["next_before_revision"])
+        code, exact = self.page("limit=3&before_revision=4")
+        self.assertEqual(([v["revision"] for v in exact["versions"]], exact["next_before_revision"]), ([3, 2, 1], None))
+        code, alone = self.page("before_revision=3")                # a cursor alone: a page of NOTES_PAGE_MOST
+        self.assertEqual(([v["revision"] for v in alone["versions"]], alone["next_before_revision"]), ([2, 1], None))
+        self.assertEqual(hub.notes_view("vps", limit=50)["versions"], hub.notes_view("vps")["versions"])
+
+    def test_a_cursor_alone_reads_one_page_of_50_and_never_every_older_version(self):
+        self.notes(101)
+        self.assertEqual(hub.NOTES_PAGE_MOST, 50)
+        code, page = self.page("before_revision=101")
+        self.assertEqual(code, 200, page)
+        self.assertEqual(([v["revision"] for v in page["versions"]], page["next_before_revision"],
+                          page["total_versions"]), (list(range(100, 50, -1)), 51, 101))
+        code, rest = self.page("before_revision=51")
+        self.assertEqual(([v["revision"] for v in rest["versions"]], rest["next_before_revision"]),
+                         (list(range(50, 0, -1)), None))
+        self.assertEqual(len(hub.notes_view("vps", before_revision=101)["versions"]), 50)
+        self.assertEqual(len(hub.notes_view("vps")["versions"]), 101)        # the unpaged answer: every version
+
+    def test_notes_paging_words_out_of_bounds_are_400_and_the_restore_reads_every_revision(self):
+        self.notes(12)
+        for query in ("limit=0", "limit=51", "limit=abc", "limit=-1", "limit=", "before_revision=0",
+                      "before_revision=x", f"before_revision={2 ** 63}", "limit=1.5"):
+            code, data = self.page(query)
+            self.assertEqual(code, 400, (query, data))
+        code, empty = self.page("limit=10")
+        self.assertEqual(code, 200)
+        code, data = self.request("/ui/notes/studio?db=test-generation&limit=10")     # no notes: an empty page
+        self.assertEqual((code, data["revision"], data["versions"], data["total_versions"],
+                          data["next_before_revision"]), (200, 0, [], 0, None))
+        code, data = self.owner("/ui/notes/vps/restore", revision=1)              # older than any first page
+        self.assertEqual((code, data["revision"], data["restored"]), (200, 13, 1), data)
+
+
+class MemoryPaging(Upkeep):
+    def page(self, query):
+        return self.request(f"/ui/memory/vps?db=test-generation&{query}")
+
+    def test_memory_pages_by_id_with_q_through_the_search_and_total_unchanged(self):
+        ids = []
+        for k in range(7):
+            self.clock += 60
+            ids.append(self.work(f"Lesson {k}: " + ("the smoke check" if k % 2 else "the refund rule") + f" {k}.",
+                                 about=f"tag{k}"))
+        dropped = self.work("The smoke check that was removed.", about="gone")
+        with hub.LOCK, hub.transaction():
+            hub.memory_drop(hub.q1("SELECT * FROM memories WHERE id=?", (dropped,)), "vps", "wrong", self.clock)
+        code, first = self.page("limit=3")
+        self.assertEqual(code, 200, first)
+        self.assertEqual(([m["id"] for m in first["lessons"]], first["total"], first["next_before"]),
+                         (ids[:-4:-1], 7, ids[4]))
+        code, second = self.page(f"limit=3&before_id={ids[4]}")
+        self.assertEqual(([m["id"] for m in second["lessons"]], second["next_before"]), (ids[3:0:-1], ids[1]))
+        code, last = self.page(f"limit=3&before_id={ids[1]}")
+        self.assertEqual(([m["id"] for m in last["lessons"]], last["next_before"]), ([ids[0]], None))
+        code, found = self.page("q=smoke")
+        self.assertEqual(([m["id"] for m in found["lessons"]], found["total"], found["next_before"]),
+                         ([ids[5], ids[3], ids[1]], 7, None))          # the removed one never
+        code, found = self.page("q=smoke&limit=2")
+        self.assertEqual(([m["id"] for m in found["lessons"]], found["next_before"]), ([ids[5], ids[3]], ids[3]))
+        code, found = self.page(f"q=smoke&limit=2&before_id={ids[3]}")
+        self.assertEqual(([m["id"] for m in found["lessons"]], found["next_before"]), ([ids[1]], None))
+        code, none = self.page("q=nothing-like-it")
+        self.assertEqual((none["lessons"], none["next_before"]), ([], None))
+        for query in ("limit=0", "limit=201", "before_id=0", "before_id=abc", "q=", "q=" + "a" * 201):
+            code, data = self.page(query)
+            self.assertEqual(code, 400, (query, data))
+
+    def test_q_holds_every_word_in_any_field_with_and_without_the_index(self):
+        nine = "alpha bravo charlie delta echo foxtrot golf hotel india"
+        eight = self.work("alpha bravo charlie delta echo foxtrot golf hotel.", about="words")
+        every = self.work("alpha bravo charlie delta echo foxtrot golf hotel india.", about="words")
+        split = self.work("The smoke check runs first.", about="deploy", prevents="A broken kiwi release.")
+        one = self.work("The smoke check runs alone.", about="other", prevents="A late page.")
+        self.assertTrue(hub.memory_search_ready())                 # the first round reads the index
+        for ready in (True, False):
+            with patch.object(hub, "memory_search_ready", lambda: ready):
+                for q, want in ((nine, [every]), ("alpha bravo", [every, eight]), ("deploy smoke", [split]),
+                                ("Smoke KIWI deploy", [split]), ("smoke", [one, split]), ("smoke zebra", []),
+                                ("india+golf", [every]), ("---", [])):
+                    code, found = self.page("q=" + urllib.parse.quote(q))
+                    self.assertEqual((code, [m["id"] for m in found["lessons"]]), (200, want), (ready, q))
+        self.assertEqual(hub.memory_q_terms("Smoke, smoke; a-B c_d"), ["smoke", "a", "b", "c", "d"])
+        many = " ".join(f"w{k}" for k in range(hub.MEMORY_TERMS_MOST + 1))
+        code, data = self.page("q=" + urllib.parse.quote(many))
+        self.assertEqual(code, 400, data)                         # refused, never cut short
+        code, data = self.page("q=" + urllib.parse.quote(many.rsplit(" ", 1)[0]))
+        self.assertEqual((code, data["lessons"]), (200, []))
+
+    def test_q_has_one_rule_with_and_without_the_index(self):
+        """The bug: the index matched the start of a word and the scan any part of one, so the same search gave other
+        lessons and another cursor on a hub without the index."""
+        smoke = self.work("The smoke check runs first.", about="deploy")
+        wood = self.work("The woodsmoke rule.", about="other")
+        accent = self.work("The caf\u00e9 rule and snake_case.", about="menu")
+        for ready in (True, False):
+            with patch.object(hub, "memory_search_ready", lambda: ready):
+                for q, want in (("smoke", [smoke]), ("smo", [smoke]), ("wood", [wood]), ("moke", []),
+                                ("CAFE", [accent]), ("caf\u00e9", [accent]), ("cafe\u0301", [accent]),
+                                ("case", [accent])):
+                    code, found = self.page("limit=1&q=" + urllib.parse.quote(q))
+                    self.assertEqual((code, [m["id"] for m in found["lessons"]], found["next_before"]),
+                                     (200, want, None), (ready, q))
+
+    def test_q_never_matches_what_the_reader_sees_masked(self):
+        """A search finds a lesson only by words that its answer shows: the lessons, the cursor and the total of a
+        masked word are those of a word that no lesson has, with and without the index."""
+        held = "zq7made8up9value"                                   # made up: no login of anything
+        plain = self.work("The smoke check runs first.", about="deploy")
+        text = self.work(f"The key {held} works for smoke.", about="keys")
+        about = self.work("The build waits.", about=held)
+        prevents = self.work("The page waits.", about="page", prevents=f"Typing WAITKEY={held}; again.")
+        every = [prevents, about, text, plain]
+
+        def ask(q, more=""):
+            code, found = self.page("q=" + urllib.parse.quote(q) + more)
+            self.assertEqual(code, 200, found)
+            return [m["id"] for m in found["lessons"]], found["total"], found["next_before"]
+        self.assertEqual(ask("zq7"), ([prevents, about, text], 4, None))        # no login yet: words like any other
+        with patch.object(hub, "secret_hit", lambda *x: any(held in str(one) for one in x)), \
+             patch.object(hub, "secret_spans", lambda t: [(t.index(held), t.index(held) + len(held))]
+                          if held in t else []):
+            code, whole = self.page("limit=200")
+            self.assertEqual([m["id"] for m in whole["lessons"]], every)
+            self.assertNotIn(held, str(whole))
+            for ready in (True, False):
+                with patch.object(hub, "memory_search_ready", lambda: ready):
+                    # its start, its middle, its end, all of it, what is glued to it, and the words of the mask
+                    for q in ("z", "zq7", "zq7m", "zq8", "made8", "up9value", "value", held, "waitkey", "smoke zq7",
+                              "registered", "login", "removed", hub.MASK, "smoke login", "page removed"):
+                        for more in ("", "&limit=1", f"&limit=1&before_id={prevents}"):
+                            self.assertEqual(ask(q, more), ([], 4, None), (ready, q, more))
+                    self.assertEqual(ask("smoke"), ([text, plain], 4, None))    # its other words are still found
+                    self.assertEqual(ask("waits"), ([prevents, about], 4, None))    # in the order of every page
+                    self.assertEqual(ask("smoke", "&limit=1"), ([text], 4, text))
+                    self.assertEqual(ask("smoke", f"&limit=1&before_id={text}"), ([plain], 4, None))
+
+    def test_q_reads_the_shelf_in_steps_to_its_end(self):
+        """A search goes on past the first MEMORY_MOST lessons, and no read of it has more rows than that."""
+        old = [self.work(f"The kiwi rule {k}.", about="old") for k in range(3)]
+        with hub.LOCK, hub.transaction():
+            for k in range(2 * hub.MEMORY_MOST):
+                hub.DB.execute("INSERT INTO memories(agent,about,text,prevents,created,request_id) "
+                               "VALUES('vps','bulk',?,'x',?,'r')", (f"Bulk lesson {k}.", self.clock))
+        sizes, read = [], hub.read_rows
+
+        def rows(sql, args=()):
+            got = read(sql, args)
+            if "FROM memories" in sql:
+                sizes.append(len(got))
+            return got
+        with patch.object(hub, "read_rows", rows):
+            code, found = self.page("q=kiwi&limit=2")
+        self.assertEqual((code, [m["id"] for m in found["lessons"]], found["next_before"]), (200, old[:0:-1], old[1]))
+        self.assertLessEqual(max(sizes), hub.MEMORY_MOST)
+        code, found = self.page(f"q=kiwi&limit=2&before_id={old[1]}")
+        self.assertEqual(([m["id"] for m in found["lessons"]], found["next_before"]), ([old[0]], None))
+
+    def test_pages_and_q_give_the_lessons_of_the_whole_answer_in_both_settings(self):
+        """Whose lessons the owner's route gives is decided in one place: the pages and a search add none and leave
+        none out, with people.apart off and on."""
+        labels = (None, hub.LABEL_OWN, hub.LABEL_OWNER, 7)
+        with hub.LOCK, hub.transaction():
+            for k, label in enumerate(labels * 2):
+                hub.memory_indexed(hub.DB.execute(
+                    "INSERT INTO memories(agent,about,text,prevents,created,request_id,label) "
+                    "VALUES('vps','tag',?,'x',?,'r',?)", (f"The smoke rule {k}.", self.clock, label)).lastrowid)
+            for gone in ("archived=1.0", "folded_into=1"):              # off the shelf: in no page and in no total
+                hub.DB.execute(f"UPDATE memories SET {gone} WHERE id=?", (self.work(f"The smoke rule {gone}."),))
+        for apart in (False, True):
+            if apart:
+                self.apart()
+            code, whole = self.request("/ui/memory/vps?db=test-generation")
+            want = [m["id"] for m in whole["lessons"]]
+            self.assertEqual((want, whole["total"]), (list(range(8, 0, -1)), 8))
+            for q in ("", "&q=smoke"):
+                got, cursor = [], ""
+                for _ in range(len(want)):
+                    code, page = self.page(f"limit=3{q}{cursor}")
+                    self.assertEqual((code, page["total"]), (200, whole["total"]))
+                    got += [m["id"] for m in page["lessons"]]
+                    if page["next_before"] is None:
+                        break
+                    cursor = f"&before_id={page['next_before']}"
+                self.assertEqual((got, page["next_before"]), (want, None), (apart, q))
+
+    def test_memory_default_is_the_newest_200(self):
+        with hub.LOCK, hub.transaction():
+            for k in range(205):
+                hub.DB.execute("INSERT INTO memories(agent,about,text,prevents,created,request_id) "
+                               "VALUES('vps','bulk',?,'x',?,'r')", (f"Bulk lesson {k}.", self.clock))
+        code, data = self.request("/ui/memory/vps?db=test-generation")
+        self.assertEqual((len(data["lessons"]), data["total"]), (200, 205))
+        self.assertNotIn("next_before", data)
+        code, data = self.page("limit=200")
+        self.assertEqual((len(data["lessons"]), data["next_before"]), (200, data["lessons"][-1]["id"]))
+
+
+class OwnerMcpNotes(unittest.TestCase):
+    def test_the_notes_page_takes_limit_and_its_cursor_and_sends_limit_10_by_default(self):
+        self.assertEqual(tuple(owner_mcp.PAGE_TAKES["notes"]), ("limit", "before_revision"))
+        self.assertEqual(tuple(owner_mcp.PAGE_TAKES["lessons"]), ("limit", "before_id", "q"))
+        self.assertEqual(owner_mcp.PAGE_DEFAULTS, {"notes": {"limit": 10}})
+        sent = []
+
+        class Sent(Exception):
+            pass
+
+        def answer(op, caller_db, headers, query, page):
+            sent.append((page, dict(query)))
+            raise Sent                                  # the words that would go to the hub are what is checked
+        with patch.object(owner_mcp, "page_answer", answer), patch.object(owner_mcp, "pack_b", lambda: False):
+            for call in ({"page": "notes", "agent": "studio"},
+                         {"page": "notes", "agent": "studio", "limit": 3, "before_revision": 9},
+                         {"page": "lessons", "agent": "studio"}):
+                with self.assertRaises(Sent):
+                    owner_mcp.read_page(call)
+        self.assertEqual(sent[0][1], {"limit": 10})
+        self.assertEqual(sent[1][1], {"limit": 3, "before_revision": 9})
+        self.assertEqual(sent[2][1], {})                    # lessons has no default: the newest 200 of before
 
 
 class Keeping(Base):

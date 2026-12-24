@@ -591,7 +591,7 @@ def memory_count(agent, where="", args=()):
     return read_row(f"SELECT COUNT(*) n FROM memories WHERE agent=? {where}", (agent, *args))["n"]
 
 
-def memory_view(agent):
+def memory_view(agent, limit=None, before_id=None, words=None):
     """One agent's lessons that stand, for the owner's route (owner feature agent_memory, GET /ui/memory/<agent>).
 
     The ones the agent's own recall reads with no argument: not removed, not folded into a summary, not archived
@@ -600,8 +600,17 @@ def memory_view(agent):
     (AUTONOMY.md decision 39), so the `stale` and `held_until` of earlier rounds are gone: the app reads both as
     absent. It writes nothing, not even `recalls`, which counts what the agent's own reading printed. Every text is
     masked as it is read, as notes_view does: a login registered after a lesson was written was never masked by the
-    write."""
-    return {"agent": agent, "total": memory_count(agent, f"AND {MEMORY_ON_SHELF}"),
+    write.
+
+    Paging (owner feature memory_paging), only when the caller asks: `limit` lessons (1 to MEMORY_MOST, by default
+    MEMORY_MOST), those with an id below `before_id`, and with `words` only those that show every one of them
+    (memory_shows). Such a page adds next_before, the id to ask before for the next page, or None
+    when no older one matches. `total` stays every lesson on the shelf. With none of the three, the answer of before,
+    byte for byte."""
+    paging = limit is not None or before_id is not None or words is not None
+    rows = memory_live(agent) if not paging else memory_shelf_page(agent, limit or MEMORY_MOST, before_id, words)
+    shown = rows[:limit or MEMORY_MOST]
+    view = {"agent": agent, "total": memory_count(agent, f"AND {MEMORY_ON_SHELF}"),
             "lessons": [{"id": m["id"], "kind": m["kind"], "about": mask_secrets(m["about"]),
                          "text": mask_secrets(m["text"]), "prevents": mask_secrets(m["prevents"]),
                          "at": m["created"], "task": m["by_task"],
@@ -609,7 +618,66 @@ def memory_view(agent):
                          "held": m["reinforced"],
                          "cost_minutes": m["cost_minutes"],
                          "recheck": mask_secrets(m["recheck"]) if m["recheck"] else None}
-                        for m in memory_live(agent)]}
+                        for m in shown]}
+    if paging:
+        view["next_before"] = shown[-1]["id"] if len(rows) > len(shown) else None
+    return view
+
+
+def memory_shelf_page(agent, limit, before_id=None, words=None):
+    """memory_view's page: up to limit + 1 lessons on the shelf, newest first, below before_id, and with `words` only
+    those that memory_shows finds; the one more says whether another page follows.
+
+    A search reads the shelf MEMORY_MOST lessons at a time and stops at the last one it needs. It compares with the
+    masked words, as memory_view gives them, so memory_fts, which holds the words as written, has no part in it."""
+    terms = memory_q_terms(words) if words is not None else None
+    if terms == []:
+        return []               # no letter or digit: nothing holds every word of it
+    step, found = limit + 1 if terms is None else MEMORY_MOST, []
+    while True:
+        below, args = ("", ()) if before_id is None else (" AND id<?", (before_id,))
+        rows = read_rows(f"SELECT * FROM memories WHERE agent=? AND {MEMORY_ON_SHELF}{below} ORDER BY id DESC LIMIT ?",
+                         (agent, *args, step))
+        if terms is None:
+            return rows
+        for m in rows:
+            if memory_shows(m, terms):
+                found.append(m)
+                if len(found) > limit:
+                    return found
+        if len(rows) < step:
+            return found
+        before_id = rows[-1]["id"]
+
+
+def memory_shows(m, terms):
+    """True when a reader of memory_view sees every one of `terms` (memory_q_terms) in lesson `m`, each as the start
+    of a word of its tag, its text or what it prevents. Only the masked words count, without the mask's own. The words
+    as written are looked at first because a mask costs more, and they decide nothing alone: a word that is shown is
+    also a word as written, since a mask ends at whitespace or a quote (MASK_PIECE)."""
+    def held(texts):
+        plain = "\n".join(map(memory_q_plain, texts))
+        return all(re.search(r"(?<![^\W_])" + w, plain) for w in terms)
+    texts = (m["about"], m["text"], m["prevents"])
+    return held(texts) and held([mask_secrets(text).replace(MASK, "\n") for text in texts])
+
+
+MEMORY_TERMS_MOST = 16          # words that one q of GET /ui/memory/<agent> may hold (memory_q_terms); more is a 400
+
+
+def memory_q_plain(text):
+    """A text as the owner's lesson search compares it: no case and no accents, as the index of recall has it."""
+    if text.isascii():
+        return text.lower()
+    return "".join(c for c in unicodedata.normalize("NFKD", text).casefold() if not unicodedata.combining(c))
+
+
+def memory_q_terms(words):
+    """The words of the owner's lesson search (q of GET /ui/memory/<agent>), each of which a lesson must show
+    (memory_shows): the different runs of letters and digits, as memory_q_plain has them, one character long
+    included, in the order given. The route refuses a q of more than MEMORY_TERMS_MOST (memory_paging), so none is
+    dropped here; [] when it holds none."""
+    return list(dict.fromkeys(HISTORY_TOKEN.findall(memory_q_plain(words))))
 
 
 def memory_mark_read(rows, t0):

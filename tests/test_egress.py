@@ -637,16 +637,17 @@ class LocalRemap(unittest.TestCase):
         self.assertEqual({address for address, uid in rows}, {self.V4})
         self.assertIsNone(vault.egress_tcp_to(socket.AF_INET, ("127.0.0.1", port), most=1))
 
-    def rows_to(self, port, want):
+    def rows_to(self, port, *want):
         """The users in the kernel's dump of the connections to 127.0.0.1:port, but for the gate's own of a machine
-        whose gate runs, once they are `want`, or as they are after 5 seconds: a FIN goes through that gate too."""
+        whose gate runs, once they are one of `want`, or as they are after 5 seconds: a FIN goes through that gate
+        too."""
         end = time.monotonic() + 5
         while True:
             rows = vault.egress_tcp_to(socket.AF_INET, ("127.0.0.1", port))
             if rows is False:
                 self.skipTest("no inet_diag dump here")
             users = sorted(uid for _, uid in rows if uid in (0, os.getuid()))
-            if users == want or time.monotonic() > end:
+            if users in want or time.monotonic() > end:
                 return users
             time.sleep(.02)
 
@@ -677,9 +678,11 @@ class LocalRemap(unittest.TestCase):
             self.assertEqual(self.gate.local_client(caller, ("127.0.0.1", 1), ("127.0.0.1", port)), os.getuid())
 
     @unittest.skipIf(os.getuid() == 0, "root's own sockets have uid 0 too")
-    def test_a_client_that_closed_behind_unread_bytes_stays_a_row_of_nobody(self):
+    def test_a_client_that_closed_behind_unread_bytes_stays_a_row(self):
         """Its FIN waits behind the bytes that the other side has not read (FIN_WAIT1), so the gate's side can still be
-        ESTABLISHED: it can be the caller, and its row says that nobody is named."""
+        ESTABLISHED: it can be the caller. An older kernel gives a closed socket uid 0, so its row names nobody. A
+        kernel with "net: remove sock_i_uid()" (upstream c51da3f7a161, also in stable kernels) gives it its last user,
+        so its row names the one who called. The machines of CI have both."""
         port, client, side = self.held()
         client.sendall(b"held")
         self.assertEqual(side.recv(4), b"held")
@@ -693,7 +696,7 @@ class LocalRemap(unittest.TestCase):
                 quiet += 1
                 time.sleep(.02)
         client.close()
-        self.assertEqual(self.rows_to(port, [0]), [0])
+        self.assertIn(self.rows_to(port, [0], [os.getuid()]), ([0], [os.getuid()]))
 
 
 class Control(unittest.TestCase):

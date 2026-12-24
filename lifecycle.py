@@ -3963,6 +3963,19 @@ PAGE_EXTENSIONS = frozenset(("html", "css", "js", "json", "csv", "txt", "png", "
 # which each follow empties: a compiled file that a session puts beside a source of the checkout, with the source's
 # time and size in its header, would run in place of the source, and a restore keeps a source that did not change.
 PYCACHE_DIR = "pycache"
+# Its emptying (follow_folder), as a Python program with the folder and a new name beside it: one rename, so that what
+# was there goes at once, whatever writes there now. Those programs write at any time, and an `rm -rf` in place met them
+# ("Directory not empty"). Only a folder that is not there (none yet, or another follow of this user took it) is no
+# fault, and the rename itself says so: a look before or after it would meet the next write.
+PYCACHE_ASIDE = """
+import os, sys
+try:
+    os.rename(sys.argv[1], sys.argv[2])
+except FileNotFoundError:
+    pass
+except OSError as e:
+    sys.exit(f"{sys.argv[1]} could not be moved aside: {e.strerror}")
+"""
 # The parts of the helper's own repository that are made again before each follow, so that nothing that a session put
 # there acts: a config, a hook, attributes, alternates, a shallow list, an index, a commit graph (a planted one gives
 # merge-base other parents), a lock. `git init` writes config and HEAD again; the objects and the refs stay, so that a
@@ -4075,27 +4088,30 @@ def follow_folder(kit, place, role, run, packing=False):
     made with `git init --bare` and no template. Before each follow: a file or a link in the folder's place goes (a
     link would make the repository another folder), FOLLOW_CLEARED is made again, every lock goes (*.lock: a session's,
     or one of a fetch that was killed), each replace ref goes (also a packed one), the files of a fetch that was cut
-    off go (tmp_*), and so does the folder of the compiled files (PYCACHE_DIR). Each step goes through `run` (a hardened
-    one), as the user whose checkout it is. packing: a git gc of the helper's runs in it now (_pack_later), whose own
-    locks and temporary files stay.
+    off go (tmp_*), and so does the folder of the compiled files (PYCACHE_DIR), which moves aside first (PYCACHE_ASIDE):
+    no program reads it there, so a removal that fails is no fault of the follow, and the next follow removes what
+    stayed. Each step goes through `run` (a hardened one), as the user whose checkout it is. packing: a git gc of the
+    helper's runs in it now (_pack_later), whose own locks and temporary files stay.
 
     Disk: each one holds the whole history of the configuration ref, about 300 MB for the fleet's repository of
     November 2026, once for each checkout and each role: a helper's checkout (helper) and the server service's own
     (server). A new agent's checkout that the service follows (move) uses its own only once, which then goes
     (follow_hub_commit)."""
-    folder = follow_path(kit, place, role)
+    folder, compiled = follow_path(kit, place, role), os.path.join(place, PYCACHE_DIR)
+    emptied = ["find", os.path.join(place, ""), "-mindepth", "1", "-maxdepth", "1", "-name", f"{PYCACHE_DIR}.*", "-exec",
+               "rm", "-rf", "--", "{}", "+"]
     for argv in (["mkdir", "-p", "-m", "700", place],
                  ["find", place, "-mindepth", "1", "-maxdepth", "1", "-name", os.path.basename(folder), "!", "-type",
                   "d", "-delete"],
                  ["mkdir", "-p", "-m", "700", folder], ["chmod", "700", folder],
-                 ["rm", "-rf", "--", *(os.path.join(folder, part) for part in FOLLOW_CLEARED),
-                  os.path.join(place, PYCACHE_DIR)],
+                 [sys.executable, "-I", "-c", PYCACHE_ASIDE, compiled, f"{compiled}.{uuid.uuid4().hex}"], emptied,
+                 ["rm", "-rf", "--", *(os.path.join(folder, part) for part in FOLLOW_CLEARED)],
                  *([] if packing else
                    [["find", folder, "-type", "f", "(", "-name", "*.lock", "-o", "-name", "tmp_*", ")", "-delete"]]),
                  ["git", "init", "-q", "--bare", "--template=", folder],
                  ["git", "--git-dir", folder, "for-each-ref", "--format=%(refname)", "refs/replace/"]):
         code, out, err = run(argv, timeout=60)
-        if code != 0:
+        if code != 0 and argv is not emptied:
             said = ((err or out or "").strip() or f"{argv[0]} ended with {code}")[-200:]
             return None, f"the helper's own repository {folder} could not be made: {said}"
     for ref in (out or "").split():                 # the packed ones: a loose one went with refs/replace

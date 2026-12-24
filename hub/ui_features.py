@@ -69,6 +69,8 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "memory_undo",       # the owner, 20 November 2026 ("ok as advised" to the design "An agent keeps its
                                     # own rules", slice 3): POST /ui/notes/<agent>/restore and POST
                                     # /ui/memory/<agent>/<id>/forget (owner API 1.277)
+               "memory_paging",     # the owner's brief "Agent Memory Hygiene", 21 December 2026: opt-in pages of
+                                    # GET /ui/notes/<agent> and GET /ui/memory/<agent> (api/changes/memory_paging.md)
                "kept_pins",         # GET /ui/vault names when each machine's kept pin was signed (kept_pin_at)
                "settings", "standing", "history", "costs",
                "costs_by",          # owner API 1.260: GET /ui/costs by= gives the tokens by day, agent, model, kind

@@ -275,16 +275,40 @@ def notes_save(agent, text, why, by, t0, task=None, duty_case=None, person=None)
                        person)).lastrowid
 
 
-def notes_view(agent, person=None):
+def notes_view(agent, person=None, limit=None, before_revision=None):
     """One agent's notes with their history, for the owner's route and for see_notes. Every version is masked as it
     is read, because a login registered after a version was written was never masked by the write. person: that
-    person's own notes (notes_row), for their session's see_notes; the owner's route reads the agent's."""
+    person's own notes (notes_row), for their session's see_notes; the owner's route reads the agent's.
+
+    Paging (owner feature memory_paging), only when the caller asks: `limit` versions, those below
+    `before_revision`, with total_versions and next_before_revision (None when no older one is left); text and
+    revision stay those of the notes that stand. With neither, the answer of before, byte for byte."""
+    if limit is not None or before_revision is not None:
+        return notes_page(agent, person, limit, before_revision)
     rows = q("SELECT * FROM agent_notes WHERE agent=? AND person IS ? ORDER BY revision DESC", (agent, person))
     return {"agent": agent, "text": mask_secrets(rows[0]["text"]) if rows else None,
             "revision": rows[0]["revision"] if rows else 0,
             "versions": [{"revision": r["revision"], "text": mask_secrets(r["text"]),
                           "why": mask_secrets(r["why"]), "by": r["by"],
                           "at": r["created"], "task": r["task"], "duty_case": r["duty_case"]} for r in rows]}
+
+
+def notes_page(agent, person, limit, before_revision):
+    """notes_view's page: limit (by default NOTES_PAGE_MOST, also with before_revision alone) + 1 versions are read,
+    and the one more says whether another page follows."""
+    limit = NOTES_PAGE_MOST if limit is None else limit
+    top = q1("SELECT revision, text FROM agent_notes WHERE agent=? AND person IS ? ORDER BY revision DESC LIMIT 1",
+             (agent, person))
+    total = q1("SELECT COUNT(*) n FROM agent_notes WHERE agent=? AND person IS ?", (agent, person))["n"]
+    rows = q("SELECT * FROM agent_notes WHERE agent=? AND person IS ? AND revision<? ORDER BY revision DESC LIMIT ?",
+             (agent, person, before_revision if before_revision is not None else 2 ** 62, limit + 1))
+    shown = rows[:limit]
+    return {"agent": agent, "text": mask_secrets(top["text"]) if top else None,
+            "revision": top["revision"] if top else 0,
+            "versions": [{"revision": r["revision"], "text": mask_secrets(r["text"]),
+                          "why": mask_secrets(r["why"]), "by": r["by"],
+                          "at": r["created"], "task": r["task"], "duty_case": r["duty_case"]} for r in shown],
+            "total_versions": total, "next_before_revision": shown[-1]["revision"] if len(rows) > len(shown) else None}
 
 
 # The owner's undo of what an agent keeps of its own (the design "An agent keeps its own rules", slice 3; owner API
@@ -2063,25 +2087,32 @@ def memory_order_lines(agent, t0):
              "where it needs words of the others, and forget the others. A lesson that is a procedure you repeat "
              "belongs in a skill (write_skill), the repository's docs or a knowledge file (write_knowledge): move it "
              "there, then forget it here.") if dense else "")
-    rows = [(r["shown"], r["id"]) for r in read_rows(
-        f"SELECT m.id, IFNULL(s.at, 0) shown FROM memories m LEFT JOIN (SELECT memory, MAX(at) at FROM memory_shown "
-        f"WHERE memory IN (SELECT id FROM memories WHERE agent=?) GROUP BY memory) s ON s.memory=m.id "
-        f"WHERE m.agent=? AND {MEMORY_ON_SHELF} AND IFNULL(m.label=?, 1){memory_review_sql('m')[0]} ORDER BY shown, m.id",
-        (agent, agent, LABEL_OWN, *largs))]
     try:
         cursor = tuple(json.loads(kv_get(MEMORY_TURN_KEY + agent) or "[]"))
     except (TypeError, ValueError):
         cursor = ()
-    turn = [k for k in rows if len(cursor) == 2 and k > cursor][:MEMORY_TURN]
-    turn += [k for k in rows if k not in turn][:MEMORY_TURN - len(turn)]
+    if len(cursor) != 2:
+        cursor = ()
+
+    def turn_rows(where, args, most):
+        """At most `most` of the lessons as (shown last, id), the least lately shown first."""
+        return [(r["shown"], r["id"]) for r in read_rows(
+            f"SELECT m.id, IFNULL(s.at, 0) shown FROM memories m LEFT JOIN (SELECT memory, MAX(at) at FROM "
+            f"memory_shown WHERE memory IN (SELECT id FROM memories WHERE agent=?) GROUP BY memory) s ON s.memory=m.id "
+            f"WHERE m.agent=? AND {MEMORY_ON_SHELF} AND IFNULL(m.label=?, 1){memory_review_sql('m')[0]}{where} "
+            f"ORDER BY shown, m.id LIMIT ?", (agent, agent, LABEL_OWN, *largs, *args, most))]
+
+    turn = turn_rows(" AND (IFNULL(s.at, 0), m.id) > (?, ?)", cursor, MEMORY_TURN) if cursor else []
+    if len(turn) < MEMORY_TURN:                         # round again from the first, up to the cursor
+        turn += turn_rows(" AND (IFNULL(s.at, 0), m.id) <= (?, ?)" if cursor else "", cursor, MEMORY_TURN - len(turn))
     if not turn:
         return tags, ""
     DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                (MEMORY_TURN_KEY + agent, json.dumps(list(turn[-1]))))
     return tags, ("Lessons that your starts have shown least lately, or never: "
                   + ", ".join(mref(mid) for _, mid in turn) + ". Read each with recall memory=\"M-<id>\". Forget "
-                  "one that names a machine, a service or a way of working that is gone (shipd, worker-8 and the "
-                  "like). Leave a rule that is still right alone, however rarely it is needed.")
+                  "one that names a machine, a service or a way of working that is gone. "
+                  "Leave a rule that is still right alone, however rarely it is needed.")
 
 
 def duty_review_rows(agent, route, news, t0, lessons=(), duties=True, names=(), evidence=(), dreamed=0.0, count=0,

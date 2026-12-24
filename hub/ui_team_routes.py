@@ -2078,7 +2078,11 @@ class UiTeamRoutes:
         with LOCK:
             if agent not in agents():
                 return self.json(404, refusal_words.answer("no_such_agent"))
-            result = dict(notes_view(agent), db=generation)
+            try:
+                result = dict(notes_view(agent, **memory_paging(query, NOTES_PAGE_MOST, "before_revision")),
+                              db=generation)
+            except Refusal as e:
+                return self.json(e.status, refusal_body(e))
         return self.json(200, scrub(result), {"Cache-Control": "no-store"})
 
     def ui_notes_restore(self, agent):
@@ -2151,7 +2155,10 @@ class UiTeamRoutes:
         with LOCK:
             if agent not in agents():
                 return self.json(404, refusal_words.answer("no_such_agent"))
-            result = dict(memory_view(agent), db=generation)
+            try:
+                result = dict(memory_view(agent, **memory_paging(query, MEMORY_MOST, "before_id", "q")), db=generation)
+            except Refusal as e:
+                return self.json(e.status, refusal_body(e))
         return self.json(200, scrub(result), {"Cache-Control": "no-store"})
 
     def ui_memory_forget(self, agent, memory_id):

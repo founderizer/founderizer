@@ -6299,6 +6299,14 @@ def parity_answer(state, req):
     if query.get("db") != [db]:
         return stale
     parts = path.strip("/").split("/")
+    if path.startswith("/ui/notes/"):               # memory_paging: a page of the notes, with its cursor
+        paged = {"total_versions": 3, "next_before_revision": None} if "limit" in query or "before_revision" in query \
+            else {}
+        return parity_json(200, dict({"db": db, "agent": "a b", "text": "Notes.", "revision": 3, "versions": []},
+                                     **paged))
+    if path.startswith("/ui/memory/"):
+        paged = {"next_before": None} if {"limit", "before_id", "q"} & set(query) else {}
+        return parity_json(200, dict({"db": db, "agent": "a b", "total": 0, "lessons": []}, **paged))
     if path == "/ui/team":
         return parity_json(200, dict(PARITY_TEAM, db=db))
     if path == "/ui/profiles":
@@ -6498,10 +6506,14 @@ def parity_cases():
     case("fleet_overview", "fleet_overview")
     case("fleet_overview: a page refused", "fleet_overview", None,
          lambda s, r: parity_json(403, {"error": "is not owner's machine"}) if r["path"] == "/ui/servers" else None)
-    # A word that the page does not read is refused before any request (PAGE_TAKES): notes' limit, trigger's after,
-    # and machines' agent and id; standing reads both of its words; owner_chat sends its time cursor whole (a since
+    # A word that the page does not read is refused before any request (PAGE_TAKES): lessons' before_revision,
+    # trigger's after, and machines' agent and id; standing reads both of its words; owner_chat sends its time cursor whole (a since
     # that the program cut or dropped reads the wrong page), and takes no after.
-    for args in ({"page": "health"}, {"page": "notes", "agent": "a b", "limit": 5},
+    # memory_paging: notes sends limit=10 unless the call gives one (PAGE_RULES.defaults); lessons pages and searches
+    for args in ({"page": "health"}, {"page": "notes", "agent": "a b", "limit": 5}, {"page": "notes", "agent": "a b"},
+                 {"page": "notes", "agent": "a b", "before_revision": 7},
+                 {"page": "lessons", "agent": "a b", "limit": 3, "before_id": 9, "q": "smoke check"},
+                 {"page": "lessons", "agent": "a b", "before_revision": 2}, {"page": "lessons", "agent": "a b"},
                  {"page": "trigger", "id": 2, "after": 9}, {"page": "knowledge", "path": "a/b.md"},
                  {"page": "chat_link", "name": "wa 1"}, {"page": "goal"}, {"page": "nothing"},
                  {"page": "notes", "agent": "a/b"}, {"page": "machines", "agent": "worker-1", "id": 3},

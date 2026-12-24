@@ -659,7 +659,8 @@ class TaggedSearch(unittest.TestCase):
         self.assertTrue(hub.SCAN_TAG.fullmatch(tag))
         self.assertEqual(vault.scan_tag(self.key, value + ".."), tag[:-1] + "2")
         self.assertEqual(vault.scan_tag(self.key, "X" + value[1:]), tag)        # before the window: the same tag
-        self.assertNotEqual(vault.scan_tag(self.key, value[:-1] + "B"), tag)
+        key = bytes(range(32))      # a fixed key: under about 1 key in 16 these two values have one tag
+        self.assertNotEqual(vault.scan_tag(key, value[:-1] + "B"), vault.scan_tag(key, value))
         self.assertNotEqual(vault.scan_tag(os.urandom(32), value).split(":")[2], tag.split(":")[2])
         self.assertGreaterEqual(vault.scan_bits("0123456789abcdef" * 2), vault.SCAN_TAG_BITS + vault.SCAN_KEPT_BITS)
         self.assertTrue(vault.scan_tag(self.key, "0123456789abcdef" * 2))          # 32 hex: 128 bits

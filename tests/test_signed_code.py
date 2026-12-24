@@ -1422,6 +1422,81 @@ class ExactFollow(Repositories):
         self.assertIsNone(self.follow(one))
         self.assertEqual([path for path in left if path.exists()], [])
 
+    def test_a_program_that_compiles_during_a_follow_does_not_fail_it(self):
+        """The helper, its runners, its hooks and its windows write compiled files at any time (fleet.PYCACHE). An
+        emptying in place met them: `rm -rf` ended with "Directory not empty", and the follow then made the helper's
+        whole repository again, or left the checkout as it was. What was there before the follow is gone all the same,
+        also what a follow that was killed had put aside, and a link there takes nothing of its target with it."""
+        place, stop = self.home / "follow", threading.Event()
+        live = place / lifecycle.PYCACHE_DIR
+
+        def compiles(name):
+            n = 0
+            while not stop.is_set():
+                n += 1
+                with contextlib.suppress(OSError):      # as Python's own write of a compiled file
+                    (live / name).mkdir(parents=True, exist_ok=True)
+                    (live / name / f"{n % 50}.pyc").write_text("compiled\n")
+        cut = place / f"{lifecycle.PYCACHE_DIR}.{'0' * 32}"
+        cut.mkdir(parents=True)
+        (cut / "fleet.pyc").write_text("anything\n")
+        writers = [threading.Thread(target=compiles, args=(f"kit{n}",), daemon=True) for n in range(4)]
+        for one in writers:
+            one.start()
+        said = []
+        try:
+            for n in range(10):
+                planted = live / "planted" / f"{n}.pyc"
+                planted.parent.mkdir(parents=True, exist_ok=True)
+                planted.write_text("anything\n")
+                said.append(lifecycle.follow_folder(str(self.kit), str(place), "helper", lifecycle._run)[1])
+                self.assertFalse(planted.exists())
+        finally:
+            stop.set()
+            for one in writers:
+                one.join(60)
+        self.assertEqual([why for why in said if why], [])
+        self.assertFalse(cut.exists())
+        shutil.rmtree(live, ignore_errors=True)
+        target = self.tmp / "target"
+        target.mkdir()
+        (target / "kept").write_text("kept\n")
+        live.symlink_to(target)
+        self.assertIsNone(lifecycle.follow_folder(str(self.kit), str(place), "helper", lifecycle._run)[1])
+        self.assertFalse(live.is_symlink())
+        self.assertEqual((target / "kept").read_text(), "kept\n")
+        self.assertEqual([name for name in os.listdir(place) if name.startswith(lifecycle.PYCACHE_DIR)], [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root removes from a folder of mode 555")
+    def test_compiled_files_that_cannot_be_removed_leave_their_place_and_a_real_fault_says_why(self):
+        """The same with no luck in it: a folder that `rm -rf` cannot empty stands for the one that a program writes in
+        now. It leaves its place, the follow goes on, and a later follow removes it. A place that takes no rename is a
+        fault of the machine, and the follow gives its reason, also where only a link to nothing stands there."""
+        place = self.home / "follow"
+        live, held = place / lifecycle.PYCACHE_DIR, place / lifecycle.PYCACHE_DIR / "kit"
+
+        def follow():
+            return lifecycle.follow_folder(str(self.kit), str(place), "helper", lifecycle._run)[1]
+
+        def aside():
+            return [place / name for name in os.listdir(place) if name.startswith(f"{lifecycle.PYCACHE_DIR}.")]
+        held.mkdir(parents=True)
+        (held / "fleet.pyc").write_text("anything\n")
+        held.chmod(0o555)
+        self.assertIsNone(follow())
+        self.assertFalse(live.exists())
+        for one in aside():
+            (one / "kit").chmod(0o755)
+        self.assertIsNone(follow())
+        self.assertEqual(aside(), [])
+        live.symlink_to(self.tmp / "nothing")
+        self.addCleanup(place.chmod, 0o755)
+        place.chmod(0o555)
+        said = lifecycle._run([sys.executable, "-I", "-c", lifecycle.PYCACHE_ASIDE, str(live), f"{live}.new"])
+        self.assertNotEqual(said[0], 0)
+        self.assertIn("Permission denied", said[2])
+        self.assertTrue(live.is_symlink())
+
     def test_the_helper_s_repository_is_packed_when_git_s_own_count_says_so_and_only_then(self):
         def counts():
             said = dict(line.split(": ") for line in git("--git-dir", bare, "count-objects", "-v").splitlines())

@@ -2398,6 +2398,7 @@ PAGE_PINNED = {page: tuple(words) for page, words in PAGE_RULES["pinned"].items(
 PAGE_SLICES = {page: {word: (pair[0], tuple(pair[1])) for word, pair in slices.items()}
                for page, slices in PAGE_RULES["slices"].items()}
 PAGE_POSITIVE = tuple(PAGE_RULES["positive"])
+PAGE_DEFAULTS = {page: dict(words) for page, words in PAGE_RULES["defaults"].items()}
 PAGE_BEFORE_POSITIVE = tuple(PAGE_RULES["before_positive"])
 PAGE_BEFORE_LEGACY = tuple(PAGE_RULES["before_legacy"])
 PAGE_LEGACY = {page: tuple(words) for page, words in PAGE_RULES["legacy"].items()}
@@ -2493,7 +2494,9 @@ def read_page(args):
                 value = canonical_uuid(value, word)
             parts[word] = value
             args = {k: v for k, v in args.items() if k != word}
-    query = {k: args[k] for k in PAGE_QUERY if args.get(k) is not None}
+    defaults = PAGE_DEFAULTS.get(page, {})                  # memory_paging: the words a page sends unless given
+    query = {k: args[k] if args.get(k) is not None else defaults[k] for k in PAGE_QUERY
+             if args.get(k) is not None or defaults.get(k) is not None}
     caller_db = caller_db_of(query)
     query.pop("db", None)
     page_rules(page, query, parts, caller_db)
