@@ -3388,6 +3388,109 @@ def kept_file_entries(path):
     return data["kept"]
 
 
+CATALOG_HAD = "catalog_had"     # kv: which secrets the catalog of this hub's own records has had (catalog_record)
+
+
+def catalog_record():
+    """(when it began, the lower-case references) of the record of the secrets that the catalog of this hub's own
+    records has had, or None before the first pass of the reconciler. Only such a secret can be one that the owner took
+    out, so central_removals gives no other; the kept list names each other value that the vault holds (kept_unknown).
+    The record counts for one generation of the hub's records (kv db_id) alone: a hub that was just set up has none,
+    and the one that a restored copy brings is about another catalog (take_restore takes it out of the copy, and
+    catalog_started ends one of an earlier fleet). A record that cannot be read, whole and as it was written, is none."""
+    try:
+        record = json.loads(kv_get(CATALOG_HAD) or "null")
+        at, refs = float(record["at"]), record["refs"]
+        if record["db"] == kv_get("db_id") and isinstance(refs, list) and all(isinstance(ref, str) for ref in refs):
+            return at, frozenset(refs)
+    except (ValueError, TypeError, KeyError, OverflowError):
+        pass
+    return None
+
+
+def catalog_started():
+    """At the hub's start: a catalog with no secret at all ends the record of what it had (catalog_record). That is the
+    first team.json of a hub that was set up again over records that are still there (hubsetup.own_team: the server
+    has a new address or port, or its checkout is new), so nobody removed the secrets that the record names, and the
+    next pass begins it anew: the kept list has each value that the vault holds. A Remove that still waits for a
+    machine's copy at such a start goes there too. The start does it and not the setup, because a hub that runs during
+    a setup writes the record again at its next pass."""
+    if not logins() and (catalog_record() or (None, None))[1]:
+        kv_set(CATALOG_HAD, None)
+
+
+def catalog_had(refs):
+    """Add these references to the record of what the catalog has had (catalog_record), and begin it when this
+    generation of the records has none. No entry leaves it: a removal can wait long for the last machine's copy."""
+    with LOCK:
+        at, had = catalog_record() or (None, frozenset())
+        more = had | {ref.lower() for ref in refs if isinstance(ref, str) and BWS_REF.fullmatch(ref)}
+        if at is None or more != had:
+            kv_set(CATALOG_HAD, json.dumps({"db": kv_get("db_id"), "at": now() if at is None else at,
+                                            "refs": sorted(more)}, separators=(",", ":")))
+
+
+def kept_unknown():
+    """The secrets that the central vault held at the reconciler's last read of its inventory and that the catalog of
+    this hub's records never had (catalog_record), as entries of the kept list (kept_entry). The vault gives no title
+    and no kind, so each has its reference as its title and is a login, kept since the record began; and with no
+    record of a pool, Put back gives it to nobody. They stand in no file: central_removals leaves them alone by the
+    same record."""
+    with CENTRAL_LOCK:
+        inventory = CENTRAL.get("inventory") or frozenset()
+    record = catalog_record()
+    if record is None:
+        return []
+    at, had = record
+    return [kept_entry(ref, {}, at) for ref in sorted(inventory - had)]
+
+
+KEPT_SAID = "catalog_kept_said"     # kv: the record of the catalog that kept_say told of, and all that it named
+KEPT_SAY_MOST = 40                  # secrets that the manager's message names one by one
+
+
+def kept_say():
+    """Once for each record of the catalog (catalog_record), at the end of the pass that began it: one log line and one
+    message to the manager that count the secrets that the kept list has by that record alone (kept_unknown, and not in
+    the kept file) and that no earlier message named, and say for each the day of the owner's Remove, as the log has
+    it (save_team_entry), and the machines that still hold a copy. No title and no value, and no word when there is
+    none. While the hub cannot trust its kept file it waits. Never under LOCK: the log is long, and this reads it
+    once."""
+    path, record = CFG.get("db_path"), catalog_record()
+    kept = kept_references(path)
+    if not path or kept is None or record is None:
+        return
+    of = [kv_get("db_id"), record[0]]
+    try:
+        said = json.loads(kv_get(KEPT_SAID) or "null")
+        told, named = said["of"], {str(ref) for ref in said["refs"]}
+    except (ValueError, TypeError, KeyError):
+        told, named = None, set()
+    if told == of:
+        return
+    refs = [entry["login"] for entry in kept_unknown() if entry["login"] not in kept | named]
+    lines = []
+    if refs:
+        pressed = {r["what"].split()[2].lower(): item_day(r["ts"]) for r in db_read(
+            "SELECT ts, what FROM log WHERE agent='owner' AND what LIKE 'deleted login bws://%' ORDER BY id")}
+        held = central_held()
+        for ref in refs[:KEPT_SAY_MOST]:
+            on = [machine for machine, had in held.items() if ref in had]
+            lines.append(f"- {ref}: " + (f"Remove pressed on {pressed[ref]}" if ref in pressed else
+                                         "no Remove in the log") +
+                         (f"; a copy is still on {', '.join(on)}" if on else "; no machine holds a copy"))
+        if len(refs) > KEPT_SAY_MOST:
+            lines.append(f"- and {len(refs) - KEPT_SAY_MOST} more")
+    said = f"The central vault holds {len(refs)} secret(s) that the fleet's catalog does not have"
+    with transaction():
+        kv_set_rows(KEPT_SAID, json.dumps({"of": of, "refs": sorted(named.union(refs))}, separators=(",", ":")))
+        if refs:
+            log_row("hub", f"{said}: it keeps them, and they are on the kept list")
+            event_rows([(manager_name(), "say", None, f"[hub] {said}. The hub removes none of them and gives them to "
+                         "no agent. The owner sees them on the Secrets page, where Put back or Delete for good settles "
+                         "each one:\n" + "\n".join(lines), LATER_SAY)], now())
+
+
 KEPT_LOCK = threading.Lock()    # one write of the kept file at a time (kept_write): Put back, Delete, a restore
 
 
@@ -3534,10 +3637,11 @@ def kept_restored(db_path, taken):
 
 
 def kept_shown(db_path):
-    """GET /ui/vault/kept (owner feature kept_logins): the kept secrets that the central vault held at the reconciler's
-    last read of its inventory and that the catalog does not hold (the owner sees a secret once), each {login, title,
-    kind, env, at, grant, pooled} (kept_grant), sorted; none before a first read; or {"state": "unreadable"} when the
-    kept file cannot be trusted (also while a restore's list waits for a start)."""
+    """GET /ui/vault/kept (owner feature kept_logins): the kept secrets, those of the kept file and those that the
+    catalog never had (kept_unknown), that the central vault held at the reconciler's last read of its inventory and
+    that the catalog does not hold (the owner sees a secret once), each {login, title, kind, env, at, grant, pooled}
+    (kept_grant), sorted; none before a first read; or {"state": "unreadable"} when the kept file cannot be trusted
+    (also while a restore's list waits for a start)."""
     entries = kept_list(db_path) if db_path else []
     if entries is None:
         return {"state": "unreadable"}
@@ -3545,7 +3649,7 @@ def kept_shown(db_path):
         inventory = CENTRAL.get("inventory") or frozenset()
     catalog = {ref.lower() for ref in logins() if isinstance(ref, str)}
     shown = {}
-    for entry in entries:
+    for entry in entries + (kept_unknown() if db_path else []):
         ref = entry["login"].lower()
         if ref in inventory and ref not in catalog:
             grant, pooled = kept_grant(entry)
@@ -3555,8 +3659,9 @@ def kept_shown(db_path):
 
 
 def kept_taken(db_path, ref):
-    """(the kept entries, the one of `ref`) for Put back and Delete for good, under KEPT_LOCK: 409 while a restore's
-    list waits for a start, 503 when the kept file cannot be trusted, 404 not_kept when `ref` is not kept."""
+    """(the kept file's entries, the one of `ref`, which can be one of kept_unknown) for Put back and Delete for good,
+    under KEPT_LOCK: 409 while a restore's list waits for a start, 503 when the kept file cannot be trusted, 404
+    not_kept when `ref` is not kept."""
     if not db_path:
         raise Refusal(404, "this secret is not kept", extra={"code": "not_kept"})
     if os.path.lexists(db_path + RESTORE_KEPT + ".staged"):
@@ -3564,10 +3669,31 @@ def kept_taken(db_path, ref):
     entries = kept_file_entries(db_path + RESTORE_KEPT)
     if entries is None:
         raise Refusal(503, "the hub cannot read its list of kept secrets")
-    mine = [entry for entry in entries if entry["login"].lower() == ref]
+    mine = [entry for entry in entries + kept_unknown() if entry["login"].lower() == ref]
     if not mine:
         raise Refusal(404, "this secret is not kept", extra={"code": "not_kept"})
     return entries, mine[0]
+
+
+def kept_no_grant(ref):
+    """Before the owner's Remove of a secret of the catalog (save_team_entry): an entry of it that is on the kept list,
+    or on a restore's list that waits for a start, keeps no record of its pool from now on, as kept_restored has it for
+    each secret of the catalog. That record is older than the standing that goes with the Remove, and Put back must not
+    give a pool that the owner narrowed since. Both lists are read before one is written: when either cannot be read,
+    the Remove is refused (503) with nothing changed. One that cannot be written refuses it too (503): the catalog stays
+    as it is, and the entry of a list that was written before keeps no record, so Put back gives no pool for it. The
+    caller holds KIT and not LOCK, so nothing here takes LOCK."""
+    db_path = CFG.get("db_path")
+    if not db_path:
+        return
+    with KEPT_LOCK:
+        lists = [(path, kept_file_entries(path)) for path in (db_path + RESTORE_KEPT, db_path + RESTORE_KEPT + ".staged")]
+        if any(entries is None for _path, entries in lists):
+            raise Refusal(503, "Founderizer cannot read its list of kept secrets, so it removes no secret until it can")
+        for path, entries in lists:
+            if any(e["login"].lower() == ref.lower() and kept_grant(e) != (None, None) for e in entries):
+                kept_write(path, [dict(e, grant=None, pooled=None) if e["login"].lower() == ref.lower() else e
+                                  for e in entries])
 
 
 def kept_put_back(body):
@@ -3575,11 +3701,14 @@ def kept_put_back(body):
     title, kind and variable name that the kept list holds, in one commit, and then leaves the kept list. The pool is
     the owner's app's: it signs the secret into the pool itself, at `grant` of the answer, the standing that the secret
     had before the restore (kept_grant); null where only the owner gave it then, or where the entry has no record, and
-    the app then signs no pool. A reference that the catalog has already only leaves the list. An API key whose
-    variable name another key of the catalog has is refused (409, key_named)."""
+    the app then signs no pool, and the same commit writes the secret's standing as the owner's "Only you"
+    (resource_kept), or the default of the pool would name it at once (central_pool_due). A reference that the catalog
+    has already only leaves the list. An API key whose variable name another key of the catalog has is refused (409,
+    key_named)."""
     db_path, ref = CFG.get("db_path"), body["login"]
     with KEPT_LOCK:
         entries, kept = kept_taken(db_path, ref)
+        grant, pooled = kept_grant(kept)
         rev = kit_revision(fresh=True)
         team, _current, _ = team_view(rev)
         catalog = dict(team.get("logins") or {})
@@ -3591,6 +3720,9 @@ def kept_put_back(body):
                 raise Refusal(409, f"The list already has an API key named {entry.get('env')}, and it takes no "
                                    f"second key of that name.")
             team["logins"] = dict(catalog, **{ref: entry})
+            if grant is None:
+                team["resources"] = dict(sorted({**(team.get("resources") or {}),
+                                                 f"secret:{ref}": {"owner": True}}.items()))
             try:
                 validate_team(team)
             except ValueError as e:
@@ -3601,30 +3733,33 @@ def kept_put_back(body):
             log("owner", f"put {ref} ({entry['title']}) back into the catalog in {rev[:12]}")
         kept_write(db_path + RESTORE_KEPT, [e for e in entries if e["login"].lower() != ref])
     central_due()
-    grant, pooled = kept_grant(kept)
     return {"login": ref, "title": entry["title"], "revision": rev, "grant": grant, "pooled": pooled}
 
 
 def kept_delete(body):
     """POST /ui/vault/kept/delete (owner feature kept_logins): Delete for good. The secret leaves the kept list, and
     the reconciler's next pass removes its value from the central vault as it removes any secret out of the catalog
-    (central_removals)."""
+    (central_removals): the owner's word stands in the record of the catalog (catalog_had) for a secret that these
+    records never had, such as each one that a restored copy lacks. The list first: a write of it that fails (503)
+    leaves the value where it is."""
     db_path, ref = CFG.get("db_path"), body["login"]
     with KEPT_LOCK:
         entries, kept = kept_taken(db_path, ref)
         kept_write(db_path + RESTORE_KEPT, [e for e in entries if e["login"].lower() != ref])
+        catalog_had([ref])
     log("owner", f"deleted the kept secret {ref} ({kept['title']}) for good: the central vault removes its value next")
     central_due()
     return {"login": ref, "deleted": True}
 
 
 def central_removals(inventory, signed):
-    """The secrets that the central vault may remove now (vault.py remove), sorted: out of the catalog (Remove from
-    Founderizer, save_login), named by no grant or pool that the owner signed, and by the hub's own records held by no
-    machine's vault, with no delivery or withdrawal of them open. The order is the point: the hub takes a copy back
-    from a machine only while the central vault lists the secret (central_plan), so a secret leaves the central vault
-    only after its last copy left the machines. A machine whose vault cannot give a copy back keeps the secret in the
-    central vault until it can. Called with LOCK held."""
+    """The secrets that the central vault may remove now (vault.py remove), sorted: out of the catalog, which had them
+    (Remove from Founderizer, save_login; a value that this hub's records never had stays: catalog_record), named by no
+    grant or pool that the owner signed, and by the hub's own records held by no machine's vault, with no delivery or
+    withdrawal of them open. The order is the point: the hub takes a copy back from a machine only while the central
+    vault lists the secret (central_plan), so a secret leaves the central vault only after its last copy left the
+    machines. A machine whose vault cannot give a copy back keeps the secret in the central vault until it can. Called
+    with LOCK held."""
     granted, pooled = signed
     if CFG.get("team_problem"):
         return []           # a team.json that breaks its own rules can lack secrets that were never removed
@@ -3636,7 +3771,8 @@ def central_removals(inventory, signed):
         central_said("the hub cannot trust its list of kept secrets (restore-kept.json beside its records), so it "
                      "removes no secret from the central vault until it can")
         return []
-    left = inventory - set(logins()) - {ref for ref, _machine in granted} - set(pooled) - kept
+    _at, had = catalog_record() or (None, frozenset())
+    left = (inventory & had) - set(logins()) - {ref for ref, _machine in granted} - set(pooled) - kept
     for (_machine, ref), (d, w) in central_holdings().items():
         if ref in left and any(vault_holds(d, w)):
             left.discard(ref)
@@ -3679,6 +3815,7 @@ def central_reconcile(t0=None):
     with CENTRAL_LOCK:
         CENTRAL["inventory"] = frozenset(inventory)     # for the kept list that the owner sees (kept_shown)
     with LOCK:
+        catalog_had(logins())       # a start read this catalog, or a restore brought it: no write of it told the record
         deliver, withdraw = central_plan(pins, inventory, t0, signed, status)
         # the word that the central vault needs to seal a key that it made (vault.py seal): only for a machine whose
         # vault keeps such a key out of sessions, as the plan and central_deliver read it
@@ -3701,6 +3838,7 @@ def central_reconcile(t0=None):
             delivered.append(did)
     if len(deliver) > CENTRAL_BATCH or len(removals) > CENTRAL_BATCH or removed:
         central_due()                           # and after a removal, the next read counts the vault's items again
+    kept_say()
     return {"delivered": delivered, "withdrawn": withdrawn, "removed": removed}
 
 

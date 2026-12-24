@@ -144,7 +144,7 @@ def load_tests(loader, _tests, _pattern):
                                                     StoreKeyRendered, StoreKeyRecords, RepoReach, LongLines,
                                                     ErrorLines, YamlTags, RenderBoxUnit, RenderBoxLive, FolderWrites,
                                                     GitHubTree, WorkflowForm, WorkflowFormRun, Sources,
-                                                    RetiredFiles, PowerOffOn)
+                                                    RetiredFiles, PowerOffOn, KustomizeFolders)
                               for name in cls.__dict__ if name.startswith("test_"))
 
 
@@ -4157,11 +4157,14 @@ class PruneParts(unittest.TestCase):
         self.assertEqual(got, {"removed": ["networking.k8s.io:NetworkPolicy:shop/old-policy"],
                                "added": [":ConfigMap:shop/n"]})
         cm = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c", "namespace": "shop"}}
-        report = {"files": {"chart/values.yaml": {"units": ["helm:chart"], "head": None}},
+        report = {"files": {"chart/values.yaml": {"units": ["helm:chart", "helm:shut"], "head": None}},
                   "units": {"helm:chart": {"ok": True, "closed": False, "changed": [
                       {"object": "an object", "set": "its own values", "before": [cm], "after": []}]},
                       "helm:shut": {"ok": True, "closed": True, "changed": [
-                          {"object": "an object", "set": "x", "before": [dict(cm, kind="Secret")], "after": []}]}}}
+                          {"object": "an object", "set": "x", "before": [dict(cm, kind="Secret")], "after": []}]},
+                      "kustomize:part": {"ok": True, "closed": False, "changed": [      # a Component: no file names it
+                          {"object": "an object", "set": "its build", "before": [dict(cm, kind="Service")],
+                           "after": [dict(cm, kind="Job")]}]}}}
         got = door_targets.commit_objects([("chart/values.yaml", b"x: 1\n", "100644")], report, {})
         self.assertEqual(got, {"removed": [":ConfigMap:shop/c"], "added": []})
 
@@ -17569,3 +17572,947 @@ class RetiredFiles(Sources):
         self.assertEqual(self.sources("retire", OLD_PATH, content=b"{}")["why"], door_targets.SOURCES_FORM)
         self.assertIn("retire and one file", door_targets.SOURCES_FORM)
         self.assertEqual(self.box_asked, [])
+
+
+# ---------------------------------------------------------------- a Kustomize folder that the door has not read before
+
+WEB_YAML = """apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 2
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: ghcr.io/one-org/web:1111111
+"""
+MAP_YAML = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: more\ndata:\n  mode: plain\n"
+COMPONENT = "apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\n"
+ONE_WEB = "resources:\n  - web.yaml\n"
+# a merge patch with no target: Kustomize cannot build a Component with it alone, as nothing in it has the object
+WAIT_YAML = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  minReadySeconds: 5\n"
+# a JSON 6902 patch whose lines hold no refused form: only the build shows what it makes
+PID_YAML = "- op: add\n  path: /spec/template/spec/hostPID\n  value: true\n"
+PID_PATCH = "patches:\n  - path: pid.yaml\n    target:\n      kind: Deployment\n      name: web\n"
+TUNED = "images:\n  - name: ghcr.io/one-org/web\n    newTag: \"1111111\"\nreplicas:\n  - name: web\n    count: 2\n"
+FAR_FILE = "https://example.invalid/install.yaml"           # .invalid: no name server answers for it
+FAR_FOLDER = "https://example.invalid/one-org/parts//app?ref=v1"
+SHOP = SITE.replace("apps/site", "apps/shop")
+# Applications that give a path alone: one of a plain folder, and one of a Kustomize folder with a Component
+KUSTOMIZED = {
+    "_config/live/site.yaml": argo_app("site", SITE), "_config/live/shop.yaml": argo_app("shop", SHOP),
+    "apps/site/web.yaml": WEB_YAML,
+    "apps/shop/web.yaml": WEB_YAML,
+    "apps/shop/kustomization.yaml": ONE_WEB + "components:\n  - ../../parts/wait\n" + TUNED,
+    "parts/wait/kustomization.yaml": COMPONENT + "patches:\n  - path: wait.yaml\n",
+    "parts/wait/wait.yaml": WAIT_YAML,
+}
+SITE_K, SHOP_K, WAIT_K = (f"{f}/kustomization.yaml" for f in ("apps/site", "apps/shop", "parts/wait"))
+
+# a folder that reads a path of no agent, and only from the end of a link
+LINKED = dict(KUSTOMIZED, **{SITE_K: ONE_WEB + "  - linked\n",
+                             "shared/base/kustomization.yaml": "resources:\n  - ../Secrets/net\n",
+                             "shared/Secrets/net/kustomization.yaml": "resources:\n  - map.yaml\n",
+                             "shared/Secrets/net/map.yaml": MAP_YAML})
+LINK = {"apps/site/linked": "../../shared/base"}
+
+
+def stand_in_build(folder, objs=(), above=()):
+    """The objects that kustomize build gives for a folder of KustomizeFolders, or a ValueError with words of the real
+    one's error. objs: those of the kustomization that takes this folder as a component. above: the folders that the
+    build came through."""
+    folder = os.path.realpath(folder)
+    if folder in above:
+        raise ValueError("cycle detected: a folder contains a folder that the build came through")
+    above = (*above, folder)
+
+    def read(name):
+        path = os.path.join(folder, name)
+        if not os.path.exists(path):
+            raise ValueError(f"accumulating resources from '{name}': dial tcp: lookup example.invalid: no such host")
+        if os.path.isdir(path):
+            return path
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        if text[:1] in ("{", "["):
+            return json.loads(text)
+        return block_yaml("ops:\n" + text)["ops"] if text.startswith("- ") else block_yaml(text)
+
+    def merged(old, new):
+        return {**old, **{k: merged(old[k], v) if isinstance(v, dict) and isinstance(old.get(k), dict) else v
+                          for k, v in new.items()}}
+    name = next((n for n in door_render.KUSTOMIZATIONS if os.path.isfile(os.path.join(folder, n))), None)
+    if name is None:
+        raise ValueError("unable to find one of 'kustomization.yaml', 'kustomization.yml' or 'Kustomization'")
+    doc, objs = read(name), list(objs)
+    if "helmCharts" in doc:
+        raise ValueError("must specify --enable-helm")
+    for entry in doc.get("resources") or []:
+        found = read(entry)
+        objs += stand_in_build(found, (), above) if isinstance(found, str) else [found]
+    for one in doc.get("configMapGenerator") or []:
+        data = {}
+        for name in one["files"]:
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                data[name] = f.read()
+        objs.append({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": one["name"]}, "data": data})
+    for entry in doc.get("components") or []:
+        objs = stand_in_build(read(entry), objs, above)
+    for one in doc.get("patches") or []:
+        change = json.loads(one["patch"]) if "patch" in one else read(one["path"])
+        if isinstance(change, list):
+            for n, obj in enumerate(objs):
+                for op in change if obj["kind"] == one["target"]["kind"] else []:
+                    objs[n] = at(objs[n], op["path"], op["value"])
+            continue
+        hits = [n for n, obj in enumerate(objs) if (obj["kind"], obj["metadata"]["name"]) == (
+            change["kind"], change["metadata"]["name"])]
+        if not hits:
+            raise ValueError("no matches for Id Deployment.v1.apps/web.[noNs]")
+        for n in hits:
+            objs[n] = merged(objs[n], change)
+    for n, obj in enumerate(objs):
+        if obj["kind"] == "Deployment":
+            for one in doc.get("replicas") or []:
+                objs[n] = at(objs[n], "/spec/replicas", one["count"])
+            for one in doc.get("images") or []:
+                objs[n] = at(objs[n], POD + "/containers/0/image", f"{one['name']}:{one['newTag']}")
+    return objs
+
+
+def each_app(more=""):
+    "An ApplicationSet whose source has a path that only a cluster fills in, and these lines."
+    return "apiVersion: argoproj.io/v1alpha1\nkind: ApplicationSet\nmetadata:\n  name: each\nspec:\n  template:\n" \
+           "    metadata:\n      name: each\n    spec:\n" + "".join(
+               f"    {line}\n" for line in (SITE.replace("apps/site", "'{{path}}'") + more).splitlines())
+
+
+class KustomizeFolders(RenderCase):
+    """A commit that gives a folder its first kustomization, that changes one which the door cannot build at HEAD, or
+    that writes a Component. A cluster builds such a folder for an Application that gives a path alone, so the door
+    passes none of what it did not read. The programs are this machine's, and where it has none (CI) the build of
+    these few forms is stand_in_build and the parser is block_yaml."""
+
+    def setUp(self):
+        if not self.tools:
+            self.tools = {"helm": ["/bin/false"], "kustomize": ["/bin/false"]}
+
+            def sized(tool, text):
+                if len(text) >= door_render.RUN_BYTES:
+                    raise door_render.Failed(f"{tool} wrote more than the door reads, or was stopped")
+                return text
+
+            def run(runner, tool, args, cwd):
+                self.assertEqual((tool, args[0]), ("kustomize", "build"))
+                try:
+                    return sized(tool, "".join(f"---\n{json.dumps(o)}\n" for o in stand_in_build(args[1])))
+                except ValueError as e:
+                    said = "" if runner.quiet else door_render.hint(str(e))
+                    raise door_render.Failed(f"kustomize failed{said}") from None
+
+            def parse(runner, texts):
+                sized("helm", "".join(texts).replace("<", "\\u003c"))      # as helm writes that sign
+                return [json.loads(text or "{}") if text[:1] in "{[" else block_yaml(text) for text in texts]
+            for thing, name, value in ((door_render.Runner, "run", run), (door_render, "parse", parse)):
+                patcher = patch.object(thing, name, value)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        super().setUp()
+
+    def refused(self, files, tree, *words, links=None):
+        d = self.push(files, tree, links)
+        self.assertEqual(d.kind, "refused", (d, self.last))
+        for word in words:
+            self.assertIn(word, d.why)
+        return d
+
+    def passes(self, files, tree=KUSTOMIZED, links=None):
+        d = self.push(files, tree, links)
+        self.assertIn(d.kind, ("own", "rule"), (d, self.last))
+        return self.last["units"]
+
+    NEW = "is new in this commit, and the door cannot build it ("
+    FAR = "can take something that is not in the repository and that it does not take at HEAD, and the door cannot " \
+          "build it ("
+
+    def test_a_first_kustomization_that_the_door_cannot_build_is_refused(self):
+        """The bug: the build of a folder with no kustomization fails at HEAD, and that was taken for a folder that the
+        door could never build, whose files keep the rules of the text."""
+        for name in door_render.KUSTOMIZATIONS:
+            with self.subTest(name=name):
+                d = self.refused({f"apps/site/{name}": f"resources:\n  - {FAR_FILE}\n"}, KUSTOMIZED,
+                                 f"the Kustomize folder apps/site {self.NEW}", "not in the repository")
+                self.assertNotIn("renders at HEAD", d.why)
+                self.assertNotIn("example.invalid", d.why)
+        options = argo_app("site", SITE + "    kustomize:\n      namePrefix: a-\n")
+        for what, files, tree, words in (
+                ("a folder of another repository", {SITE_K: f"{ONE_WEB}  - {FAR_FOLDER}\n"}, KUSTOMIZED,
+                 "not in the repository"),
+                ("a component of another repository", {SITE_K: f"{ONE_WEB}components:\n  - {FAR_FOLDER}\n"},
+                 KUSTOMIZED, "not in the repository"),
+                ("a file that is not there", {SITE_K: ONE_WEB + "  - gone.yaml\n"}, KUSTOMIZED, "kustomize failed"),
+                ("a chart", {SITE_K: f"helmCharts:\n  - name: cache\n    version: 1.0.0\n    repo: {FAR_FILE}\n"},
+                 KUSTOMIZED, "--enable-helm"),
+                ("options that the commit itself gives", {SITE_K: ONE_WEB, "argo/site.yaml": options},
+                 KUSTOMIZED, "Kustomize options")):
+            with self.subTest(what=what):
+                self.refused(files, tree, f"the Kustomize folder apps/site {self.NEW}", words)
+        self.refused({"apps/new/kustomization.yaml": f"resources:\n  - {FAR_FILE}\n"}, KUSTOMIZED,
+                     f"the Kustomize folder apps/new {self.NEW}")
+
+    def test_a_first_kustomization_where_an_application_of_head_stops_the_build(self):
+        """The options that an Application gives at HEAD are not the commit's, and the folder's next commit keeps the
+        rules of the text for them. So its first one does too, with no name of anything from outside."""
+        given = "    kustomize:\n      commonLabels:\n        team: web\n"
+        for what, folder, tree in (
+                ("an Application", "apps/site", dict(KUSTOMIZED, **{
+                    "_config/live/site.yaml": argo_app("site", SITE + given)})),
+                ("an ApplicationSet", "apps/new", dict(KUSTOMIZED, **{"_config/live/each.yaml": each_app(given)}))):
+            name, first = f"{folder}/kustomization.yaml", {f"{folder}/web.yaml": WEB_YAML}
+            with self.subTest(given_by=what):
+                units = self.passes(dict(first, **{name: ONE_WEB + TUNED}), tree)
+                self.assertEqual((units[f"kustomize:{folder}"]["ok"], units[f"kustomize:{folder}"]["broke"]),
+                                 (False, False))
+                self.passes({name: (ONE_WEB + TUNED).replace("count: 2", "count: 3")},
+                            dict(tree, **first, **{name: ONE_WEB + TUNED}))
+                for more in (FAR_FILE, FAR_FOLDER, "gone.yaml"):
+                    self.refused(dict(first, **{name: f"{ONE_WEB}  - {more}\n"}), tree,
+                                 f"the Kustomize folder {folder} {self.FAR}", "Kustomize options")
+                self.refused(dict(first, **{name: ONE_WEB + "namespace: {{ name }}\n"}), tree,
+                             f"the Kustomize folder {folder} {self.NEW}", "its kustomization is not read")
+
+    def test_a_commit_that_deletes_a_file_names_nothing_new(self):
+        """In a folder that the door cannot build at HEAD, a name that HEAD holds is no new one when its file goes."""
+        head = ONE_WEB + "  - map.yaml\n"
+        tree = dict(KUSTOMIZED, **{"apps/site/map.yaml": MAP_YAML, SITE_K: head, "_config/live/site.yaml": argo_app(
+            "site", SITE + "    kustomize:\n      namePrefix: a-\n")})
+        units = self.passes({"apps/site/map.yaml": None}, tree)
+        self.assertEqual({uid: (unit["ok"], unit["broke"]) for uid, unit in units.items()},
+                         {"kustomize:apps/site": (False, False)})
+        for more in ("gone.yaml", FAR_FILE):
+            with self.subTest(more=more):
+                self.refused({"apps/site/map.yaml": None, SITE_K: f"{head}  - {more}\n"}, tree,
+                             f"the Kustomize folder apps/site {self.FAR}")
+
+    def test_a_first_kustomization_that_the_door_builds_is_judged_by_what_it_makes(self):
+        units = self.passes({SITE_K: ONE_WEB + TUNED})
+        self.assertEqual((units["kustomize:apps/site"]["ok"], len(units["kustomize:apps/site"]["changed"])), (True, 1))
+        self.refused({SITE_K: ONE_WEB + PID_PATCH, "apps/site/pid.yaml": PID_YAML}, KUSTOMIZED,
+                     "the Kustomize folder apps/site, rendered with its own values: an object: a host namespace")
+        # and a commit that takes the kustomization away leaves files that a cluster then applies one by one
+        self.refused({SITE_K: None}, dict(KUSTOMIZED, **{SITE_K: ONE_WEB}),
+                     "the Kustomize folder apps/site renders at HEAD and not after this commit")
+
+    def test_a_later_commit_brings_nothing_from_outside_to_a_folder_that_the_door_cannot_build(self):
+        """The bug: a folder that the door cannot build at HEAD kept the rules of the text for a new address too. What
+        its people named before stays theirs, and each other change passes as before."""
+        chart = "helmCharts:\n  - name: cache\n    version: 1.0.0\n    repo: https://charts.example.invalid\n"
+        far = f"{ONE_WEB}  - {FAR_FOLDER}\n"
+        options = argo_app("site", SITE + "    kustomize:\n      namePrefix: a-\n")
+        trees = {
+            "an address": dict(KUSTOMIZED, **{SITE_K: far + TUNED}),
+            "a base with an address": dict(KUSTOMIZED, **{SITE_K: ONE_WEB + "  - ../../parts/base\n" + TUNED,
+                                                          "parts/base/kustomization.yaml":
+                                                              f"resources:\n  - {FAR_FOLDER}\n"}),
+            "a chart": dict(KUSTOMIZED, **{SITE_K: ONE_WEB + chart + TUNED}),
+            "options that the door cannot give": dict(KUSTOMIZED, **{SITE_K: ONE_WEB + TUNED,
+                                                                     "_config/live/site.yaml": options}),
+            "a Component with an address": dict(KUSTOMIZED, **{SITE_K: COMPONENT + far + TUNED}),
+        }
+        for what, tree in trees.items():
+            head = tree[SITE_K]
+            more = {"a file": head.replace(ONE_WEB, f"{ONE_WEB}  - {FAR_FILE}\n"),
+                    "a component": head + f"components:\n  - {FAR_FILE}\n",
+                    "a file of a map": head + f"configMapGenerator:\n  - name: far\n    files:\n      - a={FAR_FILE}\n",
+                    "a patch": head + f"patches:\n  - path: {FAR_FILE}\n",
+                    "a key in other letters": head + f"Components:\n  - {FAR_FILE}\n",
+                    "a chart": head + chart.replace("cache", "queue") if "helmCharts" not in head else
+                    head.replace("cache", "queue")}
+            if FAR_FOLDER in head:
+                more["a new version"] = head.replace("ref=v1", "ref=v2")
+            named = head.replace("    version: 1.0.0\n", "    version: 1.0.0\n    releaseName: cache-blue\n")
+            if "helmCharts" in head:
+                more["a new version of the chart"] = head.replace("version: 1.0.0", "version: 1.0.1")
+                more["a release name that is a flag"] = named.replace("cache-blue", f"--values={FAR_FILE}")
+                for old, new in ((head, named), (named, named.replace("cache-blue", "cache-green"))):
+                    with self.subTest(tree=what, passes="the name of a release", old=old):
+                        self.passes({SITE_K: new}, dict(tree, **{SITE_K: old}))
+            for change, text in more.items():
+                with self.subTest(tree=what, refused=change):
+                    self.refused({SITE_K: text}, tree, f"the Kustomize folder apps/site {self.FAR}")
+            for change, files in {
+                    "an image tag": {SITE_K: head.replace('newTag: "1111111"', 'newTag: "2222222"')},
+                    "a replica count": {SITE_K: head.replace("count: 2", "count: 3")},
+                    "a manifest": {"apps/site/web.yaml": WEB_YAML.replace("web:1111111", "web:2222222")},
+                    "a new file": {SITE_K: head.replace(ONE_WEB, ONE_WEB + "  - more.yaml\n"),
+                                   "apps/site/more.yaml": MAP_YAML},
+                    "an address that nothing reads": {SITE_K: head + f"commonAnnotations:\n  docs: {FAR_FILE}\n"},
+                    "less of it": {SITE_K: ONE_WEB + "namePrefix: a-\n"}}.items():
+                with self.subTest(tree=what, passes=change):
+                    self.passes(files, tree)
+        # one that no parser reads, where the rules of the text pass a line of an image alone
+        raw = ONE_WEB + "namespace: {{ name }}\nimages:\n  - name: ghcr.io/one-org/web\n    newTag: 1111111\n"
+        tree = dict(KUSTOMIZED, **{SITE_K: raw})
+        self.passes({SITE_K: raw.replace("1111111", "2222222")}, tree)
+        self.passes({"apps/site/web.yaml": WEB_YAML.replace("web:1111111", "web:2222222")}, tree)
+        self.refused({SITE_K: raw.replace(ONE_WEB, f"{ONE_WEB}  - {FAR_FILE}\n")}, tree, self.FAR)
+        base = "parts/base/kustomization.yaml"
+        self.refused({base: f"resources:\n  - {FAR_FOLDER}\n  - {FAR_FILE}\n"}, trees["a base with an address"],
+                     self.FAR)
+
+    def test_the_names_by_which_a_build_takes_what_is_not_in_the_tree(self):
+        """Each place of a kustomization that can hold such a name, and the places that hold none. The door only
+        compares these names, so a name of a file that is not there counts as an address does."""
+        gen = {"apiVersion": "builtin", "kind": "HelmChartInflationGenerator", "metadata": {"name": "a"},
+               "name": "cache", "repo": "https://charts.example.invalid", "version": "1.0.0", "valuesInline": {"a": 1}}
+        image = {"apiVersion": "v1", "kind": "Any", "metadata": {"name": "a", "annotations": {
+            "config.kubernetes.io/function": "container: {image: example.invalid/fn:v1}"}}}
+        chart = {k: gen[k] for k in ("name", "repo", "version", "valuesInline")}
+
+        def names(doc, gen=gen):
+            tree = tempfile.mkdtemp(prefix="door-outside-")
+            self.addCleanup(shutil.rmtree, tree, True)
+            here = "k/github.com/one-org/parts", "k/git@example.invalid:one-org/parts"
+            for path, text in {"k/kustomization.yaml": doc if isinstance(doc, str) else json.dumps(doc),
+                               "k/here.yaml": MAP_YAML, **{f"{at}/kustomization.yaml": "{}" for at in here},
+                               "gen/kustomization.yaml": json.dumps({"resources": ["gen.yaml"]}),
+                               "gen/gen.yaml": json.dumps(gen) + "\n",
+                               "far/kustomization.yaml": json.dumps({"resources": [FAR_FILE]})}.items():
+                os.makedirs(os.path.dirname(os.path.join(tree, path)), exist_ok=True)
+                with open(os.path.join(tree, path), "w", encoding="utf-8") as f:
+                    f.write(text)
+            runner = door_render.Runner(self.tools, tempfile.mkdtemp(prefix="scratch-", dir=tree))
+            return door_render.Kustomize(runner, tree).outside("k")
+        for doc, found in (
+                *(({key: [FAR_FILE, "here.yaml"]}, {FAR_FILE}) for key in (
+                    "resources", "Resources", "re\u017fources", "bases", "components", "crds", "configurations",
+                    "patchesStrategicMerge", "patches")),
+                *(({key: [FAR_FILE]}, {FAR_FILE}) for key in ("generators", "transformers", "validators")),
+                *(({key: [{field: FAR_FILE}, {field: "here.yaml"}]}, {FAR_FILE}) for key, field in (
+                    ("patches", "path"), ("patchesJson6902", "Path"), ("replacements", "path"),
+                    ("configMapGenerator", "env"))),
+                *(({key: [{field: [f"{a}{FAR_FILE}", f"{a}here.yaml"]}]}, {f"{a}{FAR_FILE}"}) for key, field, a in (
+                    ("configMapGenerator", "files", "a="), ("secretGenerator", "files", ""),
+                    ("secretGenerator", "file\u017f", ""), ("configMapGenerator", "envs", ""))),
+                ({"openapi": {"path": FAR_FILE}}, {FAR_FILE}),
+                ({"resources": ["github.com/one-org/parts?ref=v1", "/k/here.yaml", "gone.yaml"]},
+                 {"github.com/one-org/parts?ref=v1", "/k/here.yaml", "gone.yaml"}),
+                # Kustomize reads these as addresses first, also where a folder here has such a name
+                *(({key: [name]}, {name}) for key in ("resources", "components", "generators") for name in (
+                    "github.com/one-org/parts", "git@example.invalid:one-org/parts")),
+                *(({"patches": [{"path": f"{a}here.yaml"}]}, {f"{a}here.yaml"}) for a in ("gh:", "git::http://", "/")),
+                # and a text of a generator, a transformer or a validator that is no object as an address too
+                *(({key: [name]}, {name}) for key in ("generators", "transformers", "validators") for name in (
+                    "github.com/one-org/parts?ref=v1&x=1\n", "github.com/one-org/parts?x=a: b\n", "a text\n", "a: b\n",
+                    "github.com/one-org: b\napiVersion: builtin\nkind: LabelTransformer\nmetadata:\n  name: a\n")),
+                ({"resources": ["../far"]}, {FAR_FILE}),
+                ({"aKeyOfALaterVersion": {"a": [FAR_FILE]}}, {FAR_FILE}),
+                ({"commonAnnotations": {"docs": FAR_FILE}, "images": [{"name": "a", "newTag": "b"}],
+                  "configMapGenerator": [{"literals": [f"a={FAR_FILE}"]}], "patches": [{"patch": f"a: {FAR_FILE}"}],
+                  "patchesStrategicMerge": [f"kind: ConfigMap\ndata:\n  a: {FAR_FILE}\n"]}, set())):
+            with self.subTest(doc=doc):
+                self.assertEqual(names(doc), found)
+        # what a builtin plugin takes by its config, in the kustomization or in a file
+        for kind, config, found in (
+                ("PatchTransformer", {"path": FAR_FILE}, {FAR_FILE}),
+                ("PatchTransformer", {"path": "here.yaml"}, set()),
+                ("PatchJson6902Transformer", {"Path": FAR_FILE}, {FAR_FILE}),
+                ("PatchStrategicMergeTransformer", {"paths": [FAR_FILE, "here.yaml"]}, {FAR_FILE}),
+                ("ReplacementTransformer", {"replacements": [{"path": FAR_FILE}, {"path": "here.yaml"}]}, {FAR_FILE}),
+                ("ConfigMapGenerator", {"files": [f"a={FAR_FILE}", "here.yaml"]}, {f"a={FAR_FILE}"}),
+                ("SecretGenerator", {"envs": [FAR_FILE], "env": "gone.env"}, {FAR_FILE, "gone.env"}),
+                ("LabelTransformer", {"labels": {"docs": FAR_FILE}, "fieldSpecs": [{"path": "metadata/labels"}]},
+                 set()),
+                ("ImageTagTransformer", {"imageTag": {"name": "web", "newTag": "2"}}, set()),
+                ("AnyTransformer", {"debug": FAR_FILE}, None),                  # None: all of it
+                ("LabelTransformer", {"apiVersion": "one.example.invalid/v1"}, None),
+                ("LabelTransformer", {"metadata": image["metadata"]}, None)):
+            one = {"apiVersion": "builtin", "kind": kind, "metadata": {"name": "a"}, **config}
+            found = {json.dumps(one, sort_keys=True)} if found is None else found
+            for doc in ({"transformers": [json.dumps(one, indent=1)]}, {"transformers": ["../gen/gen.yaml"]}):
+                with self.subTest(kind=kind, config=config, doc=doc):
+                    self.assertEqual(names(doc, one), found)
+        # a chart, by a key of the kustomization or by the config of a generator, and the config of a function
+        for what, doc, first in (
+                ("a chart", lambda c: {"helmCharts": [c]}, chart),
+                ("a config here", lambda c: {"generators": [json.dumps(c, indent=1)]}, gen),
+                ("a kind with an escape", lambda c: {"generators": [json.dumps(c, indent=1).replace(
+                    "ChartInf", "Chart\\u0049nf")]}, gen),
+                ("a config of a file", lambda c: {"generators": ["../gen/gen.yaml"]}, gen),
+                ("a program", lambda c: {"transformers": ["../gen/gen.yaml"]}, dict(gen, kind="AnyGenerator")),
+                ("a function", lambda c: {"transformers": ["../gen/gen.yaml"]}, image)):
+            def of(one, doc=doc):
+                return names(doc(one), one)
+            with self.subTest(what=what):
+                self.assertTrue(of(first))
+                if first in (chart, gen):       # a program can take an address from any of its words
+                    self.assertEqual(of(first), of(dict(first, valuesInline={"a": 2}, includeCRDs=True,
+                                                        kubeVersion="1.31")))
+                changed = json.loads(json.dumps(first).replace("1.0.0", "1.0.1").replace("fn:v1", "fn:v2"))
+                self.assertTrue(of(changed) - of(first))
+        # each chart by all that says where it comes from: also the repository of another one, and no version
+        other = dict(chart, name="queue", repo="https://more.example.invalid")
+        for charts in ([dict(other, repo=chart["repo"])], [{k: v for k, v in chart.items() if k != "version"}],
+                       [dict(chart, releaseName=f"--values={FAR_FILE}")]):
+            with self.subTest(charts=charts):
+                self.assertTrue(names({"helmCharts": charts}) - names({"helmCharts": [chart, other]}))
+        # and by the folder that Kustomize looks for it in first
+        self.assertTrue(names({"helmCharts": [chart]}) -
+                        names({"helmCharts": [chart], "helmGlobals": {"chartHome": "here"}}))
+        # a folder of configs counts by all of its text: a patch in it can write a name into a config
+        self.assertTrue(names({"generators": ["../gen"]}, dict(gen, valuesInline={"a": 2})) -
+                        names({"generators": ["../gen"]}))
+        # a kustomization that the parser cannot read: each word of it, but of the lines that take nothing
+        raw = "# a scaffold\nnamespace: {{ name }}\nresources:\n  - here.yaml\n  - ../far\n" \
+              "images:\n  - name: web\n    newTag: \"1\"\n"
+        self.assertEqual(names(raw), {FAR_FILE})
+        self.assertEqual(names(raw + "    newTag: \"2\"\nreplicas:\n  - count: 3\n# https://example.invalid/b\n"
+                                     "commonAnnotations:\n  docs: https://example.invalid/c\n"),
+                         names(raw))
+        # and one that the box reads no further, as it is too big
+        self.assertEqual(names(json.dumps({"resources": [FAR_FILE]}) + " " * door_render.READ_MAX), {FAR_FILE})
+        self.assertEqual(names(raw + f"resources: [{FAR_FOLDER}, \"gone.yaml\"]\n") - names(raw),
+                         {FAR_FOLDER, "gone.yaml"})
+        self.assertEqual(names({"helmCharts": [{"valuesFile": FAR_FILE}, {"valuesFile": "here.yaml"}]}), {FAR_FILE})
+
+    def test_a_component_in_the_folder_of_an_application_is_built_and_judged(self):
+        """The bug: a Component was built only through a kustomization that names it, and a cluster builds one that is
+        the folder of an Application."""
+        unit = "the Kustomize folder apps/site"
+        pid = {SITE_K: COMPONENT + ONE_WEB + PID_PATCH, "apps/site/pid.yaml": PID_YAML}
+        namespace = f"{unit}, rendered with its own values: an object: a host namespace"
+        # the first commit
+        self.assertTrue(self.passes({SITE_K: COMPONENT + ONE_WEB})["kustomize:apps/site"]["ok"])
+        self.refused(pid, KUSTOMIZED, namespace)
+        self.refused({SITE_K: f"{COMPONENT}resources:\n  - {FAR_FILE}\n"}, KUSTOMIZED, f"{unit} {self.NEW}",
+                     "not in the repository")
+        # a later one
+        tree = dict(KUSTOMIZED, **{SITE_K: COMPONENT + ONE_WEB + TUNED})
+        self.refused(pid, tree, namespace)
+        self.refused({SITE_K: f"{COMPONENT}{ONE_WEB}  - {FAR_FILE}\n"}, tree,
+                     f"{unit} renders at HEAD and not after this commit")
+        for files in ({SITE_K: tree[SITE_K].replace('newTag: "1111111"', 'newTag: "2222222"')},
+                      {SITE_K: tree[SITE_K].replace("count: 2", "count: 3")},
+                      {SITE_K: tree[SITE_K].replace(ONE_WEB, ONE_WEB + "  - more.yaml\n"),
+                       "apps/site/more.yaml": MAP_YAML}):
+            with self.subTest(files=files):
+                self.assertTrue(self.passes(files, tree)["kustomize:apps/site"]["ok"])
+
+    def test_a_component_makes_no_key_object_that_the_door_did_not_read(self):
+        """Tess's cases, which passed as the agent's own call: a Component in the folder of an Application turns a
+        ConfigMap into an ExternalSecret of any item, or gives an ExternalSecret at HEAD another item or namespace."""
+        key = "apiVersion: external-secrets.io/v1\nkind: ExternalSecret\nmetadata:\n  name: web-key\n" \
+              "  namespace: web\nspec:\n  secretStoreRef:\n    kind: ClusterSecretStore\n    name: vault\n" \
+              "  target:\n    name: web-key\n  data:\n    - secretKey: KEY\n      remoteRef:\n        key: web/key\n"
+        tree = dict(KUSTOMIZED, **{"apps/site/map.yaml": MAP_YAML, "apps/site/key.yaml": key})
+        data = [{"secretKey": "KEY", "remoteRef": {"key": "web/other"}}]
+        for what, kind, ops in (
+                ("a ConfigMap", "ConfigMap", {"/apiVersion": "external-secrets.io/v1", "/kind": "ExternalSecret",
+                                              "/spec": {"data": data}}),
+                ("another item", "ExternalSecret", {"/spec/data/0/remoteRef/key": "web/other"}),
+                ("another namespace", "ExternalSecret", {"/metadata/namespace": "other"})):
+            change = json.dumps([{"op": "add", "path": path, "value": value} for path, value in ops.items()])
+            for form in (COMPONENT, ""):
+                before = f"{form}resources:\n  - web.yaml\n  - map.yaml\n  - key.yaml\n"
+                files = {SITE_K: f"{before}patches:\n  - patch: '{change}'\n    target:\n      kind: {kind}\n"
+                                 "    options:\n      allowKindChange: true\n"}
+                # with the kustomization, and to one that is there
+                for old in (tree, dict(tree, **{SITE_K: before})):
+                    with self.subTest(patched=what, component=bool(form), first=SITE_K not in old):
+                        self.refused(files, old, "the Kustomize folder apps/site")
+
+    def test_a_component_at_head_that_builds_nowhere_stops_no_other_change(self):
+        "One in the folder of an Application, and one that nothing takes: no commit is refused for their old failures."
+        broken = {"parts/left/kustomization.yaml": KUSTOMIZED[WAIT_K], "parts/left/wait.yaml": WAIT_YAML,
+                  "_config/live/left.yaml": argo_app("left", SITE.replace("apps/site", "apps/left")),
+                  "apps/left/kustomization.yaml": KUSTOMIZED[WAIT_K], "apps/left/wait.yaml": WAIT_YAML}
+        tree = dict(KUSTOMIZED, **broken, **{"apps/site/map.yaml": MAP_YAML, "notes.md": "one\n"})
+        for files in ({"apps/site/web.yaml": WEB_YAML.replace("1111111", "2222222")},
+                      {"apps/site/web.yaml": WEB_YAML.replace("replicas: 2", "replicas: 3")},
+                      {"apps/site/map.yaml": MAP_YAML.replace("plain", "dark")},
+                      {SHOP_K: KUSTOMIZED[SHOP_K].replace("1111111", "2222222")},
+                      {WAIT_K.replace("kustomization", "wait"): WAIT_YAML.replace("5", "6")},
+                      {"notes.md": "two\n"}):
+            with self.subTest(files=list(files)):
+                self.passes(files, tree)
+
+    def named(self):
+        "The units that the files of the last commit name."
+        return {uid for one in self.last["files"].values() for uid in one["units"]}
+
+    def test_a_component_that_nothing_takes_and_that_cannot_be_built_alone_stops_no_commit(self):
+        """Vera's cases, which passed before the door built any Component: an edit of an ApplicationSet that can name
+        each folder, and an edit of such a Component. No cluster builds it, and none of its files names its unit."""
+        left, wait = "parts/left/kustomization.yaml", "parts/left/wait.yaml"
+        spec = "  template:\n    spec:\n      containers:\n        - name: web\n"
+        env = WAIT_YAML + spec + "          env:\n            - name: KEY\n              valueFrom:\n" \
+            "                secretKeyRef:\n                  name: web-key\n                  key: KEY\n"
+        memory = WAIT_YAML + "  template:\n    spec:\n      volumes:\n        - name: tmp\n          emptyDir:\n" \
+            "            medium: Memory\n"
+        each, policy = "argo/each.yaml", "      syncPolicy:\n        automated:\n          prune: true\n"
+        tree = dict(KUSTOMIZED, **{left: KUSTOMIZED[WAIT_K], wait: WAIT_YAML, each: each_app()})
+        shop = {"kustomize:apps/shop"}
+        for what, files, old, units in (
+                ("a comment in the ApplicationSet", {each: each_app() + "# by hand\n"}, {}, shop),
+                ("its sync policy", {each: each_app() + policy}, {}, shop),
+                ("a patch with a key", {wait: env.replace("5", "9")}, {wait: env}, set()),
+                ("a patch of a DaemonSet", {wait: WAIT_YAML.replace("Deployment", "DaemonSet").replace("5", "9")},
+                 {wait: WAIT_YAML.replace("Deployment", "DaemonSet")}, set()),
+                ("a patch with a volume in memory", {wait: memory.replace("5", "9")}, {wait: memory}, set())):
+            with self.subTest(what=what):
+                self.assertFalse(self.passes(files, dict(tree, **old))["kustomize:parts/left"]["ok"])
+                self.assertEqual(self.named(), units)
+        # one that is built at HEAD: no commit takes it out of the build
+        self.refused({left: KUSTOMIZED[WAIT_K] + "resources:\n  - map.yaml\n"},
+                     dict(tree, **{left: COMPONENT + "resources:\n  - map.yaml\n", "parts/left/map.yaml": MAP_YAML}),
+                     "the Kustomize folder parts/left renders at HEAD and not after this commit", "no matches for")
+        # one that takes something from outside: a cluster can build it, so it is judged as any folder with such a base
+        far, change = f"{KUSTOMIZED[WAIT_K]}resources:\n  - {FAR_FILE}\n", {wait: env.replace("5", "9")}
+        self.refused({left: far}, tree, "the Kustomize folder parts/left", "not in the repository")
+        options = each_app("    kustomize:\n      namePrefix: a-\n")
+        for what, old in (("a base from outside", {left: far}),
+                          ("options of an Application, with which the door builds nothing", {each: options}),
+                          ("no Component", {left: KUSTOMIZED[WAIT_K].replace(COMPONENT, "")})):
+            with self.subTest(what=what):
+                self.push(change, dict(tree, **{wait: env}, **old))
+                self.assertEqual([unit["ok"] for unit in self.last["units"].values()], [False])
+
+    def test_a_component_is_judged_alone_and_through_the_folders_that_take_it(self):
+        """A folder that takes a Component can change what it makes, and git does not name each folder that a cluster
+        builds. So a Component is built by itself too, whoever takes it, and each of the builds can refuse a commit."""
+        x, off, calm = "apps/x/kustomization.yaml", PID_PATCH.replace("pid", "off"), PID_YAML.replace("true", "false")
+        made = {x: COMPONENT + ONE_WEB + PID_PATCH, "apps/x/web.yaml": WEB_YAML, "apps/x/pid.yaml": PID_YAML}
+        takes = "components:\n  - ../../apps/x\n"
+        beside = {"parts/beside/kustomization.yaml": takes + off, "parts/beside/off.yaml": calm}
+        part = dict(beside, **{"parts/beside/kustomization.yaml": COMPONENT + takes + off})
+        listed = "apiVersion: argoproj.io/v1alpha1\nkind: ApplicationSet\nmetadata:\n  name: parts\nspec:\n" \
+                 "  generators:\n    - list:\n        elements:\n          - name: x\n        template:\n" \
+                 "          spec:\n            source:\n              path: apps/x\n" + \
+            each_app().partition("spec:\n")[2].replace("'{{path}}'", "apps/site")
+        moved = {"_config/live/kustomization.yaml": "resources:\n  - site.yaml\npatches:\n  - path: path.yaml\n"
+                                                    "    target:\n      kind: Application\n      name: site\n",
+                 "_config/live/path.yaml": "- op: add\n  path: /spec/source/path\n  value: apps/x\n"}
+        named = argo_app("x", SITE.replace("apps/site", "apps/x"))
+        chart = {"charts/apps/Chart.yaml": "apiVersion: v2\nname: apps\nversion: 1.0.0\n",
+                 "charts/apps/templates/app.yaml": '{{ include "app" . }}\n',
+                 "charts/apps/templates/_app.tpl": '{{ define "app" }}\n' + named + "{{ end }}\n"}
+        rights = [PID_PATCH.replace("path: pid.yaml", "patch: '" + json.dumps([{
+            "op": "add", "path": "/spec/template/spec/containers/0/securityContext", "value": value}]) + "'")
+            for value in ({"capabilities": {"add": ["SYS_ADMIN"]}}, {})]
+        both = {"kustomize:apps/x", "kustomize:parts/beside"}
+        why = "the Kustomize folder apps/x, rendered with its own values: an object: a host namespace"
+        taken = dict(KUSTOMIZED, **{SHOP_K: ONE_WEB + "components:\n  - ../x\n"})
+        for what, files, tree in (
+                ("no Application names it, or none yet", dict(made, **beside), KUSTOMIZED),
+                ("a generator of an ApplicationSet has the path", dict(made, **beside),
+                 dict(KUSTOMIZED, **{"apps/x/web.yaml": WEB_YAML, "argo/parts.yaml": listed})),
+                ("a kustomization gives an Application the path", dict(made, **beside),
+                 dict(KUSTOMIZED, **moved, **{"apps/x/web.yaml": WEB_YAML})),
+                ("a chart makes an Application with the path", dict(made, **beside),
+                 dict(KUSTOMIZED, **chart, **{"apps/x/web.yaml": WEB_YAML})),
+                *((f"an Application names it in a way that the door does not follow: {way}", dict(made, **beside),
+                   dict(KUSTOMIZED, **{"apps/x/web.yaml": WEB_YAML, path: text})) for way, path, text in (
+                       ("a templatePatch", "argo/each.yaml", each_app().replace("'{{path}}'", "apps/site") +
+                        "  templatePatch: '{\"spec\": {\"source\": {\"path\": \"apps/x\"}}}'\n"),
+                       ("an empty chart", "argo/x.yaml", named + "    chart: \"\"\n"),
+                       ("no chart", "argo/x.yaml", named + "    chart: null\n"),
+                       ("a file of another name", "argo/x.yaml.tpl", named))),
+                ("a Component takes it", dict(made, **part), KUSTOMIZED),
+                ("a file of one that is there", {"apps/x/pid.yaml": PID_YAML},
+                 dict(KUSTOMIZED, **dict(made, **{"apps/x/pid.yaml": calm}), **beside)),
+                ("the kustomization of one that is there", {x: made[x]},
+                 dict(KUSTOMIZED, **dict(made, **{x: COMPONENT + ONE_WEB}), **beside)),
+                ("a folder takes it from now on", dict(beside, **{x: made[x]}),
+                 dict(KUSTOMIZED, **dict(made, **{x: COMPONENT + ONE_WEB}))),
+                ("one that could not be built alone", dict(made, **{
+                    SHOP_K: taken[SHOP_K].replace("resources:\n  - web.yaml\n", "") + off, "apps/shop/off.yaml": calm}),
+                 dict(taken, **{x: KUSTOMIZED[WAIT_K], "apps/x/wait.yaml": WAIT_YAML}))):
+            with self.subTest(what=what):
+                self.refused(files, tree, why)
+                self.assertNotIn("kustomize:apps/x", self.named())      # and no file takes a rule from it
+        self.refused({x: COMPONENT + ONE_WEB + rights[0], "apps/x/web.yaml": WEB_YAML,
+                      "parts/beside/kustomization.yaml": takes + rights[1]},
+                     KUSTOMIZED, why.partition(": a host")[0], "SYS_ADMIN")
+        # what passes in each build passes
+        fine = dict(beside, **{x: COMPONENT + ONE_WEB + TUNED, "apps/x/web.yaml": WEB_YAML})
+        self.assertEqual({uid: unit["ok"] for uid, unit in self.passes(fine).items()}, dict.fromkeys(both, True))
+        # an ordinary change of an object that had the form at HEAD adds none
+        self.passes({"apps/x/web.yaml": WEB_YAML.replace("1111111", "2222222").replace("replicas: 2", "replicas: 3")},
+                    dict(KUSTOMIZED, **made, **beside))
+        # one that is built only with the folder that takes it is judged there, a new one and a later commit
+        wait = {x: KUSTOMIZED[WAIT_K], "apps/x/wait.yaml": WAIT_YAML}
+        web = {"parts/beside/kustomization.yaml": ONE_WEB + takes, "parts/beside/web.yaml": WEB_YAML}
+        for files, tree in ((dict(wait, **web), KUSTOMIZED), (
+                {"apps/x/wait.yaml": WAIT_YAML.replace("5", "9")}, dict(KUSTOMIZED, **wait, **web))):
+            with self.subTest(built_with=list(files)):
+                self.assertEqual({uid: unit["ok"] for uid, unit in self.passes(files, tree).items()},
+                                 {"kustomize:parts/beside": True})
+        self.refused({x: wait[x] + PID_PATCH.partition("\n")[2], "apps/x/pid.yaml": PID_YAML},
+                     dict(KUSTOMIZED, **wait, **web), why.replace("apps/x", "parts/beside"))
+
+    def test_the_count_of_a_commit_s_folders_is_without_the_components(self):
+        """A commit in a Component of as many folders as the door builds at a time passed, so it passes now, and so does
+        one in a file that many Components read."""
+        most, taking = door_render.UNITS_MOST, "components:\n  - ../../parts/one\n"
+        many = {f"apps/s{n}/kustomization.yaml": taking for n in range(most)}
+        tree = dict(KUSTOMIZED, **{"parts/one/kustomization.yaml": COMPONENT + "resources:\n  - map.yaml\n",
+                                   "parts/one/map.yaml": MAP_YAML})
+        dark = {"parts/one/map.yaml": MAP_YAML.replace("plain", "dark")}
+        for what, more, count in (
+                ("the most folders that take it", many, most + 1),
+                ("and an Application names it", dict(many, **{
+                    "argo/one.yaml": argo_app("one", SITE.replace("apps/site", "parts/one"))}), most + 1),
+                ("and an ApplicationSet can name it", dict(many, **{"argo/each.yaml": each_app()}), most + 1),
+                ("more Components than that", {f"parts/c{n}/kustomization.yaml": COMPONENT + taking.replace(
+                    "../../parts", "..") for n in range(most + 1)}, most + 2)):
+            with self.subTest(what=what):
+                self.assertEqual(len(self.passes(dark, dict(tree, **more))), count)
+        d = self.push(dark, dict(tree, **many, **{"apps/more/kustomization.yaml": taking}))
+        self.assertEqual((d.kind, "touches more than" in d.why), ("refused", True), d)
+        # one that is a Component in one of the two trees alone is a folder of its own in the other, and counts
+        two, folder = "parts/two/kustomization.yaml", ONE_WEB.replace("web", "map")
+        tree = dict(tree, **many, **{"parts/two/map.yaml": MAP_YAML})
+        for what, head, after, counts in (
+                ("a Component that becomes a folder", COMPONENT + folder, folder, True),
+                ("a folder that becomes a Component", folder, COMPONENT + folder, True),
+                ("a Component", COMPONENT + folder, COMPONENT + folder + "# by hand\n", False)):
+            with self.subTest(what=what):
+                d = self.push(dict(dark, **{two: after}), dict(tree, **{two: head}))
+                self.assertEqual("touches more than" in d.why, counts, d)
+
+    def test_which_component_the_door_builds_by_itself(self):
+        """Each one that can be built so. One that cannot, and that no source of an Application names, also through a
+        link, is judged through the folders that take it, where the repository has one."""
+        change = {"parts/wait/wait.yaml": WAIT_YAML.replace("Seconds: 5", "Seconds: 9")}
+        both, shop = {"kustomize:apps/shop", "kustomize:parts/wait"}, {"kustomize:apps/shop"}
+
+        def named(path):
+            return dict(KUSTOMIZED, **{"_config/live/wait.yaml": argo_app("wait", SITE.replace("apps/site", path))})
+        each = dict(KUSTOMIZED, **{"_config/live/each.yaml": each_app()})
+        whole = {WAIT_K: KUSTOMIZED[WAIT_K] + ONE_WEB, "parts/wait/web.yaml": WEB_YAML}     # it can be built alone
+        for what, tree, links, units in (
+                ("only a kustomization", KUSTOMIZED, None, shop),
+                ("only a kustomization, and it can be built alone", dict(KUSTOMIZED, **whole), None, both),
+                ("an Application", named("parts/wait"), None, both),
+                ("an Application, through a link", named("apps/wait"), {"apps/wait": "../parts/wait"}, both),
+                ("an ApplicationSet, which a cluster builds no more than the door does", each, None, shop),
+                ("a kustomization, through a link", dict(KUSTOMIZED, **{
+                    SHOP_K: KUSTOMIZED[SHOP_K].replace("../../parts/wait", "../wait")}),
+                 {"apps/wait": "../parts/wait"}, shop),
+                ("nothing", dict(KUSTOMIZED, **{SHOP_K: ONE_WEB}, **whole), None, {"kustomize:parts/wait"}),
+                ("nothing, and it cannot be built alone", dict(KUSTOMIZED, **{SHOP_K: ONE_WEB}), None,
+                 {"kustomize:parts/wait"})):
+            with self.subTest(named_by=what):
+                self.assertEqual(set(self.passes(change, tree, links)), units)
+                self.assertEqual(self.named(), units & shop)        # no file names the unit of a Component
+        # a component of a component that the kustomization takes through a link: a build reads on from the link's end
+        chain = dict(KUSTOMIZED, **{SHOP_K: KUSTOMIZED[SHOP_K].replace("../../parts/wait", "../wait"),
+                                    WAIT_K: COMPONENT + "components:\n  - ../extra\n",
+                                    "parts/extra/kustomization.yaml": KUSTOMIZED[WAIT_K],
+                                    "parts/extra/wait.yaml": WAIT_YAML})
+        self.assertEqual(set(self.passes({"parts/extra/wait.yaml": change["parts/wait/wait.yaml"]}, chain,
+                                         {"apps/wait": "../parts/wait"})), shop)
+        # a folder here that has the name of an address: Kustomize asks for the address, so nothing takes the folder,
+        # and the door does not leave it to a folder that does
+        named_so = "git@example.invalid:one-org/parts"
+        self.push({f"apps/shop/{named_so}/wait.yaml": change["parts/wait/wait.yaml"]}, dict(KUSTOMIZED, **{
+            SHOP_K: KUSTOMIZED[SHOP_K].replace("../../parts/wait", f'"{named_so}"'),
+            f"apps/shop/{named_so}/kustomization.yaml": KUSTOMIZED[WAIT_K],
+            f"apps/shop/{named_so}/wait.yaml": WAIT_YAML}))
+        self.assertIn(f"kustomize:apps/shop/{named_so}", self.last["units"])
+        # a new one that Kustomize cannot build alone, with the kustomization that takes it, also through another one
+        extra = {"parts/extra/kustomization.yaml": KUSTOMIZED[WAIT_K], "parts/extra/wait.yaml": WAIT_YAML}
+        for path in (SHOP_K, WAIT_K):
+            with self.subTest(taken_by=path):
+                text = KUSTOMIZED[path] + "components:\n  - ../extra\n" if path == WAIT_K else \
+                    KUSTOMIZED[path].replace("components:\n", "components:\n  - ../../parts/extra\n")
+                units = self.passes(dict(extra, **{path: text}))
+                self.assertEqual({uid: unit["ok"] for uid, unit in units.items()}, {"kustomize:apps/shop": True})
+        self.refused(extra, KUSTOMIZED, f"the Kustomize folder parts/extra {self.NEW}", "no matches for")
+        # or that an Application of HEAD named, which the commit takes away: what it applied can still be in the cluster
+        self.refused(dict(extra, **{"argo/extra.yaml": None, SHOP_K: KUSTOMIZED[SHOP_K].replace(
+            "components:\n", "components:\n  - ../../parts/extra\n")}), dict(KUSTOMIZED, **{
+                "argo/extra.yaml": argo_app("extra", SITE.replace("apps/site", "parts/extra"))}),
+            f"the Kustomize folder parts/extra {self.NEW}", "no matches for")
+        # the same with a Component that takes it and that nothing takes: extra is built through that one
+        web = "parts/web/kustomization.yaml"
+        alone = dict(KUSTOMIZED, **{web: COMPONENT + ONE_WEB, "parts/web/web.yaml": WEB_YAML})
+        taking = {web: alone[web] + "components:\n  - ../extra\n"}
+        for what, files, tree in (("a new one", dict(extra, **taking), alone),
+                                  ("a later commit", {"parts/extra/wait.yaml": change["parts/wait/wait.yaml"]},
+                                   dict(alone, **extra, **taking))):
+            with self.subTest(taken_by=web, commit=what):
+                units = self.passes(files, tree)
+                self.assertEqual({uid: unit["ok"] for uid, unit in units.items()}, {"kustomize:parts/web": True})
+        # and two that only take each other: no other folder takes one of them, so each has to be built alone
+        ring = {"parts/a/kustomization.yaml": COMPONENT + "components:\n  - ../b\n",
+                "parts/b/kustomization.yaml": COMPONENT + "components:\n  - ../a\n"}
+        self.refused(ring, KUSTOMIZED, f"the Kustomize folder parts/a {self.NEW}")
+        self.assertEqual(set(self.last["units"]), {"kustomize:parts/a", "kustomize:parts/b"})
+        self.refused({"parts/a/kustomization.yaml": COMPONENT + "components:\n  - ../a\n"}, KUSTOMIZED,
+                     f"the Kustomize folder parts/a {self.NEW}")
+
+    def test_a_component_that_others_take_where_only_a_cluster_knows_the_path(self):
+        """An ApplicationSet can name each folder, and the same holds where none does. What the door makes of a
+        Component alone is judged, and one that cannot be built alone, with nothing in it from outside, is left to the
+        folders that take it: a cluster cannot build it alone either."""
+        each = {"_config/live/each.yaml": each_app()}
+        extra = {"parts/extra/kustomization.yaml": KUSTOMIZED[WAIT_K], "parts/extra/wait.yaml": WAIT_YAML,
+                 SHOP_K: KUSTOMIZED[SHOP_K].replace("components:\n", "components:\n  - ../../parts/extra\n")}
+        maps = {WAIT_K: COMPONENT + "resources:\n  - more.yaml\n", "parts/wait/more.yaml": MAP_YAML}
+        for what, files, tree in (
+                ("a new one", extra, KUSTOMIZED),
+                ("its first patch", {WAIT_K: maps[WAIT_K] + "patches:\n  - path: wait.yaml\n"},
+                 dict(KUSTOMIZED, **maps)),
+                ("a file of it", {"parts/wait/wait.yaml": WAIT_YAML.replace("Seconds: 5", "Seconds: 9")}, KUSTOMIZED)):
+            for more in ({}, each):
+                with self.subTest(what=what, each=bool(more)):
+                    units = self.passes(files, dict(tree, **more))
+                    self.assertEqual({uid: unit["ok"] for uid, unit in units.items()}, {"kustomize:apps/shop": True})
+                    self.assertTrue(all(one["units"] == ["kustomize:apps/shop"] for one in self.last["files"].values()))
+        # one that no folder took at HEAD, with a build of its own there, and that the commit puts to use
+        self.assertEqual(set(self.passes(
+            {SHOP_K: KUSTOMIZED[SHOP_K], WAIT_K: maps[WAIT_K] + "patches:\n  - path: wait.yaml\n"},
+            dict(KUSTOMIZED, **maps, **{SHOP_K: ONE_WEB + TUNED}))), {"kustomize:apps/shop"})
+        # a build that Kustomize ends and the door cannot read is no build that a cluster cannot make
+        def unread(runner, tree, kind, root, one, documents=door_render.documents, failed=[]):
+            if root == "parts/wait" and not failed:
+                failed.append(root)
+                raise door_render.Failed("the render gives more than the door reads")
+            return documents(runner, tree, kind, root, one)
+        with patch.object(door_render, "documents", unread):
+            self.refused({"parts/wait/more.yaml": MAP_YAML.replace("plain", "dark")}, dict(KUSTOMIZED, **maps, **each),
+                         "the Kustomize folder parts/wait renders at HEAD and not after this commit")
+        # alone it makes an object that the folder which takes it changes again: both builds are judged
+        off = "- op: replace\n  path: /spec/template/spec/hostPID\n  value: false\n"
+        shop = {SHOP_K: "components:\n  - ../../parts/wait\n" + PID_PATCH.replace("pid", "off"),
+                "apps/shop/off.yaml": off, "parts/wait/web.yaml": WEB_YAML}
+        tree = dict(KUSTOMIZED, **shop, **{WAIT_K: COMPONENT + ONE_WEB + PID_PATCH,
+                                           "parts/wait/pid.yaml": PID_YAML.replace("true", "false")})
+        pid = {"parts/wait/pid.yaml": PID_YAML}
+        for more in ({}, each):
+            with self.subTest(each=bool(more)):
+                self.refused(pid, dict(tree, **more), "the Kustomize folder parts/wait, rendered with its own values: "
+                                                      "an object: a host namespace")
+        # what it takes from outside is refused through both
+        self.refused({WAIT_K: f"{KUSTOMIZED[WAIT_K]}resources:\n  - {FAR_FILE}\n"}, dict(KUSTOMIZED, **each),
+                     "the Kustomize folder")
+        self.assertEqual(set(self.last["units"]), {"kustomize:apps/shop", "kustomize:parts/wait"})
+        # an edit of the ApplicationSet asks for no build of a Component that others take, though it builds alone
+        self.push({"argo/each.yaml": each_app() + "# by hand\n"},
+                  dict(KUSTOMIZED, **maps, **{"argo/each.yaml": each_app()}))
+        self.assertEqual(set(self.last["units"]), {"kustomize:apps/shop"})
+
+    def test_a_component_that_the_door_could_not_build_alone_and_cannot_read_now(self):
+        """Kustomize cannot build it alone at HEAD, and the folder that takes it is judged in its place. After the
+        commit a cluster can build it, and the door has no whole reading of what that gives: refused, whatever stops
+        the door. So is one that stays unbuilt and is a Component no more, or a folder whose files a cluster applies as
+        they are: nothing is judged in its place then."""
+        x, base, dummy = (f"{f}/kustomization.yaml" for f in ("apps/x", "shared/base", "parts/dummy"))
+        ghost, web = (text.replace("name: web\nspec", "name: ghost\nspec") for text in (WAIT_YAML, WEB_YAML))
+        off, most, runs = "- op: replace\n  path: /spec/template/spec/hostPID\n  value: false\n", 40000, []
+        head = dict(KUSTOMIZED, **{base: "resources:\n  - map.yaml\n", "shared/base/map.yaml": MAP_YAML})
+
+        def first(size=1, op=PID_YAML):
+            return {x: COMPONENT + "resources:\n  - ../../shared/base\n  - web.yaml\nconfigMapGenerator:\n"
+                    "  - name: big\n    files:\n      - big.txt\n" + PID_PATCH + "  - path: ghost.yaml\n",
+                    "apps/x/web.yaml": WEB_YAML, "apps/x/pid.yaml": op, "apps/x/ghost.yaml": ghost,
+                    "apps/x/big.txt": "<" * size,
+                    dummy: "resources:\n  - ghost.yaml\ncomponents:\n  - ../../apps/x\n" +
+                    PID_PATCH.replace("pid", "off") + "  - path: big.yaml\n", "parts/dummy/ghost.yaml": web,
+                    "parts/dummy/off.yaml": off, "parts/dummy/big.yaml": MAP_YAML.replace("more", "big").replace(
+                        "mode", "big.txt")}
+        # the folder that both read holds the object now, and no file of apps/x changes
+        second = {base: head[base] + "  - ghost.yaml\n", "shared/base/ghost.yaml": web,
+                  dummy: first()[dummy].replace("resources:\n  - ghost.yaml\n", ""), "parts/dummy/ghost.yaml": None}
+
+        def built(then, real=door_render.Runner.run):
+            def run(runner, tool, args, cwd):
+                out = real(runner, tool, args, cwd)
+                return then(out) if args[-1].endswith("/apps/x") else out
+            return run
+
+        def slow(_out):
+            raise door_render.Failed("kustomize took longer than 30 seconds")
+
+        def once(out):
+            runs.append(out)
+            if len(runs) > 1:
+                raise door_render.Failed("kustomize failed")
+            return out
+        for what, one, two, why, then in (
+                ("just under the most that a program writes, and over it once the parser gives it", first(most - 4000),
+                 second, "helm wrote more than", str),
+                ("over the most that a program writes", first(most), second, "kustomize wrote more than", str),
+                ("what no reader splits", first(), second, "a line that ends a document", "{}...\n".format),
+                ("the time of one run", first(), second, "kustomize took longer than", slow),
+                ("a second build that ends in an error", first(), dict(second), "(kustomize failed)", once),
+                ("the size with the second commit", first(), dict(second, **{"apps/x/big.txt": "<" * most}),
+                 "kustomize wrote more than", str),
+                ("the size and the patch with it", first(op=off), dict(second, **{
+                    "apps/x/big.txt": "<" * most, "apps/x/pid.yaml": PID_YAML}), "kustomize wrote more than", str),
+                ("a folder that is a Component no more", first(), {
+                    x: first()[x].replace(COMPONENT, ""), dummy: "resources:\n  - ghost.yaml\n"},
+                 "kustomize failed: no matches for", str),
+                ("its kustomization goes, and its files stay", first(), {
+                    x: None, dummy: "resources:\n  - ghost.yaml\n"}, "kustomize failed: unable to find", str)):
+            with self.subTest(what=what), patch.object(door_render, "RUN_BYTES", most), \
+                    patch.object(door_render.Runner, "run", built(then)):
+                self.assertEqual({uid: unit["ok"] for uid, unit in self.passes(one, head).items()},
+                                 {"kustomize:parts/dummy": True})
+                d = self.refused(two, dict(head, **one), f"the Kustomize folder apps/x {door_render.NOT_ALONE}", why)
+                self.assertNotIn("renders at HEAD", d.why)
+                # where a limit stopped its build at HEAD too, its files keep the rules of the text (B-946), and where
+                # it was only the parser's, the door reads what an image tag changes
+                if two is second:
+                    unit = self.passes({"apps/x/web.yaml": WEB_YAML.replace("web:1111111", "web:2222222")}, {
+                        path: text for path, text in {**head, **one, **two}.items() if text is not None})[
+                            "kustomize:apps/x"]
+                    self.assertEqual((unit["ok"], unit["broke"], why in unit["why"]),
+                                     (True, False, False) if why.startswith("helm") else (False, False, True))
+
+    def test_no_commit_passes_that_the_door_refused_before(self):
+        """Each case with what the door said of it before it built a Component by itself (main at 5f94e368a, run with
+        the real programs): what it refused then is refused now, with no exception. What it makes of a Component, or of
+        a folder that it could not build at HEAD, refuses more commits, and takes no rule of the text from a file."""
+        site, extra = "_config/live/site.yaml", "parts/extra/kustomization.yaml"
+
+        def given(more, **files):
+            return dict(KUSTOMIZED, **{site: argo_app("site", SITE + "    kustomize:\n" + more)}, **files)
+        prefix, target = "      namePrefix: a-\n", "    target:\n      kind: Deployment\n      name: web\n"
+        monitor = "apiVersion: monitoring.coreos.com/v1\nkind: ServiceMonitor\nmetadata:\n  name: web\nspec:\n" \
+                  "  endpoints:\n    - port: web\n      basicAuth:\n        password:\n          name: web-key\n" \
+                  "          key: password\n"
+        other = {"apps/site/monitor.yaml": monitor.replace("web-key", "admin-key")}
+        both = "resources:\n  - web.yaml\n  - monitor.yaml\n"
+        watched = given(prefix, **{"apps/site/monitor.yaml": monitor})
+        env = "- op: add\n  path: /spec/template/spec/containers/0/env\n  value:\n    - name: KEY\n      valueFrom:\n" \
+              "        secretKeyRef:\n          name: web-key\n          key: KEY\n"
+        key = WAIT_YAML + "  template:\n    spec:\n      containers:\n        - name: web\n          env:\n" \
+            "            - name: KEY\n              valueFrom:\n                secretKeyRef:\n" \
+            "                  name: web-key\n                  key: KEY\n"
+
+        def patched(name):
+            return COMPONENT + f"patches:\n  - path: {name}\n{target}"
+        left, taken = "parts/left/kustomization.yaml", "      components:\n        - ../../parts/left\n"
+        patch_at = given(taken, **{left: patched("env.yaml"), "parts/left/env.yaml": env})
+        pod = {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"}}
+        rights = "- op: add\n  path: /spec/template/spec/containers/0/securityContext\n  value:\n    capabilities:\n" \
+                 "      add:\n        - SYS_ADMIN\n"
+        chart = dict(KUSTOMIZED, **{SITE_K: ONE_WEB + "helmCharts:\n  - name: cache\n    version: 1.0.0\n"})
+        own = {extra: COMPONENT + "resources:\n  - map.yaml\n" + patched("pid.yaml")[len(COMPONENT):],
+               "parts/extra/map.yaml": MAP_YAML}
+        x = {"apps/x/kustomization.yaml": ONE_WEB, "apps/x/web.yaml": WEB_YAML, SITE_K: ONE_WEB}
+        two = "patches:\n  - path: wait.yaml\n  - path: pid.yaml\n"
+        turned = {"apps/x/kustomization.yaml": COMPONENT + two + target,
+                  "apps/x/wait.yaml": WAIT_YAML, "apps/x/pid.yaml": PID_YAML}
+        pid = {SITE_K: ONE_WEB + PID_PATCH, "apps/site/pid.yaml": PID_YAML}
+        link = {"apps/wait": "../parts/wait"}
+        chain = dict(KUSTOMIZED, **own, **{SHOP_K: KUSTOMIZED[SHOP_K].replace("../../parts/wait", "../wait"),
+                                           WAIT_K: COMPONENT + "components:\n  - ../extra\n",
+                                           "parts/extra/pid.yaml": PID_YAML.replace("true", "false")})
+        chain[extra] = own[extra].replace("Deployment", "StatefulSet")
+        for what, before, files, tree, *links in (
+                # the files of a Component that the door cannot build, as an Application gives it options
+                ("another Secret of a monitor", "refused", other, dict(watched, **{SITE_K: COMPONENT + both})),
+                ("the same with its first Component", "refused", dict(other, **{SITE_K: COMPONENT + both}), watched),
+                ("a new monitor", "refused", dict({"apps/site/monitor.yaml": monitor}, **{SITE_K: COMPONENT + both}),
+                 given(prefix, **{SITE_K: COMPONENT + ONE_WEB})),
+                ("a patch that holds a key", "own", {"apps/site/key.yaml": key.replace("5", "9")},
+                 given(prefix, **{SITE_K: COMPONENT + "resources:\n  - web.yaml\n  - key.yaml\n",
+                                  "apps/site/key.yaml": key})),
+                # a file that a folder reads only from the end of a link, with no word that such an end can say
+                ("another Secret beside a link", "refused", {
+                    "apps/site/more/monitor.yaml": other["apps/site/monitor.yaml"]}, dict(LINKED, **{
+                        "_config/live/more.yaml": argo_app("more", SITE.replace("apps/site", "apps/site/more")),
+                        "apps/site/more/monitor.yaml": monitor}), LINK),
+                # the files of a Component that an Application alone takes
+                ("another Secret of a patch", "refused", {"parts/left/env.yaml": env.replace("web-key", "admin-key")},
+                 patch_at),
+                *((f"a patch of another name: {word}", "refused", {
+                    left: patched("pod.patch"), "parts/left/pod.patch": json.dumps(dict(pod, spec={"template": {
+                        "spec": spec}}), indent=1)}, patch_at) for word, spec in (
+                            ("hostPID", {"hostPID": True}), ("hostPath", {"volumes": [{"name": "h", "hostPath": {
+                                "path": "/etc"}}]}), ("privileged", {"containers": [{"name": "web", "securityContext": {
+                                    "privileged": True}}]}))),
+                # a Component whose patch meets nothing in it, and that a folder takes later
+                ("a pod's right in a new Component", "refused", dict(own, **{"parts/extra/pid.yaml": rights}), chart),
+                ("a pod's right in one that is there", "refused", {"parts/extra/pid.yaml": rights},
+                 dict(chart, **own, **{"parts/extra/pid.yaml": PID_YAML.replace("true", "false")})),
+                ("its first use", "own", {SITE_K: chart[SITE_K] + "components:\n  - ../../parts/extra\n"},
+                 dict(chart, **own, **{"parts/extra/pid.yaml": rights})),
+                ("one that a link alone leads to", "refused", {"parts/extra/pid.yaml": rights}, chain, link),
+                # a folder that the commit turns into a Component, and the reverse
+                ("a folder of an Application with options", "refused",
+                 dict(turned, **{SITE_K: ONE_WEB + "components:\n  - ../x\n"}), given(prefix, **x)),
+                ("a folder that one with a base from outside takes", "refused",
+                 dict(turned, **{SITE_K: f"{ONE_WEB}  - {FAR_FILE}\ncomponents:\n  - ../x\n"}),
+                 dict(KUSTOMIZED, **dict(x, **{SITE_K: f"{ONE_WEB}  - {FAR_FILE}\n"}))),
+                ("a Component that becomes a folder", "refused", {
+                    WAIT_K: ONE_WEB + PID_PATCH, "parts/wait/web.yaml": WEB_YAML, "parts/wait/pid.yaml": PID_YAML},
+                 KUSTOMIZED),
+                ("one that nothing takes and that becomes a folder", "refused", {
+                    left: ONE_WEB + PID_PATCH, "parts/left/web.yaml": WEB_YAML, "parts/left/pid.yaml": PID_YAML},
+                 dict(KUSTOMIZED, **{left: KUSTOMIZED[WAIT_K], "parts/left/wait.yaml": WAIT_YAML})),
+                ("one with options that becomes a folder", "own", dict(other, **{SITE_K: both}),
+                 dict(watched, **{SITE_K: COMPONENT + both})),
+                ("a whole folder that no Application names goes", "refused",
+                 dict.fromkeys(["apps/x/kustomization.yaml", "apps/x/web.yaml"]), dict(KUSTOMIZED, **{
+                     "apps/x/kustomization.yaml": ONE_WEB, "apps/x/web.yaml": WEB_YAML})),
+                # the first kustomization of a folder whose Application loses its options
+                ("the end of the options", "refused", {
+                    SITE_K: ONE_WEB + PID_PATCH.replace("Deployment", "StatefulSet"), "apps/site/pid.yaml": rights,
+                    "argo/more.yaml": None}, dict(KUSTOMIZED, **{
+                        "argo/more.yaml": argo_app("more", SITE + "    kustomize:\n" + prefix)})),
+                # what the door passes with options in either form (Follow-up: B-915)
+                ("a first patch", "own", pid, given(prefix)),
+                ("a first patch of a Component", "own", dict(pid, **{SITE_K: COMPONENT + pid[SITE_K]}), given(prefix)),
+                ("a later patch", "own", pid, given(prefix, **{SITE_K: ONE_WEB}))):
+            with self.subTest(what=what):
+                d = self.push(files, tree, *links)
+                self.assertEqual(d.kind, before, (d, self.last))
+                # each unit that a file names is in the report, and none is a Component that others take
+                self.assertLessEqual(self.named(), set(self.last["units"]) - {"kustomize:parts/extra"})
+                if what == "the end of the options":
+                    self.assertIn(f". apps/site {door_render.STOPPED}, so its files keep the rules", d.why)
+
+    def test_a_failure_says_no_word_of_what_the_end_of_a_link_reads(self):
+        for links, why in ((LINK, "(kustomize failed)"), (None, "(kustomize failed: ")):
+            with self.subTest(links=links):
+                head = LINKED[SITE_K] if links else ONE_WEB
+                self.refused({SITE_K: head + "  - gone.yaml\n"}, dict(LINKED, **{SITE_K: head}),
+                             f"the Kustomize folder apps/site renders at HEAD and not after this commit {why}",
+                             links=links)
+
+    def test_a_component_goes_with_its_last_file(self):
+        old = {"parts/old/kustomization.yaml": COMPONENT + PID_PATCH.replace("pid", "count"),
+               "parts/old/count.yaml": "- op: add\n  path: /spec/minReadySeconds\n  value: 5\n"}
+        tree = dict(KUSTOMIZED, **old)
+        self.assertEqual(self.passes(dict.fromkeys(old), tree), {})
+        # with a file left, a cluster would apply that file as it is
+        self.refused({"parts/old/kustomization.yaml": None}, tree,
+                     "the Kustomize folder parts/old renders at HEAD and not after this commit")
+        # and not while an Application names it, or a folder takes it
+        self.refused(dict.fromkeys(old), dict(tree, **{
+            "argo/old.yaml": argo_app("old", SITE.replace("apps/site", "parts/old"))}),
+            "the Kustomize folder parts/old renders at HEAD and not after this commit")
+        self.refused({WAIT_K: None, "parts/wait/wait.yaml": None}, KUSTOMIZED,
+                     "the Kustomize folder apps/shop renders at HEAD and not after this commit")
+
+    def test_an_ordinary_commit_in_a_kustomize_folder_passes_as_before(self):
+        head = KUSTOMIZED[SHOP_K]
+        for what, files in {
+                "an image tag": {SHOP_K: head.replace('newTag: "1111111"', 'newTag: "2222222"')},
+                "an image tag of a manifest": {"apps/shop/web.yaml": WEB_YAML.replace("web:1111111", "web:2222222")},
+                "a replica count": {SHOP_K: head.replace("count: 2", "count: 3")},
+                "a new file": {SHOP_K: head.replace(ONE_WEB, ONE_WEB + "  - more.yaml\n"),
+                               "apps/shop/more.yaml": MAP_YAML},
+                "its component": {"parts/wait/wait.yaml": WAIT_YAML.replace("Seconds: 5", "Seconds: 9")}}.items():
+            with self.subTest(what=what):
+                units = self.passes(files)
+                self.assertEqual({uid: unit["ok"] for uid, unit in units.items()}, {"kustomize:apps/shop": True})

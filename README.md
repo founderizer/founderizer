@@ -27,7 +27,7 @@
   <a href="https://founderizer.com/features"><img src="https://raw.githubusercontent.com/founderizer/founderizer-apps/main/.github/features/feature-servers.webp" alt="On servers you own: Hetzner, DigitalOcean, Vultr or Akamai, and a new server in your fleet" width="270"></a>
 </p>
 
-<p align="center"><a href="https://founderizer.com/features"><b>See all 31 features</b></a></p>
+<p align="center"><a href="https://founderizer.com/features"><b>See all features</b></a></p>
 
 **License.** The Apache License, Version 2.0. Its text is in `LICENSE`. `NOTICE` holds the copyright notice and the
 credit, and section 4 of the license says how a copy that you share keeps them. Every version published in this

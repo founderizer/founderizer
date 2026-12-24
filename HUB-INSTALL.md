@@ -432,6 +432,9 @@ A second claim finds a hub that runs, and that hub holds the address and port. T
 then stops the hub's service for its own time and starts it again in every case: "The
 owner's Mac is lost, or it has a new address", below.
 
+Before you set a hub up again for another address or port, stop the old hub's service, as root on
+its server: `runuser -u fleet -- env XDG_RUNTIME_DIR=/run/user/$(id -u fleet) systemctl --user stop fleet-hub`.
+
 ### The checks at the end
 
 - **`python3 selftest.py`** in the hub's checkout. On a clean hub every check passes:
@@ -726,6 +729,13 @@ copy there (Settings › Backup, or `python3 hub.py --restore <copy>`). The owne
 make that server, so it holds none of the Mac's keys, and the hub's own user `fleet` takes no
 SSH key at all. Every root step of the Mac (the central vault, one server for all) then has no
 way in.
+
+Take a new server that has run no hub before, and give it the old hub's Tailscale address
+before this line: each other machine of the fleet looks for the hub at that address only, so at
+another one no agent comes back. Save the copy first, because the old hub leaves the network.
+Then, on the page Machines of Tailscale's admin console, add the new server with the old hub's
+tag, note the old hub's address, remove the old hub, and change the new server's IPv4 address to
+the one that you noted. The line keeps the address of a server that is on the network already.
 
 The way in is a key of your own: install the new server with the public line of an Ed25519 key
 that you hold in the word `FLEET_OWNER_ACCESS` (step 2 below, with `ssh-keygen -y -f <your key>`

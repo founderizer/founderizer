@@ -663,7 +663,10 @@ class Resources(OwnerAPI):
         self.addCleanup(hub.CFG.pop, "team_problem", None)
         hub.CFG["team_problem"] = "agents.x: a rule that this file breaks"
         self.assertEqual(hub.central_pool_due(dict(status, pool=[SPEND, gone])), [{"login": SPEND, "in": False}])
+        hub.catalog_had([gone])
         self.assertEqual(hub.central_removals({gone}, (set(), [])), [])
+        hub.CFG["team_problem"] = None
+        self.assertEqual(hub.central_removals({gone}, (set(), [])), [gone])
 
     def test_the_owners_only_you_from_before_the_default_stays_his(self):
         """The coordinator's validator, 24 November 2026: before 1.328 their "Only you" took the entry out, because no

@@ -1911,10 +1911,11 @@ host.
     closed). A secret out of the catalog gets one too, because the hub reads that as their removal and the vault removes
     no value that a pool names. While the hub runs on a `team.json` that breaks its own rules, the round owes no such
     unpool and no new pool, and the hub removes no value from the central vault; but a restore of an older `team.json`
-    that keeps those rules is read as it is, so each secret that it lacks is unpooled. On the same server its value is
-    kept (limit 40); elsewhere the value is removed once no machine holds a copy. Their "Only
+    that keeps those rules is read as it is, so each secret that it lacks is unpooled. Its value is kept, on the same
+    server and on a new one (limit 40). Their "Only
     you" from before 1.328, which took the entry out when no entry meant theirs, became `{"owner": true}` at the first
-    start of 1.328 (`pool_default_keep_seed`).
+    start of 1.328 (`pool_default_keep_seed`). The owner's Remove of a secret takes its entry out in the same commit
+    (`save_team_entry`), so the hub forgets the level that they chose for that reference.
 
 33. **No copy holds the fleet's owner access key now, and the key of older copies goes by itself.** The owner's answer
     to Q-R01 (2 December 2026) is "Remove owner-access.key from backups completely": a copy holds the hub's records and
@@ -2408,14 +2409,35 @@ host.
     catalog that the copy lacks out of removal (backlog item 25, design B): the hub writes their list beside its records,
     `<db>.restore-kept.json`, which no copy carries (`hub.py` `kept_staged`, `kept_restored`), and the owner's Secrets
     page lists them (GET `/ui/vault/kept`) with Put back and Delete for good. They stay unpooled, so no agent gets one
-    until the owner puts it back and the app signs it into the pool. While the hub cannot trust that file (it is not
+    until the owner puts it back and the app signs it into the pool. One with no record of a pool comes back as the
+    owner's "Only you", in the same commit (`kept_put_back`). While the hub cannot trust that file (it is not
     JSON or not of its shape, it cannot be read, or a restore's list still waits for a start), it removes no value from
-    the central vault (`kept_references`). A restore that is refused after it committed the copy's `team.json` leaves
+    the central vault (`kept_references`), and when it cannot read the file or a list that waits, it refuses the owner's
+    Remove of a secret (503, `kept_no_grant`). A restore that is refused after it committed the copy's `team.json` leaves
     its list waiting, so removals wait until the next start; that start, which takes no records, joins the list to the
-    kept file, and the page leaves out each kept secret that the catalog still holds. A restore on a new server keeps
-    nothing: that hub has no catalog. **Known
-    limit:** a kept file that someone deletes by hand on the hub's server after a restore reads as a fleet with no
-    restore, so removals go on and the values of the secrets it kept are removed from the central vault.
+    kept file, and the page leaves out each kept secret that the catalog still holds.
+
+    The hub has a value removed only when the catalog of its own records had the secret: it notes each reference that
+    its catalog holds, and that note counts for one generation of its records alone (`hub.py` `catalog_record`,
+    `central_removals`). So a hub that was set up over a store with values, as HUB-INSTALL.md says, removes none of them,
+    and a hub that took a restored copy, on the same server or on a new one, removes no value that the copy lacks: the
+    copy's own note is taken out of it before it takes its place, and a copy that keeps it is not taken (`take_restore`).
+    A start of the hub whose catalog has no secret at all begins the note again (`catalog_started`), so a hub that was
+    set up again in the same way over records that are still there removes none either. The Secrets page lists each such
+    value with the kept ones, from the reconciler's first pass on (`kept_unknown`). The central vault tells the hub
+    neither its title nor its kind, so it stands there under its reference and as a login, and Put back brings it into
+    the catalog like that, as the owner's "Only you": the owner gives it to agents again. Delete for good is the owner's
+    word for it, and the next pass removes the value. The same holds for a secret that the owner removed while
+    a machine still held a copy, when the note began only after that (a restore, a start with no secret in the catalog,
+    or the first start of the release that brought the note): its value stays, on the list, until Delete for good.
+    At the end of that first pass the hub tells the manager in one message which secrets the list has by its note alone
+    and no earlier message named: each reference, the day of the owner's Remove if its log has one, and the machines
+    that still hold a copy (`kept_say`).
+
+    **Known limits:** a kept file that someone deletes by hand on the hub's server takes the titles, the kinds and the
+    pools that it held with it. After a start that took the copy's records the values stay, listed by their references.
+    After a restore whose records no start took, the hub's note still names those secrets, so removals go on and their
+    values are removed from the central vault.
 
 ## What the owner must do
 

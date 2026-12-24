@@ -567,6 +567,39 @@ def kustomizations(tree):
     return found
 
 
+# What a key of a kustomization can take by its name: each text of its list, and each text of these fields of an entry.
+# A key in no list here counts with every text that it holds. Kustomize reads a key in any case of its letters, as
+# Go's JSON does (casefold: it takes two letters outside ASCII for k and s too).
+KUSTOMIZE_TAKES = {
+    **dict.fromkeys(("resources", "bases", "components", "crds", "configurations", "patchesstrategicmerge"), ()),
+    **dict.fromkeys(("patches", "patchesjson6902", "replacements", "openapi"), ("path",)),
+    **dict.fromkeys(("configmapgenerator", "secretgenerator"), ("files", "envs", "env"))}
+KUSTOMIZE_TAKES_NONE = {"apiversion", "kind", "metadata", "nameprefix", "namesuffix", "namespace", "commonlabels",
+                        "labels", "commonannotations", "images", "imagetags", "replicas", "vars", "sortoptions",
+                        "generatoroptions", "buildmetadata"}
+CHART_KEYS = {"helmcharts", "helmchartinflationgenerator"}
+# A chart comes from elsewhere by all that its entry says but these, and but the name of its release. That one stands
+# before the chart in helm's arguments, so it counts where helm takes it for a flag.
+CHART_FILES = {"valuesfile", "additionalvaluesfiles", "values"}
+CHART_TAKES_NONE = {"valuesinline", "valueslocal", "valuesmerge", "releasenamespace", "namespace", "nametemplate",
+                    "includecrds", "skiphooks", "skiptests", "apiversions", "kubeversion", "debug"}
+# A plugin: its config, the path of its config, or a folder of them. Kustomize's own ones name what they read in these
+# fields, and one of them takes a chart. Any other one can be a program, and so can one with a function's annotation.
+PLUGIN_KEYS = {"generators", "transformers", "validators"}
+PLUGIN_FILES = {"path", "paths", "files", "envs", "env"}
+PLUGINS = {"ConfigMapGenerator", "SecretGenerator", "PatchTransformer", "PatchJson6902Transformer",
+           "PatchStrategicMergeTransformer", "ReplacementTransformer", "AnnotationsTransformer", "HashTransformer",
+           "ImageTagTransformer", "LabelTransformer", "LegacyOrderTransformer", "NamespaceTransformer",
+           "PrefixTransformer", "PrefixSuffixTransformer", "ReplicaCountTransformer", "SortOrderTransformer",
+           "SuffixTransformer", "ValueAddTransformer"}
+FUNCTION = re.compile(r"(?i)config\.(?:kubernetes|k8s)\.io|configFn")
+# What Kustomize takes for an address before it looks for a folder of that name (its NewRepoSpecFromURL; gh: in older
+# ones)
+REMOTE = re.compile(r"(?i)(?:git::)?(?:(?:ssh|https?|file)://|[a-z][a-z0-9-]*@|github\.com[/:]|gh:)")
+# A key at the start of a line, where no parser reads the text
+LINE_KEY = re.compile(r"[\"']?(\w+)[\"']?\s*:(?!\S)")
+
+
 class Kustomize:
     """The Kustomize folders of one tree, and what each one can read. A kustomization names files and folders in many
     keys, and a key that the helper does not know must not hide one. So every text of a kustomization is taken as a
@@ -579,6 +612,7 @@ class Kustomize:
         self.texts = [(one or b"").decode("utf-8", "replace") for one in data]
         self.unread = {f for f, one in zip(folders, data) if one is None}       # unread_kustomization
         self.runner, self.folders, self.read, self.reached = runner, folders, None, {}
+        self.named, self.taken = set(), None
 
     @property
     def docs(self):
@@ -586,15 +620,59 @@ class Kustomize:
             self.read = dict(zip(self.folders, read_yaml(self.runner, self.texts)))
         return self.read
 
-    def unit(self, folder):
-        "True for a folder that Kustomize builds by itself: a Component is built only through the folder that names it."
-        doc = self.docs.get(folder)
-        return folder in self.files and not (isinstance(doc, dict) and doc.get("kind") == "Component")
+    def real(self, path):
+        "The path in the tree of the file or the folder that a path names, with each link followed."
+        root = os.path.realpath(self.tree)
+        at = os.path.relpath(os.path.realpath(os.path.join(root, *path.split("/"))), root).replace(os.sep, "/")
+        return "" if at == "." else at
 
-    def reach(self, folder):
-        "(folders, files) that a build of this folder can read."
-        if folder in self.reached:
-            return self.reached[folder]
+    def name(self, apps):
+        "Keeps in `named` the folders that a source of one of these Applications names, also through a link."
+        for app, _file in apps:
+            for _name, _namespace, source, _every, _patched in sources(app):
+                path = source.get("path")
+                if isinstance(path, str) and "chart" not in source and inside("", path) is not None:
+                    self.named |= {inside("", path), self.real(inside("", path))}
+
+    def component(self, folder):
+        doc = self.docs.get(folder)
+        return isinstance(doc, dict) and doc.get("kind") == "Component"
+
+    def takes(self, folder):
+        "The folders that the kustomization of this folder names as its components."
+        doc, found = self.docs.get(folder), set()
+        for key, value in doc.items() if isinstance(doc, dict) else ():
+            for name in value if key.casefold() == "components" and isinstance(value, list) else ():
+                path = inside(folder, name)
+                if path is not None and not REMOTE.match(name):
+                    found.add(self.real(path))
+        return found
+
+    @property
+    def used(self):
+        """The folders that a folder which is built by itself takes as a component, directly or through another one. No
+        such folder takes Components that only take each other, so nothing but its own build shows one of those."""
+        if self.taken is None:
+            takes = {folder: self.takes(folder) for folder in self.folders}
+            under, seen, self.taken = set().union(*takes.values()), set(), set()
+            left = [f for f in self.folders if not self.component(f) or f in self.named or f not in under]
+            while left:
+                at = left.pop()
+                if at not in seen:
+                    seen.add(at)
+                    self.taken |= takes.get(at, set())
+                    left += takes.get(at, ())
+        return self.taken
+
+    def shared(self, folder):
+        "True for a Component that a folder which is built by itself takes, and that no Application names by its path."
+        return self.component(folder) and folder not in self.named and folder in self.used
+
+    def reach(self, folder, ends=True):
+        """(folders, files) that a build of this folder can read. Kustomize follows a link and reads on from where it
+        ends; without ends, the paths as the kustomizations write them alone."""
+        if (folder, ends) in self.reached:
+            return self.reached[folder, ends]
         self.runner.on_time()
         folders, files, left = set(), set(), [folder]
         while left:
@@ -608,14 +686,135 @@ class Kustomize:
                     if path is None:
                         continue
                     if is_dir(self.tree, path):
-                        left.append(path)
+                        left += [path, self.real(path)] if ends else [path]
                     elif is_file(self.tree, path):
                         files.add(path)
-        self.reached[folder] = (folders, files)
+        self.reached[folder, ends] = (folders, files)
         return folders, files
 
-    def reads(self, folder, path):
-        folders, files = self.reach(folder)
+    def outside(self, folder, there=False):
+        """The names by which a build of this folder can take something that is not in the tree: an address, a file
+        that is not there, and in one text each all that a chart or a plugin's config says of where it comes from.
+        there: also each name of a file or a folder that is there, so that one which a commit deletes is no new name."""
+        found, seen, left, configs = set(), set(), [self.real(folder)], []
+
+        def text_of(path):
+            "The whole text of a file, however big: Kustomize reads it too."
+            return (read(self.tree, path, most=TAR_MAX) or b"").decode("utf-8", "replace")
+
+        def take(at, name, whole=None, folders=left):
+            "The path of a file that is there. A folder that is there is read on, and any other name counts."
+            path = None if name.startswith("/") or REMOTE.match(name) else inside(at, name)
+            if there:
+                found.add(whole or name)
+            if path is not None and is_file(self.tree, path):
+                return path
+            if path is not None and is_dir(self.tree, path):
+                folders.append(self.real(path))
+            else:
+                found.add(whole or name)
+            return None
+
+        def given(text):
+            "The objects of a text that is no name but the thing itself, or None. A name of one line needs no parser."
+            if REMOTE.match(text) or not ("\n" in text or text.startswith("{")):
+                return None
+            docs = parsed(text)
+            return docs if docs and all(isinstance(doc, dict) for doc in docs) else None
+
+        def parsed(text):
+            try:
+                return read_yaml(self.runner, split_docs(text))
+            except Failed:
+                return [None]
+
+        def fields(at, entry, keys):
+            for key, names in entry.items():
+                key = key.casefold()
+                for name in strings(names) if key in keys else ():
+                    if key != "paths" or given(name) is None:       # a patch by its path, or the patch itself
+                        take(at, name.partition("=")[2] if key == "files" and "=" in name else name, name)
+
+        def chart(at, entry, shared=None):
+            fields(at, entry, CHART_FILES)
+            said = sorted(json.dumps([key.casefold(), value], sort_keys=True) for key, value in entry.items()
+                          if key.casefold() not in CHART_TAKES_NONE | CHART_FILES and not (
+                              key.casefold() == "releasename" and isinstance(value, str) and value[:1] != "-"))
+            if said:
+                found.add(json.dumps([said, shared], sort_keys=True))
+
+        def plugin(at, name):
+            docs, text = given(name), name
+            if docs is None:
+                path = take(at, name, folders=configs)
+                if path is None:
+                    return
+                text = text_of(path)
+                docs = parsed(text)
+            for doc in docs:
+                meta = doc.get("metadata") if isinstance(doc, dict) else None
+                if not isinstance(meta, dict) or not all(isinstance(word, str) for word in (
+                        doc.get("apiVersion"), doc.get("kind"), meta.get("name"))):
+                    found.add(text)         # no object for Kustomize, which takes the text for a name then
+                elif doc["apiVersion"] != "builtin" or FUNCTION.search(json.dumps(doc)) or \
+                        doc["kind"] not in PLUGINS | {"HelmChartInflationGenerator"}:
+                    found.add(json.dumps(doc, sort_keys=True))
+                elif doc["kind"] not in PLUGINS:
+                    chart(at, doc)
+                else:
+                    fields(at, doc, PLUGIN_FILES)
+                    for key, value in doc.items():
+                        for entry in value if key.casefold() == "replacements" and isinstance(value, list) else ():
+                            if isinstance(entry, dict):
+                                fields(at, entry, {"path"})
+
+        def words(at, text):
+            """A kustomization that no parser reads: each word of its lines that can be such a name, but of a comment
+            and of a key that takes none."""
+            key = ""
+            for line in text.splitlines():
+                self.runner.on_time()
+                top = LINE_KEY.match(line)
+                key = top.group(1).casefold() if top else key
+                if key not in KUSTOMIZE_TAKES_NONE and not line.lstrip().startswith("#"):
+                    for name in re.split(r"[\s\[\]{},\"']+", line):
+                        if re.search(r"[/.:@]", name.rstrip(":")):
+                            take(at, name)
+        while left:
+            at = left.pop()
+            if at in seen or at not in self.files:
+                continue
+            self.runner.on_time()
+            seen.add(at)
+            doc = self.docs.get(at)
+            if not isinstance(doc, dict) or read(self.tree, self.files[at]) is None:    # docs has {} for a big one
+                words(at, text_of(self.files[at]))
+                continue
+            shared = [value for key, value in doc.items() if key.casefold() == "helmglobals"]
+            for key, value in doc.items():
+                key = key.casefold()
+                if key in KUSTOMIZE_TAKES_NONE:
+                    continue
+                if key not in KUSTOMIZE_TAKES and key not in CHART_KEYS | PLUGIN_KEYS:
+                    found.update(strings(value))
+                    continue
+                for entry in value if isinstance(value, list) else [value]:
+                    if isinstance(entry, dict):
+                        if key in CHART_KEYS:
+                            chart(at, entry, shared)
+                        else:
+                            fields(at, entry, KUSTOMIZE_TAKES.get(key, ()))
+                    elif isinstance(entry, str) and key in PLUGIN_KEYS:
+                        plugin(at, entry)
+                    elif isinstance(entry, str) and (key != "patchesstrategicmerge" or given(entry) is None):
+                        take(at, entry)
+        for at in configs:      # by all of its texts: a patch among them can write a name into a config
+            folders, files = self.reach(at)
+            found.update(map(text_of, files | {self.files[f] for f in folders if f in self.files}))
+        return found
+
+    def reads(self, folder, path, ends=True):
+        folders, files = self.reach(folder, ends)
         return path in files or any(f == "" or path == f or path.startswith(f + "/") for f in folders)
 
 
@@ -901,17 +1100,21 @@ def unit_report(runner, trees, kind, root, pairs, shut=False):
     cluster uses in its place after the commit)]: the unit's own values with themselves, an Application's values at
     HEAD with the same Application's after the commit, and None with the values of an Application that is new. ok:
     the door read what a cluster applies after the commit, and changed holds the objects that differ. broke: the door
-    cannot read it after the commit, and it can at HEAD (or the unit is new): that is the commit's doing, and the
-    commit is refused, so that no commit takes a unit out of the render. Neither: the door cannot read it at HEAD
-    either, as its own people left it, and its files keep the rules that need no render. shut: the unit can read what
-    the door gives no agent, so the report names no object and carries no word of a program's error."""
+    cannot read it after the commit, and it can at HEAD (or the unit is new, and has only None for HEAD): that is the
+    commit's doing, and the commit is refused, so that no commit takes a unit out of the render. Neither: the door
+    cannot read it at HEAD either, as its own people left it, and its files keep the rules that need no render. shut:
+    the unit can read what the door gives no agent, so the report names no object and carries no word of a program's
+    error. failed, for answer() alone: the error after the commit, whether the unit's own program had ended well before
+    it, and the error at HEAD or None."""
     before_tree, after_tree = trees
     report = {"kind": kind, "root": root or ".", "ok": True, "broke": False, "why": "", "changed": [],
               "closed": shut}
+    built = False
     try:
         for head, one in pairs:
             runner.quiet = shut or bool(one.get("mute"))
             new = documents(runner, after_tree, kind, root, one)
+            built = True
             try:
                 old = documents(runner, before_tree, kind, root, head) if head else []
             except Failed:
@@ -939,7 +1142,7 @@ def unit_report(runner, trees, kind, root, pairs, shut=False):
                 report["changed"].append({"object": shown.get(name, "an object"), "set": one["name"], **group})
     except Failed as e:
         head = head_fault(runner, before_tree, kind, root, pairs, shut)
-        report.update(ok=False, changed=[], broke=head is None,
+        report.update(ok=False, changed=[], broke=head is None, failed=(str(e), built, head),
                       why=str(e) if head is None else f"its render fails at HEAD too: {head}")
     finally:
         runner.quiet = False
@@ -969,14 +1172,15 @@ def tree_files(tree, folder, seen=None):
                 yield path, os.path.relpath(real, root).replace(os.sep, "/")
 
 
-def closed(runner, trees, kind, root, kustomize, pairs, exposure):
+def closed(runner, trees, kind, root, kustomize, pairs, exposure, ends=True):
     """True when a unit can read a path that the door gives no agent (hidden_path: a secret path of the repository,
     or one of the exposure register): a file under a chart's folder or in a Kustomize folder's reach, also through a
     link; a values file or a file parameter that an Application names, also through a link; a link that ends outside
     the tree; or the values of an Application that is itself in such a path. The door renders a closed unit and
     decides on it, its refusal says only "an object" and the form, and its files keep the rules that need no render:
     the door widens nothing there. It is a rule of paths, not of what a file holds: a chart's templates read the
-    chart's other templates, files and values whatever the door does (UI-API.md, version 1.126, "What a template can read")."""
+    chart's other templates, files and values whatever the door does (UI-API.md, version 1.126, "What a template can
+    read"). ends: also what a Kustomize folder reads from the end of a link alone (Kustomize.reach)."""
     sets = [one for pair in pairs for one in pair if one]
     if any(one.get("closed") for one in sets):
         return True
@@ -985,7 +1189,7 @@ def closed(runner, trees, kind, root, kustomize, pairs, exposure):
         if kind == "helm":
             folders, files = {root}, set()
         elif root in kustomize[n].files:
-            folders, files = kustomize[n].reach(root)
+            folders, files = kustomize[n].reach(root, ends)
         else:
             folders, files = set(), set()
         named = []
@@ -1554,10 +1758,9 @@ def renders_applications(tree, kustomize):
             if ARGO_GROUP.search(data):
                 return True
     for root in kustomize.files if kustomize is not None else ():
-        if kustomize.unit(root):
-            for path in kustomize.reach(root)[1]:
-                if not path.lower().endswith(APP_FILES) and ARGO_GROUP.search(read(tree, path, most=TAR_MAX) or b""):
-                    return True
+        for path in kustomize.reach(root)[1]:
+            if not path.lower().endswith(APP_FILES) and ARGO_GROUP.search(read(tree, path, most=TAR_MAX) or b""):
+                return True
     return False
 
 
@@ -2071,11 +2274,7 @@ def changes_application(kustomize, folder, files, patched=False, leaves=KUSTOMIZ
     it takes: by a key of a kustomization that it reads and that is not in leaves, by a component from outside the
     repository, or by the options of the source that names the folder (patched). The object in the file is then not the
     one that a cluster gets."""
-    root = os.path.realpath(kustomize.tree)
-
-    def real(at):
-        at = os.path.relpath(os.path.realpath(os.path.join(root, *at.split("/"))), root)
-        return "" if at == "." else at
+    real = kustomize.real
     folder = None if folder is None else real(folder)
     if folder not in kustomize.files:
         return False
@@ -2134,7 +2333,7 @@ def retired(own, apps, ends, path, wanted, held, kustomize):
         raise Held("a link of the repository leads to it")
     files = {rel for _app, rel in apps[0][0]}
     changed = "changes an Application, so the door cannot tell what that one reads"
-    if any(kustomize.unit(folder) and changes_application(kustomize, folder, files) for folder in kustomize.files):
+    if any(changes_application(kustomize, folder, files) for folder in kustomize.files):
         raise Held(f"a kustomization of the repository {changed}")
     # True when Kustomize gives an Application of another file a namespace or a name that the file does not write, or
     # can give one to an Application of a base that the tree does not show. A source's own options count for any folder:
@@ -2285,6 +2484,18 @@ def source_report(runner, tree, links, header, exposure, held):
     return report
 
 
+# The words of a Kustomize folder that the door judges by its build and by its text (door_targets.gitops_files)
+STOPPED = "could not be rendered at HEAD, as an Application stopped it"
+# The words of a Kustomize folder that a commit is refused for, where the door could not build it at HEAD either: they
+# stand in place of door_targets.render_broken's own, before the reason
+FRESH = "is new in this commit, and the door cannot build it"
+NOT_HERE = "; it can take something that is not in the repository"
+NOT_ALONE = "was a Component that Kustomize could not build by itself at HEAD, and the door cannot read its build " \
+            "after this commit"
+FROM_ELSEWHERE = "can take something that is not in the repository and that it does not take at HEAD, and the door " \
+                 "cannot build it"
+
+
 def answer(header, tar, blobs, tools, scratch, log=False):
     """The report of one commit: {ok, files: {path: {head, units, before, after, plain}}, units: {id: unit_report}}.
     head_secrets: the ExternalSecrets of the whole tree at HEAD (head_secrets), read only for a commit with the word
@@ -2347,6 +2558,9 @@ def answer(header, tar, blobs, tools, scratch, log=False):
                            "before": read_file(runner, heads[path]) if path in yaml_names else None,
                            "after": read_file(runner, read(after, path)) if path in yaml_names else None}
         apps = [applications(runner, found_texts) for found_texts in app_texts]
+        for k in kustomize:         # by both trees: what an Application of HEAD applied can still be in the cluster
+            for found, _unread in apps:
+                k.name(found)
         for path, mark in plain_files(apps, links, commit).items():
             files[path]["plain"] = mark
         own = []
@@ -2367,26 +2581,45 @@ def answer(header, tar, blobs, tools, scratch, log=False):
                 return value_sets(found, kind, root, exposure), None
             except Unknown as e:
                 return None, f"an Application gives it {e}"
+        # The Kustomize folders that the door builds, in each tree: each one by itself, and so each Component also where
+        # others take it, as what takes it can change what it makes, and git does not name all that a cluster builds.
+        # A Component that no Application names and of which the commit leaves no file is none: nothing of it is left
+        # for a cluster to build or to apply.
+        alone = [[r for r in k.files if not (
+            k.component(r) and r not in k.named and next(tree_files(after, r), None) is None)] for k in kustomize]
         wanted = {}                     # (kind, root) -> the paths of the commit that it reads
+        # The units that a file of the commit names, which decide the rules of its text: without the Components, and
+        # without what a folder reads from the end of a link alone. What the door makes of those can refuse a commit,
+        # and it takes no rule from their files: a patch that changes nothing there can change a pod of another folder.
+        listed = {}
+
+        def want(k, root, path, at=None):
+            wanted.setdefault(("kustomize", root), set()).add(path)
+            if not k.component(root) and (at is None or k.reads(root, at, ends=False)):
+                listed.setdefault(("kustomize", root), set()).add(path)
         for path in commit:
             for at in [path] + also_at(links, path):
                 for root in chart_roots(trees, at):
                     wanted.setdefault(("helm", root), set()).add(path)
-                for k in kustomize:
-                    for root in k.files:
-                        if k.unit(root) and k.reads(root, at):
-                            wanted.setdefault(("kustomize", root), set()).add(path)
+                for k, roots in zip(kustomize, alone):
+                    for root in roots:
+                        if k.reads(root, at):
+                            want(k, root, path, at)
         charts = sorted({posixpath.dirname(p) for tree in trees for p in find(tree, "Chart.yaml")})
         # a file of the commit that holds an Application: the units that the Application names, at HEAD or after the
-        # commit, get their values from it
+        # commit, get their values from it. A path that only a cluster fills in asks for no build of the Components
+        # that others take: the commit changes nothing of them.
         for found, _unread in apps:
             for app, file in found:
                 if file in commit:
                     for _name, _namespace, source, _every, _patched in sources(app):
-                        for kind, root in [("helm", r) for r in charts] + \
-                                [("kustomize", r) for k in kustomize for r in k.files if k.unit(r)]:
+                        for root in charts:
                             if names_root(source, root):
-                                wanted.setdefault((kind, root), set()).add(file)
+                                wanted.setdefault(("helm", root), set()).add(file)
+                        for k, roots in zip(kustomize, alone):
+                            for root in roots:
+                                if not k.shared(root) and names_root(source, root):
+                                    want(k, root, file)
         # a chart elsewhere that takes a file of the commit as its values, by an Application's word
         for root in charts:
             named = set()
@@ -2411,17 +2644,27 @@ def answer(header, tar, blobs, tools, scratch, log=False):
                 names = retired(own, apps, ends, commit[0], wanted, held, kustomize[0])
             except Held as e:
                 return {"v": 1, "ok": True, "held": str(e)}
-        if len(wanted) > UNITS_MOST:
+        # without the Components: a build of one by itself refuses no commit by the count, which nobody could make smaller
+        if len([1 for kind, root in wanted if kind == "helm" or not all(
+                k.component(root) for k in kustomize if root in k.files)]) > UNITS_MOST:
             raise Failed(f"the commit touches more than {UNITS_MOST} charts and Kustomize folders: commit fewer at "
                          f"a time")
         units = {}
         for kind, root in sorted(wanted):
             runner.on_time()
             uid = f"{kind}:{root or '.'}"
-            for path in wanted[kind, root]:
+            on = wanted[kind, root] if kind == "helm" else listed.get((kind, root), ())
+            for path in on:
                 files[path]["units"].append(uid)
             base = {"kind": kind, "root": root or ".", "ok": False, "broke": False, "changed": []}
             (head_sets, head_why), (new_sets, new_why) = inputs(0, kind, root), inputs(1, kind, root)
+            # A folder with no kustomization at HEAD is no folder that the door could never build: a cluster applied
+            # its files as they are, or nothing of it, and what Kustomize makes of it is all the commit's. But an
+            # Application that stops the build at HEAD, and does so after the commit, is not the commit's doing.
+            fresh = kind == "kustomize" and root not in kustomize[0].files and (not head_why or head_why != new_why)
+            stopped = fresh and head_why
+            if fresh:
+                head_sets, head_why = {}, None
             if head_why:                # as the repository's own people left it: the rules that need no render
                 units[uid] = dict(base, why=head_why)
             elif new_why:               # the commit's doing: refused, so that no commit takes a unit out of the render
@@ -2435,12 +2678,38 @@ def answer(header, tar, blobs, tools, scratch, log=False):
                     if same not in seen:
                         seen.add(same)
                         pairs.append(pair)
-                units[uid] = unit_report(runner, trees, kind, root, pairs,
-                                         shut=closed(runner, trees, kind, root, kustomize, pairs, exposure))
+                shut = closed(runner, trees, kind, root, kustomize, pairs, exposure)
+                units[uid] = unit_report(runner, trees, kind, root, pairs, shut=shut)
+                if shut and on:         # the words stay few; what a link's end alone reads takes no rule from a file
+                    units[uid]["closed"] = closed(runner, trees, kind, root, kustomize, pairs, exposure, ends=False)
                 # The Applications whose values after the commit the unit rendered: door_targets decides the helm
                 # values of those alone by the render (rendered_by), and holds every other one's where they name a
                 # Secret (an Application in a file that the box does not read, or that a chart renders).
                 units[uid]["apps"] = [one["app"] for one in new_sets.values() if one.get("app")]
+                if stopped and on:      # the commit ends what stopped the build: its files keep the text's rules too
+                    units[uid].update(closed=True, shut=STOPPED)
+            # What the door cannot build after the commit, and could not at HEAD, keeps the rules that need no render
+            # (unit_report), and those read no file from elsewhere. So a commit brings no new name of one there. The
+            # words give no name: the kustomization can be one that the door gives no agent.
+            failed, built, at_head = units[uid].pop("failed", ("", False, None))
+            unbuilt = failed.startswith("kustomize failed") and not built       # Kustomize itself ends the build
+            if kind == "kustomize" and kustomize[0].component(root) and not units[uid]["ok"] and not (
+                    unbuilt and kustomize[1].component(root)) and (at_head or "").startswith("kustomize failed"):
+                # The folders that took it were judged in its place, as Kustomize could not build it alone. That ends
+                # here, and nobody judged what it makes alone, or what its files are: it is as good as new.
+                units[uid].update(broke=True, said=NOT_ALONE, why=failed)
+            if kind == "kustomize" and root in kustomize[1].files and not units[uid]["ok"]:
+                now = kustomize[1].outside(root)
+                more = now - kustomize[0].outside(root, there=True)
+                if not on and not now and kustomize[1].shared(root) and unbuilt:
+                    # A Component that Kustomize cannot build alone, with all that it reads in the tree, and that no
+                    # Application names: no cluster builds it alone either, and the folders that take it judge it. One
+                    # that was another folder at HEAD is on a file of the commit, and stays.
+                    del units[uid]
+                elif fresh:
+                    units[uid].update(broke=True, said=FRESH, why=units[uid]["why"] + (NOT_HERE if more else ""))
+                elif more and not units[uid]["broke"]:
+                    units[uid].update(broke=True, said=FROM_ELSEWHERE)
         tags = yaml_tags(runner, after, [p for p in commit if read(after, p) is not None])
         held = sorted(p for p, v in (tags or {}).items() if v.get("tags"))
         stop = f"{held[0]} of the commit holds a YAML tag outside the core schema, so the box ran no generator" \

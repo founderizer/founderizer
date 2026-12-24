@@ -980,6 +980,25 @@ class HubOnly(Fixture):
         for gone in ("Settings > MCPs", "System status", "under Details"):
             self.assertNotIn(gone, notes)
 
+    def test_the_new_server_gets_the_lost_hub_s_address_before_the_install(self):
+        """Each folder of the fleet names the hub by its address, so after a restore at another address each join ends
+        well and no agent comes back. Bug: the page gives the install first or leaves the address out, or a try on a
+        spare machine takes the address of a hub that works."""
+        notes = " ".join(self.notes().split())
+        step = notes[notes.index(" 2. **"):notes.index(" 3. **Restore copy**")]
+        said = ["2. **A new small Linux server becomes the hub, one that has run no hub before.**",
+                "**Before the install, give the new server the lost hub's address.**",
+                "https://login.tailscale.com/admin/machines", "Choose Add device, then Linux server.",
+                "Write down the lost hub's address. Then remove the lost hub from the list.",
+                "change its IPv4 address to the one that you wrote down.", "**Then install the hub.**"]
+        for words in said:
+            self.assertIn(words, step)
+        self.assertEqual(said, sorted(said, key=step.index))
+        self.assertIn("While your hub still works, leave out the address part of step 2", notes)
+        page = " ".join(Path(KIT, "HUB-INSTALL.md").read_text(encoding="utf-8").split())
+        self.assertIn("Take a new server that has run no hub before, and give it the old hub's Tailscale address before "
+                      "this line", page)
+
     def test_a_file_that_holds_nothing_yet_asks_him_to_put_nothing_back(self):
         """An `mcp.json` with no server in it is a file that is there and holds nothing. The manifest says both
         — it counts what it finds — and the notes say nothing, because "the 0 MCP servers you connected" is
@@ -3099,6 +3118,36 @@ class RecordsFile(unittest.TestCase):
         self.assertEqual((kept["kit_own"], kept["kit_restores"], kept["kit_passed"], kept["kit_own_floor"],
                           kept["kit_restore_pending"]),
                          ([own], ["d" * 40], ["e" * 40], "7" * 40, {"commit": "9" * 40, "names": ["8" * 40]}))
+
+    def test_the_copy_s_record_of_its_catalog_goes_before_the_copy_moves(self):
+        """The record names what the catalog had in the copy's own time (hub.catalog_record), and the copy has its own
+        generation until the start gives it a new one. So the file that takes the records' place has no such record,
+        with nothing beside it that a stop could part from it; and a copy that keeps it is not taken."""
+        staged = self.path + hub.RESTORE_SUFFIX
+        for wal, holds in ((False, False), (True, False), (False, True)):
+            with self.subTest(wal=wal, holds=holds):
+                self.records(self.path, "old", 5)
+                self.records(staged, "restored", 50)
+                c = sqlite3.connect(staged)
+                if wal:
+                    c.execute("PRAGMA journal_mode=WAL")
+                c.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)")
+                c.executemany("INSERT INTO kv VALUES(?,?)", [("catalog_had", "{}"), ("fleet_id", "fleet-a")])
+                if holds:
+                    c.execute("CREATE TRIGGER no BEFORE DELETE ON kv BEGIN SELECT RAISE(ABORT, 'it stays'); END")
+                c.commit()
+                c.close()
+                taken, said = hub.take_restore(self.path)
+                self.assertEqual(taken, not holds, said)
+                self.assertEqual(self.read(self.path), ("ok", [("old-yyyyy", 5) if holds else ("restored-", 50)]))
+                self.assertEqual(os.path.exists(staged), holds)
+                if holds:
+                    self.assertIn("was not taken, because the hub could not make it ready: it stays.", said)
+                    continue
+                self.assertEqual([side for side in hub.SQLITE_SIDE if os.path.exists(staged + side)], [])
+                with contextlib.closing(sqlite3.connect(self.path)) as c:
+                    self.assertEqual(c.execute("SELECT k FROM kv").fetchall(), [("fleet_id",)])
+                os.remove(self.path)
 
     def test_a_journal_of_the_old_records_is_not_played_back_into_the_copy(self):
         """Left beside the copy, SQLite played the old journal into it at the first read: "database disk image is

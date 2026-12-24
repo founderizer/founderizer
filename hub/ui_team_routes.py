@@ -1539,9 +1539,9 @@ class UiTeamRoutes:
 
     def ui_vault_kept(self, query):
         """GET /ui/vault/kept (owner feature kept_logins, design B1 of backlog 25): {db, kept_logins}, the secrets that a
-        restore of an older copy kept out of removal and that the central vault held at the reconciler's last read
-        (kept_shown), or {"state": "unreadable"} as kept_logins when the hub cannot trust its list. It never asks the
-        central vault itself."""
+        restore of an older copy kept out of removal, or that the catalog of these records never had, and that the
+        central vault held at the reconciler's last read (kept_shown), or {"state": "unreadable"} as kept_logins when
+        the hub cannot trust its list. It never asks the central vault itself."""
         if not self.ui_allowed():
             return
         if query.get("db") != kv_get("db_id"):

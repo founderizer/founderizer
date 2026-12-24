@@ -36,7 +36,7 @@ import vault
 import lifecycle
 import releases
 import test_vault
-from test_backup_restore import Fixture
+from test_backup_restore import Fixture, Restore
 from test_ui_api import OwnerAPI
 from leftovers import ROOT, scratch_home
 
@@ -89,7 +89,7 @@ SIGNATURE = base64.b64encode(bytes(range(70))).decode()      # the shape of a DE
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (Central, CentralCopy, HelperWithdraw, Install, KitClone):
+    for cls in (Central, CentralCopy, CentralRestore, HelperWithdraw, Install, KitClone):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -110,6 +110,7 @@ class FakeCentral:
         self.values = {}                        # the checksum of the copy of the newest replace of each login
         self.made = None                        # the keys that it made: a set says `makes`, `made` and `stored`
         self.prints = None                      # the fingerprints that it names for the value of an intake
+        self.default_pools = False              # it takes the app's statements of the pool's default (pool_default)
         self.stop = threading.Event()
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.bind(path)
@@ -171,7 +172,9 @@ class FakeCentral:
                     **({"lists": True, "clients": self.clients} if self.lists else {}),
                     **({"makes": True, "stored": sorted(self.items),
                         "made": {ref: {"hash": "{SHA}" + "A" * 27 + "=", "request_id": str(uuid.uuid4())}
-                                 for ref in sorted(self.made)}} if self.made is not None else {})}
+                                 for ref in sorted(self.made)}} if self.made is not None else {}),
+                    **({"default_pools": True, "unpooled": [], "stored": sorted(self.items)}
+                       if self.default_pools else {})}
         if op in ("client-add", "client-end"):
             said = json.loads(r["statement"])
             if said["kind"] != op:
@@ -255,6 +258,32 @@ class WithCentral:
         self.addCleanup(state.stop)
         hub.CFG["central_vault"] = self.vault.path
         self.addCleanup(hub.CFG.pop, "central_vault", None)
+
+    def a_pass(self):
+        """What the owner's app and the hub do by themselves: the app signs each unpool that the hub owes for a secret
+        out of the catalog, and the reconciler makes a pass. Returns the references that left the central vault."""
+        hub.central_read()
+        with hub.LOCK:
+            due = {d["login"] for d in hub.central_pool_due(hub.CENTRAL["status"]) if d["in"] is False}
+        self.vault.pool = [ref for ref in self.vault.pool if ref not in due]
+        hub.central_read()
+        return hub.central_reconcile()["removed"]
+
+    def remove_from_founderizer(self, ref):
+        """The owner's own Remove: POST /ui/team/logins with delete, as the app sends it."""
+        code, said = self.request("/ui/team/logins", {
+            "request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id"), "login": ref, "delete": True,
+            "base_sha256": hashlib.sha256(Path(hub.CFG["team_path"]).read_bytes()).hexdigest()})
+        self.assertEqual((code, said.get("deleted")), (200, True), said)
+
+    def no_agent_gets(self, ref, deliveries):
+        """`ref` is in no catalog, no grant and no pool, no machine holds it, and the hub made no delivery of it but the
+        `deliveries` of before."""
+        self.assertNotIn(ref, hub.logins())
+        self.assertEqual([n for n in hub.agents() if ref in hub.granted_logins(n, strict=True)], [])
+        self.assertNotIn(ref, [g["login"] for g in self.vault.grants] + self.vault.pool)
+        self.assertNotIn(ref, [held for refs in hub.central_held().values() for held in refs])
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM deposits WHERE login=?", (ref,))["n"], deliveries)
 
 
 class Central(WithCentral, OwnerAPI):
@@ -1552,6 +1581,7 @@ class Central(WithCentral, OwnerAPI):
 
     def test_nothing_is_removed_while_the_owner_s_signature_names_it_or_the_vault_cannot_remove(self):
         self.vault.items[LOGIN_D] = "OLD_KEY"                      # out of the catalog, and on no machine
+        hub.catalog_had([LOGIN_D])
         self.vault.grants.append({"login": LOGIN_D, "agent": "vps", "machine": "vps"})
         hub.central_read()
         self.assertEqual(hub.central_reconcile()["removed"], [])   # a grant that the owner signed names it
@@ -1571,6 +1601,224 @@ class Central(WithCentral, OwnerAPI):
         del self.vault.refuse["remove"]
         self.assertEqual(hub.central_reconcile()["removed"], [LOGIN_D])
         self.assertNotIn(LOGIN_D, self.vault.items)
+
+    # ---- a hub whose catalog never held what the vault holds (VAULT.md, limit 40)
+    def an_empty_hub(self):
+        """The catalog of a hub that was just set up: no secret, and no grant of one."""
+        hub.TEAM["logins"], hub.TEAM["resources"] = {}, {}
+        for agent in hub.TEAM["agents"].values():
+            agent.pop("secrets", None)
+        self.vault.grants = []
+
+    def test_a_hub_with_an_empty_catalog_removes_nothing_and_keeps_what_the_vault_holds(self):
+        """The vault's store is older than this hub's records: each value stays, pass after pass, with its pool taken
+        back as for any secret out of the catalog, and the kept list names it with its reference, since the vault gives
+        no title."""
+        self.kept_at()
+        self.vault.pool = [LOGIN_A]
+        self.an_empty_hub()
+        for _ in range(3):
+            self.assertEqual(self.a_pass(), [])
+        self.assertEqual((sorted(self.vault.items), self.vault.pool), ([LOGIN_A, LOGIN_B], []))
+        self.assertEqual(self.vault.ops("remove"), [])
+        self.assertEqual([(e["login"], e["title"], e["kind"], e["env"], e["grant"], e["pooled"])
+                          for e in self.kept_listed()],
+                         [(ref, ref, "login", None, None, None) for ref in (LOGIN_A, LOGIN_B)])
+
+    def test_the_owner_s_remove_takes_the_value_out_of_the_central_vault(self):
+        """Remove from Founderizer through the owner's own command: the value leaves the central vault in the next pass,
+        also for a secret that came into the catalog since the last pass, and it is not on the kept list."""
+        self.kept_at()
+        self.an_empty_hub()
+        hub.TEAM["logins"] = {ref: json.loads(json.dumps(TEAM["logins"][ref])) for ref in (LOGIN_A, LOGIN_B)}
+        self.kit_of_team()
+        self.vault.recovery = RECOVERY
+        self.assertEqual(self.a_pass(), [])
+        self.remove_from_founderizer(LOGIN_B)
+        self.assertEqual(self.a_pass(), [LOGIN_B])
+        code, said = self.request("/ui/secrets/add", {
+            "request_id": str(uuid.uuid4()), "db": "test-generation", "login": LOGIN_D, "title": "NEW_KEY",
+            "kind": "api_key", "env": "NEW_KEY", "fingerprints": []})
+        self.assertEqual(code, 200, said)
+        self.vault.items[LOGIN_D] = "NEW_KEY"                   # its value came, and no pass ran before the Remove
+        self.remove_from_founderizer(LOGIN_D)
+        self.assertEqual(self.a_pass(), [LOGIN_D])
+        self.assertEqual((sorted(self.vault.items), self.kept_listed()), ([LOGIN_A], []))
+
+    def test_the_owner_puts_back_or_deletes_what_the_catalog_never_had(self):
+        """Put back brings such a secret into the catalog under its reference, with no pool to sign, and a later Remove
+        is any other; Delete for good is the owner's word, so the next pass removes the value."""
+        self.kit_of_team()
+        self.kept_at()
+        self.vault.default_pools = True
+        self.vault.items.update({LOGIN_D: "OLD_KEY", LOGIN_E: "GONE_KEY"})
+        self.assertEqual(self.a_pass(), [])
+        self.assertEqual([e["login"] for e in self.kept_listed()], [LOGIN_D, LOGIN_E])
+        code, said = self.kept_command("put-back", LOGIN_D)
+        self.assertEqual((code, said.get("grant"), said.get("pooled")), (200, None, None), said)
+        hub.central_read()
+        with hub.LOCK:
+            self.assertNotIn({"login": LOGIN_D, "in": True}, hub.central_pool_due(hub.CENTRAL["status"]))
+            self.assertIsNone(hub.resource_top(f"secret:{LOGIN_D}"))
+        self.assertEqual(hub.logins()[LOGIN_D], {"title": LOGIN_D, "kind": "login"})
+        self.assertEqual([e["login"] for e in self.kept_listed()], [LOGIN_E])
+        self.assertEqual(self.a_pass(), [])
+        code, said = self.kept_command("delete", LOGIN_E)
+        self.assertEqual((code, said.get("deleted")), (200, True), said)
+        self.assertEqual(self.kept_listed(), [])
+        self.assertEqual(self.kept_command("delete", LOGIN_E)[0], 404)
+        self.assertEqual(self.a_pass(), [LOGIN_E])
+        self.remove_from_founderizer(LOGIN_D)
+        self.assertEqual(self.a_pass(), [LOGIN_D])
+        self.assertEqual((sorted(self.vault.items), self.kept_listed()), ([LOGIN_A, LOGIN_B], []))
+
+    def test_the_record_of_the_catalog_is_of_its_own_records_and_never_stops_a_team_change(self):
+        """A record that a copy brought (another generation), or one that cannot be read, is no record: the next pass
+        begins it from the catalog of now. A fault of the record leaves the team change whole."""
+        self.kept_at()
+        other = {"db": "another generation", "at": 1766200000, "refs": [LOGIN_D]}
+        mine = dict(other, db=hub.kv_get("db_id"))
+        for text in (json.dumps(other), "{", "[]", "7", json.dumps(dict(mine, refs=7)), json.dumps(dict(mine, at=None)),
+                     json.dumps(dict(mine, refs={LOGIN_D: 1})), json.dumps(dict(mine, refs=[LOGIN_D, 7])),
+                     json.dumps(dict(mine, refs=LOGIN_D)), json.dumps({"db": mine["db"]})):
+            with self.subTest(text):
+                self.vault.items[LOGIN_D] = "OLD_KEY"
+                hub.kv_set("catalog_had", text)
+                self.assertEqual(self.kept_listed(), [])                # none before a first pass
+                self.assertEqual(self.a_pass(), [])
+                self.assertIn(LOGIN_D, self.vault.items)
+                self.assertEqual([e["login"] for e in self.kept_listed()], [LOGIN_D])
+                self.assertEqual(hub.catalog_record()[1], frozenset(hub.logins()))
+        began = hub.catalog_record()[0]
+        hub.catalog_had(["bws://" + LOGIN_E[len("bws://"):].upper(), "no reference", None])
+        self.assertEqual(hub.catalog_record(), (began, frozenset({*hub.logins(), LOGIN_E})))
+        team = json.loads(json.dumps(hub.TEAM))
+        del team["logins"][LOGIN_B]
+        for agent in team["agents"].values():
+            (agent.get("secrets") or {}).pop(LOGIN_B, None)
+        full = sqlite3.OperationalError("database or disk is full")
+        with patch.object(hub, "catalog_had", side_effect=full), patch.object(hub, "log", side_effect=full), \
+                patch.object(hub, "print_fault") as told:           # the log is in the same records
+            hub.apply_team(team)
+        self.assertEqual(sorted(hub.logins()), [LOGIN_A, LOGIN_C])
+        self.assertEqual(told.call_count, 1)
+
+    def test_a_remove_that_waits_when_the_record_begins_stays_on_the_kept_list_and_no_agent_gets_it(self):
+        """The owner's Remove waits for the last machine's copy, and the hub then starts with no record of its catalog,
+        as at its first start with the release that brought the record. The copy still comes back from the machine. The
+        value stays in the central vault and on the kept list, and goes to no agent, until Delete for good."""
+        self.kept_at()
+        self.deliver_and_keep()
+        del hub.TEAM["agents"]["vps"]["secrets"][LOGIN_B]           # the grant taken back, and its ungrant signed
+        self.vault.grants = self.signed_grants()
+        self.kit_of_team()
+        self.report("vps", withdrawals=False)                       # its vault cannot give the copy back yet
+        self.remove_from_founderizer(LOGIN_B)
+        self.assertEqual(self.a_pass(), [])                         # so the Remove waits
+        hub.q("DELETE FROM kv WHERE k='catalog_had'")               # the records as the release before leaves them
+        self.assertEqual(self.a_pass(), [])
+        self.report("vps")                                          # now it can
+        hub.central_read()
+        (wid,) = hub.central_reconcile()["withdrawn"]
+        hub.finish_withdrawal(hub.q1("SELECT * FROM withdrawals WHERE id=?", (wid,)), True, "Removed.")
+        for _ in range(3):
+            self.assertEqual(self.a_pass(), [])
+        self.assertEqual((sorted(self.vault.items), self.vault.ops("remove")), ([LOGIN_A, LOGIN_B], []))
+        self.assertEqual([e["login"] for e in self.kept_listed()], [LOGIN_B])
+        self.no_agent_gets(LOGIN_B, 1)
+        self.assertEqual(self.kept_command("delete", LOGIN_B)[0], 200)
+        self.assertEqual(self.a_pass(), [LOGIN_B])
+        self.assertEqual((sorted(self.vault.items), self.kept_listed()), ([LOGIN_A], []))
+
+    def test_put_back_of_a_remove_that_a_first_start_kept_is_the_owner_s_alone(self):
+        """The owner removed an "Only you" secret, its standing went with it, and the record of the catalog begins
+        before the pass that takes the value: the value stays, no pool is owed, and Put back makes it "Only you"."""
+        self.kept_at()
+        hub.TEAM["logins"][LOGIN_D] = {"title": "OLD_KEY", "kind": "api_key", "env": "OLD_KEY"}
+        hub.TEAM["resources"] = {f"secret:{LOGIN_D}": {"owner": True}}
+        kit = self.kit_of_team()
+        self.vault.items[LOGIN_D] = "OLD_KEY"
+        self.vault.default_pools = True
+        self.assertEqual(self.a_pass(), [])
+        self.remove_from_founderizer(LOGIN_D)
+        self.assertEqual(self.standings(kit), (None, None))
+        hub.q("DELETE FROM kv WHERE k='catalog_had'")
+        self.assertEqual((self.a_pass(), self.pool_owed(LOGIN_D)), ([], []))
+        self.assertEqual([(e["login"], e["grant"]) for e in self.kept_listed()], [(LOGIN_D, None)])
+        code, said = self.kept_command("put-back", LOGIN_D)
+        self.assertEqual((code, said.get("grant"), self.pool_owed(LOGIN_D)), (200, None, []), said)
+        self.assertEqual(self.standings(kit), ({f"secret:{LOGIN_D}": {"owner": True}},) * 2)
+
+    def test_the_first_start_tells_the_manager_once_which_values_it_kept(self):
+        """One waiting Remove, one value that this fleet never had, one start: one line of the log and one message to
+        the manager, with no title and no value. The next start says nothing, and nor does a hub that kept none."""
+        def told():
+            rows = hub.q("SELECT text, extra FROM events WHERE agent='manager' AND kind='say' AND text LIKE "
+                         "'[hub] The central vault holds%'")
+            return [tuple(r) for r in rows], hub.q1("SELECT COUNT(*) n FROM log WHERE what LIKE "
+                                                    "'The central vault holds%'")["n"]
+        self.kept_at()
+        self.deliver_and_keep()
+        self.assertEqual(told(), ([], 0))                           # a pass that kept nothing says nothing
+        title = hub.logins()[LOGIN_B]["title"]
+        del hub.TEAM["agents"]["vps"]["secrets"][LOGIN_B]
+        self.vault.grants = self.signed_grants()
+        self.kit_of_team()
+        self.report("vps", withdrawals=False)
+        self.remove_from_founderizer(LOGIN_B)                       # it waits for the copy on vps
+        self.vault.items[LOGIN_D] = "OLD_KEY"
+        hub.q("DELETE FROM kv WHERE k IN ('catalog_had', 'catalog_kept_said')")     # as the release before
+        self.vault.items[LOGIN_E] = "SET_ASIDE"                     # what a restore kept is on its own list already
+        self.kept_at(text="{")
+        self.assertEqual((self.a_pass(), told()), ([], ([], 0)))    # it waits while the hub cannot trust that list
+        self.kept_at([self.kept_entry(LOGIN_E)])
+        self.assertEqual(self.a_pass(), [])
+        rows, lines = told()
+        self.assertEqual((len(rows), lines), (1, 1))
+        ((text, extra),) = rows
+        self.assertEqual(json.loads(extra), hub.LATER_SAY)
+        self.assertIn("holds 2 secret(s) that the fleet's catalog does not have.", text)
+        self.assertEqual(text.split("\n")[1:], [
+            f"- {LOGIN_B}: Remove pressed on {hub.item_day(hub.now())}; a copy is still on vps",
+            f"- {LOGIN_D}: no Remove in the log; no machine holds a copy"])
+        for word in (title, "OLD_KEY", LOGIN_E):
+            self.assertNotIn(word, text)
+        with patch.dict(hub.CENTRAL, inventory=None, said=None):    # the next start
+            self.assertEqual(self.a_pass(), [])
+        self.assertEqual(told(), ([(text, extra)], 1))
+        hub.q("DELETE FROM kv WHERE k='catalog_had'")               # a record that begins again names what is new alone
+        self.assertEqual((self.a_pass(), told()), ([], ([(text, extra)], 1)))
+        hub.q("DELETE FROM kv WHERE k='catalog_had'")
+        self.vault.items["bws://" + "9" * 8 + LOGIN_D[len("bws://") + 8:]] = "NEWER"
+        self.assertEqual(self.a_pass(), [])
+        rows, lines = told()
+        self.assertEqual((len(rows), lines, len(rows[-1][0].split("\n"))), (2, 2, 2))
+        self.assertIn("holds 1 secret(s)", rows[-1][0])
+
+    def test_a_delete_for_good_whose_list_cannot_be_written_leaves_the_value(self):
+        """The owner reads that Delete for good failed (503): then the value stays, on the kept list, until they press
+        it again."""
+        self.kept_at([self.kept_entry(LOGIN_D)])
+        self.vault.items.update({LOGIN_D: "OLD_KEY", LOGIN_E: "GONE_KEY"})
+        self.assertEqual(self.a_pass(), [])
+        for ref in (LOGIN_D, LOGIN_E):
+            with patch.object(hub, "kept_write", side_effect=hub.Refusal(503, "the hub cannot write its list")):
+                self.assertEqual(self.kept_command("delete", ref)[0], 503)
+        self.assertEqual(self.a_pass(), [])
+        self.assertEqual(self.vault.ops("remove"), [])
+        self.assertEqual([e["login"] for e in self.kept_listed()], [LOGIN_D, LOGIN_E])
+        for ref in (LOGIN_D, LOGIN_E):
+            self.assertEqual(self.kept_command("delete", ref)[0], 200)
+        self.assertEqual(self.a_pass(), [LOGIN_D, LOGIN_E])
+
+    def test_the_message_of_the_kept_values_names_forty_and_counts_the_rest(self):
+        self.kit_of_team()
+        self.kept_at()
+        self.vault.items.update({f"bws://{n:08d}-2222-4333-8444-555555555555": "KEY" for n in range(43)})
+        self.assertEqual(self.a_pass(), [])
+        text = self.said()["text"]
+        self.assertIn("holds 43 secret(s)", text)
+        self.assertEqual((len(text.split("\n")), text.split("\n")[-1]), (42, "- and 3 more"))
 
     # ---- the kept file: secrets that a restore of an older copy set aside (backlog item 25, design B0)
     def kept_at(self, entries=None, text=None):
@@ -1596,6 +1844,7 @@ class Central(WithCentral, OwnerAPI):
         way. The pool is still taken back from the kept one (an unpool deletes nothing), but only LOGIN_E's value
         leaves the central vault, pass after pass."""
         self.vault.items.update({LOGIN_D: "OLD_KEY", LOGIN_E: "GONE_KEY"})       # out of the catalog, on no machine
+        hub.catalog_had([LOGIN_D, LOGIN_E])
         self.vault.pool = [LOGIN_D]
         self.kept_at([self.kept_entry("bws://" + LOGIN_D[len("bws://"):].upper())])     # capitals: the same reference
         hub.central_read()
@@ -1611,6 +1860,7 @@ class Central(WithCentral, OwnerAPI):
         kept = self.kept_at()
         self.vault.items[LOGIN_D] = "OLD_KEY"
         self.vault.items[LOGIN_E] = "GONE_KEY"
+        hub.catalog_had([LOGIN_D, LOGIN_E])
         hub.central_read()
         self.assertFalse(os.path.lexists(kept))
         self.assertEqual(hub.central_reconcile()["removed"], [LOGIN_D, LOGIN_E])
@@ -1649,6 +1899,7 @@ class Central(WithCentral, OwnerAPI):
                 continue                                        # root reads a file with no read right
             with self.subTest(case):
                 self.vault.items.update({LOGIN_D: "OLD_KEY", LOGIN_E: "GONE_KEY"})
+                hub.catalog_had([LOGIN_D, LOGIN_E])
                 self.vault.pool, self.vault.requests = [LOGIN_E], []
                 make()
                 try:
@@ -1791,6 +2042,7 @@ class Central(WithCentral, OwnerAPI):
     def test_a_kept_file_that_cannot_be_trusted_is_unreadable_on_the_list_the_board_and_once_in_the_log(self):
         kept = self.kept_at()
         self.vault.items.update({LOGIN_D: "OLD_KEY"})
+        hub.catalog_had([LOGIN_D])
         for case, make in (("not JSON", lambda: Path(kept).write_text("{not json")),
                            ("a restore's list that waits", lambda: (
                                Path(kept).write_text(json.dumps({"v": 1, "kept": []})),
@@ -1895,6 +2147,202 @@ class Central(WithCentral, OwnerAPI):
         for bad in ([], "read", {"max": "read", "to": "workers"}, {"max": "read", "to": "workers", "by": 1}):
             with self.subTest(bad=bad):
                 self.assertEqual(hub.kept_grant(dict(self.kept_entry(LOGIN_D), grant=bad, pooled="yes")), (None, None))
+
+    def test_put_back_of_a_secret_with_no_grant_owes_no_pool(self):
+        """Put back of a kept entry that holds no grant gives the secret to nobody: its standing is the owner's "Only
+        you" in the commit that brings it back, so the default of the pool (pool_default) owes the central vault no
+        statement of it, which the owner's app would sign by itself. An entry with a grant has the default's, as
+        before."""
+        kit = self.kit_of_team()
+        self.vault.default_pools, self.vault.pool = True, []
+        self.vault.items.update({LOGIN_D: "OLD_KEY", LOGIN_E: "GONE_KEY"})
+        self.kept_at([self.kept_entry(LOGIN_D), dict(self.kept_entry(LOGIN_E, "GONE_KEY"), pooled=True,
+                                                     grant={"max": "read", "to": "workers", "by": "default"})])
+        for ref, grant, owed, stands in ((LOGIN_D, None, [], {"owner": True}),
+                                         (LOGIN_E, "default", [{"login": LOGIN_E, "in": True}], None)):
+            with self.subTest(ref):
+                code, said = self.kept_command("put-back", ref)
+                self.assertEqual((code, (said.get("grant") or {}).get("by")), (200, grant), said)
+                hub.central_read()
+                status = hub.CENTRAL["status"]
+                self.assertIn(ref, status["stored"])
+                with hub.LOCK:
+                    self.assertEqual([due for due in hub.central_pool_due(status) if due["login"] == ref], owed)
+                    self.assertEqual(hub.resource_top(f"secret:{ref}") is None, grant is None)
+                committed = json.loads((kit / "team.json").read_text())
+                self.assertEqual((committed["logins"][ref]["title"], (committed.get("resources") or {}).get(
+                    f"secret:{ref}")), (self.vault.items[ref], stands))
+
+    # ---- the owner's standing of a secret goes with the secret (save_team_entry)
+    def team_command(self, route, **fields):
+        """An owner command on team.json, against the version that the checkout holds now."""
+        return self.request(route, dict({
+            "request_id": str(uuid.uuid4()), "db": "test-generation",
+            "base_sha256": hashlib.sha256(Path(hub.CFG["team_path"]).read_bytes()).hexdigest()}, **fields))
+
+    def pool_owed(self, ref):
+        """The statements of the pool that the owner's app owes for `ref` now: True a pool, False an unpool."""
+        hub.central_read()
+        with hub.LOCK:
+            return [due["in"] for due in hub.central_pool_due(hub.CENTRAL["status"]) if due["login"] == ref]
+
+    @staticmethod
+    def git_out(kit, *args):
+        return subprocess.run(["git", *args], cwd=kit, check=True, capture_output=True, text=True, timeout=60,
+                              stdin=subprocess.DEVNULL).stdout.strip()
+
+    def standings(self, kit):
+        """(the committed standings, those of the running hub)."""
+        return json.loads((kit / "team.json").read_text()).get("resources"), hub.TEAM.get("resources")
+
+    def test_the_owner_s_remove_takes_the_standing_of_the_secret_in_the_same_commit(self):
+        """A secret that is "Only you", or that has a level that the owner chose: Remove takes the secret and its
+        standing out in one commit. An unpool that is owed stays owed until it is signed, and no pool is owed at any
+        time, also while the central vault still holds the value."""
+        self.kept_at()
+        level, other = {"max": "use", "to": "workers"}, {f"secret:{LOGIN_A}": {"owner": True}}
+        hub.TEAM["logins"].update({ref: {"title": ref[-4:] + ref[6:8], "kind": "login"} for ref in (LOGIN_D, LOGIN_E)})
+        hub.TEAM["resources"] = dict(other)
+        kit = self.kit_of_team()
+        self.vault.default_pools = True
+        for ref, policy, row in ((LOGIN_D, None, {"owner": True}), (LOGIN_E, level, level)):
+            with self.subTest(row):
+                self.vault.items[ref], self.vault.pool = "a value", [ref]
+                self.assertEqual(self.team_command("/ui/resources", resource=f"secret:{ref}", policy=policy)[0], 200)
+                self.assertEqual(self.standings(kit), (dict(other, **{f"secret:{ref}": row}),) * 2)
+                hub.central_read()
+                self.assertEqual(hub.central_reconcile()["removed"], [])
+                before = self.git_out(kit, "rev-parse", "HEAD")
+                code, said = self.team_command("/ui/team/logins", login=ref, delete=True)
+                self.assertEqual((code, said.get("deleted")), (200, True), said)
+                self.assertEqual(self.git_out(kit, "rev-list", "--count", before + "..HEAD"), "1")
+                self.assertNotIn(ref, json.loads((kit / "team.json").read_text())["logins"])
+                self.assertEqual(self.standings(kit), (other, other))
+                self.assertEqual(self.pool_owed(ref), [False])
+                self.assertEqual(hub.central_reconcile()["removed"], [])        # the vault keeps what a pool names
+                self.vault.pool = []                                            # the app signed the unpool
+                self.assertEqual((self.pool_owed(ref), ref in hub.CENTRAL["status"]["stored"]), ([], True))
+                self.assertEqual(hub.central_reconcile()["removed"], [ref])
+                self.assertEqual((self.pool_owed(ref), ref in self.vault.items), ([], False))
+        self.assertEqual(self.team_command("/ui/resources", resource=f"secret:{LOGIN_A}", policy="default")[0], 200)
+        self.assertEqual(self.standings(kit), (None, None))
+
+    def test_nothing_but_a_remove_takes_the_standing_of_a_secret_out(self):
+        """The owner's new title, a grant and its take-back, of the owner and of the manager, and a Remove that the hub
+        refuses (an agent has the secret; the file moved; the file breaks its own rules) leave the standing, and a
+        refused Remove leaves the whole file."""
+        self.kept_at()
+        rows = {f"secret:{LOGIN_D}": {"max": "read", "to": "workers"}}
+        hub.TEAM["logins"][LOGIN_D] = {"title": "NEW_KEY", "kind": "api_key", "env": "NEW_KEY"}
+        hub.TEAM["resources"] = dict(rows)
+        kit = self.kit_of_team()
+        file = kit / "team.json"
+
+        def refused(status, **fields):
+            text, head = file.read_bytes(), self.git_out(kit, "rev-parse", "HEAD")
+            code, said = self.team_command("/ui/team/logins", **dict({"login": LOGIN_D, "delete": True}, **fields))
+            self.assertEqual((code, file.read_bytes() == text, self.git_out(kit, "rev-parse", "HEAD") == head),
+                             (status, True, True), said)
+            self.assertEqual(hub.TEAM["resources"], rows)
+            self.assertIn(LOGIN_D, hub.logins())
+            return said
+
+        self.assertEqual(self.team_command("/ui/team/logins", login=LOGIN_D, title="Another title")[0], 200)
+        for grant in ("use", None):
+            code, said = self.request("/ui/secrets/grant", {"request_id": str(uuid.uuid4()), "db": "test-generation",
+                                                            "login": LOGIN_D, "agent": "studio", "grant": grant})
+            self.assertEqual((code, self.standings(kit)), (200, (rows, rows)), said)
+        with hub.LOCK:
+            hub.save_grant({"login": LOGIN_D, "agent": "studio", "grant": "use"}, by="manager")
+        self.assertEqual(self.standings(kit), (rows, rows))
+        refused(409)
+        with hub.LOCK:
+            hub.save_grant({"login": LOGIN_D, "agent": "studio", "grant": None}, by="manager")
+        self.assertEqual(self.standings(kit), (rows, rows))
+        refused(409, base_sha256="0" * 64)
+        team = json.loads(file.read_text())
+        team["resources"][f"secret:{LOGIN_E}"] = {"owner": True}        # of no secret of the catalog
+        file.write_text(json.dumps(team, indent=2) + "\n")
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qam",
+                        "by hand"], cwd=kit, check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+        hub._revision_cache.update(at=0.0, value=None)
+        self.assertIn(LOGIN_E, refused(400)["error"])
+
+    def test_put_back_after_a_remove_is_never_wider_than_the_standing_that_went(self):
+        """The kept list can still hold a secret that came into the catalog again by itself, with the pool of that
+        restore. The owner makes it "Only you" and then removes it: its standing is gone, so the older pool of the list
+        goes before it, also in a restore's list that waits for a start. Put back brings it back as "Only you"."""
+        grant = {"max": "read", "to": "workers", "by": "default"}
+        entries = [dict(self.kept_entry(ref, title), grant=grant, pooled=True)
+                   for ref, title in ((LOGIN_D, "OLD_KEY"), (LOGIN_E, "GONE_KEY"))]
+        kept = Path(self.kept_at(entries))
+        hub.TEAM["logins"][LOGIN_D] = {"title": "OLD_KEY", "kind": "api_key", "env": "OLD_KEY"}
+        hub.TEAM["resources"] = {f"secret:{LOGIN_D}": {"owner": True}}
+        kit = self.kit_of_team()
+        self.vault.items.update({LOGIN_D: "OLD_KEY", LOGIN_E: "GONE_KEY"})
+        self.vault.default_pools = True
+        text = (kit / "team.json").read_bytes()
+        with patch.object(hub, "kept_write", side_effect=hub.Refusal(503, "the hub cannot write its list")):
+            self.assertEqual(self.team_command("/ui/team/logins", login=LOGIN_D, delete=True)[0], 503)
+        self.assertEqual(((kit / "team.json").read_bytes() == text, json.loads(kept.read_text())["kept"]), (True, entries))
+        self.assertEqual(self.team_command("/ui/team/logins", login=LOGIN_E, delete=True)[0], 404)
+        self.assertEqual(json.loads(kept.read_text())["kept"], entries)             # one that is not in the catalog
+        waits = Path(str(kept) + ".staged")
+        waits.write_text(kept.read_text())
+        code, said = self.team_command("/ui/team/logins", login=LOGIN_D, delete=True)
+        self.assertEqual((code, said.get("deleted")), (200, True), said)
+        for path in (kept, waits):
+            self.assertEqual(json.loads(path.read_text())["kept"], [dict(entries[0], grant=None, pooled=None), entries[1]])
+        waits.unlink()
+        hub.central_read()
+        self.assertEqual(hub.central_reconcile()["removed"], [])
+        self.assertEqual([(e["login"], e["grant"]) for e in self.kept_listed()], [(LOGIN_D, None), (LOGIN_E, grant)])
+        code, said = self.kept_command("put-back", LOGIN_D)
+        self.assertEqual((code, said.get("grant"), self.pool_owed(LOGIN_D)), (200, None, []), said)
+        self.assertEqual(self.standings(kit), ({f"secret:{LOGIN_D}": {"owner": True}},) * 2)
+
+    def test_a_remove_is_refused_while_a_kept_list_cannot_be_read(self):
+        """The kept file, or a restore's list that waits for a start, cannot be read for a moment, while it still holds
+        a wide pool for a secret that is "Only you" now. Remove is refused before any change: the catalog, the standing
+        and both lists stay as they are. When the hub reads the list again, Remove takes the secret, and Put back makes
+        it "Only you", with no pool owed."""
+        entry = dict(self.kept_entry(LOGIN_D), grant={"max": "read", "to": "workers", "by": "default"}, pooled=True)
+        kept = Path(self.kept_at())
+        waits = Path(str(kept) + ".staged")
+        rows = {f"secret:{LOGIN_D}": {"owner": True}}
+        hub.TEAM["logins"][LOGIN_D] = {"title": "OLD_KEY", "kind": "api_key", "env": "OLD_KEY"}
+        hub.TEAM["resources"] = dict(rows)
+        kit = self.kit_of_team()
+        self.vault.items, self.vault.pool, self.vault.default_pools = {LOGIN_D: "OLD_KEY"}, [], True
+        text = json.dumps({"v": 1, "kept": [entry]})
+        for shut, how in ((kept, "mode"), (kept, "text"), (waits, "mode"), (waits, "text")):
+            if how == "mode" and os.geteuid() == 0:
+                continue                                    # root reads a file of any mode
+            with self.subTest(list=shut.name, how=how):
+                kept.write_text(text)
+                waits.write_text(text)
+                head = self.git_out(kit, "rev-parse", "HEAD")
+                if how == "mode":
+                    shut.chmod(0)
+                else:
+                    shut.write_text("{")
+                code, said = self.team_command("/ui/team/logins", login=LOGIN_D, delete=True)
+                if how == "mode":
+                    shut.chmod(0o600)
+                else:
+                    self.assertEqual(shut.read_text(), "{")
+                    shut.write_text(text)
+                self.assertEqual((code, self.git_out(kit, "rev-parse", "HEAD") == head), (503, True), said)
+                self.assertIn(LOGIN_D, hub.logins())
+                self.assertEqual((self.standings(kit), kept.read_text(), waits.read_text()), ((rows, rows), text, text))
+                code, said = self.team_command("/ui/team/logins", login=LOGIN_D, delete=True)
+                self.assertEqual((code, said.get("deleted")), (200, True), said)
+                for path in (kept, waits):
+                    self.assertEqual(json.loads(path.read_text())["kept"], [dict(entry, grant=None, pooled=None)])
+                waits.unlink()
+                code, said = self.kept_command("put-back", LOGIN_D)
+                self.assertEqual((code, said.get("grant"), self.pool_owed(LOGIN_D)), (200, None, []), said)
+                self.assertEqual(self.standings(kit), (rows, rows))
 
     def test_put_back_never_gives_more_than_the_standing_just_before_the_restore(self):
         """Sam's read (B-1, his probe): a restore refused before its commit leaves a start that joins every secret of
@@ -2015,6 +2463,7 @@ class Central(WithCentral, OwnerAPI):
         catalog; a normal removal with no restore still removes in the same pass."""
         kept = self.kept_at([self.kept_entry(LOGIN_D)])
         self.vault.items.update({LOGIN_D: "OLD_KEY", LOGIN_E: "GONE_KEY"})
+        hub.catalog_had([LOGIN_E])                      # and not LOGIN_D, as after the restore that kept it
         hub.central_read()
         self.assertEqual(hub.central_reconcile()["removed"], [LOGIN_E])     # the normal removal
         code, said = self.kept_command("delete", LOGIN_D)
@@ -2034,6 +2483,7 @@ class Central(WithCentral, OwnerAPI):
         self.deliver_and_keep()
         del hub.TEAM["agents"]["vps"]["secrets"][LOGIN_B]
         self.vault.items[LOGIN_D] = "OLD_KEY"               # out of the catalog, and on no machine: it is removed
+        hub.catalog_had([LOGIN_D])
         hub.central_reconcile()
         hub.register_fingerprints(LOGIN_A, [{"kind": "password", "hash": "a" * 64, "len": 51}])
         self.assertEqual(self.intake()[0], 200)
@@ -2137,6 +2587,165 @@ class CentralCopy(WithCentral, Fixture):
         with self.assertRaises(hub.Refusal) as refused:
             self.bundle(out.getvalue())
         self.assertIn(hub.CENTRAL_MEMBER, str(refused.exception))
+
+
+class CentralRestore(WithCentral, Restore):
+    """A new hub beside a central vault that holds values already, and an older copy of the fleet put back onto it: a
+    real copy, and the real start that takes its records."""
+
+    def setUp(self):
+        super().setUp()
+        self.start_central()
+
+    def catalog(self, *refs):
+        """The catalog, committed and applied as an owner write leaves it."""
+        team = json.loads(Path(hub.CFG["team_path"]).read_text())
+        team["logins"] = {ref: {"title": "site " + ref[6], "kind": "login"} for ref in refs}
+        hub.commit_kit_file("team.json", (json.dumps(team, indent=2) + "\n").encode(), "the owner's catalog")
+        hub.apply_team(team)
+
+    def older_copy(self):
+        """A copy whose catalog has LOGIN_A alone, while the fleet's catalog has LOGIN_B too, before the copy and after
+        it: the vault holds both, and the owner signed both into its pool."""
+        self.catalog(LOGIN_A, LOGIN_B)
+        self.catalog(LOGIN_A)
+        fleet, data = self.copy_of_a_fleet()
+        self.catalog(LOGIN_A, LOGIN_B)
+        self.vault.items, self.vault.pool = {LOGIN_A: "shop", LOGIN_B: "bank"}, [LOGIN_A, LOGIN_B]
+        return fleet, data
+
+    def put_back(self, data, query=""):
+        """The copy put back, the start that takes it, and the restored hub's records and team in this process."""
+        code, said = self.send(data, query=query)
+        self.assertEqual(code, 200, said)
+        self.real_start()
+        self.assertNotEqual(hub.kv_get("db_id"), "test-generation")     # the start took the copy's records
+
+    def real_start(self):
+        """A start of the real hub on these records, and then its records and its team in this process."""
+        proc, _base = self.start_real_hub()
+        proc.terminate()
+        proc.wait(timeout=20)
+        hub.DB.close()
+        self.connect()
+        hub.TEAM = json.loads(Path(hub.CFG["team_path"]).read_text())
+        with hub.CENTRAL_LOCK:
+            hub.CENTRAL.update(hub.CENTRAL_START)
+        self.vault.fleet = hub.fleet_id()
+
+    def the_copy_s_catalog_and_the_newer_value_stand(self):
+        for _ in range(3):
+            self.assertEqual(self.a_pass(), [])
+        self.assertEqual(sorted(self.vault.items), [LOGIN_A, LOGIN_B])
+        self.assertEqual(self.vault.ops("remove"), [])
+        self.assertEqual(sorted(hub.logins()), [LOGIN_A])
+        self.assertEqual([e["login"] for e in hub.kept_shown(self.path)], [LOGIN_B])
+        self.remove_from_founderizer(LOGIN_A)               # and the owner's Remove is what it was
+        self.assertEqual(self.a_pass(), [LOGIN_A])
+        self.assertEqual(sorted(self.vault.items), [LOGIN_B])
+
+    def test_an_empty_hub_removes_nothing_before_or_after_an_older_copy_is_put_back(self):
+        _fleet, data = self.older_copy()
+        self.new_machine()
+        self.vault.fleet = hub.fleet_id()                   # Set up gave the vault the new hub's fleet id
+        for _ in range(3):
+            self.assertEqual(self.a_pass(), [])
+        self.assertEqual(sorted(self.vault.items), [LOGIN_A, LOGIN_B])
+        self.put_back(data)
+        self.the_copy_s_catalog_and_the_newer_value_stand()
+
+    def test_an_older_copy_put_back_before_the_first_pass_removes_nothing(self):
+        """The copy brings the fleet id that the vault has already, so the restored hub's first pass is its first
+        look at the vault."""
+        fleet, data = self.older_copy()
+        self.new_machine()
+        self.assertEqual(self.vault.fleet, fleet)
+        self.put_back(data)
+        self.assertEqual(self.vault.fleet, fleet)
+        self.the_copy_s_catalog_and_the_newer_value_stand()
+
+    def test_a_stop_just_after_the_copy_took_its_place_removes_nothing(self):
+        """The hub stops when the copy's records have taken their place and before they have a generation of their
+        own. The next start finds no copy that waits, so the records keep the generation of the copy's time."""
+        _fleet, data = self.older_copy()
+        self.new_machine()
+        code, said = self.send(data)
+        self.assertEqual(code, 200, said)
+        hub.DB.close()
+        self.assertTrue(hub.take_restore(self.path)[0])     # and the stop
+        self.connect()
+        self.real_start()
+        self.assertEqual((hub.kv_get("db_id"), hub.kv_get("restored_at")), ("test-generation", None))
+        self.vault.fleet = hub.fleet_id()
+        self.the_copy_s_catalog_and_the_newer_value_stand()
+
+    def test_a_hub_set_up_again_over_its_own_records_removes_nothing(self):
+        """The setup writes a first team.json over the records of the fleet of before: the server has a new address,
+        or its checkout is new. The generation of the records stays, and the catalog is empty from one start to the
+        next. Each value stays on the kept list, and the manager hears of them once."""
+        self.catalog(LOGIN_A, LOGIN_B)
+        self.vault.items = {LOGIN_A: "shop", LOGIN_B: "bank"}
+        self.assertEqual(self.a_pass(), [])
+        first = hubsetup.template("127.0.0.9", owner="127.0.0.1")
+        hubsetup.write_team(hub.CFG["team_path"], first)
+        hubsetup.commit_team(str(self.kit), hubsetup.FIRST_COMMIT)
+        for _ in range(2):
+            self.real_start()
+            self.assertEqual((hub.kv_get("db_id"), hub.logins()), ("test-generation", {}))
+            self.vault.fleet = hub.fleet_id()
+            for _ in range(2):
+                self.assertEqual(self.a_pass(), [])
+            self.assertEqual((sorted(self.vault.items), self.vault.ops("remove")), ([LOGIN_A, LOGIN_B], []))
+            self.assertEqual([e["login"] for e in hub.kept_shown(self.path)], [LOGIN_A, LOGIN_B])
+            self.assertEqual(hub.q1("SELECT COUNT(*) n FROM events WHERE kind='say' AND text LIKE "
+                                    "'[hub] The central vault holds 2 secret(s)%'")["n"], 1)
+        for what, ref in (("put-back", LOGIN_A), ("delete", LOGIN_B)):
+            code, said = self.request(f"/ui/vault/kept/{what}", {"request_id": str(uuid.uuid4()), "login": ref,
+                                                                 "db": hub.kv_get("db_id")})
+            self.assertEqual(code, 200, said)
+        self.assertEqual(self.a_pass(), [LOGIN_B])
+        self.remove_from_founderizer(LOGIN_A)
+        self.assertEqual(self.a_pass(), [LOGIN_A])
+
+    def test_a_remove_just_before_an_ordinary_start_still_takes_the_value(self):
+        """The hub starts again between the owner's Remove and the pass that takes the value, with other secrets in its
+        catalog: the record of the catalog goes on, so the value leaves the vault and nothing is on the kept list."""
+        self.catalog(LOGIN_A, LOGIN_B)
+        self.vault.items = {LOGIN_A: "shop", LOGIN_B: "bank"}
+        self.assertEqual(self.a_pass(), [])
+        self.remove_from_founderizer(LOGIN_B)
+        self.real_start()
+        self.assertEqual((hub.kv_get("db_id"), list(hub.logins())), ("test-generation", [LOGIN_A]))
+        self.assertEqual(self.a_pass(), [LOGIN_B])
+        self.assertEqual((sorted(self.vault.items), hub.kept_shown(self.path)), ([LOGIN_A], []))
+
+    def test_a_remove_that_waits_when_a_copy_is_put_back_stays_on_the_kept_list_and_no_agent_gets_it(self):
+        """A machine still holds a copy of what the owner removed, when a copy of the fleet is saved and put back on the
+        same server. The machine gives its copy back after that: the value stays in the central vault and on the kept
+        list, and goes to no agent, until Delete for good."""
+        self.catalog(LOGIN_A, LOGIN_B)
+        self.vault.items = {LOGIN_A: "shop", LOGIN_B: "bank"}
+        hub.q("INSERT INTO deposits(login,machine,agent,recipient,sha256,request_id,created,released,finished,ok) "
+              "VALUES(?,'vps','vps',?,?,?,1,1,1,1)", (LOGIN_B, STORE_A, "a" * 64, str(uuid.uuid4())))
+        self.assertEqual(self.a_pass(), [])
+        self.remove_from_founderizer(LOGIN_B)
+        self.assertEqual(self.a_pass(), [])                 # the Remove waits for the machine
+        self.assertEqual(hub.kept_shown(self.path), [])
+        _fleet, data = self.copy_of_a_fleet()
+        self.put_back(data, query="&replace=yes")
+        self.assertEqual(self.a_pass(), [])
+        hub.q("INSERT INTO withdrawals(login,machine,agent,created,released,finished,ok) VALUES(?,'vps','vps',2,2,2,1)",
+              (LOGIN_B,))
+        for _ in range(3):
+            self.assertEqual(self.a_pass(), [])
+        self.assertEqual((sorted(self.vault.items), self.vault.ops("remove")), ([LOGIN_A, LOGIN_B], []))
+        self.assertEqual([e["login"] for e in hub.kept_shown(self.path)], [LOGIN_B])
+        self.no_agent_gets(LOGIN_B, 1)
+        code, said = self.request("/ui/vault/kept/delete", {"request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id"),
+                                                            "login": LOGIN_B})
+        self.assertEqual((code, said.get("deleted")), (200, True), said)
+        self.assertEqual(self.a_pass(), [LOGIN_B])
+        self.assertEqual(sorted(self.vault.items), [LOGIN_A])
 
 
 class HelperWithdraw(unittest.TestCase):

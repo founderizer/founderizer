@@ -1864,6 +1864,10 @@ def apply_team(new, left=()):
     # Under LOCK, with which the bridge reads its configuration: it never reads an account gone without the hub's word
     # that it left. A fault of the forgetting does not stop the rest: the team is applied in any case.
     with LOCK:
+        try:        # the vault removes only what this record names: also a secret that came since the last pass
+            catalog_had([*logins(), *(new.get("logins") or {})])
+        except Exception:       # never stops the team change, and writes no log: the records can be what failed
+            print_fault()
         TEAM.update(new)                             # one key at a time: readers never see an empty team
         for key in [k for k in TEAM if k not in new]:
             del TEAM[key]

@@ -2307,7 +2307,9 @@ def finish_machine_rename(t0):
 
 def save_team_entry(body, key, what, entry, busy):
     """Create, replace or delete one entry of a team.json map ("accounts", "logins"): checked against the
-    team, committed through the hub and applied at once. busy(id) gives a Conflict that keeps an entry in use."""
+    team, committed through the hub and applied at once. busy(id) gives a Conflict that keeps an entry in use. The
+    delete of a login takes the owner's standing of that secret (team.json "resources") out in the same commit: a
+    standing is about a secret of the catalog, and one of any other is refused (resource_entry)."""
     rev = kit_revision(fresh=True)
     team, current, _ = team_view(rev)
     if body["base_sha256"] != current:
@@ -2321,6 +2323,10 @@ def save_team_entry(body, key, what, entry, busy):
     if deleting:
         busy(eid)
         del conf[eid]
+        if key == "logins" and f"secret:{eid}" in (team.get("resources") or {}):
+            del team["resources"][f"secret:{eid}"]
+            if not team["resources"]:
+                del team["resources"]
     else:
         conf[eid] = entry
     if conf:
@@ -2331,6 +2337,8 @@ def save_team_entry(body, key, what, entry, busy):
         validate_team(team)
     except ValueError as e:
         raise Refusal(400, str(e)) from None
+    if deleting and key == "logins":
+        kept_no_grant(eid)          # before the commit: a list that cannot be read or written refuses the Remove
     data = (json.dumps(team, indent=2) + "\n").encode()
     done = "deleted" if deleting else "changed" if old else "created"
     commit = commit_kit_file("team.json", data, f"Owner {done} {what} {eid}")
@@ -2342,8 +2350,9 @@ def save_team_entry(body, key, what, entry, busy):
 
 def save_login(body):
     """An owner label of one login reference (owner feature secrets). It never holds a value and gives no access. A
-    label stays while a profile or a grant lists the reference. Once it is gone, the central vault's reconciler takes
-    the value out of the central vault too, after no machine's vault holds a copy (central_removals). A profile that git
+    label stays while a profile or a grant lists the reference, and the owner's standing of the secret goes with it
+    (save_team_entry). Once it is gone, the central vault's reconciler takes the value out of the central vault too,
+    after no machine's vault holds a copy (central_removals). A profile that git
     does not give now may list the reference, so the removal waits for it (503 profile_unread), and is never taken as a
     profile that lists no login (a finding of the area "Hub core", 20 November 2026)."""
     def busy(ref):

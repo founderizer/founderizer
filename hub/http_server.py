@@ -3521,6 +3521,7 @@ def main():
     key_swap_checked()          # and the asks for the owner's word, again after a turn of the manager that failed
     settle_avatars()            # each agent with no avatar its avatar, at first by the apps' rule (UI-API.md 1.426)
     settle_item_keys()          # once: a key in a standing item of before the check of its write (B-790)
+    catalog_started()           # the record of what the catalog had, before the central vault's thread reads it
     try:
         settle_ended_sessions()     # T-12849: the credentials of the sessions that ended before this start
     except Exception:           # a fault of it stops no start: the tick's step ends them at its next pass

@@ -3912,10 +3912,12 @@ def commit_objects(files, report, lookups):
     door's render of each chart and Kustomize folder that the commit touches (an object at HEAD and none after is
     removed), and from the before and after of each other file of the commit that the door reads: a plain YAML or JSON
     manifest, a deleted one too. A file that the door cannot read, at HEAD or after, gives nothing, so no object of it
-    is the door's own."""
+    is the door's own. A unit that no file names (a Component by itself) gives nothing either: what the cluster gets
+    of it comes from the folders that take it."""
     removed, added, rendered = set(), set(), set()
-    for unit in (report or {}).get("units", {}).values():
-        if not unit.get("ok") or unit.get("closed"):
+    named = {uid for info in ((report or {}).get("files") or {}).values() for uid in info.get("units") or ()}
+    for uid, unit in (report or {}).get("units", {}).items():
+        if uid not in named or not unit.get("ok") or unit.get("closed"):
             continue
         for group in unit.get("changed") or []:
             before = {k for k in (object_key(o) for o in group.get("before") or []) if k}
@@ -5053,8 +5055,10 @@ def unit_name(unit):
 
 
 def render_broken(report):
-    "The words for the first unit that rendered at HEAD and does not render after the commit, or None."
-    return next((f"{unit_name(unit)} renders at HEAD and not after this commit ({unit.get('why')})"
+    """The words for the first unit that the commit takes out of the render, or None: one that rendered at HEAD and does
+    not after the commit, or one that the box has its own words for (said)."""
+    return next((f"{unit_name(unit)} {unit.get('said') or 'renders at HEAD and not after this commit'} "
+                 f"({unit.get('why')})"
                  for _uid, unit in sorted(report["units"].items()) if unit.get("broke")), None)
 
 
@@ -5238,8 +5242,9 @@ def gitops_files(lookups, op, target, plan, files, report):
         parsed = docs if docs is not None and (whole or not units) and all(isinstance(d, dict) for d in docs) else None
         unrendered = next((f". The door could not render {u['root']} ({u.get('why')}), so its files keep the rules "
                            f"that need no render" if not u.get("ok") else
-                           f". {u['root']} can read a path that the door gives no agent, so its files "
-                           f"keep the rules that need no render" for u in units if not u.get("ok") or u.get("closed")),
+                           f". {u['root']} {u.get('shut') or 'can read a path that the door gives no agent'}, so its "
+                           f"files keep the rules that need no render"
+                           for u in units if not u.get("ok") or u.get("closed")),
                           "")
         # ArgoCD runs a jsonnet file of a folder that it applies file by file, and no render of a chart shows it
         runs = path.lower().endswith((".jsonnet", ".libsonnet"))

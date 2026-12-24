@@ -3889,10 +3889,23 @@ here: the day somebody reads it is the day nothing else is left.
 1. **Founderizer for Mac is at https://founderizer.com.** Download it there and open it. That address is the only
    one you have to know, because the app carries both ways of putting a hub on a machine and asks you for what it
    needs as it goes.
-2. **Any small Linux server becomes the hub.** Ubuntu 22.04, 24.04 or 26.04, or Debian 12 or 13, with root, and
-   nothing else on port 8765; a €5 VPS is enough. You type nothing in its console: the app either installs over
-   your own SSH connection, or hands you one block to paste into the agent you already run. It claims the hub at
-   the end, which is what makes your Mac its owner, and you now have an empty fleet.
+2. **A new small Linux server becomes the hub, one that has run no hub before.** Ubuntu 22.04, 24.04 or 26.04, or
+   Debian 12 or 13, with root, and nothing else on port 8765; a €5 VPS is enough.
+
+   **Before the install, give the new server the lost hub's address.** Your other machines look for the hub at that
+   address only, so at another one no agent comes back. It is the lost hub's address on your Tailscale network, and
+   it starts with `100.`. On the page Machines of Tailscale's admin console
+   (https://login.tailscale.com/admin/machines):
+
+   - Choose Add device, then Linux server. Give it the tag that the lost hub has in the list, if it has one. Then, on
+     the new server, run the line that you get, as root.
+   - Write down the lost hub's address. Then remove the lost hub from the list.
+   - Open the new server's menu in the list, and change its IPv4 address to the one that you wrote down.
+
+   **Then install the hub.** For this you type nothing in the server's console: the app either installs over your own
+   SSH connection, or hands you one block to paste into the agent you already run. The server keeps the address that
+   you gave it. The app claims the hub at the end, which is what makes your Mac its owner, and you now have an empty
+   fleet.
 3. **Restore copy**, in the app under Settings › Backup, and give it this file. The app's menu Founderizer ›
    Settings… opens Settings, also while a setup fills the window. The app reads this file first and tells
    you what is in it before it sends anything.
@@ -3917,7 +3930,8 @@ the task's attempts 90 days after the task ended, and of its answers to what an 
 after it read it. So after a restore, those of each task that ended more than 90 days before go, as the fleet works
 again, and this file still holds them.
 
-A copy nobody has ever put back is not a copy. Try it once on a spare machine before you need it.
+A copy nobody has ever put back is not a copy. Try it once on a spare machine before you need it. While your hub
+still works, leave out the address part of step 2: the spare machine keeps an address of its own.
 """
 
 
@@ -5261,15 +5275,26 @@ def take_restore(db_path):
     # The last gate before a move that cannot be undone. The records passed this check on the way in (read_bundle)
     # and nothing should have touched them since, so a failure here means the disk did, and the hub keeps what it
     # has and says so rather than putting a broken database in its place.
+    # And the copy's record of the secrets that its catalog has had (catalog_record) goes before the copy moves. It is
+    # about the copy's own time and counts for the generation that the copy has until this start gives it a new one: a
+    # hub that stops between the two would have the central vault remove by it. A copy that keeps it is not taken.
+    why = "it does not pass SQLite's own check"
     try:
         waiting = sqlite3.connect(staged)
         with contextlib.closing(waiting):
             bad = [str(r[0]) for r in waiting.execute("PRAGMA quick_check")]
+            if bad == ["ok"] and waiting.execute("SELECT 1 FROM sqlite_master WHERE name='kv'").fetchone():
+                why = "the hub could not make it ready"
+                mode = waiting.execute("PRAGMA journal_mode=DELETE").fetchone()[0]     # the change is in the file
+                if mode != "delete":                                                   # that moves, not beside it
+                    raise sqlite3.OperationalError(f"its journal mode stays {mode}")
+                waiting.execute("DELETE FROM kv WHERE k=?", (CATALOG_HAD,))
+                waiting.commit()
     except sqlite3.Error as e:
         bad = [str(e)]
     if bad != ["ok"]:
         return False, (f"a copy of fleet {asked.get('fleet_id') or 'unknown'} was waiting beside these records "
-                       f"and was not taken, because it does not pass SQLite's own check: {'; '.join(bad[:3])}. "
+                       f"and was not taken, because {why}: {'; '.join(bad[:3])}. "
                        f"It is still at {os.path.basename(staged)}; this hub kept its own records.")
     # A stop in the middle of a commit (the restore's own restart can be one) leaves the old records' rollback journal
     # beside them, and SQLite plays a journal back into whatever file has its name when it is next opened: the copy
