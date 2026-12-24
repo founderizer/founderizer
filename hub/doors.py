@@ -3968,10 +3968,11 @@ def records_folder():
 
 
 def copy_folder():
-    """A new folder of mode 700 beside the records, for the passing files of one copy. Beside the records, and not in
-    the system's temporary folder: that one is memory on some systems (Debian 13 keeps /tmp in memory), and it can be on
-    another disk than the one whose room copy_fits read. A person who can read its files can read the records in the
-    same folder already, so they open nothing new."""
+    """A new folder of mode 700 beside the records, for the passing files of one copy: the owner's, or the one that a
+    release's schema check reads (release_work). Beside the records, and not in the system's temporary folder: that one
+    is memory on some systems (Debian 13 keeps /tmp in memory), and it can be on another disk than the one whose room
+    copy_fits or records_room read. A person who can read its files can read the records in the same folder already, so
+    they open nothing new."""
     import tempfile
     return tempfile.mkdtemp(prefix=COPY_PART, dir=records_folder())
 

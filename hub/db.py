@@ -1591,6 +1591,7 @@ def changed(name="state", *, external=True):
     with CHANGES:
         if external and name == "state":
             CURSOR_EXTERNAL += 1
+            CURSOR_CAUSES[sys._getframe(1).f_code.co_name] = CURSOR_EXTERNAL    # the function that called (B-1054)
         CHANGE["state" if name == "apps" else name] += 1
         CHANGE_TIMES.append((now(), name))
         if name in ("state", "apps"):

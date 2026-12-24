@@ -264,6 +264,7 @@ CURSOR_BATCH = 512
 CURSOR_DB = None
 CURSOR_EXTERNAL = 0             # changed() calls with no journal row (a file, a vault, a clock): each is a reset
 CURSOR_RECORDED = 0
+CURSOR_CAUSES = {}              # the name of each function that called changed() so: its newest CURSOR_EXTERNAL
 STREAMS = {}                    # ("owner",) or ("device", <id>): its open streams, the oldest first (under CHANGES)
 
 
@@ -281,6 +282,81 @@ AGENT_PULSE_STEP = 20
 # and a key that no view reads has none, so the many keys of the hub's own bookkeeping (a presence ping, the end of a
 # turn, a tool listing) journal nothing. These reset, because a change of them changes every row or no table names it.
 CURSOR_RESET_KEYS = ("db_id", "fleet_id", "os_user_kept")
+
+# The hourly count of the full copies (B-1054). A read with a cursor gets what changed since, or a full copy: the whole
+# state again. One line an hour, in the hub's journal and in its log, says how many copies were made and why, and how
+# many reset rows were written and by what (full_copies_line). They are two numbers: one reset row gives a copy to each
+# app that reads after it, several before one read give it one, and an update of a table can write two. A read from 0,
+# of an app that is new or asks for everything, is no fault of the journal and has a number of its own. A read that
+# names no cursor at all is in none. The line holds counts, times and names from the code only.
+#
+# The copies are counted in memory, as cursor_delta runs at each read of the apps, and a planned stop of the hub keeps
+# them in state_counts (full_copies_kept). There the trigger cursor_copies_reset counts the reset rows, which leave the
+# journal with its limit in less than an hour. No row of the count has the scope '': the phone gets those.
+FULL_COPIES = collections.Counter()     # why: copies since the last line or start (under FULL_COPIES_LOCK)
+FULL_COPIES_LOCK = threading.Lock()     # for one look or change of the two: no other lock is taken under it
+LOGIN_MARK = [None]                     # the newest mark that cursor_mask gave
+COPIES_DUE = "SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM state_counts WHERE kind='copies_since' AND n>=?)"
+FULL_COPY_CAUSES = ("reset row", f"more than {CURSOR_BATCH} marks", "external change", "cursor too old")
+
+
+def full_copy(cause):
+    """Count one full copy, or one read from 0, by its cause. None, which cursor_delta answers for each of them."""
+    with FULL_COPIES_LOCK:
+        FULL_COPIES[cause] += 1
+
+
+def reset_cause(name):
+    """The payload_json of a reset row: the table or the function of the hub that wrote it."""
+    return json.dumps({"cause": name})
+
+
+def full_copies_kept():
+    """Inside LOCK, at a stop that the hub planned (error_reports_stopping): the copies counted in memory go into
+    state_counts, for the line of this hour, which the next process writes."""
+    with FULL_COPIES_LOCK:
+        counts = [*FULL_COPIES.items(), ("stop", 1)]
+        FULL_COPIES.clear()
+    with area("quiet"), transaction():
+        DB.executemany("INSERT INTO state_counts(kind,scope,n) VALUES('copies',?,?) "
+                       "ON CONFLICT(kind,scope) DO UPDATE SET n=n+excluded.n", counts)
+
+
+def full_copies_line(t0):
+    """The timers' step of the count: the line of the hour that ended, at the first pass after it. Quiet: it wakes no
+    app, and marks nothing in the journal."""
+    if not q(COPIES_DUE + " LIMIT 1", (t0 // 3600 * 3600,)):
+        return
+    with area("quiet"), transaction():
+        since = read_row("SELECT n FROM state_counts WHERE kind='copies_since'")
+        with FULL_COPIES_LOCK:
+            live = FULL_COPIES.copy()
+        copies, resets = live + collections.Counter(), collections.Counter()
+        for row in DB.execute("SELECT kind,scope,n FROM state_counts WHERE kind IN ('copies','copies_reset')"):
+            (copies if row["kind"] == "copies" else resets)[row["scope"]] += row["n"]
+        whole, moves, stops = (copies.pop(name, 0) for name in ("from 0", "login mark", "stop"))
+        starts = resets["hub start"]
+
+        def by_cause(counts, always=()):
+            rest = [name for name, _ in counts.most_common() if name not in always]
+            return ", ".join(f"{name} {counts[name]}" for name in [*always, *rest])
+        line = "Full copies, " + " to ".join(time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(at)) for at in (
+            since["n"] if since else t0, t0)) + " UTC"
+        if starts:
+            line += f", cut by {starts} start{'' if starts == 1 else 's'} of the hub"
+            if starts > stops:
+                line += f" ({starts - stops} with the copies before it not counted)"
+        line += (f": {sum(copies.values())} sent to apps ({by_cause(copies, FULL_COPY_CAUSES)}). Reads from 0: "
+                 f"{whole}. Login mark moved: {moves}. Reset rows written: {sum(resets.values())}"
+                 f"{' (' + by_cause(+resets) + ')' if resets else ''}.")
+        if since:               # the first pass of a hub that counts has no hour behind it: its first line begins here
+            DB.execute("DELETE FROM state_counts WHERE kind GLOB 'copies*'")
+            log_row("hub", line)
+        DB.execute("INSERT INTO state_counts(kind,scope,n) VALUES('copies_since','at',?)", (int(t0),))
+    if since:
+        with FULL_COPIES_LOCK:
+            FULL_COPIES.subtract(live)
+        print(line, flush=True)
 
 
 def cursor_triggers():
@@ -308,8 +384,9 @@ def cursor_triggers():
                     if event == "update" and ref == "OLD" and source == f" WHERE {key} IS NOT NULL":
                         tail += " AND " + expr + " IS NOT " + key.replace("@", "NEW")
                     op = "delete" if ref == "OLD" else "upsert"
-                    steps.append(f"INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) "
-                                 f"SELECT '{kind}',{expr},'{op}',(julianday('now')-2440587.5)*86400 {tail};")
+                    said = f"'{reset_cause(table)}'" if kind == "reset" else "NULL"
+                    steps.append(f"INSERT INTO state_changes(entity_kind,entity_key,op,payload_json,updated_at) "
+                                 f"SELECT '{kind}',{expr},'{op}',{said},(julianday('now')-2440587.5)*86400 {tail};")
             trigger = f"cursor_{name or table}_{event}"
             condition = f" WHEN {when[event]}" if when and event in when else ""
             triggers[trigger] = (f"CREATE TRIGGER {trigger} AFTER {event} ON {table}{condition} "
@@ -371,8 +448,9 @@ def cursor_triggers():
                         "OLD.source_conversation IS NOT NEW.source_conversation))")
         name = f"cursor_related_task_{event}"
         triggers[name] = (f"CREATE TRIGGER {name} AFTER {event} ON tasks WHEN {descendants} OR {children} BEGIN "
-                          "INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) "
-                          "VALUES('reset','state','reset',(julianday('now')-2440587.5)*86400); END")
+                          "INSERT INTO state_changes(entity_kind,entity_key,op,payload_json,updated_at) "
+                          f"VALUES('reset','state','reset','{reset_cause('tasks')}',"
+                          "(julianday('now')-2440587.5)*86400); END")
     for event, ref, when in (
             ("insert", "NEW", f"NEW.state NOT IN {ENDED_STATES}"),
             ("delete", "OLD", f"OLD.state NOT IN {ENDED_STATES}"),
@@ -593,6 +671,12 @@ def state_cursor_schema():
                                 f"WHEN NEW.seq > {STATE_CHANGE_LIMIT} BEGIN DELETE FROM state_changes "
                                 f"WHERE seq <= NEW.seq-{STATE_CHANGE_LIMIT}; UPDATE state_cursor_meta "
                                 "SET min_kept_seq=(SELECT MIN(seq) FROM state_changes) WHERE id=1; END")
+        # The hourly count of the full copies (full_copies_line): each reset row by its cause (reset_cause)
+        want["cursor_copies_reset"] = (
+            "CREATE TRIGGER cursor_copies_reset AFTER INSERT ON state_changes WHEN NEW.entity_kind='reset' BEGIN "
+            "INSERT INTO state_counts(kind,scope,n) VALUES('copies_reset',coalesce(CASE WHEN "
+            "json_valid(NEW.payload_json) THEN json_extract(NEW.payload_json,'$.cause') END,'no cause named'),1) "
+            "ON CONFLICT(kind,scope) DO UPDATE SET n=n+excluded.n; END")
         have = dict(DB.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'cursor_*'"))
         for name, sql in have.items():
             if want.get(name) != sql:
@@ -603,7 +687,7 @@ def state_cursor_schema():
         if have != want:
             # Once, at a start whose triggers are new here: records of before them, of a hub that took them away (an
             # older release), or a restored copy of either. Each later write moves what they keep.
-            DB.execute("DELETE FROM state_counts")
+            DB.execute("DELETE FROM state_counts WHERE kind NOT GLOB 'copies*'")    # those have no table
             DB.execute(f"INSERT INTO state_counts SELECT 'tasks_open','',count(*) FROM tasks WHERE {OPEN_TASK}")
             DB.execute(f"INSERT INTO state_counts SELECT 'tasks_open','agent:' || owner,count(*) FROM tasks "
                        f"WHERE owner IS NOT NULL AND {OPEN_TASK} GROUP BY owner")
@@ -618,8 +702,8 @@ def state_cursor_schema():
             DB.execute(f"INSERT INTO limit_ends(id) {LIMIT_ENDS_LIVE}")
         boot = CHANGE["boot"]
         if have != want or DB.execute("SELECT boot FROM state_cursor_meta").fetchone()[0] != boot:
-            DB.execute("INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) VALUES('reset','state','reset',?)",
-                       (now(),))
+            DB.execute("INSERT INTO state_changes(entity_kind,entity_key,op,payload_json,updated_at) "
+                       "VALUES('reset','state','reset',?,?)", (reset_cause("hub start"), now()))
             DB.execute("UPDATE state_cursor_meta SET boot=?", (boot,))
     CURSOR_DB, CURSOR_RECORDED = DB, CURSOR_EXTERNAL
 
@@ -630,11 +714,13 @@ def cursor_flush_external():
     global CURSOR_RECORDED
     if cursor_on() and CURSOR_RECORDED != CURSOR_EXTERNAL:
         with LOCK:
-            pending = CURSOR_EXTERNAL
+            with CHANGES:               # one row for all of them: its cause is the name of each, once
+                pending = CURSOR_EXTERNAL
+                cause = "+".join(sorted(name for name, at in CURSOR_CAUSES.items() if at > CURSOR_RECORDED))
             if CURSOR_RECORDED != pending:
                 with transaction():
-                    DB.execute("INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) "
-                               "VALUES('reset','state','reset',?)", (now(),))
+                    DB.execute("INSERT INTO state_changes(entity_kind,entity_key,op,payload_json,updated_at) "
+                               "VALUES('reset','state','reset',?,?)", (reset_cause(cause or None), now()))
                 CURSOR_RECORDED = pending
 
 
@@ -651,8 +737,13 @@ def cursor_mark(marks):
 def cursor_mask(logins):
     """The mark of these registered logins (secret_key), with which scrub masked a snapshot: a client keeps the rows of
     older blocks across a snapshot of the same database only while it holds the same mark, because those rows were
-    masked with the logins of before. A digest of salted digests: it says no login."""
-    return hashlib.sha256(json.dumps(logins).encode()).hexdigest()[:16]
+    masked with the logins of before. A digest of salted digests: it says no login. The hourly count has how often it
+    moved from one snapshot to the next (full_copies_line)."""
+    mark = hashlib.sha256(json.dumps(logins).encode()).hexdigest()[:16]
+    with FULL_COPIES_LOCK:
+        FULL_COPIES["login mark"] += LOGIN_MARK[0] not in (None, mark)
+        LOGIN_MARK[0] = mark
+    return mark
 
 
 def cursor_on():
@@ -808,28 +899,34 @@ def cursor_mobile_fields(keys, names, at, pictured=None):
 
 
 def cursor_delta(query, app=None):
-    """None calls for a snapshot of a new moment, with its own cursor. No writer or reader lock is
-    held while the HTTP server sends the answer. Bound catch-up work before resolving changed rows. app: the app that
-    reads it (Handler.draws_app): its features and its reports' artifacts follow pages_for of that app, asked in the
-    moment."""
+    """None calls for a snapshot of a new moment, with its own cursor, and is counted by its cause (full_copy). No
+    writer or reader lock is held while the HTTP server sends the answer. Bound catch-up work before resolving changed
+    rows. app: the app that reads it (Handler.draws_app): its features and its reports' artifacts follow pages_for of
+    that app, asked in the moment."""
     since = int(query["since"])
     if not since or not cursor_on():
-        return None
+        return full_copy("no journal" if since else "from 0")
     cursor_flush_external()
     with state_moment() as (token, at):
         if getattr(SNAP, "external_pending", False):
-            return None
+            return full_copy("external change")
         pages, pictured = pages_for(app), pictures_for(app)
         db, seq = kv_get("db_id"), cursor_seq()
         floor_row = read_row("SELECT min_kept_seq FROM state_cursor_meta WHERE id=1")
         floor = floor_row[0] if floor_row else None
-        if seq is None or floor is None or query.get("db") != db or not floor <= since <= seq:       # a read with since > 0 names its db (cursor_valid)
-            return None
+        if seq is None or floor is None:
+            return full_copy("empty journal")
+        if query.get("db") != db:       # a read with since > 0 names its db (cursor_valid)
+            return full_copy("another database")
+        if not floor <= since <= seq:
+            return full_copy("cursor too old" if since < floor else "cursor ahead of the journal")
         marks = read_rows("SELECT entity_kind,entity_key FROM state_changes WHERE seq>? ORDER BY seq LIMIT ?",
                           (since, CURSOR_BATCH + 1))
         keys = {(r[0], r[1]) for r in marks}
-        if len(marks) > CURSOR_BATCH or ("reset", "state") in keys:
-            return None
+        if len(marks) > CURSOR_BATCH:       # first: with a reset among them too, the copy came without it
+            return full_copy(f"more than {CURSOR_BATCH} marks")
+        if ("reset", "state") in keys:
+            return full_copy("reset row")
         answer = dict(db=db, seq=seq, since=since, reset=False, time=at, token=token, changes=[], tombstones=[])
         if not keys:
             return answer
@@ -847,7 +944,7 @@ def cursor_delta(query, app=None):
                 rows = read_rows(f"SELECT id FROM {table} WHERE task IN ({marks_sql}) LIMIT ?", [*moved, CURSOR_BATCH+1])
                 keys.update((kind, str(r["id"])) for r in rows)
                 if len(keys) > CURSOR_BATCH:
-                    return None
+                    return full_copy("many rows of older tasks")
         changes = answer["changes"]
         if "accounts" in kinds:
             # account_problem: the agent of the turn or the check, and each agent on the same account (team.json)

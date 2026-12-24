@@ -4581,7 +4581,7 @@ class HubUpdates(Repositories, HubRoutes):
         self.assertEqual(code, 200)
         self.assertEqual(self.newest()["state"], releases.DONE)
         self.assertTrue(seen["bytes"], "the schema check was given no records to read")
-        self.assertIn("founderizer-records-", seen["database"])
+        self.assertIn(hub.COPY_PART, seen["database"])
         self.assertFalse(os.path.exists(seen["database"]), "the copy of the records outlived the run")
         self.assertFalse(os.path.exists(os.path.dirname(seen["database"])))
 

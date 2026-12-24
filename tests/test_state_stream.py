@@ -1,10 +1,13 @@
 """Owner-state cursor sync. All HTTP connections use the fixture hub on loopback."""
+import collections
 import contextlib
 import copy
 import hashlib
 import http.client
+import io
 import itertools
 import json
+import os
 import random
 import sqlite3
 import threading
@@ -18,7 +21,7 @@ from test_ui_api import OwnerAPI, quick
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite(cls(name) for cls in (CursorReads, Scale) for name in cls.__dict__
+    return unittest.TestSuite(cls(name) for cls in (CursorReads, FullCopies, Scale) for name in cls.__dict__
                               if name.startswith('test_'))
 
 
@@ -767,6 +770,202 @@ def counted(call):
     finally:
         db.set_progress_handler(None, 1)
     return answer, steps[0], kept.ran
+
+
+class FullCopies(CursorFixture):
+    """The hourly count of the full copies (B-1054): one line for each hour, with the copies by their reason and the
+    reset rows by their cause. Its rows and names are made up."""
+    HOUR = 1_800_000_000        # 2027-01-15 08:00:00 UTC
+    SPAN = "Full copies, 2027-01-15 08:00:00 to 2027-01-15 09:00:00 UTC"
+    NONE = ("0 sent to apps (reset row 0, more than 512 marks 0, external change 0, cursor too old 0). Reads from 0: 0. "
+            "Login mark moved: 0. Reset rows written: 0.")
+
+    def setUp(self):
+        super().setUp()
+        for name, empty in (("FULL_COPIES", collections.Counter), ("LOGIN_MARK", lambda: [None]),
+                            ("CURSOR_CAUSES", dict)):
+            new = patch.object(hub, name, empty(), create=True)
+            new.start()
+            self.addCleanup(new.stop)
+        self.tid = self.insert_task()
+        hub.q("DELETE FROM state_counts WHERE kind GLOB 'copies*'")     # the fixture's own start
+        self.at_time(self.HOUR)
+        self.at = self.state()
+
+    def at_time(self, at):
+        """The timers' step at this time. A hub without the count has none, and then line() finds no line."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            getattr(hub, "full_copies_line", lambda t0: None)(at)
+        return out.getvalue()
+
+    def line(self, at=HOUR + 3600):
+        """The line of the hour, which the pass at this time writes: the same one in the log and in the journal."""
+        printed = self.at_time(at)
+        lines = [row["what"] for row in hub.q("SELECT what FROM log WHERE what GLOB 'Full copies*' ORDER BY id")]
+        self.assertEqual(len(lines), 1, "the hour that ended has no line of its full copies")
+        self.assertEqual(printed, lines[0] + "\n")
+        return lines[0]
+
+    def read(self, since=None, db="test-generation", **query):
+        """One read of an app from its cursor: True when it got a full copy."""
+        at = self.at["seq"] if since is None else since
+        return self.state(f"?since={at}&db={db}" + "".join(f"&{k}={v}" for k, v in query.items()))["reset"]
+
+    def test_a_reset_row_of_a_table_gives_a_copy_to_each_app_and_is_one_row(self):
+        hub.kv_set("fleet_id", "made-up-fleet")         # the trigger of a table writes it
+        self.assertEqual([self.read(), self.read()], [True, True])
+        line = self.line()
+        self.assertIn("2 sent to apps (reset row 2, more than 512 marks 0, external change 0, cursor too old 0)", line)
+        self.assertIn("Reset rows written: 1 (kv 1).", line)
+
+    def test_a_reset_row_of_the_hubs_code_names_the_functions_that_called(self):
+        def team_written():
+            hub.changed()
+        with patch.dict(hub.MCP, problems={"made-up": "refused", "other": "refused", "third": "refused"}):
+            hub.mcp_forget("made-up")
+            self.assertTrue(self.read())
+            seq = hub.cursor_seq()
+            hub.mcp_forget("other")
+            hub.mcp_forget("third")
+            team_written()
+        self.assertTrue(self.read(seq))                 # one row for the three calls, and each name once
+        line = self.line()
+        self.assertIn("2 sent to apps (reset row 2,", line)
+        self.assertIn("Reset rows written: 2 (mcp_forget 1, mcp_forget+team_written 1).", line)
+
+    def test_more_marks_than_one_read_takes_have_a_reason_of_their_own(self):
+        hub.cursor_mark([("tasks", self.tid + n) for n in range(hub.CURSOR_BATCH + 1)])
+        self.assertTrue(self.read())
+        line = self.line()
+        self.assertIn("1 sent to apps (reset row 0, more than 512 marks 1,", line)
+        self.assertIn("Reset rows written: 0.", line)
+
+    def test_an_external_change_in_the_middle_of_a_read_has_a_reason_of_its_own(self):
+        flush = hub.cursor_flush_external
+
+        def then_a_change():
+            flush()
+            hub.changed()
+        with patch.object(hub, "cursor_flush_external", then_a_change):
+            self.assertIsNone(hub.cursor_delta({"since": str(self.at["seq"]), "db": self.at["db"]}))
+        self.assertIn("1 sent to apps (reset row 0, more than 512 marks 0, external change 1,", self.line())
+
+    def test_a_cursor_that_the_journal_no_longer_holds_has_a_reason_of_its_own(self):
+        self.insert_task()
+        hub.q("UPDATE state_cursor_meta SET min_kept_seq=?", (hub.cursor_seq(),))
+        self.assertTrue(self.read())
+        self.assertIn("1 sent to apps (reset row 0, more than 512 marks 0, external change 0, cursor too old 1).",
+                      self.line())
+
+    def test_a_cursor_of_another_database_or_ahead_of_the_journal_has_a_reason_of_its_own(self):
+        self.assertEqual([self.read(db="previous-database"), self.read(self.at["seq"] + 1), self.read()],
+                         [True, True, False])
+        self.assertIn("2 sent to apps (reset row 0, more than 512 marks 0, external change 0, cursor too old 0, "
+                      "another database 1, cursor ahead of the journal 1).", self.line())
+
+    def test_a_hub_with_no_journal_or_an_empty_one_has_a_reason_of_its_own(self):
+        with patch.object(hub, "CURSOR_DB", None):
+            self.assertIsNone(hub.cursor_delta({"since": "1", "db": "test-generation"}))
+        hub.q("DELETE FROM state_changes")
+        self.assertIsNone(hub.cursor_delta({"since": "1", "db": "test-generation"}))
+        self.assertIn("2 sent to apps (reset row 0, more than 512 marks 0, external change 0, cursor too old 0, "
+                      "no journal 1, empty journal 1).", self.line())
+
+    def test_an_older_task_with_more_rows_than_one_read_takes_has_a_reason_of_its_own(self):
+        with hub.transaction():
+            hub.DB.executemany("INSERT INTO notes(task,agent,ts,text) VALUES(?,'manager',1,'Made up')",
+                               [(self.tid,)] * (hub.CURSOR_BATCH + 1))
+        since = hub.cursor_seq()
+        hub.cursor_mark([("task_window", self.tid)])
+        with patch.dict(hub.OLDER, on=True), patch.object(hub, "older_before", lambda: self.tid + 1):
+            self.assertIsNone(hub.cursor_delta({"since": str(since), "db": "test-generation", "tasks": "window"}))
+        self.assertIn("cursor too old 0, many rows of older tasks 1).", self.line())
+
+    def test_a_read_from_zero_is_no_copy_of_the_count(self):
+        self.assertTrue(self.read(0))
+        self.assertEqual(self.line(), f"{self.SPAN}: {self.NONE}".replace("from 0: 0", "from 0: 1"))
+
+    def test_an_hour_with_none_gives_a_line_with_zeros_and_no_app_wakes_for_it(self):
+        self.assertFalse(self.read())
+        wakes, seq = dict(hub.CHANGE), hub.cursor_seq()
+        self.assertEqual(self.at_time(self.HOUR + 3599), "", "the hour has not ended")
+        self.assertEqual(self.line(), f"{self.SPAN}: {self.NONE}")
+        self.assertEqual((dict(hub.CHANGE), hub.cursor_seq()), (wakes, seq))
+        self.assertEqual(self.at_time(self.HOUR + 3605), "", "a second line for one hour")
+
+    def test_the_count_is_in_no_answer_of_the_apps(self):
+        self.line()
+        hub.kv_set("fleet_id", "made-up-fleet")
+        self.assertTrue(self.read(db="previous-database"))
+        with hub.LOCK:
+            hub.error_reports_stopping()
+        self.assertEqual({row["kind"] for row in hub.q("SELECT kind FROM state_counts WHERE kind GLOB 'copies*'")},
+                         {"copies", "copies_reset", "copies_since"})
+        since = self.state()["seq"]
+        self.insert_task()
+        phone = self.state("?view=mobile")
+        delta = self.state(f"?since={since}&db=test-generation&view=mobile")
+        self.assertEqual(delta["mobile_counts"], phone["counts"])
+        for answer in (self.state(), phone, delta):
+            self.assertNotIn("copies", json.dumps(answer).lower())
+
+    boots = itertools.count()
+
+    def restart(self, planned):
+        """The next process of the hub, on the same records."""
+        if planned:
+            with hub.LOCK:
+                hub.error_reports_stopping()
+        getattr(hub, "FULL_COPIES", {}).clear()
+        with patch.dict(hub.CHANGE, boot=f"boot-{next(self.boots)}"):
+            hub.state_cursor_schema()
+
+    def test_an_hour_that_a_restart_cut_says_so_and_keeps_the_count_of_a_planned_stop(self):
+        self.read(db="previous-database")
+        self.restart(planned=True)
+        self.assertTrue(self.read())
+        self.assertEqual(self.line(), f"{self.SPAN}, cut by 1 start of the hub: 2 sent to apps (reset row 1, more than "
+                         "512 marks 0, external change 0, cursor too old 0, another database 1). Reads from 0: 0. "
+                         "Login mark moved: 0. Reset rows written: 1 (hub start 1).")
+
+    def test_an_hour_that_a_crash_cut_says_that_the_copies_before_it_are_not_counted(self):
+        self.read(db="previous-database")
+        self.restart(planned=True)
+        self.read(db="previous-database")
+        self.restart(planned=False)
+        self.assertTrue(self.line().startswith(
+            f"{self.SPAN}, cut by 2 starts of the hub (1 with the copies before it not counted): 1 sent to apps "))
+
+    def test_the_line_holds_no_text_of_a_row_a_login_or_a_file(self):
+        marker = "zq-marker-7f3a"
+        hub.q("UPDATE tasks SET title=? WHERE id=?", (marker, self.tid))
+        hub.q("INSERT INTO agents(name,last_seen,pubkey) VALUES(?,2,?)", (marker, marker))
+        hub.kv_set("fleet_id", marker)
+        hub.q("INSERT INTO state_changes(entity_kind,entity_key,op,payload_json,updated_at) "
+              "VALUES('reset','state','reset',?,1)", (marker,))         # no JSON: its cause has no name
+        with patch.dict(hub.MCP, problems={marker: marker}):
+            hub.mcp_forget(marker)
+        path = os.path.join(self.tmp.name, marker + ".md")
+        with open(path, "w") as file:
+            file.write(marker)
+        self.assertTrue(self.read(db=marker))
+        self.assertTrue(self.read())
+        before = hub.cursor_mask([[marker, "a digest"]])
+        self.assertNotEqual(hub.cursor_mask([[marker + "-2", "a digest"]]), before)
+        line = self.line()
+        self.assertNotIn(marker, line)
+        self.assertNotIn(marker[:9], line)
+        self.assertIn("Login mark moved: 2.", line)
+        self.assertRegex(line, r"Reset rows written: 3 \((kv|mcp_forget|no cause named) 1, .* 1, .* 1\)\.$")
+
+    def test_a_pass_of_the_timers_writes_the_line(self):
+        for at in (self.HOUR + 1800, self.HOUR + 3601, self.HOUR + 3606):
+            with patch.object(hub, "now", lambda: at), contextlib.redirect_stdout(io.StringIO()):
+                hub.tick()
+        lines = [row["what"] for row in hub.q("SELECT what FROM log WHERE what GLOB 'Full copies*'")]
+        self.assertEqual(len(lines), 1, "the passes of the timers wrote no line of the hour, or more than one")
+        self.assertIn("2027-01-15 08:00:00 to 2027-01-15 09:00:01 UTC: 0 sent to apps", lines[0])
 
 
 class Scale(CursorFixture):

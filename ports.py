@@ -279,7 +279,15 @@ def load(conf, run=run_argv, uid=uid_of):
 
 
 def kernel(run=run_argv, uid=uid_of):
-    """(version, {set: sorted UIDs}) of the table in the kernel now, or (None, {}) when it has none."""
+    """(version, {set: sorted UIDs}) of the table in the kernel now, or (None, {}) when it has none. The version is the
+    table's comment, a line of its own in nft's text: nft 1.0.2 and 1.0.6 (Ubuntu 22.04 and Debian 12) leave it out of
+    their JSON. It is read before the sets and after them, and it counts only when nft gave both texts whole with the
+    same number: root's step can put another table in place between two reads."""
+    def version():
+        code, text, _ = run([NFT, "list", "table", "inet", "founderizer_ports"])
+        found = re.search(r'^\tcomment "founderizer-ports ([0-9]{1,6})"$', text or "", re.M) if code == 0 else None
+        return int(found.group(1)) if found else None
+    before = version()
     code, out, _ = run([NFT, "-j", "list", "table", "inet", "founderizer_ports"])
     if code != 0:
         return None, {}
@@ -287,14 +295,10 @@ def kernel(run=run_argv, uid=uid_of):
         items = json.loads(out).get("nftables", [])
     except (ValueError, AttributeError):
         return None, {}
-    version, sets = None, {}
+    sets = {}
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, dict):
             continue
-        table = item.get("table")
-        if isinstance(table, dict) and isinstance(table.get("comment"), str):
-            found = re.fullmatch(r"founderizer-ports ([0-9]{1,6})", table["comment"])
-            version = int(found.group(1)) if found else None
         one = item.get("set")
         if isinstance(one, dict) and one.get("name") in SETS.values():
             elems = one.get("elem", [])
@@ -305,7 +309,7 @@ def kernel(run=run_argv, uid=uid_of):
                 elif isinstance(elem, str):     # a version of nft that prints the user's name
                     got.add(int(elem) if elem.isdigit() else uid(elem))
             sets[one["name"]] = sorted(u for u in got if u is not None)
-    return version, sets
+    return before if version() == before else None, sets
 
 
 # ---------------------------------------------------------------- the held port

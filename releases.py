@@ -1079,6 +1079,17 @@ def room_cause(code, *texts):
     return None
 
 
+def whole_copy(path):
+    """OSError when the copy of the records at `path` is gone or not whole: shorter than its own header says (SQLite's
+    file format: the size of a page at byte 16, where 1 stands for 65,536, and the number of pages at byte 28). SQLite
+    makes a file that is not there and takes an empty one for new records, so a check of either passes on no records."""
+    with open(path, "rb") as copy:
+        head, size = copy.read(32), os.fstat(copy.fileno()).st_size
+    page = int.from_bytes(head[16:18], "big")
+    if not 0 < (65536 if page == 1 else page) * int.from_bytes(head[28:32], "big") <= size:
+        raise OSError("the copy is not whole")
+
+
 def check_cause(code, out, err, said="check"):
     """The cause of a check of a release that did not pass: the room's (room_cause) when the system ended it or one of
     its processes, or the disk was full; none when `_run` ended it at its own limit, which says nothing of the release
@@ -1144,7 +1155,8 @@ STATES = (KEPT, ROLLED_BACK, DONE, FAILED)
 # What a run says whose push may have landed: it ended badly, and the ref could not be read after it. It is no state
 # of a row: the hub looks for the commit first (hub.release_settles).
 UNCONFIRMED = "unconfirmed"
-# `room` is the hub's own step before a run (hub.release_work): the machine had too little memory for the checks.
+# `room` is the hub's own step before a run (hub.release_work): the machine had too little memory for the checks, or the
+# disk of the records too little room for the copy that the schema check reads.
 STEPS = ("room", "hold", "branch", "clean", "pinned", "fetch", "have", "already", "minimum", "clone", "merge", "keep",
          "schema", "selftest", "verify", "take", "push", "follow")
 
@@ -1482,7 +1494,8 @@ class Update:
 
     `database` is a copy of this fleet's own database, which the released code's schema is run against inside the
     clone before anything moves (the `schema` check). Without one that check is skipped, which is what a test of
-    the merge wants and what a hub with no records to risk would get anyway.
+    the merge wants and what a hub with no records to risk would get anyway. `throwaway` says that this file was made
+    for this run alone, as the hub's is: the check then runs on it, makes no second copy, and removes it at its end.
 
     `floor` is the hub user's release floor (`lifecycle.floor_path`): the run checks what it would push with the
     same `lifecycle.may_take` that every machine runs before it moves, and the hub's checkout follows under it.
@@ -1519,10 +1532,11 @@ class Update:
     def __init__(self, kit, manifest, *, origin=None, upstream=None, branch=None, remote=REMOTE,
                  run=_run, python=None, database=None, selftest_wait=SELFTEST_WAIT, verify_wait=VERIFY_WAIT,
                  schema_wait=SCHEMA_WAIT, floor=None, pushed=None, own=None, limit=(), bundled=False, pushing=None,
-                 held=None):
+                 held=None, throwaway=False):
         from lifecycle import CONFIG_BRANCH
         self.kit, self.manifest, self.origin, self.upstream = kit, manifest, origin, upstream
         self.branch, self.remote, self.run, self.database = branch or CONFIG_BRANCH, remote, run, database
+        self.throwaway = bool(throwaway)
         self.floor, self.pushed, self.own, self.limit = floor, pushed, own, list(limit or ())
         self.held = held
         self.pushing = pushing
@@ -1784,9 +1798,11 @@ class Update:
         and every machine has followed it. This is that meeting, brought forward to where a failure still costs
         nothing: the fleet is kept, exactly as a failed selftest keeps it.
 
-        The copy is a copy of a copy: the hub already hands over a throwaway, and this makes its own inside the
-        folder `apply()` deletes, so the released code can only ever open a file this run wrote. That costs the
-        database's size in the tempdir for the length of the run, which is the right price for the invariant.
+        The released code writes the file that it is given, so it is never given one that somebody needs: the hub's own
+        copy was made for this run alone (`throwaway`), and any other file is copied first, into the folder that
+        `apply()` deletes. The file is gone when the check ends, before the other two checks, which read no records.
+        The hub's copy was copied once more until 24 December 2026, and both files stayed for the whole run: two times
+        the records beside the live ones, on a disk that a fleet's records fill.
 
         The released hub runs as a module from the clone (`python3 -m hub`), not by its path. Python compiles each
         part of the hub package (R16) by itself here and keeps it in the clone's __pycache__, and the hubs that
@@ -1795,14 +1811,23 @@ class Update:
         if not self.database:
             return None
         version, pinned = self.manifest["version"], self.pinned[:12]
-        copy = os.path.join(os.path.dirname(self.clone), "database.sqlite3")
+        copy = self.database
         try:
-            shutil.copyfile(self.database, copy)
+            if self.throwaway:
+                whole_copy(copy)
+            else:
+                copy = os.path.join(os.path.dirname(self.clone), "database.sqlite3")
+                shutil.copyfile(self.database, copy)
         except OSError as e:
             return self.answer(ROLLED_BACK, "schema", f"this fleet's database could not be copied for the schema "
                                                       f"check of release {version}: {e}. The fleet stays at {pinned}.",
                                room_cause(None, os.strerror(e.errno) if e.errno else ""))
-        code, out, err = self.check_run([self.python, "-m", "hub", "--check-schema", copy], self.schema_wait)
+        try:
+            code, out, err = self.check_run([self.python, "-m", "hub", "--check-schema", copy], self.schema_wait)
+        finally:
+            for side in ("", "-journal", "-wal", "-shm"):       # the file, and what SQLite can leave beside it
+                with contextlib.suppress(OSError):
+                    os.remove(copy + side)
         summary = schema_summary(out)
         if summary is None:
             return self.answer(ROLLED_BACK, "schema", f"release {version} could not read this fleet's database: "

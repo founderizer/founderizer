@@ -2357,10 +2357,29 @@ def release_rests(row):
     return True
 
 
-def release_again(row, room):
+def release_stops(manifest, room, disk):
+    """Inside LOCK: the answer that ends this release before a run of it starts, in the form of releases.Update's, or
+    None: it is held, so no fleet takes it, with room or without; or this server has too little free for its checks:
+    memory and swap (`room`, releases.memory_room), or the disk of the records, for the copy that the schema check
+    reads (`disk`, records_room). What the system does not say is no lack."""
+    run, version = releases.Update(kit_dir(), manifest), manifest["version"]
+    if manifest["hold"]:
+        return run.before()         # its first line, which answers with no step of git
+    if room is not None and room["free"] < releases.CHECK_NEED:
+        return run.answer(releases.KEPT, "room", f"this server has {room['free'] >> 20} MB of memory and swap free, "
+                          f"and the checks of release {version} need {releases.CHECK_NEED >> 20} MB, so this fleet did "
+                          f"not take it; it takes it when the memory is free", releases.MEMORY)
+    if disk is not None and disk["free"] < disk["need"]:
+        return run.answer(releases.KEPT, "room", f"this server has {size_words(disk['free'], 'down')} free on the disk "
+                          f"of the records, and the checks of release {version} need {size_words(disk['need'], 'up')} "
+                          f"there, so this fleet did not take it" +
+                          ("; it takes it when that room is free" if releases_automatic() else ""), releases.DISK)
+    return None
+
+
+def release_again(row):
     """Inside LOCK, for the automatic sweep: how it takes a release whose last run did not end done, by the kind of
-    that run's cause (releases.CAUSES; the reliability plan of 21 November 2026, 3.2). `room` is the machine's memory
-    now (releases.memory_room). One of:
+    that run's cause (releases.CAUSES; the reliability plan of 21 November 2026, 3.2). One of:
 
     - "probe": not now. Its last run could not reach the published repository, and nothing said since that it can:
       the hub probes it (release_probe), and a probe that passes makes the sweep take the release at its next tick,
@@ -2368,8 +2387,8 @@ def release_again(row, room):
     - "rests": not now, and counted, as before for a release whose run failed on this hub (release_rests), or for
       the rest of the day for one that had no room here (release_room_rests).
     - True: as a new release, which waits for the first moment no turn runs (release_wait): a release whose last run
-      failed for the network once a probe passed, one that had too little memory to start once the memory is free,
-      and one that had no room once its rest ended.
+      failed for the network once a probe passed, one that had too little memory or disk to start, which release_work
+      reads again before it starts any, and one that had no room once its rest ended.
     - False: as before: the sweep runs it at a poll at which no turn runs.
 
     Until this, a release kept at its fetch was never "fresh", so on a fleet that worked at each poll it was never
@@ -2385,8 +2404,9 @@ def release_again(row, room):
         if release_rests(row):
             return "rests"
         return True if release_reached(row) else "probe"
-    if row["state"] == releases.KEPT and row["cause"] == releases.MEMORY:
-        return room is None or room["free"] >= releases.CHECK_NEED      # nothing ran: the room is read again now
+    if row["state"] == releases.KEPT and (row["cause"] == releases.MEMORY or
+                                          row["cause"] == releases.DISK and row["step"] == "room"):
+        return True             # nothing ran, and nothing does until what it lacked is there (release_stops)
     if kind == "room" and row["state"] != releases.KEPT:
         return "rests" if release_room_rests(row) else True
     if row["state"] == releases.ROLLED_BACK or (row["state"] == releases.FAILED and not row["reached"]):
@@ -2679,6 +2699,24 @@ def start_release_work(applying, automatic=False, fetch=None, take=False, look=F
             "revision": kit_revision(), "channel": release_channel()}
 
 
+# The room that a run's schema steps may take beside the copy of the records that they run on (records_room): new
+# tables, an index, a column, and SQLite's journal of them. It is no bound for every step: one that writes the largest
+# table again can need more when the records are large, so a release before the one with such a step must raise this.
+SCHEMA_GROWS = 2 * 1024 ** 3
+
+
+def records_room(folder, read):
+    """{free, need} in bytes: what the disk of `folder` has free, and what the copy of the records for a release's
+    schema check needs there; or None when the system does not say what is free. `read` gives the one row of a PRAGMA
+    of the records. The need is the pages of the records in use (a copy leaves the free ones out), what the released
+    code's schema steps take beside them (as much again, and SCHEMA_GROWS at most), and COPY_RESERVE for what the hub
+    writes meanwhile, because a full disk stops the hub itself. It is less than a run needed until 24 December 2026,
+    two copies and verify.DISK_FAIL beside them, so a disk that had the room for them has it now."""
+    used = (read("PRAGMA page_count")[0] - read("PRAGMA freelist_count")[0]) * read("PRAGMA page_size")[0]
+    free = disk_room(folder)
+    return None if free is None else {"free": free, "need": used + min(used, SCHEMA_GROWS) + COPY_RESERVE}
+
+
 def records_copy(path):
     """VACUUM INTO `path`: the records as they were at one moment, for a release's schema check (release_work). With
     records in WAL mode (readers_for) it runs on a read-only connection of its own and holds no lock of the hub: in
@@ -2687,21 +2725,37 @@ def records_copy(path):
     (a test's own database), and a copy that the read-only connection could not make, are copied on DB under LOCK,
     as before; the file of a copy that failed is removed first, because VACUUM INTO refuses a file that is there.
 
+    With too little room for it (records_room) no copy begins on either connection, and this raises what SQLite says
+    of a full disk. A full disk, read before the copy or met in it, is the one fault with no second try under LOCK: that
+    try would fill the same disk again while no request of the hub gets an answer.
+
     Why: under LOCK the copy held every request of the hub for its whole time, 776 ms for records of 358 MB on the
     owner's hub (18 November 2026), at each release that it takes."""
+    def fits(read):
+        room = records_room(os.path.dirname(os.path.abspath(path)), read)
+        if room is not None and room["free"] < room["need"]:        # SQLite's words first, for releases.room_cause
+            raise sqlite3.OperationalError(f"database or disk is full: {size_words(room['free'], 'down')} free, and "
+                                           f"the copy needs {size_words(room['need'], 'up')}")
     with READERS_LOCK:
         source = READERS["path"] if READERS["db"] is DB else None
+    lost = None
     if source is not None:
         try:
             with contextlib.closing(sqlite3.connect(f"file://{urllib.parse.quote(os.path.abspath(source))}?mode=ro",
                                                     uri=True, isolation_level=None)) as conn:
+                fits(lambda pragma: conn.execute(pragma).fetchone())
                 conn.execute("VACUUM INTO ?", (path,))
             return
         except sqlite3.Error as e:
-            print(f"WARNING: the records were copied for the schema check under the hub's lock, because their read "
-                  f"connection could not copy them: {e}", flush=True)
             with contextlib.suppress(FileNotFoundError):
                 os.remove(path)
+            if releases.room_cause(None, str(e)) == releases.DISK:
+                raise
+            lost = str(e)
+    fits(q1)
+    if lost is not None:
+        print(f"WARNING: the records were copied for the schema check under the hub's lock, because their read "
+              f"connection could not copy them: {lost}", flush=True)
     q("VACUUM INTO ?", (path,))
 
 
@@ -2739,7 +2793,7 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
             if automatic and release_unconfirmed(row):
                 kv_set("release_waits", None)
                 return                                  # its push may have landed: the look comes first, not a run
-            again = release_again(row, room) if automatic else False
+            again = release_again(row) if automatic else False
             if again in ("probe", "rests"):
                 kv_set("release_waits", None)
                 if again == "probe":
@@ -2751,7 +2805,19 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
             fresh = automatic and (row["state"] == "verified" or again is True)    # taken as a new release
             probed = again is True and release_unreached(row)       # a run that a passed probe starts
             bundled = release_unreached(row) and release_bundled(row)   # or the second route took its commit (W12)
-            if not idle and not fresh:
+            # W2: under the memory that a release's checks need, with free swap, no automatic run starts. A run that
+            # did not fit ended after 300 s of a server that swapped, and the hub answered nothing meanwhile (15
+            # November 2026). A run that the owner pressed (Update, take_release) runs all the same, inside its scope
+            # (releases.check_prefix). With too little room on the disk for the copy of the records none starts, also
+            # not a pressed one: a disk that the copy or its check fills stops the hub itself. That room is not read
+            # while another copy of the records may stand there, the owner's or the one of a Teams package's check: it
+            # takes its own until it ends, the update waits for that end, and records_copy reads the room again then.
+            stops = release_stops(manifest, room if automatic else None,
+                                  None if going or teams_sweeps() else records_room(records_folder(), q1))
+            # A release that was kept because its run met the full disk is no new one, so it holds no session start,
+            # until a poll reads that the disk is too full: then its row says so, and it is taken as one that never
+            # started (release_again).
+            if not idle and not fresh and not (stops and stops["cause"] == row["cause"] == releases.DISK):
                 if automatic:       # as before plan P0: the sweep tries it again when no turn runs at its poll
                     kv_set("release_waits", None)
                     return
@@ -2759,17 +2825,12 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
                                "did: " + (", ".join([tref(t) for t in busy[:6]] + going) or "a check runs now"),
                                automatic, cause="busy")
                 return
-            # W2: under the memory that a release's checks need, with free swap, no automatic run starts. A run that
-            # did not fit ended after 300 s of a server that swapped, and the hub answered nothing meanwhile (15
-            # November 2026). A row that says so already is not written again at each poll. A run that the owner
-            # pressed (Update, take_release) runs all the same, inside its scope (releases.check_prefix).
-            if automatic and room is not None and room["free"] < releases.CHECK_NEED:
+            if stops:               # a row that says so already is not written again at each poll
                 kv_set("release_waits", None)
-                if row["state"] != releases.KEPT or row["cause"] != releases.MEMORY:
-                    finish_release(row["id"], releases.KEPT, "room", f"this server has {room['free'] >> 20} MB of "
-                                   f"memory and swap free, and the checks of release {row['version']} need "
-                                   f"{releases.CHECK_NEED >> 20} MB, so this fleet did not take it; it takes it when "
-                                   f"the memory is free", automatic, cause=releases.MEMORY)
+                if not automatic or any(row[key] != stops[key] for key in ("state", "step", "cause")):
+                    finish_release(row["id"], stops["state"], stops["step"], stops["says"], automatic, stops)
+                elif stops["cause"] == releases.DISK:
+                    release_disk_told(row)      # a message that was not written with the row comes at the next poll
                 return
             if idle:
                 kv_set("release_waits", None)
@@ -2799,13 +2860,15 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
             release_ends(row["id"], waits, automatic, probed, pushed=False)
             return
         import shutil
-        import tempfile
-        # The copy the released code's schema is checked against. It is a copy that this hub writes on its own
-        # machine (the owner's copy and its restore pass through files too: copy_folder),
-        # it is in a folder of mode 700, and it is gone before this function returns — which is what the
-        # owner's rule about copies on hosts asks of work like this. VACUUM INTO and not DB.serialize(), because
-        # it streams page by page: a grown database must not be held in memory to make an update safe.
-        folder = tempfile.mkdtemp(prefix="founderizer-records-")
+        # The copy the released code's schema is checked against: the one file of it, which the run takes for its own
+        # (releases.Update, `throwaway`) and removes when that check ends. It is a copy that this hub writes on its own
+        # machine, in a folder of mode 700 beside the records, as the owner's copy and its restore do (copy_folder): on
+        # the disk whose room was read above, and gone before this function returns, or at the hub's next start when
+        # the hub was killed — which is what the owner's rule about copies on hosts asks of work like this. VACUUM INTO
+        # and not DB.serialize(), because it streams page by page: a grown database must not be held in memory to make
+        # an update safe. Until 24 December 2026 it stood in the system's temporary folder, which is memory on some
+        # systems, and a hub that was killed in a run left it there.
+        folder = copy_folder()
         try:
             path = os.path.join(folder, "pilot.db")
             try:
@@ -2827,7 +2890,7 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
                     log("hub", plain)
             before = release_attempts(row)
             result = releases.Update(kit_dir(), manifest, origin=origin, upstream=release_upstream(),
-                                     database=path, floor=kit_floor(), run=release_run,
+                                     database=path, throwaway=True, floor=kit_floor(), run=release_run,
                                      # the record of the hub's own commits first (kit_mark_own), which no
                                      # settling of the row takes away
                                      pushing=lambda attempt: kit_mark_own(attempt["commit"]) or
@@ -3264,6 +3327,37 @@ def release_memory_told():
     return True
 
 
+def release_disk_told(row):
+    """Inside LOCK: when this fleet did not take the release of `row` because its server's disk has too little room for
+    one (no run of it started, release_stops, or its run met the full disk), the fleet's manager is told, so that the
+    owner hears it. At the first such release, because no later one is taken either until the room is there. Nothing
+    else tells the manager in time: the checks need a copy of the records, so with large records the room for one is
+    gone long before the disk is LOAD_FULL percent full, at which the watch of the servers speaks. A copy for the
+    owner's backup needs room there too (copy_fits), so the message says that it may fail, and not how much it needs:
+    with small records a release ends at its last check, which wants more room (verify.DISK_FAIL) than that copy. Once,
+    until this fleet has taken a release again: not at each poll, nor for each release that comes meanwhile. `taken`
+    counts the releases that it took, because the newest one can have been seen before the one that it needs first
+    (poll_release). For a release of which no run started, the message has the row's sentence, which is the hub's own,
+    with its numbers. For a run it names the step and quotes nothing: that row ends with the last words of git or of a
+    check, which can hold a path or a line that a remote wrote."""
+    taken = q1("SELECT COUNT(*) n FROM releases WHERE state=?", (releases.DONE,))["n"]
+    if kv_get("release_disk_told") == str(taken):
+        return
+    server = (TEAM.get("hub") or {}).get("machine") or "the hub's server"
+    why = row["says"].rstrip(".") if row["step"] == "room" else \
+        f"its run ended at the step \"{row['step']}\", because the disk was too full"
+    words = (f"Your fleet takes no updates now, and a new backup of it may fail too, because the disk of its server "
+             f"{server} is too full. It needs more room there: a larger disk, which costs more each month, or fewer "
+             f"files on it.")
+    with transaction():         # both or none: a hub that stops between two writes would never send the message
+        kv_set_rows("release_disk_told", taken)
+        emit(manager_name(), "say", f"[hub] This fleet takes no release now, because the disk of its server {server} "
+                                    f"has too little free room for one. Release {row['version']}: {why}. A backup for "
+                                    f"the owner needs room there too, so it may fail as well. Tell the owner once, in "
+                                    f"plain words: \"{words}\"")
+    log("hub", "the manager was told that the disk of the records has too little room for updates")
+
+
 def release_asks(desired, skip=False):
     """Inside LOCK: each machine asked for its idle update onto `desired`, the hub's own included: its agent's helper
     fast-forwards its own checkout and restarts its own user service, exactly as a worker's does (request_update).
@@ -3331,6 +3425,8 @@ def finish_release(rid, state, step, says, automatic, result=None, cause=None, p
         release_rolled(row)     # the sweep runs it again after more polls each time (release_rests)
     if cause == releases.MEMORY:
         release_memory_told()
+    if cause == releases.DISK and step != "push":      # a push can meet the full disk of the repository's server
+        release_disk_told(row)
     if state != releases.DONE:
         return row
     release_found(None)                 # a take-in's hold (commit_kit_file) ends with the release that it held for
@@ -4957,6 +5053,11 @@ def teams_check(root, folder=None):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def teams_sweeps():
+    """True while the sweep's thread runs (teams_sweep). Its check of a package holds a copy of the records."""
+    return _teams["thread"] is not None and _teams["thread"].is_alive()
+
+
 def teams_sweep_ends():
     """Outside LOCK, in the thread of an update run that starts (its row says updating, so a poll that takes nothing
     waits for nothing): the end of the sweep's thread, when one runs. Its
@@ -4991,10 +5092,12 @@ def teams_restart(sha256):
 
 def teams_later(lock, digest, why):
     """Inside LOCK: a try of the package of this code failed for a cause that can pass. The sweep tries again one
-    RELEASE_POLL later, or at once for a new token or a new lock; a reason that is new goes into the hub's log."""
+    RELEASE_POLL later, or at once for a new token or a new lock; a reason that is new goes into the hub's log. The
+    sizes in it (what the memory or the disk has free) move at each try, a unit with them, and make it no new one."""
+    sizes = re.compile(r"[\d,.]+ [KMGTP]?B\b")      # as size_words writes one, from "0 B"
     said = (_teams["later"] or {}).get("says") if (_teams["later"] or {}).get("sha256") == lock["sha256"] else None
     _teams["later"] = {"sha256": lock["sha256"], "token": digest, "at": now(), "says": why}
-    if why != said:
+    if said is None or sizes.sub("", why) != sizes.sub("", said):
         log("hub", f"the Teams code of the release that this hub runs ({lock['sha256'][:12]}) is not on this server: "
                    f"{why}. The hub runs Core, and tries again in {RELEASE_POLL // 60} minutes.")
 
@@ -5017,7 +5120,7 @@ def teams_sweep(t0):
       (teams_restart). One time for a package: after that restart, or after its check refused it, the sweep does
       nothing more for it (teams_once), and the health warning or the hub's log says why it did not load."""
     root = teams_dir()
-    if not root or (_teams["thread"] is not None and _teams["thread"].is_alive()):
+    if not root or teams_sweeps():
         return
     import teamspack
     try:

@@ -2408,10 +2408,12 @@ def error_reports_stopping():
     """after_serving, with LOCK held, and main() after a KeyboardInterrupt: a stop of the service and a restart in
     place are stops that the hub planned, so its next start sends no early report for them (error_reports_started). A
     fault here stops no stop."""
-    try:
-        kv_set("error_reports_running", None)
-    except Exception:
-        print_fault()
+    for step in (lambda: kv_set("error_reports_running", None),
+                 full_copies_kept):         # and the hourly count of the full copies goes on in the next process
+        try:
+            step()
+        except Exception:
+            print_fault()
 
 
 def error_report_runs_old(pinned, failed=True):

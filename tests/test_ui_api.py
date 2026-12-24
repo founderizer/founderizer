@@ -2195,7 +2195,8 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
         tables = [r[0] for r in hub.DB.execute("SELECT name FROM main.sqlite_master WHERE type='table'")]
         self.assertEqual(sorted(real["rows"]), sorted(tables))      # each table, also FTS5's and sqlite_sequence
         self.assertIn("sqlite_sequence", tables)
-        self.assertIn((1, "reset", "state", "reset", None, self.FIXED), real["rows"]["state_changes"])
+        self.assertIn((1, "reset", "state", "reset", '{"cause": "hub start"}', self.FIXED),
+                      real["rows"]["state_changes"])
         self.assertIn(("roles_seeded", str(self.FIXED)), real["rows"]["kv"])
         self.assertEqual(real["rows"]["state_cursor_meta"], [(1, 1, "testboot", 0)])
         self.assertEqual(real["flags"], dict.fromkeys(TEMPLATE_FLAGS, True))
@@ -2203,7 +2204,7 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
         self.assertTrue(real["chat_stop_uid_col"] and real["chat_stop_tool_ready"])
         self.assertGreater(len(real["temp"]), 100)
         self.assertEqual(real["pragmas"]["journal_mode"], "memory")
-        self.assertEqual(real["write"]["journal"], [(1, "reset", "state", "reset", None),
+        self.assertEqual(real["write"]["journal"], [(1, "reset", "state", "reset", '{"cause": "hub start"}'),
                                                     (2, "header", "chat_apps", "upsert", None)])
         self.assertEqual(real["write"], {**real["write"], "changes": 1, "every topic": False, "bridge": True})
         self.maxDiff = None

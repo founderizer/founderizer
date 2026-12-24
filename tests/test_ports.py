@@ -295,17 +295,55 @@ class Rule(unittest.TestCase):
 
     def test_the_kernels_sets_are_read_back_as_uids(self):
         """--check compares the kernel's sets with the users of now: a version of nft may print a user's name in
-        place of its UID. A table with another comment is no table of this version."""
-        listing = {"nftables": [{"metainfo": {"version": "1.0.9"}},
-                                {"table": {"family": "inet", "name": "founderizer_ports", "handle": 7,
-                                           "comment": "founderizer-ports 1"}},
+        place of its UID. The version is the table's comment, which nft 1.0.2 and 1.0.6 (Ubuntu 22.04 and Debian 12)
+        give in their text only. Bug it catches: on these systems the table counts as not there, so the step of the
+        owner's Mac on the hub's machine stops at each release though the rule holds."""
+        listing = {"nftables": [{"metainfo": {"version": "1.0.2"}},
+                                {"table": {"family": "inet", "name": "founderizer_ports", "handle": 7}},
                                 {"set": {"name": "hub", "type": "uid", "elem": [0, 1100]}},
                                 {"set": {"name": "git", "type": "uid", "elem": ["root", "fleet"]}},
                                 {"set": {"name": "gate", "type": "uid", "elem": 0}}]}
-        run = lambda argv, input=None, timeout=120: (0, json.dumps(listing), "")
-        self.assertEqual(ports.kernel(run, lambda user: {"root": 0, "fleet": 1100}.get(user)),
-                         (1, {"hub": [0, 1100], "git": [0, 1100], "gate": [0]}))
+        listed = 'table inet founderizer_ports {\n\tcomment "founderizer-ports 1"\n\tset hub {\n\t\ttype uid\n'
+        run = lambda argv, input=None, timeout=120: (0, json.dumps(listing) if "-j" in argv else text, "")
+        sets = {"hub": [0, 1100], "git": [0, 1100], "gate": [0]}
+        own = '\tcomment "founderizer-ports 1"\n'
+        for line, version in ((own, 1), ("", None), ('\tcomment "another table"\n', None),
+                              ('\tcomment "founderizer-ports 1 b"\n', None),       # a longer one is no version
+                              ('\t\tcomment "founderizer-ports 1"\n', None)):      # a set's own, not the table's
+            text = listed.replace(own, line)
+            with self.subTest(line=line):
+                self.assertEqual(ports.kernel(run, lambda user: {"root": 0, "fleet": 1100}.get(user)), (version, sets))
         self.assertEqual(ports.kernel(lambda argv, input=None, timeout=120: (1, "", "No such file"), uid), (None, {}))
+
+    def test_a_table_that_is_replaced_between_the_reads_gives_no_version(self):
+        """Root's step can load another table while --check reads. Bug it catches: the sets of the one table count with
+        the version of the other, and --check says "good" for a table that never was in the kernel."""
+        for replaced_after in (1, 2):               # of the reads: the version, the sets, the version
+            reads = []
+
+            def run(argv, input=None, timeout=120):
+                number, hub = (1, 1100) if len(reads) < replaced_after else (2, 1200)
+                reads.append(argv)
+                return (0, json.dumps({"nftables": [{"set": {"name": "hub", "type": "uid", "elem": hub}}]}), "") \
+                    if "-j" in argv else \
+                    (0, f'table inet founderizer_ports {{\n\tcomment "founderizer-ports {number}"\n', "")
+            with self.subTest(replaced_after=replaced_after):
+                version, sets = ports.kernel(run, uid)
+                self.assertEqual((version, sets), (None, {"hub": [1100 if replaced_after == 2 else 1200]}))
+
+    def test_a_text_that_nft_gave_with_an_error_gives_no_version(self):
+        """Bug it catches: the part of a text that nft wrote before it failed counts as the whole."""
+        for bad in (1, 2):                          # the first text, and the second one
+            texts = []
+
+            def run(argv, input=None, timeout=120):
+                if "-j" in argv:
+                    return 0, json.dumps({"nftables": []}), ""
+                texts.append(argv)
+                return int(len(texts) == bad), \
+                    'table inet founderizer_ports {\n\tcomment "founderizer-ports 1"\n', "netlink: Error"
+            with self.subTest(bad=bad):
+                self.assertEqual(ports.kernel(run, uid), (None, {}))
 
 
     def test_browser_setup_loads_the_guard_of_its_own_code_once_after_a_release(self):
@@ -877,10 +915,11 @@ class Install(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.root.rglob("*")), ["nft", "sbin", "usr"])
         self.install()
         sets = {"hub": [0, 1100], "git": [0, 1100], "gate": [0]}         # loaded before the gate's user came
-        listing = {"nftables": [{"table": {"comment": f"founderizer-ports {ports.TABLE}"}}]
-                   + [{"set": {"name": key, "elem": value}} for key, value in sets.items()]}
+        listing = {"nftables": [{"set": {"name": key, "elem": value}} for key, value in sets.items()]}
+        version = ports.TABLE
         kernel = lambda argv, input=None, timeout=120: (0, json.dumps(listing), "") if argv[:2] == [ports.NFT, "-j"] \
-            else self.run_(argv, input, timeout)
+            else (0, f'table inet founderizer_ports {{\n\tcomment "founderizer-ports {version}"\n}}\n', "") \
+            if argv[:2] == [ports.NFT, "list"] else self.run_(argv, input, timeout)
         foreign = "port 8765: held by fleet-alpha, not ended (only root ends it)"
         held = lambda conf, end=True, uid=None: ([foreign], True)
         answer = ports.install("fleet", check=True, run=kernel, root=str(self.root), uid=uid, rounds=held,
@@ -895,7 +934,7 @@ class Install(unittest.TestCase):
                                source=str(Path(ROOT) / "ports.py"))
         self.assertEqual((answer["ok"], answer["problems"]), (True, []), answer)
         # the same sets in the table of a release before: its rules are not this release's, so the step is owed
-        listing["nftables"][0]["table"]["comment"] = f"founderizer-ports {ports.TABLE - 1}"
+        version = ports.TABLE - 1
         answer = ports.install("fleet", check=True, run=kernel, root=str(self.root), uid=uid,
                                rounds=lambda conf, end=True, uid=None: (["port 8765: own (fleet)"], False),
                                source=str(Path(ROOT) / "ports.py"))
