@@ -13,7 +13,9 @@ import pwd
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -113,6 +115,189 @@ class HelperSession(unittest.TestCase):
         for _ in range(3):
             self.assertFalse(self.helper.keep_session())
         self.assertEqual((self.said, self.helper.look()), ([], ["T-1"]))
+
+    def server(self):
+        """The pid of the tmux server that answers on the socket of this test."""
+        return int(fleet.tmux("display-message", "-p", "-t", "=fleet-studio:", "#{pid}", check=True).stdout)
+
+    def quick(self, answer=1):
+        """fleet.tmux with a time-out of `answer` seconds in place of 15."""
+        slow = fleet.tmux
+        p = patch.object(fleet, "tmux", lambda *args, **kw: slow(*args, **dict(kw, timeout=answer)))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_tmux_server_that_does_not_answer_in_time_is_not_taken_for_gone(self):
+        """On 21 December 2026 a server of the owner's fleet was short of memory and tmux did not answer in its time.
+        The helper read that as "gone" and wrote five times in 25 minutes that it had made its session again. It had
+        made nothing: the new session had no answer either, which `tmux` gives as code 124 and never raises. A person
+        who read the log looked for five servers."""
+        self.assertTrue(self.helper.keep_session())
+        self.task("T-1")
+        self.said.clear()
+        pid = self.server()
+        self.quick()
+        os.kill(pid, signal.SIGSTOP)
+        self.addCleanup(lambda: fleet.process_gone(pid) or os.kill(pid, signal.SIGCONT))    # else no kill-server
+        for _ in range(2):
+            self.assertFalse(self.helper.keep_session())
+        self.assertEqual(self.said, ["tmux does not say whether the session fleet-studio is there; the helper asks "
+                                     "again"])          # once, and not at each round
+        os.kill(pid, signal.SIGCONT)
+        self.assertFalse(self.helper.keep_session())
+        self.assertEqual((self.server(), fleet.windows("fleet-studio"), len(self.said)), (pid, ["home", "T-1"], 1))
+
+    def test_a_new_session_that_tmux_did_not_make_in_time_is_not_said_to_be_there(self):
+        answers = {"has-session": subprocess.CompletedProcess([], 1, "", "can't find session: fleet-studio"),
+                   "new-session": subprocess.CompletedProcess([], 124, "", "timed out")}
+        silent = subprocess.CompletedProcess([], 124, "", "timed out")
+        with patch.object(fleet, "tmux", lambda verb, *_, **__: answers.get(verb, silent)):
+            self.assertFalse(self.helper.keep_session())
+        self.assertEqual(len(self.said), 1)
+        self.assertNotIn("made it again", self.said[0])
+
+    def test_a_server_that_ends_while_it_is_asked_is_asked_until_it_has_ended(self):
+        """A sign-in closes the session of the one before and makes its own at once (its last session takes the server
+        with it), so the check can meet a server that ends, also when it takes no connection any more and its process
+        is still there: that is a session to make, and no time-out."""
+        ends, none = [(1, "server exited unexpectedly")], [(1, "no server running on /tmp/x")]
+        for before, told in ((ends * 2, 0), (ends + [(124, getattr(fleet, "HIDDEN", ""))], 1)):
+            answers, verbs = before + none, []
+
+            def tmux(*args, **_):
+                verbs.append(args[0])
+                return subprocess.CompletedProcess(["tmux", *args], answers[0][0], "", answers.pop(0)[1]) \
+                    if args[0] == "has-session" else subprocess.CompletedProcess([], 0, "", "")
+            with self.subTest(before), patch.object(fleet, "tmux", tmux), patch.object(fleet.os, "kill") as kill, \
+                    patch.object(fleet, "server_runs", return_value=4242, create=True), \
+                    patch.object(fleet, "score_server"):
+                self.assertTrue(fleet.ensure_session("fleet-studio"))
+                self.assertEqual((verbs, [c.args for c in kill.call_args_list]),
+                                 (["has-session"] * 3 + ["new-session"], [(4242, signal.SIGUSR1)] * told))
+
+    def test_a_server_whose_socket_file_is_gone_is_told_to_make_it_again(self):
+        """tmux takes a socket file that is not there for a server that is not there, and starts a second server. The
+        first one runs on with every window, and nothing of the helper reaches it: no line, no list, no close. Its
+        tasks start once more in the second. A clean-up of /tmp is enough."""
+        self.assertTrue(self.helper.keep_session())
+        self.task("T-1")
+        self.said.clear()
+        pid = self.server()
+        self.addCleanup(lambda: fleet.process_gone(pid) or os.kill(pid, signal.SIGKILL))
+        os.unlink(SOCKET)
+        self.assertFalse(self.helper.keep_session())
+        self.assertEqual((self.server(), self.helper.look()), (pid, ["T-1"]))
+        self.assertEqual(self.said, [])
+
+    def hide(self):
+        """The tmux server of this test stops, as one that is busy, and its socket file goes. Returns its pid."""
+        pid = self.server()
+        self.addCleanup(lambda: fleet.process_gone(pid) or os.kill(pid, signal.SIGKILL))
+        os.kill(pid, signal.SIGSTOP)
+        os.unlink(SOCKET)
+        p = patch.object(fleet, "SOCKET_WAIT", 0.3, create=True)
+        p.start()
+        self.addCleanup(p.stop)
+        return pid
+
+    def test_a_server_with_no_socket_that_does_not_answer_gets_no_second_one_beside_it(self):
+        self.assertTrue(self.helper.keep_session())
+        self.task("T-1")
+        self.said.clear()
+        pid, real, asked = self.hide(), fleet.tmux, []
+        with patch.object(fleet, "tmux", lambda *args, **kw: asked.append(args[0]) or real(*args, **kw)):
+            self.assertFalse(self.helper.keep_session())
+            first, asked[:] = len(asked), []
+            self.assertFalse(self.helper.keep_session())
+        self.assertFalse(os.path.exists(SOCKET))                # no second server
+        self.assertGreater(first, 1)
+        self.assertEqual((asked, len(self.said)), (["has-session"], 1))     # only the first round waits for it
+        os.kill(pid, signal.SIGCONT)                            # it takes the word that it was given meanwhile
+        for _ in range(50):
+            if os.path.exists(SOCKET):
+                break
+            time.sleep(0.1)
+        self.assertFalse(self.helper.keep_session())
+        self.assertEqual((self.server(), self.helper.look()), (pid, ["T-1"]))
+
+    def test_no_round_takes_the_windows_of_a_server_with_no_socket_for_ended(self):
+        """The whole round of the loop. "No server" read as an empty list there: the clean-up removed the GitHub tokens
+        of a task that still ran, and the hub heard that every window had ended."""
+        self.helper.enroll = lambda: None                       # it has its key
+        self.helper.sweep_programs = self.helper.sweep_desktop = lambda: None       # this machine's own
+        fleet.http.return_value = (200, {"events": []})
+
+        def alive():
+            """One round with its slow sweeps, and what its poll said of the windows."""
+            self.helper._last_rhythm_at = None
+            self.helper.loop_wake.set()
+            fleet.http.reset_mock()
+            self.helper.loop_round(0)
+            polls = [c.args[1] for c in fleet.http.call_args_list if c.args[1].startswith("/events/")]
+            self.assertEqual(len(polls), 1)
+            return re.search(r"alive(_unknown)?=[^&]*", polls[0])[0]
+        self.assertTrue(self.helper.keep_session())
+        tokens = fleet.tokens_file("studio", "T-1", {"tokens": {}, "first": "", "repos": {}, "until": {}, "ends": None,
+                                                     "asks": None, "waits": []})
+        named = os.path.join(fleet.SESSIONS, "studio.0a1b2c.json")          # a file that its start command names
+        pathlib.Path(named).write_text("{}")
+        os.utime(named, (time.time() - 3600,) * 2)
+        self.helper.start("T-1", f"sleep 120 # {named}", 1, "g1", str(uuid.uuid4()), needs="none")
+        there = lambda: [os.path.exists(path) for path in (tokens, named)]
+        self.assertEqual((alive(), there()), ("alive=T-1", [True, True]))
+        pid = self.hide()
+        for _ in range(2):
+            self.assertEqual((alive(), there()), ("alive_unknown=1", [True, True]))
+        os.kill(pid, signal.SIGCONT)
+        for _ in range(50):
+            if os.path.exists(SOCKET):
+                break
+            time.sleep(0.1)
+        self.assertEqual((alive(), there()), ("alive=T-1", [True, True]))
+        fleet.tmux("kill-server")                               # and the files go when the windows really ended
+        self.assertEqual((alive(), there()), ("alive=", [False, False]))
+
+    def test_the_server_that_is_told_is_the_one_that_answered_and_no_other_program(self):
+        with patch.dict(fleet.SERVER, pid=None):                # as a new helper that finds its session there
+            fleet.tmux("new-session", "-d", "-s", "fleet-studio", "-n", "home", "sleep 120", check=True)
+            self.assertFalse(self.helper.keep_session())
+            learned = fleet.SERVER["pid"]
+        fleet.SERVER["pid"] = pid = self.server()
+        self.assertEqual(learned, pid)
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        for proc in (fleet.PROC, os.path.join(self.tmp, "no-proc")):        # the second: ps, as on a Mac
+            with self.subTest(proc), patch.object(fleet, "PROC", proc):
+                self.assertEqual(fleet.server_runs(), pid)
+                for others in (other.pid, ended.pid, None):
+                    with patch.dict(fleet.SERVER, pid=others):
+                        self.assertIs(fleet.server_runs(), False)
+        os.unlink(SOCKET)
+        self.addCleanup(lambda: fleet.process_gone(pid) or os.kill(pid, signal.SIGKILL))
+        with patch.object(fleet, "server_runs", return_value=None), patch.object(fleet.os, "kill") as kill, \
+                patch.object(fleet, "SOCKET_WAIT", 0.3):                    # the machine does not say: no signal,
+            self.assertIsNone(fleet.ensure_session("fleet-studio"))         # and no second server
+        self.assertEqual((kill.call_count, os.path.exists(SOCKET)), (0, False))
+
+    def test_a_helper_with_a_socket_folder_of_its_own_gets_a_server_of_its_own(self):
+        """Two helpers of one user with different TMUX_TMPDIR, as in the live rig (mixed_fleet.py): the server of the
+        first one is not the lost server of the second."""
+        def made(folder):
+            env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+            env["TMUX_TMPDIR"] = os.path.join(self.tmp, folder)
+            os.makedirs(env["TMUX_TMPDIR"], exist_ok=True)
+            self.addCleanup(subprocess.run, ["tmux", "kill-server"], env=env, capture_output=True)
+            r = subprocess.run([sys.executable, "-B", "-c", "import fleet; print(fleet.ensure_session('fleet-studio'), "
+                                "fleet.tmux('display-message', '-p', '#{pid}').stdout.strip())"], cwd=TEST_DIR, env=env,
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            return r.stdout.splitlines()[-1].split()
+        one, two, again = made("a"), made("b"), made("a")
+        self.assertEqual((one[0], two[0], again), ("True", "True", ["False", one[1]]))
+        self.assertNotEqual(one[1], two[1])
 
     def test_a_session_that_is_gone_never_reaches_another_whose_name_starts_with_its_own(self):
         """The agents of a Mac share one tmux server, and tmux takes a session that is not there as the start of

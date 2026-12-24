@@ -1113,7 +1113,8 @@ class Retire(StandIn):
         def tmux(*args, check=False, **kw):
             commands.append(args[0])
             if args[0] == "has-session":
-                return subprocess.CompletedProcess(args, 0 if session["there"] else 1, "", "")
+                return subprocess.CompletedProcess(args, 0, "", "") if session["there"] else \
+                    subprocess.CompletedProcess(args, 1, "", "can't find session: fleet-manager")
             if args[0] == "new-session":
                 session["there"] = True
             if args[0] == "list-windows" and not session["there"]:

@@ -423,9 +423,50 @@ def tmux(*args, check=False, timeout=15):
     user for each agent could share one tmux server. "=fleet-scout" without its colon is read as a window, and its
     session still matches by its start (tmux 3.4 and 3.6a)."""
     try:
-        return subprocess.run(["tmux", *args], capture_output=True, text=True, check=check, timeout=timeout)
+        r = subprocess.run(["tmux", *args], capture_output=True, text=True, check=check, timeout=timeout)
     except subprocess.TimeoutExpired:       # tmux can wait for ever on a pane someone is scrolled back in
         return subprocess.CompletedProcess(args, 124, "", "timed out")
+    if r.returncode == 1 and NO_SERVER.search(r.stderr) and server_runs() is not False:
+        return subprocess.CompletedProcess(args, 124, "", HIDDEN)
+    return r
+
+
+# tmux's words when it finds no server behind its socket, and when the server ended while it was asked
+NO_SERVER = re.compile(r"no server running|error connecting to .*\(No such file or directory\)")
+SERVER_ENDS = ("server exited", "lost server")
+# **A socket file that is gone is no server that is gone.** The server runs on with every window, but tmux cannot tell
+# the two apart: it says "no server", which reads as "every window ended", and starts a second server at the next
+# new-session. So this process remembers the server that answered it last, by its pid, and while that one runs, tmux()
+# gives code 124 and these words for it, as for each other answer that did not come: no caller takes it for an empty
+# list. Only an answer on this process's own socket sets the pid, so the server of another socket is never meant. A
+# process that starts while the socket is gone knows no pid yet, and reads "no server".
+HIDDEN = "the tmux server runs, but its socket is gone"
+SERVER = {"pid": None, "told": False}       # told: that server was told to make its socket again (ask_session)
+
+
+def server_answered(pid):
+    """Remember the server that answered now: its #{pid}, as tmux printed it."""
+    SERVER.update(pid=int(pid) if pid.strip().isdigit() else None, told=False)
+
+
+def server_runs():
+    """The pid of the server that answered last, while it runs. False when it ended, also when another program has its
+    pid by now; None when this machine does not say."""
+    pid = SERVER["pid"]
+    if pid is None:
+        return False
+    try:
+        if os.path.isdir(PROC):
+            with open(os.path.join(PROC, str(pid), "cmdline"), "rb") as f:
+                words = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+        else:
+            words = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                                   timeout=PS_TIMEOUT).stdout
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return pid if re.match(r"(\S*/)?tmux\b", words) else False
 
 
 # What tmux says when the session, or the whole server, is not there: then a session has no windows. Each other
@@ -484,6 +525,7 @@ def score_server(session):
     pid = r.stdout.strip()
     if r.returncode != 0 or not pid.isdigit():
         return
+    server_answered(pid)
     path = OOM_SCORE_FILE.format(pid=pid)
     try:
         with open(path) as f:
@@ -495,12 +537,47 @@ def score_server(session):
         pass
 
 
+SOCKET_WAIT = 5         # seconds for a server to make its socket again, or to end
+
+
+def ask_session(session):
+    """tmux's answer to has-session, with the pid of the server that gave it. A server whose socket is gone (HIDDEN) is
+    told to make it again: SIGUSR1, tmux's own way. It and a server that ends are asked again for SOCKET_WAIT seconds;
+    what those do not settle is a time-out. A server that was told and stays silent gets that wait once, so the
+    helper's next rounds do not wait for it."""
+    told, deadline = None, time.monotonic() + (0 if SERVER["told"] else SOCKET_WAIT)
+    while True:
+        r = tmux("has-session", "-t", f"={session}:", ";", "display-message", "-p", "#{pid}")
+        if r.returncode == 0:
+            server_answered(r.stdout)
+            return r
+        if r.stderr == HIDDEN:
+            pid = None if told else server_runs()
+            if pid:
+                if not SERVER["told"]:
+                    print(time.strftime("%H:%M:%S"), f"{HIDDEN}: {pid} is told to make it again", flush=True)
+                told = SERVER["told"] = True
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGUSR1)
+        elif not any(w in r.stderr for w in SERVER_ENDS):
+            return r
+        if time.monotonic() >= deadline:
+            return subprocess.CompletedProcess(r.args, 124, "", "timed out")
+        time.sleep(0.1)
+
+
 def ensure_session(session):
     """Make this agent's tmux session if it is not there. True when it had to be made, with its server's score raised
-    (score_server): a server that ran before this helper gets it at the helper's start."""
-    if tmux("has-session", "-t", f"={session}:").returncode == 0:
+    (score_server): a server that ran before this helper gets it at the helper's start. False when it is there. None
+    when tmux did not say (unread): a session that is slow to answer is not gone, and nothing is made beside it."""
+    r = ask_session(session)
+    if r.returncode == 0:
         return False
-    tmux("new-session", "-d", "-s", session, "-n", "home", "-c", KIT, check=True)
+    if unread(r):
+        return None
+    r = tmux("new-session", "-d", "-s", session, "-n", "home", "-c", KIT, check=True)
+    if r.returncode != 0:       # a time-out, which tmux() gives as code 124 also with check
+        return None
     score_server(session)
     return True
 
@@ -10837,6 +10914,7 @@ def output_folder_held(kit, ref):
 class Helper:
     def __init__(self, agent, conf):
         self.agent, self.conf, self.session = agent, conf, f"fleet-{agent}"
+        self.session_unread = False     # tmux did not say at the last round whether that session is there (keep_session)
         self.worker = conf.get("role") in ("worker", "lead")      # a lead works like a worker, one session per task
         self.signalled = {}       # a throttle only; the hub owns the unread messages
         self.lines = {}           # {window: its last line: tmux window id, the ids it told, when, retold, reported}
@@ -12305,12 +12383,19 @@ class Helper:
         its machine, `/ui/health` stayed `ok`, the agent counted as available in `see_capacity`, and the tasks given
         to that machine simply sat there until somebody restarted its service by hand. It is the same fault as the
         manager window that nothing watched (`manager_gone`): what the helper starts, it must not assume stays
-        started."""
+        started.
+
+        A tmux that gives no answer says nothing about the session: the log says so once, and the next round asks
+        again."""
         try:
-            if not ensure_session(self.session):
-                return False
+            made = ensure_session(self.session)
         except subprocess.CalledProcessError:
             self.say(f"the tmux session {self.session} is gone and could not be made again; the helper tries again")
+            return False
+        if made is None and not self.session_unread:
+            self.say(f"tmux does not say whether the session {self.session} is there; the helper asks again")
+        self.session_unread = made is None
+        if not made:
             return False
         self.say(f"the tmux session {self.session} was gone; the helper made it again")
         return True

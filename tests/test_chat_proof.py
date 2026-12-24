@@ -48,6 +48,7 @@ class ChatProof(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.helper = fleet.Helper("studio", WORKER)
+        self.helper.sync_checkout = lambda *_: None     # a real start sets its checkout's changes back: never ours
         self.said = []
         self.helper.say = self.said.append
         fleet.ensure_session(self.helper.session)
