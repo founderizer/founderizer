@@ -532,8 +532,8 @@ The vault protects the value of each secret. The design gives these results:
   that its own renewal made after the owner's Set up made the owner key again on that Mac
   (`Sources/FleetCore/CentralVaultPlan.swift:91-94`, `:177-182`). It replaces the vault's recovery key otherwise only
   at that Set up (`Sources/FleetCore/CentralVaultPlan.swift:82-84`,
-  `Sources/Founderizer/CentralVaultSection.swift:1028-1031`, `:1051-1087`), and at the owner's Try again on the row
-  that says the Mac's code is not the vault's
+  `Sources/Founderizer/CentralVaultSection.swift`, `installed` and `renewRecovery`), and at the owner's Try again on
+  the row that says the Mac's code is not the vault's
   (`Sources/FleetCore/CentralVaultPlan.swift:106-109`, `:183-189`). None of these follows the removal of a key, and
   it has no step that signs the end of a record that the hub's
   records do not hold. So after a removal, until such a step: the recovery key that the removed key signed stays, and
@@ -1395,6 +1395,51 @@ host.
     uses it from then on. While the ledger is there and cannot be read, no read uses an earlier copy and no new value goes
     in; the copies stay as they are. Where the ledger is missing, the app cannot tell an earlier copy from one that was
     never moved: it takes the copy, also when that copy is old and the new keychain has lost the item.
+    Outside the keychain, the app's defaults on the Mac (`keyLook`, `Sources/FleetCore/KeyLookNote.swift`) keep the
+    public fingerprint of the owner key and of the owner access key that a later look compares with, and the names of the
+    keys that the app then makes only at a press of the owner's: each of them on a Mac where the app opened over a
+    missing key, and on one that shows no trace of any key. While the access key is named there, no new rotation of it
+    starts either. The owner's "Repair access" (point 33) takes the name of the access key alone out of that list,
+    because the press names that key; "Add access" takes out none.
+    **A fingerprint is noted in two ways only**: by the owner's press on "Open anyway" over a key that works and that
+    nothing on this Mac calls another one, and by the app where it made, renewed or put back a key itself and the keychain
+    then gave that key back. Before the app does that, it makes the old value void (`void`), so a stop anywhere between
+    leaves nothing noted and never an old value. The note counts only whole: where one entry of it is damaged, no key has
+    a noted value, and the app makes none of the keys by itself. A program that runs as the owner can change this note: it
+    shows the owner a key that the Mac lost, and stops no program.
+    The read of both keys before a new build's first start (`Sources/FleetCore/KeyLook.swift`, `KeyLookRound.swift`) is in
+    the source, and no start calls it yet. **A new build starts with no press only over two keys that work and are equal to
+    the noted ones.** Two states need one key alone, because the other one was never on this Mac: this Mac's own first
+    set-up that has not ended, whose record names the held owner key; and a Mac where the app opened over the missing key
+    before. In both the held key is equal to its noted value, the other one is missing with no trace, and nothing that the
+    look reads is damaged. While an item beside the held key is locked, nobody can say that yet, so the start waits for
+    the unlock with no window, as it does for a locked key. An item beside the keys that stays locked while a person uses
+    the unlocked Mac counts as one that cannot be read, so no start waits for it for ever. A Mac with no trace of any key
+    has nothing to compare and starts too, with the marks above.
+    Which fleet the hub is, only the note says (`fleets`): from the hub's own answer, or from a press where this Mac shows
+    one fleet alone and holds a key of it that works. Another setting can still name the fleet of an earlier hub. So while
+    the note does not say it, the look is at each fleet that a setting names for the hub or that the keychain lists; the
+    start with no trace needs a Mac with no key and no record of a key of any fleet, and a list that cannot be read is no
+    empty one; and the marks stand under the hub's address too, so they hold for a fleet that no look was at. Any other
+    Mac that shows more than one fleet, holds no key that works or cannot list its keychain gets the window at each new
+    build, also after a press, as long as the hub has not answered.
+    Everything else that this Mac holds can add a stop and takes none away:
+    - A key that this Mac's own list of retired keys names stops the app, also when it is the noted one. A list that is
+      there and cannot be read or is damaged stops only a key with no noted value: a whole list has one whole fingerprint
+      on each line, and each one once. No server is asked for that. Where no list is there, nothing on this Mac says that
+      the key is an old one; once the access sweep read it on the servers, the noted value of that key is void.
+    - Where nothing was noted, this Mac's own records of the servers say which window comes, and whether the press may note
+      the key: the owner key that its key swap last gave them (`key-swap.json`), and the access key that it made last or
+      whose lines it put there (`ownerAccessNoCopy`, `ownerAccessInPlace`). A key that is another one than the newest there,
+      or that they cannot tell, gets no noted value from a press, so the next build stops again.
+    - An entry that is damaged or cannot be read is a trace of both keys: a setting, a record or an item beside a key that
+      its reader cannot read, or whose hub's address, fleet's id or value is not one that the app writes. Another valid
+      address or fleet's id in that place is not seen. Over two noted keys the app starts all the same, and the look's log
+      names each such entry.
+    **What the look does not see**: a hub that the owner connects later in the same build, or that now answers as another
+    fleet than the noted one, whose keys it looks at from the next build on; a key that is changed after the look in the
+    same build, which the next build's look sees; and a key that another Mac replaced, which is still the noted one here:
+    only the access sweep's look at the servers finds it.
     While the app build carries no provisioning profile (`!dataProtectionEntitled`, or `-34018` before any item has
     moved on that Mac), `FleetKeychainItem` falls back to the file-based login keychain (`login.keychain-db`), where
     "this device only" is not enforced and Time Machine backups carry those items under the Mac's login password (for a
@@ -1968,7 +2013,9 @@ host.
       starts only after the Mac read each server of the hub's list** (below): one that is off, that does not answer or
       whose kind the hub does not know can be the one that lists the active key as retired. It waits with no limit of
       time, and the app's log names each such server and since when (`ownerAccessWaits` in the app's defaults); a person
-      ends the wait: they turn the server on, or remove it from the fleet. The rotation runs on each server of the hub's
+      ends the wait: they turn the server on, or remove it from the fleet. Nor does a new one start while the app's note
+      of this Mac's keys names the access key as one that only a press makes (`keyLook`, `KeyLookNote.refuses`): the app
+      opened over a key that it did not hold as it should. The rotation runs on each server of the hub's
       list that the sweep serves (the hub's own and each Linux server), at the connection that the sweep checks with the
       Mac's own Tailscale. An open rotation goes on without a server that is off: such a server keeps it open, and the
       next pass ends it there: ten minutes later, and once an hour after six tries that failed in a row. A server that
@@ -2041,19 +2088,24 @@ host.
       yes (`OwnerAccessApproval`) stays in the app's defaults, by hub address and fleet, with the fingerprint of its key
       and the servers that the page named, until its work is done. So a stop at any point leaves the row with its
       button, or a yes that the next pass finishes, and a second press makes no second key while a yes stands.
-      - **"Repair access"**, on "Needs repair". Its dialog names every server. The pass goes on only where
-        the keychain still holds no key, or a new look on each server still shows the held one as old. It then writes,
-        in this order: the yes, with each earlier key that this Mac knows as its own; the old key put aside; the new
-        key. A stop before the new key leaves the old one in both places; the next pass takes the copy aside away, so
-        the row is there again with its button. Each named server gets the new key's line, also beside keys that this
-        Mac does not know. Only then does the rotation sign in with the new key alone and take out the lines of this
-        Mac's own earlier keys, which go on each list of retired keys. Every other line stays byte for byte, so
-        another device of the owner's keeps its access. **One case is not so: a Mac that was set up from another one's
-        backup** has that Mac's settings and no key. The settings name the other Mac's key as its own, and nothing on
-        the Mac tells the two apart, so the press takes that key from each server too. The other Mac then says
-        "Needs repair" at its next look and needs a press of its own; the dialog says so. A missing key is made also
-        while servers are off: this Mac holds none that could be the right one. An old key that no server that answers
-        shows as old makes none, and the row says that this Mac could not check all the servers.
+      - **"Repair access"**, on "Needs repair". Its dialog names every server. The pass goes on only where the keychain
+        still holds no key, or a new look on each server still shows the held one as old. It then writes, in this
+        order: the yes, with each earlier key that this Mac knows as its own; the old key put aside; that the noted
+        value of the old key is void (`keyLook`); the new key; its fingerprint as the noted one, which also ends the
+        refusal of a new access key there; and that no copy holds it (`ownerAccessNoCopy`). Where the keychain takes no
+        new key, or the app stops before the new value is noted, nothing is noted, and the next build asks for one press.
+        A stop before the new key leaves the old one in both places; the next pass takes the copy aside away, so the row
+        is there again with its button. After a stop right behind the new key, the next pass ends that refusal and writes
+        the last of these before a line of the key goes to a server. Each named server gets the new key's
+        line, also beside keys that this Mac does not know. Only then does the rotation, which that refusal never holds
+        up, sign in with the new key alone and take out the lines of this Mac's own earlier keys, which go on each list
+        of retired keys. Every other line stays byte for byte, so another device of the owner's keeps its access. **One
+        case is not so: a Mac that was set up from another one's backup** has that Mac's settings and no key. The
+        settings name the other Mac's key as its own, and nothing on the Mac tells the two apart, so the press takes
+        that key from each server too. The other Mac then says "Needs repair" at its next look and needs a press of its
+        own; the dialog says so. A missing key is made also while servers are off: this Mac holds none that could be
+        the right one. An old key that no server that answers shows as old makes none, and the row says that this Mac
+        could not check all the servers.
       - **"Add access"**, on "Missing on" with the server's name. It makes no key. For the named servers only, and for
         the key that this Mac holds now, it lifts two refusals: the server lists the key before it as retired, or it
         shows an access key that this Mac does not know. A list that names the key itself still refuses it, a server

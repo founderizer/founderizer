@@ -137,7 +137,7 @@ def load_tests(loader, _tests, _pattern):
                                                     HubLine, HubRights, HubStart, GitHubFacts, SyncRuns, CommitChecks, PruneParts, Prunes, Vault, AuditReplay, AWSRole,
                                                     OwnerYes, CallHash, ScriptsAndRuns, FullAccess, Routes, MadeDeletes,
                                                     HostPath, AppSettingsPath, ScriptPath, HostUpdates, KeyCardAccount,
-                                                    WorkKeys,
+                                                    WorkKeys, RunFiles,
                                                     Workflows, RunnerNew, Probe, CallerGone, Rendered, RenderPath,
                                                     GeneratedFiles, GeneratedPath, OwnerFiles, OwnerPath,
                                                     SecretReferences, SecretReferencePath, StoreFacts, StoreKeyPass,
@@ -2493,6 +2493,217 @@ class Refusals(DoorCase):
             self.assertIn(cap, caps)
         self.assertIn("ReadOnlyPaths=-/usr/local/sbin/ops-root", props)
         self.assertEqual(argv[argv.index("--") + 1:], ["ls", "/etc/nginx"])
+
+
+class RunFiles(unittest.TestCase):
+    """What a cluster's tools do with a file of a plain folder of the GitOps repository (Argo CD 3.5: a folder with no
+    chart, no kustomization and no plugin) goes by its ending: .yaml, .yml and .json hold objects as data, which the
+    door reads, and .jsonnet is run, with each .libsonnet file that it imports. What a program makes is in no text
+    that the door reads, so no commit adds or changes one, whatever it holds. With no helm on the machine: made-up
+    files, with no render box and with a report as the box gives it (StoreKeyPass.box)."""
+    REASON = "a cluster's tools run this file as a program"
+    APPS = [{"root": "apps/core/app", "recurse": True, "namespace": "core"}]
+
+    def push(self, files, tree=None, apps=None, op="push", chart=None, generated=()):
+        """The decision on a commit of `files` ({path: the text, or None for a deletion}) on `tree`. apps: the
+        Applications of HEAD in the box's report, or None for a door with no render box. chart: the root of a chart
+        that the box rendered, whose files below it are templates, which its parser does not read. generated: the
+        files that the box wrote again (entry)."""
+        tree = tree or {}
+        content = json.dumps({"message": "change", "files": [
+            {"path": p, "delete": True} if t is None else
+            {"path": p, "content": base64.b64encode(t if isinstance(t, bytes) else t.encode()).decode()}
+            for p, t in files.items()]}).encode()
+        base = lambda p: tree[p].encode() if p in tree else None
+        lookups = {"base_file": base, "head_tree": lambda: head_of(content, tree), "image_made": lambda image: True,
+                   "default_branch": lambda repo: "master"}
+        if apps is not None:
+            uid = f"helm:{chart}"
+            units = {uid: {"kind": "helm", "root": chart, "ok": True, "broke": False, "closed": False, "why": "",
+                           "changed": []}} if chart else {}
+
+            def render(given):
+                report = StoreKeyPass.box({p: (base(p), [uid] if chart and p.startswith(chart + "/") else [], None)
+                                           for p, _d, _m in given}, units=units, apps=apps, generated=list(generated))
+                for path, info in report["files"].items():
+                    if info["units"]:
+                        info.update(before=[None] if path in tree else None, after=[None])
+                return report
+            lookups["render"] = render
+        return door_targets.decide(ACCESS, "ops-one", GITOPS, op, [], content, lookups)
+
+    def test_no_commit_adds_or_changes_a_file_that_a_cluster_s_tools_run(self):
+        """Before, such a file was read for the words of the refused forms, and one that puts a word together from its
+        parts was the agent's own call: as a new file, and as a change of a file that HEAD holds."""
+        new = '{ ["ki" + "nd"]: "%s" + "%s", ["apiVer" + "sion"]: "v" + "1" }\n'
+        head = '{ apiVersion: "v1", kind: "ConfigMap" }\n'
+        later = '{ apiVersion: "v1", kind: "%s" + "%s" }\n'
+        passed = []
+        for kind in ("Secret", "Application", "AppProject", "ClusterRoleBinding", "CustomResourceDefinition"):
+            parts = (kind[:3], kind[3:])
+            # in the folder of an Application of HEAD, and in a folder of none
+            for path in ("apps/core/app/x.jsonnet", "apps/core/app/lib/x.libsonnet", "loose/x.jsonnet",
+                         "loose/x.libsonnet", "loose/x.Jsonnet"):
+                for what, text, tree in (("a first commit", new % parts, {}),
+                                         ("a later commit", later % parts, {path: head})):
+                    for apps in (None, self.APPS):
+                        for op in ("push", "rollback"):
+                            d = self.push({path: text}, tree, apps, op)
+                            if d.kind != "refused" or f"{path}: {self.REASON}" not in d.why:
+                                passed.append(f"{what} of {kind} in {path} ({op}, box: {apps is not None}): {d}")
+        self.assertEqual((len(passed), passed[:4]), (0, []))
+
+    @staticmethod
+    def entry(path, status):
+        """A file that .founderizer/door.json at HEAD names, as the box's report gives it (door_render.generated): the
+        door writes it again and adds it to the commit, but where it stays the same."""
+        entry = {"path": path, "rules": [], "status": status}
+        if status != "same":
+            added = ["{ a: 1 }"] if status == "changes" else []
+            entry.update(content=base64.b64encode(b"{ a: 1 }\n").decode(), added=added, gained=len(added), removed=1)
+        return entry
+
+    def beside(self, step, entry):
+        """The decision on an ordinary change of one step, where the door writes the file of `entry` again beside it.
+        step: each step of a GitOps target that commits (push, rollback, sources fix, sources retire)."""
+        app = "kind: Application\nspec:\n  source:\n    path: apps/site\n"
+        dep = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: 2\n"
+        tree = {"_config/live/site.yaml": app, "_config/old/gone.yaml": app, "apps/core/app/dep.yaml": dep,
+                "docs/page.md": "# A page\n", entry["path"]: "{ a: 1 }\n{ b: 2 }\n"}
+        if step in ("push", "rollback"):
+            return self.push({"apps/core/app/dep.yaml": dep.replace("replicas: 2", "replicas: 3")}, tree, self.APPS,
+                             step, generated=[entry])
+        fixed = (app + "    directory:\n      include: '*'\n").encode()
+
+        def box(given):
+            return StoreKeyPass.box({p: (tree.get(p), [], None) for p, _d, _m in given}, generated=[entry],
+                                    retired=[["argocd/gone", [], []]])
+        lookups = {"base_file": lambda p: tree[p].encode() if p in tree else None, "head_sha": lambda: HEAD_SHA,
+                   "head_tree": lambda: head_of(None, tree), "render": box, "retire": box, "sources": lambda names: {
+                       "ok": True, "head": HEAD_SHA, "missing": [], "unfixed": [],
+                       "fixed": {"_config/live/site.yaml": base64.b64encode(fixed).decode()}}}
+        args = {"sources fix": ["fix", "site"], "sources retire": ["retire", "_config/old/gone.yaml"]}[step]
+        with patch.object(door_targets, "LIVE_FOLDERS",
+                          {hashlib.sha256(b"one-org/cluster").hexdigest(): "_config/live"}):
+            return door_targets.decide(ACCESS, "ops-one", GITOPS, "sources", args, None, lookups)
+
+    def test_no_commit_holds_such_a_file_that_the_door_writes_again(self):
+        """The door adds the files that the repository generates after it read the agent's own, at three places. Before,
+        the rule read the agent's files alone: a commit that made such a file lose a line changed a program as the
+        agent's own call, and one that made it gain a line did so on a card that says nothing of a program."""
+        for step in ("push", "rollback", "sources fix", "sources retire"):
+            for path in ("docs/inventory.jsonnet", "apps/core/app/inventory.libsonnet", "docs/inventory.Jsonnet"):
+                for status in ("removes", "changes"):
+                    with self.subTest(step=step, path=path, status=status):
+                        d = self.beside(step, self.entry(path, status))
+                        self.assertEqual((d.kind, f"{path}: {self.REASON}" in d.why), ("refused", True), d)
+        # what goes on: such a file that the commit leaves as it is, and each generated file of another ending
+        for step, kind in (("push", "rule"), ("rollback", "rule"), ("sources fix", "own"), ("sources retire", "full")):
+            for path, status, want in (("docs/inventory.jsonnet", "same", kind),
+                                       ("docs/inventory.yaml", "removes", kind),
+                                       ("docs/inventory.yaml", "changes", "full")):
+                with self.subTest(step=step, path=path, status=status):
+                    d = self.beside(step, self.entry(path, status))
+                    held = [p for p, _data, _mode in (d.plan or {}).get("files") or []]
+                    self.assertEqual((d.kind, path in held), (want, status != "same"), d)
+
+    def test_the_older_rules_of_the_files_that_a_commit_holds_in_the_end_stay_at_each_step(self):
+        "One check holds them all (door_targets.final_refused): a step that leaves it loses each of these too."
+        for step, twin in (("push", "apps/core/app/Dep.yaml"), ("rollback", "apps/core/app/Dep.yaml"),
+                           ("sources fix", "_config/live/Site.yaml"), ("sources retire", "_config/old/Gone.yaml")):
+            for path, why in ((twin, "two paths of the commit differ only in case"),
+                              ("docs/page.md/inventory.yaml", "docs/page.md is a file or a link at the head"),
+                              ("docs/.gitattributes", "says how git exports the files")):
+                with self.subTest(step=step, path=path):
+                    d = self.beside(step, self.entry(path, "removes"))
+                    self.assertEqual((d.kind, why in d.why), ("refused", True), d)
+
+    def test_such_a_commit_is_refused_before_anything_is_rendered(self):
+        "A render runs the repository's own charts, for a commit that no render can make pass."
+        asked = []
+        content = json.dumps({"message": "change", "files": [
+            {"path": "apps/core/app/x.jsonnet", "content": base64.b64encode(b"{ a: 1 }\n").decode()}]}).encode()
+        d = door_targets.decide(ACCESS, "ops-one", GITOPS, "push", [], content, {
+            "base_file": lambda p: None, "head_tree": lambda: {}, "render": asked.append})
+        self.assertEqual((d.kind, self.REASON in d.why, asked), ("refused", True, []), d)
+
+    def test_the_text_of_such_a_file_and_its_neighbours_in_the_commit_change_nothing(self):
+        """The rule goes by the file's name alone. A bug that reads the text first passes the next form that no word
+        names; one that stops at the commit's first file passes a program behind an ordinary change."""
+        dep = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: 2\n"
+        tree = {"apps/core/app/dep.yaml": dep, "apps/core/app/old.jsonnet": "{ a: 1 }\n"}
+        more = {"apps/core/app/dep.yaml": dep.replace("replicas: 2", "replicas: 3")}
+        for what, files in (("no object", {"apps/core/app/x.jsonnet": "{ a: 1 }\n"}),
+                            ("no text", {"apps/core/app/x.jsonnet": ""}),
+                            ("no UTF-8", {"apps/core/app/x.jsonnet": b"\xff\xfe"}),
+                            ("a comment more", {"apps/core/app/old.jsonnet": "{ a: 1 } // one\n"}),
+                            ("the same text", {"apps/core/app/old.jsonnet": "{ a: 1 }\n"}),
+                            ("behind an ordinary change", dict(more, **{"apps/core/app/x.jsonnet": "{ a: 1 }\n"})),
+                            ("a rename", {"apps/core/app/old.jsonnet": None, "loose/new.jsonnet": "{ a: 1 }\n"}),
+                            ("in a chart", {"charts/shop/files/board.jsonnet": "{ a: 1 }\n"})):
+            for apps in (None, self.APPS):
+                with self.subTest(what=what, box=apps is not None):
+                    d = self.push(files, tree, apps)
+                    self.assertEqual((d.kind, self.REASON in d.why), ("refused", True), d)
+
+    def test_a_deletion_of_such_a_file_passes(self):
+        "Also beside a YAML file that takes its place: that is the way out of such a file."
+        for path in ("apps/core/app/x.jsonnet", "loose/x.libsonnet"):
+            tree = {path: '{ apiVersion: "v1", kind: "ConfigMap" }\n'}
+            for files in ({path: None}, {path: None, "apps/core/app/x.yaml": "apiVersion: v1\nkind: ConfigMap\n"}):
+                for apps in (None, self.APPS):
+                    with self.subTest(path=path, files=len(files), box=apps is not None):
+                        self.assertEqual(self.push(files, tree, apps).kind, "own")
+
+    def test_each_other_ending_that_a_cluster_s_tools_read_is_read_as_data(self):
+        """A kind's name that a .yaml, .yml or .json file writes in another way than its letters (an escape, a text of
+        more than one line, another encoding) is read or refused: with the rule above, no ending that Argo CD 3.5
+        reads in a plain folder passes a kind that the door did not read."""
+        back, plain = chr(92), "apiVersion: v1\nkind: Secret\n"
+        for ending, texts in {
+                ".yaml": (plain, f'kind: "Sec{back}u0072et"\n', f'kind: "Sec{back}\n  ret"\n',
+                          'kind: !!binary "U2VjcmV0"\n', plain.encode("utf-16")),
+                ".json": ('{"kind": "Secret"}', '{"kind": "Sec' + back + 'u0072et"}',
+                          '{"kind": "Secret"}'.encode("utf-16"))}.items():
+            for end in (ending,) if ending == ".json" else (ending, ".yml"):
+                for text in texts:
+                    for apps in (None, self.APPS):
+                        with self.subTest(end=end, text=text, box=apps is not None):
+                            self.assertEqual(self.push({"apps/core/app/x" + end: text}, {}, apps).kind, "refused")
+
+    def test_an_ordinary_commit_passes_as_before(self):
+        dep = ("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: shop\nspec:\n  replicas: 2\n  template:\n"
+               "    spec:\n      containers:\n      - name: shop\n        image: ghcr.io/one-org/shop:1111111\n")
+        tpl = ("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Release.Name }}\ndata:\n"
+               "  level: {{ .Values.level }}\n")
+        tree = {"apps/core/app/dep.yaml": dep, "charts/shop/templates/map.yaml": tpl,
+                "charts/shop/values.yaml": "level: info\nreplicaCount: 2\n",
+                # a file that is there stops no commit beside it
+                "loose/old.jsonnet": "{ a: 1 }\n"}
+        for what, files, kind in (
+                ("an image tag", {"apps/core/app/dep.yaml": dep.replace("shop:1111111", "shop:2222222")}, "rule"),
+                ("a replica count", {"apps/core/app/dep.yaml": dep.replace("replicas: 2", "replicas: 3")}, "rule"),
+                ("a line of a YAML file", {"apps/core/app/dep.yaml": dep + "        workingDir: /srv\n"}, "own"),
+                ("a new YAML file", {"apps/core/app/map.yaml": "apiVersion: v1\nkind: ConfigMap\n"}, "own"),
+                ("a new JSON file", {"apps/core/app/map.json": '{"apiVersion": "v1", "kind": "ConfigMap"}'}, "own"),
+                ("a value of a chart", {"charts/shop/values.yaml": "level: debug\nreplicaCount: 2\n"}, "own"),
+                ("a replica count of a chart", {"charts/shop/values.yaml": "level: info\nreplicaCount: 3\n"}, "own"),
+                # the word in a name that no tool runs
+                ("a page about such files", {"docs/jsonnet.md": "# Jsonnet\n"}, "own"),
+                ("a folder of that name", {"apps/x.jsonnet/map.yaml": "apiVersion: v1\nkind: ConfigMap\n"}, "own"),
+                ("a name that goes on", {"docs/x.jsonnet.txt": "{ a: 1 }\n"}, "own")):
+            for apps in (None, self.APPS):
+                with self.subTest(what=what, box=apps is not None):
+                    d = self.push(files, tree, apps)
+                    self.assertEqual(d.kind, kind, d)
+        # what reads such a file at HEAD goes on
+        d = door_targets.decide(ACCESS, "ops-one", GITOPS, "read", ["loose/old.jsonnet"], None, {})
+        self.assertEqual(d.kind, "read", d)
+        # a line of a chart's template, and a new one, where the box rendered the chart (Rendered: with a real render)
+        for path in ("charts/shop/templates/map.yaml", "charts/shop/templates/new.yaml"):
+            with self.subTest(path=path):
+                d = self.push({path: tpl + "  size: {{ .Values.size }}\n"}, tree, self.APPS, chart="charts/shop")
+                self.assertEqual(d.kind, "own", d)
 
 
 class OwnCalls(DoorCase):
@@ -9420,7 +9631,7 @@ GEN_TREE = dict(CLUSTER, **{
 class RenderCase(unittest.TestCase):
     """A GitOps commit decided with a real render: door_render.answer with this machine's helm and kustomize, with no
     box (the box is the unit's, RenderBoxLive)."""
-    tools = folder = None
+    tools = folder = last = None          # last: the box's last report, None before the first
 
     @classmethod
     def setUpClass(cls):
@@ -9877,13 +10088,13 @@ class Rendered(RenderCase):
 
     def test_a_file_under_a_chart_that_the_chart_does_not_read(self):
         """A folder below a chart's root can be the path of another Application, which applies its files as they are.
-        The chart's render shows nothing of such a file, so the file itself is read: a jsonnet file keeps the loose
-        reading, a YAML file is read by the parser document by document, and a stream that the door does not split
-        is refused."""
+        The chart's render shows nothing of such a file, so the file itself is read: a YAML file is read by the parser
+        document by document, and a stream that the door does not split is refused. A jsonnet file is refused by its
+        name (RunFiles)."""
         pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"},
                "spec": {"hostNetwork": True, "containers": [{"name": "c", "image": "x"}]}}
         for path, text, words in (
-                ("monitoring/stack/extra/pod.jsonnet", json.dumps(pod), "the word hostnetwork"),
+                ("monitoring/stack/extra/pod.jsonnet", json.dumps(pod), "a cluster's tools run this file as a program"),
                 ("monitoring/stack/extra/list.yaml", json.dumps({"Error": "none", "kind": "List", "items": [pod]}),
                  "a host namespace"),
                 ("monitoring/stack/extra/two.yaml", json.dumps(pod) + "\n---\na: {{ .Values.x }}\n", "a host namespace"),
@@ -10534,7 +10745,7 @@ class SecretReferences(RenderCase):
         # manifest, read by no chart or Kustomize folder and taken by no source as its values, where the box says
         # that no jsonnet file, plugin or templatePatch can read a file by any name. The same text stays held with no
         # box and with an older box, in a chart and a Kustomize folder that did not render whole, as a source's
-        # values, and where a jsonnet file of the commit, a plugin or a templatePatch can read it (a bug that skipped
+        # values, and where a jsonnet file at HEAD, a plugin or a templatePatch can read it (a bug that skipped
         # check 1 for each file of another name)
         runbook = "# Runbook\n\n## Secrets: managed by Vault\n\n```yaml\nenv:\n  - valueFrom:\n      secretKeyRef:\n" \
                   "        name: db\n```\n"
@@ -10587,8 +10798,8 @@ class SecretReferences(RenderCase):
         for what, more, files, links in (
                 ("a source's values", {METRICS_PATH: METRICS.replace("values/metrics.yaml", "docs/runbook.md")}, {},
                  None),
-                ("a jsonnet file of the commit", {}, {"apps/core/app/runbook.jsonnet": 'importstr "../../../docs/'
-                                                                                       'runbook.md"\n'}, None),
+                ("a jsonnet file at HEAD", {"apps/core/app/runbook.jsonnet": 'importstr "../../../docs/runbook.md"\n'},
+                 {}, None),
                 ("a plugin", {"argocd/tool.yaml": plugin}, {}, None),
                 ("a templatePatch", {APPS_PATH: patched}, {}, None),
                 ("a folder with no filter of endings", {"argocd/raw.yaml": raw}, {}, None),
@@ -12112,7 +12323,9 @@ class OwnerFiles(RenderCase):
         self.assertEqual(d.kind, "full", d)
         self.assertIn(f"apps/core/app/zz-list.json holds {POLICY_KEYS[1]}, an object of {OWNER_POLICY}", d.why)
         # a file whose objects the door cannot read, and an object of another name, which is no copy
-        d = self.push_owner({"apps/core/app/zz.jsonnet": "{ a: 1 }\n"})
+        # (a jsonnet file, which a commit only deletes)
+        d = self.push_owner({"apps/core/app/zz.jsonnet": None},
+                            tree=dict(OWNER_TREE, **{"apps/core/app/zz.jsonnet": "{ a: 1 }\n"}))
         self.assertEqual(d.kind, "full", d)
         self.assertIn("the door cannot read which objects apps/core/app/zz.jsonnet makes, and the repository gives "
                       "the owner objects", d.why)

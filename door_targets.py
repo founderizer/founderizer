@@ -1046,6 +1046,28 @@ def paths_clash(files):
     return None
 
 
+def run_file_refused(files):
+    """Why a GitOps commit of these files is refused for one that a cluster's tools run (RUN_ENDS), or None. A deletion
+    is free."""
+    for path, data, _mode in files:
+        if data is not None and path.casefold().endswith(RUN_ENDS):
+            return (f"{path}: a cluster's tools run this file as a program, and the door cannot read which objects it "
+                    f"makes, so no commit adds or changes a .jsonnet or .libsonnet file")
+    return None
+
+
+def final_refused(files, lookups):
+    """Why a GitOps commit is refused by the files that it holds in the end, or None: the agent's own, and those that
+    the door writes again beside them (with_generated), which no rule of the agent's own files read. The one check of
+    each step that commits: push and rollback, sources fix, and sources retire."""
+    why = paths_clash(files) or head_refused(files, lookups) or gitattributes_refused(files)
+    run = None if why else run_file_refused(files)
+    if run:             # one of the agent's own never comes this far
+        why = f"{run}. {DOOR_DECLARATION} names it as a file that the door writes again: a person changes that, " \
+              f"outside the door"
+    return why
+
+
 def head_refused(files, lookups):
     """Why a commit is refused by what its paths are at the head of the branch (head_tree: {path: "file" | "folder" |
     "link"} of the whole tree there, one read of GitHub), or None (Reader A of 24 November 2026). A file written at a
@@ -3047,6 +3069,9 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
         why = gitops_path_refused(path, access)
         if why:
             return refused(why, target=target)
+        why = run_file_refused([(path, data, mode)])
+        if why:
+            return refused(f"{why}. Write the objects in a YAML file; a commit may delete such a file", target=target)
     why = paths_clash(files) or head_refused(files, lookups) or tag_text_refusal(files)   # before the box
     if why:
         return refused(why, target=target)
@@ -3070,9 +3095,7 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
             plan["objects"] = commit_objects(files, report, lookups)     # door.py keeps them once the commit is made
             d = with_owner(d, report, files, plan, target)
         d = with_generated(d, report, lookups, files, plan, target)
-        # the files that the commit holds in the end, with those that the door writes again (with_generated)
-        why = (paths_clash(d.plan["files"]) or head_refused(d.plan["files"], lookups) or
-               gitattributes_refused(d.plan["files"])) \
+        why = final_refused(d.plan["files"], lookups) \
             if d.kind != "refused" and isinstance(d.plan, dict) and d.plan.get("files") else None
         due = sources_due(lookups) if d.kind == "refused" and "an external-secrets kind" in d.why else []
         if due and (lookups.get("store_keys") or (lambda: []))():
@@ -3185,8 +3208,7 @@ def sources_fix(access, entry, repo, target, names, report, lookups):
                         f"without a plugin applies; sources apply <app> then brings it to the cluster",
                  target=target, window="deploy", plan=plan)
     d = with_generated(with_owner(d, render, files, plan, target), render, lookups, files, plan, target)
-    why = (paths_clash(d.plan["files"]) or head_refused(d.plan["files"], lookups) or
-           gitattributes_refused(d.plan["files"])) if d.kind != "refused" else None
+    why = final_refused(d.plan["files"], lookups) if d.kind != "refused" else None
     if why:
         return refused(why, target=target)
     if d.kind != "refused":     # the agent sent no bytes, so the call hash covers each byte that the door commits
@@ -3269,8 +3291,7 @@ def sources_retire(access, entry, repo, target, path, lookups):
     if owner_change(report, files):         # with_owner shows lines of the file, which this card never does
         d.why += f"; and the commit changes what {DOOR_DECLARATION} gives the owner"
     d = with_generated(d, report, lookups, files, plan, target, lines=False)     # a generator can read the file too
-    why = (paths_clash(d.plan["files"]) or head_refused(d.plan["files"], lookups) or
-           gitattributes_refused(d.plan["files"])) if d.kind != "refused" else None
+    why = final_refused(d.plan["files"], lookups) if d.kind != "refused" else None
     if why:
         return refused(why, target=target)
     size = len(d.why + ".")
@@ -3577,7 +3598,15 @@ SCRAPES = ("ServiceMonitor", "PodMonitor", "Probe", "ScrapeConfig")
 SOURCE_LABELS = ("__name__", "namespace", "service", "job", "pod", "instance")
 PODS = ("Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "ReplicationController", "CronJob", "Job", "Pod")
 READ_ENDS = (".yaml", ".yml", ".json")      # the endings that a cluster's tools read as manifests, in any case
-MANIFEST_ENDS = READ_ENDS + (".jsonnet", ".libsonnet")
+# The endings that a cluster's tools run. Argo CD 3.5 reads four endings in a folder with no chart, no kustomization and
+# no plugin (findManifests of its reposerver/repository/repository.go): READ_ENDS hold objects as data, which the door
+# reads or refuses, and a .jsonnet file is evaluated, with each file that it imports, a .libsonnet file by custom. Such
+# a program puts an object together from any text, so no reading of its words says what it makes: no commit adds or
+# changes one, also not as a file that the door writes again (run_file_refused). The known limit: a Jsonnet file that a
+# person put in the repository can import a file of any other name, and a link of such a name that a person made can lead
+# to one. A commit that changes that other file is decided by its words, as before.
+RUN_ENDS = (".jsonnet", ".libsonnet")
+MANIFEST_ENDS = READ_ENDS + RUN_ENDS
 KUSTOMIZATIONS = ("kustomization.yaml", "kustomization.yml", "kustomization")
 
 
