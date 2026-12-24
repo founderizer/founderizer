@@ -12,6 +12,10 @@ For a new VPS (Ubuntu or Debian) or a Mac, the usual way is Founderizer → Sett
 Add server: one line on the new machine joins it (UI-API.md, "Servers"), and Add agent on that
 server's page then installs an agent on it. This page is the manual way.
 
+While Founderizer's newest Mac build is on hold, a new Mac cannot join: the line says so and
+installs nothing. Try again later. The Founderizer installer (below) installs its tools before
+it runs that line, so they stay on the Mac.
+
 ## Register the machine first
 
 In the shared `team.json`, add the worker under `agents`, with a unique name,

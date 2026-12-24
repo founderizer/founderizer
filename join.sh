@@ -13,6 +13,7 @@
 #   with Homebrew, then the join, then this Mac's vault, the one step that asks for that user's password, then
 #   Claude's extension for Chrome. The Founderizer installer runs the same line as root behind macOS's own password
 #   dialog, with that user in FLEET_MAC_USER: each step of that user still runs as that user, and the vault asks nothing.
+#   While the newest Mac build is on hold at the release channel, a Mac that needs a vault is refused before any step.
 #
 # The join itself is server.py in a new checkout of the Founderizer repository: the server key, POST /join with the code, and
 # the server service. The code goes to server.py on standard input, never in a command argument or a URL. The script
@@ -481,6 +482,46 @@ nothing there" ;;
     esac
 }
 
+mac_offer() {   # $1: an empty folder. The release channel's newest Mac build, as the vault's own updater asks for it: this
+                # fleet's manifest, of its track (only the exact word early asks for the early track), in $1. Its
+                # address goes to url and its SHA-256 to digest, and offer says what holds: released, held, or
+                # unreadable, which every caller takes as held. Only the exact JSON value false is released: a
+                # manifest without hold, or with another value there, is unreadable.
+    offer=unreadable
+    manifest="$CHANNEL/releases/app"
+    [ "$TRACK" != early ] || manifest="$manifest?track=early"
+    curl -fsS --proto '=https' --max-time 60 -H "Founderizer-Fleet: $FLEET" -o "$1/manifest.json" \
+        "$manifest" </dev/null || return 0
+    hold=$(plutil -extract hold raw -expect bool -o - "$1/manifest.json" 2>/dev/null || true)
+    url=$(plutil -extract url raw -o - "$1/manifest.json" 2>/dev/null || true)
+    digest=$(plutil -extract sha256 raw -o - "$1/manifest.json" 2>/dev/null || true)
+    if [ "$hold" = true ]; then
+        offer=held
+        return 0
+    fi
+    case "$url" in *..*) return 0 ;; "$CHANNEL"/*) ;; *) return 0 ;; esac
+    printf '%s' "$digest" | grep -Eq '^[0-9a-f]{64}$' || return 0
+    if [ "$hold" = false ]; then offer=released; fi
+}
+
+mac_hold() {    # Before a Mac's join changes anything on it: a Mac whose vault would come from a held build does not join
+                # (backlog B-569), because the join installs that vault, and a hold is there to keep a build off every
+                # Mac. The join code is not used yet, so the same line works later. A Mac that has its vault, and a
+                # hub without a release channel's id, take no build here, so no hold stops them.
+    if [ -e "$VAULT_CONFIG" ] || [ -z "$FLEET" ]; then return 0; fi
+    work=$(mktemp -d "${TMPDIR:-/tmp}/fleet-vault.XXXXXX")
+    mac_offer "$work"
+    rm -rf "$work"
+    later="The join installed nothing. Try again later with the same line, or with a new one from Founderizer \
+(Settings, Servers, Add server) once this one is two hours old."
+    case "$offer" in
+        released) ;;
+        held) stop "Founderizer's newest Mac build is on hold, so this Mac cannot join yet. $later" ;;
+        *) stop "This Mac could not read from $CHANNEL whether Founderizer's newest Mac build is on hold, so it cannot \
+join yet. $later" ;;
+    esac
+}
+
 mac_vault() {   # This Mac's vault, which every agent of it reaches (the owner, 28 October 2026: "it is essential that
                 # they all have access to secrets"): the signed Fleet Vault that the release channel's newest Mac build
                 # carries, put in place by the install.py inside it. It opens the fleet's own store, so it needs no
@@ -505,7 +546,10 @@ mac_vault() {   # This Mac's vault, which every agent of it reaches (the owner, 
     work=$(mktemp -d "${TMPDIR:-/tmp}/fleet-vault.XXXXXX")
     if ! vault_build "$work"; then
         ready=no
-        say "this Mac's vault was not installed: $CHANNEL gave no signed vault. Run the line again."
+        case "${offer:-}" in        # a hold that came after mac_hold's read
+            held) say "this Mac's vault was not installed: Founderizer's newest Mac build is on hold. Run the line again later." ;;
+            *) say "this Mac's vault was not installed: $CHANNEL gave no signed vault. Run the line again." ;;
+        esac
     else
         fw="" fw_why="" also="" rooted=no
         if [ "$(firewall_state)" = off ]; then
@@ -550,18 +594,10 @@ nothing there." ;;
     esac
 }
 
-vault_build() { # $1: an empty folder. The release channel's newest Mac build, as the vault's own updater takes it: this
-                # fleet's manifest, of its track (only the exact word early asks for the early track), then the zip
-                # that it names on the channel's own host, by its SHA-256, unpacked.
-    manifest="$CHANNEL/releases/app"
-    [ "$TRACK" != early ] || manifest="$manifest?track=early"
-    curl -fsS --proto '=https' --max-time 60 -H "Founderizer-Fleet: $FLEET" -o "$1/manifest.json" \
-        "$manifest" </dev/null || return 1
-    url=$(plutil -extract url raw -o - "$1/manifest.json" 2>/dev/null || true)
-    digest=$(plutil -extract sha256 raw -o - "$1/manifest.json" 2>/dev/null || true)
-    case "$url" in "$CHANNEL"/*) ;; *) return 1 ;; esac
-    case "$url" in *..*) return 1 ;; esac
-    printf '%s' "$digest" | grep -Eq '^[0-9a-f]{64}$' || return 1
+vault_build() { # $1: an empty folder. The build of mac_offer, never a held one: the zip that the manifest names on the
+                # channel's own host, by its SHA-256, unpacked.
+    mac_offer "$1"
+    [ "$offer" = released ] || return 1
     curl -fsS --proto '=https' --max-time 900 -o "$1/build.zip" "$url" </dev/null || return 1
     [ "$(shasum -a 256 "$1/build.zip" | cut -d' ' -f1)" = "$digest" ] || return 1
     ditto -x -k "$1/build.zip" "$1/build" </dev/null || return 1
@@ -721,6 +757,7 @@ mac() {
     version=$(sw_vers -productVersion)
     [ "${version%%.*}" -ge 14 ] 2>/dev/null || stop "macOS $version is too old. Use macOS 14 or later."
     reach
+    mac_hold
     brew=""
     for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do [ -x "$b" ] && { brew=$b; break; }; done
     [ -n "$brew" ] || stop "Homebrew is not installed. Install it from https://brew.sh, then run the line again."

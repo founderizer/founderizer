@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -667,6 +668,7 @@ class MacRoot(unittest.TestCase):
              'sw_vers() { echo 26.6; }\n'
              'dscl() { echo "NFSHomeDirectory: /Users/dana"; }\n'
              'reach() { :; }\n'
+             'mac_hold() { :; }\n'                        # MacHold runs it
              'sudo() { printf "sudo %s\\n" "$*" >> "$RAN"; }\n'
              'checkout() { printf "checkout %s %s\\n" "$1" "$2" >> "$RAN"; }\n'
              'current() { printf "current %s %s\\n" "$1" "$2" >> "$RAN"; }\n'
@@ -906,9 +908,10 @@ class MacVault(unittest.TestCase):
                  f"TRACK={track}\nRAN={self.ran}\n"
                  'curl() { printf "curl %s\\n" "$*" >> "$RAN"; while [ "$1" != -o ]; do shift; done; '
                  'printf zip > "$2"; }\n'
-                 f'plutil() {{ case "$2" in url) printf "%s" "{url}" ;; sha256) printf "{digest}" ;; esac; }}\n'
+                 f'plutil() {{ case "$2" in url) printf "%s" "{url}" ;; sha256) printf "{digest}" ;; hold) printf false ;; '
+                 'esac; }\n'
                  'ditto() { mkdir -p "$4/Founderizer.app/Contents/Library/Fleet Vault.app"; }\n')
-        return run_step("vault_build", f'vault_build {self.tmp}\n', stubs)
+        return run_step("vault_build", f'vault_build {self.tmp}\n', stubs + shell_function(SCRIPT, "mac_offer"))
 
     def test_the_build_is_the_channels_own_by_its_sha256(self):
         code, out = self.build("https://founderizer.test/downloads/Founderizer-0.1.68.zip")
@@ -1001,6 +1004,129 @@ class MacVault(unittest.TestCase):
         self.assertNotIn("sudo", body)
         self.assertEqual([n for n in ("checkout", "current", "reach", "verify_step", "vault_build")
                           if "sudo" in shell_function(SCRIPT, n)], [])
+
+
+# plutil(1) of macOS 12 and later, for a machine without it: `-extract <key> raw [-expect bool] -o - <file>` of a JSON
+# file and no other form. A Mac runs its own, here and in app/Vault/test_update.py (JoinOffer), which CI runs on a Mac.
+PLUTIL = """#!/usr/bin/env python3
+import json, sys
+a = sys.argv[1:]
+if a[:1] != ["-extract"] or a[2:3] != ["raw"] or a[-3:-1] != ["-o", "-"] or a[3:-3] not in ([], ["-expect", "bool"]):
+    sys.exit("this stand-in knows no such form")
+try:
+    value = json.load(open(a[-1]))[a[1]]
+except (ValueError, KeyError, TypeError):
+    sys.exit(1)
+if value is None or (a[3:-3] and not isinstance(value, bool)):
+    sys.exit(1)
+print(str(value).lower() if isinstance(value, bool) else len(value) if isinstance(value, (list, dict)) else value)
+"""
+
+
+class MacHold(unittest.TestCase):
+    """A Mac does not join while the newest Mac build is on hold at the release channel (backlog B-569): the join would
+    install the vault of the held build. The whole Mac join runs here, with a stand-in for each program that would
+    change the Mac, and each stand-in writes down that it ran."""
+
+    OFFER = {"version": "0.1.553", "build": 554, "hold": False,
+             "url": "https://founderizer.test/downloads/Founderizer-0.1.553.zip",
+             "sha256": hashlib.sha256(b"zip").hexdigest()}
+    # what a whole join of a new Mac does, in its order
+    WHOLE = ["brew install", "checkout", "join", "current", "sudo", "verify"]
+
+    def join(self, *offers, vault=False, fleet="0123456789abcdef", root=False):
+        """The join of a new Mac whose channel gives `offers`, one for each read and the last one again: a value as
+        JSON, a text as it is, and None for a channel that does not answer. (exit code, output, what ran)."""
+        tmp = Path(tempfile.mkdtemp(prefix="fleet-join-hold-"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        bin_, ran = tmp / "prefix/bin", tmp / "ran"
+        for folder in (bin_, tmp / "tmp", tmp / "offers"):
+            folder.mkdir(parents=True)
+        ran.touch()
+        for i, offer in enumerate(offers):
+            if offer is not None:
+                (tmp / f"offers/{i}").write_text(offer if isinstance(offer, str) else json.dumps(offer))
+        if vault:
+            (tmp / "config.json").write_text("{}")
+        programs = {
+            "brew": f'[ "$1" != --prefix ] || {{ echo {tmp}/prefix; exit 0; }}\necho "brew $1" >> {ran}',
+            # no Python that is new enough, so the join has something to install with Homebrew
+            "python3": 'case "$*" in *version_info*) exit 1 ;; *server.json*) echo mini ;; '
+                       f'*"server.py join"*) echo "join $(cat)" >> {ran} ;; esac',
+            "curl": f'for last; do :; done\nwhile [ "$1" != -o ]; do shift; done\ncase "$last" in *.zip) printf zip > "$2"; '
+                    f'exit 0 ;; esac\nn=$(cat {tmp}/reads 2>/dev/null || echo 0)\necho $((n + 1)) > {tmp}/reads\n'
+                    f'[ "$n" -lt {len(offers)} ] || n={len(offers) - 1}\n'
+                    f'[ -f {tmp}/offers/$n ] || exit 22\ncp {tmp}/offers/$n "$2"',
+            "ditto": 'mkdir -p "$4/Founderizer.app/Contents/Library/Fleet Vault.app"'}
+        for name, body in programs.items():
+            (bin_ / name).write_text(f"#!/bin/sh\n{body}\n")
+        if sys.platform != "darwin":
+            (bin_ / "plutil").write_text(PLUTIL.replace("/usr/bin/env python3", sys.executable))
+        for program in bin_.iterdir():
+            program.chmod(0o755)
+        stubs = (f'PATH={bin_}:$PATH\nTMPDIR={tmp}/tmp\nHOME={tmp}/home\nREPO=git://100.64.0.2/fleet.git\n'
+                 f'HUB=http://100.64.0.2:8765\nCHANNEL=https://founderizer.test\nTRACK=early\nFLEET={fleet}\ncode=ABCD\n'
+                 f'VAULT_CONFIG={tmp}/config.json\nVAULT_ROOT_STEP=root\nVAULT_REQUIREMENT=ours\n'
+                 + shell_value("VAULT_APP") + "\n"
+                 f'id() {{ if [ "$1" = -u ]; then echo {0 if root else 501}; else echo dana; fi; }}\n'
+                 'sw_vers() { echo 26.6; }\nreach() { :; }\nas_self() { "$@"; }\nas_mac_user() { "$@"; }\n'
+                 f'dscl() {{ echo "NFSHomeDirectory: {tmp}/home"; }}\n'
+                 f'sudo() {{ echo sudo >> {ran}; }}\nfirewall_state() {{ echo on; }}\nmac_firewall() {{ :; }}\n'
+                 + "".join(f'{step}() {{ echo {word} >> {ran}; }}\n' for step, word in
+                           (("checkout", "checkout"), ("current", "current"), ("verify_step", "verify"))))
+        # a function that this join.sh does not have is left out, so that an older one shows what it installs
+        body = "".join(shell_function(SCRIPT, name) for name in ("mac_offer", "mac_hold", "vault_build", "mac_vault", "mac")
+                       if f"\n{name}() " in TEXT)
+        places = "/opt/homebrew/bin/brew /usr/local/bin/brew"
+        self.assertIn(places, body)
+        code, out = run_shell(body.replace(places, f"{bin_}/brew") + '\nmac\necho "ready=$ready"\n',
+                              extra=stubs + ("FLEET_MAC_USER=dana\n" if root else ""))
+        self.assertEqual(os.listdir(tmp / "tmp"), [], "the join left its scratch folder")
+        return code, out, ran.read_text().replace("join ABCD", "join").splitlines()
+
+    def refused(self, words, *offers, **kwargs):
+        code, out, ran = self.join(*offers, **kwargs)
+        self.assertEqual((code, ran), (1, []), out)         # nothing was installed, and the join code is not used
+        self.assertIn(words, out)
+        self.assertIn("The join installed nothing. Try again later with the same line", out)
+        self.assertEqual(out.count("\n"), 1, out)           # one line of plain words and no more
+
+    def test_a_mac_does_not_join_while_the_newest_build_is_held(self):
+        for kwargs in ({}, {"root": True}):                 # the line in Terminal, and the installer's run as root
+            with self.subTest(**kwargs):
+                self.refused("newest Mac build is on hold, so this Mac cannot join yet", dict(self.OFFER, hold=True),
+                             **kwargs)
+
+    def test_an_offer_that_cannot_be_read_counts_as_held(self):
+        without = {key: {k: v for k, v in self.OFFER.items() if k != key} for key in ("hold", "url", "sha256")}
+        for case, offer in (("no answer", None), ("an empty answer", ""), ("a page", "<html>Maintenance</html>"),
+                            ("a list", [self.OFFER]), ("half an answer", json.dumps(self.OFFER)[:-9]),
+                            ("no hold", without["hold"]), ("hold as the text false", dict(self.OFFER, hold="false")),
+                            ("hold as 0", dict(self.OFFER, hold=0)), ("hold as null", dict(self.OFFER, hold=None)),
+                            ("hold as an empty list", dict(self.OFFER, hold=[])),
+                            ("no address", without["url"]), ("no SHA-256", without["sha256"]),
+                            ("another host", dict(self.OFFER, url="https://elsewhere.test/Founderizer.zip"))):
+            with self.subTest(case):
+                self.refused("could not read from https://founderizer.test whether", offer)
+
+    def test_a_mac_joins_while_the_newest_build_is_released(self):
+        code, out, ran = self.join(self.OFFER)
+        self.assertEqual((code, ran), (0, self.WHOLE), out)
+        self.assertIn("ready=yes", out)
+
+    def test_a_hold_that_comes_during_the_join_keeps_the_vault_away(self):
+        code, out, ran = self.join(self.OFFER, dict(self.OFFER, hold=True))
+        self.assertEqual((code, ran), (0, [step for step in self.WHOLE if step != "sudo"]), out)
+        self.assertIn("newest Mac build is on hold. Run the line again later.", out)
+        self.assertIn("ready=no", out)
+
+    def test_a_mac_that_takes_no_build_is_not_stopped_by_a_hold(self):
+        """A Mac that has its vault runs the line again (its token, its service), and a hub without an id at the
+        release channel gives a Mac no vault: neither takes the held build."""
+        for case, kwargs in (("its vault is there", {"vault": True}), ("no id at the channel", {"fleet": ""})):
+            with self.subTest(case):
+                code, out, ran = self.join(dict(self.OFFER, hold=True), **kwargs)
+                self.assertEqual((code, ran), (0, [step for step in self.WHOLE if step != "sudo"]), out)
 
 
 class CodeReach(unittest.TestCase):
