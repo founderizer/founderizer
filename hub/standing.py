@@ -15,9 +15,10 @@ import collections, contextlib, datetime, hashlib, json, lifecycle, math, re, uu
 # checks that they are that message's own words, so a line inside a customer's email cannot pass for the manager
 # contact's wish. An item steers work inside the agent's access: it never gives access, money or a credential. Every
 # new session of the agent starts with its active items (standing_start_text), a running session gets a new or an
-# ended one as a message at once, and the owner reads one line in his chat with the fleet manager for each new and
-# each ended item that a person gave (AUTONOMY.md section 5, element 2, which he approved, and his words of 17 November
-# 2026 that took the line off every other item: standing_said).
+# ended one as a message, at once or, when its writer says that it can wait (can_wait), with its next read or fleet
+# call, and the owner reads one line in his chat with the fleet manager for each new and each ended item that a person
+# gave (AUTONOMY.md section 5, element 2, which he approved, and his words of 17 November 2026 that took the line off
+# every other item: standing_said).
 
 STANDING_SCOPES = ("agent", "team")
 STANDING_WORDS_MAX = 600        # characters of an item's words
@@ -493,19 +494,24 @@ def standing_end_say(r, why, ended=True):
         f": {full_stop(r['words'])} Stop following it."
 
 
-def standing_news_rows(r, said, by_agent, by_task, t0):
+def standing_news_rows(r, news, by_agent, by_task, t0, why=None, can_wait=False):
     """Inside the transaction that keeps, changes or ends item `r`: one message to each running session that it steers,
-    at once. A worker's or a lead's session reads only its own task's messages, so each open task of each agent it
-    reaches gets its own, and the fleet manager's standing session gets one. A conversation window with the agent's
-    tools takes its news at its next read instead (standing_pull): its conversation task ends at the reply, often
-    before the window reads again. The session that made the change knows it already. said(reader, apart) is the
-    message for one reader, with apart True for a session whose label is a person's while people.apart is on
-    (standing_apart)."""
+    at once, or with its next read or fleet call when the writer of the news said that it can wait (standing_news_row).
+    A worker's or a lead's session reads only its own task's messages, so each open task of each agent it reaches gets
+    its own, and the fleet manager's standing session gets one, always at once: only the owner and the hub tell it news.
+    A conversation window with the agent's tools takes its news at its next read instead (standing_pull): its
+    conversation task ends at the reply, often before the window reads again. The session that made the change knows it
+    already. news: what happened to the item, "new", "changed" or "ended" (why). A session whose label is a person's
+    while people.apart is on reads its own form of the line (standing_apart)."""
     in_transaction("standing_news_rows")
+
+    def said(reader, apart):            # the message for one reader, by what happened
+        return lambda what: standing_end_say(r, why) if what == "ended" else \
+            (standing_new_say if what == "new" else standing_change_say)(r, reader, t0, apart)
     for name in [r["agent"]] + (team_below(r["agent"]) if r["scope"] == "team" else []):
         if role_of(name) == "manager":
             if name != by_agent and standing_steers(r, None):
-                DB.execute(EVENT, (name, "say", None, said(name, False), t0, "{}"))
+                DB.execute(EVENT, (name, "say", None, said(name, False)(news), t0, "{}"))
             continue
         for t in DB.execute(f"SELECT id, owner, scope_person, source_conversation FROM tasks WHERE owner=? AND "
                             f"{OPEN_TASK} AND source_message IS NULL", (name,)).fetchall():
@@ -520,13 +526,113 @@ def standing_news_rows(r, said, by_agent, by_task, t0):
             # with people.apart on, nor reads a task of another label a person's item (standing_steers)
             if t["id"] != by_task and task_scope(t) is None and not browser_step(t["id"]) and \
                     standing_steers(r, reader := steer_reader(lambda: task_person(t["id"]))):     # R7b: nor a step
-                DB.execute(EVENT, (name, "say", t["id"], said(name, standing_apart(reader)), t0,
-                                   json.dumps({"standing": r["id"]})))      # marked: no session for a park
+                standing_news_row(t, r["id"], news, said(name, standing_apart(reader)), t0, can_wait)
 
 
-def standing_new_rows(agent, fields, by_task, t0):
+def standing_news_row(t, item, news, said, t0, can_wait):
+    """Inside a transaction: the message about standing item I-<item> for the session of open task row `t` (its id and
+    owner). news: "new", "changed" or "ended"; said(news) gives the words. The mark `standing` starts no session for a
+    parked task (message_waits).
+
+    **The writer of the news says if it can wait, and the hub guesses nothing** (can_wait of keep_instruction,
+    set_target and end_standing). Without it the helper types a line for the message, which opens a turn of a session
+    that rests, and a session that has grown starts again for it, with its whole start: 164 of the 245 fresh starts of
+    one day on the first fleet were for nothing else (23 December 2026). Two versions of this function read from the
+    records if a session rests, and each review found one more session that works and would have missed a hold.
+
+    **News that can wait is quiet, whatever the session does** (quiet_waits): nothing is typed for it. The session's
+    next read_messages gives it, and whatever the hub wakes the session for is typed as a message to read, so it comes
+    before the first step. A session that works or that something else woke (a command of its own that ended) gets it
+    with the answer of its next fleet call, but one of NO_TAIL and one that is an error (http_server.py). Where that
+    answer has no room for it, it is quiet no more and typed (unread_tail).
+
+    **What waits is one message for each item, as the item reads now** (the mark `news`), with the time when it was
+    written. Later news of the item closes the words that wait and is a message of its own: a read gives a task's
+    messages in the order of their ids, and a new session's start can stand between the two, with the item as it was
+    before. An item that ends unheard, with an end that can wait, is not told at all: an end that cannot wait is typed
+    always. An item whose message is older than the session's own start is in that start, read or not, so its change
+    and its end are told as such. And no more is quiet than one read can show whole: the news after that is typed, so
+    that the session reads all of it. It is still the one message of its item, also where nothing can be typed, as in
+    a task on hold."""
+    in_transaction("standing_news_row")
+    waits = DB.execute("SELECT id, extra FROM events WHERE agent=? AND task=? AND kind='say' AND read_at IS NULL AND "
+                       "json_extract(NULLIF(extra,''), '$.standing')=? AND json_extract(NULLIF(extra,''), '$.news') "
+                       "IS NOT NULL ORDER BY id DESC LIMIT 1", (t["owner"], t["id"], item)).fetchone()
+    if waits is not None:
+        DB.execute("UPDATE events SET read_at=0 WHERE id=?", (waits["id"],))    # at no time: the session read nothing
+        start = DB.execute("SELECT MAX(id) id FROM events WHERE task=? AND kind='task'", (t["id"],)).fetchone()["id"]
+        if json.loads(waits["extra"]).get("news") == "new" and start is not None and waits["id"] > start:
+            if news == "ended" and can_wait:        # the session heard nothing of this item
+                return
+            news = "new" if news == "changed" else news
+    words, extra = said(news), {"standing": item}
+    if can_wait:
+        words, extra = f"{words} (Written {goal_time(t0)}.)", {**extra, "news": news}
+        # with this message too; 400: its own lines in the answer of a read, as t_read_messages counts for unread_tail
+        if DB.execute(
+                "SELECT COALESCE(SUM(LENGTH(CAST(text AS BLOB)) + 400), 0) n FROM events WHERE agent=? AND task=? AND "
+                "kind='say' AND read_at IS NULL", (t["owner"], t["id"])).fetchone()["n"] + \
+                len(words.encode(errors="replace")) + 400 <= READ_BYTES:
+            extra.update(QUIET_SAY)
+    DB.execute(EVENT, (t["owner"], "say", t["id"], words, t0, json.dumps(extra)))
+
+
+# the rule is the fleet manager's, 24 December 2026: "false for a hold or a safety limit, true for a plain rule"
+CAN_WAIT_ASKED = ("Say can_wait for a team item, when you keep it and when you end it: false for a hold or a safety "
+                  "limit, which each session must hear at once, also in the middle of a step; true for a plain rule, "
+                  "which each can hear with its next read or fleet call, so that it wakes nobody. Nothing changed: "
+                  "call {tool} again with can_wait")
+# a session that began before the hub had the field holds the form without it, for its whole life
+CAN_WAIT_ROUTE = (", or, if your form of {tool} does not show it, call_capability(name=\"{tool}\", arguments={{...}}) "
+                  "with it")
+
+
+def can_wait_said(a):
+    """can_wait of the call `a`: True, False, or None where it does not say. A ToolError for anything else."""
+    given = a.get("can_wait")
+    if isinstance(given, str):          # some runtimes send a yes or no as text
+        given = {"true": True, "false": False, "": None}.get(given.strip().lower(), given)
+    if given is not None and not isinstance(given, bool):
+        raise ToolError("can_wait is true or false.")
+    return given
+
+
+def standing_news_now(agent, a, item):
+    """The call `a` changes nothing of item I-<item>. With can_wait=false it can be the writer's correction of a true
+    that was a mistake, as for a hold: the news of the item that a session of an open task has not read waits no more.
+    It loses the marks `quiet` and `news`, so it is typed at once and stays, as news that never could wait
+    (standing_news_row). Returns how the answer says so, or "" when no news waited, and for true or no field, which
+    change nothing. A session that has read the item is told nothing twice."""
+    if can_wait_said(a) is not False:
+        return ""
+    with transaction():
+        told = DB.execute("UPDATE events SET extra=json_remove(extra, '$.quiet', '$.news') WHERE kind='say' AND "
+                          "read_at IS NULL AND json_extract(NULLIF(extra,''), '$.standing')=? AND "
+                          "json_extract(NULLIF(extra,''), '$.news') IS NOT NULL AND task IN "
+                          f"(SELECT id FROM tasks WHERE {OPEN_TASK})", (item,)).rowcount
+        if told:
+            log_row(agent, f"said that the news of {iref(item)} cannot wait: {told} told at once")
+    return "Its news waits no more: each running session that has not read it is told at once." if told else ""
+
+
+def standing_can_wait(agent, a, tool, own, team):
+    """(whether this news can wait, how the answer says so) by can_wait of the call `a` of `tool` (standing_news_row),
+    or a ToolError. own: an agent wrote the item, in its own words or in the owner's. What a person gave (P-<id>), and a
+    KPI, is told at once, whatever the call says. team: a message goes to each session of a team, so the writer says it
+    each time, and a call without it changes nothing: the first fleet woke its whole team for each rule that no session
+    had to know that hour. An item for one agent is told at once without it."""
+    given = can_wait_said(a)
+    if given is None and own and team:
+        raise ToolError((CAN_WAIT_ASKED + ("" if chat_context(agent) else CAN_WAIT_ROUTE)).format(tool=tool) + ".")
+    if not given:
+        return False, ""
+    return own, " with its next read or fleet call" if own else " at once: what a person gave, and a KPI, never waits"
+
+
+def standing_new_rows(agent, fields, by_task, t0, can_wait=False):
     """Inside a transaction: one new item of `agent`, its line in the owner's chat with the fleet manager when a person
-    gave it (standing_said) and a message to each running session that it steers. Returns its id."""
+    gave it (standing_said) and a message to each running session that it steers (can_wait: standing_news_row). Returns
+    its id."""
     in_transaction("standing_new_rows")
     cols = dict(fields, id=unused_id("standing"), agent=agent, created=t0)
     item = DB.execute(f"INSERT INTO standing({','.join(chr(34) + c + chr(34) for c in cols)}) "
@@ -536,18 +642,18 @@ def standing_new_rows(agent, fields, by_task, t0):
     if said:
         DB.execute("INSERT INTO owner_reports(text,about,created,agent,in_reply_to) VALUES(?,?,?,?,NULL)",
                    (said, f"standing {iref(item)} of {agent}", t0, manager_name()))
-    standing_news_rows(r, lambda reader, apart: standing_new_say(r, reader, t0, apart), agent, by_task, t0)
+    standing_news_rows(r, "new", agent, by_task, t0, can_wait=can_wait)
     log_row(agent, f"kept {iref(item)}, a {r['kind']} for {'its team' if r['scope'] == 'team' else 'itself'}, from "
                    f"{r['author']}" + (f" ({item_source(r)})" if item_source(r) else ""))
     return item
 
 
-def standing_end_rows(r, actor, asked_by, why, t0, by_task=None, ref=None):
+def standing_end_rows(r, actor, asked_by, why, t0, by_task=None, ref=None, can_wait=False):
     """Inside a transaction: item `r` ends. actor is the agent that ended it, or 'owner' for the owner's own end and for
     a person he blocked or removed; asked_by, who asked: 'owner', 'P-<id>' or an agent (AUTONOMY.md P3: the hub records
     who asked). ref: the message that the end named (M-<n> or CM-<n>), which the log keeps: the hub cannot read whether
     that message asks for this end, and a later look must find it. Its line to the owner, for an item that a person gave
-    (standing_said), and a message to each running session that it steered go with it."""
+    (standing_said), and a message to each running session that it steered (can_wait: standing_news_row) go with it."""
     in_transaction("standing_end_rows")
     DB.execute("UPDATE standing SET ended=?, ended_by=?, ended_why=? WHERE id=? AND ended IS NULL",
                (t0, asked_by, why, r["id"]))
@@ -555,7 +661,7 @@ def standing_end_rows(r, actor, asked_by, why, t0, by_task=None, ref=None):
     if said:
         DB.execute("INSERT INTO owner_reports(text,about,created,agent,in_reply_to) VALUES(?,?,?,?,NULL)",
                    (said, f"standing {iref(r['id'])} of {r['agent']}", t0, manager_name()))
-    standing_news_rows(r, lambda reader, apart: standing_end_say(r, why), actor, by_task, t0)
+    standing_news_rows(r, "ended", actor, by_task, t0, why, can_wait)
     log_row(actor, f"ended {iref(r['id'])}, as {asked_by} asked{f' in {ref}' if ref else ''}: {why or '-'}")
 
 
@@ -1396,8 +1502,7 @@ def kpi_news_rows(item, t0, by_agent, by_task, new=False):
     """Inside a transaction: the running sessions that KPI I-<item> steers read its set, change or link at once
     (standing_news_rows). A new value is never news."""
     r = DB.execute("SELECT * FROM standing WHERE id=?", (item,)).fetchone()
-    say = standing_new_say if new else standing_change_say
-    standing_news_rows(r, lambda reader, apart: say(r, reader, t0, apart), by_agent, by_task, t0)
+    standing_news_rows(r, "new" if new else "changed", by_agent, by_task, t0)
 
 
 def kpi_new(agent, a, task):
@@ -2431,25 +2536,29 @@ def session_task(agent, a):
     return parse_task(a["task_id"])
 
 
-def standing_keep(agent, task, fields):
+def standing_keep(agent, task, fields, a, tool):
     """The new item, or the one of the same kind, scope and words that already stands: keeping a wish twice keeps it
-    once."""
+    once. `a`: the call of `tool` that keeps it, which says if its news can wait (standing_can_wait)."""
     for r in read_rows("SELECT * FROM standing WHERE agent=? AND kind=? AND scope=? AND ended IS NULL ORDER BY id",
                        (agent, fields["kind"], fields["scope"])):
         if plain_words(r["words"]) == plain_words(fields["words"]):
-            return f"{iref(r['id'])} already says this, and it stands. Nothing changed."
+            return (f"{iref(r['id'])} already says this, and it stands. "
+                    + (standing_news_now(agent, a, r["id"]) or "Nothing changed."))
+    own = fields["author_kind"] != "person"
+    can_wait, how = standing_can_wait(agent, a, tool, own, fields["scope"] == "team")
     t0 = now()
     with transaction():
-        item = standing_new_rows(agent, fields, task, t0)
+        item = standing_new_rows(agent, fields, task, t0, can_wait)
     standing_seen_here(agent, task, item)
     team = team_below(agent) if fields["scope"] == "team" else []
     return (f"Kept as {iref(item)}. It steers your work from now on" + (", and the work of your team" if team else "")
-            + ": every new session starts with it, and every other running session gets it as a message."
+            + f": every new session starts with it, and every other running session gets it as a message{how}."
             + (" The owner reads one line about it." if fields["author_kind"] == "person" else "")
             + (f" End it here with end_standing(id=\"{iref(item)}\", why=..., asked_by=\"M-<n>\") when the owner asks "
                f"in a message to you." if chat_context(agent) else      # a chat ends one on the owner's word alone
-               f" End it with end_standing(id=\"{iref(item)}\", why=...) when its author, a person whose role allows "
-               "it or the owner asks" + (", when it is reached" if fields["kind"] == "target" else "")
+               f" End it with end_standing(id=\"{iref(item)}\", why=...{', can_wait=...' if own and team else ''}) "
+               "when its author, a person whose role allows it or the owner asks"
+               + (", when it is reached" if fields["kind"] == "target" else "")
                + ", or when you wrote it whole into the place that its work reads, with that place in why.")
             + (f" It now reaches {len(team)} agent{'s' if len(team) != 1 else ''}: "
                f"{', '.join(shown_role(n) for n in team)}. An item for fewer of them goes to those agents, which keep "
@@ -2549,7 +2658,8 @@ def t_keep_instruction(agent, a):
                         "wish: give the words of their message, and name it in source (CM-<number>).")
     words, = pattern_line(str(a["words"]))      # B-790: after standing_source, which compares them as they were sent
     return standing_keep(agent, task, {"scope": scope, "kind": "instruction", "words": words, "author_kind": kind,
-                                       "author": author, "conversation": conversation, "message": message})
+                                       "author": author, "conversation": conversation, "message": message},
+                         a, "keep_instruction")
 
 
 def t_set_target(agent, a):
@@ -2577,7 +2687,7 @@ def t_set_target(agent, a):
     return standing_keep(agent, task, {"scope": scope, "kind": "target", "words": words, "measure": measure,
                                        "number": number, "due": due, "how": how, "check": check, "progress": progress,
                                        "author_kind": kind, "author": author, "conversation": conversation,
-                                       "message": message})
+                                       "message": message}, a, "set_target")
 
 
 def standing_change_said(old, new, asked_by):
@@ -2609,7 +2719,8 @@ def target_update(agent, item, a, task):
     else gave says -- its words, measure, number, date, how and check -- changes only on a message that asks for it,
     named in asked_by (AUTONOMY.md P3), and the owner reads a line about a change that a person asked for, as about a
     new item that a person gave (standing_change_said). New words with asked_by are part of that message, which then
-    is the item's source. Every other running session that the target steers gets it as it reads now."""
+    is the item's source. Every other running session that the target steers gets it as it reads now, at once or, with
+    can_wait, with its next read or fleet call: of a team's target too, a change without can_wait is told at once."""
     r = read_row("SELECT * FROM standing WHERE id=? AND kind='target'", (item,))
     if not r:
         raise ToolError(f"There is no target {iref(item)}.")
@@ -2654,8 +2765,8 @@ def target_update(agent, item, a, task):
     if progress is not None and change.get("check", r["check"]):
         raise ToolError(f"{iref(item)} takes its progress only from its check: leave progress out.")
     if not change and progress is None:
-        if given:
-            return f"{iref(item)} already says this. Nothing changed."
+        if given or can_wait_said(a) is False:
+            return f"{iref(item)} already says this. " + (standing_news_now(agent, a, item) or "Nothing changed.")
         raise ToolError("Give what changes: measure, number, due, how, check, words or progress.")
     guard(agent, *[str(v) for v in change.values()])
     source = None
@@ -2665,6 +2776,7 @@ def target_update(agent, item, a, task):
         source = (author, f"{SOURCE_PREFIX[kind]}-{message}")
         if "words" in change:           # the words are that message's now, so the item is its author's
             change.update(author_kind=kind, author=author, conversation=conversation, message=message)
+    can_wait, how = standing_can_wait(agent, a, "set_target", dict(r, **change)["author_kind"] != "person", False)
     t0 = now()
     with transaction():
         if change:
@@ -2679,12 +2791,14 @@ def target_update(agent, item, a, task):
             if said:
                 DB.execute("INSERT INTO owner_reports(text,about,created,agent,in_reply_to) VALUES(?,?,?,?,NULL)",
                            (said, f"standing {iref(item)} of {agent}", t0, manager_name()))
-            standing_news_rows(new, lambda reader, apart: standing_change_say(new, reader, t0, apart), agent, task,
-                               t0)
+            standing_news_rows(new, "changed", agent, task, t0, can_wait=can_wait)
             log_row(agent, f"changed {iref(item)}" + (f", as {source[0]} asked in {source[1]}" if source else ""))
     if change:
         standing_seen_here(agent, task, item)
+    now_told = "" if change else standing_news_now(agent, a, item)      # a progress alone is no news of its own
     return (f"{iref(item)} stands as: {new['words']} [{target_detail(new, t0)}]."
+            + (f" Every other running session that it steers is told{how}." if change and how else "")
+            + (f" {now_told}" if now_told else "")
             + (" The owner reads one line about the change." if source and source[0].startswith("P-") else ""))
 
 
@@ -2714,7 +2828,7 @@ def t_end_standing(agent, a):
                         f"{iref(item)} is {r['agent']}'s: ask {r['agent']} to end it, or {manager_name()}.")
     if r["ended"]:
         return (f"{iref(item)} already ended {ago(r['ended'])} ago, as {standing_who(r['ended_by'], agent)} asked. "
-                f"Nothing changed.")
+                + (standing_news_now(agent, a, item) or "Nothing changed."))
     chat, kpi = chat_context(agent), r["kind"] == "kpi"
     said = None
     if kpi:                         # 4.4: the owner's own message to the agent or above it (in a chat: to the chat)
@@ -2740,15 +2854,17 @@ def t_end_standing(agent, a):
         standing_source(agent, a.get("asked_by"), ending="own" if standing_own(agent, r) else True)[1] \
         if a.get("asked_by") not in (None, "") else agent
     named = SOURCE_REF.match(str(a.get("asked_by") or ""))      # checked above: the message that this end named
+    own = r["author_kind"] != "person" and not kpi
+    can_wait, how = standing_can_wait(agent, a, "end_standing", own, r["scope"] == "team")
     t0, reads = now(), save_provenance(agent)[1] if kpi else None    # it commits: before
     with transaction():
         standing_end_rows(r, agent, asked_by, why, t0, task,
-                          f"{named.group(1).upper()}-{named.group(2)}" if named else None)
+                          f"{named.group(1).upper()}-{named.group(2)}" if named else None, can_wait)
         if kpi:
             kpi_change_row(item, agent, f"ended: {why}", t0, reads, None, said)
     standing_seen_here(agent, task, item)
     return (f"{iref(item)} ended" + (f", as {standing_who(asked_by, agent)} asked" if asked_by != agent else "")
-            + ". New sessions no longer start with it, and every other running session it steered is told"
+            + f". New sessions no longer start with it, and every other running session it steered is told{how}"
             + (", and the owner reads one line about it." if r["author_kind"] == "person" else ".") + unchecked)
 
 

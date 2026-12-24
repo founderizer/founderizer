@@ -1103,6 +1103,45 @@ class NotesPaging(Upkeep):
         code, data = self.owner("/ui/notes/vps/restore", revision=1)              # older than any first page
         self.assertEqual((code, data["revision"], data["restored"]), (200, 13, 1), data)
 
+    def mixed(self):
+        """people.apart on, and the notes of two people's work and of the agent's own, written in turns: each one's
+        [(revision, text)], newest first, by the person (None: the agent's own). Each one's revisions start at 1."""
+        self.apart()
+        written = {7: [], 8: [], None: []}
+        with hub.LOCK, hub.transaction():
+            for person in (7, None, 8, 7, 8, None, 7, 7, 8, None, 7, 8, None, 7, 8):
+                self.clock += 60
+                own = written[person]
+                own.insert(0, (len(own) + 1, f"Notes of {person}, version {len(own) + 1}."))
+                hub.notes_save("vps", own[0][1], "work", "vps", self.clock, task=self.task, person=person)
+        return written
+
+    def two_pages(self, page, own):
+        """The two pages of 3 that page(**paging) gives hold the versions of `own`, and nothing of anybody else's."""
+        cursor = own[2][0]
+        for paging, versions, following in (({"limit": 3}, own[:3], cursor),
+                                            ({"limit": 3, "before_revision": cursor}, own[3:], None)):
+            shown = page(**paging)
+            self.assertEqual([(v["revision"], v["text"]) for v in shown["versions"]], versions, paging)
+            self.assertEqual((shown["total_versions"], shown["next_before_revision"]), (len(own), following), paging)
+            self.assertEqual((shown["revision"], shown["text"]), own[0], paging)
+
+    def test_the_pages_of_a_persons_notes_hold_and_count_that_persons_only_with_people_apart_on(self):
+        """The bug: the count or the page reads the versions of another person, or of the agent's own notes."""
+        written = self.mixed()
+        self.assertEqual({person: len(own) for person, own in written.items()}, {7: 6, 8: 5, None: 4})
+        for person in (7, 8):                       # 7's second page is full, and still the last one
+            with self.subTest(person=person):
+                self.two_pages(lambda **paging: hub.notes_view("vps", person, **paging), written[person])
+
+    def test_the_owners_pages_of_the_agents_own_notes_hold_and_count_no_persons_with_people_apart_on(self):
+        """The bug: the owner's route shows or counts versions of the notes of a person's work."""
+        def page(**paging):
+            code, data = self.page(urllib.parse.urlencode(paging))
+            self.assertEqual(code, 200, data)
+            return data
+        self.two_pages(page, self.mixed()[None])
+
 
 class MemoryPaging(Upkeep):
     def page(self, query):

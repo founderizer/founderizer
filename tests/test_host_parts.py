@@ -8448,30 +8448,39 @@ class ReleaseHealth(unittest.TestCase):
 
     def test_an_answer_that_http_cannot_read_is_an_unhealthy_one(self):
         """A status line that is not HTTP, and a chunk size of -2**64, which raised OverflowError past the rollback (a
-        review of 20 November 2026)."""
-        for answer, words in ((b"NOT HTTP\r\n\r\n", "an answer that is not HTTP"),
+        review of 20 November 2026). A newer Python refuses such a size itself, as an answer that is not HTTP."""
+        not_http, unread = "an answer that is not HTTP", "an answer that the check cannot read"
+        for answer, words in ((b"NOT HTTP\r\n\r\n", (not_http,)),
                               (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-10000000000000000\r\n",
-                               "an answer that the check cannot read")):
+                               (not_http, unread))):
             port, asked = self.serve(lambda handler, answer=answer: handler.wfile.write(answer))
             with self.subTest(answer=answer):
                 self.assertFalse(REL.healthy(port, "/api/health", "a" * 40, wait=0))
                 self.assertEqual(asked, ["/api/health"])
-                self.assertEqual(REL.last_answer(), f" (its last answer: {words})")
+                self.assertIn(REL.last_answer(), [f" (its last answer: {one})" for one in words])
+        # The reader's own fault, on every Python
+        port, _ = self.serve(lambda handler: handler.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+        with patch.object(http.client.HTTPResponse, "read1", side_effect=OverflowError):
+            self.assertFalse(REL.healthy(port, "/api/health", "a" * 40, wait=0))
+        self.assertEqual(REL.last_answer(), f" (its last answer: {unread})")
 
     def test_a_chunk_of_any_size_reads_no_more_than_the_first_bytes(self):
         """read() takes a chunk's size as the answer gives it, and a size of -1 read to the end of the answer, in
         root's memory (a review of 20 November 2026: 256 MiB in a tenth of a second). The check reads one buffer at a
-        time, up to HEALTH_MAX, so the sha after them is not read, and an answer that stays open holds nothing."""
-        def endless(handler):
-            handler.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-1\r\n" + b"x" * (72 * 1024) +
-                                b"a" * 40)
-            handler.wfile.flush()
-            self.stop.wait(30)
-        port, _ = self.serve(endless)
-        with patch.object(REL, "HEALTH_TRY", 3):
-            self.assertFalse(REL.healthy(port, "/api/health", "a" * 40, wait=0))
-        self.assertEqual(REL.last_answer(),
-                         " (its last answer: HTTP 200 without the release's sha in its first 64 KiB)")
+        time, up to HEALTH_MAX, so the sha after them is not read, and an answer that stays open holds nothing. A newer
+        Python refuses a size of -1 itself; a size of 2 GiB is one that each Python takes."""
+        bounded = " (its last answer: HTTP 200 without the release's sha in its first 64 KiB)"
+        for size, words in ((b"-1", (bounded, " (its last answer: an answer that is not HTTP)")),
+                            (b"7fffffff", (bounded,))):
+            def endless(handler, size=size):
+                handler.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + size + b"\r\n" +
+                                    b"x" * (72 * 1024) + b"a" * 40)
+                handler.wfile.flush()
+                self.stop.wait(30)
+            port, _ = self.serve(endless)
+            with self.subTest(size=size), patch.object(REL, "HEALTH_TRY", 3):
+                self.assertFalse(REL.healthy(port, "/api/health", "a" * 40, wait=0))
+                self.assertIn(REL.last_answer(), words)
 
     def test_one_slow_answer_ends_at_its_own_time(self):
         """A byte now and then never meets the socket's timeout of one read, so only the request's own time ends it."""

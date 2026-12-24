@@ -36,12 +36,22 @@ def setUpModule():
     scratch_home()      # no test of this file reads or writes the real ~/.fleet (leftovers.scratch_home)
 
 
+def end_server():
+    """End the tmux server of this file and wait until it has ended. kill-server returns before that, and a new-session
+    that meets the old server on this socket gets "server exited unexpectedly" (192 of 200 tries, tmux 3.4)."""
+    ask = lambda *args: subprocess.run(["tmux", "-S", SOCKET, *args], capture_output=True, text=True).stdout.strip()
+    pid, deadline = ask("display-message", "-p", "#{pid}"), time.monotonic() + 10
+    ask("kill-server")
+    while pid.isdigit() and not fleet.process_gone(int(pid)) and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+
 @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
 class HelperSession(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="fleet-helper-session-")
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.addCleanup(subprocess.run, ["tmux", "-S", SOCKET, "kill-server"], capture_output=True)
+        self.addCleanup(end_server)
         real = fleet.tmux
         for p in (patch.object(fleet, "tmux", lambda *args, **kw: real("-S", SOCKET, *args, **kw)),
                   # the tmux server starts the login shell of the person who runs the test in its first window: with

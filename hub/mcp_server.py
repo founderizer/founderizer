@@ -1780,6 +1780,10 @@ TOOLS = [
                   "description": "agent: it steers you; team: it steers you and every agent of your team"},
         "source": {"type": "string", "description": "The message the words came from: M-12 (the owner's) or "
                                                     "CM-41 (a person's)"},
+        "can_wait": {"type": "boolean", "description": "false for a hold or a safety limit: the other sessions that it "
+                                                       "steers hear of it at once, also in mid-step. true for a plain "
+                                                       "rule: with their next read or fleet call. Required for scope "
+                                                       "team, else false. What a person gave is told at once"},
         "task_id": TASK_ID}, ["words", "scope"])),
     ("all", "set_target", t_set_target,
      "Keep a standing target: what to reach, as a measure, a number, a date and how it is measured, from your own data "
@@ -1804,6 +1808,9 @@ TOOLS = [
         "asked_by": {"type": "string", "description": "With id: the message that asks for the change, M-12 or "
                                                       "CM-41. New words are its own words"},
         "progress": {"type": "number", "description": "Where it stands now, for a target with no check"},
+        "can_wait": {"type": "boolean", "description": "true: the other sessions hear of it, or of its change, with "
+                                                       "their next read or fleet call. false: at once. Required for a "
+                                                       "new one of scope team, else false"},
         "task_id": TASK_ID})),
     ("all", "set_kpi", t_set_kpi,
      "Set, change or link a KPI of an agent below you: one to three each, a number "
@@ -1837,6 +1844,9 @@ TOOLS = [
      S({"id": {"type": "string", "description": "The item, for example I-7"},
         "why": {"type": "string", "description": "Why it ends, in one line: the owner reads it"},
         "asked_by": {"type": "string", "description": "The message that asked for its end: M-12 or CM-41"},
+        "can_wait": {"type": "boolean", "description": "false for the end of a hold or a safety limit: the other "
+                                                       "sessions hear of it at once. true for a plain rule: with their "
+                                                       "next read or fleet call. Required for scope team, else false"},
         "task_id": TASK_ID}, ["id", "why"])),
     ("all", "see_standing", t_see_standing,
      "See the standing items that steer you now: your own and your leads' items for their team. A lead also sees the "

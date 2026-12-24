@@ -803,7 +803,7 @@ class StartText(Kpis):
         self.assertIn(", off target. Most tickets", text)
         self.assertEqual(text.count("A KPI measures your work and never limits it"), 1)
         self.assertNotIn("end_standing", text)
-        self.ok("lead", "keep_instruction", words="Answer in Spanish.", scope="team")
+        self.ok("lead", "keep_instruction", words="Answer in Spanish.", scope="team", can_wait=False)
         self.assertIn("end_standing, never a KPI", hub.standing_start_text("hand"))
         closed, _ = self.set_kpi("lead", "closed", measured_by="lead")
         own = self.rule("lead")

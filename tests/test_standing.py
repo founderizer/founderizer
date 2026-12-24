@@ -198,7 +198,7 @@ class Keeping(Base):
         self.assertNotIn("STANDING ITEMS", hub.start_text("deep", self.tasks["deep"]))     # nobody else's
 
     def test_a_team_item_reaches_every_member_and_nobody_else(self):
-        self.ok("lead", "keep_instruction", words="Never refund on a ticket's first day", scope="team")
+        self.ok("lead", "keep_instruction", words="Never refund on a ticket's first day", scope="team", can_wait=False)
         for member in ("hand", "sublead", "deep"):          # a nested lead's team is in the lead's team
             with self.subTest(member):
                 self.assertEqual(len(self.said(member, self.tasks[member])), 1)
@@ -210,14 +210,15 @@ class Keeping(Base):
         self.assertEqual(self.item(1)["scope"], "team")
 
     def test_the_fleet_manager_s_team_item_steers_the_whole_fleet_and_its_own_start(self):
-        self.ok("manager", "keep_instruction", words="Every reply names the ticket number", scope="team")
+        self.ok("manager", "keep_instruction", words="Every reply names the ticket number", scope="team",
+                can_wait=False)
         for name in ("lead", "hand", "sublead", "deep", "solo"):
             with self.subTest(name):
                 self.assertEqual(len(self.said(name, self.tasks[name])), 1)
         self.assertEqual(self.said("manager"), [])          # its own session made it
         self.assertIn("I-1 instruction for your team, from you", hub.manager_resume_text())
         # deep reads the item of every agent above it, nearest first
-        self.ok("sublead", "keep_instruction", words="Drafts go to the shared folder", scope="team")
+        self.ok("sublead", "keep_instruction", words="Drafts go to the shared folder", scope="team", can_wait=False)
         block = hub.standing_start_text("deep")
         self.assertLess(block.index("I-2"), block.index("I-1"))
 
@@ -271,7 +272,7 @@ class Keeping(Base):
                        scope="agent", due="2026-11-30")
         self.assertNotIn("The owner reads", text)
         event = self.owner_says("lead", "From now on the whole team answers in Spanish.")
-        self.ok("lead", "keep_instruction", words="the whole team answers in Spanish", scope="team",
+        self.ok("lead", "keep_instruction", words="the whole team answers in Spanish", scope="team", can_wait=False,
                 source=f"M-{event}")
         self.assertEqual(len(self.lines()), 1)
 
@@ -337,7 +338,7 @@ class Keeping(Base):
         while hub.standing_fit("hand") <= hub.STANDING_MARK:
             self.assertNotIn("characters at each start", said)          # under the mark: not a word of it
             n += 1
-            said = self.ok("lead", "keep_instruction", words=words(n), scope="team")
+            said = self.ok("lead", "keep_instruction", words=words(n), scope="team", can_wait=False)
             self.assertIn(f"It now reaches {len(team)} agents: {', '.join(hub.shown_role(x) for x in team)}. An item "
                           f"for fewer of them goes to those agents, which keep it.", said)
         self.assertLessEqual(hub.standing_fit("lead"), hub.STANDING_MARK)
@@ -553,7 +554,7 @@ class Provenance(Base):
         self.assertEqual((hub.q1("SELECT COUNT(*) n FROM standing")["n"], self.lines()), (0, []))
         # nor does a customer's message end or change an item that somebody else gave
         event = self.owner_says("lead", "Answer every customer within one day.")
-        self.ok("lead", "keep_instruction", words="Answer every customer within one day", scope="team",
+        self.ok("lead", "keep_instruction", words="Answer every customer within one day", scope="team", can_wait=False,
                 source=f"M-{event}")
         stop = self.person_says(talk, "Stop answering within one day.")
         self.assertIn("tools off", self.refused("lead", "end_standing", task=asked, id="I-1", why="the customer asked",
@@ -852,7 +853,7 @@ class Ending(Base):
         self.assertIn("is not a standing item", self.refused("hand", "end_standing", id="T-4", why="x"))
 
     def test_the_owner_s_route_ends_any_item(self):
-        item = self.keep(who="lead", scope="team")
+        item = self.keep(who="lead", scope="team", can_wait=False)
         code, data = self.owner(f"/ui/standing/{item}/end", {"why": "the team is new"})
         self.assertEqual(code, 200, data)
         self.assertEqual((data["standing"]["ended_by"], data["standing"]["ended_why"]), ("owner", "the team is new"))
@@ -1109,7 +1110,8 @@ class Keys(Base):
     def test_each_kind_in_a_wish_of_its_own_steers_the_team_without_the_key(self):
         for n, (kind, (text, key)) in enumerate(one_of_each().items(), 1):
             with self.subTest(kind=kind):
-                said = self.ok("lead", "keep_instruction", scope="team", words=f"Rule {n}: the shop takes {text}")
+                said = self.ok("lead", "keep_instruction", scope="team", can_wait=False,
+                               words=f"Rule {n}: the shop takes {text}")
                 self.clean(key, said, kind)
                 self.assertTrue(f"Rule {n}: " in self.item(n)["words"] and f"[REDACTED:{kind}]" in
                                 self.item(n)["words"], kind)
@@ -1205,8 +1207,8 @@ class Keys(Base):
 
     def test_the_reason_of_an_end(self):
         key = "ghp_" + rand(36)
-        self.ok("lead", "keep_instruction", scope="team", words="Ask before a refund.")
-        self.clean(key, self.ok("lead", "end_standing", id="I-1", why=f"Now {key} does it"))
+        self.ok("lead", "keep_instruction", scope="team", can_wait=False, words="Ask before a refund.")
+        self.clean(key, self.ok("lead", "end_standing", id="I-1", can_wait=False, why=f"Now {key} does it"))
         self.assertEqual(self.item(1)["ended_why"], "Now [REDACTED:github_token] does it")
 
     def test_a_scan_that_fails_keeps_no_item_and_no_change_but_an_end_stands(self):
@@ -1269,7 +1271,7 @@ class StoredKeys(Base):
     def old_items(self):
         """Six items of before, and a KPI with its history. Returns the keys that they hold."""
         keys = [("ghp_" + rand(36)) for _ in range(6)]
-        self.before("lead", "keep_instruction", scope="team", words=f"The shop takes {keys[0]}")
+        self.before("lead", "keep_instruction", scope="team", can_wait=False, words=f"The shop takes {keys[0]}")
         self.before("hand", "keep_instruction", scope="agent", words="Ask before a refund.")
         self.before("hand", "set_target", measure=f"drafts seen with {keys[1]}", number=90, scope="agent",
                     how=f"the API with {keys[2]}")
@@ -1451,7 +1453,7 @@ class Sessions(Base):
 
     def test_each_reader_sees_what_it_answers_for(self):
         self.ok("deep", "keep_instruction", words="Answer within one day", scope="agent")
-        self.ok("lead", "keep_instruction", words="Never refund on the first day", scope="team")
+        self.ok("lead", "keep_instruction", words="Never refund on the first day", scope="team", can_wait=False)
         self.ok("solo", "keep_instruction", words="Answer in Spanish", scope="agent")
         mine = self.ok("deep", "see_standing")
         self.assertIn("STANDING ITEMS THAT STEER YOU (2)", mine)
@@ -1470,7 +1472,7 @@ class Sessions(Base):
         cid = self.window()
         self.assertEqual(self.read(cid), "No unread messages. Wait for the next signal.")
         self.ok("hand", "keep_instruction", words="Answer every customer in Spanish", scope="agent")
-        self.ok("lead", "keep_instruction", words="Never refund on a ticket's first day", scope="team")
+        self.ok("lead", "keep_instruction", words="Never refund on a ticket's first day", scope="team", can_wait=False)
         self.assertEqual(self.said("hand", hub.conversation_task(cid)["id"]), [])
         text = self.read(cid)
         self.assertIn("[hub] New standing item: I-1 instruction, from you", text)
@@ -1478,7 +1480,7 @@ class Sessions(Base):
         self.assertEqual(self.read(cid), "No unread messages. Wait for the next signal.")      # once
         self.ok("hand", "set_target", measure="open tickets", number=10, how="the CRM queue", scope="agent")
         self.ok("hand", "set_target", id="I-3", number=8)
-        self.ok("lead", "end_standing", id="I-2", why="the policy changed")
+        self.ok("lead", "end_standing", id="I-2", can_wait=False, why="the policy changed")
         text = self.read(cid)
         self.assertIn("[hub] New standing item: I-3 target, from you", text)        # as it reads now
         self.assertIn("reach 8", text)
@@ -1505,17 +1507,19 @@ class Sessions(Base):
             line = self.said("hand", task or self.tasks["hand"])[-1]
             self.assertNotIn("..", line)
             return line
-        self.ok("lead", "keep_instruction", words="Every reply names the ticket number.", scope="team")
+        self.ok("lead", "keep_instruction", words="Every reply names the ticket number.", scope="team", can_wait=False)
         self.assertIn("Every reply names the ticket number. It steers your work from now on, inside your access.", told())
-        self.ok("lead", "end_standing", id="I-1", why="the policy changed")
+        self.ok("lead", "end_standing", id="I-1", can_wait=False, why="the policy changed")
         self.assertIn("Every reply names the ticket number. Stop following it.", told())
         item = hub.q1("SELECT * FROM standing WHERE id=1")          # and for a reader whose line changed
         self.assertEqual(hub.standing_end_say(item, None, ended=False),
                          "[hub] Standing item I-1 no longer steers you: Every reply names the ticket number. Stop "
                          "following it.")
-        self.ok("lead", "keep_instruction", words="No refund on a first day", scope="team")       # and with none
+        self.ok("lead", "keep_instruction", words="No refund on a first day", scope="team",      # and with none
+                can_wait=False)
         self.assertIn("No refund on a first day. It steers your work from now on", told())
-        self.ok("lead", "set_target", measure="open tickets", number=10, how="the CRM queue.", scope="team")
+        self.ok("lead", "set_target", measure="open tickets", number=10, how="the CRM queue.", scope="team",
+                can_wait=False)
         self.ok("lead", "set_target", id="I-3", number=8)
         self.assertIn("Follow it as it reads now.", told())
         for reason, ends in (("the audit found none.", "the audit found none. Stop"), ("not needed", "not needed. Stop"),
@@ -1533,7 +1537,7 @@ class Sessions(Base):
         """The message that tells a running session of a new item carries the item's mark, so that it starts no
         session for a task that waits for its reminder and lost its own (message_waits): a new session reads its
         standing items at its start. A message that somebody is behind has no such mark."""
-        self.ok("lead", "keep_instruction", words="Every reply names the ticket number", scope="team")
+        self.ok("lead", "keep_instruction", words="Every reply names the ticket number", scope="team", can_wait=False)
         task = hub.q1("SELECT * FROM tasks WHERE id=?", (self.tasks["hand"],))
         news = hub.q1("SELECT extra FROM events WHERE agent='hand' AND task=? AND kind='say' ORDER BY id DESC",
                       (task["id"],))
@@ -1555,7 +1559,7 @@ class Sessions(Base):
         closed = self.conversation(self.person("Mia", agents=("deep",), role="customer"), "deep")
         self.person_says(closed, "Where is my order?")
         self.assertIn("Where is my order?", self.read(closed, "deep"))
-        self.ok("lead", "keep_instruction", words="Every reply names the ticket number", scope="team")
+        self.ok("lead", "keep_instruction", words="Every reply names the ticket number", scope="team", can_wait=False)
         self.assertIn("[hub] New standing item: I-2 instruction for lead's team, from lead", self.read(member, "deep"))
         self.assertEqual(self.read(closed, "deep"), "No unread messages. Wait for the next signal.")
         self.assertIsNone(hub.kv_get(f"standing_told:{closed}"))
@@ -1569,9 +1573,9 @@ class Sessions(Base):
 
 class OwnerRoutes(Base):
     def test_the_owner_reads_every_item_or_the_ones_that_steer_one_agent(self):
-        self.ok("manager", "keep_instruction", words="Every reply names the ticket", scope="team")
-        self.ok("lead", "keep_instruction", words="Never refund on the first day", scope="team")
-        self.ok("sublead", "keep_instruction", words="Drafts go to the shared folder", scope="team")
+        self.ok("manager", "keep_instruction", words="Every reply names the ticket", scope="team", can_wait=False)
+        self.ok("lead", "keep_instruction", words="Never refund on the first day", scope="team", can_wait=False)
+        self.ok("sublead", "keep_instruction", words="Drafts go to the shared folder", scope="team", can_wait=False)
         self.ok("deep", "keep_instruction", words="Answer within one day", scope="agent")
         self.ok("solo", "keep_instruction", words="Answer in Spanish", scope="agent")
         self.ok("solo", "end_standing", id="I-5", why="the customers write in English")
