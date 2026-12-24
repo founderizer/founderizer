@@ -4834,6 +4834,65 @@ def store_key_words(passed):
         ", ".join(f"N-{need} (store item {remote})" for need, remote in said)
 
 
+# Two new key objects that the owner's card can let in with no signed record (T-15906, 23 December 2026). The records
+# above wait for a build of the owner's Mac app that has no date, and two keys of one fleet must be replaced before
+# it. So a commit that adds one of these two ExternalSecrets is the owner's card and no refusal. It never passes by
+# itself, and no other key ever comes in by this table: the way of each other one is the owner's key card.
+# - A row is one whole object in one place: the repository (in small letters: GitHub reads its name in any case), the
+#   folder of the file, the namespace, the name of the ExternalSecret and of its Secret, the key in it, the store's
+#   kind and name, and the store's item. The rest of the object is store_key_of's closed form, by that very function.
+# - This file is published and the names are one fleet's own, so a row is the SHA-256 of the JSON list of those eight
+#   texts. The names, and the check that the digests are exactly theirs, are in a test that is not published.
+# - What the table gives up is the plain mark (card_key_place): the box did not find that each source of the
+#   repository names its type, so git does not prove how the cluster applies the folder. With it goes the wait for a
+#   fixed source that no apply brought to the cluster (sources_due), which is about the same type. An agent reads the
+#   type live in the hour before the commit. The card says so each time, also for a file with the mark: no row rests
+#   on it.
+# - The commit holds new files of these objects and nothing else (key_card): one file, or both. The card names the
+#   objects alone, so nothing that it does not say comes with its yes.
+# - A row counts for a NEW object only (record_at_head). When both objects are at HEAD, both keys are proven live and
+#   the old ones are ended, the table has no work left and goes out, with its functions and its tests.
+CARD_KEYS = ("5e2df1c713d8b95fbd69aa5b36f333e0abf1c892e7db1f98cdd1b3d110f78646",
+             "c51a37c92b7293f251aedaff8b81b7523c67b0a66a85558723017b8bb869d562")
+CARD_KEY_UNSURE = "git does not prove how the cluster applies the folder"
+KEY_ALONE = "a new key object that the owner decides on a card comes in a commit of its own: new files that hold " \
+            "such objects and nothing else"
+
+
+def card_key_place(report, info):
+    """True when a row of CARD_KEYS can count in one file of a commit: store_key_place without its last condition, the
+    plain mark. The box read the tree, no reader of it takes a file in a way that the box cannot follow, and none of
+    the charts and Kustomize folders that the box follows reads the file, a Component included (built; the file's
+    units do not name each of them, and an older box does not say it). What only the plain mark knows stays open:
+    that the source of the folder names the directory type. Where it names none, the cluster chooses by what the
+    folder holds: with a chart or any kustomization in it the file is built, and with a plugin of the cluster's own
+    the box knows nothing. Nor does it know a build of another folder that takes this one by an address, or one of
+    another repository. CARD_KEY_UNSURE says so on the card, and an agent reads the type and the folder's files right
+    before the commit, and after it that each object is in one place only."""
+    return isinstance(report, dict) and report.get("any_file") is False and isinstance(info, dict) and \
+        info.get("built") is False
+
+
+def card_key_of(o, repo, path):
+    """The words of the owner's card for an object that is exactly one row of CARD_KEYS, in a file of the row's folder
+    of the row's repository, or None. The form of the object is store_key_of's, asked with a record of the object's
+    own fields; what that record does not hold (the key in the Secret, the repository, the folder) is in the row."""
+    try:
+        meta, store, entry = o["metadata"], o["spec"]["secretStoreRef"], o["spec"]["data"][0]
+        own = {"namespace": meta["namespace"], "name": meta["name"], "store": store["name"],
+               "store_kind": store["kind"], "remote": entry["remoteRef"]["key"]}
+    except (KeyError, IndexError, TypeError):
+        return None
+    if store_key_of(o, [own]) is None:
+        return None
+    key = entry["secretKey"]
+    row = [repo.lower(), path.rpartition("/")[0], own["namespace"], own["name"], key, own["store_kind"], own["store"],
+           own["remote"]]
+    if hashlib.sha256(json.dumps(row).encode()).hexdigest() not in CARD_KEYS:
+        return None
+    return f"a new ExternalSecret: {own['namespace']}/{own['name']} key {key}, store item {own['remote']}"
+
+
 def tree_secrets(report):
     """{(group, namespace, name)} of the ExternalSecrets that the render box found in the whole tree at HEAD
     (door_render.head_secrets), or None: no report, an older box that gives no list, a tree that the box could not
@@ -4861,7 +4920,7 @@ def record_at_head(o, named_at_head, elsewhere):
 
 
 def secret_rule(before, after, where, named=True, pool=None, words=None, card_at=None, after_all=None,
-                rendered=None, basis=None, keys=None, passed=None, elsewhere=None):
+                rendered=None, basis=None, keys=None, passed=None, elsewhere=None, table=None, asked=None):
     """The rule of references to Secrets on the objects of one place (A2 to A6). before: [(object, namespace)] at HEAD;
     after: [(object, namespace)] after the commit. where: the place, as the words name it. named: False for a render,
     whose objects the words never name, and whose Secret and key they name only where it is one of words, the words
@@ -4874,10 +4933,12 @@ def secret_rule(before, after, where, named=True, pool=None, words=None, card_at
     owner's key records, as a function (store_key_records), or None for none; passed: a list that gets (the object or
     None for a reference, the record) of each new ExternalSecret and each new reference that a record passes.
     elsewhere: the ExternalSecrets of the whole tree at HEAD (tree_secrets), which no record passes, or None for a
-    tree that nobody read, where no record passes an object: a caller that gives none read no tree. (why or
+    tree that nobody read, where no record passes an object: a caller that gives none read no tree. table: the words
+    of an object that is a row of CARD_KEYS, as a function (card_key_of), or None for a place where none counts;
+    asked: a list that gets (the object, those words) of each one, which is the owner's to decide and no pass. (why or
     None, [(form, words)] of each new reference of a pod, which is the owner's to decide)."""
     records = keys or (lambda: [])
-    passed = [] if passed is None else passed
+    passed, asked = [] if passed is None else passed, [] if asked is None else asked
     if basis is None:
         basis = rule_basis(before, pool, after if after_all is None else after_all)
     heads = basis["heads"]
@@ -4890,10 +4951,14 @@ def secret_rule(before, after, where, named=True, pool=None, words=None, card_at
     # the files of the commit alone (record_at_head): a copy of an object in a new file leaves its old file alone.
     named_at_head = {key for key, _place in heads}
     for form, o, new in held_objects(before, after, rendered, heads):
-        key = store_key_of(o, records()) if new and form == "an external-secrets kind" and \
-            not record_at_head(o, named_at_head, elsewhere) else None
+        fresh = new and form == "an external-secrets kind" and not record_at_head(o, named_at_head, elsewhere)
+        key = store_key_of(o, records()) if fresh else None
         if key:
             passed.append((o, key))     # the object of an owner's key record: it passes with no card
+            continue
+        row = table(o) if fresh and table else None
+        if row:
+            asked.append((o, row))      # one of the two objects of CARD_KEYS: the owner's card, and never a pass
             continue
         if new:
             return f"{where}: {form}" + ("" if named else ", more than at HEAD") + ", which no commit passes", []
@@ -5022,6 +5087,18 @@ def rendered_by(report, repo, revisions=lambda: {None, "", "HEAD"}):
         root = root if root not in ("", ".") else "."
         return any(u.get("root") == root and app in (u.get("apps") or []) for u in units)
     return test
+
+
+def key_card(asked, alone, target, plan):
+    """The owner's card for the new objects of CARD_KEYS in a commit (asked: the words of each, card_key_of), or a
+    refusal. alone: the commit is new files of such objects and nothing else, one key's or both keys'. With any other
+    change beside them the card would not say all that its yes lets in, so there is none."""
+    if not alone:
+        return refused(KEY_ALONE, target=target)
+    if len(set(asked)) < len(asked):
+        return refused("the commit holds the same new ExternalSecret more than once", target=target)
+    return Decision("full", f"{'; '.join(asked + [CARD_KEY_UNSURE])}: a new key object, which is the owner's to decide, "
+                    f"once for each change", target=target, plan=plan, window="deploy")
 
 
 def reference_card(cards, target, plan, lead=0):
@@ -5224,6 +5301,7 @@ def gitops_files(lookups, op, target, plan, files, report):
             after_all += namespaced(docs if read is None else read, path)
     own, cards, basis = None, [], None
     keys, passed = store_key_records(lookups, target), []
+    asked, alone = [], set()     # the words of each new object of CARD_KEYS, and the new files with nothing else
     for path, data, mode in files:
         if data is None:
             own = own or f"{path} is deleted"
@@ -5301,19 +5379,24 @@ def gitops_files(lookups, op, target, plan, files, report):
                 return refused(f"{path} holds a Secret object", target=target)
             if reading and reading[0] is not None:
                 basis = basis or rule_basis(before_all, None, after_all)       # once for the commit
-                mine = []
+                mine, rows = [], []
                 why, found = secret_rule(before_all, namespaced(reading[0], path), path, after_all=after_all,
                                          rendered=lambda source, o, path=path: rendered(source, app_key(path, o)),
                                          basis=basis, keys=keys if store_key_place(report, info) else None,
-                                         passed=mine, elsewhere=tree_secrets(report))
+                                         passed=mine, elsewhere=tree_secrets(report), asked=rows,
+                                         table=(lambda o, path=path: card_key_of(o, target.partition(":")[2], path))
+                                         if card_key_place(report, info) else None)
                 if why:
                     return refused(why, target=target)
                 cards += [card for _form, card in found]
                 passed += mine
+                asked += [words for _object, words in rows]
+                if old is None and rows and len(rows) == len(reading[0]):
+                    alone.add(path)
                 # The objects of a key record (in a file of a plain folder alone: store_key_place), each checked
-                # whole (store_key_of): a document of its own, which is
+                # whole (store_key_of), and those of CARD_KEYS: a document of its own, which is
                 # no part of the count of the objects, and one more of the operator's kinds in the count of the text
-                own_keys = {id(o) for o, _record in mine if o is not None}
+                own_keys = {id(o) for o, _said in mine + rows if o is not None}
                 if own_keys - {id(d) for d in reading[0]}:
                     return refused(f"{path}: {KEY_IN_LIST}", target=target)
                 # The references are the rule's: today's text without their three forms, and the objects with each
@@ -5435,6 +5518,8 @@ def gitops_files(lookups, op, target, plan, files, report):
     # the door's record names each key record that let an object or a reference through, first in its words, and a
     # card's references after them: the card counts those words too (too many records are refused below, whole)
     lead = f"{store_key_words(records)}: " if records and store_keys_used(records) <= STORE_KEYS_COMMIT else ""
+    if asked:       # (the cards: a reference that only a render shows is in no file of the commit)
+        return key_card(asked, not cards and all(path in alone for path, _data, _mode in files), target, plan)
     d = reference_card(cards, target, plan, len(lead)) if cards else \
         Decision("own", own, target=target, plan=plan, window="deploy") if own else \
         Decision("rule", "a listed GitOps change", target=target, plan=plan, window="deploy")

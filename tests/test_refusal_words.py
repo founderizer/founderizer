@@ -362,7 +362,7 @@ SITES = {
     'ui_events': {'hub_changed': 1, 'no_such_task': 1},
     'ui_github_repos': {'hub_changed': 1},
     'ui_google_connect': {'google_no_client': 1, 'google_no_secret': 1},
-    'ui_google_finish': {'connect_stale': 1, 'google_refused': 1, 'google_revoked_during': 1},
+    'ui_google_finish': {'connect_stale': 1, 'google_refused': 2, 'google_revoked_during': 1},
     'ui_goal': {'hub_changed': 1},
     'ui_health': {'hub_changed': 1},
     'ui_history': {'hub_changed': 1},
@@ -686,7 +686,7 @@ class Places(unittest.TestCase):
                 for function, codes in sorted(SITES.items()) for code, count in sorted(codes.items())
                 if found.get(function, {}).get(code, 0) < count]
         self.assertEqual(lost, [])
-        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 261)
+        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 262)
 
     def test_the_english_of_a_sentence_of_the_table_is_written_nowhere_else_in_hub_py(self):
         """One code for each sentence: a place that writes the sentence by hand again has no code. A new place of one

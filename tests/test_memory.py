@@ -76,7 +76,7 @@ def at(text, zone=MADRID):
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
     for cls in (Writing, Reading, Removal, Closest, CloseFromWork, Duplicates, OrderBlocks, LegacyWire, NotesPaging,
-                MemoryPaging, OwnerMcpNotes, Keeping, Evidence, Review, Dream, OldRows, Migration,
+                MemoryPaging, OwnerMcpNotes, Descriptions, Keeping, Evidence, Review, Dream, OldRows, Migration,
                 StartText, KnowledgeWrite, Keys, Shown, NotesBase, NotesAtStart, Outside):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
@@ -1292,6 +1292,20 @@ class OwnerMcpNotes(unittest.TestCase):
         self.assertEqual(sent[2][1], {})                    # lessons has no default: the newest 200 of before
 
 
+class Descriptions(Upkeep):
+    SAID = ("Only a new, reusable fact or trap not already in memory or repo docs — leave blank on most tasks; skip "
+            "one-off run logs.")
+
+    CASE = ("Only a new, reusable fact or trap not already in memory or repo docs — leave blank on most cases; skip "
+            "one-off run logs. It is kept as a claim that this key does not come back, and marked contradicted if it "
+            "does.")
+
+    def test_learned_says_when_to_leave_it_blank_and_a_case_keeps_it_as_a_claim(self):
+        for tool, said in (("deliver_result", self.SAID), ("close_case", self.CASE)):
+            schema = next(t for t in hub.tools_for("vps") if t["name"] == tool)["inputSchema"]
+            self.assertEqual(schema["properties"]["learned"]["description"], said, tool)
+
+
 class Keeping(Base):
     def test_no_row_of_memory_is_deleted_but_a_removed_persons_own(self):
         """Two rules. Phase 1 of AUTONOMY.md P7 keeps the row of a removed lesson: a purge is a later choice. And
@@ -1470,8 +1484,8 @@ class Evidence(Base):
         for gone in ("nothing will ask again", "the same hours", "wasted hours"):
             self.assertNotIn(gone, deliver["description"])
         self.assertIn("how you know it", deliver["description"])
-        self.assertIn("how you know it", deliver["inputSchema"]["properties"]["learned"]["description"])
-        self.assertIn("how you know it", tools["close_case"]["inputSchema"]["properties"]["learned"]["description"])
+        for tool, most in ((deliver, "tasks"), (tools["close_case"], "cases")):   # when to leave it blank
+            self.assertIn(f"leave blank on most {most}", tool["inputSchema"]["properties"]["learned"]["description"])
         for name in ("read_knowledge", "search_knowledge"):
             self.assertIn(hub.KNOWLEDGE_WORDS, tools[name]["description"])
         self.assertIn("No clock and no rule of the hub removes a lesson", tools["forget"]["description"])

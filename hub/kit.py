@@ -5121,16 +5121,26 @@ def google_entry(saved, email):
 
 
 def google_release_client(saved=None):
-    """Founderizer's own Desktop client: {client_id, client_secret}, or None for a release without its client ID. The
-    release brings the ID (google.CLIENT). The secret is in no public repository: it is the one that this hub holds in
-    memory (GOOGLE["secrets"]: its first read of founderizer.com, or a secret that Google took since), else the one
-    that its Google file keeps (`clients`, written at the first Connect), else None, and google_secret_of then reads
-    it. Memory is never older than the file, so a file that could not be written does not bring an old secret back."""
+    """Founderizer's Desktop client of a new Connect (google_founderizer_client), whose ID the release brings
+    (google.CLIENT), or None for a release without it."""
     client = getattr(google, "CLIENT", None)
-    cid = client.get("client_id") if isinstance(client, dict) else None
-    if not (isinstance(cid, str) and len(cid) <= 200 and GOOGLE_CLIENT_ID.fullmatch(cid)):
+    return google_founderizer_client(client.get("client_id") if isinstance(client, dict) else None, saved)
+
+
+def google_founderizer_client(cid, saved=None):
+    """One of Founderizer's own Desktop clients by its ID: {client_id, client_secret}, or None for any other ID. They
+    are the release's (google.CLIENT) and those of earlier releases (google.EARLIER), which serve only the accounts
+    that they connected. The secret is in no public repository: it is the one that this hub holds in memory
+    (GOOGLE["secrets"]: its first read of founderizer.com, or a secret that Google took since), else the one that its
+    Google file keeps (`clients`, written at the first Connect), else None, and google_secret_of then reads it. Memory
+    is never older than the file, so a file that could not be written does not bring an old secret back."""
+    release = getattr(google, "CLIENT", None)
+    release = release if isinstance(release, dict) else {}
+    if not (isinstance(cid, str) and len(cid) <= 200 and GOOGLE_CLIENT_ID.fullmatch(cid)) or \
+            cid != release.get("client_id") and cid not in google.EARLIER:
         return None
-    secret, kept = client.get("client_secret"), ((saved or {}).get("clients") or {})
+    secret = release.get("client_secret") if cid == release.get("client_id") else None
+    kept = (saved or {}).get("clients") or {}
     if not (isinstance(secret, str) and secret):
         with GOOGLE_LOCK:
             secret = GOOGLE["secrets"].get(cid)
@@ -5161,7 +5171,7 @@ def google_keep_secret(cid, secret):
 
 def google_secret_of(client):
     """The client with its secret: Founderizer's from founderizer.com when the hub has none yet (google.client_secret,
-    which takes only the secret of the release's client ID). One read at a time: a call that comes meanwhile waits and
+    which takes only the secret of that client ID). One read at a time: a call that comes meanwhile waits and
     takes its answer. A GoogleError when the site cannot give it, also for a minute after a read that gave none, so
     that a site that is down costs one read a minute and not one at each call."""
     if client["client_secret"]:
@@ -5176,7 +5186,7 @@ def google_secret_of(client):
         if recent:
             raise google.GoogleError("founderizer.com gave no secret less than a minute ago")
         try:
-            secret = google.client_secret()
+            secret = google.client_secret(cid)
         finally:
             with GOOGLE_LOCK:               # the minute runs from the end of the read, however long it took
                 GOOGLE["read_at"][cid] = time.monotonic()
@@ -5202,7 +5212,7 @@ def google_secret_again(client):
         return dict(client, client_secret=secret) if secret and secret != client["client_secret"] else None
 
     def held():
-        return (google_release_client(google_saved()[0]) or {}).get("client_secret")
+        return (google_founderizer_client(cid, google_saved()[0]) or {}).get("client_secret")
     found = other(held())
     if found:
         return found
@@ -5216,7 +5226,7 @@ def google_secret_again(client):
         with GOOGLE_LOCK:
             GOOGLE["site"].pop(cid, None)
         try:
-            secret = google.client_secret()
+            secret = google.client_secret(cid)
         except google.GoogleError as e:
             secret, failed = None, e
         finally:
@@ -5245,7 +5255,7 @@ def google_took(client, refused, error=None):
                 del GOOGLE["site"][client["client_id"]]
         return
     if error is None or error.reason == "invalid_grant":
-        held = (google_release_client(google_saved()[0]) or {}).get("client_secret")
+        held = (google_founderizer_client(client["client_id"], google_saved()[0]) or {}).get("client_secret")
         if held in (None, refused) and held != client["client_secret"]:
             google_keep_secret(client["client_id"], client["client_secret"])
             log("hub", "Google took the new secret of Founderizer's app")
@@ -5282,12 +5292,13 @@ def google_own_client(saved):
 
 def google_client_of(saved, entry):
     """The client that made an account's refresh token, which its refresh must use, or None when the hub no longer
-    has it. An entry's client_id names it; an entry without one (every entry from before Founderizer's Google app) was
-    made by the own client. Google ties a refresh token to its client, so no other client can refresh it."""
-    cid, own, release = entry.get("client_id"), google_own_client(saved), google_release_client(saved)
+    has it. An entry's client_id names it: Founderizer's of this release or of an earlier one, or the own client. An
+    entry without one (every entry from before Founderizer's Google app) was made by the own client. Google ties a
+    refresh token to its client, so no other client can refresh it."""
+    cid, own = entry.get("client_id"), google_own_client(saved)
     if cid is None or own and cid == own["client_id"]:
         return own
-    return release if release and cid == release["client_id"] else None
+    return google_founderizer_client(cid, saved)
 
 
 def google_connect_client(saved):

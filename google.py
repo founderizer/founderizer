@@ -36,9 +36,14 @@ SCOPES = ("https://www.googleapis.com/auth/drive", "https://www.googleapis.com/a
 # Google file (the owner's choice of the same day). Google's own words for such a secret: desktop apps "are public
 # clients and cannot keep secrets confidential", and the secret of an installed app "is obviously not treated as a
 # secret".
-CLIENT = {"client_id": "686555588972-bci1m25uqoil3qs9ks3pqscr4iarno6o.apps.googleusercontent.com",
+# CLIENT is the client of each new Connect. EARLIER holds the clients of earlier releases: Google ties a refresh token
+# to the client that made it, so an account that one of them connected keeps it, with no Connect again, and moves to
+# CLIENT only when the owner connects it again. Each one's secret has its own address on the platform, which stays as it
+# is for the hubs that are not updated.
+CLIENT = {"client_id": "98489851276-amaduaolqujqrn84lqdgffce7077pri3.apps.googleusercontent.com",
           "client_secret": None}
-CLIENT_PATH = "/google-client.json"     # on HOSTS["founderizer"]: {"client_id", "client_secret"} of CLIENT's app
+CLIENT_PATH = "/google-client-98489851276.json"     # on HOSTS["founderizer"]: {"client_id", "client_secret"} of CLIENT
+EARLIER = {"686555588972-bci1m25uqoil3qs9ks3pqscr4iarno6o.apps.googleusercontent.com": "/google-client.json"}
 SITE_MAX = 65536                    # the most bytes that the hub reads of that answer (it has about 150)
 VERIFIED = False                    # True once Google has verified the app: Google then shows no warning page
 TIMEOUT = 30                        # seconds for one call
@@ -215,20 +220,24 @@ def revoke(token):
     _token("/revoke", {"token": token})
 
 
-def client_secret():
-    """The secret of CLIENT's app, from the platform (HOSTS["founderizer"] + CLIENT_PATH), which keeps it in no
-    public repository. The answer counts only when it names CLIENT's own client ID, so the site can give a hub no other
-    app. A GoogleError when the platform cannot be reached or answers anything else, whose text names
-    platform.founderizer.com (not Google) and never holds the answer."""
+def client_secret(client_id):
+    """The secret of one of Founderizer's clients (CLIENT, or one of EARLIER), from its own address on the platform
+    (HOSTS["founderizer"]), which keeps it in no public repository. The answer counts only when it names that client
+    ID, so the site can give a hub no other app. A GoogleError when the platform cannot be reached or answers anything
+    else, whose text names platform.founderizer.com (not Google) and never holds the answer, and, with no call, for a
+    client that is not Founderizer's."""
+    path = CLIENT_PATH if client_id == CLIENT.get("client_id") else EARLIER.get(client_id)
+    if not path:
+        raise GoogleError("this release does not know that Google client")
     try:
-        answer = _call("GET", HOSTS["founderizer"] + CLIENT_PATH, limit=SITE_MAX)
+        answer = _call("GET", HOSTS["founderizer"] + path, limit=SITE_MAX)
     except GoogleError as e:
         words = (f"platform.founderizer.com answered {e.status}" if e.status else
                  "platform.founderizer.com gave no readable answer" if e.unknown
                  else "platform.founderizer.com cannot be reached now")
         raise GoogleError(words, e.status) from None
     secret = answer.get("client_secret")
-    if answer.get("client_id") != CLIENT.get("client_id") or not (
+    if answer.get("client_id") != client_id or not (
             isinstance(secret, str) and re.fullmatch(r"[!-~]{8,200}", secret)):
         raise GoogleError("platform.founderizer.com gave no client secret of Founderizer's Google app")
     return secret

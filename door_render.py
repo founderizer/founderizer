@@ -2497,11 +2497,14 @@ FROM_ELSEWHERE = "can take something that is not in the repository and that it d
 
 
 def answer(header, tar, blobs, tools, scratch, log=False):
-    """The report of one commit: {ok, files: {path: {head, units, before, after, plain}}, units: {id: unit_report}}.
+    """The report of one commit: {ok, files: {path: {head, units, built, before, after, plain}},
+    units: {id: unit_report}}.
     head_secrets: the ExternalSecrets of the whole tree at HEAD (head_secrets), read only for a commit with the word
-    ExternalSecret in a file that a plain source applies, and None for every other commit and for a tree that the
-    box could not read.
-    files: the bytes at HEAD of each path of the commit (base64, or None), the units that read it, its documents at
+    ExternalSecret in a file that a plain source applies (door_targets.store_key_place) or that is not built
+    (door_targets.card_key_place), and None for every other commit and for a tree that the box could not read.
+    files: the bytes at HEAD of each path of the commit (base64, or None), the units that read it, whether any chart
+    or Kustomize folder at all reads it (built: a Component or a folder reached by a link too, also where units names
+    none of them), its documents at
     HEAD and after the commit as the parser reads them (read_file), and whether a plain directory source applies it
     as it is (plain_files). Or {ok: False, skip} when no render can
     be made of this repository here, whatever the commit, and {ok: False, why} when the render of this commit
@@ -2554,7 +2557,7 @@ def answer(header, tar, blobs, tools, scratch, log=False):
         files = {}
         for path in commit:
             files[path] = {"head": None if heads[path] is None else base64.b64encode(heads[path]).decode(),
-                           "units": [],
+                           "units": [], "built": False,
                            "before": read_file(runner, heads[path]) if path in yaml_names else None,
                            "after": read_file(runner, read(after, path)) if path in yaml_names else None}
         apps = [applications(runner, found_texts) for found_texts in app_texts]
@@ -2649,6 +2652,9 @@ def answer(header, tar, blobs, tools, scratch, log=False):
                 k.component(root) for k in kustomize if root in k.files)]) > UNITS_MOST:
             raise Failed(f"the commit touches more than {UNITS_MOST} charts and Kustomize folders: commit fewer at "
                          f"a time")
+        for paths in wanted.values():
+            for path in paths:
+                files[path]["built"] = True
         units = {}
         for kind, root in sorted(wanted):
             runner.on_time()
@@ -2722,8 +2728,8 @@ def answer(header, tar, blobs, tools, scratch, log=False):
         if header.get("op") == "retire":
             report["retired"] = names
         # last, so that a tree that takes too long to read costs the commit only the key records' pass
-        if any(files[path].get("plain") is True and SECRET_WORD.encode() in (read(after, path) or b"").lower()
-               for path in commit):
+        if any((files[path].get("plain") is True or not files[path]["built"]) and
+               SECRET_WORD.encode() in (read(after, path) or b"").lower() for path in commit):
             try:
                 report["head_secrets"] = head_secrets(runner, before)
             except (Failed, Late, OSError):

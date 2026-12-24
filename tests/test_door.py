@@ -141,7 +141,8 @@ def load_tests(loader, _tests, _pattern):
                                                     Workflows, RunnerNew, Probe, CallerGone, Rendered, RenderPath,
                                                     GeneratedFiles, GeneratedPath, OwnerFiles, OwnerPath,
                                                     SecretReferences, SecretReferencePath, StoreFacts, StoreKeyPass,
-                                                    StoreKeyRendered, StoreKeyRecords, RepoReach, LongLines,
+                                                    CardKeys, KeyBox, StoreKeyRendered, StoreKeyRecords, RepoReach,
+                                                    LongLines,
                                                     ErrorLines, YamlTags, RenderBoxUnit, RenderBoxLive, FolderWrites,
                                                     GitHubTree, WorkflowForm, WorkflowFormRun, Sources,
                                                     RetiredFiles, PowerOffOn, KustomizeFolders)
@@ -12925,7 +12926,7 @@ class StoreKeyPass(unittest.TestCase):
                      "owner": [], "apps": list(apps), "values": [], "any_file": False, "head_secrets": [], "files": {
                          path: dict({"head": None if old is None else base64.b64encode(
                              old if isinstance(old, bytes) else old.encode()).decode(),
-                             "units": list(read), "before": None, "after": None},
+                             "units": list(read), "built": bool(read), "before": None, "after": None},
                              **({} if plain is None else {"plain": plain}))
                          for path, (old, read, plain) in files.items()}}, **more)
 
@@ -13972,9 +13973,16 @@ class StoreKeyPass(unittest.TestCase):
         self.assertEqual(stops(CLUSTER), [template])
         self.assertEqual(stops(SECRET_TREE), [template])
         self.assertEqual(stops(StoreKeyRendered.TREE), [])
-        self.assertEqual({path: text for path, text in StoreKeyRendered.TREE.items() if path != template},
-                         {path: text for path, text in SECRET_TREE.items() if path != template})
+        others = {template, StoreKeyRendered.STACK, APPS_PATH}
+        self.assertEqual({path: text for path, text in StoreKeyRendered.TREE.items() if path not in others},
+                         {path: text for path, text in SECRET_TREE.items() if path not in others})
         self.assertIn("{{", StoreKeyRendered.TREE[template])
+        # and no Application of it leaves its type to the cluster, with which no file is plain (T-15906)
+        apps = [d for text in StoreKeyRendered.TREE.values() if isinstance(text, str) for d in text.split("\n---\n")
+                if re.search(r"^kind: Application", d, re.M)]
+        self.assertGreater(len(apps), 1)
+        for doc in apps:
+            self.assertRegex(doc, r"(?m)^ +(directory|helm|kustomize|chart):")
 
     def test_a_record_s_object_that_is_at_head_in_a_file_that_the_commit_leaves_is_no_new_object(self):
         """Bug (found in T-13856, on f02de88ce): the rule looked for the record's object at HEAD in the files of the
@@ -14352,6 +14360,401 @@ class StoreKeyPass(unittest.TestCase):
         self.assertIn("an external-secrets kind", d.why)
 
 
+CARD_ITEM = "pay-provider-client-secret"
+CARD_OBJECT = at(KEY_OBJECT, "/spec/data/0/remoteRef/key", CARD_ITEM)
+CARD_ROW = ["one-org/cluster", "apps/core/app", "core", "pay-secret-a1b2c3", "secret", "ClusterSecretStore",
+            "bitwarden-example", CARD_ITEM]
+CARD_SAID = f"a new ExternalSecret: core/pay-secret-a1b2c3 key secret, store item {CARD_ITEM}"
+CARD_NOTE = "git does not prove how the cluster applies the folder"
+CARD_TAIL = ": a new key object, which is the owner's to decide, once for each change"
+CARD_ALONE = "a new key object that the owner decides on a card comes in a commit of its own: new files that hold " \
+             "such objects and nothing else"
+# one line that is a comment for YAML and a template for Helm, which writes a whole Deployment out of it
+COMMENT_TEMPLATE = "# {{ \"" + "\\n" + "\\n".join((
+    "apiVersion: apps/v1", "kind: Deployment", "metadata:", "  name: extra", "spec:", "  selector:", "    matchLabels:",
+    "      app: extra", "  template:", "    metadata:", "      labels:", "        app: extra", "    spec:",
+    "      containers:", "        - name: extra", "          image: registry.example.com/extra:1.0.0")) + "\" }}\n"
+
+
+def card_row(row):
+    "A row as door_targets.CARD_KEYS holds it: the SHA-256 of the JSON list of its eight fields."
+    return hashlib.sha256(json.dumps(row).encode()).hexdigest()
+
+
+class CardKeys(unittest.TestCase):
+    """The new key objects that the owner's card can let in with no signed key record (door_targets.CARD_KEYS): a
+    closed table of whole rows, each a repository, a folder, a namespace, a Secret, its key, a store and an item. An
+    object that is exactly a row's goes to the card and never passes by itself; every other one stays refused; and a
+    signed record's object passes as before. The names of the real rows stand in a test that is not published: the
+    tests here put a row of their own in the table."""
+
+    def setUp(self):
+        self.table = getattr(door_targets, "CARD_KEYS", ())
+        patcher = patch.object(door_targets, "CARD_KEYS", (card_row(CARD_ROW),), create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def decided(self, files, target=GITOPS, plain=False, heads=None, lookups=None, op="push", **more):
+        """The decision on files ({path: object}) of a repository whose Applications name no type, so that the box
+        marks no file plain, which is why the table exists. heads: {path: the object at HEAD}."""
+        heads = heads or {}
+        report = StoreKeyPass.box({p: (None if p not in heads else json.dumps(heads[p], indent=2), [], plain)
+                                   for p in files}, **more)
+        return self.judged(files, report, target, lookups, op)
+
+    @staticmethod
+    def judged(files, report, target=GITOPS, lookups=None, op="push"):
+        return door_targets.gitops_files(lookups or {}, op, target, {}, [
+            (p, None if o is None else json.dumps(o, indent=2).encode(), "100644") for p, o in files.items()], report)
+
+    def refused(self, d, what=None, words="external-secrets kind"):
+        self.assertEqual(d.kind, "refused", (what, d.why))
+        self.assertIn(words, d.why, what)
+
+    def test_the_object_of_a_row_goes_to_the_owner_s_card_and_never_passes_by_itself(self):
+        """Bug: with no signed record the door refuses each new key object, so a key that the owner put into the
+        store himself reaches no pod. The card names the object, its key and its item, and says each time that git
+        does not prove how the cluster applies the folder, also where the box marks the file plain: for these objects
+        a person reads that in the cluster."""
+        said = f"{CARD_SAID}; {CARD_NOTE}{CARD_TAIL}"
+        for op in ("push", "rollback"):
+            d = self.decided({KEY_PATH: CARD_OBJECT}, op=op)
+            self.assertEqual((d.kind, d.why), ("full", said))
+        for lookups in ({}, {"sources_due": lambda: ["core"]}):
+            d = self.decided({KEY_PATH: CARD_OBJECT}, plain=True, lookups=lookups)
+            self.assertEqual((d.kind, d.why), ("full", said))
+        # GitHub reads the name of a repository in any case
+        d = self.decided({KEY_PATH: CARD_OBJECT}, target="gitops:One-Org/Cluster")
+        self.assertEqual((d.kind, d.why), ("full", said))
+
+    def test_a_row_comes_in_a_commit_of_its_own_with_nothing_beside_it(self):
+        """Bug (a read of d1bcabe04, T-15906): the card names the key object alone, and a commit could
+        change anything else beside it that an agent may change by itself, so the owner's yes let in what the card did
+        not say. Now each file of the commit is new and holds objects of rows and nothing else, or there is no card:
+        one key's file, or both keys' in one commit."""
+        name, item = "pay-token-a1b2c3", "pay-provider-token"
+        second = at(at(at(CARD_OBJECT, "/metadata/name", name), "/spec/target/name", name),
+                    "/spec/data/0/remoteRef/key", item)
+        rows = card_row(CARD_ROW), card_row(CARD_ROW[:3] + [name] + CARD_ROW[4:7] + [item])
+        notes = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "notes", "namespace": "core"},
+                 "data": {"level": "info"}}
+        beside, token = "apps/core/app/notes.json", "apps/core/app/token.json"
+        said = f"a new ExternalSecret: core/{name} key secret, store item {item}"
+        pod = StoreKeyPass().pod()
+        with patch.object(door_targets, "CARD_KEYS", rows):
+            for files, words in (({KEY_PATH: CARD_OBJECT}, CARD_SAID), ({token: second}, said),
+                                 ({KEY_PATH: CARD_OBJECT, token: second}, f"{CARD_SAID}; {said}")):
+                d = self.decided(files)
+                self.assertEqual((d.kind, d.why), ("full", f"{words}; {CARD_NOTE}{CARD_TAIL}"))
+            for what, files, heads in (
+                    ("a new file", {beside: notes}, {}),
+                    ("a file of another folder", {"apps/other/notes.json": notes}, {}),
+                    ("a change of a file", {beside: at(notes, "/data/level", "debug")}, {beside: notes}),
+                    ("a listed change", {JSON_PATH: at(pod, "/spec/replicas", 3)}, {JSON_PATH: pod}),
+                    ("the end of a file", {beside: None}, {beside: notes}),
+                    ("a pod's reference to the row's Secret",
+                     {JSON_PATH: StoreKeyPass.added(pod, "pay-secret-a1b2c3")}, {JSON_PATH: pod}),
+                    ("the row in a file of HEAD, in the place of another object", {}, {KEY_PATH: notes})):
+                for keys in ({KEY_PATH: CARD_OBJECT}, {KEY_PATH: CARD_OBJECT, token: second}):
+                    for all_files in (dict(files, **keys), dict(keys, **files)):        # first and last in the commit
+                        with self.subTest(what=what, keys=len(keys), first=next(iter(all_files))):
+                            d = self.decided(all_files, heads=heads)
+                            self.assertEqual((d.kind, d.why), ("refused", CARD_ALONE))
+        # each of those changes passes as before in a commit with no row
+        self.assertEqual(self.decided({beside: notes}).kind, "own")
+        self.assertEqual(self.decided({beside: None}, heads={beside: notes}).kind, "own")
+
+    def test_a_reference_that_only_a_render_shows_is_beside_the_row_too(self):
+        """The files of the commit are the row's alone, and a chart that the box rendered shows a pod's new reference
+        to a Secret: a card of its own today, whose words the row's card does not hold."""
+        pod, uid = StoreKeyPass().pod(), "helm:charts/api"
+        group = {"set": "default", "object": "Deployment core/api", "before": [pod],
+                 "after": [StoreKeyPass.added(pod, "pay-secret-a1b2c3")]}
+        unit = {uid: {"kind": "helm", "root": "charts/api", "ok": True, "changed": [group]}}
+        self.assertEqual(len(door_targets.render_refusal({"apps": [], "units": unit}, set())[1]), 1)
+        d = self.decided({KEY_PATH: CARD_OBJECT}, units=unit)
+        self.assertEqual((d.kind, d.why), ("refused", CARD_ALONE))
+
+    def test_what_a_render_refuses_is_refused_with_the_row_too(self):
+        "The files of the commit are the row's alone, and a chart that the box rendered shows a new Secret object."
+        group = {"set": "default", "object": "Secret core/more", "before": [], "after": [
+            {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "more", "namespace": "core"}}]}
+        d = self.decided({KEY_PATH: CARD_OBJECT}, units={
+            "helm:charts/api": {"kind": "helm", "root": "charts/api", "ok": True, "changed": [group]}})
+        self.refused(d, words="Secret core/more is a new or a changed Secret object, which no commit passes")
+
+    def test_an_object_that_differs_from_the_row_in_one_field_is_refused(self):
+        "Bug: a table that compares only some of the fields lets an agent put another object before the owner."
+        self.assertEqual(self.decided({KEY_PATH: CARD_OBJECT}).kind, "full")
+        others = dict({what: at(key_other(what), "/spec/data/0/remoteRef/key", CARD_ITEM) for what in KEY_OTHERS
+                       if what != "another item of the store"}, **{
+            "another item of the store": at(CARD_OBJECT, "/spec/data/0/remoteRef/key", CARD_ITEM + "-2"),
+            "the item by its id": KEY_OBJECT,
+            "another key of the Secret": at(CARD_OBJECT, "/spec/data/0/secretKey", "token"),
+            "a version of the item": at(CARD_OBJECT, "/spec/data/0/remoteRef/version", "1"),
+            "a policy for the end of the object": at(CARD_OBJECT, "/spec/target/deletionPolicy", "Retain"),
+            "a policy for the refresh": at(CARD_OBJECT, "/spec/refreshPolicy", "CreatedOnce"),
+            "no entry": at(CARD_OBJECT, "/spec/data", []), "no spec": at(CARD_OBJECT, "/spec", None)})
+        for what, other in others.items():
+            with self.subTest(what=what):
+                self.refused(self.decided({KEY_PATH: other}), what, KEY_PATH)
+                self.refused(self.decided({KEY_PATH: other}, plain=True), what, KEY_PATH)
+        for target in ("gitops:one-org/other", "gitops:other-org/cluster"):
+            with self.subTest(target=target):
+                self.refused(self.decided({KEY_PATH: CARD_OBJECT}, target=target))
+        for path in ("apps/other/app/pay-secret.json", "apps/core/app/more/pay-secret.json", "pay-secret.json",
+                     "apps/core/App/pay-secret.json"):
+            with self.subTest(path=path):
+                self.refused(self.decided({path: CARD_OBJECT}))
+
+    def test_each_field_of_a_row_counts(self):
+        "The same from the table's side: the object stays, and the row differs in one field."
+        for n, value in enumerate(("one-org/ops", "apps/core", "other", "pay-secret-a1b2c4", "token", "SecretStore",
+                                   "vault", CARD_ITEM + "-2")):
+            with self.subTest(field=n), patch.object(door_targets, "CARD_KEYS", (
+                    card_row(CARD_ROW[:n] + [value] + CARD_ROW[n + 1:]),)):
+                self.refused(self.decided({KEY_PATH: CARD_OBJECT}))
+        with patch.object(door_targets, "CARD_KEYS", ()):
+            self.refused(self.decided({KEY_PATH: CARD_OBJECT}))
+        self.assertEqual(self.decided({KEY_PATH: CARD_OBJECT}).kind, "full")
+
+    def test_a_second_object_beside_the_row_s_is_refused_as_today(self):
+        """The row's allowance is for its own object: another key object in the same file, the same commit, a List or
+        a text is refused, and so is the row's object twice."""
+        other, more = at(CARD_OBJECT, "/metadata/name", "db"), "apps/core/app/more.json"
+        self.refused(self.decided({KEY_PATH: CARD_OBJECT, more: other}))
+        self.refused(self.decided({more: other, KEY_PATH: CARD_OBJECT}))
+        d = self.decided({KEY_PATH: {"apiVersion": "v1", "kind": "List", "items": [CARD_OBJECT]}})
+        self.assertEqual((d.kind, d.why), ("refused", f"{KEY_PATH}: {door_targets.KEY_IN_LIST}"))
+        hidden = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "notes", "namespace": "core"},
+                  "data": {"es.yaml": "apiVersion: external-secrets.io/v1\nkind: PushSecret\n"}}
+        self.refused(self.decided({KEY_PATH: CARD_OBJECT, more: hidden}), words=more)
+        d = self.decided({KEY_PATH: CARD_OBJECT, more: CARD_OBJECT})
+        self.assertEqual((d.kind, d.why), ("refused", "the commit holds the same new ExternalSecret more than once"))
+        self.assertEqual(self.decided({KEY_PATH: CARD_OBJECT}).kind, "full")
+
+    def test_the_row_s_object_is_new_or_it_is_refused(self):
+        """Once the object is at HEAD, in this file or in any other of the tree, a commit changes it as each other
+        key object: not at all. So a row works until its commit is made, and not after it."""
+        self.refused(self.decided({KEY_PATH: CARD_OBJECT}, heads={KEY_PATH: at(CARD_OBJECT, "/spec/target/name", "x")}))
+        for space in ("core", ""):
+            self.refused(self.decided({KEY_PATH: CARD_OBJECT}, head_secrets=[["external-secrets.io", space,
+                                                                              "pay-secret-a1b2c3"]]))
+        d = self.decided({KEY_PATH: CARD_OBJECT}, head_secrets=[["external-secrets.io", "other", "pay-secret-a1b2c3"]])
+        self.assertEqual(d.kind, "full", d.why)
+
+    def test_a_row_stays_refused_where_the_door_did_not_read_the_tree_or_a_unit_reads_the_file(self):
+        """The table gives up one thing alone, the box's mark that a plain folder's file is applied as it is. Where
+        no box read the tree, a reader of any file is there that the box cannot follow, or a chart or a Kustomize
+        folder reads the file, the object is refused as before."""
+        uid = "kustomize:apps/core/app"
+        unit = {uid: {"kind": "kustomize", "root": "apps/core/app", "ok": True, "changed": []}}
+        good = StoreKeyPass.box({KEY_PATH: (None, [], False)})
+        less, part = copy.deepcopy(good), copy.deepcopy(good)
+        del less["files"][KEY_PATH]["built"]
+        part["files"][KEY_PATH]["built"] = True
+        self.assertEqual(self.judged({KEY_PATH: CARD_OBJECT}, good).kind, "full")
+        for what, report in {
+                "no box": None,
+                "a unit reads the file": StoreKeyPass.box({KEY_PATH: (None, [uid], False)}, units=unit),
+                "a reader that the box cannot follow": dict(good, any_file=True),
+                "a box that names no such reader": {k: v for k, v in good.items() if k != "any_file"},
+                "a tree that the box could not read": dict(good, head_secrets=None),
+                "an older box, with no list": {k: v for k, v in good.items() if k != "head_secrets"},
+                "a Component reads the file, which the box names in no unit of the file": part,
+                "an older box, which does not say whether any folder reads the file": less}.items():
+            with self.subTest(what=what):
+                self.refused(self.judged({KEY_PATH: CARD_OBJECT}, report), what)
+        # in a render the object is refused, whatever its unit
+        group = {"set": "default", "object": "ExternalSecret core/pay-secret-a1b2c3", "before": [],
+                 "after": [CARD_OBJECT]}
+        why, cards = door_targets.render_refusal({"apps": [], "units": {uid: dict(unit[uid], changed=[group])}},
+                                                 {"pay-secret-a1b2c3", "secret"})
+        self.assertIn("an external-secrets kind", why or "")
+        self.assertEqual(cards, [])
+
+    def test_a_signed_record_passes_as_before_beside_the_table(self):
+        """The rule for the records that the owner's Mac signs is unchanged: a record's object passes with no card in
+        a file that the box marks plain, and is refused in another one, where a row of the table is a card. A record
+        and a row do not come in one commit."""
+        store = {"store_keys": lambda: [dict(KEY_RECORD)]}
+        d = self.decided({KEY_PATH: KEY_OBJECT}, plain=True, lookups=store)
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), d.why)
+        self.refused(self.decided({KEY_PATH: KEY_OBJECT}, lookups=store))
+        self.refused(self.decided({KEY_PATH: KEY_OBJECT}, plain=True, lookups=dict(
+            store, sources_due=lambda: ["core"])))
+        second = at(at(KEY_OBJECT, "/metadata/name", "pay-token-a1b2c3"), "/spec/target/name", "pay-token-a1b2c3")
+        both = {KEY_PATH: CARD_OBJECT, "apps/core/app/token.json": second}
+        store = {"store_keys": lambda: [dict(KEY_RECORD, name="pay-token-a1b2c3")]}
+        d = self.decided(both, plain=True, lookups=store)
+        self.assertEqual((d.kind, d.why), ("refused", CARD_ALONE))
+        self.refused(self.decided(both, lookups=store))
+
+    def test_the_table_has_two_rows(self):
+        """The table is an exception for two objects of one fleet (the manager, 23 December 2026), and grows for no
+        other key: the way in for each other one is the owner's key card."""
+        self.assertEqual((len(self.table), len(set(self.table))), (2, 2))
+        for row in self.table:
+            self.assertRegex(row, r"\A[0-9a-f]{64}\Z")
+
+
+class KeyBox(RenderCase):
+    """The new key objects through the real render box on each machine, also on one with no helm, as CI's are. Each
+    file of the tree and of the commit is JSON text, which is YAML too, so json.loads stands in for Helm's parser. No
+    chart and no Kustomize folder is in the tree: a program that the box starts fails the test.
+    Bug (T-15906): the box listed the ExternalSecrets of HEAD for a file that a plain source applies and for no other.
+    Without that list the door refuses each new key object, so a row of CARD_KEYS was refused in each folder that the
+    table is for, and only the tests that CI skips could show it."""
+    BARE = {"repoURL": "ssh://git@github.com/one-org/cluster.git", "path": "apps/core/app"}
+    TYPED = dict(BARE, directory={"recurse": True})
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tools = dict.fromkeys(("helm", "kustomize"), [shutil.which("false")])
+
+    def setUp(self):
+        super().setUp()
+        for patcher in (patch.object(door_render, "parse", lambda runner, texts: [json.loads(t) for t in texts]),
+                        patch.object(door_targets, "CARD_KEYS", (card_row(CARD_ROW),), create=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    NOTES = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "notes", "namespace": "core"},
+             "data": {"level": "info"}}
+
+    def tree(self, source, **more):
+        "The files at HEAD, with an Application of the folder that has this source."
+        app = {"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": "core"},
+               "spec": {"source": source, "destination": {"namespace": "core"}}}
+        return dict({"_config/core.yaml": json.dumps(app), "apps/core/app/notes.json": json.dumps(self.NOTES)}, **more)
+
+    def decided(self, o, source, more=None, path=KEY_PATH, record=False):
+        "The decision on a commit of one new object, in a tree whose Application of the folder has this source."
+        return self.push({path: json.dumps(o, indent=2)}, self.tree(source, **(more or {})),
+                         more={"store_keys": lambda: [dict(KEY_RECORD)]} if record else None)
+
+    def test_a_row_s_object_is_the_card_in_a_folder_whose_source_names_a_path_alone(self):
+        for source, plain in ((self.BARE, False), (self.TYPED, True)):      # the same card where the file is plain
+            d = self.decided(CARD_OBJECT, source)
+            self.assertEqual((d.kind, d.why), ("full", f"{CARD_SAID}; {CARD_NOTE}{CARD_TAIL}"), self.last)
+            self.assertEqual((self.last["files"][KEY_PATH]["plain"], self.last["head_secrets"]), (plain, []))
+        d = self.decided(at(CARD_OBJECT, "/spec/data/0/secretKey", "token"), self.BARE)
+        self.assertEqual(d.kind, "refused", d.why)
+
+    def test_a_file_of_a_row_holds_nothing_but_rows(self):
+        "The documents of a YAML file, which the door's own reader of JSON files never splits."
+        path, row = KEY_YAML_PATH, json.dumps(CARD_OBJECT)
+        for what, text, why in (
+                ("the row alone", row, None),
+                ("another object after it", f"{row}\n---\n{json.dumps(dict(self.NOTES, metadata={'name': 'more'}))}\n",
+                 CARD_ALONE),
+                ("another object before it", f"{json.dumps(dict(self.NOTES, metadata={'name': 'more'}))}\n---\n{row}\n",
+                 CARD_ALONE),
+                ("the row twice", f"{row}\n---\n{row}\n", f"{path}: an external-secrets kind, which no commit passes")):
+            with self.subTest(what=what):
+                d = self.push({path: text}, self.tree(self.BARE))
+                self.assertEqual((d.kind, d.why), ("refused", why) if why else
+                                 ("full", f"{CARD_SAID}; {CARD_NOTE}{CARD_TAIL}"), self.last)
+
+    def test_a_file_that_holds_no_object_is_no_file_of_a_row(self):
+        """Bug (a read of eedec8a59, T-15906): a new file with no object in it, empty or a comment, counted as a file of
+        rows, because it has as many rows as objects: none. The commit was the card, and the card did not name the file.
+        A commit with a row holds the files of the rows and nothing else, whatever the other file's name or text is. A
+        comment is a template in a chart (StoreKeyRendered renders it with the real Helm)."""
+        row, none = json.dumps(CARD_OBJECT), json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+        chart = {"charts/api/Chart.yaml": json.dumps({"apiVersion": "v2", "name": "api", "version": "1.0.0"})}
+        for what, beside, text in (
+                ("an empty file", "apps/core/app/notes.yaml", ""),
+                ("a comment", "apps/core/app/notes.yaml", "# a note\n"),
+                ("an empty document", "apps/core/app/notes.yml", "---\n"),
+                ("an empty list in JSON", "apps/core/app/more.json", "[]"),
+                ("a List of nothing", "apps/core/app/more.json", none),
+                ("a List of nothing in YAML", "apps/core/app/notes.yaml", none),
+                ("an empty file of another name", "apps/core/app/notes.txt", ""),
+                ("a comment in another folder", "notes/more.yaml", "# a note\n"),
+                ("a template in a comment", "charts/api/templates/more.yaml", COMMENT_TEMPLATE)):
+            tree = self.tree(self.BARE, **chart)
+            for files in ({KEY_YAML_PATH: row, beside: text}, {beside: text, KEY_YAML_PATH: row}):
+                with self.subTest(what=what, first=next(iter(files))):
+                    d = self.push(files, tree)
+                    self.assertEqual((d.kind, d.why), ("refused", CARD_ALONE), self.last)
+            self.assertEqual(self.push({beside: text}, tree).kind, "own", what)     # alone, as before
+
+    def test_a_row_does_not_count_in_a_folder_that_a_cluster_builds(self):
+        """Bug (a read of d1bcabe04, T-15906): an Application that names a path alone lets the cluster choose by what
+        the folder holds, and a kustomization of kind Component there was in no unit. The row was a card, and the
+        cluster could change the object before it applied it. Whatever file makes the cluster build the folder, at HEAD
+        or in the commit, with a build that works or, as here, with one that does not, there is no card."""
+        head = {"apiVersion": "kustomize.config.k8s.io/v1beta1", "resources": ["notes.json", "pay-secret.json"]}
+        part = dict(head, apiVersion="kustomize.config.k8s.io/v1alpha1", kind="Component")
+        builds = [(name, json.dumps(doc)) for name, doc in (
+            ("kustomization.yaml", dict(head, kind="Kustomization")), ("kustomization.yaml", part),
+            ("kustomization.yml", part), ("Kustomization", part),
+            ("kustomization.yaml", dict(part, resources=["https://example.com/base"])),
+            ("Chart.yaml", {"apiVersion": "v2", "name": "core", "version": "1.0.0"}))]
+        row = json.dumps(CARD_OBJECT, indent=2)
+        for name, text in builds:
+            with self.subTest(name=name, text=text):
+                more = {f"apps/core/app/{name}": text}
+                d = self.push({KEY_PATH: row}, self.tree(self.BARE, **more))
+                self.assertEqual(d.kind, "refused", d.why)
+                self.assertIn(f"{KEY_PATH}: an external-secrets kind", d.why)
+                self.assertIs(self.last["files"][KEY_PATH]["built"], True)      # a Component's file too
+                self.assertEqual(self.push(dict(more, **{KEY_PATH: row}), self.tree(self.BARE)).kind, "refused")
+        # a Component of another folder, which no Application names, is no build of this one
+        other = {"parts/names/kustomization.yaml": json.dumps(dict(part, resources=[]))}
+        d = self.push({KEY_PATH: row}, self.tree(self.BARE, **other))
+        self.assertEqual((d.kind, d.why), ("full", f"{CARD_SAID}; {CARD_NOTE}{CARD_TAIL}"), self.last)
+        self.assertIs(self.last["files"][KEY_PATH]["built"], False)
+
+    def test_a_signed_record_passes_in_a_plain_folder_alone(self):
+        "The list of HEAD's objects opens nothing for a record: its file still needs the plain mark."
+        d = self.decided(KEY_OBJECT, self.TYPED, record=True)
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), (d.why, self.last))
+        d = self.decided(KEY_OBJECT, self.BARE, record=True)
+        self.assertEqual(d.kind, "refused", d.why)
+        self.assertIn(f"{KEY_PATH}: an external-secrets kind", d.why)
+
+    def test_a_signed_record_passes_in_a_plain_folder_that_holds_a_component(self):
+        """An Application that names the directory type applies the files as they are, whatever a Component reads: the
+        box lists the ExternalSecrets of HEAD there too, and the record passes, as before the table."""
+        part = {"apiVersion": "kustomize.config.k8s.io/v1alpha1", "kind": "Component", "resources": ["pay-secret.json"]}
+        more = {"apps/core/app/kustomization.yaml": json.dumps(part)}
+        d = self.decided(KEY_OBJECT, self.TYPED, more=more, record=True)
+        self.assertEqual((d.kind, d.why[:len(KEY_WORDS)]), ("own", KEY_WORDS), (d.why, self.last))
+        info = self.last["files"][KEY_PATH]
+        self.assertEqual((info["plain"], info["built"], self.last["head_secrets"]), (True, True, []))
+
+    def test_an_object_that_a_file_of_head_holds_is_refused(self):
+        "In a folder that no source reads, too: the box reads the whole tree, for either kind of folder."
+        old = {"notes/old.json": json.dumps(at(CARD_OBJECT, "/spec/data/0/remoteRef/key", "another"))}
+        for source in (self.BARE, self.TYPED):
+            for o, record in ((CARD_OBJECT, False), (KEY_OBJECT, True)):
+                with self.subTest(source=source, record=record):
+                    d = self.decided(o, source, more=old, record=record)
+                    self.assertEqual(d.kind, "refused", d.why)
+                    self.assertIn(f"{KEY_PATH}: an external-secrets kind", d.why)
+                    self.assertEqual(self.last["head_secrets"], [["external-secrets.io", "core", "pay-secret-a1b2c3"]])
+
+    def test_a_commit_with_no_key_object_costs_no_reading_of_the_whole_tree(self):
+        o = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "more", "namespace": "core"},
+             "data": {"level": "info"}}
+        with patch.object(door_render, "head_secrets", side_effect=AssertionError("the whole tree is read")):
+            for source in (self.BARE, self.TYPED):
+                d = self.decided(o, source, path="apps/core/app/more.json")
+                self.assertEqual(d.kind, "own", d.why)
+                self.assertIsNone(self.last["head_secrets"])
+            # nor does one with the word in a file that a chart reads: no record and no row can count there
+            chart = {"charts/api/Chart.yaml": json.dumps({"apiVersion": "v2", "name": "api", "version": "1.0.0"})}
+            text = json.dumps(dict(o, data={"about": "the ExternalSecret of the api"}))
+            self.push({"charts/api/templates/more.yaml": text}, self.tree(self.BARE, **chart))
+            self.assertEqual(self.last["files"]["charts/api/templates/more.yaml"]["units"], ["helm:charts/api"])
+            self.assertIsNone(self.last["head_secrets"])
+        # and one with the word in a file that no unit reads has it read
+        self.push({"apps/core/app/more.json": text}, self.tree(self.BARE))
+        self.assertEqual(self.last["head_secrets"], [])
+
+
 KEY_YAML_PATH = "apps/core/app/pay-secret.yaml"
 KEY_YAML = f"""apiVersion: external-secrets.io/v1
 kind: ExternalSecret
@@ -14380,11 +14783,16 @@ class StoreKeyRendered(RenderCase):
     real parser read it: StoreKeyPass has JSON files alone, which the door parses itself. TREE is SECRET_TREE with
     a chart's template of another kind in the place of CLUSTER's extra.yaml, which writes whatever a value holds:
     with that file no tree gives a list of its ExternalSecrets, and no record passes (Vera's read of dba8af990,
-    T-14075, finding 1; StoreKeyPass reads the text of both trees on a machine with no helm)."""
-    TEMPLATE = "monitoring/stack/templates/extra.yaml"
-    TREE = dict(SECRET_TREE, **{TEMPLATE: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n"
-                                          "  name: {{ .Release.Name }}-extra\ndata:\n"
-                                          "  mode: {{ .Values.mode | default \"plain\" | quote }}\n"})
+    T-14075, finding 1; StoreKeyPass reads the text of both trees on a machine with no helm). And each source of
+    TREE names its type: the stack's names Helm, and argocd/apps.yaml, whose sources name a path alone or a template,
+    is not in it. With one of those no file of the repository is plain (door_render.plain_files). CI's machines have
+    no helm and skip this class: KeyBox runs there."""
+    TEMPLATE, STACK = "monitoring/stack/templates/extra.yaml", "_config/cluster/stack-argocd.yaml"
+    TREE = dict({path: text for path, text in SECRET_TREE.items() if path != APPS_PATH}, **{
+        STACK: SECRET_TREE[STACK].replace("    path: monitoring/stack\n", "    path: monitoring/stack\n    helm:\n"
+                                                                         "      releaseName: stack\n"),
+        TEMPLATE: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Release.Name }}-extra\ndata:\n"
+                  "  mode: {{ .Values.mode | default \"plain\" | quote }}\n"})
 
     def test_a_yaml_file_of_a_record_s_object_passes_as_the_render_box_read_it(self):
         keys = {"store_keys": lambda: [dict(KEY_RECORD)]}
@@ -14400,6 +14808,62 @@ class StoreKeyRendered(RenderCase):
         # with no box, no parser of the door reads the file as objects: it stays refused
         d = self.push({KEY_YAML_PATH: KEY_YAML}, self.TREE, render=False, more=keys)
         self.assertEqual(d.kind, "refused", d.why)
+
+    def test_a_yaml_file_of_a_row_s_object_is_the_owner_s_card_as_the_render_box_read_it(self):
+        """CardKeys has JSON files alone. Here the box's real parser reads the file, in two trees: one whose sources
+        each name their type, and one with a source that names a path alone, where a signed record passes nothing."""
+        text, core = KEY_YAML.replace(KEY_REMOTE, CARD_ITEM), "_config/cluster/core-argocd.yaml"
+        bare = dict(self.TREE, **{core: self.TREE[core].replace("    directory:\n      recurse: true\n", "")})
+        self.assertNotIn("directory", bare[core])
+        with patch.object(door_targets, "CARD_KEYS", (card_row(CARD_ROW),), create=True):
+            for tree, plain in ((self.TREE, True), (bare, False)):
+                with self.subTest(plain=plain):
+                    d = self.push({KEY_YAML_PATH: text}, tree)
+                    self.assertEqual((d.kind, d.why), ("full", f"{CARD_SAID}; {CARD_NOTE}{CARD_TAIL}"), self.last)
+                    self.assertIs(self.last["files"][KEY_YAML_PATH]["plain"], plain)
+                    other = self.push({KEY_YAML_PATH: text.replace("secretKey: secret", "secretKey: token")}, tree)
+                    self.assertEqual(other.kind, "refused", other.why)
+                    self.assertIn(f"{KEY_YAML_PATH}: an external-secrets kind", other.why)
+            keys = {"store_keys": lambda: [dict(KEY_RECORD)]}
+            d = self.push({KEY_YAML_PATH: KEY_YAML}, bare, more=keys)
+            self.assertEqual(d.kind, "refused", d.why)
+            # with no box, no parser of the door reads the file as objects
+            self.assertEqual(self.push({KEY_YAML_PATH: text}, self.TREE, render=False).kind, "refused")
+
+    def test_a_template_in_a_comment_beside_a_row_s_object_is_no_card(self):
+        """Bug (Tess's read of eedec8a59, T-15906): YAML reads the line as a comment, so the file held no object and
+        counted as a file of rows. Helm writes a Deployment out of it, which the card of the key did not name."""
+        path = "monitoring/stack/templates/more.yaml"
+        with patch.object(door_targets, "CARD_KEYS", (card_row(CARD_ROW),), create=True):
+            row = {KEY_YAML_PATH: KEY_YAML.replace(KEY_REMOTE, CARD_ITEM)}
+            self.assertEqual(self.push(row, self.TREE).kind, "full")
+            for files in (dict(row, **{path: COMMENT_TEMPLATE}), {path: COMMENT_TEMPLATE, **row}):
+                d = self.push(files, self.TREE)
+                self.assertEqual(self.last["files"][path]["after"], [])
+                made = [o["metadata"]["name"] for unit in self.last["units"].values() for group in unit["changed"]
+                        for o in group["after"] if o["kind"] == "Deployment"]
+                self.assertEqual(set(made), {"extra"}, self.last)               # the cluster gets it
+                self.assertEqual((d.kind, d.why), ("refused", CARD_ALONE))
+            self.assertEqual(self.push({path: COMMENT_TEMPLATE}, self.TREE).kind, "own")        # alone, as before
+
+    def test_no_component_beside_a_row_s_object_changes_what_the_owner_said_yes_to(self):
+        """KeyBox has the rule with programs that fail; here the real ones build the folder. The Component gives the
+        object another namespace and another item: beside the row in one commit, at HEAD before it, and in a commit
+        after it."""
+        core, at_head = "_config/cluster/core-argocd.yaml", "apps/core/app/kustomization.yaml"
+        bare = dict(self.TREE, **{core: self.TREE[core].replace("    directory:\n      recurse: true\n", "")})
+        row, name = KEY_YAML.replace(KEY_REMOTE, CARD_ITEM), KEY_YAML_PATH.rpartition("/")[2]
+        moves = "apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\nnamespace: other\nresources:\n" \
+                f"  - {name}\npatches:\n  - target:\n      kind: ExternalSecret\n    patch: |\n      - op: replace\n" \
+                "        path: /spec/data/0/remoteRef/key\n        value: another-item\n"
+        with patch.object(door_targets, "CARD_KEYS", (card_row(CARD_ROW),), create=True):
+            for what, files, more in (("in one commit", {KEY_YAML_PATH: row, at_head: moves}, {}),
+                                      ("at HEAD", {KEY_YAML_PATH: row}, {at_head: moves}),
+                                      ("after the row", {at_head: moves}, {KEY_YAML_PATH: row})):
+                with self.subTest(what=what):
+                    d = self.push(files, dict(bare, **more))
+                    self.assertEqual(d.kind, "refused", (d.why, self.last))
+                    self.assertIn("an external-secrets kind", d.why)
 
     def test_the_box_reads_each_external_secret_of_the_whole_tree_at_head(self):
         """Bug (found in T-13856, on f02de88ce): a commit that copies an ExternalSecret of HEAD into a new file, with

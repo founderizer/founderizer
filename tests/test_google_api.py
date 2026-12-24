@@ -159,7 +159,7 @@ class GoogleApiTest(unittest.TestCase):
         self.g.close()
         for req in self.g.requests:
             self.assertEqual(req["headers"]["User-Agent"], "founderizer-hub")
-            if req["path"] in ("/token", "/revoke", google.CLIENT_PATH):
+            if req["path"] in ("/token", "/revoke", google.CLIENT_PATH, *google.EARLIER.values()):
                 self.assertIsNone(req["headers"].get("Authorization"))
             else:
                 self.assertEqual(req["headers"]["Authorization"], "Bearer " + ACCESS)
@@ -256,17 +256,40 @@ class GoogleApiTest(unittest.TestCase):
         self.assertEqual(set(google.CLIENT), {"client_id", "client_secret"})
         cid = google.CLIENT["client_id"]
         self.assertRegex(cid, r"^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$")
+        self.assertEqual(cid, "98489851276-amaduaolqujqrn84lqdgffce7077pri3.apps.googleusercontent.com")
         self.assertIsNone(google.CLIENT["client_secret"])
+        # Each client has its own address on the site. The first one stays as it was: hubs that are not updated read it.
         self.assertEqual((self.saved[0]["founderizer"], google.CLIENT_PATH),       # setUp points HOSTS at the stand-in
-                         ("https://platform.founderizer.com", "/google-client.json"))
-        self.assertIsInstance(google.VERIFIED, bool)
+                         ("https://platform.founderizer.com", "/google-client-98489851276.json"))
+        self.assertEqual(google.EARLIER, {
+            "686555588972-bci1m25uqoil3qs9ks3pqscr4iarno6o.apps.googleusercontent.com": "/google-client.json"})
+        self.assertIs(google.VERIFIED, False)
+        self.assertEqual(google.SCOPES, ("https://www.googleapis.com/auth/drive",
+                                         "https://www.googleapis.com/auth/gmail.modify"))
+
+    def test_each_clients_secret_comes_from_its_own_address_and_counts_only_for_it(self):
+        """The release's client and an earlier one: an answer that names the other client, or none, gives no secret,
+        and a client that the release does not know is not asked for."""
+        cid, (old, page) = google.CLIENT["client_id"], next(iter(google.EARLIER.items()))
+        self.g.on("GET", google.CLIENT_PATH, {"client_id": cid, "client_secret": SECRET})
+        self.g.on("GET", page, {"client_id": old, "client_secret": SECRET + "-old"})
+        self.assertEqual((google.client_secret(cid), google.client_secret(old)), (SECRET, SECRET + "-old"))
+        self.assertEqual([r["path"] for r in self.g.requests[-2:]], [google.CLIENT_PATH, page])
+        for asked, path, other in ((cid, google.CLIENT_PATH, old), (old, page, cid)):
+            self.g.on("GET", path, {"client_id": other, "client_secret": SECRET})
+            self.assertEqual(str(self.refused(google.client_secret, asked)),
+                             "platform.founderizer.com gave no client secret of Founderizer's Google app")
+        calls = len(self.g.requests)
+        for unknown in ("999-other.apps.googleusercontent.com", None):
+            self.refused(google.client_secret, unknown)
+        self.assertEqual(len(self.g.requests), calls)
 
     def test_client_secret(self):
-        """The secret of Founderizer's app from the platform: only for the release's own client ID, with no
+        """The secret of Founderizer's app from the platform: only for the client ID that was asked for, with no
         Authorization header, and a GoogleError for anything else."""
         cid = google.CLIENT["client_id"]
         self.g.on("GET", google.CLIENT_PATH, {"client_id": cid, "client_secret": SECRET})
-        self.assertEqual(google.client_secret(), SECRET)
+        self.assertEqual(google.client_secret(cid), SECRET)
         req = self.g.requests[-1]
         self.assertEqual((req["method"], req["query"], req["body"]), ("GET", {}, b""))
         for answer, status in (({"client_id": "999-other.apps.googleusercontent.com", "client_secret": SECRET}, 200),
@@ -275,19 +298,19 @@ class GoogleApiTest(unittest.TestCase):
                                ({"client_id": cid}, 200), ({}, 404)):
             with self.subTest(answer=answer, status=status):
                 self.g.on("GET", google.CLIENT_PATH, answer, status)
-                self.refused(google.client_secret)
+                self.refused(google.client_secret, cid)
         self.g.on("GET", google.CLIENT_PATH, b"<html>not json</html>")
-        self.refused(google.client_secret)
+        self.refused(google.client_secret, cid)
         # Its words name the platform, never Google, and never hold the answer.
         self.g.on("GET", google.CLIENT_PATH, {"error": "challenge"}, 403)
-        self.assertEqual((str(self.refused(google.client_secret)), self.refused(google.client_secret).status),
+        self.assertEqual((str(self.refused(google.client_secret, cid)), self.refused(google.client_secret, cid).status),
                          ("platform.founderizer.com answered 403", 403))
         self.g.on("GET", google.CLIENT_PATH, b"[1]")
-        self.assertEqual(str(self.refused(google.client_secret)), "platform.founderizer.com gave no readable answer")
+        self.assertEqual(str(self.refused(google.client_secret, cid)), "platform.founderizer.com gave no readable answer")
         # An answer with no end is not read into the hub's memory: one byte past SITE_MAX at most, and refused.
         good = json.dumps({"client_id": cid, "client_secret": SECRET}).encode()
         self.g.on("GET", google.CLIENT_PATH, good + b" " * (google.SITE_MAX - len(good)))
-        self.assertEqual(google.client_secret(), SECRET)
+        self.assertEqual(google.client_secret(cid), SECRET)
 
         class Endless:
             asked = []
@@ -304,18 +327,18 @@ class GoogleApiTest(unittest.TestCase):
                     raise AssertionError("a read with no bound")
                 return good + b" " * size
         with patch.object(google, "_open", lambda *a, **k: Endless()):
-            self.assertEqual(str(self.refused(google.client_secret)),
+            self.assertEqual(str(self.refused(google.client_secret, cid)),
                              "platform.founderizer.com gave no readable answer")
         self.assertEqual(Endless.asked, [google.SITE_MAX + 1])
         self.g.on("GET", google.CLIENT_PATH, {"client_id": cid, "client_secret": "short"})
-        self.assertEqual(str(self.refused(google.client_secret)),
+        self.assertEqual(str(self.refused(google.client_secret, cid)),
                          "platform.founderizer.com gave no client secret of Founderizer's Google app")
         with socket.socket() as closed:                         # a port where nothing listens
             closed.bind(("127.0.0.1", 0))
             port = closed.getsockname()[1]
         with patch.dict(google.HOSTS, {"founderizer": f"http://127.0.0.1:{port}"}), \
                 patch("socket.create_connection", side_effect=ConnectionRefusedError("refused")):
-            self.assertEqual(str(self.refused(google.client_secret)), "platform.founderizer.com cannot be reached now")
+            self.assertEqual(str(self.refused(google.client_secret, cid)), "platform.founderizer.com cannot be reached now")
 
     def test_revoke(self):
         self.g.on("POST", "/revoke", {})

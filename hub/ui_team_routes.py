@@ -926,14 +926,13 @@ class UiTeamRoutes:
             client, kind = client_of(saved, bad)
             client = dict(client, client_secret=client["client_secret"] or secret)
             # One service asks Google for that service's permission only; Google keeps what the account granted before
-            # to the same project (include_granted_scopes). An account whose token another client made (an own client
-            # of an older file) granted nothing to this project yet, so the Connect asks for every service that it
-            # has: the one that it names, or, as the app names none, each account of another client in the file (only
-            # a fleet from before 1.185 has one). So a Connect of Gmail does not drop an account's Drive.
-            entries = [google_entry(saved, body["account"])] if body["account"] else \
-                [e for e in (saved.get("accounts") or {}).values() if isinstance(e, dict) and e.get("refresh_token")]
+            # to the same project (include_granted_scopes). An account whose token another client made (Founderizer's
+            # of an earlier release, or an own client of an older file) granted nothing to this project yet, so the
+            # Connect asks for every service that such an account in the file has, also when it names another account:
+            # the owner can choose any account on Google's page. So a Connect of Gmail does not drop an account's Drive.
+            entries = [e for e in (saved.get("accounts") or {}).values() if isinstance(e, dict) and e.get("refresh_token")]
             had = {s for e in entries
-                   if e and (google_client_of(saved, e) or {}).get("client_id") != client["client_id"]
+                   if (google_client_of(saved, e) or {}).get("client_id") != client["client_id"]
                    for s in google_scopes(e)}
             scopes = [s for s in google.SCOPES if not body["service"] or s.rsplit("/", 1)[-1] in
                       had | {GOOGLE_SCOPES[body["service"]]}]
@@ -1031,22 +1030,27 @@ class UiTeamRoutes:
             # The scopes that this fleet keeps: the service that its Connect named (both when it named none), and what
             # this account's own entry here had. Google gives the token every scope that the person granted to the
             # client, also at another fleet (include_granted_scopes), and a Connect can ask for more than its service
-            # (the services of an own client's accounts, before Google says who signs in): neither is this fleet's.
+            # (the services of another client's accounts, before Google says who signs in): neither is this fleet's.
             old = google_entry(saved, email)
             asked = {GOOGLE_SCOPES[p["service"]]} if p.get("service") else {x.rsplit("/", 1)[-1] for x in google.SCOPES}
             asked |= set(google_scopes(old))
             got["scopes"] = [x for x in got["scopes"] if isinstance(x, str) and x.rsplit("/", 1)[-1] in asked]
+            if not got["scopes"]:   # the owner unticked the service, and allowed another one that this Connect asked for
+                log("owner", f"a Google Connect of {email} got no permission that it is for: nothing changed")
+                raise Refusal(502, code="google_refused", names={"reason": "access_denied"})    # OAuth's word for it
             # client_id: the client that made this refresh token, the only one that can refresh it. The top of the
             # file (an own client, where there is one) stays as it is, for the accounts that it made. The old token
             # of a replaced entry is not revoked: within one project, Google revokes the account's whole grant to it,
-            # the new token included. An old token of another project (an own client's) stays valid at Google until
-            # it is unused for six months, or until the owner removes that app in his Google account.
+            # the new token included. An old token of another project (Founderizer's client of an earlier release, or
+            # an own client) stays valid at Google until it is unused for six months, or until the owner removes that
+            # app in his Google account: its revoke would end the account's grant in every other fleet that connected
+            # it with that client, and nobody there has asked for that.
             accounts[email] = {"refresh_token": got["refresh_token"], "connected_at": int(now()),
                                "scopes": list(got["scopes"]), "client_id": client["client_id"]}
             top = {k: v for k, v in saved.items() if k != "accounts"}
             # A revoke that waits for this account (google_revokes) in this client's project would end the new token
             # too: it goes, and its old token stays valid at Google as a replaced entry's does. One of another project
-            # (an own client's) stays for the hub's next try.
+            # (another client's) stays for the hub's next try.
             top = google_with_revokes(top, [x for x in google_revokes(saved) if x["account"] != email or
                                             not google_same_project(x, client["client_id"])])
             if p.get("kind") == "founderizer":     # Founderizer's secret stays in the file: no fetch at each restart
@@ -1081,7 +1085,7 @@ class UiTeamRoutes:
             emit(manager_name(), "say", f"[hub] The owner connected the Google account {email}." +
                  (team_no_holder_words(gives) if gives else ""))
             # dropped: the services that the replaced entry had and the new token has not (an account that moved from
-            # an own client, connected for one service): each one needs a Connect of its own.
+            # another client, whose owner allowed one service only): each one needs a Connect of its own.
             old = google_scopes(google_entry(saved, email)) if replaced else []
             dropped = sorted(s for s, short in GOOGLE_SCOPES.items()
                              if short in old and short not in google_scopes(accounts[email]))

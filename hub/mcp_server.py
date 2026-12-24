@@ -413,8 +413,8 @@ TOOLS = [
                   f"their Tasks page. At most {PLAIN_CHARS} characters"},
         "note": {"type": "string", "description": "Your last progress note, if you have one: no report_progress "
                  "is needed just before this call."},
-        "learned": {"type": "string", "description": "What this work showed you that your next sessions need, and "
-                    "how you know it: what you saw, ran or measured. Leave it out when it showed you nothing new."},
+        "learned": {"type": "string", "description": "Only a new, reusable fact or trap not already in memory or repo docs — leave blank on most tasks; skip "
+                    "one-off run logs."},
         "prevents": {"type": "string", "description": "With learned: what you expect it to change in later work (a "
                      "mistake it avoids, a step it saves, a result it predicts), in one line"},
         "tried": {"type": "string", "description": TRIED_FIELD},
@@ -1348,11 +1348,9 @@ TOOLS = [
         "case": {"type": "string", "description": "Case id, for example R-1/C-3"},
         "outcome": {"type": "string", "description": "handled, no_action or failed"},
         "note": {"type": "string", "description": "The result in one line"},
-        "learned": {"type": "string", "description": "What this event taught you, if anything, for your own next "
-                    "sessions, and how you know it. It is kept as a memory that claims to stop this key coming back, "
-                    "so the hub marks "
-                    "it contradicted if it comes back after a start of yours has shown it. Leave it out when the "
-                    "case taught you nothing."},
+        "learned": {"type": "string", "description": "Only a new, reusable fact or trap not already in memory or repo docs — leave blank on most cases; skip "
+                    "one-off run logs. It is kept as a claim that this key does not come back, and marked contradicted "
+                    "if it does."},
         "tried": {"type": "string", "description": TRIED_FIELD},
         "about": {"type": "string", "description": ABOUT_FIELD},
         "covers": {"type": "array", "items": {"type": "string"}, "description": "Only for a case that typed reports "

@@ -45,6 +45,8 @@ CLIENT_ID = "123-abc.apps.googleusercontent.com"           # an owner's own Desk
 CLIENT_SECRET = "GOCSPX-clientsecret0123456789abcd"
 APP_ID = "456-founderizer.apps.googleusercontent.com"        # Founderizer's own client, which the release brings
 APP_SECRET = "GOCSPX-founderizerpublic0123456789"
+EARLIER_ID = "321-earlier.apps.googleusercontent.com"      # Founderizer's client of an earlier release (google.EARLIER)
+EARLIER_SECRET = "GOCSPX-founderizerearlier0123456789"
 REFRESH = "1//refreshtoken-0123456789abcdefghijklmnopqrstuvwxyz"
 REFRESH2 = "1//secondrefresh-9876543210zyxwvutsrqponmlkjihgfedcba"
 CODE = "4/0AauthorizationCode-0123456789abcdefghij"
@@ -153,8 +155,10 @@ class FakeGoogle:
         self.scopes, self.email, self.refresh_token = list(SCOPES), EMAIL, REFRESH      # what the next Connect gives
         # google.CLIENT and google.VERIFIED of the release: Founderizer's own Google app, not verified yet. Its secret
         # is in no public code: founderizer.com gives it (client_secret), and site_secret is what the site answers.
+        # EARLIER: the client of an earlier release, whose accounts keep it; the site gives its secret too.
         self.CLIENT, self.VERIFIED = {"client_id": APP_ID, "client_secret": None}, False
-        self.site_secret = APP_SECRET
+        self.EARLIER = {EARLIER_ID: "/google-client.json"}
+        self.site_secret, self.earlier_secret = APP_SECRET, EARLIER_SECRET
         self.files = {f["id"]: f for f in (
             drive("doc1", "Plan", hub.DRIVE_DOC, size=None), drive("sheet1", "Costs", hub.DRIVE_SHEET, size=None),
             drive("folder1", "Work", hub.DRIVE_FOLDER, size=None), drive("pdf1", "report.pdf"),
@@ -210,9 +214,9 @@ class FakeGoogle:
     def revoke(self, token):
         self.note("revoke", token)
 
-    def client_secret(self):
-        self.note("client_secret")
-        return self.site_secret
+    def client_secret(self, client_id):
+        self.note("client_secret", client_id)
+        return {APP_ID: self.site_secret, EARLIER_ID: self.earlier_secret}[client_id]
 
     def account_email(self, access):
         self.note("account_email", access)
@@ -1656,6 +1660,187 @@ class GoogleHub(OwnerAPI):
         self.fake.email = "new@example.com"
         self.assertEqual(self.finish(start["state"])[1]["dropped"], [])
 
+    def earlier(self, *accounts, **more):
+        """The Google file as a hub of an earlier release wrote it: accounts (email, refresh token, scopes) that
+        Founderizer's client of then connected, its secret, and no own client."""
+        hub.google_store(dict({"clients": {EARLIER_ID: EARLIER_SECRET}, "accounts": {
+            email: {"refresh_token": refresh, "connected_at": 1760600000, "scopes": list(scopes),
+                    "client_id": EARLIER_ID} for email, refresh, scopes in accounts}}, **more))
+
+    def test_an_account_of_an_earlier_release_keeps_its_client(self):
+        """Founderizer changed its Google app: a new release brings another client ID, and Google ties each refresh
+        token to the client that made it. An account that the earlier client connected goes on with that client and
+        that client's secret, with no Connect again, and a new Connect uses the release's."""
+        self.earlier((EMAIL, REFRESH, SCOPES))
+        self.give(drive="read")
+        self.work = self.task()
+        view, = self.request("/ui/team?db=test-generation")[1]["google"]["accounts"]
+        self.assertEqual((view["connected"], view["problem"]), (True, None))
+        self.ok("drive_search", {"words": "x"})
+        self.assertEqual(self.fake.calls[0], ("refresh", (EARLIER_ID, EARLIER_SECRET, REFRESH)))
+        self.assertNotIn("client_secret", self.fake.names())        # the file has it
+        # A new Connect of another account: the release's client, and the earlier account and its secret stay.
+        self.fake.email, self.fake.refresh_token = EMAIL2, REFRESH2
+        code, start = self.begin()
+        self.assertEqual((code, start["app"], self.fake.calls[-1][1][0]), (200, "founderizer", APP_ID))
+        self.assertEqual(self.finish(start["state"])[0], 200)
+        saved = self.opened()
+        self.assertEqual({e: a["client_id"] for e, a in saved["accounts"].items()}, {EMAIL: EARLIER_ID, EMAIL2: APP_ID})
+        self.assertEqual(saved["clients"], {EARLIER_ID: EARLIER_SECRET, APP_ID: APP_SECRET})
+        hub.google_fingerprints("", None, EARLIER_SECRET)           # as the earlier release's Connect did
+        self.assertTrue(hub.secret_hit(APP_SECRET) and hub.secret_hit(EARLIER_SECRET))
+        self.give(drive="read", gmail=(EMAIL2, "read"))
+        hub.GOOGLE["tokens"].clear()
+        self.ok("drive_search", {"words": "x"})
+        self.ok("gmail_search", {"query": "x"})
+        self.assertEqual([c[1] for c in self.fake.calls if c[0] == "refresh"][1:],
+                         [(EARLIER_ID, EARLIER_SECRET, REFRESH), (APP_ID, APP_SECRET, REFRESH2)])
+        # A release with no client of a new Connect leaves the earlier one's accounts as they are.
+        self.fake.CLIENT = None
+        hub.GOOGLE["tokens"].clear()
+        self.ok("drive_search", {"words": "x"})
+        self.assertEqual(self.refused("gmail_search", {"query": "x"}), hub.GOOGLE_CLIENT_GONE.format(email=EMAIL2))
+
+    def test_the_secret_of_an_earlier_client_is_read_for_that_client_alone(self):
+        """A file with no secret of the earlier client reads that client's from the site, and a secret that Google
+        refuses is read again and replaced for that client: the release's own secret stays as it was."""
+        self.earlier((EMAIL, REFRESH, SCOPES), clients={APP_ID: APP_SECRET})
+        self.give(drive="read")
+        self.work = self.task()
+        self.ok("drive_search", {"words": "x"})
+        self.assertEqual([c for c in self.fake.calls if c[0] in ("refresh", "client_secret")],
+                         [("client_secret", (EARLIER_ID,)), ("refresh", (EARLIER_ID, EARLIER_SECRET, REFRESH))])
+        self.assertEqual(self.opened()["clients"], {APP_ID: APP_SECRET, EARLIER_ID: EARLIER_SECRET})
+        self.assertTrue(hub.secret_hit(EARLIER_SECRET))
+        hub.GOOGLE["tokens"].clear()
+        hub.GOOGLE["read_at"].clear()                               # a minute later
+        self.fake.earlier_secret = new = "GOCSPX-founderizer-new-0123456789"
+        self.fake.fail["refresh"] = Err("Google answered 401: invalid_client", 401, "invalid_client")
+        self.ok("drive_search", {"words": "x"})
+        self.assertEqual([c for c in self.fake.calls if c[0] in ("refresh", "client_secret")][2:],
+                         [("refresh", (EARLIER_ID, EARLIER_SECRET, REFRESH)), ("client_secret", (EARLIER_ID,)),
+                          ("refresh", (EARLIER_ID, new, REFRESH))])
+        self.assertEqual(self.opened()["clients"], {APP_ID: APP_SECRET, EARLIER_ID: new})
+        self.assertEqual(hub.GOOGLE["secrets"], {EARLIER_ID: new})
+
+    def test_an_account_of_an_earlier_client_disconnects_with_its_own_token(self):
+        self.earlier((EMAIL, REFRESH, SCOPES), (EMAIL2, REFRESH2, SCOPES))
+        code, data = self.owner("/ui/google/disconnect", account=EMAIL)
+        self.assertEqual((code, data["revoked"], self.fake.calls), (200, True, [("revoke", (REFRESH,))]), data)
+        self.assertEqual(sorted(self.opened()["accounts"]), [EMAIL2])
+        # A revoke that Google did not confirm waits with its client. It is of another project than a new Connect's
+        # token, so that Connect leaves it, and its next try ends nothing of the new connection.
+        self.fake.fail["revoke"] = Err("Google cannot be reached", None, None, unknown=True)
+        code, data = self.owner("/ui/google/disconnect", account=EMAIL2)
+        self.assertEqual((code, data["revoked"]), (200, False))
+        waits = [{"account": EMAIL2, "refresh_token": REFRESH2, "client_id": EARLIER_ID}]
+        self.assertEqual((self.opened()["accounts"], self.opened()["revoke"]), ({}, waits))
+        self.fake.email, self.fake.refresh_token = EMAIL2, REFRESH2 + "new"
+        self.assertEqual(self.finish(self.begin(account=EMAIL2)[1]["state"])[0], 200)
+        self.assertEqual(self.opened()["revoke"], waits)
+        hub.google_revoke_again()
+        saved = self.opened()
+        self.assertEqual((self.fake.calls[-1], "revoke" in saved), (("revoke", (REFRESH2,)), False))
+        self.assertEqual({e: (a["refresh_token"], a["client_id"]) for e, a in saved["accounts"].items()},
+                         {EMAIL2: (REFRESH2 + "new", APP_ID)})
+
+    def test_an_account_of_an_earlier_client_that_connects_again_ends_with_one_grant(self):
+        """The Connect of its second service, or the same one again, moves the account to the release's client: one
+        entry, with one token that has every service that the account had. The hub then keeps no copy of the earlier
+        token, and does not revoke it: Google's revoke would end the account's grant to the earlier app in every other
+        fleet too, whose owners would have to connect again."""
+        for named in (None, EMAIL):                                 # the app names no account, connect_google can
+            with self.subTest(named=named):
+                self.fake.calls.clear()
+                for part in ("tokens", "secrets", "read_at"):       # a hub that just started
+                    hub.GOOGLE[part].clear()
+                self.earlier((EMAIL, REFRESH, SCOPES[1:]))          # Gmail alone
+                self.give(gmail="read")
+                self.work = self.task()
+                self.ok("gmail_search", {"query": "x"})
+                self.fake.email, self.fake.refresh_token = EMAIL, REFRESH + "new"
+                code, start = self.begin(service="drive", **({"account": named} if named else {}))
+                self.assertEqual((code, self.fake.calls[-1][1][0], self.fake.calls[-1][1][5]),
+                                 (200, APP_ID, tuple(SCOPES)))      # Drive does not drop its Gmail
+                code, data = self.finish(start["state"])
+                self.assertEqual((code, data["replaced"], data["scopes"], data["dropped"]),
+                                 (200, True, ["drive", "gmail.modify"], []))
+                entry, = self.opened()["accounts"].values()
+                self.assertEqual((entry["refresh_token"], entry["client_id"], entry["scopes"]),
+                                 (REFRESH + "new", APP_ID, SCOPES))
+                self.give(drive="read", gmail="read")
+                self.ok("gmail_search", {"query": "x"})             # both services, with the one new token
+                self.ok("drive_search", {"words": "x"})
+                self.assertEqual([c[1] for c in self.fake.calls if c[0] == "refresh"],
+                                 [(EARLIER_ID, EARLIER_SECRET, REFRESH), (APP_ID, APP_SECRET, REFRESH + "new")])
+                self.assertNotIn("revoke", self.fake.names())
+                self.assertNotIn(REFRESH + '"', json.dumps(self.opened()))
+        # Inside the new project one service is asked for, as before, and a Disconnect revokes the new token alone.
+        self.begin(account=EMAIL, service="gmail")
+        self.assertEqual(self.fake.calls[-1][1][5], (SCOPES[1],))
+        self.assertEqual(self.owner("/ui/google/disconnect", account=EMAIL)[1]["revoked"], True)
+        self.assertEqual([c[1] for c in self.fake.calls if c[0] == "revoke"], [(REFRESH + "new",)])
+
+    def test_a_connect_never_drops_what_an_earlier_account_was_not_asked_for(self):
+        """The Connect names one account, and the owner chooses another one on Google's page. That one's token is of the
+        earlier client, so Google was asked for its Drive too: it keeps it. What the owner unticks there is dropped,
+        and the answer says so."""
+        for allowed, scopes, dropped in ((SCOPES, ["drive", "gmail.modify"], []),
+                                         (SCOPES[1:], ["gmail.modify"], ["drive"])):
+            with self.subTest(allowed=allowed):
+                self.earlier((EMAIL, REFRESH, SCOPES[1:]), (EMAIL2, REFRESH2, SCOPES[:1]))
+                code, start = self.begin(account=EMAIL, service="gmail")
+                self.assertEqual((code, self.fake.calls[-1][1][4:]), (200, (EMAIL, tuple(SCOPES))))
+                self.fake.email, self.fake.refresh_token, self.fake.scopes = EMAIL2, REFRESH2 + "new", list(allowed)
+                code, data = self.finish(start["state"])
+                self.assertEqual((code, data["email"], data["scopes"], data["dropped"]), (200, EMAIL2, scopes, dropped))
+                accounts = self.opened()["accounts"]
+                self.assertEqual((accounts[EMAIL]["refresh_token"], accounts[EMAIL]["client_id"]), (REFRESH, EARLIER_ID))
+                self.assertEqual(accounts[EMAIL2]["client_id"], APP_ID)
+
+    def test_a_connect_that_got_none_of_its_permission_writes_nothing(self):
+        """A wide ask, and the owner unticks the service that this Connect is for: the token opens only a service that
+        nobody here asked for. No account without a service is written, and a working one keeps its token."""
+        self.earlier((EMAIL, REFRESH, SCOPES[1:]), (EMAIL2, REFRESH2, SCOPES[:1]))
+        before = self.opened()
+        for email in ("new@example.com", EMAIL):                    # a new account, and one with the earlier client's Gmail
+            with self.subTest(email=email):
+                code, start = self.begin(service="gmail")
+                self.assertEqual(self.fake.calls[-1][1][5], tuple(SCOPES))
+                self.fake.email, self.fake.refresh_token, self.fake.scopes = email, "1//new-0123456789abcdef", SCOPES[:1]
+                code, data = self.finish(start["state"])
+                self.assertEqual((code, data.get("code"), data.get("names")),
+                                 (502, "google_refused", {"reason": "access_denied"}), data)
+                self.assertEqual(self.opened()["accounts"], before["accounts"])
+                self.assertNotIn("revoke", self.fake.names())
+        # Its Gmail goes on; a Connect of Drive that gets Gmail alone moves the account and says what it has.
+        self.give(gmail="read")
+        self.work = self.task()
+        self.ok("gmail_search", {"query": "x"})
+        code, start = self.begin(service="drive")
+        self.fake.scopes = SCOPES[1:]
+        code, data = self.finish(start["state"])
+        self.assertEqual((code, data["scopes"], data["dropped"]), (200, ["gmail.modify"], []))
+        self.assertEqual(len(self.opened()["accounts"]), 2)
+
+    def test_an_own_client_goes_on_beside_founderizers_two(self):
+        """A file with an own client at the top, and accounts of all three clients: each one keeps its own."""
+        self.earlier((EMAIL, REFRESH, SCOPES), client_id=CLIENT_ID, client_secret=CLIENT_SECRET)
+        self.connected(email=EMAIL2, refresh=REFRESH2)              # the own client's, with no client_id
+        self.fake.email, self.fake.refresh_token = "new@example.com", "1//new-0123456789abcdef"
+        self.assertEqual(self.finish(self.begin()[1]["state"])[0], 200)
+        self.give(drive="read", gmail=(EMAIL2, "read"))
+        self.give("ops", account="new@example.com", drive="read")
+        self.work, ops = self.task(), self.task("ops")
+        self.ok("drive_search", {"words": "x"})
+        self.ok("gmail_search", {"query": "x"})
+        self.ok("drive_search", {"words": "x"}, task=ops, agent="ops")
+        self.assertEqual([c[1] for c in self.fake.calls if c[0] == "refresh"],
+                         [(EARLIER_ID, EARLIER_SECRET, REFRESH), (CLIENT_ID, CLIENT_SECRET, REFRESH2),
+                          (APP_ID, APP_SECRET, "1//new-0123456789abcdef")])
+        saved = self.opened()
+        self.assertEqual((saved["client_id"], saved["client_secret"]), (CLIENT_ID, CLIENT_SECRET))
+
     def test_a_wide_ask_keeps_only_the_named_service_for_another_account(self):
         """A Connect of Gmail in a fleet with an own client's account asks Google for both services, because the hub
         cannot know before Google answers who signs in. Another account that signs in, and allows both, keeps Gmail
@@ -1732,7 +1917,7 @@ class GoogleHub(OwnerAPI):
         self.fake.site_secret, self.fake.fail["refresh"] = new, refused
         self.ok("gmail_search", {"query": "x"})
         self.assertEqual([c for c in self.fake.calls if c[0] in ("refresh", "client_secret")],
-                         [("refresh", (APP_ID, APP_SECRET, REFRESH2)), ("client_secret", ()),
+                         [("refresh", (APP_ID, APP_SECRET, REFRESH2)), ("client_secret", (APP_ID,)),
                           ("refresh", (APP_ID, new, REFRESH2))])
         self.assertEqual(self.opened()["clients"], {APP_ID: new})
         self.assertTrue(hub.secret_hit(new))
@@ -3762,6 +3947,55 @@ class ConnectThroughTheStandIn(GoogleHub):
         self.assertEqual({(t["grant_type"], t["client_id"]) for t in self.tokens},
                          {("authorization_code", APP_ID), ("refresh_token", APP_ID)})
         self.assertEqual(stat.S_IMODE(os.lstat(self.file).st_mode), 0o600)
+
+    def test_an_account_of_the_earlier_app_reads_its_mail_beside_a_new_connect(self):
+        """The release after Founderizer changed its Google app, with the real google.py: Google opens with the new
+        client, and an account that the earlier client connected reads its mail with that client, whose secret comes
+        from its own address of the site. Then that account connects Drive: it moves to the new client, with both."""
+        old, page = "old@example.com", "/google-client.json"
+        earlier = patch.object(google, "EARLIER", {EARLIER_ID: page})
+        earlier.start()
+        self.addCleanup(earlier.stop)
+
+        def token(handler, req):                                    # each refresh token, for the client that made it
+            f = dict(urllib.parse.parse_qsl(req["body"].decode()))
+            if f.get("client_id") != EARLIER_ID:
+                return self.token(handler, req)
+            self.tokens.append(f)
+            if f.get("client_secret") != EARLIER_SECRET:
+                return self.send(handler, 401, {"error": "invalid_client"})
+            if (f.get("grant_type"), f.get("refresh_token")) != ("refresh_token", REFRESH2):
+                return self.send(handler, 400, {"error": "invalid_grant"})
+            return self.send(handler, 200, {"access_token": ACCESS + "e", "expires_in": 3599, "scope": SCOPES[1]})
+        self.g.on("POST", "/token", token)
+        hub.google_store({"accounts": {old: {"refresh_token": REFRESH2, "connected_at": 1760600000,
+                                             "scopes": [SCOPES[1]], "client_id": EARLIER_ID}}})
+        self.give(gmail=(old, "read"))
+        self.work = self.task()
+        # The earlier address names another client: its secret does not count, for the earlier client either.
+        self.g.on("GET", page, {"client_id": APP_ID, "client_secret": APP_SECRET})
+        self.assertEqual(self.refused("gmail_search", {"query": "invoice"}), hub.GOOGLE_NO_SITE)
+        self.g.on("GET", page, {"client_id": EARLIER_ID, "client_secret": EARLIER_SECRET})
+        hub.GOOGLE["read_at"].clear()                               # a minute later
+        self.assertIn("Invoice", self.ok("gmail_search", {"query": "invoice"}))
+        self.assertEqual([len(self.g.find("GET", x)) for x in (page, google.CLIENT_PATH)], [2, 0])
+        self.app_connect("gmail")                                   # another account, through the new app
+        self.assertEqual((self.asked[-1]["client_id"], self.tokens[-1]["client_id"]), (APP_ID, APP_ID))
+        self.assertEqual([len(self.g.find("GET", x)) for x in (page, google.CLIENT_PATH)], [2, 1])
+        self.assertEqual(self.opened()["clients"], {EARLIER_ID: EARLIER_SECRET, APP_ID: APP_SECRET})
+        hub.GOOGLE["tokens"].clear()
+        self.assertIn("Invoice", self.ok("gmail_search", {"query": "invoice"}))
+        self.assertEqual((self.tokens[-1]["client_id"], self.tokens[-1]["refresh_token"]), (EARLIER_ID, REFRESH2))
+        self.g.on("GET", "/gmail/v1/users/me/profile", {"emailAddress": old})
+        done = self.app_connect("drive")
+        self.assertEqual((done["email"], sorted(done["scopes"]), done["replaced"], done["dropped"]),
+                         (old, ["drive", "gmail.modify"], True, []))
+        self.give(drive=(old, "read"), gmail=(old, "read"))
+        self.assertIn("Invoice", self.ok("gmail_search", {"query": "invoice"}))
+        self.assertIn("d1 | Plan", self.ok("drive_search", {"words": "plan"}))
+        self.assertEqual((self.tokens[-1]["client_id"], self.tokens[-1]["refresh_token"]), (APP_ID, REFRESH))
+        self.assertEqual({e: a["client_id"] for e, a in self.opened()["accounts"].items()},
+                         {old: APP_ID, "ana@example.com": APP_ID})
 
     def test_the_secret_comes_from_founderizer_com_once_and_only_for_founderizers_client(self):
         """Google's token address wants the secret (400 invalid_request, 401 invalid_client without it, 15 November
