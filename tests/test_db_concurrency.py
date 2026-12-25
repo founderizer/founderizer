@@ -725,7 +725,8 @@ class Reads(test_ui_api.OwnerAPI):
 class Pass(test_ui_api.OwnerAPI):
     """tick() on a hub with work: six workers with tasks, on records in WAL mode with read connections, as main()
     opens them. The first pass makes the one-time catch-up of a new hub (the history's first pass), so each check
-    reads the passes after it."""
+    reads the passes after it. That catch-up stops at HISTORY_STEP too: on a slow host it leaves a part of the 180 tasks
+    below, and the passes after it take them."""
 
     def setUp(self):
         super().setUp()
@@ -827,20 +828,33 @@ class Pass(test_ui_api.OwnerAPI):
 
     def test_a_pass_that_indexes_a_backlog_of_the_history_holds_the_lock_one_index_step_at_a_time(self):
         """The history's step of a pass (history_sweep) indexes for up to HISTORY_STEP (50 ms), one transaction at a
-        time, each of which takes LOCK: the pass runs it with no hold of its own. Until R13's second round the pass's
-        hold covered all of it: about 40 ms of 3,000 notes on a Mac, under HOLD_MOST, so the backlog here outlasts
-        HISTORY_STEP, and a hold of all of it is HOLD_MOST or more on any machine."""
+        time, each of which takes LOCK, and takes no new row past HISTORY_HOLD (20 ms) of its hold: the pass runs it
+        with no hold of its own. Until R13's second round the pass's hold covered all of it: about 40 ms of 3,000 notes
+        on a Mac, under HOLD_MOST, so the backlog here outlasts HISTORY_STEP, and a hold of all of it is HOLD_MOST or
+        more on any machine. Until 24 December 2026 one transaction was that hold on a slow host, where the 400 notes
+        that it takes at most (HISTORY_CHUNK) last longer than HISTORY_STEP. How many notes a pass takes is the speed
+        of the host, so no number of them is asked here, only that the pass used its time: test_history.Indexing holds
+        that a pass goes on in several holds."""
         tid = hub.q1("SELECT id FROM tasks WHERE owner='w0' AND state='working'")["id"]
+        self.assertTrue(hub.history_catch_up())         # what the set-up left, so that only the notes wait
+        before = hub.q1("SELECT COUNT(*) n FROM history")["n"]
         with hub.write_tx():
             hub.DB.executemany("INSERT INTO notes(task,agent,ts,text) VALUES(?,'w0',?,?)",
                                [(tid, hub.now(), f"Step {n} of the work on the certificate.") for n in range(12000)])
-        before = hub.q1("SELECT COUNT(*) n FROM history")["n"]
+        catch_up, lasted = hub.history_catch_up, []
+
+        def timed(budget):
+            began = time.monotonic()
+            done = catch_up(budget)
+            lasted.append(time.monotonic() - began)
+            return done
         watched = Holds(hub.LOCK)
-        with patch.object(hub, "LOCK", watched):
+        with patch.object(hub, "LOCK", watched), patch.object(hub, "history_catch_up", timed):
             hub.tick()
         self.assertEqual(self.faults, [])
-        self.assertGreater(hub.q1("SELECT COUNT(*) n FROM history")["n"], before + 400)    # more than one step's rows
-        self.assertGreater(hub.history_behind(), 0)     # the pass stopped at its budget, not at the backlog's end
+        self.assertGreater(hub.q1("SELECT COUNT(*) n FROM history")["n"], before)       # the pass took notes
+        self.assertGreater(hub.history_behind(), 0)     # and stopped at its budget, not at the backlog's end
+        self.assertGreaterEqual(min(lasted), hub.HISTORY_STEP)      # and not before it, on any host
         self.assertLessEqual(HOLD_MOST, hub.HISTORY_STEP)
         self.assertLess(max(seconds for _, _, seconds in watched.held), HOLD_MOST,
                         sorted(seconds for _, _, seconds in watched.held)[-5:])

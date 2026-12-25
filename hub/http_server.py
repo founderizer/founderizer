@@ -28,6 +28,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
     # and the place of a request that waits for news (waits_long), which handle_one_request gives back.
     quiet_since, asking, long_held = 0.0, False, None
     long_counted = False    # this request is a long wait for news, counted in LONG_WAITS_OPEN (switch_gap)
+    came = (0.0, 0.0)       # when the request that this handler serves now came (setup, parse_request): see arrival
     stream_ended = False        # a newer stream of the same key ends this one (Handler.ui_stream, STREAMS_PER_KEY)
     # The owner device that ui_allowed took this request for, or None for the owner's computer: set at each call of it,
     # because one handler serves every request of a keep-alive connection, and a device until a call sets it.
@@ -43,7 +44,11 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         request comes, and `busy` while it is answered; `idle` while a kept connection waits for its next request,
         which a stop ends (quiet_connections_end). Another server counts from the first line of a request
         (parse_request). The socket's time is Handler.timeout (socketserver's setup sets it), and its reads go through
-        HeardIO, which notes each byte that comes (heard)."""
+        HeardIO, which notes each byte that comes (heard).
+
+        The first step is the time of its first request (came): in a busy hub, this thread can read the first line of
+        that request after the thread of a later connection read its own."""
+        self.came = now(), time.monotonic()
         self.in_call, self.late, self.asking = False, False, False
         self.conn_state = "fresh" if getattr(self.server, "counts_connections", False) else "idle"
         self.quiet_since = time.monotonic()
@@ -90,7 +95,14 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         that end came first and its request does not run, or the request runs and that end never takes it. And the same
         once the drain of a stop ended (CLOSING), which the step to `busy` reads under CALLS too: a head that still came
         then (the stop's last pass ends it, quiet_connections_end) runs nothing that the exec or the exit would cut. A
-        request counts from its `head` on, in the same step, so a drain never reads none while a head comes."""
+        request counts from its `head` on, in the same step, so a drain never reads none while a head comes.
+
+        `came` is when this request came. The first request of a fresh connection came with that connection (setup): a
+        helper opens one for each request and sends at once. Each next one comes now, with its first line. A request can
+        wait for LOCK for many seconds after that, and what its sender says in it is from before the wait: a route that
+        keeps such words with their time takes this one (window_list_write)."""
+        if self.conn_state != "fresh":
+            self.came = now(), time.monotonic()
         with CALLS:
             late = self.late or CLOSING.is_set()
             if not late:
@@ -1597,10 +1609,11 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 q("UPDATE agents SET alive_ts=NULL WHERE name=?", (agent,))
         if "alive" in query:
             # The window list counts only when it changes; its time is quiet (live_changes). The manager's banner
-            # follows a change of its windows at once, not at the next tick.
-            moved = window_list_write(agent, query["alive"], now())
+            # follows a change of its windows at once, not at the next tick. Its time is the one at which this poll
+            # came: the steps above can wait for LOCK, and a window that opened meanwhile is not in the list.
+            moved = window_list_write(agent, query["alive"], self.came)
             if moved and agent == manager_name():
-                manager_flag_update(now())
+                manager_flag_update(arrival(self.came))     # and by that time its helper is online (helper_presence)
         newest = q1("SELECT COALESCE(MAX(id),0) m FROM events")["m"]
         if after < 0:
             # The helper asks this before it starts the standing session, for the DB generation its credential and

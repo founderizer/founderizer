@@ -698,9 +698,100 @@ class Indexing(Base):
         self.assertEqual((hub.kv_get("history:progress"), hub.kv_get("history:answer")),
                          (str(notes[-1]), f"{float(self.clock)!r}:{questions[-1]}"))
 
+    def counted_steps(self):
+        """How many rows each step of the index takes from now on (hub.history_step), in their order."""
+        step, took = hub.history_step, []
+
+        def counted(*args):
+            more, n = step(*args)
+            took.append(n)
+            return more, n
+        watched = patch.object(hub, "history_step", counted)
+        watched.start()
+        self.addCleanup(watched.stop)
+        return took
+
+    def test_one_hold_takes_a_part_of_the_budget_and_the_same_pass_goes_on_in_the_next(self):
+        """A step could hold the hub's lock for the whole budget of its pass: 50 ms in a pass of the tick, as long as
+        test_db_concurrency.Pass allows a hold, and up to 250 ms in a search. Now a step takes no row past HISTORY_HOLD
+        (20 ms) of its hold but its first, and the same pass goes on in the next hold, from the row after the last one
+        taken: for a stream of rows, and for a stream of a moment whose rows share one time. A hold whose time is over
+        before its first row comes (a slow read, a pause of the host) takes that row all the same, so each one moves."""
+        tid = self.task()
+        notes = [hub.ins("INSERT INTO notes(task,agent,ts,text) VALUES(?,'vps',?,?)", (tid, self.clock, f"note {i}"))
+                 for i in range(7)]
+        questions = [hub.ins("INSERT INTO questions(task,asker,requester,text,asked,answer,answered) VALUES(?,'vps',"
+                             "'manager',?,?,?,?)", (tid, f"question {i}", self.clock, f"answer {i}", self.clock))
+                     for i in range(7)]
+        mask, took = hub.mask_secrets, self.counted_steps()
+
+        def slow(text):
+            time.sleep(0.01)
+            return mask(text)
+
+        with patch.object(hub, "mask_secrets", slow), \
+                patch.object(hub, "HISTORY_STREAMS", [hub.HISTORY_BY_NAME["progress"], hub.HISTORY_BY_NAME["answer"]]):
+            self.assertTrue(hub.history_catch_up(60))                    # one pass, with time enough for every row
+        self.assertEqual(sum(took), 14, took)
+        self.assertLessEqual(max(took), 2, took)                         # 10 ms a note and 20 ms an answer
+        self.assertEqual(hub.q("SELECT src, src_id, agent FROM history GROUP BY src, src_id, agent "
+                               "HAVING COUNT(*) > 1"), [])               # nothing twice, nothing left out
+        self.assertEqual({r["src"]: r["n"] for r in hub.q("SELECT src, COUNT(*) n FROM history GROUP BY src")},
+                         {"progress": 7, "answer": 14})                  # an answer is in both agents' history
+        self.assertEqual((hub.kv_get("history:progress"), hub.kv_get("history:answer")),
+                         (str(notes[-1]), f"{float(self.clock)!r}:{questions[-1]}"))
+        del took[:]
+        for i in range(3):
+            hub.ins("INSERT INTO notes(task,agent,ts,text) VALUES(?,'vps',?,?)", (tid, self.clock, f"later note {i}"))
+        with patch.object(hub, "HISTORY_HOLD", 0), \
+                patch.object(hub, "HISTORY_STREAMS", [hub.HISTORY_BY_NAME["progress"]]):
+            self.assertTrue(hub.history_catch_up(60))
+        self.assertEqual(took, [1, 1, 1])
+
+    def test_a_write_that_waits_comes_between_two_holds_of_one_pass(self):
+        """A thread that lets go of LOCK can take it again before a thread that waits for it wakes, and so on at each
+        hold. So after each hold the pass gives way (TeamLock.give_way): a write that comes during one hold of a long
+        catch-up is in the records before the next one, and does not wait for all of them. Here the first note is not
+        done before the write waits for LOCK, and the pass gives way for longer than TICK_GIVE_WAY (5 ms) where the
+        write needs it, so that a busy host changes nothing."""
+        tid, mask, begun, seen, took = self.task(), hub.mask_secrets, threading.Event(), [], self.counted_steps()
+        for i in range(8):
+            hub.ins("INSERT INTO notes(task,agent,ts,text) VALUES(?,'vps',?,?)", (tid, self.clock, f"note {i}"))
+        way, ways = hub.TeamLock.give_way, []
+
+        def slow(text):
+            if not begun.is_set():
+                begun.set()
+                until = time.monotonic() + 30
+                while writer.ident not in hub.LOCK.held_by()[1] and time.monotonic() < until:
+                    time.sleep(0.001)
+            time.sleep(0.01)
+            return mask(text)
+
+        def write():
+            begun.wait(30)
+            with hub.LOCK:
+                seen.append(hub.q1("SELECT COUNT(*) n FROM history")["n"])
+
+        def gives(lock, most):
+            ways.append(lock._is_owned())
+            return way(lock, most)
+        writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+        with patch.object(hub, "mask_secrets", slow), patch.object(hub, "TICK_GIVE_WAY", 30), \
+                patch.object(hub.TeamLock, "give_way", gives), \
+                patch.object(hub, "HISTORY_STREAMS", [hub.HISTORY_BY_NAME["progress"]]):
+            self.assertTrue(hub.history_catch_up(60))
+        writer.join(30)
+        self.assertEqual(sum(took), 8, took)
+        self.assertLessEqual(max(took), 2, took)
+        self.assertEqual(seen, took[:1])                # the write came right after the hold that it met
+        self.assertEqual(ways, [False] * len(took))     # the pass gave way once after each hold, and never inside one
+
     def test_a_stream_whose_filter_keeps_few_rows_reads_short_spans(self):
         """The fleet calls of an agent are mostly reads that the history leaves out: a step looks through at most
-        HISTORY_SPAN ids, so the lock is never held for a scan of the whole table."""
+        HISTORY_SPAN ids, so the lock is never held for a scan of the whole table. The pass gives way after a step that
+        kept nothing too."""
         hub.DB.executemany("INSERT INTO calls(ts,agent,task,attempt,name,args,ok,detail) VALUES(?,'vps',1,1,"
                            "'list_my_tasks','{}',1,'')", [(self.clock,)] * (hub.HISTORY_SPAN + 5))
         hub.ins("INSERT INTO calls(ts,agent,task,attempt,name,args,ok,detail) VALUES(?,'vps',1,1,'gmail_send',?,1,"
@@ -711,6 +802,16 @@ class Indexing(Base):
                 passes += 1
         self.assertEqual((passes, hub.kv_get("history:call")), (1, str(hub.HISTORY_SPAN + 6)))
         self.assertEqual(self.refs(self.search("vps", query="quarterly")), [f"CR-{hub.HISTORY_SPAN + 6}"])
+        hub.history_catch_up()
+        for name in ["list_my_tasks"] * 7 + ["gmail_send"]:
+            hub.ins("INSERT INTO calls(ts,agent,task,attempt,name,args,ok,detail) VALUES(?,'vps',1,1,?,'{}',1,'')",
+                    (self.clock, name))
+        took, ways = self.counted_steps(), []
+        with patch.object(hub, "HISTORY_STREAMS", [hub.HISTORY_BY_NAME["call"]]), \
+                patch.object(hub, "HISTORY_SPAN", 3), \
+                patch.object(hub.TeamLock, "give_way", lambda lock, most: ways.append(most)):
+            self.assertTrue(hub.history_catch_up(60))
+        self.assertEqual((took, ways), ([0, 0, 1], [hub.TICK_GIVE_WAY] * 3))
 
     def test_a_record_written_while_no_index_ran_is_taken_in(self):
         """A release that does not index (the one before this, after a rollback) leaves rows past the cursors."""

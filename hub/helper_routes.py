@@ -3161,13 +3161,15 @@ class HelperRoutes:
             return self.json(400, {"error": "step (1 to 120 characters) and age (seconds) are required; task (T-<id>) "
                                             "and alive (the window list) are optional"})
         touch(agent)
-        t0 = now()
         if alive is None:
             with area("quiet"):     # tmux did not answer: the windows are not known now, and no list is read
                 q("UPDATE agents SET alive_ts=NULL WHERE name=?", (agent,))
-        elif window_list_write(agent, alive, t0) and agent == manager_name():
-            manager_flag_update(t0)
+        elif window_list_write(agent, alive, self.came) and agent == manager_name():
+            # By the time of this ping, as after a poll: a time ahead of the clock would call this helper silent, and so
+            # would the time now, when the list waited for LOCK for longer than offline_after since touch.
+            manager_flag_update(arrival(self.came))
         with LOCK:
+            t0 = arrival(self.came)     # its age is of the time at which it came: each step above can wait for LOCK
             presence_ping(agent, " ".join(CONTROL.sub(" ", step).split()), task, t0 - age, t0)
         return self.json(200, {"ok": True})
 

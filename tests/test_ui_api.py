@@ -576,85 +576,40 @@ class LandingLock:
     def _is_owned(self):
         return self.lock._is_owned()
 
+    def __getattr__(self, name):        # give_way and waiting, as the hub's own lock has them
+        return getattr(self.lock, name)
+
 
 # ---- the template of a test's database. OwnerAPI.connect ran hub.SCHEMA and hub.migrate() for each test. The first
-# such connect of a process keeps the records that they made (_DB_TEMPLATE), and a test of a module in
-# TEMPLATE_MODULES gets a copy of them in place of both (_apply_db_template), with migrate()'s time cells, flags and
-# connection state. Not every module may: test_older_rows.RowsCase changes hub.ROWS_BLOCK in place before its setUp,
-# and row_schema puts those sizes into the SQL of its triggers (the review of 7 December 2026, P2). So a module comes
-# into the list only after a run with FLEET_DB_TEMPLATE=verify, in which each connect runs both paths and fails its
-# test on a difference (_verify_db_template), and a connect whose guard value differs from the template's runs
-# migrate().
+# such connect of a process keeps the records that they made (_DB_TEMPLATE), and each later one gets a copy of them in
+# place of both (_apply_db_template), with migrate()'s time cells, flags and connection state. Two things find a module
+# that the copy does not fit. A connect whose guard value differs from the template's runs migrate():
+# test_older_rows.RowsCase changes hub.ROWS_BLOCK in place before its setUp, and row_schema puts those sizes into the
+# SQL of its triggers (the review of 7 December 2026, P2). And the first connect of each module that would take the
+# copy runs both paths and fails its test on a difference (_verify_db_template): a new file needs no place in a list,
+# and CI compares the two for each module in each run. FLEET_DB_TEMPLATE=verify compares them at every connect.
 
 TEMPLATE_MODE = os.environ.get("FLEET_DB_TEMPLATE", "on").strip().lower()      # on, off or verify (template_mode)
-# The OwnerAPI modules that passed FLEET_DB_TEMPLATE=verify with zero difference against hub.SCHEMA + hub.migrate():
-# 160 on boat.dev on 7 December 2026, and test_phone_answer_receipts and the 62 from test_backlog to
-# test_vault_status_tool on a Linux worker on 25 December 2026 (excluded: test_settings_check, where an earlier test
-# leaves hub.TEAM malformed so slot_fill() skips token_slots_from on the real path). A new file is not in the list
-# until such a run: without its place, each of its tests makes the whole database.
-TEMPLATE_MODULES = frozenset({
-    "test_access_refusals", "test_acp_runner", "test_agent_auth", "test_agent_avatar", "test_agent_move",
-    "test_agent_remove", "test_agent_roles", "test_api_helper", "test_asks", "test_atrest", "test_attachments",
-    "test_backup_restore", "test_blob_store", "test_blocked_access", "test_browser_desktop", "test_call_api",
-    "test_canvas_assistant", "test_capacity", "test_card_reasons", "test_central_e2e", "test_central_vault",
-    "test_channels", "test_chat_agents", "test_chat_apps", "test_chat_stop", "test_chat_warm", "test_checks_v2",
-    "test_ci_wait", "test_cloud_hub", "test_company_layout", "test_config_ref", "test_connected_apps",
-    "test_contacts_v2", "test_context_size", "test_costs", "test_crash_windows", "test_create_login",
-    "test_customer_action_jobs", "test_db_concurrency", "test_default_access", "test_default_models",
-    "test_deliveries", "test_diagnostics", "test_direct_chat", "test_door_name", "test_efficiency", "test_egress",
-    "test_email_safety", "test_ended_blocks", "test_error_reports", "test_event_wakeups", "test_frontdesk_gmail",
-    "test_github_app", "test_github_reach", "test_goals", "test_google", "test_grants", "test_handover",
-    "test_handover_e2e", "test_health", "test_helper_concurrency", "test_hidden", "test_history",
-    "test_hub_connections", "test_hub_keeps_port", "test_hub_shared", "test_integrations", "test_invariants",
-    "test_key_swap", "test_key_table", "test_knowledge", "test_knowledge_hierarchy", "test_knowledge_isolation",
-    "test_kpi_measures", "test_kpis", "test_lines", "test_live_changes", "test_login_cuts", "test_loose_ends",
-    "test_mac_setup", "test_mac_task_sandbox", "test_machine_access", "test_machine_names", "test_machine_signin",
-    "test_machines", "test_mail_choice", "test_manager_hand", "test_manager_name", "test_manager_server",
-    "test_manager_switch", "test_mcp", "test_memory", "test_mobile", "test_model_accounts", "test_need_pictures",
-    "test_need_run", "test_needs_options", "test_offline", "test_older_rows", "test_older_tasks", "test_os_users",
-    "test_outputs", "test_owner_key", "test_owner_key_rig", "test_owner_mcp", "test_page_kit", "test_page_routes",
-    "test_page_store", "test_page_tools", "test_people", "test_people_apart", "test_person_scope",
-    "test_phone_answer_receipts",
-    "test_provider_switch", "test_push", "test_question_chain", "test_raw_sweep", "test_read_checks",
-    "test_refusal_words", "test_release_turns", "test_releases", "test_rename", "test_report_up", "test_resources",
-    "test_responsibilities", "test_restart_task", "test_runtime_switch", "test_secret_notes", "test_send_rules",
-    "test_server_access", "test_server_watch", "test_servers", "test_setup", "test_shell_box", "test_signed_code",
-    "test_signed_out", "test_skills", "test_standing", "test_state_changes", "test_state_read", "test_state_stream",
-    "test_team_changes", "test_teams_company", "test_teams_person_links", "test_teams_role_sets", "test_telegram",
-    "test_triggers", "test_ui_api", "test_usage", "test_vault", "test_vault_create", "test_vault_default",
-    "test_vault_request", "test_vault_signin", "test_vault_store", "test_w1_runs", "test_wakeups", "test_warm_start",
-    "test_web_hosts", "test_withdraw_need", "test_write_atomic",
-    "test_backlog", "test_billing_ops", "test_briefing_and_commands", "test_cloud_hub_mode", "test_cloud_recovery",
-    "test_compact_receipts", "test_connect_security", "test_goal_hold", "test_logins", "test_mcp_renewal",
-    "test_needs_read", "test_onboarding_contract", "test_private_billing_entry_receipt",
-    "test_private_bypass_probes", "test_private_cancelled_session_ends", "test_private_card_types",
-    "test_private_conversation_after_limit", "test_private_copy_key_names", "test_private_copy_left_count",
-    "test_private_delivery_reads_what_waits", "test_private_delivery_waits_rows", "test_private_discord_recovery",
-    "test_private_egress_local_ports", "test_private_hook_wake", "test_private_integrity_sweep",
-    "test_private_mail_taint_hardening", "test_private_manager_brief", "test_private_manager_handover",
-    "test_private_manager_handover_orders", "test_private_packed_copy", "test_private_person_message_back",
-    "test_private_project_dispatch", "test_private_readiness", "test_private_readiness_own_reads",
-    "test_private_release_b_reads", "test_private_release_one_copy", "test_private_repo_writers",
-    "test_private_review_independent", "test_private_review_points", "test_private_review_rounds",
-    "test_private_review_verdict_socket", "test_private_review_verdicts", "test_private_signin_ends",
-    "test_private_standing_agents", "test_private_standing_can_wait", "test_private_standing_whole",
-    "test_private_store_records", "test_private_store_requests", "test_private_unchanged_sessions",
-    "test_refusal_next_steps", "test_repo_handoff", "test_repo_refs", "test_repo_wire", "test_repo_work",
-    "test_repo_writers", "test_responsibilities_read", "test_reviewer_setup", "test_team_agent_read",
-    "test_team_lines_read", "test_teams_accounts", "test_triggers_goals_profiles_read", "test_vault_status_tool",
-})
-# hub's names of what migrate() runs or writes into SQL: the template holds for these same objects ...
+# The OwnerAPI modules that run hub.SCHEMA and hub.migrate() for each test, each with the reason
+TEMPLATE_NOT = {
+    "test_settings_check": "an earlier test leaves hub.TEAM malformed, so slot_fill() skips token_slots_from",
+}
+# hub's names of what migrate() runs or writes into SQL: the template holds for these same objects. The SQL texts that
+# migrate() joins are not named, since no test changes one. A test that changes another value which migrate() reads,
+# before its connect, adds that name here: without it, its later connects get the template's value with no error.
 TEMPLATE_SAME = ("migrate", "now", "topics_wire", "memory_search_probe", "history_search_probe",
                  "knowledge_search_probe", "older_schema", "row_schema", "state_cursor_schema", "SCHEMA",
                  "STATE_CHANGE_LIMIT", "TASK_BLOCK", "chat_stop_uid_migrate", "chat_stop_tool_schema_refresh",
                  "CHAT_STOP_UID_INDEX", "CANONICAL_STOP_UID_GLOB", "chat_stop_uid_backfill", "chat_stop_uid_column",
-                 "chat_stop_uid_index", "chat_stop_uids_valid")
-# ... and for these values, which a test changes in place (test_older_rows.RowsCase)
+                 "chat_stop_uid_index", "chat_stop_uids_valid", "AGENT_PULSE", "AGENT_PULSE_STEP", "TASK_PULSE",
+                 "OLDER_SHAPE", "ROWS_SHAPE")
+# The same for these values, which a test changes in place (test_older_rows.RowsCase)
 TEMPLATE_SIZES = ("ROWS_BLOCK", "ROWS_KEEP")
 # migrate()'s five flags of the process: the hub's list or dict of each, and its key there
 TEMPLATE_FLAGS = {"memory_fts": ("MEMORY_FTS", 0), "history_fts": ("HISTORY_FTS", 0),
                   "knowledge_fts": ("KNOWLEDGE_FTS", 0), "older_on": ("OLDER", "on"), "rows_on": ("ROWS", "on")}
 _DB_TEMPLATE = None     # conn, flags, chat_stop_schema and the guard that says when they still apply
+_TEMPLATE_CHECKED = set()       # the modules of this process whose first copy was compared with the real path
 
 
 def template_mode():
@@ -663,7 +618,7 @@ def template_mode():
 
 
 def _owner_module(test):
-    """The module of the test's class, for TEMPLATE_MODULES: by its file's name when it runs as a script."""
+    """The module of the test's class, for TEMPLATE_NOT: by its file's name when it runs as a script."""
     name = type(test).__module__
     if name == "__main__":
         name = Path(getattr(sys.modules.get("__main__"), "__file__", None) or "").stem
@@ -748,10 +703,10 @@ def _snapshot_diff(real, copied):
 
 
 def _verify_db_template(template):
-    """FLEET_DB_TEMPLATE=verify: the real path on hub.DB, and the fast path on a connection of its own, compared. One
-    clock for both: migrate() reads it several times, and a time cell of the copy that the fast path did not write
-    holds the template's. hub.DB stays the test's, with migrate()'s flags, journal and wiring. An AssertionError
-    names each difference."""
+    """The real path on hub.DB, and the fast path on a connection of its own, compared: for the first copy of each
+    module, and with FLEET_DB_TEMPLATE=verify at every connect. One clock for both: migrate() reads it several times,
+    and a time cell of the copy that the fast path did not write holds the template's. hub.DB stays the test's, with
+    migrate()'s flags, journal and wiring. An AssertionError names each difference."""
     clock = hub.now
     t = clock()
     hub.now = lambda _t=t: _t
@@ -780,8 +735,10 @@ def _verify_db_template(template):
     if problems:
         lines.insert(0, f"migrate() gave problems, and the template none: {problems}")
     if lines:
-        raise AssertionError("FLEET_DB_TEMPLATE=verify: the template's copy differs from hub.SCHEMA and "
-                             "hub.migrate():\n" + "\n".join(lines))
+        raise AssertionError("the template's copy differs from hub.SCHEMA and hub.migrate(). In many files at once: "
+                             "migrate() writes something new, such as a time, that _apply_db_template must write too. "
+                             "In one file: a test before this one left something behind, or the module belongs in "
+                             "TEMPLATE_NOT (test_ui_api.py):\n" + "\n".join(lines))
 
 
 class OwnerAPI(unittest.TestCase):
@@ -812,27 +769,29 @@ class OwnerAPI(unittest.TestCase):
         self.base = "http://127.0.0.1:" + str(self.server.server_port)
 
     def connect(self):
-        """hub.DB at self.path, with hub.SCHEMA and hub.migrate(), or with a copy of the template for a new file of a
-        module of TEMPLATE_MODULES (_apply_db_template). A file with bytes always runs migrate(): nine modules call
-        connect() again on the test's own records, and no template is made from them."""
+        """hub.DB at self.path, with hub.SCHEMA and hub.migrate(), or with a copy of the template for a new file
+        (_apply_db_template), but for the modules of TEMPLATE_NOT. A file with bytes always runs migrate():
+        some modules call connect() again on the test's own records, and no template is made from them."""
         global _DB_TEMPLATE
         existing = os.path.exists(self.path) and os.path.getsize(self.path) > 0
         hub.DB = quick(sqlite3.connect(self.path, check_same_thread=False))
         hub.DB.row_factory = sqlite3.Row
-        mode, listed, guard = template_mode(), _owner_module(self) in TEMPLATE_MODULES, _template_guard()
-        fits = (not existing and listed and _DB_TEMPLATE is not None
+        mode, module, guard = template_mode(), _owner_module(self), _template_guard()
+        copies = not existing and mode != "off" and module not in TEMPLATE_NOT
+        fits = (copies and _DB_TEMPLATE is not None
                 and _template_matches(_DB_TEMPLATE["guard"], guard))
-        if fits and mode == "on":
+        if fits and mode == "on" and module in _TEMPLATE_CHECKED:
             _apply_db_template(hub.DB, _DB_TEMPLATE)
             return
-        if fits and mode == "verify":
+        if fits:
             _verify_db_template(_DB_TEMPLATE)
+            _TEMPLATE_CHECKED.add(module)
             return
         hub.DB.executescript(hub.SCHEMA)
         problems = hub.migrate()
-        # The first connect of a process makes the template, from a module of the list (the others are the modules
-        # that a verify run found with a difference), and not from records that lack a part of their schema.
-        if (not existing and listed and _DB_TEMPLATE is None and mode != "off" and not problems
+        # The first connect of a process makes the template, but not of a module of TEMPLATE_NOT, and not from records
+        # that lack a part of their schema.
+        if (copies and _DB_TEMPLATE is None and not problems
                 and hub.MEMORY_FTS[0] and hub.HISTORY_FTS[0] and hub.KNOWLEDGE_FTS[0]):
             memory = sqlite3.connect(":memory:", check_same_thread=False)
             atexit.register(memory.close)
@@ -2109,11 +2068,16 @@ class TemplateConnect:
         self.path = path
 
 
-class Unlisted(TemplateConnect):
-    """A test of a module that is not in TEMPLATE_MODULES."""
+class Excluded(TemplateConnect):
+    """A test of a module of TEMPLATE_NOT."""
 
 
-Unlisted.__module__ = "test_not_listed"
+class NewModule(TemplateConnect):
+    """A test of a module that no list names."""
+
+
+Excluded.__module__ = "test_settings_check"
+NewModule.__module__ = "test_of_a_new_file"
 
 
 class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
@@ -2124,7 +2088,7 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
 
     def setUp(self):
         module = sys.modules[__name__]
-        for name, value in (("_DB_TEMPLATE", None), ("TEMPLATE_MODE", "on")):
+        for name, value in (("_DB_TEMPLATE", None), ("TEMPLATE_MODE", "on"), ("_TEMPLATE_CHECKED", {"test_ui_api"})):
             kept = patch.object(module, name, value)
             kept.start()
             self.addCleanup(kept.stop)
@@ -2236,7 +2200,7 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
             self.assertEqual(real[key], fast[key], key)
         self.assertEqual(_snapshot_diff(real, fast), [])
 
-    def test_a_changed_guard_value_a_module_off_the_list_or_another_mode_runs_migrate(self):
+    def test_a_changed_guard_value_an_excluded_module_or_another_mode_runs_migrate(self):
         template = self.built()
         self.assertTrue(_template_matches(template["guard"], _template_guard()))
         self.assertFalse(self.migrated("fast.db"))          # the spy sees the copy too
@@ -2252,6 +2216,7 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
         changes = {"ROWS_BLOCK in place": (lambda: patch.dict(hub.ROWS_BLOCK, {"needs": 7}), "row_block_needs_insert"),
                    "ROWS_KEEP in place": (lambda: patch.dict(hub.ROWS_KEEP, {"needs": 9}), None),
                    "STATE_CHANGE_LIMIT": (lambda: patch.object(hub, "STATE_CHANGE_LIMIT", 7), "cursor_prune"),
+                   "AGENT_PULSE_STEP": (lambda: patch.object(hub, "AGENT_PULSE_STEP", 7), "cursor_agents_update"),
                    "a clock of the test": (lambda: patch.object(hub, "now", lambda: self.FIXED), None),
                    "a migrate of the test": (lambda: patch.object(hub, "migrate", wraps=hub.migrate), None)}
         for n, (label, (change, trigger)) in enumerate(changes.items()):
@@ -2261,7 +2226,7 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
                     sql = "SELECT sql FROM sqlite_master WHERE name=?"
                     self.assertNotEqual(hub.DB.execute(sql, (trigger,)).fetchone()[0],
                                         template["conn"].execute(sql, (trigger,)).fetchone()[0])
-        self.assertTrue(self.migrated("unlisted.db", Unlisted))
+        self.assertTrue(self.migrated("excluded.db", Excluded) and self.migrated("excluded-again.db", Excluded))
         for mode in ("off", "OFF", "verfy", ""):
             with self.subTest(mode), patch.object(sys.modules[__name__], "TEMPLATE_MODE", mode):
                 self.assertEqual(template_mode(), "off")
@@ -2298,6 +2263,27 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
             self.assertIsNone(_DB_TEMPLATE)
         self.assertEqual(hub.kv_get("kept"), "the test row")
 
+    def test_the_first_copy_of_each_module_is_compared_and_the_later_ones_are_not(self):
+        template = self.built()
+        self.assertTrue(self.migrated("new.db", NewModule))
+        self.assertEqual(_TEMPLATE_CHECKED, {"test_ui_api", "test_of_a_new_file"})
+        self.assertFalse(self.migrated("new-again.db", NewModule))
+        _TEMPLATE_CHECKED.discard("test_of_a_new_file")
+        template["conn"].execute("DELETE FROM roles WHERE name='peer'")
+        template["conn"].commit()
+        for n in range(2):          # a module whose copy differs is never taken as compared
+            with self.assertRaisesRegex(AssertionError, "TEMPLATE_NOT.*\n.*table roles"):
+                self.connected(f"differs-{n}.db", NewModule)
+        self.assertEqual(_TEMPLATE_CHECKED, {"test_ui_api"})
+
+    def test_the_module_that_makes_the_template_is_compared_at_its_second_connect(self):
+        self.assertTrue(self.migrated("first.db", NewModule))
+        self.assertIsNotNone(_DB_TEMPLATE)
+        self.assertNotIn("test_of_a_new_file", _TEMPLATE_CHECKED)
+        self.assertTrue(self.migrated("second.db", NewModule))
+        self.assertIn("test_of_a_new_file", _TEMPLATE_CHECKED)
+        self.assertFalse(self.migrated("third.db", NewModule))
+
     def test_verify_mode_fails_a_connect_whose_copy_differs(self):
         template = self.built()
         clock = hub.now
@@ -2329,13 +2315,13 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
                         copy_["conn"].execute(sql)
                         copy_["conn"].commit()
                     with patch.object(sys.modules[__name__], "_DB_TEMPLATE", copy_), \
-                            self.assertRaisesRegex(AssertionError, "FLEET_DB_TEMPLATE=verify"):
+                            self.assertRaisesRegex(AssertionError, "the template's copy differs"):
                         self.connected(f"tampered-{n}.db")
                     self.assertIs(hub.now, clock)
                     self.assertIs(hub.WIRED["db"], hub.DB)
                     self.assertTrue(hub.chat_stop_tool_ready() and hub.chat_stop_uid_column_ready())
 
-    def test_no_template_from_a_migrate_with_a_problem_or_without_fts5_or_off_the_list(self):
+    def test_no_template_from_a_migrate_with_a_problem_or_without_fts5_or_of_an_excluded_module(self):
         migrate, probe = hub.migrate, hub.knowledge_search_probe
 
         def without_fts5():
@@ -2348,7 +2334,7 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
                  TemplateConnect),
                 ("no FTS5", lambda: patch.object(hub, "knowledge_search_probe", without_fts5), TemplateConnect),
                 ("off", lambda: patch.object(module, "TEMPLATE_MODE", "off"), TemplateConnect),
-                ("off the list", contextlib.nullcontext, Unlisted)):
+                ("an excluded module", contextlib.nullcontext, Excluded)):
             with self.subTest(label), change():
                 self.assertTrue(self.migrated(f"{label}.db", kind))
                 self.assertIsNone(_DB_TEMPLATE)

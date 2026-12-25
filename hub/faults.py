@@ -3,7 +3,7 @@
 # on Linux servers; the hub's own faults (print_fault, the lane "Bug reports").
 
 import diagnostics, errorreports, json, lifecycle, math, re, refusal_words, releases, sqlite3, subprocess, threading
-import traceback
+import time, traceback
 
 
 # ---------------------------------------------------------------- the agents' browsers on Linux servers (plan 04, S3)
@@ -822,17 +822,43 @@ def touch(agent):
         q("UPDATE agents SET last_seen=? WHERE name=?", (now(), agent))
 
 
-def window_list_write(agent, alive, t0):
-    """A helper's window list (a poll or a presence ping) and its time t0, in one transaction: a pass of the tick
+def arrival(came):
+    """When a request came, from its Handler.came: the hub's clock then, and the monotonic clock then. The clock can
+    move while the request waits. After a step back, its time then is later than the time that something newer gets
+    now; after a step forward, its age alone gives a time later than what came before the step. The earlier of the two
+    is before everything that came after the request, and with no step it is the time at which it came."""
+    at, mono = came
+    age = time.monotonic() - mono       # read before the clock, as Handler.came reads it after: a pause between is none
+    return min(at, now() - age)
+
+
+LISTS_CAME = {}                 # agent -> when the request with the window list that the hub holds came, by the
+#                                 monotonic clock, in memory only, under LOCK (window_list_write)
+
+
+def window_list_write(agent, alive, came):
+    """A helper's window list (a poll or a presence ping) and its time, in one transaction: a pass of the tick
     between two commits read the new time with the old list, and could take a window that had just opened for one
     that had closed (session_end_sweep, Tess's read T-12918, order C). The time alone is quiet; a list that changed
-    counts as the caller's change, and the manager's banner follows it. Returns whether the list changed."""
+    counts as the caller's change, and the manager's banner follows it. Returns whether the list changed.
+
+    Its time is when the request with the list came (arrival), and not when the hub writes it: a list that waited for
+    LOCK while a window of its helper opened looked newer than that window's start, and the hub took a session that
+    had just started for a lost one and started its task again (liveness, December 2026). Two requests can take LOCK in
+    another order than they came in, a ping and the poll after it, so a list that came before the one that the hub
+    holds changes nothing. That order is the monotonic clock's (LISTS_CAME) and never the held time's: once the
+    server's clock went back, a newer list has the earlier time, and the hub kept a list from before a start that had
+    its window by now. After a start of the hub no request from before it is left: the first list that comes counts."""
     with LOCK:
+        if came[1] < LISTS_CAME.get(agent, came[1]):
+            return 0
+        t0 = arrival(came)
         row = q1("SELECT alive IS ? AS same FROM agents WHERE name=?", (alive, agent))
         with area("quiet" if row and row["same"] else getattr(AREA, "name", "state")), write_tx():
             moved = DB.execute("UPDATE agents SET alive=? WHERE name=? AND alive IS NOT ?",
                                (alive, agent, alive)).rowcount
             DB.execute("UPDATE agents SET alive_ts=? WHERE name=?", (t0, agent))
+        LISTS_CAME[agent] = came[1]     # after the commit: a list that the hub could not write holds back none
     return moved
 
 

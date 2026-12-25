@@ -1031,6 +1031,7 @@ class Leaving(Remove):
                 self.assertEqual(self.printed, [], where)
                 self.assertEqual(self.left(), alone, where)
                 seen += 1
+            self.assertEqual(self.printed, [], what)    # the last call, in which no command landed, met no fault either
             self.assertGreater(seen, 0, what)   # the call took the lock at least once, so the command did land in it
             moments += seen
         return moments

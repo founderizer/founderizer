@@ -1523,6 +1523,7 @@ HISTORY_PHRASES = 12            # words or "phrases" of one search
 HISTORY_CHUNK = 400             # rows of one stream that one indexing step reads
 HISTORY_SPAN = 20000            # and the ids it looks through at most, so a filter that keeps few rows is a short read
 HISTORY_STEP = 0.05             # seconds of indexing that one pass of the tick or of the start's thread does at most
+HISTORY_HOLD = 0.02             # and that one hold of the hub's lock takes rows for, but its first; then it commits
 HISTORY_SEARCH_STEP = 0.25      # and that a search does first, so that what was just written is in it
 HISTORY_FTS = [None]            # None until probed, then True or False for this process
 HISTORY_FAILED = [None]         # the last indexing error, told once until a pass succeeds again
@@ -2149,25 +2150,30 @@ def history_step(s, keys, end=None, least=1):
     time and the id it reached; a stream of rows keeps the id, and moves to the end of the ids it looked through when
     the step took all it read and was not full, so rows that its filter leaves out are not read again. A step holds
     the hub's lock, and one row can be slow to mask: so once it has taken `least` rows it takes none past `end` (a
-    time.monotonic()), and its cursor stays on the last row it took, where the next step goes on from."""
+    time.monotonic()), and after its first row none past HISTORY_HOLD seconds of its hold, however long that first row
+    took to come. Its cursor stays on the last row it took, where the next step goes on from. It takes its rows as it
+    reads them, so a step that stops early has not read all of them for nothing."""
     where = f" AND {s.where}" if s.where else ""
     with area("quiet"), transaction():
+        until = time.monotonic() + HISTORY_HOLD
         cursor = DB.execute("SELECT v FROM kv WHERE k=?", ("history:" + s.name,)).fetchone()
         if s.at:
             at, last = (float(cursor["v"].split(":")[0]), int(cursor["v"].split(":")[1])) if cursor else (0.0, 0)
             rows = DB.execute(f"{s.select} WHERE {s.at} IS NOT NULL AND {s.at}>=? AND ({s.at}>? OR {s.key}>?){where} "
-                              f"ORDER BY {s.at}, {s.key} LIMIT ?", (at, at, last, HISTORY_CHUNK)).fetchall()
+                              f"ORDER BY {s.at}, {s.key} LIMIT ?", (at, at, last, HISTORY_CHUNK))
         else:
             last = int(cursor["v"]) if cursor else 0
             top = DB.execute(f"SELECT MAX(rowid) m FROM {s.table}").fetchone()["m"] or 0
             upper = min(top, last + HISTORY_SPAN)
             rows = DB.execute(f"{s.select} WHERE {s.key}>? AND {s.key}<=?{where} ORDER BY {s.key} LIMIT ?",
-                              (last, upper, HISTORY_CHUNK)).fetchall()
-        taken = 0
+                              (last, upper, HISTORY_CHUNK))
+        taken, newest, stopped = 0, None, False
         for row in rows:
-            if taken >= least and end is not None and time.monotonic() >= end:
+            at_row = time.monotonic()
+            if (taken >= least and end is not None and at_row >= end) or (taken and at_row >= until):
+                stopped = True
                 break
-            taken += 1
+            taken, newest = taken + 1, row
             try:
                 recs = s.build(row)
             except (ValueError, TypeError, KeyError, IndexError, AttributeError) as e:
@@ -2176,24 +2182,27 @@ def history_step(s, keys, end=None, least=1):
                 log_row("hub", f"history: {s.name} {row['_id']} was not indexed: {e!r}")
                 continue
             history_insert(s.name, row["_id"], recs, keys)
-        stopped = taken < len(rows)
+        rows.close()
         if not taken:
             moved = None if stopped or s.at or upper <= last else str(upper)
         elif s.at:
-            moved = f"{float(rows[taken - 1]['_at'])!r}:{rows[taken - 1]['_id']}"
+            moved = f"{float(newest['_at'])!r}:{newest['_id']}"
         else:
-            moved = str(rows[taken - 1]["_id"] if stopped or taken == HISTORY_CHUNK else upper)
+            moved = str(newest["_id"] if stopped or taken == HISTORY_CHUNK else upper)
         if moved is not None:
             DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                        ("history:" + s.name, moved))
-    return stopped or len(rows) == HISTORY_CHUNK or (not s.at and upper < top), taken
+    return stopped or taken == HISTORY_CHUNK or (not s.at and upper < top), taken
 
 
 def history_catch_up(budget=None):
     """Index what was written since the last pass, stream by stream, for about `budget` seconds of work at most: no
     row is taken past it, except the first row of a pass, so that every pass moves. With no budget, until every
     stream has caught up: the tick, the start's thread and a search each give theirs. True when every stream has
-    caught up. Each step is a transaction of its own, so the hub answers between two."""
+    caught up. Each step is a transaction of its own, and after one that took rows or has more to read the threads
+    that wait for the lock take it first (TeamLock.give_way), so the hub answers between two. Until 24 December 2026
+    one step could hold the lock for the whole budget: 50 ms in a pass of the tick, which is all that
+    test_db_concurrency.Pass allows a hold, and 400 rows or 250 ms in a search."""
     end, keys, taken = None if budget is None else time.monotonic() + budget, {}, 0
     for s in HISTORY_STREAMS:
         more = True
@@ -2202,6 +2211,8 @@ def history_catch_up(budget=None):
             taken += took
             if more and end is not None and time.monotonic() >= end:
                 return False
+            if more or took:
+                LOCK.give_way(TICK_GIVE_WAY)
     return True
 
 

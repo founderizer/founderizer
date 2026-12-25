@@ -23,8 +23,8 @@ import urllib.error, urllib.parse, urllib.request, wakeups
 #
 # It runs on the tick (raw_sweep), one batch at most each RAW_SWEEP_EVERY seconds while rows wait and one look each
 # RAW_SWEEP_IDLE seconds when none does. A batch is one transaction under the lock with RAW_ROWS rows at most, and it
-# takes no row after RAW_STEP seconds but the first: what every other caller of the hub waits, as for one step of the
-# history. Its writes are quiet, so no app reads again for them. Its cursor is kv raw_swept, "<delivered>:<id>" of
+# takes no row after RAW_STEP seconds but the first: what every other caller of the hub waits, longer than a step of
+# the history. Its writes are quiet, so no app reads again for them. Its cursor is kv raw_swept, "<delivered>:<id>" of
 # the last task whose rows are all let go, which moves in the transaction that takes that task's last row. It is in
 # the records, so a restore puts back rows and cursor of one moment, and the sweep takes those rows again. It is no
 # column of tasks: a write to an ended task moves the mark of its block, and each app reads that block again
