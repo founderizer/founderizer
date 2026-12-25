@@ -1350,9 +1350,14 @@ def state_moment(quiet=False):
 # change of the state that the apps wait for too (changed), which a helper's delivery reads beside its own events;
 # "bridge", the outbound queue of the chat apps and their Pause all; "perm:<id>", the decision of a permission prompt;
 # "job:<id>", a helper's job; "outputs:<task id>", the files of a send of a task's folder.
+# DELIVERY_GATHER: an event of the agent and a change of its sessions wake its delivery at once. This is only for a
+# change elsewhere that lets an event out, such as the end of a usage limit or of a release, which can take seconds.
+# The state of a fleet that works changes about once a second, so at 0.5 each helper ran a round for nearly each change:
+# 6,800 to 15,900 rounds in ten minutes on a fleet of 25 agents, for changes that let nothing out.
 
 EVERY_AGENT = "agent:*"
-DELIVERY_GATHER = 0.5           # seconds from one round of a helper's delivery to a round that a change elsewhere woke
+DELIVERY_GATHER = 3.0           # seconds from one round of a helper's delivery to a round that a change elsewhere woke
+HELD_GATHER = 0.5               # and while an event of its agent waits for such a change alone (Handler.events)
 
 
 class WaitTopics:
@@ -1474,6 +1479,7 @@ TOPIC_TRIGGERS = (
     ("events", "UPDATE", "NEW.agent IS NOT NULL", "'agent:' || NEW.agent"),
     ("session_credentials", "INSERT", "NEW.agent IS NOT NULL", "'agent:' || NEW.agent"),
     ("session_credentials", "UPDATE", "NEW.agent IS NOT NULL", "'agent:' || NEW.agent"),
+    ("conversations", "UPDATE OF state", "NEW.state='open'", "'agent:' || NEW.agent"),     # its messages come now
     ("jobs", "UPDATE", "1", "'job:' || NEW.id"),
     ("prompts", "UPDATE OF decision", "1", "'perm:' || NEW.id"),
     ("chat_out", "INSERT", "NEW.state='queued'", "'bridge'"),

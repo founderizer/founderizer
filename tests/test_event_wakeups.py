@@ -55,7 +55,8 @@ class Wakeups(test_ui_api.OwnerAPI):
                                             "can": ["shell", "browser"]} for i in range(WORKERS)}}}
         hub.kv_set("bridge_key_sha256", hashlib.sha256(BRIDGE.encode()).hexdigest())
         for p in (patch.dict(hub.CFG, {"job_wait": WAIT}), patch.object(hub, "HOOK_POLL", WAIT),
-                  patch.object(hub, "guard"), patch.object(hub, "login_refusal", return_value=None)):
+                  patch.object(hub, "guard"), patch.object(hub, "login_refusal", return_value=None),
+                  patch.object(hub, "DELIVERY_GATHER", 0.5)):      # so that `settled` waits half a second
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(hub.STOPPING.clear)

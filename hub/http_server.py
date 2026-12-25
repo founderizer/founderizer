@@ -2,8 +2,8 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds Handler: its
 # plumbing, its checks and its dispatch; rpc and the serving; main().
 
-import argparse, cloud_hub, contextlib, diagnostics, faulthandler, fcntl, hashlib, io, json, os, re, secrets
-import signal, socket, sqlite3
+import argparse, cloud_hub, contextlib, copy, diagnostics, faulthandler, fcntl, functools, hashlib, io, json, os, re
+import secrets, signal, socket, sqlite3
 import sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 
 
@@ -1635,7 +1635,9 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             # a sign-in that lands during the wait reaches the next call.
             signed_out = runtime_signed_out(agent)
             waits = {}          # task id: its refused session waits for the machine's word or its fresh start
-            began = {}          # (task id, attempt): whether the start of that attempt left the hub (attempt_began)
+            # (task id, attempt): whether the start of that attempt left the hub (attempt_began). Nothing takes a start
+            # back, so a yes stays for this call; a no lasts one round, as another request can hand that start out
+            began = {}
             # plan P0: the tasks whose window T-<id> the helper started and typed no line into yet, by its own word
             # (fleet.Helper.first_lines), which it sent after it handled every answer that the hub marked before
             # `polled_at`; the line of this poll's answer comes after that word (first_line_waits)
@@ -1685,8 +1687,9 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 return runtimes[cid]
 
             # R12: a round runs again at once when a row of this agent's own changes (WaitTopics), and at most once each
-            # DELIVERY_GATHER when any other state of the hub's does (EVERY_AGENT, which changed() moves); by the clock
-            # alone only for what only the clock moves: a quiet message's wake_after, and a release's hold of the starts
+            # DELIVERY_GATHER (HELD_GATHER while a hold keeps an event that only such a change lets out) when any other
+            # state of the hub's does (EVERY_AGENT, which changed() moves); by the clock alone only for what only the
+            # clock moves: a quiet message's wake_after, and a release's hold of the starts
             own = "agent:" + agent
             while True:
                 round_at = time.monotonic()
@@ -1706,6 +1709,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 # waits for that read (conversation_reads); an older one takes it at its ack, as before
                 reads = "conversation_reads" in helper_features(agent)
                 keep, waiting = [], set()      # waiting: own tasks whose new attempt's start waits in the hub
+                began = {k: left for k, left in began.items() if left}
                 gone = set()        # own tasks whose started window the helper's list of this poll does not have
                 limited = active_limit(agent)          # the manager's own limit holds its signals too
                 # the hold of its screen route holds only its screen tasks' events (needs_limit)
@@ -1722,39 +1726,43 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 chat_open = "owner-chat" in (query.get("alive") or "").split(",") and not (pending and runtime_pending(agent))
                 untaken = {}        # task id: the time up to which its window took neither line (line_untaken)
                 due = deadline      # the first moment at which only the clock can let one of these rows out
+                # A row that one of the holds below keeps goes on through the checks after it: `freed` says that the end
+                # of its holds would let one out. That end writes no event of this agent, so the next round comes soon.
+                freed = False
                 licence_held = licence_held_signals(rows)      # their person has no licence now (below)
                 for r in rows:
                     t = tasks_of.get(r["task"]) if r["task"] else None
                     extra = json.loads(r["extra"] or "{}")
+                    stays = False
                     if r["kind"] in DELIVERY_ID_KEYS and not delivery_due(r, extra, r["delivery_match"]):
                         continue        # its row is over, as the snapshot reads it, and again at the handoff
                     # LIMIT_SAY passes: the hub's own word about this limit is what tells the session why it is
                     # about to go quiet, and held until the reset it arrives stale and says nothing.
                     if shared and r["kind"] in OS_USER_HELD_EVENTS:
-                        continue        # it shares its OS user with another agent: the event waits in the hub
+                        stays = True    # it shares its OS user with another agent: the event waits in the hub
                     if (limited or r["task"] in waits_alone or screen_limited and t and t["owner"] == agent and
                             needs_route(agent, t["needs"], held=True) == "screen") and \
                             r["kind"] in ("task", "say", "chat") and not extra.get("limit"):
-                        continue        # held until the usage limit resets; the read receipt stays open
-                    if sign_in_holds(r, t, conf):
+                        stays = True    # held until the usage limit resets; the read receipt stays open
+                    if not stays and sign_in_holds(r, t, conf):     # its answer is kept for this whole call (waits)
                         # A session of it would end each turn at "Not logged in": the event waits for the sign-in. A
                         # screen task can run another runtime (own_runtime_task), and so can a closed conversation
                         # (conversation_runtime).
-                        continue
+                        stays = True
                     if r["kind"] == "conversation" and (limited or pending or updating):
-                        continue        # no window now: the message waits in the hub until this agent can answer
+                        stays = True    # no window now: the message waits in the hub until this agent can answer
                     if r["kind"] == "conversation" and waits_alone and \
                             (conversation_task(extra["conversation"]) or {"id": None})["id"] in waits_alone:
-                        continue        # so does each message of a conversation whose task waits alone: told in that
+                        stays = True    # so does each message of a conversation whose task waits alone: told in that
                                         # hold, its window meets the limit again, and then takes no line after the hold
                     if r["id"] in licence_held:
-                        continue        # no licence for its person: an open window would begin a turn that reads
+                        stays = True    # no licence for its person: an open window would begin a turn that reads
                                         # only STOP; it waits in the hub until a licence lets them through
                     if r["kind"] == "conversation" and (r["read_at"] is not None if reads else
                                                         r["helper_ack"] is not None):
                         continue
                     if held and r["kind"] in ("say", "task"):
-                        continue        # held until the manager's new session runs; the read receipt stays open
+                        stays = True    # held until the manager's new session runs; the read receipt stays open
                     if r["kind"] == "say" and r["delivery_takeover"]:
                         continue        # build plan 04, S6: his answer waits until the sharing of the screen stopped
                                         # (takeover_held, in the snapshot: its stop is written with the answer)
@@ -1777,7 +1785,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                                         # as before
                     if pending and ((r["kind"] == "task" and not (once and r["helper_ack"])) or
                                     (r["kind"] == "chat" and not chat_open)):
-                        continue        # a new session waits until the helper has loaded the agent's new settings,
+                        stays = True    # a new session waits until the helper has loaded the agent's new settings,
                                         # which it does at its update. A start whose session its helper started
                                         # already passes, as it passes the wait before a release (below): held, a
                                         # Claude session stood at an empty prompt, its empty turn state counted as a
@@ -1785,7 +1793,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                                         # 2026: an agent started no task for three hours, and no release landed)
                     if r["kind"] == "task" and (updating or holding and not (t and t["duty_case"]) and
                                                 not (once and r["helper_ack"])):
-                        continue        # the hub restarts at the end of an update run, which would drop this session;
+                        stays = True    # the hub restarts at the end of an update run, which would drop this session;
                                         # a duty's case passes the wait before it (DevOps plan V1), not the run. So
                                         # does a start whose session its helper started already: it starts nothing new,
                                         # and a Claude task session, which starts idle, waits for it to get its first
@@ -1793,10 +1801,10 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                                         # counts as its first turn (running_turns), so the release waited for it
                                         # (19 November 2026, 15 minutes)
                     if updating and tasked(r) and r["kind"] == "say" and t:
-                        continue        # plan P0: a line would begin a turn of a session that waits between turns
+                        stays = True    # plan P0: a line would begin a turn of a session that waits between turns
                     if tasked(r) and r["kind"] == "say" and t and t["owner"] == agent and \
                             t["state"] not in TERMINAL and not is_conversation_task(t):
-                        if (t["id"], t["attempt"]) not in began:    # one read for each task in this call
+                        if (t["id"], t["attempt"]) not in began:    # a yes is read once in this call, a no in each round
                             began[(t["id"], t["attempt"])] = attempt_began(t)
                         if not began[(t["id"], t["attempt"])]:
                             waiting.add(t["id"])        # its new attempt's start waits in the hub (below)
@@ -1831,6 +1839,9 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                     # (deposit_waiting and withdrawal_waiting, in DELIVERY_MATCH)
                     if r["kind"] == "place":
                         continue        # Targets left the hub (24 October 2026): a placement from before asks nobody
+                    if stays:           # a line that waits for its task's start is not let out by the end of a hold
+                        freed = freed or not (r["kind"] == "say" and r["task"] in waiting | gone)
+                        continue
                     keep.append(r)
                 # A worker's message for its own task whose new attempt's start waits in the hub goes in the answer that
                 # hands that start out, or after it, never before: only that attempt's session reads it (fence), and a
@@ -1861,6 +1872,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                     rows = [r for r in rows if not (r["task"] in starting and (
                         r["kind"] == "task" or r["kind"] == "say" and r["task"] in waiting))]
                     held_starts.update(starting)
+                    freed = True        # a new commit of the configuration can let them out sooner than `due` below
                     steering_held(agent, True)
                     # no row's commit wakes this wait when git can read the heads again (R12): the next round comes
                     # when start_heads tries the read again, so the start goes out in this same poll; at the failed
@@ -1880,10 +1892,18 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 if TOPICS.wait((own, EVERY_AGENT), since, due - now()) > since:
                     diagnostics.counted_wake()
                 if TOPICS.seq(own) <= mine and now() < due:     # a change elsewhere: its burst comes in one round
-                    TOPICS.wait((own,), mine, round_at + DELIVERY_GATHER - time.monotonic())
+                    gather = HELD_GATHER if freed else DELIVERY_GATHER
+                    TOPICS.wait((own,), mine, min(round_at + gather - time.monotonic(), due - now()))
             if agent not in agents():       # it left inside the last round: nothing is handed to a name that is gone
                 return self.json(404, {"error": "unknown agent"})
-            with LOCK:
+            with contextlib.ExitStack() as later, LOCK:
+                # The key can be gone or replaced, or the agent on another machine, since this request was let in: the
+                # same rule again, under the LOCK of the handoff, so that no such change comes between it and a mark. A
+                # refused request marks nothing, and its answer goes out once LOCK is free, as `later` ends after it.
+                asked = copy.copy(self)
+                asked.json = functools.partial(later.callback, self.json)
+                if not asked.allowed(agent):
+                    return
                 rows = delivery_still_due(rows)     # a row that closed after the round's snapshot (delivery_rows)
                 # and a pause that began after the round's filter (a licence of no users kept, the token gone) holds
                 # its people's conversation signals here too, under the LOCK of the handoff (licence_held_signals)

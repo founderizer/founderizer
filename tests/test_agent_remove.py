@@ -233,7 +233,8 @@ class Remove(Servers):
             if waited and agent == "scout":
                 read_after.append(agent)
             return _real(agent)
-        with patch.object(hub.TOPICS, "wait", wait), patch.object(hub, "helper_features", features):
+        with patch.object(hub.TOPICS, "wait", wait), patch.object(hub, "helper_features", features), \
+                patch.object(hub, "DELIVERY_GATHER", 0.5):         # the round that the change woke comes this soon
             answer = self.request("/events/scout?delivery=1&after=0&wait=4", source=OTHER)
         self.assertEqual((answer, waited), ((404, {"error": "unknown agent"}), [("agent:scout", hub.EVERY_AGENT)]))
         self.assertEqual(read_after, [])            # the next round reads nothing for a name that is gone
