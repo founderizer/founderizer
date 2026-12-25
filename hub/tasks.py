@@ -1312,7 +1312,10 @@ def session_alive(agent, task_id):
 
 def attempt_event(t, note="", resume=True):
     """emit's row for the start of the next attempt of task row `t` (see event_rows). resume: True, or PARK_MESSAGE
-    for the attempt that a message starts for a parked task, whose start does not say to go on with the task."""
+    for the attempt that a message starts for a parked task, whose start does not say to go on with the task. For a
+    conversation task, which gets no start (attempt_rows): the row with the words that its conversation reads."""
+    if is_conversation_task(t):
+        return t["owner"], "say", t["id"], "[hub] " + note, None
     opening = stable_opening(t["owner"], t["needs"])
     return (t["owner"], "task", t["id"],
             start_text(t["owner"], t["id"], resume=resume, note=note, row=t, opening=opening),
@@ -1356,8 +1359,16 @@ def start_features(agent):
 def attempt_rows(t, reason, event, t0, counted=False):
     """Inside a transaction: the next attempt of task row `t` and its start event. A new attempt number without its
     start event would leave a task that no helper starts. Every new attempt of a task is made here (a restart, a
-    fresh start, a reminder, a usage-limit reset, a resume), so the owner's unread steers move to it here too."""
+    fresh start, a reminder, a usage-limit reset, a resume), so the owner's unread steers move to it here too.
+
+    So the rule for a conversation task is here as well: it gets no start event. A start opens a window T-<id> with a
+    task session's tools beside the conversation's own window, whatever that conversation may use now, and no reply of
+    it reaches the person. Its conversation goes on instead (conversation_goes_on_rows), in the same attempt, or after
+    a hold in the next one (conversation_attempt_rows)."""
     in_transaction("attempt_rows")
+    if is_conversation_task(t):
+        conversation_goes_on_rows(t, event, t0)
+        return conversation_attempt_rows(t, reason, t0) if reason == "resume" else None
     DB.execute("UPDATE tasks SET attempt=attempt+1, restarts=restarts+?, missing_since=?, started=?, nudge_level=0 "
                "WHERE id=?", (1 if counted else 0, t0 if counted else None, t0, t["id"]))
     # plan C10: a new attempt moves the task again, so what its stuck notice said is over (tasks_stuck), and a new
@@ -1395,6 +1406,33 @@ def attempt_rows(t, reason, event, t0, counted=False):
 PROMPT_REPLACED = "The session that asked was replaced before a decision reached it, so it did not run."
 HOOK_POLL = 25      # seconds one ask of a polling hook is held before its `pending` answer: a transport step (plan C7)
 PROMPT_POLLS = "prompt_polls"       # the helper feature: its hooks and runners ask again until a decision
+
+
+def conversation_attempt_rows(t, reason, t0):
+    """Inside a transaction: the next attempt of conversation task row `t` after a hold (attempt_rows), with no start
+    event. The vault sends no more request of an attempt that a hold stopped, and a second restart on the same facts is
+    refused by the number (restart_task). A call that runs is fenced by it too, so what stops no attempt, as a reminder
+    or a reset, gives none.
+
+    The conversation's session goes on, so its turn state goes with it: with none, its open window counts as a turn that
+    runs (running_turns), and an update waits for it. The hold ended the permission prompt that the task waits at. Its
+    hook says so, but not when its machine stopped, so that wait ends here, as in attempt_rows."""
+    in_transaction("conversation_attempt_rows")
+    was = (t["id"], t["attempt"])
+    DB.execute("UPDATE tasks SET attempt=attempt+1 WHERE id=?", was[:1])
+    DB.execute("UPDATE tasks SET state='working', waiting_on=NULL WHERE id=? AND state='input-required' AND "
+               "waiting_on LIKE 'P-%'", was[:1])
+    DB.execute("UPDATE attempts SET ended=COALESCE(ended,?) WHERE task=? AND attempt=?", (t0, *was))
+    DB.execute("INSERT INTO attempts(task,attempt,created,reason,turn) VALUES(?,?,?,?,(SELECT turn FROM attempts WHERE "
+               "task=? AND attempt=?))", (t["id"], t["attempt"] + 1, t0, reason, *was))
+    carry_steers(t)
+
+
+def attempt_place(t):
+    """Where the next attempt of task row `t` runs (attempt_rows), for the requester of a restart."""
+    n = t["attempt"] + 1
+    return f"in its conversation, as attempt {n}, as soon as that can run" if is_conversation_task(t) else \
+        f"in a new session, as attempt {n}"
 
 
 def new_attempt(t, reason, note="", counted=False):
@@ -1814,8 +1852,10 @@ def resume_plan(task_id, mode, by, via=None, note="", why=""):
     # cancel), also when the request ended a moment before the pause. The hub cannot see that guard. So an attempt
     # that asked for an API request goes on in a new attempt; its requests and their outcomes stay in the record.
     guarded = q1("SELECT 1 FROM jobs WHERE kind='request' AND task=? AND attempt=? LIMIT 1", (task_id, t["attempt"]))
-    live = h["kind"] == "pause" and session_alive(t["owner"], task_id) and not guarded
-    how = "message to its session" if live else "new session"
+    # A conversation task has no task session, only the window that an older hub may have opened for it: attempt_rows.
+    talks = is_conversation_task(t)
+    live = h["kind"] == "pause" and not talks and session_alive(t["owner"], task_id) and not guarded
+    how = "message to its session" if live or talks else "new session"
     events = [(t["owner"], "say", filed_under(t["owner"], "say", task_id), "[hub] " + text, None)] if live else []
     # its requester hears of a resume that is not its own: never of a narrowed pair's task, which no other session may
     # learn of, and of the actions of a task whose owner's Shell box is off by their server and tool only (RULES.md)
@@ -1958,6 +1998,8 @@ def t_restart_task(agent, a):
     if t["attempt"] != expected:
         raise ToolError(f"{tref(tid)} is at attempt {t['attempt']} now, not {expected}: its session already changed. "
                         f"Read its newest messages before you decide again.")
+    if is_conversation_task(t) and not conversation_left(t)["waits"]:
+        raise ToolError(f"Each message of the conversation of {tref(tid)} has its answer, so a restart starts nothing.")
     h = active_hold(tid)
     # A hold of the manager's own `admin` under the owner's hold of a task above: his Stop of the parent left it as it
     # was, with no row of parent_holds, so a restart in the manager's name would let it go on under his Stop (the
@@ -2012,8 +2054,8 @@ def t_restart_task(agent, a):
             event_rows([(t["owner"], "control", tid, f"stop {tref(tid)}", dict(extra, hold=hid))], t0)
         DB.execute("INSERT OR REPLACE INTO restart_holds(hold,by,reason,created,state) VALUES(?,?,?,?,'pending')",
                    (hid, agent, reason, t0))
-        after = (f"{tref(tid)} starts once more in a new session, as attempt {t['attempt'] + 1}, and its owner first "
-                 f"checks what its last actions did.")
+        after = (f"{tref(tid)} starts once more {attempt_place(t)}, and its owner first checks what its last actions "
+                 f"did.")
         door = (f"the owner's Mac's next door round has given the door {t['owner']}'s new grant of {named_few(waits)} "
                 f"(usually within 10 minutes while the Mac's app runs; {door_round_seen()})")
         text = (f"The stop of {tref(tid)} is already confirmed (H-{hid}), so its restart continues now: {after} If it "
@@ -2136,12 +2178,15 @@ def restart_continue(hold_id):
     except ToolError as e:
         return held(str(e))
     again = (r["by"], "say", filed_about(r["by"], "say", tid),
-             f"[hub] {name} ({t['title']}) runs again in a new session, as attempt {t['attempt'] + 1}. " +
+             f"[hub] {name} ({t['title']}) runs again {attempt_place(t)}. " +
              (f"{t['owner']} does not repeat them, and its line checks: " if shell_off(t["owner"]) or browser_step(tid)
               else f"{t['owner']} first checks: ") +
              (f"{outcome_text(tid, closed=shell_off(t['owner']) or browser_step(tid))}."      # R7b: a step's titles
               if not outcome_private(t) else "its actions."),
              None)
+    if is_conversation_task(t) and not conversation_left(t)["waits"]:       # answered since the request
+        again = again[:3] + (f"[hub] {name} ({t['title']}) starts nothing: each message of its conversation has its "
+                             f"answer now.", None)
     with transaction():
         resume_rows(plan, t0)
         # The questions of the earlier session end here, with no message to any session: an answer now would reach
@@ -2552,7 +2597,12 @@ def limit_said(agent, task_id, until, known, t0):
     """Tell the session that reported a usage limit, while it probably still has one turn. Until this was there only
     the manager was told, so an agent never learned that it had been limited: the next session was told only that the
     limit had reset, which is why nothing paced itself and no result said where the allowance ran out. end_limits
-    already writes to the worker at the other end of the hold, so this is the same pattern."""
+    already writes to the worker at the other end of the hold, so this is the same pattern.
+
+    Not for a conversation task: the person reads its reply and nobody its report_progress, and while this line waits
+    unread in the window of the conversation, the helper types no line of the person's next message there."""
+    if is_conversation_task(q1("SELECT * FROM tasks WHERE id=?", (task_id,))):
+        return
     emit(agent, "say", f"[hub] You reached your usage limit. The hub holds your work on {tref(task_id)} until "
          f"{clock(until)}" + ("" if known else no_reset(until - t0)) + "." +
          ("" if browser_step(task_id) else       # R7b: a step has no report_progress
@@ -2796,9 +2846,22 @@ def limit_account(agent, t0):
     end in one transaction and resume a task once: a Codex agent's screen task runs on its own route when both readings
     name one account (needs_route), so the end of the first hold resumes it, and the second one held it too.
 
-    A hold of the agent that reached its reset, and whose work a stop of the hub or a fault kept from resuming, goes
-    first: it held some of the same tasks. The next pass of end_limits settles it, and the agent's next reading, which
-    comes every 30 seconds, ends these."""
+    So does a hold of the agent that reached its reset, and whose work a stop of the hub or a fault kept from resuming:
+    it held some of the same tasks. It ends here with these, or these end with it in the next pass of end_limits,
+    whichever comes first (resume_agent)."""
+    if not left_limits(agent):
+        return
+    due = q("SELECT * FROM agent_limits WHERE +agent=? AND ended IS NOT NULL AND resumed IS NULL AND until<=? ORDER BY "
+            "id", (agent, t0))
+    with transaction():
+        done = resume_agent(agent, due, t0)
+        for r in due:
+            limit_reset_said([r], done)
+
+
+def left_limits(agent):
+    """The open holds of this agent whose account it no longer uses, by the newest reading of each route
+    (limit_account)."""
     left = []
     for route in ("primary", "screen"):
         lim = active_limit(agent, route)
@@ -2813,12 +2876,7 @@ def limit_account(agent, t0):
                 q("UPDATE agent_limits SET account=? WHERE id=?", (key, lim["id"]))
                 continue
         left.append(lim)
-    if left and not read_row("SELECT 1 FROM agent_limits WHERE agent=? AND ended IS NOT NULL AND resumed IS NULL AND "
-                             "until<=? LIMIT 1", (agent, t0)):
-        with transaction():
-            taken = set()
-            for lim in left:
-                leave_limit(lim, t0, taken)
+    return left
 
 
 def limit_left_text(t):
@@ -2907,14 +2965,13 @@ def limit_cut_start(t):
     So the reset resumes the task as a working one (resume_held).
 
     False for an attempt that met none: one that never started waits in the hub, which hands its start out at the
-    reset. False for an agent in setup, which gets no work. False for a conversation task: it runs in its conversation's
-    own session, and a new attempt would open a task session beside that one. False for an attempt that the hub gave up
-    on (session_lost): its requester was told that the hub starts it no more, and this reset is of a later limit. The
-    count of losses alone does not say that, because the owner's Resume keeps it for the attempt that it starts; the
-    notice to the requester (stuck_told) goes with each new attempt (attempt_rows)."""
+    reset. False for an agent in setup, which gets no work. False for an attempt that the hub gave up on (session_lost):
+    its requester was told that the hub starts it no more, and this reset is of a later limit. The count of losses alone
+    does not say that, because the owner's Resume keeps it for the attempt that it starts; the notice to the requester
+    (stuck_told) goes with each new attempt (attempt_rows)."""
     if t["restarts"] >= LOST_IN_A_ROW and kv_get(f"stuck_notice:{t['id']}"):
         return False
-    return t["state"] == "submitted" and agent_active(t["owner"]) and not is_conversation_task(t) and read_row(
+    return t["state"] == "submitted" and agent_active(t["owner"]) and read_row(
         "SELECT 1 FROM thread_events WHERE task=? AND attempt=? AND type='error' AND "
         "json_extract(data, '$.code')='usage_limit' LIMIT 1", (t["id"], t["attempt"])) is not None
 
@@ -2931,6 +2988,9 @@ def resume_held(lim, t0, text=None, fresh=False, taken=None):
 
     A submitted task whose start a usage limit cut (limit_cut_start) resumes as a working one.
 
+    A conversation task goes on in its conversation (attempt_rows). One whose session works, or ended its turn by
+    itself, or whose messages all have their answer gets nothing (conversation_left): the limit cut nothing of it.
+
     An answer task of B5's way up that owes the owner a reply under its card (answer_owes) starts in a new attempt too,
     which reads their message again. So does one whose start a usage limit cut: emit writes its session nothing before
     its first fleet call (answer_go_on), and that session did nothing that a new one would lose.
@@ -2943,6 +3003,11 @@ def resume_held(lim, t0, text=None, fresh=False, taken=None):
     taken = set() if taken is None else taken
     for t in q("SELECT * FROM tasks WHERE owner=? AND state IN ('submitted','working','input-required') ORDER BY id",
                (lim["agent"],)):
+        if is_conversation_task(t):
+            # An earlier release filed the notice of the limit under it (start_limit). While that one is unread, the
+            # helper types no line of a later message into the window of its conversation.
+            q("UPDATE events SET read_at=? WHERE agent=? AND task=? AND kind='say' AND read_at IS NULL AND "
+              "json_extract(extra, '$.limit')=1", (t0, t["owner"], t["id"]))
         owes = t["state"] == "input-required" and answer_owes(answer_card(answer_question_of(t["id"])))
         cut = limit_cut_start(t)
         if t["state"] != "working" and not owes and not cut:
@@ -2950,11 +3015,17 @@ def resume_held(lim, t0, text=None, fresh=False, taken=None):
         if (screen and t["needs"] != "screen") or (limit_route(lim) == "task" and t["id"] != lim["task"]) or \
                 t["id"] in taken or task_limit(t):
             continue            # this hold did not hold it, it resumed already, or another hold holds it still
-        if active_hold(t["id"]) or parked(t["id"]) or (turn_state(t["id"], t["attempt"]) or {}).get("running"):
+        own = not is_conversation_task(t)
+        if own:
+            busy = (turn_state(t["id"], t["attempt"]) or {}).get("running")
+        else:
+            left = conversation_left(t)
+            busy = left["turn"] or not left["waits"]
+        if active_hold(t["id"]) or parked(t["id"]) or busy:
             continue            # a parked task comes back at its own time (reminder_sweep); a running turn needs nothing
         taken.add(t["id"])
         text_t = (text or limit_reset_text)(t)
-        again = owes or cut and answer_question_of(t["id"]) is not None or \
+        again = owes or not own or cut and answer_question_of(t["id"]) is not None or \
             fresh and needs_route(lim["agent"], t["needs"]) == limit_route(lim) and \
             fresh_refusal(t, t["attempt"]) is None
         if not again and session_alive(lim["agent"], t["id"]) and kv_get(f"screen_limit:{t['id']}") != str(t["attempt"]):
@@ -2962,13 +3033,27 @@ def resume_held(lim, t0, text=None, fresh=False, taken=None):
             done.append(f"{tref(t['id'])} (message)")
         else:
             new_attempt(t, LIMIT_RESET, text_t)
-            done.append(f"{tref(t['id'])} (new session)")
+            done.append(f"{tref(t['id'])} ({'new session' if own else 'its conversation'})")
     return done
 
 
 # kv: when the first pass of end_limits in the release that resumes a held row whose reported row a delete took (17
 # November 2026) settled the rows of that kind that had ended before it.
 LIMIT_ORPHANS_SETTLED = "limit_orphans_settled"
+
+
+def resume_agent(agent, rows, t0):
+    """Ends all that held this agent and no longer does, in one transaction, with each task resumed once: its ended
+    rows `rows`, which resume and get their mark `resumed`, and its open holds whose account it left (left_limits).
+    Returns {row id: what resume_held did} for `rows`."""
+    taken, done = set(), {}
+    with transaction():
+        for r in rows:                  # the manager's too: its answer tasks (B5's way up)
+            done[r["id"]] = resume_held(r, t0, taken=taken)
+            q("UPDATE agent_limits SET resumed=? WHERE id=?", (t0, r["id"]))
+        for lim in left_limits(agent):
+            leave_limit(lim, t0, taken)
+    return done
 
 
 def resume_agents(episodes, t0):
@@ -2979,16 +3064,38 @@ def resume_agents(episodes, t0):
     due, done = {}, {}
     for r in (r for episode in episodes for r in episode):
         due.setdefault(r["agent"], []).append(r)
-    for rows in due.values():
-        taken, now_done = set(), {}
-        with transaction():
-            for r in rows:                  # the manager's too: its answer tasks (B5's way up)
-                now_done[r["id"]] = resume_held(r, t0, taken=taken)
-                q("UPDATE agent_limits SET resumed=? WHERE id=?", (t0, r["id"]))
+    for agent, rows in due.items():
+        now_done = resume_agent(agent, rows, t0)
         done.update(now_done)
         for episode in episodes:
             if any(r["id"] in now_done for r in episode) and all(r["id"] in done for r in episode):
                 yield episode, done
+
+
+def limit_reset_said(episode, resumed):
+    """The manager's one message about the rows of one episode that a reset ended (end_limits), and the log's line.
+    `resumed`: {row id: what resume_held did}."""
+    lim, told, count = episode[0], [], 0
+    for r in episode:
+        done = resumed[r["id"]]
+        count += len(done)
+        if r["agent"] != manager_name() and limit_route(r) != "task":       # hold_task said that it tries it again
+            told.append((limit_words(r), done))
+    if len(told) == 1 and not lim["cause"]:
+        agent, done = told[0]
+        emit(manager_name(), "say", (f"[hub] {agent}'s usage limit has reset. The hub resumed its held work one "
+                                     if limit_route(lim) == "primary" else
+                                     f"[hub] The usage limit of the account of {agent} has reset. The hub resumed "
+                                     f"them one ") +
+             f"time: {', '.join(done) or 'nothing was waiting'}.", extra=QUIET_SAY)
+    elif told:
+        names = " and ".join(a for a, _ in told)
+        many = len(told) > 1 or any(limit_route(r) == "screen" for r in episode)
+        emit(manager_name(), "say", f"[hub] The usage limit of the provider account that {names} "
+             f"{'share' if many else 'shares'} has reset. The hub resumed "
+             f"{'their' if many else 'its'} held work one time -- "
+             + "; ".join(f"{a}: {', '.join(d) or 'nothing was waiting'}" for a, d in told) + ".", extra=QUIET_SAY)
+    log("hub", f"{lim['agent']}'s usage limit ended; resumed {count} task(s) of {len(episode)} agent(s)")
 
 
 def end_limits(t0):
@@ -3032,27 +3139,7 @@ def end_limits(t0):
         taken.update(r["id"] for r in episode)
         episodes.append(episode)
     for episode, resumed in resume_agents(episodes, t0):
-        lim, told, count = episode[0], [], 0
-        for r in episode:
-            done = resumed[r["id"]]
-            count += len(done)
-            if r["agent"] != manager_name() and limit_route(r) != "task":       # hold_task said that it tries it again
-                told.append((limit_words(r), done))
-        if len(told) == 1 and not lim["cause"]:
-            agent, done = told[0]
-            emit(manager_name(), "say", (f"[hub] {agent}'s usage limit has reset. The hub resumed its held work one "
-                                         if limit_route(lim) == "primary" else
-                                         f"[hub] The usage limit of the account of {agent} has reset. The hub resumed "
-                                         f"them one ") +
-                 f"time: {', '.join(done) or 'nothing was waiting'}.", extra=QUIET_SAY)
-        elif told:
-            names = " and ".join(a for a, _ in told)
-            many = len(told) > 1 or any(limit_route(r) == "screen" for r in episode)
-            emit(manager_name(), "say", f"[hub] The usage limit of the provider account that {names} "
-                 f"{'share' if many else 'shares'} has reset. The hub resumed "
-                 f"{'their' if many else 'its'} held work one time -- "
-                 + "; ".join(f"{a}: {', '.join(d) or 'nothing was waiting'}" for a, d in told) + ".", extra=QUIET_SAY)
-        log("hub", f"{lim['agent']}'s usage limit ended; resumed {count} task(s) of {len(episode)} agent(s)")
+        limit_reset_said(episode, resumed)
 
 
 # A task carried a pointer to its own reason that its owner could not follow. "Goal: G-1" is an id; no worker and no

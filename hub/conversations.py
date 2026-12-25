@@ -1627,6 +1627,110 @@ def conversation_task_end(conv, person, reply, text, t0):
     return t["id"]
 
 
+def conversation_left(t):
+    """What a usage limit, a hold or a restart left to do in the conversation of conversation task row `t`: {person,
+    tools, turn, message, waits}.
+
+    person: its person, or None after their removal, which takes their messages too. tools: the conversation runs with
+    the agent's tools and with no list now, so its window may read what a session with more read.
+    turn: "runs" while a turn of its session runs, "rests" when its last turn ended by itself (session_rests), or None.
+    A closed window, and that of a pair with a list, send no records, so there a record is of a window before it. And
+    when a machine stops in a turn, no record ends that turn. So no turn runs while the helper is offline, or once a
+    window list newer than the record has no such window (as in running_turns).
+    message: the id of the newest message of the task that has no reply, nor has a later one, and that no signal
+    brings: a session read it, or it is unread and no signal of the conversation waits (conversation_goes_on_rows gives
+    none while its person is blocked). The line of an answer that waits at a task (conversation_waiting_rows) is no
+    signal: it brings nothing to the conversation. The open task does not say that it has no reply, because the reply
+    of a closed window ends no conversation task.
+    waits: whether something is left: that message, or one that is unread."""
+    cid, agent = t["source_conversation"], t["owner"]
+    person = read_row("SELECT p.* FROM people p JOIN conversations c ON c.person=p.id WHERE c.id=?", (cid,))
+    tools = task_scope(t) is None and conversation_works(person, agent)
+    state, turn = (turn_state(t["id"], t["attempt"]) if tools else None) or {}, None
+    if state.get("running"):
+        row = read_row("SELECT last_seen, alive, alive_ts FROM agents WHERE name=?", (agent,))
+        quiet = quiet_for(row["last_seen"], now()) if row else None
+        gone = listed(row) and row["alive_ts"] > (state.get("at") or 0) and \
+            conversation_window(t) not in (row["alive"] or "").split(",")
+        if quiet is not None and quiet < CFG.get("offline_after", 90) and not gone:
+            turn = "runs"
+    elif session_rests(json.dumps(state)):
+        turn = "rests"
+    mine = ("FROM conversation_messages m WHERE m.conversation=? AND m.task=? AND (m.who IN ('person','owner') OR "
+            "m.who='action' AND m.event IS NOT NULL AND ?) AND")
+    args = (cid, t["id"], int(tools))
+    cm = read_row(f"SELECT m.id {mine} NOT EXISTS (SELECT 1 FROM conversation_messages r WHERE "
+                  "r.conversation=m.conversation AND r.who='agent' AND r.reply_to>=m.id) AND (m.read_at IS NOT NULL "
+                  "OR NOT EXISTS (SELECT 1 FROM conversation_messages s JOIN events e ON e.id=s.event WHERE "
+                  "s.conversation=m.conversation AND e.kind='conversation' AND e.read_at IS NULL)) ORDER BY m.id DESC "
+                  "LIMIT 1", args)
+    return {"person": person, "tools": tools, "turn": turn, "message": cm["id"] if cm else None,
+            "waits": bool(cm or read_row(f"SELECT 1 {mine} m.read_at IS NULL LIMIT 1", args))}
+
+
+def conversation_again_rows(t, left, t0):
+    """Inside the caller's transaction: the message that conversation_left found for conversation task row `t` (`left`)
+    is unread again, with a new signal when its person's messages reach the agent now (person_reaches)."""
+    in_transaction("conversation_again_rows")
+    signal = conversation_signal(t["owner"], t["source_conversation"], t0) \
+        if person_reaches(left["person"], t["owner"]) is None else None
+    DB.execute("UPDATE conversation_messages SET read_at=NULL, event=COALESCE(?,event) WHERE id=?",
+               (signal, left["message"]))
+    if left["tools"]:       # the tools can go off before the read (conversation_lines_kept, person_scope_rows)
+        DB.execute("UPDATE events SET extra=json_set(COALESCE(extra,'{}'),'$.with_tools',1) WHERE id=(SELECT event "
+                   "FROM conversation_messages WHERE id=?)", (left["message"],))
+
+
+def conversation_goes_on_rows(t, event, t0):
+    """Inside the caller's transaction: conversation task row `t`, which a usage limit, a hold or a restart stopped
+    before its reply, goes on in its conversation's own session (attempt_rows). The newest message that a session read
+    and did not answer (conversation_left) is unread again, with a new signal. So all that holds back a person's new
+    message holds back this one too, and it waits unread; and the window that reads it is the one that the
+    conversation's mode asks for then (conversation_start). A person whose messages do not reach this agent now
+    (person_reaches) gets no signal: once they do, their next message or the next of these steps wakes the session. A
+    message whose signal still waits needs no other, and a turn that runs needs none.
+
+    A pair with a list, and a conversation that is closed now, get only the messages of the person and the owner
+    again. A line of the hub's that a session with more read is not for them (person_scope_rows), nor are the words of
+    `event` (attempt_event), which can name what that session did.
+
+    Those words wake nobody by themselves (QUIET_SAY), because a paused conversation must stay quiet: the session reads
+    them with the message. Only a session whose turn runs gets them as a line, after that turn. A closed window reads
+    none of them, so a line there would hold back each later one."""
+    in_transaction("conversation_goes_on_rows")
+    left, agent = conversation_left(t), t["owner"]
+    runs = left["turn"] == "runs"
+    if left["message"] and not runs:
+        conversation_again_rows(t, left, t0)
+    text = event[3] if left["tools"] else (
+        f"[hub] Go on with {tref(t['id'])}. First check what was already done (rule 9): never repeat an outside action "
+        f"that already happened.")
+    event_rows([(agent, "say", t["id"], text, None if runs else QUIET_SAY)], t0)
+
+
+def conversation_lines_kept(conv, person, rows):
+    """The unread message rows `rows` of conversation row `conv` with person row `person`, for the window that reads
+    them now. One with the agent's tools reads them all. One without them does not read a line of the hub's that a
+    session with the tools read, and that is unread again to go on (conversation_goes_on_rows): they went off since.
+    That line is read here, and when nothing else is unread, the newest message without a reply that this window may
+    read comes in its place, so its person still gets their answer."""
+    if conversation_works(person, conv["agent"]):
+        return rows
+    kept = [r["id"] for r in rows if r["who"] == "action" and r["event"] and read_row(
+        "SELECT 1 FROM events WHERE id=? AND json_extract(extra, '$.with_tools')=1", (r["event"],))]
+    if not kept:
+        return rows
+    t0 = now()
+    with transaction():
+        for r in rows:
+            if r["id"] in kept:
+                DB.execute("UPDATE conversation_messages SET read_at=? WHERE id=?", (t0, r["id"]))
+                DB.execute("UPDATE events SET read_at=COALESCE(read_at,?) WHERE id=?", (t0, r["event"]))
+    rows, t = [r for r in rows if r["id"] not in kept], conversation_task(conv["id"])
+    left = conversation_left(t)["message"] if t and not rows else None
+    return rows if left is None else q("SELECT * FROM conversation_messages WHERE id=?", (left,))
+
+
 def conversation_post_rows(conv, text, t0, task=None):
     """Inside the caller's transaction: a line that the hub writes into a conversation for its agent's session to read
     (who `action`, with its signal): a task's result. It is never the owner's and never the person's: its header says

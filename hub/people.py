@@ -2269,6 +2269,9 @@ def person_scope_rows(p, scopes, t0):
             # person's messages. An open conversation task that holds no message of the person (a line opened it)
             # ends with the open work, as nothing would end it before a widening
             lines = f"conversation IN ({marks}) AND read_at IS NULL AND who='action' AND event IS NOT NULL"
+            again = read_rows(f"SELECT DISTINCT conversation FROM conversation_messages WHERE {lines} AND (SELECT "
+                              f"json_extract(e.extra,'$.with_tools') FROM events e WHERE "
+                              f"e.id=conversation_messages.event)=1", tuple(convs))
             DB.execute(f"UPDATE events SET read_at=COALESCE(read_at,?) WHERE id IN (SELECT event FROM "
                        f"conversation_messages WHERE {lines})", (t0, *convs))
             DB.execute(f"UPDATE conversation_messages SET read_at=? WHERE {lines}", (t0, *convs))
@@ -2306,6 +2309,13 @@ def person_scope_rows(p, scopes, t0):
                                f"m.task=tasks.id AND m.who='person')", tuple(convs))
             DB.execute(f"UPDATE tasks SET scope_person=? WHERE source_conversation IN ({marks}) AND source_message IS "
                        f"NOT NULL AND scope_person IS NULL AND {OPEN_TASK}", (p["id"], *convs))
+            # one of the lines read above was unread again to go on after a limit (conversation_goes_on_rows): the
+            # person's own message without a reply comes in its place (as in conversation_lines_kept)
+            for row in again:
+                t = conversation_task(row["conversation"])
+                left = conversation_left(t) if t and t["id"] not in [e["id"] for e in ended] else {"message": None}
+                if left["message"]:
+                    conversation_again_rows(t, left, t0)
         dropped += convs
         said.append(f"P-{p['id']}'s access with {agent}: " + ("all of it" if grants is None else
                                                               f"{len(grants)} resource(s) of its own"))
@@ -3730,6 +3740,7 @@ def conversation_read(agent):
                  "(who IN ('person','owner') OR (who='action' AND (event IS NOT NULL OR hand='act')))"
                  + (f" AND {seen}" if seen else "")
                  + " ORDER BY id", (conv["id"], *seen_args))
+        rows = conversation_lines_kept(conv, person, rows)
         works = conversation_works(person, agent)
         # a line of the hub that came while the agent could not chat has no task yet (conversation_post_rows), nor has a
         # message that a task gave back then (conversation_back_rows)

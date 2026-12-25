@@ -1743,6 +1743,10 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                         continue
                     if r["kind"] == "conversation" and (limited or pending or updating):
                         continue        # no window now: the message waits in the hub until this agent can answer
+                    if r["kind"] == "conversation" and waits_alone and \
+                            (conversation_task(extra["conversation"]) or {"id": None})["id"] in waits_alone:
+                        continue        # so does each message of a conversation whose task waits alone: told in that
+                                        # hold, its window meets the limit again, and then takes no line after the hold
                     if r["id"] in licence_held:
                         continue        # no licence for its person: an open window would begin a turn that reads
                                         # only STOP; it waits in the hub until a licence lets them through

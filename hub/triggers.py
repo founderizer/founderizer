@@ -3859,12 +3859,13 @@ def reminder_sweep(t0):
                 + (f" -- carry on with {tref(t['id'])} now. First check what was already done (rule 9): never "
                    f"repeat an outside action that already happened." if t else "")
                 + ("\n" + ci_of(r)["result"] if ci_of(r) and ci_of(r).get("result") else ""))
-        if t and not session_alive(agent, t["id"]):
+        if t and (is_conversation_task(t) or not session_alive(agent, t["id"])):
             event = attempt_event(t, note)      # outside the transaction: the start text reads, and a read commits
             with transaction():
                 DB.execute("UPDATE reminders SET done=1, fired=? WHERE id=?", (t0, r["id"]))
                 attempt_rows(t, "reminder", event, t0, counted=False)
-            log("hub", f"reminder R-{r['id']} brought {agent} back to {tref(t['id'])} in a new session")
+            log("hub", f"reminder R-{r['id']} brought {agent} back to {tref(t['id'])}" +
+                ("" if is_conversation_task(t) else " in a new session"))
             continue
         filed = filed_under(agent, "say", r["task"])
         with transaction():
