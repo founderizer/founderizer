@@ -1492,6 +1492,27 @@ class TaskStart(unittest.TestCase):
                 self.assertEqual((reads(rules, keychain), writes(rules, keychain)), ("deny", "deny"))
         self.assertEqual(self.signed, ["claude", "claude"])
 
+    def test_the_records_of_a_boxed_claude_session_are_masked_with_its_sign_in(self):
+        """T-17206: the helper reads the access token after it made the mask of the session's records
+        (Helper.remember_mask), so mac_task_box gives it to the mask before the window opens: the helper that started
+        the session masks it, and one that starts again while the session runs reads it in the window's mask file. Bug:
+        a session that prints its environment, and the copy of that output on the hub holds the token."""
+        helpers, make = [], self.helper
+        with patch.object(fleet, "MAC_BOX", True), \
+                patch.object(self, "helper", lambda conf=CLAUDE: helpers.append(make(conf)) or helpers[-1]):
+            command = self.start_task({"FLEET_SESSION_TOKEN": "example-credential-of-the-session"})
+            words, _, _, text = self.boxed(command)
+        session, again = words[words.index("--session-id") + 1], fleet.Helper.__new__(fleet.Helper)
+        again.agent = "agent"
+        for helper in (*helpers, again):
+            mask = helper.window_mask("T-7", GENERATION, 1, session)
+            self.assertEqual(mask(f"CLAUDE_CODE_OAUTH_TOKEN={ACCESS}"),
+                             "CLAUDE_CODE_OAUTH_TOKEN=[CLAUDE_CODE_OAUTH_TOKEN removed]")
+        given = dict(word.split("=", 1) for word in shlex.split(text) if "=" in word)     # the start's env file
+        del given["CLAUDE_CODE_OAUTH_TOKEN"]            # Claude Code gives its hooks all but this one
+        self.assertEqual(fleet.SessionMask(given).apply(f"echo {ACCESS}"),
+                         ("echo [CLAUDE_CODE_OAUTH_TOKEN removed]", ["CLAUDE_CODE_OAUTH_TOKEN"]))
+
     def test_a_codex_task_and_a_screen_task_make_their_rollout_in_the_box(self):
         """A Codex task names its rollout itself, and a screen task's runner is Codex's app-server: the helper reads the
         fact of the runtime whose program runs (names_own_records; for the runner, APP_SERVER_RUNTIME), so each box

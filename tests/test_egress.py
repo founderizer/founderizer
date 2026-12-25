@@ -377,7 +377,7 @@ class Fallback(unittest.TestCase):
         tried, the gate's rows). getaddrinfo is never asked: a look-up at the dial is the rebinding's way in."""
         self.tried.clear()
         conn = types.SimpleNamespace(getpeername=lambda: ("127.0.0.1", 40000), setsockopt=lambda *a: None,
-                                     close=lambda: None)
+                                     close=lambda: None, getsockopt=lambda *a: 0)        # no mark
 
         def relay(flow, client, site, port, cls, plain, plain_how, **kw):
             self.gate.name_flow(flow, plain, port, plain_how, cls)
@@ -507,6 +507,7 @@ class LocalRemap(unittest.TestCase):
     original destination; with none, with two agents, with a caller that may have closed, out of this machine, with no
     table or past its places, it is reset as before."""
     V4, MAPPED = socket.inet_pton(socket.AF_INET, "127.0.0.1"), socket.inet_pton(socket.AF_INET6, "::ffff:127.0.0.1")
+    SO_MARK = (socket.SOL_SOCKET, 36)
 
     def setUp(self):
         self.state = tempfile.mkdtemp(prefix="egress-remap-")
@@ -521,14 +522,23 @@ class LocalRemap(unittest.TestCase):
         self.dialed = []
         self.gate = vault.Egress(conf, socks={}, program="a" * 64, state=self.state,
                                  dial=lambda port, **kw: self.dialed.append((kw.get("first"), port)) or up)
+        self.words = os.path.join(self.state, "features")
+        patcher = patch.object(vault, "EGRESS_FEATURES", self.words)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def connection(self, tables, local=True, exact=None, dst="127.0.0.1", port=8080, state=1):
+    def connection(self, tables, local=True, exact=None, dst="127.0.0.1", port=8080, state=1, mark=0,
+                   words="step_guard\ncaller_mark\n"):
         """(the uid that the relay got, or "reset"; the dumps and state reads asked) for one redirected connection from
-        port 40001 whose TCP state is `state` (1 ESTABLISHED, 7 CLOSE, 8 CLOSE_WAIT)."""
-        asked, got = [], []
+        port 40001 whose TCP state is `state` (1 ESTABLISHED, 7 CLOSE, 8 CLOSE_WAIT) and whose mark is `mark`, with the
+        words of root's file on the loaded table."""
+        asked, got, at = [], [], self.gate.ports["local" if local else "out"]
+        Path(self.words).write_text(words)
         conn = types.SimpleNamespace(getpeername=lambda: ("127.0.0.1", 40001), setsockopt=lambda *a: None,
-                                     close=lambda: None, getsockopt=lambda level, name, size: asked.append(
-                                         (level, name)) or bytes([state]) + bytes(size - 1))
+                                     getsockname=lambda: ("::1", at, 0, 0) if ":" in dst else ("127.0.0.1", at),
+                                     close=lambda: None, getsockopt=lambda level, name, size=0: mark
+                                     if (level, name) == self.SO_MARK else asked.append((level, name)) or
+                                     bytes([state]) + bytes(size - 1))
 
         def dump(family, remote, most=vault.EGRESS_PORT_ROWS):
             asked.append((family, remote))
@@ -556,6 +566,51 @@ class LocalRemap(unittest.TestCase):
         self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 999), (self.V4, 1100), (self.V4, 2001)]})[0],
                          [2001])
         self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 999)]})[0], ["reset"])
+
+    def test_the_mark_of_the_table_names_the_caller_and_no_socket_is_asked(self):
+        """The table wrote the caller's own number on the connection, so a source port that the NAT changed, an older
+        connection of nobody and another agent's socket to the same destination take nothing from it, on this machine
+        and on another (B-521: 4 of 100 connections to other machines had a changed port, and each was a reset)."""
+        others = {socket.AF_INET: [(self.V4, 0), (self.V4, 2002)], socket.AF_INET6: [(self.MAPPED, 2002)]}
+        for local, dst, port in ((True, "127.0.0.1", 8080), (False, "192.0.2.1", 443), (False, "2001:db8::1", 443)):
+            for exact in (None, 0, 2002):
+                got = self.connection(others, local, exact, dst, port, mark=2001)
+                self.assertEqual(got, ([2001], []), (dst, exact))
+        self.assertEqual((self.gate.callers, self.gate.resets), ({"mark": 9}, {}))
+        # DNS over TCP asks the same way
+        users, conn = [], types.SimpleNamespace(getpeername=lambda: ("127.0.0.1", 40001), getsockopt=lambda *a: 2002,
+                                                getsockname=lambda: ("127.0.0.1", 880), setsockopt=lambda *a: None,
+                                                close=lambda: None)
+        with patch.object(vault, "egress_original", lambda conn, six: ("9.9.9.9", 53)), \
+                patch.object(vault, "egress_tcp_uid", lambda peer, dest: None), \
+                patch.object(self.gate, "is_agent", lambda uid: uid in (2001, 2002)), \
+                patch.object(self.gate, "begin_flow", lambda uid, socks: users.append(uid)):
+            self.gate.stream_dns(conn, False)
+        self.assertEqual((users, self.gate.callers, self.gate.resets), ([2002], {"mark": 10}, {"too many": 1}))
+
+    def test_a_mark_that_the_table_did_not_write_for_an_agent_user_names_nobody(self):
+        """The look-ups of before then say who called: their one certain user, or a reset."""
+        def outside(exact, **more):
+            return self.connection({}, False, exact, "192.0.2.1", 443, **more)[0]
+        # no mark, another user of this machine, and the marks of other programs (Tailscale's), also beside a number
+        for mark in (0, 999, 1100, 0x40000, 0x80000 + 2001, -1):
+            self.assertEqual((outside(2002, mark=mark), outside(None, mark=mark)), ([2002], ["reset"]), mark)
+        # a loaded table that writes no marks: this one is the program's own (some tools may set one)
+        for words in ("step_guard\n", "no_caller_mark\n"):
+            self.assertEqual((outside(2002, mark=2001, words=words), outside(None, mark=2001, words=words)),
+                             ([2002], ["reset"]), words)
+        self.assertEqual((self.gate.callers, self.gate.resets), ({"lookup": 8}, {"no caller": 8}))
+        # past 65535 the bits are other programs', so no such number counts, also when an agent user has it
+        Path(self.words).write_text("step_guard\ncaller_mark\n")
+        self.assertEqual([vault.egress_caller_mark(types.SimpleNamespace(getsockopt=lambda *a, m=mark: m))
+                          for mark in (1, 65535, 65536, 0x40000 + 1)], [1, 65535, 0, 0])
+        os.unlink(self.words)               # a table that is not loaded, or one that the step loads now
+        self.assertEqual(vault.egress_caller_mark(types.SimpleNamespace(getsockopt=lambda *a: 2001)), 0)
+        # a program that connects to the gate's own port passed no rule that writes the mark, and the gate dials nothing
+        self.dialed.clear()
+        for address in ("127.0.0.1", "::1"):
+            self.assertEqual(self.connection({}, False, 0, address, 877, mark=2001)[0], ["reset"], address)
+        self.assertEqual((self.gate.resets, self.dialed), ({"no caller": 8, "no agent": 2}, []))
 
     def test_two_agents_with_a_socket_to_that_listener_are_reset(self):
         self.assertEqual(self.connection({socket.AF_INET: [(self.V4, 2001)], socket.AF_INET6: [(self.MAPPED, 2002)]})[0],
@@ -724,13 +779,77 @@ class Control(unittest.TestCase):
             self.assertEqual(self.gate.control_answer(1100, {"op": "status"})["table"], 1)
             Path(loaded).write_text("one\n")
             self.assertIsNone(self.gate.control_answer(1100, {"op": "status"})["table"])
+        for name, line in (("table", "one"), ("none", None)):           # root's line on the marks, or no file
+            with patch.object(vault, "EGRESS_CALLER_WHY", os.path.join(self.state, name)):
+                self.assertEqual(self.gate.control_answer(1100, {"op": "status"})["caller_mark"], line)
         self.assertEqual((status["ok"], status["mode"], status["knows_table"], status["policy"], status["table"]),
                          (True, "records", vault.EGRESS_TABLE, None, None))
         self.assertEqual(set(status["lookup"]), {"tcp", "udp"})
+        self.assertEqual((status["callers"], status["resets"]), ({}, {}))
         self.assertNotIn("open_families", status)           # only root's step can try a family (egress_rules)
         rows = self.gate.control_answer(1100, {"op": "counts"})["rows"]
         self.assertEqual([(r["uid"], r["host"], r["conns"]) for r in rows], [(2001, "api.example.com", 1)])
         self.assertEqual(self.gate.control_answer(1100, {"op": "counts"})["rows"], [])
+
+    def test_the_state_counts_the_callers_by_the_way_that_named_them_and_the_resets_by_their_reason(self):
+        """The fleet reads with them how a server's connections got their names, and why the gate reset some. Each
+        connection that is counted as reset is reset."""
+        ends = types.SimpleNamespace(getpeername=lambda: ("127.0.0.1", 40001), setsockopt=lambda *a: None,
+                                     getsockname=lambda: ("127.0.0.1", 878), close=lambda: None)
+        ended = []
+
+        def connect(mark=0, exact=None, table=None, port=8080, room=True, up=None, original=None, dns=False):
+            ends.getsockopt = lambda *a: mark
+            with patch.object(vault, "egress_original", original or (lambda conn, six: ("127.0.0.1", port))), \
+                    patch.object(vault, "egress_tcp_uid", lambda peer, dest: exact), \
+                    patch.object(self.gate, "local_client", lambda conn, peer, dest: table), \
+                    patch.object(self.gate, "is_agent", lambda uid: uid == 2001), \
+                    patch.object(vault, "EGRESS_PER_USER", 1 if room else 0), \
+                    patch.object(self.gate, "dial", lambda port, **kw: up), \
+                    patch.object(vault, "egress_reset", ended.append), \
+                    patch.object(self.gate, "relay", lambda *a, **kw: None):
+                self.gate.stream_dns(ends, False) if dns else self.gate.outbound(ends, False, True)
+
+        def gone(conn, six):
+            raise OSError("no such connection")
+        site = types.SimpleNamespace(getpeername=lambda: ("127.0.0.1", 8080), close=lambda: None)
+
+        class Held(dict):                                             # many handlers count at one moment
+            def __setitem__(counts, word, number):
+                self.assertTrue(self.gate.lock.locked(), f"{word}: counted without the gate's lock")
+                super().__setitem__(word, number)
+        self.gate.callers, self.gate.resets = Held(), Held()
+        words = os.path.join(self.state, "features")
+        Path(words).write_text("caller_mark\n")
+        for case in ({"mark": 2001, "up": site}, {"exact": 2001, "up": site}, {"table": 2001, "up": site},
+                     {}, {"exact": 1300}, {"mark": 2001, "port": 879}, {"mark": 2001, "room": False}, {"mark": 2001},
+                     {"original": gone}, {"dns": True, "table": 2001}, {"dns": True, "original": gone},
+                     {"dns": True, "mark": 2001, "room": False}):
+            before = sum(self.gate.resets.values()), len(ended)
+            with patch.object(vault, "EGRESS_FEATURES", words):
+                connect(**case)
+            self.assertEqual(sum(self.gate.resets.values()) - before[0], len(ended) - before[1], case)
+
+        # a connection that comes when each of the gate's threads has one
+        def one_connection():
+            self.gate.ending = bool(taken)
+            taken.append(True)
+            if self.gate.ending:
+                raise socket.timeout
+            return ends, None
+        taken, ends.settimeout = [], lambda seconds: None
+        self.gate.socks["local4"] = types.SimpleNamespace(settimeout=lambda seconds: None, accept=one_connection)
+        with patch.object(self.gate, "start_held", lambda target, *args: False), \
+                patch.object(vault, "egress_reset", ended.append):
+            self.gate.accept("local4", "local", False)
+        with patch.object(vault, "EGRESS_LOADED", os.path.join(self.state, "none")):
+            status = self.gate.control_answer(1100, {"op": "status"})
+        self.assertEqual(status["callers"], {"mark": 5, "lookup": 1, "table": 1})
+        self.assertEqual(status["resets"], {"no caller": 2, "no agent": 1, "own port": 1, "too many": 2, "no answer": 1,
+                                            "gone": 2, "no room": 1})
+        self.assertEqual(ended, [ends] * 10)
+        for name in ("callers", "resets"):                            # a copy of each: the handlers go on to count
+            self.assertIsNot(status[name], getattr(self.gate, name), name)
 
     def test_another_user_gets_nothing_and_only_the_gates_own_user_merges(self):
         self.assertEqual(self.gate.control_answer(2001, {"op": "counts"})["ok"], False)
@@ -833,6 +952,15 @@ class Texts(unittest.TestCase):
     CONF = {"user": "founderizer-egress", "service_user": "fleet", "swap_user": "founderizer-swap",
             "group": "fleet-agents", "hub": "100.64.0.1", "hub_ports": [8765, 9418]}
 
+    def setUp(self):
+        folder = tempfile.mkdtemp(prefix="egress-why-")     # no test here reads this machine's rules or writes its /run
+        self.addCleanup(shutil.rmtree, folder, True)
+        self.why, self.read_clash = os.path.join(folder, "why"), vault.egress_caller_clash
+        for name, value in (("egress_caller_clash", lambda run: None), ("EGRESS_CALLER_WHY", self.why)):
+            patcher = patch.object(vault, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_the_table_names_its_version_and_refuses_what_it_does_not_send_to_the_gate(self):
         text = vault.egress_table()
         self.assertEqual(vault.egress_rules_version(text), vault.EGRESS_TABLE)
@@ -920,19 +1048,41 @@ class Texts(unittest.TestCase):
                           "ip daddr 127.0.0.1 meta skuid . tcp dport @step accept"])
         self.assertLess(nat.index("@step return"), nat.index("redirect to :878"))
         self.assertLess(out.index("@step accept"), out.index("meta l4proto tcp reject with tcp reset"))
-        self.assertEqual(vault.egress_features(text), ["step_guard"])
+        self.assertEqual(vault.egress_features(text), ["step_guard", "caller_mark"])
         # after the jump to agent_out, its `ct state established accept` would take a squatter's SYN-ACK first: the
         # word then says no guard
         late = text.replace(f"    {vault.EGRESS_STEP_SYNACK}\n", "").replace(
             "    meta skuid @agents jump agent_out\n",
             f"    meta skuid @agents jump agent_out\n    {vault.EGRESS_STEP_SYNACK}\n")
-        self.assertEqual((late.count(vault.EGRESS_STEP_SYNACK), vault.egress_features(late)), (1, []))
+        self.assertEqual((late.count(vault.EGRESS_STEP_SYNACK), vault.egress_features(late)), (1, ["caller_mark"]))
         # ... and so would an accept, a return or a goto before them; and two copies of one rule are no two rules
         for before in ("ct state established accept", "tcp dport 22 return", "meta skuid 0 goto agent_out"):
             ended = text.replace(f"    {vault.EGRESS_STEP_GUARD}\n", f"    {before}\n    {vault.EGRESS_STEP_GUARD}\n")
-            self.assertEqual(vault.egress_features(ended), [], before)
+            self.assertEqual(vault.egress_features(ended), ["caller_mark"], before)
         doubled = text.replace(f"    {vault.EGRESS_STEP_SYNACK}\n", f"    {vault.EGRESS_STEP_GUARD}\n")
-        self.assertEqual(vault.egress_features(doubled), [])
+        self.assertEqual(vault.egress_features(doubled), ["caller_mark"])
+
+    def test_the_table_writes_the_caller_on_each_packet_of_a_connection_to_the_gate(self):
+        """First in agent_out: a new connection can pass as an open flow, and the mark of a SYN cookie's connection
+        comes from its ACK. Always written, so no mark of a program's own comes through; and no verdict, so the limit of
+        new connections and the refusals hold as before (the fleet's security review, 24 December 2026)."""
+        text = vault.egress_table()
+        lines = [line.strip() for line in text.split("\n")]
+        jumps = ["ct status dnat ip daddr 127.0.0.1 tcp dport { 877, 878, 880 } jump agent_mark",
+                 "ct status dnat ip6 daddr ::1 tcp dport { 877, 878, 880 } jump agent_mark"]
+        at = lines.index("chain agent_out {")
+        self.assertEqual(lines[at + 1:at + 3], jumps)
+        at = lines.index("chain agent_mark {")
+        self.assertEqual(lines[at + 1:at + 4], ["meta mark set 0", "meta mark set meta skuid map @marks", "}"])
+        self.assertIn("map marks { type uid : mark; }", lines)
+        self.assertEqual((text.count("meta mark set"), text.count("jump agent_mark")), (2, 2))
+        # the word that the gate asks for: only a text with all of it, above the open flows
+        first = "".join(f"    {line}\n" for line in jumps)
+        for other in (text.replace(first, ""), text.replace(jumps[1], ""), text.replace("meta mark set 0\n", "\n"),
+                      text.replace("meta skuid map @marks", "meta skuid"), text.replace(first, "").replace(
+                          "  chain agent_out {\n", f"  chain agent_out {{\n    ct state established accept\n{first}"),
+                      text.replace(" jump agent_mark", " counter comment \"agent_mark\"", 1)):
+            self.assertEqual((other == text, vault.egress_features(other)), (False, ["step_guard"]))
 
     def test_a_load_is_the_whole_table_with_the_elements_of_its_sets(self):
         folder = tempfile.mkdtemp(prefix="egress-elements-")
@@ -1047,12 +1197,20 @@ class Texts(unittest.TestCase):
                 self.assertEqual(vault.egress_browser_ports(subjects, path=other), none, other)
             os.unlink(ports)
             self.assertEqual(vault.egress_elements(dict(self.CONF), agents=subjects)["browser"], [])
+            with patch.object(vault, "_egress_subid_facts", lambda agents, retired: ([], [], {3001})), \
+                    patch.object(vault, "egress_browser_ports", lambda agents, **kw: {}):
+                far = vault.egress_elements(dict(self.CONF), agents=[2001, 3001, 65535, 65536, 0x40000 + 1])
+            # a number past 65535 could look like another program's mark (Tailscale's): its connections get none; and an
+            # agent whose sub-uids are another's is in no rule of its own
+            self.assertEqual((far["agents"], far["marks"]), (["2001", "65535", "65536", "262145"],
+                                                             ["2001 : 2001", "65535 : 65535"]))
         self.assertEqual(elements["agents"], ["2001", "2002", "3001", "3002"])
         self.assertEqual(elements["direct4"], ["100.64.0.1 . 8765", "100.64.0.1 . 9418"])
         text = vault.egress_load_text("TABLE\n", elements)
         self.assertTrue(text.startswith("TABLE\n"))
         self.assertNotIn("flush set", text)         # the whole table each time: no refresh of an interval set
         self.assertIn("add element inet founderizer_egress agents { 2001, 2002, 3001, 3002 }\n", text)
+        self.assertIn("egress marks { 2001 : 2001, 2002 : 2002, 3001 : 3001, 3002 : 3002 }\n", text)
         self.assertNotIn(" relays ", text)          # a set with no element gets no line
 
     def test_root_s_step_gives_an_agent_whose_sub_uids_hold_a_host_uid_a_range_of_its_own(self):
@@ -1467,6 +1625,8 @@ class Texts(unittest.TestCase):
         nft = files["/etc/systemd/system/nftables.service.d/founderizer-egress.conf"][0]
         for key in ("ExecStartPost", "ExecReload", "ExecStopPost"):
             self.assertIn(f"\n{key}=-{step}\n", nft)
+        # and after systemd-sysctl too: a machine that has the marks' setting on from a file of sysctl.d keeps it
+        self.assertIn("\n[Unit]\nAfter=systemd-sysctl.service\n", nft)
         launch, mode = files[vault.EGRESS_LAUNCH]
         self.assertEqual(mode, 0o755)
         self.assertLess(launch.index(vault.INSTALLED), launch.index(vault.EGRESS_SAFE))
@@ -1557,10 +1717,14 @@ class Texts(unittest.TestCase):
         self.addCleanup(shutil.rmtree, folder, True)
         reserved = os.path.join(folder, "ip_local_reserved_ports")
         Path(reserved).write_text("8000-8010\n")
+        accept = os.path.join(folder, "tcp_fwmark_accept")
+        Path(accept).write_text("0\n")
         with patch.object(vault, "EGRESS_RULES", rules.name), patch.object(vault, "EGRESS_MODPROBE", modprobe.name), \
                 patch.object(vault, "EGRESS_LOCK", os.path.join(folder, "lock")), \
                 patch.object(vault, "EGRESS_LOADED", os.path.join(folder, "table")), \
                 patch.object(vault, "EGRESS_FEATURES", os.path.join(folder, "features")), \
+                patch.object(vault, "EGRESS_CALLER_ACCEPT", accept), \
+                patch.object(vault, "EGRESS_CALLER_SET", os.path.join(folder, "mark")), \
                 patch.object(vault, "EGRESS_RESERVED", reserved), \
                 patch.object(vault, "egress_close", lambda conf: ([], [])), \
                 patch.object(vault, "egress_daemons", lambda conf, agents=None: ([], [])), \
@@ -1576,6 +1740,11 @@ class Texts(unittest.TestCase):
             self.assertEqual(answer["unclosed"], ["the socket family tipc is open to the agents (built into this "
                                                   "kernel, or its module is in use)"])
             self.assertTrue(any(c.startswith("modprobe -r rxrpc") for c in ran))
+            os.unlink(accept)                           # a machine that does not let the step put that setting on
+            answer = vault.egress_rules(self.CONF, run=run, write=lambda *a: False, agents=[])
+            self.assertEqual((answer["ok"], len(answer["unclosed"])), (True, 2))
+            self.assertIn("looks for the caller among the sockets", " ".join(answer["unclosed"]))
+            Path(accept).write_text("1\n")
             os.unlink(modprobe.name)                    # no file: no try, which would load the module it looks for
             answer = vault.egress_rules(self.CONF, run=run, write=lambda *a: False, agents=[], families=families)
             open(modprobe.name, "w").close()
@@ -1600,6 +1769,167 @@ class Texts(unittest.TestCase):
             self.assertEqual((vault.egress_reserve(path), Path(path).read_text()), (want, written), now)
         self.assertEqual(vault.egress_reserve(os.path.join(folder, "none"))[0], "refused")
 
+    def test_the_step_puts_the_setting_for_the_marks_on_after_the_table_and_off_again_with_it(self):
+        """The table first: before it, a program's own mark would come to the gate. Then root's file, the setting, and
+        only then the word on which the gate takes marks: a step that stops in between leaves a setting that `--egress
+        off` puts back. A machine that had the setting on keeps it, a table with no marks and a load that fails leave it
+        as it is, and the step says so when the machine does not let it. A clash turns the marks off, the word first."""
+        folder = tempfile.mkdtemp(prefix="egress-marks-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        rules, features, accept, put = (os.path.join(folder, n) for n in ("rules.nft", "features", "accept", "mark"))
+        loads, seen, said, kernel = [], [], [], {"fail": False, "stays": [], "clash": None}
+        write = vault.egress_write_root
+
+        def word():
+            return os.path.exists(features) and "caller_mark" in Path(features).read_text()
+
+        def setting():
+            return Path(accept).read_text() if os.path.exists(accept) else None
+
+        def run(command):
+            if command.startswith("/usr/sbin/nft -f -"):
+                loads.append(command)
+                seen.append(("load", setting(), word()))
+                return (1, "", "Error") if kernel["fail"] else (0, "", "")
+            if "nft" in command:
+                return 0, json.dumps({"nftables": kernel["stays"]}), ""
+            done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)       # the way back, for real
+            return done.returncode, done.stdout, done.stderr
+
+        def noted(path, text, mode):
+            if path in (put, features):
+                seen.append((os.path.basename(path), setting(), word()))
+            return write(path, text, mode)
+
+        def step(text, now=None):
+            """The step's answer with this rules file (None: no file), the setting after it (before it: `now`), and
+            whether root's file says that the step put it on."""
+            if now is not None:
+                Path(accept).write_text(now)
+            Path(rules).unlink(missing_ok=True) if text is None else Path(rules).write_text(text)
+            with patch.object(vault, "EGRESS_RULES", rules), patch.object(vault, "EGRESS_FEATURES", features), \
+                    patch.object(vault, "EGRESS_LOADED", os.path.join(folder, "table")), \
+                    patch.object(vault, "EGRESS_LOCK", os.path.join(folder, "lock")), \
+                    patch.object(vault, "EGRESS_CALLER_ACCEPT", accept), \
+                    patch.object(vault, "EGRESS_CALLER_SET", put), \
+                    patch.object(vault, "egress_write_root", noted), patch.object(vault, "log", said.append), \
+                    patch.object(vault, "egress_caller_clash", lambda run: kernel["clash"]), \
+                    patch.object(vault, "egress_subids_heal", lambda agents, load: None), \
+                    patch.object(vault, "egress_uid_of", lambda name: None):
+                answer = vault.egress_rules(self.CONF, run=run, agents=[2001], table_only=True)
+            return answer, setting(), os.path.exists(put)
+        text, loaded = vault.egress_table(None), {"ok": True, "table": "loaded", "caller_mark": "on"}
+        before = text.replace(" jump agent_mark", " counter")          # a table of before the marks
+        self.assertEqual(step(before, "0\n"), (dict(loaded, caller_mark="off: the rules file is of before the marks"),
+                                               "0\n", False))
+        self.assertEqual(sum("founderizer_egress marks {" in load for load in loads), 0)     # it has no such map
+        kernel["fail"] = True
+        self.assertEqual(step(text)[1:], ("0\n", False))
+        kernel["fail"] = False
+        seen.clear()
+        self.assertEqual(step(text), (loaded, "1\n", True))
+        self.assertEqual(seen, [("load", "0\n", False), ("mark", "0\n", False), ("features", "1\n", False)])
+        self.assertIn("add element inet founderizer_egress marks { 2001 : 2001 }\n", loads[-1])
+        said.clear()
+        self.assertEqual(step(text), (loaded, "1\n", True))               # again, as every 5 minutes
+        kernel["clash"], off = "routing rules mark 0x7", dict(loaded, caller_mark="off: routing rules mark 0x7")
+        seen.clear()
+        self.assertEqual((step(text), step(text)), ((off, "0\n", False),) * 2)
+        self.assertEqual([*zip(*seen)], [("load", "features") * 2, ("1\n", "0\n", "0\n", "0\n"), (False,) * 4])
+        self.assertNotIn("founderizer_egress marks {", loads[-1])
+        self.assertEqual(Path(self.why).read_text(), "off: routing rules mark 0x7\n")
+        self.assertEqual(step(text, "1\n"), (off, "1\n", False))         # the machine's own setting
+        kernel["clash"] = None
+        self.assertEqual((step(text, "0\n"), word()), ((loaded, "1\n", True), True))
+        self.assertEqual(said, ["egress: the callers' marks are off: routing rules mark 0x7",
+                                "egress: the callers' marks are on"])
+        kernel["stays"] = [{"table": {"comment": "founderizer-egress 1"}}]        # a table that did not go keeps it
+        self.assertEqual(step(None), ({"ok": False, "reason": "the table did not go"}, "1\n", True))
+        kernel["stays"] = []
+        self.assertEqual(step(None), ({"ok": True, "table": "none"}, "0\n", False))
+        self.assertFalse(os.path.exists(self.why))
+        self.assertEqual(step(text, "1\n"), (loaded, "1\n", False))       # the machine's own setting
+        self.assertEqual(step(None)[1:], ("1\n", False))
+        os.unlink(accept)                   # a machine that does not let the step
+        answer = step(text)[0]
+        self.assertEqual((answer["ok"], len(answer["unclosed"]), answer["caller_mark"]),
+                         (True, 1, "off: the kernel does not take the setting"))
+        self.assertIn("looks for the caller among the sockets", answer["unclosed"][0])
+        # root's `--egress off`: the table, then the setting, and the rules file last
+        off = vault.egress_unload()
+        self.assertLess(off.index("delete table inet founderizer_egress"), off.index(vault.egress_caller_back()))
+        self.assertLess(off.index(vault.egress_caller_back()), off.index(f"rm -f {vault.EGRESS_RULES}"))
+
+    # Tailscale's rules as the versions of nft print them, and as the old iptables does (measured on 24 December 2026)
+    TAILSCALE = """table ip mangle {
+\tchain PREROUTING {
+\t\tct state related,established ct mark and 0xff0000 != 0x0 counter packets 0 meta mark set ct mark and 0xff0000
+\t\tiifname "tailscale0" counter packets 0 bytes 0 meta mark set mark and 0xff00ffff xor 0x40000
+\t\tmeta mark & 0x00ff0000 == 0x00040000 counter packets 0 bytes 0 xt target "MASQUERADE"
+\t\tmark and 0xff0000 == 0x40000 counter packets 0 bytes 0 ct mark set mark and 0xff0000
+\t\tct state established,related ct mark & 0x00ff0000 != 0x00000000 meta mark set ct mark & 0x00ff0000
+\t\tct state new meta mark & 0x00ff0000 != 0x00000000 ct mark set meta mark & 0x00ff0000 comment "ts-connmark-save"
+\t\tiifname "tailscale0" counter packets 0 bytes 0 meta mark set meta mark & 0xff04ffff | 0x00040000
+"""
+    OLD = "*mangle\n:x-mark - [0:0]\n" + "".join(f"-A x-mark {rule}\n" for rule in (
+        "-m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000",
+        "-i tailscale0 -j MARK --set-xmark 0x40000/0xff0000", "-m mark --mark 0x40000/0xff0000 -j ACCEPT"))
+
+    def test_a_mark_that_is_not_tailscale_s_or_a_list_that_cannot_be_read_keeps_the_marks_off(self):
+        """The lists come from stand-in programs in a folder, through root's real shell."""
+        folder = tempfile.mkdtemp(prefix="egress-clash-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        os.makedirs(os.path.join(folder, "net"))
+        os.makedirs(os.path.join(folder, "sys/net/ipv6"))
+        rule, asked = "5210:\tfrom all fwmark 0x80000/0xff0000 lookup main\n", os.path.join(folder, "asked")
+
+        def clash(uptime="300.01 9.0", names="", most=1 << 20, **lists):
+            # each list is a text, or a shell line after a !
+            for name, text in (("uptime", uptime), ("net/ip_tables_names", names), ("net/ip6_tables_names", names),
+                               ("asked", "")):
+                Path(folder, name).write_text(text)
+            for name, text in dict({"ip": rule, "ip-6": rule, "nft": self.TAILSCALE, "iptables-legacy-save": self.OLD,
+                                    "ip6tables-legacy-save": self.OLD}, **lists).items():
+                Path(folder, f"{name}.list").write_text(text)
+                Path(folder, name).write_text(f'#!/bin/sh\necho "{name} $*" >>{asked}\n[ "$1" != -6 ] || exec ip-6\n' +
+                                              (text[1:] if text[:1] == "!" else f"cat {folder}/{name}.list") + "\n")
+                os.chmod(os.path.join(folder, name), 0o755)
+            with patch.object(vault, "EGRESS_PROC", folder), patch.object(vault, "EGRESS_NFT", f"{folder}/nft"), \
+                    patch.object(vault, "ROOT_PATH", f"{folder}:{vault.ROOT_PATH}"), \
+                    patch.object(vault, "EGRESS_LIST_MOST", most), patch.object(vault, "EGRESS_LIST_SECONDS", 1):
+                return self.read_clash(vault.root_shell)
+        own = "table inet founderizer_egress {\n\tchain agent_mark {\n\t\tmeta mark set 0x00000000\n\t}\n}\n"
+        said = '\t\tlog prefix "a mark" xt match "recent" accept comment "mark 0x7"\n'
+        self.assertIsNone(clash(nft=own + self.TAILSCALE + said))
+        self.assertEqual(Path(asked).read_text().split("\n")[:-1],       # and no old iptables at all
+                         ["ip rule show", "nft list ruleset", "ip -6 rule show", "ip-6 "])
+        self.assertIsNone(clash(names="mangle\n"))                       # it is asked for no table by name
+        self.assertIn("\niptables-legacy-save \nip6tables-legacy-save \n", Path(asked).read_text())
+        chain, masq = own + "table ip nat {\n\tchain KUBE-MARK-MASQ {\n\t\t", "nftables ip nat KUBE-MARK-MASQ"
+        for want, lists in (
+                ("routing rules mark 0xca6c", {"ip": rule + "98:\tnot from all fwmark 0xca6c lookup 51820\n"}),
+                ("routing rules of IPv6 mark 0x200", {"ip-6": "99:\tfrom all fwmark 0x200/0xf00 lookup 100\n"}),
+                (f"{masq} mark 0x4000", {"nft": chain + "meta mark set mark or 0x4000\n"}),
+                (f"{masq} mark 0xff0000", {"nft": chain + "meta mark set ct mark and 0xff0000 or 0x7\n"}),
+                (masq, {"nft": chain + "udp dport 53 queue to 3\n"}),
+                (masq, {"nft": chain + 'counter xt target "SET"\n'}),
+                (f"{masq} mark 0x7", {"nft": chain + 'comment "a"b" ct mark 0x7 comment "c"\n'}),
+                (f"{masq} mark 0x7", {"nft": chain + 'comment "a\\"b" ct mark 0x7 comment "c\\"d"\n'}),
+                ("nftables ip a" + "b" * 31 + " cd mark 0x7",             # plain characters, and a short name
+                 {"nft": f"table ip a{'b' * 40} {{\n\tchain c`$\xe9d {{\n\t\tct mark 0x7\n"}),
+                ("old iptables mangle x mark 0x7",
+                 {"names": "mangle\n", "iptables-legacy-save": "*mangle\n-A x -j MARK --set-xmark 0x7/0xffffffff\n"}),
+                ("nftables cannot be read", {"nft": "!echo 'XT target MARK not found' >&2"}),
+                ("nftables cannot be read", {"nft": "!echo 'netlink: Error: unknown expression type' >&2"}),
+                ("nftables cannot be read", {"nft": "!sleep 9"}),
+                ("old ip6tables cannot be read", {"names": "mangle\n", "ip6tables-legacy-save": "!exit 1"}),
+                ("just started, so other programs may still load their rules", {"uptime": "299.99 9.0"}),
+                ("the kernel's files cannot be read (IndexError)", {"uptime": ""}),
+                ("nftables cannot be read", {"nft": "x" * 99, "most": 99}), (None, {"nft": "x" * 98, "most": 99}),
+                (None, {"nft": "!echo '# Warning: XT target MASQUERADE not found' >&2"})):
+            with self.subTest(lists=lists):
+                self.assertEqual(clash(**lists), want)
+
     def test_the_table_is_loaded_whole_whenever_root_s_rules_file_is_there(self):
         """Also while the gate does not run: the table stays, and an agent's DNS and TCP fail at once (the proposal's
         section 5.4; a review of 17 November 2026: a gap with no table lets an agent keep a tunnel open after the
@@ -1611,7 +1941,8 @@ class Texts(unittest.TestCase):
         folder = tempfile.mkdtemp(prefix="egress-table-")
         self.addCleanup(shutil.rmtree, folder, True)
         rules, loaded = os.path.join(folder, "rules.nft"), os.path.join(folder, "table")
-        features = os.path.join(folder, "features")
+        features, accept = os.path.join(folder, "features"), os.path.join(folder, "tcp_fwmark_accept")
+        Path(accept).write_text("1\n")
         Path(rules).write_text(vault.egress_table(None))
         kernel = {"table": None, "fail": False}
         loads = []
@@ -1635,20 +1966,21 @@ class Texts(unittest.TestCase):
             with patch.object(vault, "EGRESS_RULES", rules), patch.object(vault, "EGRESS_LOADED", loaded), \
                     patch.object(vault, "EGRESS_LOCK", os.path.join(folder, "lock")), \
                     patch.object(vault, "EGRESS_FEATURES", features), \
+                    patch.object(vault, "EGRESS_CALLER_ACCEPT", accept), \
                     patch.object(vault, "egress_subids_heal",
                                  lambda agents, load: healed.append((list(agents), len(loads), callable(load)))), \
                     patch.object(vault, "egress_uid_of", lambda name: None):
                 return vault.egress_rules(self.CONF, run=run, agents=[2001], table_only=True)
-        self.assertEqual(step(), {"ok": True, "table": "loaded"})
+        self.assertEqual(step(), {"ok": True, "table": "loaded", "caller_mark": "on"})
         self.assertEqual(healed, [([2001], 0, True)])
         self.assertIn("table inet founderizer_egress {", loads[-1])
-        self.assertEqual((Path(loaded).read_text(), Path(features).read_text()), ("1\n", "step_guard\n"))
+        self.assertEqual((Path(loaded).read_text(), Path(features).read_text()), ("1\n", "step_guard\ncaller_mark\n"))
         Path(rules).write_text(vault.egress_table(None).replace(vault.EGRESS_STEP_GUARD, ""))  # an older text
-        step()                              # a text with no guard: an empty file, the explicit no
-        self.assertEqual((Path(loaded).read_text(), Path(features).read_text()), ("1\n", ""))
+        step()                              # a text with no guard: a file without its word, the explicit no
+        self.assertEqual((Path(loaded).read_text(), Path(features).read_text()), ("1\n", "caller_mark\n"))
         Path(rules).write_text(vault.egress_table(None))
         step()
-        self.assertEqual(Path(features).read_text(), "step_guard\n")
+        self.assertEqual(Path(features).read_text(), "step_guard\ncaller_mark\n")
         # a reload with the same words keeps the file as it is: the same inode, and never removed in between
         inode, gone = os.stat(features).st_ino, []
         unlink = os.unlink
@@ -1662,12 +1994,12 @@ class Texts(unittest.TestCase):
         def fails(*a):
             raise OSError("no room")
         with patch.object(vault, "egress_write_root", fails):
-            self.assertEqual(step(), {"ok": True, "table": "loaded"})
+            self.assertEqual(step(), {"ok": True, "table": "loaded", "caller_mark": "on"})
         self.assertFalse(os.path.exists(features))
         Path(rules).write_text(vault.egress_table(None))
         step()
-        self.assertEqual(Path(features).read_text(), "step_guard\n")
-        self.assertEqual(step(), {"ok": True, "table": "loaded"})      # whole again, with no flush of a set
+        self.assertEqual(Path(features).read_text(), "step_guard\ncaller_mark\n")
+        self.assertTrue(step()["ok"])       # whole again, with no flush of a set
         self.assertIn("table inet founderizer_egress {", loads[-1])
         kernel["fail"] = True               # a load that fails keeps the table that is there, and root's file
         answer = step()
@@ -1686,7 +2018,7 @@ class Texts(unittest.TestCase):
         self.assertEqual(step(), {"ok": True, "table": "none"})
         self.assertEqual((kernel["table"], os.path.exists(loaded), os.path.exists(features)), (None, False, False))
         # root's off takes the table and both files under the step's lock; the root step reads the words
-        self.assertIn(f"rm -f {vault.EGRESS_LOADED} {vault.EGRESS_FEATURES}; ", vault.egress_unload())
+        self.assertIn(f"rm -f {vault.EGRESS_LOADED} {vault.EGRESS_FEATURES} {self.why}; ", vault.egress_unload())
         self.assertIn("echo efeatures=$(cat /run/founderizer-egress-features 2>/dev/null | paste -sd, -)\n",
                       vault.egress_reading())
         # the program that the gate runs and the installed one: the step follows a release only when both are the same
@@ -2266,7 +2598,8 @@ class ServiceRound(unittest.TestCase):
                     return
                 request = json.loads(conn.makefile().readline())
                 self.asked.append(request["op"])
-                answer = {"status": {"ok": True, "table": 1, "mode": "records", "policy": self.policy},
+                answer = {"status": {"ok": True, "table": 1, "mode": "records", "policy": self.policy,
+                                     "callers": {"mark": 3}, "resets": {"no caller": 1}, "caller_mark": "on"},
                           "counts": {"ok": True, "rows": [
                               {"uid": 2001, "user": "fleet-vps", "host": "a.example.com", "port": 443,
                                "verdict": "pass", "how": "sni", "cls": "public", "dns": 0, "conns": 1, "up": 1,
@@ -2301,6 +2634,8 @@ class ServiceRound(unittest.TestCase):
         self.assertEqual([(r["agent"], r["host"], r["via"]) for r in body["rows"]], [("vps", "a.example.com",
                                                                                       "192.0.2.2")])
         self.assertEqual(body["other_users"], 1)
+        self.assertEqual([body["gate"][k] for k in ("callers", "resets", "caller_mark")],
+                         [{"mark": 3}, {"no caller": 1}, "on"])
         self.assertEqual(self.asked, ["status", "counts", "policy"])
         server.Service.egress_round(self.svc)
         self.assertEqual(self.asked[3:], ["status", "counts"])             # the gate has that policy now

@@ -819,14 +819,14 @@ class Service:
     def gate_features(self, path=None, owner=0, rules=None):
         """The words of GATE_WORDS that root's file of the gate's loaded table names, in GATE_WORDS' order: only from a
         regular file of root's that no other user can change, opened with no link followed and no wait, and read up to 4
-        KiB. The gate's rules step writes that file at each load of its table, an empty one for a table with no guard (a
-        no), and removes it with the table and before a load whose words differ from the file's (or whose file it cannot
-        read), so a load or a write that failed leaves no file. A file that is there and is not such a file, or cannot
-        be read, gives none: a no. A file that is not there gives one word of this code's own, never one read from a
-        file: `gate_unsure` while root's rules file is there (any entry at its path: the gate is on, and its table not
-        loaded yet, as after a boot before the rules step's first load), and `gate_off` when it is not there either
-        (`--egress off` removes it: no gate, so no direct pass to guard). Never an error. owner, rules: a test's own
-        user and rules file."""
+        KiB. The gate's rules step writes that file at each load of its table, without the word for a table with no
+        guard (a no), and removes it with the table and before a load whose words differ from the file's (or whose file
+        it cannot read), so a load or a write that failed leaves no file. A file that is there and is not such a file,
+        or cannot be read, gives none: a no. A file that is not there gives one word of this code's own, never one read
+        from a file: `gate_unsure` while root's rules file is there (any entry at its path: the gate is on, and its
+        table not loaded yet, as after a boot before the rules step's first load), and `gate_off` when it is not there
+        either (`--egress off` removes it: no gate, so no direct pass to guard). Never an error. owner, rules: a test's
+        own user and rules file."""
         import stat
         try:
             fd = os.open(path or self.GATE_FEATURES, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -1347,7 +1347,8 @@ class Service:
         rows = (self.egress_kept + rows)[-EGRESS_KEPT:]
         answer, sent = self.post_egress({"gate": {k: status.get(k) for k in ("program", "table", "knows_table",
                                                                               "lookup", "policy", "mode", "since",
-                                                                              "open", "handover")},
+                                                                              "open", "callers", "resets",
+                                                                              "caller_mark", "handover")},
                                          "rows": rows, "other_users": other})
         self.egress_kept = rows[sent:]          # a part that the hub took is not posted again
         policy = (answer or {}).get("policy")

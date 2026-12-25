@@ -10431,7 +10431,8 @@ EGRESS_TABLE = 1                            # the version of the table's text th
 # new version when the gate must serve a table in a new way. The direct lines of the Tailscale range (19 November
 # 2026) changed no port and no set of the gate, so they kept version 1: the root step finds the new text by its
 # file's hash, and a version 2 would also have made it restart a swap proxy that started before its program changed
-# (swap_again), which cuts that proxy's tunnels.
+# (swap_again), which cuts that proxy's tunnels. The callers' marks (EGRESS_CALLER_CHAIN) kept it too: a gate of before
+# reads none, and this one takes none from a table that writes none.
 EGRESS_POLICY = 1                           # the version of the policy that this program takes
 EGRESS_LIB = "/usr/local/lib/founderizer-egress"
 EGRESS_SAFE = EGRESS_LIB + "/vault.py"      # this program as it was at the last root step: what the launcher runs
@@ -10472,6 +10473,35 @@ EGRESS_STEP_GUARD = ('oifname "lo" tcp sport @guarded meta skuid . tcp sport != 
 EGRESS_STEP_SYNACK = 'oifname "lo" tcp sport @guarded tcp flags & (syn | ack) == syn | ack jump port_synack'
 EGRESS_GUARD_WORD = "step_guard"
 EGRESS_RESERVED = "/proc/sys/net/ipv4/ip_local_reserved_ports"  # the step ports are never a connection's own port
+# The kernel itself tells the gate who called. The table writes the number of the agent user, as the packet's mark, on
+# each packet that an agent user's socket sends on a TCP connection to the gate (chain agent_mark), and with
+# EGRESS_CALLER_ACCEPT on, the kernel copies that mark to the socket that accepts the connection, for IPv4 and IPv6
+# (egress_caller_mark). The chain writes in each case, so no mark that a program set itself comes through: 0 for a user
+# that is not in the map marks, which holds each agent user up to EGRESS_CALLER_MOST, because the bits above are other
+# programs' (Tailscale's are 0xff0000). A map, because nft 1.0.2 and 1.0.6 (Ubuntu 22.04, Debian 12) do not take `meta
+# mark set meta skuid`. The word `caller_mark` in EGRESS_FEATURES says that the loaded table does so: the gate takes no
+# mark without it
+EGRESS_CALLER_MOST = 0xffff
+EGRESS_CALLER_CHAIN = ("meta mark set 0", "meta mark set meta skuid map @marks")
+EGRESS_CALLER_WORD = "caller_mark"
+EGRESS_CALLER_ACCEPT = "/proc/sys/net/ipv4/tcp_fwmark_accept"     # the machine's, so for each service's sockets too
+EGRESS_CALLER_SET = "/run/founderizer-egress-mark"  # root's: the rules' step put EGRESS_CALLER_ACCEPT on, which was off
+EGRESS_CALLER_WHY = "/run/founderizer-egress-caller"    # root's one line: `on`, or `off: ` and why (egress_caller_clash)
+EGRESS_CALLER_EARLY = 300                       # seconds after a start, in which other programs still load their rules
+EGRESS_LIST_MOST, EGRESS_LIST_SECONDS = 4 << 20, 10     # one list: its bytes, and the time that it may take
+# Tailscale's marks under its mask 0xff0000, which has no bit of an agent's mark: whole, as `ip rule`,
+# iptables-legacy-save and the versions of nft print them, and only before a word that ends the expression
+EGRESS_MARKS_TAILSCALE = re.compile(
+    r"(?:fwmark 0x[48]0000/0xff0000|-j MARK --set-xmark 0x[48]0000/0xff0000"
+    r"|-m (?:conn)?mark (?:! )?--mark 0x(?:0|[48]0000)/0xff0000"
+    r"|-j CONNMARK --(?:save|restore)-mark --nfmask 0xff0000 --ctmask 0xff0000"
+    r"|(?:(?:ct|meta) )?mark (?:and|&) 0x0*ff0000 (?:!= 0x0+|== 0x0*[48]0000)"
+    r"|(?:ct|meta) mark set (?:(?:ct|meta) )?mark (?:and|&) 0x0*ff0000"
+    r"|meta mark set (?:meta )?mark (?:and|&) 0xff0[048]ffff (?:x?or|\|) 0x0*[48]0000)"
+    r"(?= (?:-[jm]|accept|comment|counter|ct|lookup|masquerade|meta|unreachable|xt)\b|$)")
+# A mark, a program that may write one (queue), or a target that nft cannot read, but for those that write none
+EGRESS_MARKS_OTHER = re.compile(
+    r'mark|queue|xt target (?!"?(?:DNAT|LOG|MASQUERADE|REDIRECT|REJECT|SNAT|TCPMSS)\b)', re.I)
 EGRESS_SUBUID = "/etc/subuid"                   # the sub-uids of each user, which newuidmap maps into a namespace
 EGRESS_SUBGID = "/etc/subgid"
 EGRESS_SUBID_LOCK = "/etc/.fleet-subid.lock"     # hubsetup.py's repair of an agent user's sub-ids takes it too
@@ -10636,6 +10666,11 @@ def egress_table(conf=None):
     - agent_out: a flow that is open goes on (the first install cuts nothing, and an agent's listener answers).
       Every other first packet of an agent user is refused, but those that the kernel sent to the gate and those that
       go direct: so UDP other than DNS, ICMP and each other protocol are refused, with words that the program sees.
+      Its first two rules decide nothing: a packet of a TCP connection that the kernel sent to the gate goes through
+      agent_mark, which writes the agent user's number on it, over any mark that it had (EGRESS_CALLER_CHAIN), and the
+      limit of new connections and each verdict below hold as without them. They stand above the open flows, because
+      the kernel can take the mark from a later packet than the first (a SYN cookie's, from the ACK), and because a new
+      connection can pass as an open flow (from a source port whose older connection the kernel still tracks).
     - sub_out: a packet of a sub-uid of an agent user (the set subagents, from /etc/subuid) is refused. A process of
       the agent that newuidmap gave such a UID in a user namespace of its own, in this machine's network, would
       otherwise meet none of the agent's rules (a review of 17 November 2026).
@@ -10693,6 +10728,7 @@ delete table inet founderizer_egress
 table inet founderizer_egress {{
   comment "founderizer-egress {EGRESS_TABLE}"
   set agents {{ type uid; }}
+  map marks {{ type uid : mark; }}
   set relays {{ type uid; }}
   set subagents {{ type uid; flags interval; }}
   set direct4 {{ type ipv4_addr . inet_service; }}
@@ -10739,7 +10775,13 @@ table inet founderizer_egress {{
     meta skuid . tcp sport @screen return
     drop
   }}
+  chain agent_mark {{
+    {EGRESS_CALLER_CHAIN[0]}
+    {EGRESS_CALLER_CHAIN[1]}
+  }}
   chain agent_out {{
+    ct status dnat ip daddr 127.0.0.1 tcp dport {{ {p["out"]}, {p["local"]}, {p["dns"]} }} jump agent_mark
+    ct status dnat ip6 daddr ::1 tcp dport {{ {p["out"]}, {p["local"]}, {p["dns"]} }} jump agent_mark
     ct status dnat ip daddr 127.0.0.1 udp dport {p["dns"]} update @dns_rate {{ meta skuid limit rate over {EGRESS_DNS_RATE} }} drop
     ct status dnat ip6 daddr ::1 udp dport {p["dns"]} update @dns_rate {{ meta skuid limit rate over {EGRESS_DNS_RATE} }} drop
     ct state established accept
@@ -11011,6 +11053,79 @@ def egress_reserve(path=None):
     except OSError as e:
         return "refused", f"the step ports 9500-9599 could not be reserved ({e.__class__.__name__})"
     return "added", None
+
+
+def egress_caller_accept():
+    """EGRESS_CALLER_ACCEPT on, at each run of the rules' step, once the kernel has a table that writes the marks:
+    before that table, an accepted socket would get the mark that a program set itself. The setting is the whole
+    machine's (a container has its own), and another service's socket gets a mark by it only where a rule or a program
+    of this machine writes one on a packet for that service: Tailscale's own connections to a listener here have its
+    mark. So root's file EGRESS_CALLER_SET says that the step put it on, and egress_caller_back puts it off again; a
+    machine that had it on keeps it. None, or the words of a machine that does not let the step: the gate then finds no
+    mark, and looks for each caller among the kernel's sockets."""
+    try:
+        with open(EGRESS_CALLER_ACCEPT, encoding="ascii") as f:
+            off = f.read(16).strip() == "0"
+        if off:
+            egress_write_root(EGRESS_CALLER_SET, "", 0o644)
+            with open(EGRESS_CALLER_ACCEPT, "w", encoding="ascii") as f:
+                f.write("1\n")
+    except (OSError, ValueError) as e:
+        return (f"the kernel does not tell the gate who made a connection ({EGRESS_CALLER_ACCEPT}: "
+                f"{e.__class__.__name__}), so the gate looks for the caller among the sockets")
+    return None
+
+
+def egress_caller_back():
+    """The shell that puts EGRESS_CALLER_ACCEPT off again when the rules' step put it on. A boot does both itself."""
+    return f"if [ -f {EGRESS_CALLER_SET} ]; then echo 0 >{EGRESS_CALLER_ACCEPT}; rm -f {EGRESS_CALLER_SET}; fi"
+
+
+def egress_caller_clash(run):
+    """Why this machine gets no callers' marks, in one short line of plain characters, or None: its routing rules, and
+    the rules of nftables and iptables, have no mark but Tailscale's. A list that cannot be read whole, in its time and
+    its size, is a no. Reading changes nothing: nft lists today's iptables too, and the old iptables loads a module only
+    for a table that it is asked for by name. No list shows programs in the kernel (BPF, tc), IPVS or IPsec's marks."""
+    try:
+        with open(f"{EGRESS_PROC}/uptime", encoding="ascii") as f:
+            if float(f.read(64).split()[0]) < EGRESS_CALLER_EARLY:
+                return "just started, so other programs may still load their rules"
+        lists = {"routing rules": "ip rule show", "nftables": f"{EGRESS_NFT} list ruleset"}
+        if os.path.isdir(f"{EGRESS_PROC}/sys/net/ipv6"):
+            lists["routing rules of IPv6"] = "ip -6 rule show"
+        for name in ("ip", "ip6"):
+            with contextlib.suppress(FileNotFoundError), \
+                    open(f"{EGRESS_PROC}/net/{name}_tables_names", encoding="ascii") as f:
+                if f.read(1):
+                    lists[f"old {name}tables"] = f"{name}tables-legacy-save"
+    except (OSError, ValueError, IndexError) as e:
+        return f"the kernel's files cannot be read ({e.__class__.__name__})"
+    for what, command in lists.items():
+        # the word Error for a program that fails, or that its time or its size ends; nft says it by itself too, and
+        # nft 1.0.6 names a target that it cannot read only there (`XT target MARK not found`)
+        code, out, err = run(f"{{ {{ timeout -k 1 {EGRESS_LIST_SECONDS} {command} 2>&1 >&3 || echo Error; }} | "
+                             f"grep -E 'Error|XT ' | sort -u >&2; }} 3>&1 | "
+                             f"tr -cd '\\t\\n -~' | head -c {EGRESS_LIST_MOST}")
+        if code or "Error" in err or EGRESS_MARKS_OTHER.search(err) or len(out) >= EGRESS_LIST_MOST:
+            return f"{what} cannot be read"
+        table = chain = ""
+        for line in out.split("\n"):
+            words = line.split()
+            if words[:1] == ["table"] or line[:1] == "*":
+                table, chain = " ".join(words[1:3]) or line[1:], ""
+            elif words[:1] in (["chain"], ["-A"]):
+                chain = "".join(words[1:2])
+            if table == "inet founderizer_egress" or words[:1] == ["chain"] or line[:1] == ":":
+                continue                        # the gate's own table; a chain's name is no mark
+            text = " ".join(words[2:] if words[:1] == ["-A"] else words)
+            if "\\" not in text and text.count('"') % 2 == 0:       # quoted text is no rule, but for a target's name
+                text = re.sub(r'(xt \w+ )?"[^"]*"', lambda m: m[0] if m[1] else '""', text)
+            text = EGRESS_MARKS_TAILSCALE.sub("", text)
+            if EGRESS_MARKS_OTHER.search(text):
+                number = re.search(r"0x[0-9a-f]{1,8}\b", text)
+                names = [re.sub(r"[^\w.-]", "", n, flags=re.A)[:32] for n in (*table.split(), chain) if n]
+                return " ".join([what, *names, *([f"mark {number[0]}"] if number else [])])
+    return None
 
 
 def subid_repaired(lines, agents, ids, numbers=None, add=True, held=(), made=()):
@@ -11691,6 +11806,7 @@ def egress_elements(conf, agents=None):
     subagents, _issues, overlapped_agents = _egress_subid_facts(agents, retired=egress_subids_retired())
     active_agents = [u for u in agents if u not in overlapped_agents]
     out = {"agents": [str(u) for u in active_agents], "relays": [str(swap)] if swap is not None else [],
+           "marks": [f"{u} : {u}" for u in active_agents if u <= EGRESS_CALLER_MOST],
            "subagents": subagents, "direct4": [], "direct6": []}
     kept, free = egress_kept_reading()          # root's ports.json, read once for both
     browser = egress_browser_ports(active_agents, kept=False if kept is None else kept, free=free)
@@ -11914,10 +12030,12 @@ def egress_table_step(conf, run, agents):
     root step's gate serves, and after `--egress off`). The whole table each time: no refresh of a set depends on how
     a version of nft takes a flush and an add of an interval in one transaction. Root's file EGRESS_LOADED names the
     version that the kernel has: written after a load, removed with the table; and EGRESS_FEATURES the words of what
-    the loaded text holds (egress_features), written after each load, empty for a text with no guard, and removed
+    the loaded text holds (egress_features), written after each load, empty for a text with none of them, and removed
     with the table and before a load whose words differ from the file's (or whose file cannot be read), so that a
-    reader knows the rule by the text that the kernel has, not by the program's version, tells a no (an empty file)
-    from a gate that cannot say yet (no file), and never reads an old yes after a load or a write that failed."""
+    reader knows the rule by the text that the kernel has, not by the program's version, tells a no (a file without the
+    word) from a gate that cannot say yet (no file), and never reads an old yes after a load or a write that failed.
+    Between the load and that word, the kernel's setting that the callers' marks need (egress_caller_accept). On a
+    clash (egress_caller_clash, at each run): the word goes, the table comes with no number, the setting goes back."""
     try:
         with open(EGRESS_RULES, encoding="utf-8") as f:
             rules = f.read()
@@ -11927,11 +12045,12 @@ def egress_table_step(conf, run, agents):
         run(f"{EGRESS_NFT} delete table inet founderizer_egress >/dev/null 2>&1 || true")
         if egress_loaded(run) is not None:
             return {"ok": False, "reason": "the table did not go"}
-        for path in (EGRESS_LOADED, EGRESS_FEATURES):
+        for path in (EGRESS_LOADED, EGRESS_FEATURES, EGRESS_CALLER_WHY):
             try:
                 os.unlink(path)
             except FileNotFoundError:
                 pass
+        run(egress_caller_back())
         return {"ok": True, "table": "none"}
     try:
         elements = egress_elements(conf, agents)
@@ -11944,7 +12063,14 @@ def egress_table_step(conf, run, agents):
     # A file of words that the text to load does not hold goes before the load: a load or a write that fails after it
     # then leaves no file (the gate cannot say), never the yes of a table that the kernel may no longer have. The same
     # words keep the file, so a reload every 5 minutes leaves no gap.
-    words = egress_features(rules)
+    words, clash = egress_features(rules), "the rules file is of before the marks"
+    if EGRESS_CALLER_WORD not in words:
+        elements.pop("marks")               # a rules file of before the marks has no such map: nft would refuse it all
+    else:
+        clash = egress_caller_clash(run)
+        if clash:
+            words.remove(EGRESS_CALLER_WORD)
+            elements["marks"] = []
     try:
         with open(EGRESS_FEATURES, encoding="utf-8") as f:
             stale = f.read(4096).split() != words
@@ -11967,34 +12093,50 @@ def egress_table_step(conf, run, agents):
                 except FileNotFoundError:
                     pass
         return {"ok": False, "reason": f"the table did not load: {(err or out).strip()[-300:]}"}
+    no_marks = None if clash else egress_caller_accept()        # before the word is in the file
+    if clash:
+        run(egress_caller_back())
+    caller = f"off: {clash or 'the kernel does not take the setting'}" if clash or no_marks else "on"
     try:
         egress_write_root(EGRESS_LOADED, f"{egress_rules_version(rules)}\n", 0o644)
-        # always written at a load, an empty file for a table with no guard (an explicit no); removed with the table,
+        # always written at a load, without the word for a table with no guard (an explicit no); removed with the table,
         # and before a load whose words differ (above): a file that is not there says that the gate cannot say
         # (server.py gate_features)
         egress_write_root(EGRESS_FEATURES, "".join(f"{word}\n" for word in words), 0o644)
+        if egress_write_root(EGRESS_CALLER_WHY, f"{caller}\n", 0o644):          # one line for each change
+            log(f"egress: the callers' marks are {caller}")
     except OSError:
         pass                        # the table is there; only the gate's state misses it until the next step
-    return {"ok": True, "table": "loaded"}
+    return dict({"ok": True, "table": "loaded", "caller_mark": caller},
+                **({"unclosed": [no_marks]} if no_marks else {}))
 
 
 def egress_features(rules):
-    """The words of what a table's text holds, for EGRESS_FEATURES: `step_guard` when it drops another user's packet
+    """The words of what a table's text holds, for EGRESS_FEATURES. `step_guard` when it drops another user's packet
     from a guarded port (EGRESS_STEP_GUARD and EGRESS_STEP_SYNACK, whole lines of the text), each once in filter_out,
     and both before the first rule there that ends a packet's way through the chain (a jump, a goto, an accept or a
-    return): after the jump to agent_out, its `ct state established accept` would take a squatter's SYN-ACK first."""
-    lines = [line.strip() for line in (rules or "").split("\n")]
-    try:
-        chain = lines.index("chain filter_out {")
-        body = lines[chain + 1:lines.index("}", chain)]
-    except ValueError:
-        return []
-    if body.count(EGRESS_STEP_GUARD) != 1 or body.count(EGRESS_STEP_SYNACK) != 1:
-        return []
-    ends = [i for i, line in enumerate(body) if line != EGRESS_STEP_SYNACK and
-            re.search(r"(^|\s)(jump|goto|accept|return)(\s|$)", line.split("#")[0])]
-    first = min(ends) if ends else len(body)
-    return [EGRESS_GUARD_WORD] if max(body.index(EGRESS_STEP_GUARD), body.index(EGRESS_STEP_SYNACK)) < first else []
+    return): after the jump to agent_out, its `ct state established accept` would take a squatter's SYN-ACK first.
+    `caller_mark` when agent_out sends the gate's TCP connections of both families through EGRESS_CALLER_CHAIN first."""
+    lines, words = [line.strip() for line in (rules or "").split("\n")], []
+
+    def body(chain):
+        try:
+            at = lines.index(f"chain {chain} {{")
+            return lines[at + 1:lines.index("}", at)]
+        except ValueError:
+            return []
+    out = body("filter_out")
+    if out.count(EGRESS_STEP_GUARD) == 1 and out.count(EGRESS_STEP_SYNACK) == 1:
+        ends = [i for i, line in enumerate(out) if line != EGRESS_STEP_SYNACK and
+                re.search(r"(^|\s)(jump|goto|accept|return)(\s|$)", line.split("#")[0])]
+        first = min(ends) if ends else len(out)
+        if max(out.index(EGRESS_STEP_GUARD), out.index(EGRESS_STEP_SYNACK)) < first:
+            words.append(EGRESS_GUARD_WORD)
+    jumps = [(line.split(" tcp dport ")[0], line.endswith(" jump agent_mark")) for line in body("agent_out")[:2]]
+    if body("agent_mark") == list(EGRESS_CALLER_CHAIN) and jumps == [("ct status dnat ip daddr 127.0.0.1", True),
+                                                                     ("ct status dnat ip6 daddr ::1", True)]:
+        words.append(EGRESS_CALLER_WORD)
+    return words
 
 
 def egress_rules(conf, run=None, write=None, agents=None, families=None, table_only=False):
@@ -12047,6 +12189,7 @@ def egress_rules_once(conf, run, write, agents, families, table_only, never):
     if removed:
         log(f"egress: agent users out of the container groups: {', '.join(removed)}")
     closed, unclosed = egress_close(conf)
+    unclosed += table.pop("unclosed", [])
     for module in egress_open_families(tries=False):    # loaded before the step: out again, when no socket holds it
         if run(f"modprobe -r {module} >/dev/null 2>&1")[0] == 0:
             closed.append(f"the module {module} is out")
@@ -12336,7 +12479,7 @@ def egress_tcp_uid(peer, dest):
 # state one side has the other's FIN, or there is no connection yet, so such a row is another connection's: above all
 # FIN_WAIT2 of a client that closed while its server holds its own side open, which stays up to a minute with uid 0 and
 # made the gate reset each caller of that listener whose port the NAT changed (B-924). A socket that its program closed
-# has uid 0, not its owner's.
+# has uid 0, not its owner's (Linux 6.8), or still its owner's (Linux 7.0), which is then its right name.
 EGRESS_CALLER_STATES = sum(1 << s for s in (1, 4))
 EGRESS_ESTABLISHED = 1
 
@@ -12475,6 +12618,20 @@ def egress_original(conn, six):
         return socket.inet_ntop(socket.AF_INET6, raw[8:24]), struct.unpack_from("!H", raw, 2)[0]
     raw = conn.getsockopt(socket.SOL_IP, 80, 16)                 # SO_ORIGINAL_DST
     return socket.inet_ntoa(raw[4:8]), struct.unpack_from("!H", raw, 2)[0]
+
+
+def egress_caller_mark(conn):
+    """The number that the table wrote on the packets of a connection that the gate accepted (EGRESS_CALLER_CHAIN), or
+    0: a number past EGRESS_CALLER_MOST, EGRESS_CALLER_ACCEPT off, or a loaded table that writes no mark, with which
+    this one would be the program's own (root's word, EGRESS_FEATURES)."""
+    try:
+        mark = conn.getsockopt(socket.SOL_SOCKET, 36)           # SO_MARK
+        if not 0 < mark <= EGRESS_CALLER_MOST:
+            return 0
+        with open(EGRESS_FEATURES, encoding="utf-8") as f:
+            return mark if EGRESS_CALLER_WORD in f.read(4096).split() else 0
+    except (OSError, ValueError):
+        return 0
 
 
 def egress_host(value):
@@ -13002,6 +13159,7 @@ class Egress:
         self.handlers = 0                       # handlers that run now: a hand-over waits for them too
         self.slow = queue.Queue(maxsize=256)    # DNS questions that the kernel's exact lookup did not place
         self.places = threading.BoundedSemaphore(EGRESS_PLACES)     # local_client's dumps; past it a reset
+        self.callers, self.resets = {}, {}      # connections by the way that named the caller, resets by their reason
         self.controls = threading.BoundedSemaphore(EGRESS_CONTROLS)
         self.loops = []
         self.since, self.agents_at, self.agents = clock(), None, set()
@@ -13051,6 +13209,34 @@ class Egress:
             never = (self.conf["user"], self.conf["service_user"], self.conf["swap_user"])
             self.agents, self.agents_at = set(egress_agents(self.conf["group"], never)), at
         return uid in self.agents
+
+    def caller(self, conn, peer, dest, local=False):
+        """The agent user of a connection that the kernel sent to the gate, or None, which is a reset. First by the mark
+        that the table wrote on the connection's packets (egress_caller_mark): the table read the very socket that sent
+        them, so a source port that the NAT changed, an older connection with these ends and another agent's socket to
+        the same destination take nothing from it. It counts only for an agent user of this machine and a connection
+        that the kernel redirected: one that a program made to the gate's port itself passed no rule that writes the
+        mark. Else among the kernel's sockets, as before the marks: the one certain user, or None."""
+        uid, way = egress_caller_mark(conn), "mark"
+        if not uid or dest == conn.getsockname()[:2] or not self.is_agent(uid):
+            uid, way = egress_tcp_uid(peer, dest), "lookup"
+            if uid is None and local:
+                uid, way = self.local_client(conn, peer, dest), "table"
+        if uid is None or not self.is_agent(uid):
+            self.count(self.resets, "no caller" if uid is None else "no agent")
+            return None
+        self.count(self.callers, way)
+        return uid
+
+    def count(self, counts, word):
+        """One more in `callers` or `resets`, which the state names since this process started (since)."""
+        with self.lock:
+            counts[word] = counts.get(word, 0) + 1
+
+    def reset(self, conn, reason):
+        """A reset to the program, counted by its reason."""
+        self.count(self.resets, reason)
+        egress_reset(conn)
 
     # ---- the policy (step 1: "records" only)
     def load_policy(self):
@@ -13115,18 +13301,16 @@ class Egress:
             peer = conn.getpeername()[:2]
             dst, dport = egress_original(conn, six)
         except OSError:
-            return egress_reset(conn)
-        uid = egress_tcp_uid(peer, (dst, dport))
-        if uid is None and local:
-            uid = self.local_client(conn, peer, (dst, dport))
-        if uid is None or not self.is_agent(uid):
+            return self.reset(conn, "gone")
+        uid = self.caller(conn, peer, (dst, dport), local)
+        if uid is None:
             return egress_reset(conn)       # only the kernel's redirect of an agent user's socket comes here
         if local and dport in self.ports.values():
-            return egress_reset(conn)       # never one of the gate's own ports: that would be a loop
+            return self.reset(conn, "own port")       # never one of the gate's own ports: that would be a loop
         flow = self.begin_flow(uid, [conn])
         if flow is None:
             self.counts.add(uid, dst, dport, "busy", "address", "local" if local else egress_class(dst), conns=1)
-            return egress_reset(conn)
+            return self.reset(conn, "too many")
         try:
             known = self.names.name(uid, dst)
             cls = "local" if local else egress_class(dst)
@@ -13134,7 +13318,7 @@ class Egress:
             up = self.dial(dport, first=dst, name=known if others else None, resolve=lambda name: others)
             if up is None:
                 self.name_flow(flow, known or dst, dport, "dns" if known else "address", cls)
-                return egress_reset(conn)
+                return self.reset(conn, "no answer")
             flow.socks.append(up)
             try:
                 connected = up.getpeername()[0].split("%")[0]       # a link-local peer comes with its scope
@@ -13155,9 +13339,10 @@ class Egress:
         None when there is none, more than one, or the table cannot be read, which is the reset of before. The dial is
         the same for each user (as the gate, the same checks): the user only names the record and the limit of its flows.
         `conn` must be ESTABLISHED after the dumps (else it took the caller's FIN or reset): that is what lets the dumps
-        leave out the states that need a FIN of one side. A client that closed has no user any more (uid 0), so its row
-        cannot name it: a uid 0 row in a caller's state (FIN_WAIT1) is None. Left open: a reset still on its way to
-        `conn` (SO_LINGER 0). At most EGRESS_PLACES at one time; past it None."""
+        leave out the states that need a FIN of one side. A client that closed can have no user any more (uid 0 on
+        Linux 6.8; Linux 7.0 keeps its own), and then its row cannot name it: a uid 0 row in a caller's state
+        (FIN_WAIT1) is None. Left open: a reset still on its way to `conn` (SO_LINGER 0). At most EGRESS_PLACES at one
+        time; past it None."""
         if not self.places.acquire(blocking=False):
             return None
         try:
@@ -13489,13 +13674,13 @@ class Egress:
             peer = conn.getpeername()[:2]
             dst = egress_original(conn, six)
         except OSError:
-            return egress_reset(conn)
-        uid = egress_tcp_uid(peer, dst)
-        if uid is None or not self.is_agent(uid):
+            return self.reset(conn, "gone")
+        uid = self.caller(conn, peer, dst)
+        if uid is None:
             return egress_reset(conn)
         flow = self.begin_flow(uid, [conn])          # in the agent user's own limit, as each of its connections
         if flow is None:
-            return egress_reset(conn)
+            return self.reset(conn, "too many")
         flow.key = ()                           # no row of its own: each question counts as DNS
         up, deadline = None, time.monotonic() + EGRESS_STREAM
         try:
@@ -13632,23 +13817,30 @@ class Egress:
         return count
 
     def gate_state(self):
-        """table: the version of the table that the kernel has now, by root's word (EGRESS_LOADED), or None."""
+        """table: the version of the table that the kernel has now, by root's word (EGRESS_LOADED), or None.
+        caller_mark: root's line on the callers' marks (EGRESS_CALLER_WHY), or None."""
         try:
             with open(EGRESS_LOADED, encoding="ascii") as f:
                 text = f.read(16)
             table = int(text) if re.fullmatch(r"[0-9]{1,6}\n", text) else None
         except (OSError, UnicodeDecodeError):
             table = None
+        try:
+            with open(EGRESS_CALLER_WHY, encoding="ascii") as f:
+                caller_mark = f.read(200).strip()
+        except (OSError, UnicodeDecodeError):
+            caller_mark = None
         overlaps = []
         if isinstance(self.conf, dict) and self.conf.get("group"):
             never = tuple(self.conf.get(k) for k in ("user", "service_user", "swap_user") if self.conf.get(k))
             egress_subids(egress_agents(self.conf["group"], never), held=overlaps)
         with self.lock:
-            open_now = sum(self.open.values())
+            open_now, callers, resets = sum(self.open.values()), dict(self.callers), dict(self.resets)
         return {"ok": True, "program": self.program, "table": table, "knows_table": EGRESS_TABLE,
                 "lookup": {"tcp": EGRESS_LOOKUP[socket.IPPROTO_TCP], "udp": EGRESS_LOOKUP[socket.IPPROTO_UDP]},
                 "policy": self.policy, "mode": "records", "since": self.since,
-                "open": open_now, "handover": "trying" if self.trying else None,
+                "open": open_now, "callers": callers, "resets": resets, "caller_mark": caller_mark,
+                "handover": "trying" if self.trying else None,
                 "failed": {"program": self.failed[0], "tries": self.failed[1]} if self.failed else None,
                 "subuid_error": "EgressSubuidOverlap" if overlaps else None, "subuid_overlaps": overlaps}
 
@@ -13733,7 +13925,7 @@ class Egress:
                       "relay": self.relayed, "dnst": lambda c: self.stream_dns(c, six),
                       "control": self.control}[kind]
             if not self.start_held(target, conn):
-                egress_reset(conn)
+                self.reset(conn, "no room")
 
     def datagrams(self, name):
         sock = self.socks[name]
@@ -14220,11 +14412,15 @@ WantedBy=timers.target
 
 # nftables.service loads /etc/nftables.conf at its start and its reload, and the stock text of that file begins with
 # `flush ruleset`; its stop runs `nft flush ruleset`. Each one takes the gate's table away with every other table, so
-# root's rules step runs after each of them and loads the table again (a review of 17 November 2026). Its own file
-# name: the browsers' parts have a drop-in of their own for the same unit.
+# root's rules step runs after each of them and loads the table again (a review of 17 November 2026). After
+# systemd-sysctl, as the rules' own unit: at a boot the step then sees what a file of sysctl.d gives the machine
+# (egress_caller_accept). Its own file name: the browsers' parts have a drop-in of their own for the same unit.
 EGRESS_NFT_UNIT = "nftables.service"
 EGRESS_NFT_DROPIN = """# Founderizer's outgoing gate: its kernel rules again after this unit loads or flushes the
 # kernel's rules (vault.py, egress_rules). Root's: `vault.py configure --egress on` writes it.
+[Unit]
+After=systemd-sysctl.service
+
 [Service]
 ExecStartPost=-+/usr/bin/python3 -I {safe} egress-rules --config {conf} --table
 ExecReload=-+/usr/bin/python3 -I {safe} egress-rules --config {conf} --table
@@ -14250,7 +14446,7 @@ def egress_unload():
     each agent then connects as before, and the swap proxy by itself."""
     return (f"flock {EGRESS_LOCK} sh -c 'if {EGRESS_NFT} list table inet founderizer_egress >/dev/null 2>&1; then "
             f"{EGRESS_NFT} delete table inet founderizer_egress || exit 1; fi; "
-            f"rm -f {EGRESS_LOADED} {EGRESS_FEATURES}; "
+            f"rm -f {EGRESS_LOADED} {EGRESS_FEATURES} {EGRESS_CALLER_WHY}; {egress_caller_back()}; "
             f"rm -f {EGRESS_RULES}' || true\n")
 
 

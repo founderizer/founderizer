@@ -92,6 +92,10 @@ class Systemd(unittest.TestCase):
         self.assertIn("2001", self.got["agents set"])
         self.assertEqual(self.got["path unit"], "active\nactive\nactive\nactive")
 
+    def test_the_setting_for_the_callers_marks_comes_with_the_table_and_goes_with_it(self):
+        self.assertEqual(self.got["mark setting"], ["0", "1", "0"], self.log)
+        self.assertEqual(self.got["ways to a caller"], ["mark"], self.log)
+
     def test_the_path_unit_follows_the_groups(self):
         self.assertIn("2002", self.got["agents set after a new agent user"], self.log)
         self.assertNotIn("docker", self.got["alpha's groups after docker"])
@@ -178,6 +182,7 @@ useradd -m -u 2001 -G fleet-agents fleet-alpha
 useradd -m -u 2500 other
 install -d -o root -g root -m 755 /usr/local/lib/fleet-vault /etc/fleet-vault
 install -o root -g root -m 644 /kit/vault.py /usr/local/lib/fleet-vault/vault.py
+sed -i 's/^EGRESS_CALLER_EARLY = 300 /EGRESS_CALLER_EARLY = 0 /' /usr/local/lib/*/vault.py  # a young machine
 printf '%s\\n' '{"hub": "http://198.51.100.9:8765", "worker_group": "fleet-agents", "socket": "/run/fleet-vault/vault.sock", "store": "/var/lib/fleet-vault/store.age", "store_key": "/var/lib/fleet-vault/store.key", "age_key": "/var/lib/fleet-vault/age.key", "age": "/usr/bin/age"}' > /etc/fleet-vault/vault.json
 chmod 644 /etc/fleet-vault/vault.json
 systemctl enable --now systemd-resolved >/dev/null 2>&1 || true
@@ -186,7 +191,10 @@ mkdir -p /srv/o && echo 'the page of other' > /srv/o/index.html
     sh("systemd-run --uid=2500 --unit=other-site python3 -m http.server 9000 --bind 127.0.0.1 --directory /srv/o")
     got["acl support"] = sh("touch /run/acl-probe && setfacl -m g:fleet-agents:r /run/acl-probe 2>/dev/null && echo yes "
                             "|| echo no; rm -f /run/acl-probe")
+    accept = "cat /proc/sys/net/ipv4/tcp_fwmark_accept"
+    got["mark setting"] = [sh(accept)]
     answer = configure("--egress", "on")
+    got["mark setting"].append(sh(accept))
     got["configure ok"], got["configure egress"] = answer.get("ok"), answer.get("egress")
     got["configure table"], got["configure answer"] = answer.get("egress_table"), answer
     got["gate active"] = sh("systemctl is-active fleet-egress")
@@ -221,6 +229,13 @@ mkdir -p /srv/o && echo 'the page of other' > /srv/o/index.html
         got["rows"] = sorted({(r["host"], r["port"]) for r in json.loads(counts)["rows"]})
     except (ValueError, KeyError):
         got["rows"] = counts[-500:]
+    state = as_user("fleet", "python3 -c \"import socket; s = socket.socket(socket.AF_UNIX); s.connect("
+                             "'/run/founderizer-egress/control.sock'); s.sendall(b'{\\\"op\\\": \\\"status\\\"}\\n'); "
+                             "print(s.makefile().readline())\"")
+    try:
+        got["ways to a caller"] = sorted(json.loads(state)["callers"])
+    except (ValueError, KeyError):
+        got["ways to a caller"] = state[-500:]
     # a new program: the service user's word starts the hand-over, and systemd takes the new main process
     got["mainpid before"] = sh("systemctl show -p MainPID --value fleet-egress")
     sh("echo '# a new release' >> /usr/local/lib/fleet-vault/vault.py")
@@ -242,7 +257,7 @@ mkdir -p /srv/o && echo 'the page of other' > /srv/o/index.html
     got["crashes"] = sh("cut -d' ' -f1 /run/founderizer-egress/crashes | sort | uniq -c")
     pid = sh("systemctl show -p MainPID --value fleet-egress")
     got["gate runs after three crashes"] = sh(f"ps -o args= -p {pid}")
-    sh("install -o root -g root -m 644 /kit/vault.py /usr/local/lib/fleet-vault/vault.py")
+    sh("cp /usr/local/lib/founderizer-egress/vault.py /usr/local/lib/fleet-vault/vault.py")
     # the table stays while the gate does not run: a stop, then a start that fails on a port that another program
     # holds
     tables = "nft list tables; cat /run/founderizer-egress-table 2>/dev/null || echo 'no file'"
@@ -272,6 +287,7 @@ mkdir -p /srv/o && echo 'the page of other' > /srv/o/index.html
     got["again answer"] = again
     off = configure("--egress", "off")
     got["off ok"], got["off answer"] = off.get("ok"), off
+    got["mark setting"].append(sh(accept))
     got["table after off"] = sh("nft list table inet founderizer_egress 2>/dev/null")
     got["socket acl after off"] = sh("getfacl -p /run/systemd/resolve/io.systemd.Resolve")
     got["gate after off"] = sh("systemctl is-active fleet-egress")

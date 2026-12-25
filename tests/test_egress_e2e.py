@@ -27,6 +27,8 @@ proves, in the order of the probe of 13 November 2026 (P1 to P12) and of the pro
   the relay port takes the swap proxy's CONNECT with the agent's UID and nobody else's, and the kernel refuses the
   swap proxy's own connection and its DNS;
   the control socket answers the service user and no other user;
+  the table's mark names each caller, also where the NAT changed the source port, and with the kernel's setting off the
+  gate looks among the sockets as before;
   a new program takes over with no cut of a download, and the counts of the process that gave way reach the new one;
   a new program that does not start is not taken; at a cold start the launcher runs the safe copy; and after three
   ends of a program that nobody asked for (the unit's ExecStopPost, played here), the launcher runs the safe copy
@@ -72,6 +74,8 @@ class Kernel(unittest.TestCase):
                                "--sysctl", "net.ipv6.conf.all.disable_ipv6=0",
                                "--sysctl", "net.ipv4.ip_unprivileged_port_start=1024",
                                "--sysctl", "net.ipv4.ping_group_range=0 2147483647",
+                               # /proc/sys that root in the container can write: the rules' step puts a setting on
+                               "--security-opt", "systempaths=unconfined",
                                "-v", f"{KIT}:/kit:ro", IMAGE, "bash", "-c",
                                "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq >/dev/null && apt-get install "
                                f"-y -qq --no-install-recommends {PACKAGES} >/dev/null 2>&1 && "
@@ -177,6 +181,21 @@ class Kernel(unittest.TestCase):
         self.assertEqual(self.got["udp dump"], [0, [], None])
         self.assertEqual(self.got["the gate's lookups"], {"tcp": True, "udp": True})
 
+    def test_the_tables_mark_names_each_caller_also_where_the_nat_changed_the_source_port(self):
+        """Each connection of the agents comes to one port of the gate, so the NAT gives a new source port to a second
+        one from the same port, also while the kernel still tracks an older one that has ended, and no socket has that
+        port: the gate reset it (B-521), each one to another machine or to a name server. By the table's mark it goes
+        through, under the name of its own agent."""
+        self.assertEqual(self.got["marks: the setting"], ["0", "1"], self.log)
+        pages = ["the page of site", "the page of other", "alpha's own server", "other's server", "198.51.100.7",
+                 "198.51.100.7"]
+        self.assertEqual(self.got["marks: alpha"], pages, self.log)
+        self.assertEqual(self.got["marks: beta"], pages, self.log)
+        each = [[80, 2], [9000, 1], [9001, 1]]
+        self.assertEqual(self.got["marks: rows"], {"2001": each, "2002": each})
+        self.assertEqual(self.got["marks: ways"], ["mark"])            # of each connection since the gate's start
+        self.assertEqual(self.got["marks: with the setting off"], ["the page of site", 1])
+
     def test_the_control_socket_answers_the_service_user_only(self):
         self.assertEqual(self.got["control as fleet"], True, self.log)
         self.assertEqual(self.got["control closes an agent before a byte"], "True")
@@ -227,6 +246,35 @@ s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("198.51.100.53", 5
 while True:
     q, a = s.recvfrom(4096)
     s.sendto(answer(q), a)
+'''
+
+# Two connections of one source port at one time, to two destinations of each kind (other machines, this one, name
+# servers), and what each one gets
+SAME_PORT = '''
+import socket, struct
+def connect(source, end):
+    s = socket.socket()
+    s.settimeout(5)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("", source))
+    s.connect_ex(end)
+    return s
+def page(s):
+    s.sendall(b"GET / HTTP/1.0\\r\\n\\r\\n")
+    return s.makefile().read().splitlines()[-1]
+def address(s):
+    q = b"\\x12\\x34\\x01\\x00\\x00\\x01" + bytes(6) + b"\\x04site\\x07example\\x04test\\x00\\x00\\x01\\x00\\x01"
+    s.sendall(struct.pack("!H", len(q)) + q)
+    a, n = s.makefile("rb"), struct.calcsize("!H")
+    return socket.inet_ntoa(a.read(struct.unpack("!H", a.read(n))[0])[-4:])
+for source, ask, ends in ((45001, page, (("198.51.100.7", 80), ("198.51.100.8", 80))),
+                          (45002, page, (("127.0.0.1", 9001), ("127.0.0.1", 9000))),
+                          (45003, address, (("9.9.9.9", 53), ("8.8.8.8", 53)))):
+    for s in [connect(source, end) for end in ends]:
+        try:
+            print(ask(s))
+        except (OSError, struct.error, IndexError) as e:
+            print(type(e).__name__)
 '''
 
 
@@ -296,6 +344,7 @@ useradd --system --user-group --no-create-home --shell /usr/sbin/nologin founder
 install -d -o root -g root -m 755 /usr/local/lib/fleet-vault /usr/local/lib/founderizer-egress /etc/founderizer-egress
 install -o root -g root -m 644 /kit/vault.py /usr/local/lib/fleet-vault/vault.py
 install -o root -g root -m 644 /kit/vault.py /usr/local/lib/founderizer-egress/vault.py
+sed -i 's/^EGRESS_CALLER_EARLY = 300 /EGRESS_CALLER_EARLY = 0 /' /usr/local/lib/*/vault.py  # a young machine
 install -d -o founderizer-egress -g founderizer-egress -m 700 /var/lib/founderizer-egress
 install -d -o founderizer-egress -g founderizer-egress -m 755 /run/founderizer-egress
 ip netns add world
@@ -361,11 +410,19 @@ openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=site.example.test -keyout /s
         "setpriv --reuid=2001 --regid=2001 --clear-groups python3 -m http.server 9001 --bind 127.0.0.1 --directory /srv/a",
         "setpriv --reuid=2500 --regid=2500 --clear-groups python3 -m http.server 9002 --bind ::1 --directory /srv/o",
     ]
-    for line in servers:
-        subprocess.Popen(["bash", "-c", line + " >/dev/null 2>&1"])
+    # http.server asks a name server for the name of its own address before it listens. The container's own one does not
+    # answer from the world, so a server that asked it would listen only after 10 seconds or more
     with open("/etc/resolv.conf", "w") as f:
         f.write("nameserver 198.51.100.53\n")
-    sh("sleep 2")
+    for line in servers:
+        subprocess.Popen(["bash", "-c", line + " >/dev/null 2>&1"])
+    for _ in range(300):
+        up = sh("ss -Hltn; ip netns exec world ss -Hltn").stdout
+        if len(up.splitlines()) == len(servers):
+            break
+        sh("sleep 0.1")
+    else:
+        raise AssertionError(f"not each of the {len(servers)} stand-in servers listens:\n{up}")
     # an agent's browser (build plan 04): its DevTools port, which the browsers' own table opens to its own agent only;
     # and a sub-uid range of the agent, as useradd gives one
     with open("/etc/fleet-browser/ports", "w") as f:
@@ -378,7 +435,10 @@ openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=site.example.test -keyout /s
        "  type filter hook output priority 0; policy accept;\n"
        "  tcp dport 9301 meta skuid != { 0, 2001 } reject with tcp reset\n }\n}\nEOF", check=True)
     # the table, from the safe copy, as the rules' unit loads it at boot, before the gate serves
+    accept = "/proc/sys/net/ipv4/tcp_fwmark_accept"
+    got["marks: the setting"] = [sh(f"cat {accept}").stdout.strip()]
     loaded = sh(f"python3 -I {vault.EGRESS_SAFE} egress-rules --config {vault.EGRESS_CONF}")
+    got["marks: the setting"].append(sh(f"cat {accept}").stdout.strip())
     got["rules"] = table_of(loaded.stdout)
     got["loaded file"] = sh(f"cat {vault.EGRESS_LOADED}").stdout
     # systemd's notify socket, played by this process: the gate says MAINPID on it at a hand-over
@@ -536,6 +596,23 @@ openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=site.example.test -keyout /s
     got["local rows"] = sorted({(r["host"], r["port"], r["cls"]) for r in rows if r["cls"] == "local"})
     got["tailnet rows"] = sorted({(r["host"], r["port"], r["cls"]) for r in rows if tailnet(r["host"])})
     got["bytes down of the http row"] = sum(r["down"] for r in rows if r["port"] == 80 and r["how"] == "host")
+    # SAME_PORT as one agent, and then as another, from the same ports, whose older connections the kernel still tracks
+    sh(f"useradd -m -u 2002 -G fleet-agents fleet-beta; python3 -I {vault.EGRESS_SAFE} egress-rules --config "
+       f"{vault.EGRESS_CONF}")
+    ask("fleet", {"op": "counts"})
+    same = program(SAME_PORT)
+    for name in ("alpha", "beta"):
+        got[f"marks: {name}"] = out(f"fleet-{name}", same, 90).splitlines()
+    rows, each = ask("fleet", {"op": "counts"}).get("rows", []), {}
+    for r in rows:
+        if r["port"] != 53:
+            each.setdefault(r["uid"], {}).setdefault(r["port"], []).append(r["conns"])
+    got["marks: rows"] = {uid: sorted([port, sum(n)] for port, n in ports.items()) for uid, ports in each.items()}
+    got["marks: ways"] = sorted(ask("fleet", {"op": "status"}).get("callers") or {})
+    sh(f"echo 0 >{accept}")
+    got["marks: with the setting off"] = [out("fleet-alpha", f"{curl} http://198.51.100.7/"),
+                                          (ask("fleet", {"op": "status"}).get("callers") or {}).get("lookup")]
+    sh(f"echo 1 >{accept}")
     # a hand-over during a download: the installed program changes, the service user's word, the new process
     pid_before = gate.pid
     download = subprocess.Popen(["setpriv", "--reuid=2001", "--regid=2001", "--init-groups", "--", "curl", "-s",

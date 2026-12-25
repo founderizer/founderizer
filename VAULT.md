@@ -996,9 +996,9 @@ host.
   each range that is there and at each run, so that no connection gets a step port as its own port. Root's file
   `/run/founderizer-egress-features` names `step_guard` while the table that the kernel has holds that drop (the service
   passes the word to the hub in its features), so that a writer of step lines knows it server by server. The rules' step
-  writes that file at each load of the table, empty for a table with no guard, and removes it with the table, and before
+  writes the file at each load of the table (no word for one with no guard) and removes it with the table, and before
   a load whose words differ from the file's (or whose file it cannot read), so that a load or a write that fails leaves
-  no file, never an old yes. So the service's features say one of four: `step_guard` (a yes), none from an empty file or
+  no file, never an old yes. So the service says one of four: `step_guard` (a yes), none from a file without it or
   from a file that fails root's checks (a no), `gate_unsure` for no file while root's rules file is there (the gate is
   on and its table not loaded yet, as after a boot: a reader does not take that gap for a no and remove the agents' step
   lines), and `gate_off` for neither file (`--egress off`: no gate, so no direct pass to guard, and the browsers' own
@@ -1062,9 +1062,42 @@ host.
   real server on 17 November 2026: without them, an agent resolved names through `systemd-resolved` and opened a
   connection through `tailscaled` that the rules never saw. A file system that keeps no ACL cannot hold a closure; the
   step then names it, and the rest of the gate goes on.
-- **The gate.** The gate reads the original destination and the agent's UID from the kernel (its exact lookup of one
-  socket, `sock_diag`, where a TCP reply counts only with the asked addresses and ports and when it does not listen;
-  the tables in `/proc` only on a kernel where that lookup does not work), reads the host's name from the first bytes
+- **The caller.** The kernel itself tells the gate which agent made a TCP connection. The rules write the agent user's
+  number, as the packet's mark, on each packet that a socket of that user sends on a TCP connection to the gate (also
+  DNS over TCP), over any mark that a program set, and the kernel copies that mark to the gate's socket
+  (`net.ipv4.tcp_fwmark_accept`, for IPv4 and IPv6). So the name does not depend on the source port: all these
+  connections come to one port of the gate, so the kernel's NAT gives another source port to a new one while it still
+  tracks an older one from the same port, and until December 2026 the gate then found nobody and reset it (4 to 17 of
+  100 short connections to other machines, more with a higher rate). The two rules that write it come first in
+  `agent_out`, above the one for open connections, because the kernel takes the mark of a SYN cookie's connection from
+  its ACK, and because a new connection from such a port can pass as an open one. They decide nothing, so each limit and
+  refusal below them holds as before.
+  - A mark counts only for a UID that is an agent user of this machine now, on a connection that the kernel redirected,
+    and only while `/run/founderizer-egress-features` has the word `caller_mark`, which the rules' step writes for a
+    loaded table with those rules and after the setting. An agent user with a UID above 65535 gets the mark 0, because
+    the bits above are other programs' (Tailscale's are `0xff0000`). With no mark the gate looks among the kernel's
+    sockets, as before: its exact lookup of one socket (`sock_diag`, where a TCP reply counts only with the asked
+    addresses and ports and when it does not listen; the tables in `/proc` only on a kernel where that lookup does not
+    work), and for a connection to this machine then the client sockets to that destination. A connection for which
+    that finds no one certain agent gets a reset, never a guess.
+  - The setting is the whole machine's, not the gate's alone: each service's accepted socket copies the mark of its
+    connection, and its answers then take the route of that mark. Only what writes a mark on a packet for a local
+    listener changes something: on a server with Tailscale and Docker, only Tailscale's own connections to a service of
+    the same machine have one (`0x80000`). A container has a setting of its own. The rules' step puts it on after the
+    table, at each run; root's file `/run/founderizer-egress-mark` says that the step did it, and `--egress off` then
+    puts it off again. A server that had it on keeps it. When the step cannot write it, its answer names that
+    (`unclosed`), and the gate works by its look-ups.
+  - Another program's rule can match an agent's mark, or write its own over it. So each run of the step first reads the
+    server's routing rules and the rules of nftables and iptables. A mark that is not Tailscale's, a list not read whole
+    (10 seconds, 4 MiB), or a start less than 5 minutes ago means off: no word, the setting back, and the gate works by
+    its look-ups. `caller_mark` in the gate's state (root's `/run/founderizer-egress-caller`) says `on`, or `off` and the
+    rule that clashes. A later rule is seen up to 5 minutes late; no list shows marks of BPF, tc, IPVS or IPsec.
+  - The gate's state (`GET /ui/hosts`, `gate`) counts, since its process started, the agents' connections by the way
+    that named the caller (`callers`: `mark`, `lookup`, and `table` for the client sockets) and their resets by the
+    reason (`resets`: `no caller`, `no agent`, `gone`, `own port`, `too many`, `no answer`, `no room`). A refusal on the
+    gate's port for the key swap is not in them, but for `no room`, which counts on each port of the gate and on its
+    control socket.
+- **The gate.** The gate reads the original destination from the kernel, reads the host's name from the first bytes
   (a TLS ClientHello or an HTTP request head) or from what its resolver gave this agent, connects,
   and counts. It reads no byte after the first ones, and it never ends TLS. In this step it connects to the address that
   the program chose; when that address does not answer, it also tries the name's other addresses, because the program's
@@ -1404,42 +1437,70 @@ host.
     **A fingerprint is noted in two ways only**: by the owner's press on "Open anyway" over a key that works and that
     nothing on this Mac calls another one, and by the app where it made, renewed or put back a key itself and the keychain
     then gave that key back. Before the app does that, it makes the old value void (`void`), so a stop anywhere between
-    leaves nothing noted and never an old value. The note counts only whole: where one entry of it is damaged, no key has
-    a noted value, and the app makes none of the keys by itself. A program that runs as the owner can change this note: it
-    shows the owner a key that the Mac lost, and stops no program.
-    The read of both keys before a new build's first start (`Sources/FleetCore/KeyLook.swift`, `KeyLookRound.swift`) is in
-    the source, and no start calls it yet. **A new build starts with no press only over two keys that work and are equal to
-    the noted ones.** Two states need one key alone, because the other one was never on this Mac: this Mac's own first
-    set-up that has not ended, whose record names the held owner key; and a Mac where the app opened over the missing key
-    before. In both the held key is equal to its noted value, the other one is missing with no trace, and nothing that the
-    look reads is damaged. While an item beside the held key is locked, nobody can say that yet, so the start waits for
-    the unlock with no window, as it does for a locked key. An item beside the keys that stays locked while a person uses
-    the unlocked Mac counts as one that cannot be read, so no start waits for it for ever. A Mac with no trace of any key
-    has nothing to compare and starts too, with the marks above.
+    leaves nothing noted and never an old value. Where the keychain refuses the new access key of a rotation and gives
+    the old one again, the value of the old one is noted again. The note counts only whole: where one entry of it is
+    damaged, no key has a noted value, and the app makes none of the keys by itself. A program that runs as the owner can
+    change this note: it shows the owner a key that the Mac lost, and stops no program.
+    The read of both keys comes before a new build's first start (`Sources/FleetCore/KeyLook.swift`,
+    `KeyLookRound.swift`), before the app makes its store, a socket or a connection (`KeyLookStart` in
+    `Sources/Founderizer/KeyLookWindow.swift`). Where it stops, a window comes in place of the app; the owner can open the
+    app over it, and then nothing makes a missing key by itself. On the Secrets page a press that would make an owner key
+    or a recovery code that this Mac refuses asks first, by the key's name. A yes there counts for that key, for that press
+    and for its later steps (`KeyLookNote.Yes`), and nothing keeps it: the refusal ends once the key is made, so an app that
+    ends before that makes none at its next start without a press. Where such a "Set up" stops, its row stays with the
+    reason until this Mac acts on the vault (`VaultFacts.setUpStopped`), and the next press goes on with a key that was
+    made. The app notes that Set up at the press, in its settings (`OpenSetUps`), so a new start of the app shows the row
+    again; the note is no yes, it makes no key, and no look reads it. "Repair access" asks on the same card, with every
+    server's name.
+    **A new build starts with no press only over two keys that work and are equal to the noted
+    ones.** Two states need one key alone, because the other one was never on this Mac: this Mac's own first set-up that
+    has not ended, whose record names the held owner key; and a Mac where the app opened over the missing key before. In
+    both the held key is equal to its noted value, the other one is missing with no trace, and nothing that the look reads
+    is damaged. While an item beside the held key is locked, nobody can say that yet, so the start waits for the unlock
+    with no window, as it does for a locked key. An item beside the keys that stays locked while a person uses the
+    unlocked Mac counts as one that cannot be read, so no start waits for it for ever. A Mac with no trace of any key has
+    nothing to compare and starts too, with the marks above.
     Which fleet the hub is, only the note says (`fleets`): from the hub's own answer, or from a press where this Mac shows
     one fleet alone and holds a key of it that works. Another setting can still name the fleet of an earlier hub. So while
     the note does not say it, the look is at each fleet that a setting names for the hub or that the keychain lists; the
     start with no trace needs a Mac with no key and no record of a key of any fleet, and a list that cannot be read is no
-    empty one; and the marks stand under the hub's address too, so they hold for a fleet that no look was at. Any other
+    empty one; and the marks stand under the hub's address too, so they hold for a fleet that no look was at. Where a
+    setting names a fleet, a list that is only locked brings the window too, and the unlock looks again. Any other
     Mac that shows more than one fleet, holds no key that works or cannot list its keychain gets the window at each new
     build, also after a press, as long as the hub has not answered.
     Everything else that this Mac holds can add a stop and takes none away:
     - A key that this Mac's own list of retired keys names stops the app, also when it is the noted one. A list that is
       there and cannot be read or is damaged stops only a key with no noted value: a whole list has one whole fingerprint
       on each line, and each one once. No server is asked for that. Where no list is there, nothing on this Mac says that
-      the key is an old one; once the access sweep read it on the servers, the noted value of that key is void.
+      the key is an old one, until the access sweep reads it on the servers: then the noted value of that key is void, and
+      the note names the key as an old one (`old`). A key named there stops the app, and a press on "Open anyway" does not
+      note it. The name goes once a sweep read each server and none shows the key as old.
     - Where nothing was noted, this Mac's own records of the servers say which window comes, and whether the press may note
-      the key: the owner key that its key swap last gave them (`key-swap.json`), and the access key that it made last or
-      whose lines it put there (`ownerAccessNoCopy`, `ownerAccessInPlace`). A key that is another one than the newest there,
-      or that they cannot tell, gets no noted value from a press, so the next build stops again.
+      the key: the owner key that its key swap last gave them (`key-swap.json`, also where a later step sent none), and
+      the access key that it made last or whose lines it put there (`ownerAccessNoCopy`, `ownerAccessInPlace`). A key
+      that is another one than the newest there, or that they cannot tell, gets no noted value from a press, so the next
+      build stops again.
     - An entry that is damaged or cannot be read is a trace of both keys: a setting, a record or an item beside a key that
       its reader cannot read, or whose hub's address, fleet's id or value is not one that the app writes. Another valid
       address or fleet's id in that place is not seen. Over two noted keys the app starts all the same, and the look's log
       names each such entry.
-    **What the look does not see**: a hub that the owner connects later in the same build, or that now answers as another
-    fleet than the noted one, whose keys it looks at from the next build on; a key that is changed after the look in the
-    same build, which the next build's look sees; and a key that another Mac replaced, which is still the noted one here:
-    only the access sweep's look at the servers finds it.
+    **A look speaks only for the fleets that it was at** (`looked`). The hub can answer later in the same build as another
+    one: it became another fleet, or the owner connected it after the look. The app learns the fleet from one page only
+    (`VaultClient.reading`), and there it looks at the keys of that fleet before it uses or makes one of them
+    (`KeyLook.answered`). It goes on where both are the noted ones, and where this Mac holds nothing of that fleet: then
+    nothing makes a key of it by itself, but on a Mac whose first hub this is. Once this Mac makes a key of one fleet,
+    each other fleet that a look of this build was at and that has no key here waits for a press too (`holdBack`). In
+    every other case the app uses no key of that fleet, makes none, sends nothing with one and keeps its last reading of
+    the vault. Then it starts again by itself, as for an update: while the owner is away and nothing of the owner's is
+    on its way. That start has the window, and one press ends it. The app does this once for each fleet that the hub
+    answers as (`restarted`), and again only after a press in the window.
+    One use of the owner key has no answer of the hub before it: a server that this run made is signed at once with the
+    key of the fleet that this Mac pinned at the hub's address (`ServerMade.keepFresh`). That pin can be of an earlier
+    build, so it signs only for a fleet that a look of this build was at (`KeyLook.wasAt`), and else the server waits for
+    the round behind the hub's answer.
+    **What the look does not see**: a key that is changed after the look in the same build, which the next build's look
+    sees; and a key that another Mac replaced, which is still the noted one here: only the access sweep's look at the
+    servers finds it.
     While the app build carries no provisioning profile (`!dataProtectionEntitled`, or `-34018` before any item has
     moved on that Mac), `FleetKeychainItem` falls back to the file-based login keychain (`login.keychain-db`), where
     "this device only" is not enforced and Time Machine backups carry those items under the Mac's login password (for a
@@ -2095,15 +2156,16 @@ host.
         refusal of a new access key there; and that no copy holds it (`ownerAccessNoCopy`). Where the keychain takes no
         new key, or the app stops before the new value is noted, nothing is noted, and the next build asks for one press.
         A stop before the new key leaves the old one in both places; the next pass takes the copy aside away, so the row
-        is there again with its button. After a stop right behind the new key, the next pass ends that refusal and writes
-        the last of these before a line of the key goes to a server. Each named server gets the new key's
-        line, also beside keys that this Mac does not know. Only then does the rotation, which that refusal never holds
-        up, sign in with the new key alone and take out the lines of this Mac's own earlier keys, which go on each list
-        of retired keys. Every other line stays byte for byte, so another device of the owner's keeps its access. **One
+        is there again with its button. After a stop right behind the new key, the next pass writes the last of these before
+        a line of the key goes to a server; a refusal that is still there stays until a new build's look finds both keys
+        held, because it can be of a later look. Each named server gets the new key's line, also beside keys that this
+        Mac does not know. Only then does the rotation, which that refusal never holds up, sign in with the new key alone
+        and take out the lines of this Mac's own earlier keys, which go on each list of retired keys. Every other line
+        stays byte for byte, so another device of the owner's keeps its access. **One
         case is not so: a Mac that was set up from another one's backup** has that Mac's settings and no key. The
         settings name the other Mac's key as its own, and nothing on the Mac tells the two apart, so the press takes
         that key from each server too. The other Mac then says "Needs repair" at its next look and needs a press of its
-        own; the dialog says so. A missing key is made also while servers are off: this Mac holds none that could be
+        own; the question says so. A missing key is made also while servers are off: this Mac holds none that could be
         the right one. An old key that no server that answers shows as old makes none, and the row says that this Mac
         could not check all the servers.
       - **"Add access"**, on "Missing on" with the server's name. It makes no key. For the named servers only, and for
@@ -2170,10 +2232,12 @@ host.
         each write fails, before a server took it, while no server trusts the key before it and one shows a key that
         this Mac does not know. Once each server was read again, the new key counts as old: it opens nothing, no second
         one is made, the row says "Needs repair", and the way on is "Repair access". **Set up puts the key aside back
-        only where neither the keychain nor `keychain-move.ledger` names the lost key.** An app since 1 December 2026
-        records each key that it keeps or reads there, so a key that goes missing alone stays missing, and Set up
-        changes nothing. Version 0.1.548 erased the record together with the keys on 18 December 2026; the versions
-        after it keep the record.
+        only where neither the keychain nor `keychain-move.ledger` names the lost key.** That press names no new key:
+        on a Mac that opened over a missing key (`KeyLookNote.refuses`), the change of the key that is back waits until a
+        new build's look finds both keys held, and a server that lacks its line gets none until then.
+        An app since 1 December 2026 records each key that it keeps or reads there, so a key that goes missing alone
+        stays missing, and Set up changes nothing. Version 0.1.548 erased the record together with the keys on 18
+        December 2026; the versions after it keep the record.
       - **The PC.** The PC's access line (`app/windows/Founderizer.Setup/RootJobs/AccessLine.cs`) still sends
         `OwnerAccess.install` alone, the program of the vector `app/vectors/remote-root.json`, which the Mac's
         `RootVectorsTests` makes and the PC's `RootVectorTests` reads byte for byte. So it holds no lock and reads no

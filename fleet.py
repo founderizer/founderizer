@@ -2483,8 +2483,9 @@ def write_mask_file(agent, window, pairs, session=None):
     return put_mask_file(agent, window, {"session": session, "pairs": list(pairs), "renewed": []})
 
 
-def renew_mask_file(agent, window, pairs, held):
+def renew_mask_file(agent, window, pairs, held, key="renewed"):
     """Add the (variable, value) pairs of a renewal to a window's mask file, before the session can read the new token.
+    key="pairs": they are of the session's start, known later than its other ones, and never go (put_mask_file).
     The caller holds TOKENS_LOCK. held: the values that the window's token file holds until now. No file is made where
     there is none: the helper does not know the tokens of the session's start then. A file that names its session and
     lacks one of `held` is removed: a helper of before that key replaced a token without telling it."""
@@ -2503,8 +2504,8 @@ def renew_mask_file(agent, window, pairs, held):
                 fresh.append((label, value))
         if not fresh:
             return mask_file(agent, window)
-        parts["renewed"] += fresh
-    return put_mask_file(agent, window, parts, fresh)
+        parts[key] += fresh
+    return put_mask_file(agent, window, parts, fresh if key == "renewed" else ())
 
 
 def creds_window(agent, name):
@@ -7900,17 +7901,22 @@ def start_env(words):
     return dict(word.split("=", 1) for word in words)
 
 
-# The names of the env map of ~/.claude.json whose value in a start's settings is the session's own, never the empty
-# one (claude_start_env): with them empty, a map that names them took a session's PATH (and the gh shim at its head:
-# integration_env), its home, its helper's socket and token (FLEET_*, ipc_token), the key swap's proxy and CA files
-# (swap_variables, lifecycle.key_swap_env) and its sign-in (lifecycle keychain_sign_in, and the provider's other
-# variables of a sign-in), and the session failed. A variable whose session value is a placeholder of the key swap
-# (SWAP_NAME) is kept too. A session without its own value of such a name gets it empty.
-CLAUDE_ENV_KEPT = frozenset({"PATH", "HOME", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
-                             *lifecycle.key_swap_env("", "", "").keys(),
+# The variables that hold the sign-in of a session's AI program, which the session's mask covers (session_secrets) and
+# whose own value a start's settings keep (CLAUDE_ENV_KEPT): each runtime's access token that the helper reads for a Mac
+# box (lifecycle keychain_sign_in), and the provider's other variables of a sign-in. No key of read_env has one of
+# these names (lifecycle.ENV_RESERVED).
+SIGN_IN_SECRETS = frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
                              *(fact["env"] for fact in (lifecycle.runtime_fact(r, "keychain_sign_in")
                                                         for r in lifecycle.RUNTIMES)
                                if isinstance(fact, dict) and fact.get("env"))})
+
+# The names of the env map of ~/.claude.json whose value in a start's settings is the session's own, never the empty
+# one (claude_start_env): with them empty, a map that names them took a session's PATH (and the gh shim at its head:
+# integration_env), its home, its helper's socket and token (FLEET_*, ipc_token), the key swap's proxy and CA files
+# (swap_variables, lifecycle.key_swap_env) and its sign-in (SIGN_IN_SECRETS), and the session failed. A variable whose
+# session value is a placeholder of the key swap (SWAP_NAME) is kept too. A session without its own value of such a
+# name gets it empty.
+CLAUDE_ENV_KEPT = frozenset({"PATH", "HOME", *lifecycle.key_swap_env("", "", "").keys(), *SIGN_IN_SECRETS})
 CLAUDE_ENV_KEPT_HEAD = "FLEET_"     # each of the fleet's own: FLEET_HELPER_SOCK, FLEET_HELPER_TOKEN, FLEET_WORK, ...
 CLAUDE_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")    # a variable's name, as POSIX and a shell write it
 CLAUDE_ENV_TOLD = {}        # {agent: the report of its map that the hub took last} (report_claude_env)
@@ -8178,11 +8184,23 @@ def cmd_chat_session(args):
 #   (hub.hook_permission). The runtime itself keeps what it asked for: only the copy that leaves is masked.
 #
 # Which values (session_secrets): each variable of SESSION_SECRET_NAME (FLEET_*TOKEN* but a *_FILE path; FLEET_MCP_*,
-# the token of an oauth server, lifecycle.mcp_variable; GH_TOKEN, GITHUB_TOKEN and GITHUB_PERSONAL_ACCESS_TOKEN), and
-# each value inside one (secret_parts): FLEET_GIT_TOKENS is a JSON object of {repo: token}. And each token of the file
-# that FLEET_GIT_TOKENS_FILE names, which the helper renews (tokens_file): it is read again when it changes, and a value
-# once known stays known. An owner's API key (read_env) is not among them: it is a registered login, which the hub masks
-# and refuses itself, and a mask here would hide it from that refusal.
+# the token of an oauth server, lifecycle.mcp_variable; GH_TOKEN, GITHUB_TOKEN and GITHUB_PERSONAL_ACCESS_TOKEN; the
+# sign-in of the session's AI program, SIGN_IN_SECRETS; and SOCKET_TOKEN), and each value inside one (secret_parts):
+# FLEET_GIT_TOKENS is a JSON object of {repo: token}. And each token of the file that FLEET_GIT_TOKENS_FILE names, which
+# the helper renews (tokens_file): it is read again when it changes, and a value once known stays known. An owner's API
+# key (read_env) is not among them: it is a registered login, which the hub masks and refuses itself, and a mask here
+# would hide it from that refusal.
+# The helper's mask of a session (Helper.remember_mask) is made before two values of a sign-in are in the session's
+# environment, so it takes them itself (T-17206): the access token of a Mac box, which mac_task_box reads later and
+# gives to the mask before the window opens; and a sign-in in the helper's own environment, which a window can have too
+# and claude_start_env can give.
+# Claude Code takes CLAUDE_CODE_OAUTH_TOKEN out of the environment of the hooks and commands that it starts (2.1.352):
+# the hook of a Mac box cannot know that value. It gets SIGN_IN_ENDS instead (sign_in_ends), which opens nothing, and
+# masks each word that holds one of the value's two ends.
+# SOCKET_TOKEN is Claude Code's own: it makes the token of its session's local socket itself and gives it to what it
+# starts. So the hook knows the value, and the helper and a runner cannot: there the mask takes what stands after its
+# name (SOCKET_TOKEN_SHOWN), as env, a shell, Python or JSON prints a variable. The limit: the value without its name in
+# front of it stays in a record. It opens nothing but that session's socket on that machine, while the session runs.
 #
 # How (SessionMask.text):
 # - a whole value of SECRET_VALUE_LEAST characters or more, wherever it is: bare, inside a URL, a JSON text or a
@@ -8201,9 +8219,13 @@ def cmd_chat_session(args):
 SECRET_VALUE_LEAST = 8
 CUT_LEAST = 16
 TOKEN_CHAR = re.compile(r"[A-Za-z0-9_-]")
+SOCKET_TOKEN = "CLAUDE_CODE_MESSAGING_TOKEN"
+SOCKET_TOKEN_SHOWN = re.compile(rf"""({SOCKET_TOKEN}\\*["']?\s{{0,3}}[=:]\s{{0,3}}\\*["']?)"""
+                                rf"[A-Za-z0-9_+/-][A-Za-z0-9_+/=-]{{{CUT_LEAST - 1},}}")
 SESSION_SECRET_NAME = re.compile(r"FLEET_MCP_[A-Z0-9_]+|FLEET_[A-Z0-9_]*TOKEN[A-Z0-9_]*|GH_TOKEN|GITHUB_TOKEN|"
-                                 r"GITHUB_PERSONAL_ACCESS_TOKEN")
+                                 rf"GITHUB_PERSONAL_ACCESS_TOKEN|{SOCKET_TOKEN}|{'|'.join(sorted(SIGN_IN_SECRETS))}")
 GITHUB_SECRET_NAMES = ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN")    # first: what a session knows
+SIGN_IN_ENDS = "FLEET_SIGN_IN_ENDS"     # sign_in_ends
 SECRET_WORDS = re.compile(r"[\s,;]+")
 SECRET_WORD_NAME = re.compile(r"\A[\w./@-]+[:=](?=\S)")    # "acme/web:" or "acme/web=" before a token in a list
 SECRET_FILE_MOST = 1 << 20          # bytes of a tokens file that are read
@@ -8212,6 +8234,14 @@ RECORD_WINDOW = re.compile(r"[TC]-\d+")     # a window whose session's records g
 SESSION_MASKS_KEPT = 512            # masks of sessions that a helper keeps (Helper.window_mask), the oldest go first
 SESSION_MASKS_LOCK = threading.Lock()
 TOKENS_LOOK_EVERY = 60              # seconds between two looks for the tokens file of a session's window
+
+
+def sign_in_ends(signed):
+    """{SIGN_IN_ENDS: the SHA-256 of the first and of the last CUT_LEAST characters of each value} of a Mac box's
+    sign-in (mac_sign_in), for the session's environment: by it the permission hook finds a value that it does not
+    have (SessionMask.text)."""
+    ends = [part for value in signed.values() for part in (value[:CUT_LEAST], value[-CUT_LEAST:])]
+    return {SIGN_IN_ENDS: " ".join(hashlib.sha256(part.encode()).hexdigest() for part in ends)} if ends else {}
 
 
 def secret_parts(value):
@@ -8313,6 +8343,7 @@ class SessionMask:
         self.mint_stamps = {}               # token file -> (inode, size, mtime) as it was read last
         self.window = None                  # the task window whose renewed tokens it takes (Helper.mask_renewed)
         self.unsure = None                  # why it can lack a token of its session, or None (Helper.window_mask)
+        self.ends = set((environ.get(SIGN_IN_ENDS) or "").split())      # sign_in_ends
         self.add(session_secrets(environ) + list(pairs))
 
     def add(self, pairs):
@@ -8380,11 +8411,9 @@ class SessionMask:
             self.add(tokens_file_secrets(self.path))
 
     def text(self, text, hit=None):
-        """The text with each value of the session, whole or cut (see above), as its mark. hit: a set that gets the
-        variable of each value that was masked."""
-        if len(text) < self.least or not self.forms:
-            return text
-        for form, label in self.forms:
+        """The text with each value of the session, whole or cut (see above), as its mark, and what stands after the
+        name SOCKET_TOKEN. hit: a set that gets the variable of each value that was masked."""
+        for form, label in self.forms if len(text) >= self.least else ():
             if form in text:
                 text = text.replace(form, SESSION_MASKED.format(label))
                 if hit is not None:
@@ -8395,17 +8424,30 @@ class SessionMask:
             text, found = cut_parts(text, value, SESSION_MASKED.format(label))
             if found and hit is not None:
                 hit.add(label)
+
+        def by_its_ends(found):         # one word where it stands: a word can be a part of another word of the text
+            word = found[0]
+            if not any(hashlib.sha256(word[i:i + CUT_LEAST].encode(errors="replace")).hexdigest() in self.ends
+                       for i in range(len(word) - CUT_LEAST + 1)):
+                return word
+            if hit is not None:
+                hit.add("CLAUDE_CODE_OAUTH_TOKEN")
+            return SESSION_MASKED.format("CLAUDE_CODE_OAUTH_TOKEN")
+        if self.ends:
+            text = re.sub(rf"\S{{{CUT_LEAST},}}", by_its_ends, text)
+        if SOCKET_TOKEN in text:
+            text, found = SOCKET_TOKEN_SHOWN.subn(lambda m: m[1] + SESSION_MASKED.format(SOCKET_TOKEN), text)
+            if found and hit is not None:
+                hit.add(SOCKET_TOKEN)
         return text
 
     def apply(self, value):
         """(a copy of `value` with each of its texts and keys masked, the sorted variables whose values were masked).
-        Without a value to mask: (`value` itself, [])."""
+        A mask that knows no value and masked nothing: (`value` itself, [])."""
         self.refresh()
-        if not self.forms:
-            return value, []
         hit = set()
         out = each_text(value, lambda text: self.text(text, hit))
-        return out, sorted(hit)
+        return (out, sorted(hit)) if self.forms or hit else (value, [])
 
     def value(self, value):
         """The masked copy alone (apply)."""
@@ -9419,7 +9461,7 @@ def mac_box_ready():
         MAC_BOX_PASSED = True
 
 
-def mac_task_box(agent, window, session, command, workspace=None, runtime=None, confined=False):
+def mac_task_box(agent, window, session, command, workspace=None, runtime=None, confined=False, known=None):
     """`command`, the start of the task session `window` (session_command) of `runtime` (for a task in the app-server
     runner, APP_SERVER_RUNTIME), in its box on a Mac (MAC_BOX), else as it is. confined: a primary task of the
     app-server runner, whose box keeps the write limits of Codex's workspace-write (mac_task_sandbox_profile). The
@@ -9427,11 +9469,12 @@ def mac_task_box(agent, window, session, command, workspace=None, runtime=None, 
     a minute after the window has ended (Helper.sweep_sessions), and the box of every task session denies each file
     there but its own few, so no session changes the profile or the env file of a start that has not read it yet. The
     session's sign-in from the Keychain comes with its env file (mac_sign_in), renewed outside the box first when it
-    runs out soon. Raises Refused while the self-test has not passed (mac_box_ready), for a sign-in that has ended or
-    that its renewal left running out, or for a profile or a command that the box cannot take. The folder of the
-    runner's log ring is made here, outside the box, whose runner makes none (mac_task_sandbox_profile, part 3); its
-    control folder the helper makes new before each window (Helper.start). A symbolic link that an earlier box of
-    this window left at its runner folder, a name of its log ring or its outputs goes first, the link alone
+    runs out soon; known(sign-in) is called with it before any file of the start holds it, for the mask of the session's
+    records (Helper.mask_sign_in). Raises Refused while the self-test has not passed (mac_box_ready), for a sign-in
+    that has ended or that its renewal left running out, or for a profile or a command that the box cannot take. The
+    folder of the runner's log ring is made here, outside the box, whose runner makes none (mac_task_sandbox_profile,
+    part 3); its control folder the helper makes new before each window (Helper.start). A symbolic link that an earlier
+    box of this window left at its runner folder, a name of its log ring or its outputs goes first, the link alone
     (drop_window_links): the profile never names what such a link points to (mac_box_names), and no step of the helper
     or of the runner goes through it."""
     if not MAC_BOX:
@@ -9440,11 +9483,14 @@ def mac_task_box(agent, window, session, command, workspace=None, runtime=None, 
     os.makedirs(os.path.dirname(runner_io.log_path(agent, window, HOME)), mode=0o700, exist_ok=True)
     drop_window_links(agent, window)
     signed = mac_sign_in(runtime)
+    if known and signed:
+        known(signed)
     settings_sign_in(command, signed)
     profile = mac_task_sandbox_profile(window, session, workspace=workspace,
                                        records=bool(runtime_fact(runtime, "names_own_records")), agent=agent,
                                        confined=confined)
-    return mac_box_command(command, session_file(agent, window, "sb", profile), signed, agent, window)
+    return mac_box_command(command, session_file(agent, window, "sb", profile), {**signed, **sign_in_ends(signed)},
+                           agent, window)
 
 
 def settings_sign_in(command, signed):
@@ -14690,7 +14736,8 @@ class Helper:
                         return mac_task_box(self.agent, task, session, started,
                                             task_place(self.agent, extra.get("generation"), task),
                                             runtime=APP_SERVER_RUNTIME if runner else conf.get("runtime"),
-                                            confined=bool(runner) and needs != "screen")
+                                            confined=bool(runner) and needs != "screen",
+                                            known=lambda signed: self.mask_sign_in(task, signed))
                     except BaseException:
                         if extra.get("browser_step") is True:
                             self.step_browser_end(task, extra.get("attempt", 1))
@@ -15901,13 +15948,15 @@ class Helper:
     def remember_mask(self, session, env, token=None, minted=None, window=None):
         """T-11478: the mask of the own tokens of a session that this helper starts now (SessionMask): its environment
         (env, which names its tokens file), its credential (token), the tokens minted for its servers (minted,
-        mint_tokens) and what the token files of its window hold, for the records of its window (window_mask). T-12833:
-        and its values in the mask file of its window (write_mask_file), for a helper that starts again while the
-        session runs on. All of it is one hold of TOKENS_LOCK, before the window opens. When a token file cannot be
-        read, the helper does not know each token of the session: the mask says so (unsure), and no mask file stays.
-        Raises Refused, which starts nothing, when an old or failed mask file cannot be removed."""
+        mint_tokens), a sign-in in this helper's own environment (SIGN_IN_SECRETS), which its window can have, and what
+        the token files of its window hold, for the records of its window (window_mask). T-12833: and its values in the
+        mask file of its window (write_mask_file), for a helper that starts again while the session runs on. All of it
+        is one hold of TOKENS_LOCK, before the window opens. When a token file cannot be read, the helper does not know
+        each token of the session: the mask says so (unsure), and no mask file stays. Raises Refused, which starts
+        nothing, when an old or failed mask file cannot be removed."""
         pairs = ([("FLEET_SESSION_TOKEN", token)] if isinstance(token, str) else []) + \
             [(lifecycle.mcp_variable(name), value) for name, value in (minted or {}).items() if isinstance(name, str)]
+        pairs += [(name, os.environ[name]) for name in sorted(SIGN_IN_SECRETS) if name in os.environ]
         mask = SessionMask(env or {}, pairs)
         if not window:
             return self.keep_mask(session, mask)
@@ -15925,6 +15974,14 @@ class Helper:
             write_mask_file(self.agent, window, kept, session)
         return mask
 
+    def mask_sign_in(self, window, signed):
+        """The sign-in of the Mac box that starts now in a window ({variable: access token}, mac_task_box) joins the
+        mask of its session and its mask file (remember_mask made both), before the window opens. A new attempt gets its
+        own token and its own mask, and nothing renews the token of a session that runs (mac_sign_in). Raises Refused,
+        which starts nothing, when a mask file that lacks it cannot be removed."""
+        with TOKENS_LOCK:
+            self.mask_renewed(window, list(signed.items()), (), key="pairs")
+
     def keep_mask(self, session, mask):
         """Keep the mask of a session in memory, SESSION_MASKS_KEPT of them: the oldest go first. Returns the mask."""
         with SESSION_MASKS_LOCK:
@@ -15934,19 +15991,19 @@ class Helper:
                 masks.pop(next(iter(masks)))
         return mask
 
-    def mask_renewed(self, window, pairs, held):
+    def mask_renewed(self, window, pairs, held, key="renewed"):
         """The (variable, value) pairs of a renewal of a window's tokens, the old and the new ones, join each mask of a
         session of that window and then its mask file (renew_mask_file). The caller holds TOKENS_LOCK and writes the
         token file only after this, so no record can show a token that its mask does not know. held: the values that the
-        token file holds until now. Raises Refused when the mask file can neither be written nor removed: the caller
-        then hands no token out."""
+        token file holds until now. key: the list of the mask file that they join. Raises Refused when the mask file
+        can neither be written nor removed: the caller then hands no token out."""
         pairs = [(label, value) for label, value in pairs if len(value) >= SECRET_VALUE_LEAST]
         held = [value for value in held if len(value) >= SECRET_VALUE_LEAST]
         with SESSION_MASKS_LOCK:
             masks = [m for m in self.__dict__.setdefault("session_masks", {}).values() if m.window == window]
         for mask in masks:
             mask.add(pairs)
-        renew_mask_file(self.agent, window, pairs, held)
+        renew_mask_file(self.agent, window, pairs, held, key)
 
     def window_mask(self, name, generation, attempt, session):
         """T-11478: the function that masks the own tokens of one window's session in its rows and records
