@@ -4,7 +4,7 @@
 # paths do with a find; scrub.
 
 import base64, bisect, builtins, codecs, collections, contextlib, diagnostics, dis, functools, hashlib, hidden, inspect
-import json, math, os, re, subprocess, sys, threading, time, unicodedata
+import json, math, os, re, sqlite3, subprocess, sys, threading, time, unicodedata
 from typing import NamedTuple
 
 
@@ -26,6 +26,14 @@ def json_plain(text):
 
 
 SCRUB = threading.local()       # the registered logins that this thread's scrub() read once for its whole value
+# Every registered login in one row, as JSON (bytes: secret_key). Python's sqlite3 gives the interpreter away at each
+# row that it fetches and waits for its next turn with the hub's LOCK in its hand: a row for each login held LOCK, beside
+# one busy thread, for as many turns as there are logins. SQLite promises no order inside json_group_array, and an ORDER
+# BY there needs SQLite 3.44, so each login brings its id and secret_key sorts. The second column counts the logins with
+# a value of bytes: from SQLite 3.45, json_array reads bytes that are JSONB as the JSON they mean, and does not fail.
+# SQLite orders every number and text before all bytes, so bytes alone are >=x'' (typeof takes twice the time for it).
+LOGINS_READ = ("SELECT CAST(json_group_array(json_array(id, salt, hash, len, tag)) AS BLOB), "
+               "count(CASE WHEN salt>=x'' OR hash>=x'' OR len>=x'' OR tag>=x'' THEN 1 END) FROM secrets")
 
 
 def secret_key():
@@ -42,13 +50,21 @@ def secret_key():
     held = getattr(SCRUB, "key", None)
     if held is not None:
         return held
-    rows = read_rows("SELECT salt, hash, len, tag FROM secrets ORDER BY id")
-    key = tuple((r["salt"], r["hash"], r["len"]) for r in rows)
+    read, of_bytes = read_rows(LOGINS_READ)[0]
+    if of_bytes:        # never go on as if those logins were not there
+        raise sqlite3.OperationalError("A row of the table secrets has bytes in place of a text or a number")
+    try:
+        rows = sorted(json.loads(read.decode()))        # by id, which no two rows share
+    except UnicodeDecodeError:
+        rows = None
+    if rows is None:    # sqlite3's own error for such a text, raised out here: the one above holds every login's hash
+        raise sqlite3.OperationalError("Could not decode to UTF-8 a text of the table secrets")
+    key = tuple((salt, digest, length) for _, salt, digest, length, _ in rows)
     tags = SCAN["tags"]
     if len(tags) > 2 * len(key) + 64:
         tags = {}
-    fresh = {row: r["tag"] for row, r in zip(key, rows)
-             if r["tag"] and tags.get(row) != r["tag"] and SCAN_TAG.fullmatch(r["tag"])}
+    fresh = {row: r[4] for row, r in zip(key, rows)
+             if r[4] and tags.get(row) != r[4] and SCAN_TAG.fullmatch(r[4])}
     if fresh or tags is not SCAN["tags"]:
         SCAN["tags"] = {**tags, **fresh}        # a new map: a search that reads the old one meanwhile reads it whole
     return key

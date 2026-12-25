@@ -104,7 +104,7 @@ T0 = 1794322671.5                       # the hub's clock stands still, so two r
 LOGIN = "Pr4ct!ce-Login#2026"           # a registered login, found as it stands
 QUOTED = 'Qu0te"Login-77'               # one with a quote, found in the JSON form of a text: Qu0te\"Login-77
 LATER = "L4ter-Login!9090"              # registered while a scrub runs
-LOGINS_READ = "SELECT salt, hash, len, tag FROM secrets"
+LOGINS_READ = hub.LOGINS_READ
 STEP_KEYS = ("c-look", "a-fix", "b-check")      # in the order of their ids, which is not the order of the keys
 FIVE = (("tasks", "tasks"), ("notes", "notes"), ("prompts", "permissions"), ("holds", "holds"), ("outcomes", "outcomes"))
 
