@@ -1488,12 +1488,16 @@ host.
     one: it became another fleet, or the owner connected it after the look. The app learns the fleet from one page only
     (`VaultClient.reading`), and there it looks at the keys of that fleet before it uses or makes one of them
     (`KeyLook.answered`). It goes on where both are the noted ones, and where this Mac holds nothing of that fleet: then
-    nothing makes a key of it by itself, but on a Mac whose first hub this is. Once this Mac makes a key of one fleet,
-    each other fleet that a look of this build was at and that has no key here waits for a press too (`holdBack`). In
-    every other case the app uses no key of that fleet, makes none, sends nothing with one and keeps its last reading of
-    the vault. Then it starts again by itself, as for an update: while the owner is away and nothing of the owner's is
-    on its way. That start has the window, and one press ends it. The app does this once for each fleet that the hub
-    answers as (`restarted`), and again only after a press in the window.
+    nothing makes a key of it by itself, but on a Mac whose first hub this is. Once this Mac begins to make a key of one
+    fleet, each other fleet that a look of this build was at and that the note names no key of waits for a press too
+    (`holdBack`). So does one whose look read the keychain before that first key was there: the note says that this Mac
+    began to make that key (`coming`), until it names a key of that fleet or "Start again" deletes the hub. Both stand
+    before the key does, so they hold also where the key then fails or the app ends right behind it. One order is left:
+    such a look ends only after "Start again" deleted the first hub. Nothing of that hub is noted then, and the other
+    fleet waits for no press. In every other case the app uses no key of that fleet, makes none, sends nothing with one
+    and keeps its last reading of the vault. Then it starts again by itself, as for an update: while the owner is away
+    and nothing of the owner's is on its way. That start has the window, and one press ends it. The app does this once
+    for each fleet that the hub answers as (`restarted`), and again only after a press in the window.
     One use of the owner key has no answer of the hub before it: a server that this run made is signed at once with the
     key of the fleet that this Mac pinned at the hub's address (`ServerMade.keepFresh`). That pin can be of an earlier
     build, so it signs only for a fleet that a look of this build was at (`KeyLook.wasAt`), and else the server waits for
