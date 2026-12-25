@@ -587,9 +587,11 @@ class LandingLock:
 # migrate().
 
 TEMPLATE_MODE = os.environ.get("FLEET_DB_TEMPLATE", "on").strip().lower()      # on, off or verify (template_mode)
-# The 160 OwnerAPI modules that passed FLEET_DB_TEMPLATE=verify on boat.dev with zero difference against
-# hub.SCHEMA + hub.migrate() (excluded: test_settings_check, where an earlier test leaves hub.TEAM malformed
-# so slot_fill() skips token_slots_from on the real path).
+# The OwnerAPI modules that passed FLEET_DB_TEMPLATE=verify with zero difference against hub.SCHEMA + hub.migrate():
+# 160 on boat.dev on 7 December 2026, and test_phone_answer_receipts and the 62 from test_backlog to
+# test_vault_status_tool on a Linux worker on 25 December 2026 (excluded: test_settings_check, where an earlier test
+# leaves hub.TEAM malformed so slot_fill() skips token_slots_from on the real path). A new file is not in the list
+# until such a run: without its place, each of its tests makes the whole database.
 TEMPLATE_MODULES = frozenset({
     "test_access_refusals", "test_acp_runner", "test_agent_auth", "test_agent_avatar", "test_agent_move",
     "test_agent_remove", "test_agent_roles", "test_api_helper", "test_asks", "test_atrest", "test_attachments",
@@ -621,7 +623,25 @@ TEMPLATE_MODULES = frozenset({
     "test_team_changes", "test_teams_company", "test_teams_person_links", "test_teams_role_sets", "test_telegram",
     "test_triggers", "test_ui_api", "test_usage", "test_vault", "test_vault_create", "test_vault_default",
     "test_vault_request", "test_vault_signin", "test_vault_store", "test_w1_runs", "test_wakeups", "test_warm_start",
-    "test_web_hosts", "test_withdraw_need", "test_write_atomic"
+    "test_web_hosts", "test_withdraw_need", "test_write_atomic",
+    "test_backlog", "test_billing_ops", "test_briefing_and_commands", "test_cloud_hub_mode", "test_cloud_recovery",
+    "test_compact_receipts", "test_connect_security", "test_goal_hold", "test_logins", "test_mcp_renewal",
+    "test_needs_read", "test_onboarding_contract", "test_private_billing_entry_receipt",
+    "test_private_bypass_probes", "test_private_cancelled_session_ends", "test_private_card_types",
+    "test_private_conversation_after_limit", "test_private_copy_key_names", "test_private_copy_left_count",
+    "test_private_delivery_reads_what_waits", "test_private_delivery_waits_rows", "test_private_discord_recovery",
+    "test_private_egress_local_ports", "test_private_hook_wake", "test_private_integrity_sweep",
+    "test_private_mail_taint_hardening", "test_private_manager_brief", "test_private_manager_handover",
+    "test_private_manager_handover_orders", "test_private_packed_copy", "test_private_person_message_back",
+    "test_private_project_dispatch", "test_private_readiness", "test_private_readiness_own_reads",
+    "test_private_release_b_reads", "test_private_release_one_copy", "test_private_repo_writers",
+    "test_private_review_independent", "test_private_review_points", "test_private_review_rounds",
+    "test_private_review_verdict_socket", "test_private_review_verdicts", "test_private_signin_ends",
+    "test_private_standing_agents", "test_private_standing_can_wait", "test_private_standing_whole",
+    "test_private_store_records", "test_private_store_requests", "test_private_unchanged_sessions",
+    "test_refusal_next_steps", "test_repo_handoff", "test_repo_refs", "test_repo_wire", "test_repo_work",
+    "test_repo_writers", "test_responsibilities_read", "test_reviewer_setup", "test_team_agent_read",
+    "test_team_lines_read", "test_teams_accounts", "test_triggers_goals_profiles_read", "test_vault_status_tool",
 })
 # hub's names of what migrate() runs or writes into SQL: the template holds for these same objects ...
 TEMPLATE_SAME = ("migrate", "now", "topics_wire", "memory_search_probe", "history_search_probe",

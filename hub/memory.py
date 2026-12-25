@@ -1549,6 +1549,11 @@ HISTORY_CALLS = tuple(t for t in OUTWARD_TOOLS if t not in ("message_owner", "re
 # A tool call whose output says what happened. A read's or a search's output is the text of a file it read, which is
 # that file's and not the agent's.
 HISTORY_OUTPUTS = ("execute", "fetch", "edit", "delete", "move", "other")
+# The hub's own words by which the removal of a person finds a session's record of a call in its output
+# (removed_call_records: `said` of removed_other_work_rows and of removed_standing_rows), to clear the call's title
+# too, which can hold the person's words. An output with one of them is stored whatever its call is (stored_step).
+REMOVAL_MARKS = re.compile(r"\[conversation C-\d+\] |Sent as CM-\d+ to |CM-\d+ is in C-\d+, but not sent to |"
+                           r"Kept as I-\d+\.|I-\d+ (?:ended\.|ended, as |stands as: |already )")
 HISTORY_CALL_CACHE = collections.OrderedDict()     # (task, attempt, session, tool_call_id) -> that call's record
 HISTORY_CALL_CACHE_MAX = 4096
 HISTORY_DUTY_WORDS = {"created": "written", "edited": "changed", "case_opened": "case opened",
@@ -1970,6 +1975,30 @@ def history_call_of(e, call_id):
 
 def history_fleet_call(d):
     return d.get("server") == "fleet" or str(d.get("title") or "").startswith("fleet: ")
+
+
+def stored_step(key, seq, kind, d):
+    """The data of a session's record as thread_events keeps it, for both of its writers (helper_events and
+    conversation_records), inside their transaction. key: its task, attempt and session.
+
+    A step's output is not stored when its call is the fleet's own tool, whose answer is in the hub's own rows, or a
+    read, a search or a thought (HISTORY_OUTPUTS): the history and a session's earlier work leave these outputs out
+    (history_tool, session_records), so only the page of the step showed them. The step keeps everything else. The
+    output stays for a failed call, for an update whose call this session's records do not hold, and with a mark of
+    REMOVAL_MARKS. The call is read by its seq, the newest first, and never from HISTORY_CALL_CACHE: the index fills
+    that later than the records are written, and a session can give a second call the same id."""
+    if kind not in ("tool_call", "tool_call_update") or not d.get("output") or d["status"] == "failed" or \
+            REMOVAL_MARKS.search(d["output"]):
+        return d
+    call = d
+    if kind == "tool_call_update":
+        row = read_row("SELECT data FROM thread_events WHERE task=? AND attempt=? AND session=? AND seq<? AND "
+                       "type='tool_call' AND json_extract(data, '$.tool_call_id')=? ORDER BY seq DESC LIMIT 1",
+                       (*key, seq, d["tool_call_id"]))
+        call = json.loads(row["data"]) if row else None
+    if not call or not history_fleet_call(call) and call.get("kind") in HISTORY_OUTPUTS:
+        return d
+    return {k: v for k, v in d.items() if k != "output"}
 
 
 def history_tool(e):

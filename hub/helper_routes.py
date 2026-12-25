@@ -3011,7 +3011,7 @@ class HelperRoutes:
                         failed, error = ((seq, error) if data["stop_reason"] == "error" else failed), None
                     # Every record is kept, however long the attempt (AUTONOMY.md P6): the cap of 5,000 and its
                     # `truncated` marker are gone, and a marker an older release wrote stays where it is.
-                    kept = json.dumps(data)
+                    kept = json.dumps(stored_step(key, seq, kind, data))
                     if DB.execute("INSERT OR IGNORE INTO thread_events(task,attempt,session,seq,ts,type,data,created) "
                                   "VALUES(?,?,?,?,?,?,?,?)",
                                   (*key, seq, ts, kind, removed_record(kept) if gone and kind != "session" else kept,

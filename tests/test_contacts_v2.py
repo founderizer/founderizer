@@ -3058,6 +3058,139 @@ class Records(Base):
                                   source="127.0.0.3")
         self.assertEqual(code, 409, data)
 
+    def send(self, task, attempt, session, events, first=1):
+        """The records of a session as studio's helper sends them, from the number `first` on: their data as stored."""
+        code, data = self.request("/helper/events/studio", {
+            "generation": "test-generation", "task": task, "attempt": attempt, "session": session,
+            "events": [dict(e, seq=first + i) for i, e in enumerate(events)]}, source="127.0.0.3")
+        self.assertEqual((code, data.get("stored")), (200, len(events)), data)
+        return [json.loads(r["data"]) for r in hub.q("SELECT data FROM thread_events WHERE session=? AND seq>=? "
+                                                     "ORDER BY seq", (session, first))]
+
+    def stored(self, task, attempt, steps, session):
+        """Steps, each (title, kind, server, status, output): the call, and then its update, which names no kind and
+        no server. {title: (the call's data, the update's)} as stored."""
+        events = []
+        for n, (title, kind, server, status, output) in enumerate(steps):
+            events += [{"type": "tool_call", "tool_call_id": f"c{n}", "title": title, "kind": kind, "server": server,
+                        "status": "in_progress", "locations": [{"path": "/srv/app/plan.md"}]},
+                       {"type": "tool_call_update", "tool_call_id": f"c{n}", "status": status, "output": output}]
+        rows = self.send(task, attempt, session, events)
+        return {call["title"]: (call, update) for call, update in zip(rows[::2], rows[1::2])}
+
+    NOT_READ = [("fleet: list_my_tasks", "other", "fleet"), ("fleet: read_history: T-7", "read", None),
+                ("Read: /srv/app/plan.md", "read", None), ("Grep: plan", "search", None), ("ExitPlanMode", "think", None)]
+
+    def writers(self):
+        """The two writers of a session's records: (the task as studio's helper names it, its attempt, the id of the
+        task that gets the records, a session): a task's session, and a conversation's with the agent's tools."""
+        self.person("Pat", "peer", PAT)
+        cid = self.says(PAT, "Where is the plan?")["conversation"]
+        own, (tid, _) = self.conversation_task(cid)["id"], self.normal_task()
+        return (hub.tref(tid), 1, tid, SESSION[:-1] + "1"), (f"C-{cid}", cid, own, SESSION[:-1] + "2")
+
+    def test_the_output_of_a_fleet_call_a_read_a_search_and_a_thought_is_not_stored(self):
+        """B-870: nothing reads it there but the page of the step. The step keeps everything else, and the owner's app
+        reads its status and no output, for which it has its own words."""
+        for task, attempt, owner, session in self.writers():
+            with self.subTest(task=task):
+                rows = self.stored(task, attempt, [(*step, "completed", f"walrus {step[0]}") for step in self.NOT_READ],
+                                   session)
+                for title, kind, server in self.NOT_READ:
+                    call, update = rows[title]
+                    self.assertEqual(call, {"tool_call_id": call["tool_call_id"], "title": title, "kind": kind,
+                                            "server": server, "status": "in_progress",
+                                            "locations": [{"path": "/srv/app/plan.md"}]})
+                    self.assertEqual(update, {"tool_call_id": call["tool_call_id"], "status": "completed",
+                                              "interrupted": False})
+                # a call that ended before its start was recorded is one record, with its output
+                self.assertNotIn("output", self.send(task, attempt, session, [
+                    {"type": "tool_call", "tool_call_id": "x1", "title": "Read: plan.md", "kind": "read",
+                     "status": "completed", "output": "the plan"}], 101)[0])
+                code, data = self.request(f"/ui/tasks/{owner}/events?db=test-generation")
+                self.assertEqual(code, 200, data)
+                self.assertEqual([(e["status"], "output" in e) for e in data["events"]
+                                  if e["type"] == "tool_call_update"], [("completed", False)] * len(self.NOT_READ))
+
+    def test_every_other_output_of_a_step_is_stored(self):
+        """A command's, an edit's, a page's and another server's; a failed call's, whatever it is; and one whose call
+        the session's records do not hold. The history finds a word of a command's output, as before."""
+        reads = [("Bash: make plan", "execute", None), ("Edit: /srv/app/plan.md", "edit", None),
+                 ("WebFetch: https://example.com/plan", "fetch", None), ("crm: list_tickets", "other", "crm")]
+        both = self.writers()
+        for task, attempt, owner, session in both:
+            with self.subTest(task=task):
+                steps = [(*step, "completed", f"walrus{owner} {step[0]}") for step in reads] + \
+                    [(*step, "failed", f"refused {step[0]}") for step in self.NOT_READ]
+                rows = self.stored(task, attempt, steps, session)
+                self.assertEqual([rows[step[0]][1].get("output") for step in steps], [step[4] for step in steps])
+                end = {"type": "tool_call_update", "status": "completed"}
+                late = [dict(end, tool_call_id="x1", output="of no call"),
+                        {"type": "tool_call", "tool_call_id": "x2", "title": "Bash: make", "kind": "execute",
+                         "status": "completed", "output": "built"},
+                        # the ids of a session can come back: the update is of the newest call with its id
+                        {"type": "tool_call", "tool_call_id": "x3", "title": "Read: plan.md", "kind": "read",
+                         "status": "in_progress"},
+                        {"type": "tool_call", "tool_call_id": "x3", "title": "Bash: make again", "kind": "execute",
+                         "status": "in_progress"}, dict(end, tool_call_id="x3", output="built again")]
+                self.assertEqual([d.get("output") for d in self.send(task, attempt, session, late, 101)],
+                                 ["of no call", "built", None, None, "built again"])
+                hub.history_catch_up(60)
+                self.assertIn(f"Bash: make plan → walrus{owner}",
+                              self.ok("search_history", ("test-generation", both[0][0], "1"), query=f"walrus{owner}"))
+
+    def test_a_removal_leaves_no_word_of_the_person_in_the_steps_that_the_writers_stored(self):
+        """The removal of a person finds a session's record of a call by the hub's words in its output, and clears its
+        title too, which can hold the person's words (removed_call_records)."""
+        ana = self.person("Ana", "peer", ANA)
+        (task, attempt, _, one), (window, pcid, _, two) = self.writers()
+        mine = self.says(ANA, "Always answer with the zafiro greeting.")
+        self.ok("read_messages", self.context(mine["conversation"]))
+        self.ok("read_messages", self.context(pcid))
+        here = ("test-generation", task, "1")
+        steps = {}
+        for name, context in ((task, here), (window, self.context(pcid))):
+            refused = self.reads(context, "Ana")
+            sent = self.ok("message_contact", context, person="Ana", text="Is zafiro your word?",
+                           request_id=str(uuid.uuid4()), waits=True)
+            self.says(ANA, "Yes, zafiro is my word.")
+            read = self.ok("read_messages", context)
+            self.assertIn("zafiro", read)
+            steps[name] = [("fleet: message_contact: Ana", "other", "fleet", "completed", refused),
+                           ("fleet: message_contact: Is zafiro your word?", "other", "fleet", "completed", sent),
+                           ("fleet: read_messages: zafiro", "read", "fleet", "completed", read),
+                           ("fleet: call_capability: zafiro", "other", "fleet", "completed", read),
+                           ("Read: /tmp/notes.md", "read", None, "completed", "The notes.")]
+        kept = self.ok("keep_instruction", here, words="Always answer with the zafiro greeting.", scope="agent",
+                       source=f"CM-{mine['id']}")
+        steps[task].append(("fleet: keep_instruction: Always answer with the zafiro greeting.", "other", "fleet",
+                            "completed", kept))
+        self.stored(task, attempt, steps[task], one)
+        self.stored(window, pcid, steps[window], two)
+        self.assertEqual(self.change(ana["id"], delete=True)[0], 200)
+        left = [r["data"] for r in hub.q("SELECT data FROM thread_events")]
+        self.assertEqual([d for d in left if "zafiro" in d or "Ana" in d], [])
+        self.assertEqual(sum("Read: /tmp/notes.md" in d for d in left), 2)      # a step that is not theirs stays
+
+    def test_an_output_by_which_a_removal_finds_its_call_is_stored(self):
+        """REMOVAL_MARKS holds each text that the removal of a person looks for in the records of a session."""
+        ana = self.person("Ana", "peer", ANA)
+        (task, attempt, _, session), _ = self.writers()
+        here = ("test-generation", task, "1")
+        mine = self.says(ANA, "Always answer with the zafiro greeting.")
+        self.reads(here, "Ana")
+        self.ok("message_contact", here, person="Ana", text="Is it?", request_id=str(uuid.uuid4()))
+        self.ok("read_messages", self.context(mine["conversation"]))
+        self.ok("keep_instruction", here, words="Always answer with the zafiro greeting.", scope="agent",
+                source=f"CM-{mine['id']}")
+        looked, find = [], hub.removed_call_records
+        with patch.object(hub, "removed_call_records", lambda t, said: (looked.extend(said), find(t, said))):
+            self.assertEqual(self.change(ana["id"], delete=True)[0], 200)
+        looked = list(dict.fromkeys(looked))
+        self.assertEqual(len(looked), 8, looked)        # three of a conversation, and five of a standing item
+        rows = self.stored(task, attempt, [(f"fleet: tool {n}", "other", "fleet", "completed", f"{text}and more.")
+                                           for n, text in enumerate(looked)], session)
+        self.assertEqual([update.get("output") for _, update in rows.values()], [f"{text}and more." for text in looked])
 
 
 class ShellOffRule(Base):

@@ -1546,9 +1546,10 @@ def conversation_records(agent, cid, generation, attempt, session, events):
                 for seq, ts, kind, data in batch:
                     if kind == "error" and data["code"] == "usage_limit":
                         limits.append((data, tid))
+                    kept = json.dumps(stored_step((tid, t["attempt"], session), seq, kind, data))
                     if DB.execute("INSERT OR IGNORE INTO thread_events(task,attempt,session,seq,ts,type,data,created) "
                                   "VALUES(?,?,?,?,?,?,?,?)", (tid, t["attempt"], session, seq, ts, kind,
-                                                              json.dumps(data), t0)).rowcount:
+                                                              kept, t0)).rowcount:
                         stored += 1
         for tid, (t, _batch) in groups.items():
             if t["state"] not in TERMINAL:
