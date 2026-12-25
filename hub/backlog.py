@@ -315,13 +315,13 @@ class BacklogReader:
                 return False, None, read_row("SELECT 1 FROM duty_cases WHERE id=?", (ref_id,)) is None
             return c["person"] is None and manages_or_self(agent, c["agent"]), c, False
         if kind == "standing":
-            s = read_row("SELECT id, agent, scope, words, author_kind, conversation, ended FROM standing WHERE id=?",
-                         (ref_id,))
+            s = read_row("SELECT id, agent, scope, only_for, words, author_kind, conversation, ended FROM standing "
+                         "WHERE id=?", (ref_id,))
             if s is None:
                 return False, None, True
             ok = s["conversation"] is None and s["author_kind"] != "person" and (
                 self.manager or manages_or_self(agent, s["agent"]) or
-                (s["scope"] == "team" and s["agent"] in line_above(agent)))
+                (s["scope"] == "team" and s["agent"] in line_above(agent) and standing_named(s, agent)))
             return ok, s, False
         if kind == "attachment":
             row = read_row("SELECT * FROM attachments WHERE id=?", (ref_id,))

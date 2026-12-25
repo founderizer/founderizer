@@ -18,7 +18,8 @@ import collections, contextlib, datetime, hashlib, json, lifecycle, math, re, uu
 # ended one as a message, at once or, when its writer says that it can wait (can_wait), with its next read or fleet
 # call, and the owner reads one line in his chat with the fleet manager for each new and each ended item that a person
 # gave (AUTONOMY.md section 5, element 2, which he approved, and his words of 17 November 2026 that took the line off
-# every other item: standing_said).
+# every other item: standing_said). A team item can name the agents that it is for: then it steers these alone, in their
+# starts and in their news (standing_reach).
 
 STANDING_SCOPES = ("agent", "team")
 STANDING_WORDS_MAX = 600        # characters of an item's words
@@ -73,6 +74,31 @@ def team_below(holder):
     return [name for name in agents() if name != holder and holder in line_above(name)]
 
 
+def standing_names(r):
+    """The agents that team item `r` names (only_for), or None for an item that names none: it is for its holder, or for
+    the holder and its whole team. A list that the hub did not write names nobody, so it never widens to the team."""
+    if r["only_for"] is None:
+        return None
+    try:
+        names = json.loads(r["only_for"])
+    except ValueError:
+        names = None
+    return [n for n in names if isinstance(n, str)] if isinstance(names, list) else []
+
+
+def standing_named(r, agent):
+    """True when item `r` is for `agent`, an agent that its scope reaches: `r` names no agents, or this one too."""
+    names = standing_names(r)
+    return names is None or agent in names
+
+
+def standing_reach(r):
+    """The agents that item `r` steers now, its holder first: the holder alone (scope agent), it and every agent of its
+    team (scope team), or of these the ones that a team item names. An agent that left the team is not among them."""
+    line, names = [r["agent"]] + (team_below(r["agent"]) if r["scope"] == "team" else []), standing_names(r)
+    return line if names is None else [n for n in line if n in names]
+
+
 def shell_line(agent):
     """The agents that a session of an agent whose Shell box is off writes to with message_agent, nearest first: the
     agents above it (its lead, that lead's lead, and so on up to the fleet manager), its peers (each other agent that
@@ -124,8 +150,8 @@ STANDING_NO_HAND = ("M-{n} is from before Fleet kept who sent a message, so it i
                     "the owner to say it again.")
 STANDING_NOT_HIS = ("M-{n} came from an AI session or an app that acts for the owner (request_hand), not from the "
                     "owner's own hand: it keeps no item as the owner's, and it changes or ends none of theirs. Keep "
-                    "these words as your own item, without source, or put the rule's words on a card: when the owner "
-                    "presses it, the answer is the source.")
+                    "these words as your own item, without source (with can_wait=false if its scope is agent), or put "
+                    "the rule's words on a card: when the owner presses it, the answer is the source.")
 # The same in an owner chat, which keeps no item of its own (standing_chat): it routes the rule (Fable's read of 22
 # November 2026, finding 2: before slice 4 the chat opened a task for it, and the owner server sends a rule so)
 STANDING_NOT_HIS_CHAT = ("M-{n} came from an AI session or an app that acts for the owner (request_hand), not from "
@@ -138,7 +164,8 @@ STANDING_NOT_HIS_END = ("M-{n} came from an AI session or an app that acts for t
                         "your reply.")
 # and of an item of the agent's own, which ends on its own word (standing_own)
 STANDING_NOT_HIS_OWN = ("M-{n} came from an AI session or an app that acts for the owner (request_hand), not from the "
-                        "owner's own hand. Leave asked_by out to end an item of your own.")
+                        "owner's own hand. Leave asked_by out to end an item of your own. In scope agent, say "
+                        "can_wait=false then, because it was not your own idea.")
 
 
 # The one rule of the owner chat of an agent whose Shell box is off (standing_source's whole, standing_chat)
@@ -152,7 +179,8 @@ def chat_wish_route(agent):
     its line keeps it (rules/wishes.md)."""
     if shell_off(agent):
         return f"pass it with message_agent to {task_giver(agent)}, which gives you your tasks"
-    return "open a task for it with start_task, which keeps the words as its own item"
+    return "open a task for it with start_task, which keeps the words as its own item (with can_wait=false if " \
+        "its scope is agent)"
 
 
 def standing_source(agent, source, words=None, whole=False, ending=False):
@@ -180,7 +208,8 @@ def standing_source(agent, source, words=None, whole=False, ending=False):
     m = SOURCE_REF.match(str(source))
     if not m:
         raise ToolError("source names the message the words came from: M-12 (the owner's) or CM-41 (a person's). "
-                        "Leave it out for an item of your own, which is also how you keep another agent's wish.")
+                        "Leave it out for an item of your own, which is also how you keep another agent's wish "
+                        "(with can_wait=false if its scope is agent).")
     prefix, n = m.group(1).upper(), int(m.group(2))
     if prefix == "M":
         if contact_session(agent):
@@ -201,7 +230,7 @@ def standing_source(agent, source, words=None, whole=False, ending=False):
     else:
         if not people_items_on():
             raise ToolError("Items from people start with the fleet setting contacts.v2, which is off. Keep this one "
-                            "as your own, or not at all.")
+                            "as your own (with can_wait=false if its scope is agent), or not at all.")
         # a narrowed pair's rows reach no session with more (person access plan, section 5; the row mark)
         cond, args = narrowed_rows_sql("m", session_scope(agent))
         said = read_row("SELECT m.text, m.who, m.hand, c.id conversation, c.agent, c.person FROM "
@@ -229,7 +258,8 @@ def standing_source(agent, source, words=None, whole=False, ending=False):
         quoted = plain_words(words).strip(" .,;:!?\"'()")
         if not quoted or quoted not in plain_words(found[4]):
             raise ToolError(f"These words are not part of {prefix}-{n}. Give the author's own words as they are "
-                            f"written there, or keep the item as your own, without source.")
+                            f"written there, or keep the item as your own, without source (with can_wait=false "
+                            f"if its scope is agent).")
     return found[:4]
 
 
@@ -288,6 +318,19 @@ def standing_apart(reader):
     return is_person(reader) and people_apart()
 
 
+def standing_for(r, reader):
+    """Whom item `r` is for, in its line for `reader`: nothing for one of its holder's own, " for lead's team", or the
+    agents that a team item names, `reader` first. One that left the team is marked: the item steers it no more."""
+    if r["scope"] != "team":
+        return ""
+    names = standing_names(r)
+    if names is None:
+        return " for your team" if r["agent"] == reader else f" for {r['agent']}'s team"
+    here = standing_reach(r)
+    others = [n if n in here else f"{n} (not in the team now)" for n in names if n != reader]
+    return " for " + (", ".join(["you"] * (reader in names) + others) or "nobody")
+
+
 def standing_line(r, reader, t0, apart=False):
     """One active item in one line, for an agent that it steers. Always whole: an item cut short can lose the
     condition it was given with. Only the owner's lists cut its words, beside his line that carries them whole. Its
@@ -297,9 +340,8 @@ def standing_line(r, reader, t0, apart=False):
     progress."""
     if r["kind"] == "kpi":         # its words, its part and its level, and its value for a reader with a shell (4.5)
         return kpi_line(r, reader)
-    scope = "" if r["scope"] != "team" else " for your team" if r["agent"] == reader else f" for {r['agent']}'s team"
     source = item_source(r)
-    return (f"{iref(r['id'])} {r['kind']}{scope}, from {standing_who(r['author'], reader)}"
+    return (f"{iref(r['id'])} {r['kind']}{standing_for(r, reader)}, from {standing_who(r['author'], reader)}"
             + (f" ({source})" if source else "") + f", {ago(r['created'])} ago: {mask_secrets(r['words'])}"
             + (f" [{target_detail(r, t0, apart)}]" if r["kind"] == "target" else ""))
 
@@ -323,7 +365,8 @@ def steer_reader(label):
 
 
 def steering_items(agent, kpis=True, reader=STEER_ALL):
-    """The active items that steer `agent`, nearest first: its own, then the team items of each agent above it. A read
+    """The active items that steer `agent`, nearest first: its own, then the team items of each agent above it, and of
+    the ones that name agents only those that name it (standing_named), which holds for its own team items too. A read
     that commits nothing: start_text runs inside admit_task's transaction. kpis False: without its KPIs, for what a
     person's words drive or read (lanes/agent-kpis.md, spec 7.4). reader: the label of the session that reads them
     (standing_steers)."""
@@ -331,8 +374,22 @@ def steering_items(agent, kpis=True, reader=STEER_ALL):
     rows = read_rows(f"SELECT * FROM standing WHERE ended IS NULL AND (agent=? OR (scope='team' AND agent IN "
                      f"({','.join('?' * len(above)) or 'NULL'}))) ORDER BY id", (agent, *above))
     order = {name: i for i, name in enumerate([agent] + above)}
-    return sorted([r for r in rows if (kpis or r["kind"] != "kpi") and standing_steers(r, reader)],
+    return sorted([r for r in rows if (kpis or r["kind"] != "kpi") and standing_named(r, agent) and
+                   standing_steers(r, reader)],
                   key=lambda r: (order.get(r["agent"], len(order)), r["id"]))
+
+
+def standing_away(agent, reader=STEER_ALL):
+    """The lines of the active team items that `agent` keeps for other agents only (standing_named), oldest first. No
+    start of its sessions holds them, and only it and the fleet manager end them: so see_standing shows them, and so
+    does the start of its owner chat, which has no see_standing (chat_recap_text). A person's session while people are
+    apart (standing_apart) reads the ones that this person gave, so that they can end them, and no others."""
+    t0, apart = now(), standing_apart(reader)
+    return [standing_line(r, agent, t0, apart)
+            for r in read_rows("SELECT * FROM standing WHERE ended IS NULL AND agent=? AND only_for IS NOT NULL "
+                               "ORDER BY id", (agent,))
+            if not standing_named(r, agent) and standing_steers(r, reader) and
+            (r["author_kind"] == "person" or not apart)]
 
 
 def standing_fit(agent):
@@ -376,8 +433,9 @@ def standing_crowded(agent, names):
     else:
         head = (f" The items that steer each of these agents now take more than {STANDING_MARK:,} characters at each "
                 f"start: {whose}.")
-    return (head + " Put yours in order: end one that is done; pass one that is for one agent to that agent; "
-            "write the rule of one duty into that duty's words, and end the item with that place in why.")
+    return (head + " Put yours in order: end one that is done; end a team item that is for some agents only, and keep "
+            "it again with their names in agents; write the rule of one duty into that duty's words, and end the item "
+            "with that place in why.")
 
 
 def standing_start_text(agent, limit=None, kpis=True, closed=None, tidy=False, reader=STEER_ALL):
@@ -508,7 +566,7 @@ def standing_news_rows(r, news, by_agent, by_task, t0, why=None, can_wait=False)
     def said(reader, apart):            # the message for one reader, by what happened
         return lambda what: standing_end_say(r, why) if what == "ended" else \
             (standing_new_say if what == "new" else standing_change_say)(r, reader, t0, apart)
-    for name in [r["agent"]] + (team_below(r["agent"]) if r["scope"] == "team" else []):
+    for name in standing_reach(r):
         if role_of(name) == "manager":
             if name != by_agent and standing_steers(r, None):
                 DB.execute(EVENT, (name, "say", None, said(name, False)(news), t0, "{}"))
@@ -585,6 +643,9 @@ CAN_WAIT_ASKED = ("Say can_wait for a team item, when you keep it and when you e
 # a session that began before the hub had the field holds the form without it, for its whole life
 CAN_WAIT_ROUTE = (", or, if your form of {tool} does not show it, call_capability(name=\"{tool}\", arguments={{...}}) "
                   "with it")
+# the end of the answer when an item of the agent's own waits because the call did not say (standing_news_now)
+CAN_WAIT_LEFT = (" (for a hold, a safety limit or what someone else asked, make this call again with "
+                 "can_wait=false: it is told at once)")
 
 
 def can_wait_said(a):
@@ -615,15 +676,40 @@ def standing_news_now(agent, a, item):
     return "Its news waits no more: each running session that has not read it is told at once." if told else ""
 
 
-def standing_can_wait(agent, a, tool, own, team):
+def standing_alone(agent, r, a):
+    """True when the call `a` about item `r` (a row, or the fields of a new one) is `agent`'s own idea for itself alone,
+    as far as the hub can see. `agent` wrote the item, for no message that it names, and it steers no other agent; a KPI
+    is never that, because another agent sets it. The call names no message that asks for it (asked_by), and neither the
+    owner nor a person speaks in its session (chat_context, contact_session)."""
+    return r["scope"] == "agent" and r["agent"] == r["author"] == agent and a.get("asked_by") in (None, "") and \
+        not chat_context(agent) and not contact_session(agent)
+
+
+def standing_again(agent, r, a):
+    """The call `a` that gives what item `r` says already, or ends it a second time, as standing_news_now takes it: for
+    an item of one agent it counts as a first call does (standing_can_wait). So what somebody else asks for now is told
+    at once without the field, also when the agent did it before as its own idea and that news still waits."""
+    if r["scope"] == "agent" and can_wait_said(a) is None and not standing_alone(agent, r, a):
+        return dict(a, can_wait=False)
+    return a
+
+
+def standing_can_wait(agent, a, tool, own, team, alone=False):
     """(whether this news can wait, how the answer says so) by can_wait of the call `a` of `tool` (standing_news_row),
     or a ToolError. own: an agent wrote the item, in its own words or in the owner's. What a person gave (P-<id>), and a
     KPI, is told at once, whatever the call says. team: a message goes to each session of a team, so the writer says it
     each time, and a call without it changes nothing: the first fleet woke its whole team for each rule that no session
-    had to know that hour. An item for one agent is told at once without it."""
+    had to know that hour. alone: the call is the agent's own idea about an item for itself alone (standing_alone), so
+    its other sessions can hear of it later unless the call says false, as for a hold: an agent that wrote one rule for
+    itself woke each of its other tasks for it. In a task session the hub cannot see that somebody else asked for such
+    an item: the words of another agent go into it, and so do those of the owner's AI session (standing_source). So the
+    forms, and each refusal that sends words there, ask for false, and the answer to a call that did not say tells how
+    to correct it (CAN_WAIT_LEFT). Any other call about an item for one agent is told at once without the field."""
     given = can_wait_said(a)
     if given is None and own and team:
         raise ToolError((CAN_WAIT_ASKED + ("" if chat_context(agent) else CAN_WAIT_ROUTE)).format(tool=tool) + ".")
+    if given is None and alone:
+        return True, " with its next read or fleet call" + CAN_WAIT_LEFT
     if not given:
         return False, ""
     return own, " with its next read or fleet call" if own else " at once: what a person gave, and a KPI, never waits"
@@ -643,7 +729,9 @@ def standing_new_rows(agent, fields, by_task, t0, can_wait=False):
         DB.execute("INSERT INTO owner_reports(text,about,created,agent,in_reply_to) VALUES(?,?,?,?,NULL)",
                    (said, f"standing {iref(item)} of {agent}", t0, manager_name()))
     standing_news_rows(r, "new", agent, by_task, t0, can_wait=can_wait)
-    log_row(agent, f"kept {iref(item)}, a {r['kind']} for {'its team' if r['scope'] == 'team' else 'itself'}, from "
+    names = standing_names(r)
+    whom = "itself" if r["scope"] != "team" else "its team" if names is None else ", ".join(names)
+    log_row(agent, f"kept {iref(item)}, a {r['kind']} for {whom}, from "
                    f"{r['author']}" + (f" ({item_source(r)})" if item_source(r) else ""))
     return item
 
@@ -757,6 +845,27 @@ def standing_person_rows(pid, why, t0, kept_agents=None):
                         (f"P-{pid}",)).fetchall():
         if kept_agents is None or r["agent"] not in kept_agents:
             standing_end_rows(r, "owner", "owner", why, t0)
+
+
+def standing_left_rows(agent, t0):
+    """Inside the transaction that removes `agent` (remove_rows): each active team item that names it (only_for) names
+    it no more, so that no later agent of its name gets a rule that was for this one. An item that named nobody else
+    ends: it steers nobody, and without its names it would be a rule for the whole team. Its keeper, which it does not
+    steer, hears of that end: the rule can be for the agent that does the work now."""
+    in_transaction("standing_left_rows")
+    for r in DB.execute("SELECT * FROM standing WHERE ended IS NULL AND only_for IS NOT NULL AND agent!=? ORDER BY id",
+                        (agent,)).fetchall():
+        names = standing_names(r)
+        if agent not in names:
+            continue
+        left = [n for n in names if n != agent]
+        if left:
+            DB.execute("UPDATE standing SET only_for=? WHERE id=?", (json.dumps(left), r["id"]))
+            log_row("owner", f"{iref(r['id'])} is for {', '.join(left)} now: {agent} was deleted")
+        else:
+            why = f"it was for {shown_role(agent)} alone, which was deleted"
+            standing_end_rows(r, "owner", "owner", why, t0)
+            standing_news_rows(dict(r, only_for=json.dumps([r["agent"]])), "ended", "owner", None, t0, why, True)
 
 
 def standing_digest(r):
@@ -894,6 +1003,29 @@ def item_scope(agent, value):
     if scope == "team" and not team_below(agent):
         raise ToolError("Nobody is in your team, so an item for it would steer only you: scope agent.")
     return scope
+
+
+def item_agents(agent, scope, value):
+    """The field agents of a new item of `agent`, as standing.only_for keeps it: a JSON list of names in the team's
+    order, or None for an item that names none. A team item can name some agents of the keeper's team, and the keeper
+    too: only their sessions start with it and hear of it (standing_reach), so an agent outside the team is refused.
+    One that is for the keeper alone has scope agent."""
+    if value in (None, "", []):
+        return None
+    if scope != "team":
+        raise ToolError("agents goes with scope team: the agents of your team that this item is for. An item of scope "
+                        "agent steers you alone.")
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise ToolError("agents is a list of agents' names.")
+    line = [agent] + team_below(agent)
+    out = [v for v in dict.fromkeys(value) if v not in line]
+    if out:
+        raise ToolError(f"{', '.join(out)} {'is' if len(out) == 1 else 'are'} not in your team, so nothing was kept. "
+                        f"agents names agents of your team ({', '.join(line[1:])}), and {agent}, you, when it is "
+                        f"for you too.")
+    if set(value) == {agent}:
+        raise ToolError("An item for you alone has scope agent, and no agents.")
+    return json.dumps([n for n in line if n in value])
 
 
 def target_check(agent, value):
@@ -2538,32 +2670,49 @@ def session_task(agent, a):
 
 def standing_keep(agent, task, fields, a, tool):
     """The new item, or the one of the same kind, scope and words that already stands: keeping a wish twice keeps it
-    once. `a`: the call of `tool` that keeps it, which says if its news can wait (standing_can_wait)."""
+    once. One that stands for other agents (item_agents) is not kept beside it: an agent that both name would read it
+    twice. `a`: the call of `tool` that keeps it, which says if its news can wait (standing_can_wait)."""
+    new, own, wide = dict(fields, agent=agent), fields["author_kind"] != "person", fields["scope"] == "team"
     for r in read_rows("SELECT * FROM standing WHERE agent=? AND kind=? AND scope=? AND ended IS NULL ORDER BY id",
                        (agent, fields["kind"], fields["scope"])):
         if plain_words(r["words"]) == plain_words(fields["words"]):
+            # each agent by name is not the whole team: one that joins later is steered by an item for the team alone
+            if (r["only_for"] is None, standing_reach(r)) != (new["only_for"] is None, standing_reach(new)):
+                raise ToolError(f"{iref(r['id'])} already says this{standing_for(r, agent)}, so nothing was kept. To "
+                                f"change the agents that it is for, end it with end_standing and can_wait=true, so "
+                                f"that nobody stops following it in between, then keep it once for all of them. If a "
+                                f"hold lets one of them go, call end_standing again after that, with can_wait=false: "
+                                f"that agent hears of it at once.")
+            # what a person gives never waits (standing_can_wait)
+            a = standing_again(agent, new, a) if own else dict(a, can_wait=False)
             return (f"{iref(r['id'])} already says this, and it stands. "
                     + (standing_news_now(agent, a, r["id"]) or "Nothing changed."))
-    own = fields["author_kind"] != "person"
-    can_wait, how = standing_can_wait(agent, a, tool, own, fields["scope"] == "team")
+    can_wait, how = standing_can_wait(agent, a, tool, own, wide, standing_alone(agent, new, a))
+    end = ", can_wait=false" if own and can_wait_said(a) is False else ", can_wait=..." if own and wide else ""
     t0 = now()
     with transaction():
         item = standing_new_rows(agent, fields, task, t0, can_wait)
     standing_seen_here(agent, task, item)
-    team = team_below(agent) if fields["scope"] == "team" else []
-    return (f"Kept as {iref(item)}. It steers your work from now on" + (", and the work of your team" if team else "")
-            + f": every new session starts with it, and every other running session gets it as a message{how}."
+    reach, named = standing_reach(new), new["only_for"] is not None
+    team, mine = [n for n in reach if n != agent], agent in reach
+    whose = f"the work of {', '.join(shown_role(n) for n in team) if named else 'your team'}"
+    steers = "your work from now on" + (f", and {whose}" if team else "") if mine else f"{whose} from now on, not yours"
+    gets = "every new session starts with it, and every other running session gets it" if mine else \
+        "every new session of theirs starts with it, and every running one gets it"
+    return (f"Kept as {iref(item)}. It steers {steers}: {gets} as a message{how}."
             + (" The owner reads one line about it." if fields["author_kind"] == "person" else "")
             + (f" End it here with end_standing(id=\"{iref(item)}\", why=..., asked_by=\"M-<n>\") when the owner asks "
                f"in a message to you." if chat_context(agent) else      # a chat ends one on the owner's word alone
-               f" End it with end_standing(id=\"{iref(item)}\", why=...{', can_wait=...' if own and team else ''}) "
+               f" End it with end_standing(id=\"{iref(item)}\", why=...{end}) "
                "when its author, a person whose role allows it or the owner asks"
                + (", when it is reached" if fields["kind"] == "target" else "")
                + ", or when you wrote it whole into the place that its work reads, with that place in why.")
-            + (f" It now reaches {len(team)} agent{'s' if len(team) != 1 else ''}: "
-               f"{', '.join(shown_role(n) for n in team)}. An item for fewer of them goes to those agents, which keep "
-               f"it." if team else "")
-            + standing_crowded(agent, [agent] + team))
+            + (("" if chat_context(agent) else " You read it with see_standing: your own starts do not hold it.")
+               if not mine else
+               f" It now reaches {len(team)} agent{'s' if len(team) != 1 else ''}: "
+               f"{', '.join(shown_role(n) for n in team)}. An item for fewer of them names them in agents."
+               if team and not named else "")
+            + standing_crowded(agent, reach))
 
 
 def standing_asked(agent, a, field):
@@ -2643,6 +2792,7 @@ def t_keep_instruction(agent, a):
                         f"a wish for the whole team goes with message_agent to {task_giver(agent)}, which gives you "
                         f"your tasks."))
     scope = item_scope(agent, a.get("scope"))
+    only_for = item_agents(agent, scope, a.get("agents"))
     if chat:                        # a chat keeps the owner's own wish alone, before a colleague's question task
         task = None
         standing_chat(agent, a, "source")
@@ -2657,9 +2807,9 @@ def t_keep_instruction(agent, a):
         raise ToolError("In a session that a person's words drive, keep_instruction keeps only that person's own "
                         "wish: give the words of their message, and name it in source (CM-<number>).")
     words, = pattern_line(str(a["words"]))      # B-790: after standing_source, which compares them as they were sent
-    return standing_keep(agent, task, {"scope": scope, "kind": "instruction", "words": words, "author_kind": kind,
-                                       "author": author, "conversation": conversation, "message": message},
-                         a, "keep_instruction")
+    return standing_keep(agent, task, {"scope": scope, "only_for": only_for, "kind": "instruction", "words": words,
+                                       "author_kind": kind, "author": author, "conversation": conversation,
+                                       "message": message}, a, "keep_instruction")
 
 
 def t_set_target(agent, a):
@@ -2672,6 +2822,7 @@ def t_set_target(agent, a):
     number = item_value(a.get("number"), "number")
     due = parse_wake(a["due"], "due", within=None) if a.get("due") not in (None, "") else None
     scope = item_scope(agent, a.get("scope"))
+    only_for = item_agents(agent, scope, a.get("agents"))
     check = target_check(agent, a.get("check"))
     progress = None if a.get("progress") in (None, "") else item_value(a["progress"], "progress")
     if check and progress is not None:
@@ -2684,10 +2835,10 @@ def t_set_target(agent, a):
     kind, author, conversation, message = standing_source(agent, a.get("source"), words if sourced else None)
     words, measure, how = pattern_line(words and str(a["words"]), str(a["measure"]), str(a["how"]))     # B-790
     words = words or target_words(measure, number, due)
-    return standing_keep(agent, task, {"scope": scope, "kind": "target", "words": words, "measure": measure,
-                                       "number": number, "due": due, "how": how, "check": check, "progress": progress,
-                                       "author_kind": kind, "author": author, "conversation": conversation,
-                                       "message": message}, a, "set_target")
+    return standing_keep(agent, task, {"scope": scope, "only_for": only_for, "kind": "target", "words": words,
+                                       "measure": measure, "number": number, "due": due, "how": how, "check": check,
+                                       "progress": progress, "author_kind": kind, "author": author,
+                                       "conversation": conversation, "message": message}, a, "set_target")
 
 
 def standing_change_said(old, new, asked_by):
@@ -2720,7 +2871,8 @@ def target_update(agent, item, a, task):
     named in asked_by (AUTONOMY.md P3), and the owner reads a line about a change that a person asked for, as about a
     new item that a person gave (standing_change_said). New words with asked_by are part of that message, which then
     is the item's source. Every other running session that the target steers gets it as it reads now, at once or, with
-    can_wait, with its next read or fleet call: of a team's target too, a change without can_wait is told at once."""
+    can_wait, with its next read or fleet call: a change without can_wait of a target of the agent's own waits too
+    (standing_alone), and of any other, a team's too, it is told at once."""
     r = read_row("SELECT * FROM standing WHERE id=? AND kind='target'", (item,))
     if not r:
         raise ToolError(f"There is no target {iref(item)}.")
@@ -2730,6 +2882,8 @@ def target_update(agent, item, a, task):
         raise ToolError(f"{iref(item)} ended {ago(r['ended'])} ago. Keep a new one with set_target.")
     if a.get("scope") not in (None, ""):
         raise ToolError("A target keeps the scope it was kept with: end it with end_standing and keep a new one.")
+    if a.get("agents") not in (None, "", []):
+        raise ToolError("A target keeps the agents that it was kept for: end it with end_standing and keep a new one.")
     if a.get("source") not in (None, ""):
         raise ToolError("A target keeps the source it was kept with. Name the message that asks for this change in "
                         "asked_by.")
@@ -2764,6 +2918,8 @@ def target_update(agent, item, a, task):
     progress = None if a.get("progress") in (None, "") else item_value(a["progress"], "progress")
     if progress is not None and change.get("check", r["check"]):
         raise ToolError(f"{iref(item)} takes its progress only from its check: leave progress out.")
+    if given and not change:
+        a = standing_again(agent, r, a)
     if not change and progress is None:
         if given or can_wait_said(a) is False:
             return f"{iref(item)} already says this. " + (standing_news_now(agent, a, item) or "Nothing changed.")
@@ -2776,7 +2932,9 @@ def target_update(agent, item, a, task):
         source = (author, f"{SOURCE_PREFIX[kind]}-{message}")
         if "words" in change:           # the words are that message's now, so the item is its author's
             change.update(author_kind=kind, author=author, conversation=conversation, message=message)
-    can_wait, how = standing_can_wait(agent, a, "set_target", dict(r, **change)["author_kind"] != "person", False)
+    stands = dict(r, **change)
+    can_wait, how = standing_can_wait(agent, a, "set_target", stands["author_kind"] != "person", False,
+                                      standing_alone(agent, stands, a))
     t0 = now()
     with transaction():
         if change:
@@ -2828,7 +2986,7 @@ def t_end_standing(agent, a):
                         f"{iref(item)} is {r['agent']}'s: ask {r['agent']} to end it, or {manager_name()}.")
     if r["ended"]:
         return (f"{iref(item)} already ended {ago(r['ended'])} ago, as {standing_who(r['ended_by'], agent)} asked. "
-                + (standing_news_now(agent, a, item) or "Nothing changed."))
+                + (standing_news_now(agent, standing_again(agent, r, a), item) or "Nothing changed."))
     chat, kpi = chat_context(agent), r["kind"] == "kpi"
     said = None
     if kpi:                         # 4.4: the owner's own message to the agent or above it (in a chat: to the chat)
@@ -2855,7 +3013,8 @@ def t_end_standing(agent, a):
         if a.get("asked_by") not in (None, "") else agent
     named = SOURCE_REF.match(str(a.get("asked_by") or ""))      # checked above: the message that this end named
     own = r["author_kind"] != "person" and not kpi
-    can_wait, how = standing_can_wait(agent, a, "end_standing", own, r["scope"] == "team")
+    can_wait, how = standing_can_wait(agent, a, "end_standing", own, r["scope"] == "team",
+                                      standing_alone(agent, r, a))
     t0, reads = now(), save_provenance(agent)[1] if kpi else None    # it commits: before
     with transaction():
         standing_end_rows(r, agent, asked_by, why, t0, task,
@@ -2889,6 +3048,10 @@ def t_see_standing(agent, a):
     out.append(f"STANDING ITEMS THAT STEER YOU ({len(rows)}):")
     out += [f"  {standing_line(r, agent, t0, apart)}" for r in rows] or ["  none"]
     team = [] if apart else team_below(agent)
+    away = standing_away(agent, reader)
+    if away:
+        out.append(f"YOUR ITEMS FOR OTHER AGENTS OF YOUR TEAM, WHICH DO NOT STEER YOU ({len(away)}):")
+        out += [f"  {line}" for line in away]
     if team:
         held = [r for r in read_rows(f"SELECT * FROM standing WHERE ended IS NULL AND agent IN "
                                      f"({','.join('?' * len(team))}) ORDER BY agent, id", tuple(team))
@@ -2909,7 +3072,7 @@ def standing_view(r):
                               "ended_by", "ended_why")}
     view.update(ref=iref(r["id"]), source=item_source(r),
                 author_name=person_name(r["author"]) if r["author_kind"] == "person" else None,
-                steers=[r["agent"]] + (team_below(r["agent"]) if r["scope"] == "team" else []))
+                steers=standing_reach(r))
     return view
 
 

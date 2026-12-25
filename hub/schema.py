@@ -719,7 +719,9 @@ def migrate(schema_stepped=False):
                      "state_since": "REAL", "off_task": "INTEGER", "parent_task": "INTEGER",
                      "parent_event": "INTEGER", "judge_after": "REAL", "measured_by": "TEXT",
                      # KPIs version 2: the digest of the check at its link, and a hub measure's source (hub:<name>)
-                     "link_digest": "TEXT", "source": "TEXT"},
+                     "link_digest": "TEXT", "source": "TEXT",
+                     # the agents that a team item names (standing_names)
+                     "only_for": "TEXT"},
         # KPIs version 2 (4.2): a past value that a check printed after its link, and when the hub recorded a value
         "kpi_points": {"backfill": "INTEGER NOT NULL DEFAULT 0", "recorded": "REAL"},
         # KPIs version 2 (4.4): the fields that a change named (a JSON list), and the owner's message that asked for it

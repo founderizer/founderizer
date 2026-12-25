@@ -275,10 +275,11 @@ CREATE INDEX IF NOT EXISTS report_from ON reports(from_agent, id);
 -- event (M-), an agent message (AM-) or a conversation message (CM-), by author_kind. A target also has its measure,
 -- number, due, how, the wake-up rule of the check that measures it and its newest progress. ended_by is who asked
 -- for the end: 'owner', 'P-<id>' or an agent.
+-- only_for: the agents that a team item names, a JSON list of names, or NULL for one that is for its whole team.
 CREATE TABLE IF NOT EXISTS standing(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, scope TEXT NOT NULL, kind TEXT NOT NULL,
   words TEXT NOT NULL, measure TEXT, number REAL, due REAL, how TEXT, "check" INTEGER, progress REAL,
   author_kind TEXT NOT NULL, author TEXT NOT NULL, conversation INTEGER, message INTEGER, created REAL NOT NULL,
-  ended REAL, ended_by TEXT, ended_why TEXT,
+  ended REAL, ended_by TEXT, ended_why TEXT, only_for TEXT,
   -- a KPI (kind 'kpi', lanes/agent-kpis.md): its parent's fields, its link to a check, and the hub's state of it
   name TEXT, direction TEXT, unit TEXT, window_days INTEGER, metric TEXT, linked_at REAL, agent_part TEXT,
   setup_task INTEGER, kpi_state TEXT, state_since REAL, off_task INTEGER, parent_task INTEGER, parent_event INTEGER,
@@ -2103,7 +2104,8 @@ AGENT_NAME_FIELDS = {"create_task": ("owner",), "door_fleet": ("agent",), "door_
                      "save_trigger": ("agent",), "search_history": ("person",), "see_earlier_work": ("agent",),
                      "see_history": ("agent",), "see_responsibilities": ("agent",), "set_agent_model": ("agent",),
                      "set_duty": ("agent",), "set_kpi": ("agent", "measured_by"),
-                     "share_page": ("agents", "revoke")}
+                     "share_page": ("agents", "revoke"), "keep_instruction": ("agents",),
+                     "set_target": ("agents",)}
 
 
 def agent_words(word):

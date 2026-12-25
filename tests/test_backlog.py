@@ -779,7 +779,8 @@ class Backlog(test_ui_api.OwnerAPI):
         self.assertIn(f"B-{b}", self.ok("manager", "backlog_list", {"view": "all", "affects": f"T-{hidden}"}))
 
     def test_a_standing_link_follows_scope_team_and_author_kind(self):
-        """Spec 6.2: a team item of a lead is linkable below it only; a person's item never."""
+        """Spec 6.2: a team item of a lead is linkable below it only, and one that names agents by these alone. A
+        person's item never."""
         team = self.standing("otto", scope="team")
         mine_person = self.standing("wes", author_kind="person")
         mine = self.standing("wes")
@@ -791,6 +792,11 @@ class Backlog(test_ui_api.OwnerAPI):
                      f"No such standing I-{team}")
         self.refused("wes", "backlog_save", {"request_id": self.rid(), "id": f"B-{w}",
                                              "add_links": add(f"I-{mine_person}")}, f"No such standing I-{mine_person}")
+        named = self.standing("otto", scope="team")
+        hub.q("UPDATE standing SET only_for='[\"kai\"]' WHERE id=?", (named,))
+        self.save("kai", id=f"B-{k}", add_links=add(f"I-{named}"))
+        hub.q("UPDATE standing SET only_for='[\"otto\"]' WHERE id=?", (named,))
+        self.assertIn(f"governed_by I-{named} [redacted]", self.ok("kai", "backlog_get", {"id": f"B-{k}"}))
         self.save("wes", id=f"B-{w}", add_links=add(f"I-{mine}"))
         self.link(w, "governed_by", "standing", f"I-{team}")
         got = self.ok("wes", "backlog_get", {"id": f"B-{w}"})

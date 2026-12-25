@@ -2292,7 +2292,7 @@ class UiTeamRoutes:
 
     def ui_standing(self, query):
         """GET /ui/standing: the standing items, newest first (AUTONOMY.md P3); with agent, the ones that steer it: its
-        own and the team items of the agents above it."""
+        own and the team items of the agents above it that are for it (standing_named)."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
@@ -2310,9 +2310,10 @@ class UiTeamRoutes:
             if agent and agent not in agents() and not q1("SELECT 1 FROM standing WHERE agent=?", (agent,)):
                 return self.json(404, refusal_words.answer("no_such_agent"))
             rows = q("SELECT * FROM standing WHERE (?=0 OR id<?)"
-                     + (f" AND (agent=? OR (scope='team' AND agent IN ({','.join('?' * len(holders))})))"
+                     + (f" AND (agent=? OR (scope='team' AND agent IN ({','.join('?' * len(holders))}) AND "
+                        "(only_for IS NULL OR instr(only_for, ?) > 0)))"
                         if agent else "") + " ORDER BY id DESC LIMIT ?",
-                     (before, before, *((agent, *holders) if agent else ()), limit + 1))
+                     (before, before, *((agent, *holders, json.dumps(agent)) if agent else ()), limit + 1))
             result = {"db": generation, "standing": [standing_view(r) for r in rows[:limit]],
                       "next": rows[limit]["id"] + 1 if len(rows) > limit else None}
         return self.json(200, scrub(result), {"Cache-Control": "no-store"})

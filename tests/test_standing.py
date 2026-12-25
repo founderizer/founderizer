@@ -340,10 +340,11 @@ class Keeping(Base):
             n += 1
             said = self.ok("lead", "keep_instruction", words=words(n), scope="team", can_wait=False)
             self.assertIn(f"It now reaches {len(team)} agents: {', '.join(hub.shown_role(x) for x in team)}. An item "
-                          f"for fewer of them goes to those agents, which keep it.", said)
+                          f"for fewer of them names them in agents.", said)
         self.assertLessEqual(hub.standing_fit("lead"), hub.STANDING_MARK)
-        order = ("Put yours in order: end one that is done; pass one that is for one agent to that agent; write the "
-                 "rule of one duty into that duty's words, and end the item with that place in why.")
+        order = ("Put yours in order: end one that is done; end a team item that is for some agents only, and keep "
+                 "it again with their names in agents; write the rule of one duty into that duty's words, and end "
+                 "the item with that place in why.")
         self.assertIn(f"The items that steer {hub.shown_role('hand')} now take {hub.standing_fit('hand'):,} characters "
                       f"at each start. {order}", said)
         with patch.object(hub, "STANDING_MARK", 100):       # more than one agent past the mark
@@ -616,7 +617,8 @@ class Provenance(Base):
         other = self.owner_says("solo", "From now on, answer me in Spanish.")
         answer = self.owner_answers("hand", "From now on, answer me in Spanish.")
         steer = self.owner_steers("hand", "From now on, answer me in Spanish.")
-        route = "open a task for it with start_task, which keeps the words as its own item."
+        route = "open a task for it with start_task, which keeps the words as its own item (with can_wait=false if " \
+            "its scope is agent)."
         for source in (None, f"M-{above}", f"M-{other}", f"M-{answer}", f"M-{steer}", "CM-1", "AM-1"):
             with self.subTest(source):
                 text, error = self.chat("keep_instruction", words="answer me in Spanish", scope="agent",

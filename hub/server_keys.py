@@ -423,8 +423,9 @@ AGENT_KV_SCOPED = ("listed:", "untaken:", "chased:",
                    "packs:")        # R20: the capability packs that a session turned on (session_packs)
 # Keys that hold two agents' names, in their sorted order: `<prefix><one>:<two>` (agent_limit's talk guard).
 AGENT_KV_PAIRS = ("talk_guard:",)
-# Columns that hold a JSON list of agents' names: the agents that passed a question up (question_passers).
-AGENT_LISTS = (("questions", "passed"),)
+# Columns that hold a JSON list of agents' names: the agents that passed a question up (question_passers), and the ones
+# that a team item names (standing_names).
+AGENT_LISTS = (("questions", "passed"), ("standing", "only_for"))
 KEY_FEATURE = "rename_key"      # a server service whose rename job moves the agent's key file (server.py `carry_key`)
 
 
@@ -1265,6 +1266,8 @@ AGENT_REMOVAL = {
     ("standing", "ended_by"): "stays", ("history", "person"): "stays", ("model_changes", "by"): "stays",
     ("kpi_changes", "by"): "stays", ("standing", "measured_by"): "spent",
     ("questions", "passed"): "stays",
+    # the list of an ended item stays as a record; an active item names the agent no more (standing_left_rows)
+    ("standing", "only_for"): "stays",
     ("needs", "give_agent"): "stays",       # a Give card's record; an open one finds no agent at its press
     ("needs", "sign_in_agent"): "stays",    # a sign-in card's record; an open one closes (need_sign_in_closes)
     # a person's Telegram invite (CHAT-APPS.md 19.4): read by its code's hash, never by the agent's name, and it binds
@@ -1415,6 +1418,7 @@ def remove_rows(agent, t0, machine=None, above=None):
     pages_move_keeper(agent, above or (agents().get(agent) or {}).get("reports_to"), t0)
     # and its backlog items the same way, never refused (spec A-204 4.3)
     backlog_move_keeper(agent, above or (agents().get(agent) or {}).get("reports_to"), t0)
+    standing_left_rows(agent, t0)           # the team items of others that name it
     for table, column in REMOVED_OWN:
         DB.execute(f"DELETE FROM {table} WHERE {column}=?", (agent,))
     readiness_history_agents(agent)         # G-19: its replaced readiness reads go with its reads (REMOVED_OWN)

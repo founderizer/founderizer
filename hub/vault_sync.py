@@ -5417,6 +5417,10 @@ def chat_recap_text(agent):
     items leave the floor, and passes it by what they take beyond that, and the owner's newest words are always in it
     (Fable's read of 22 November 2026, finding 3: a chat whose Shell box is off has no search_history to find them)."""
     items = standing_start_text(agent, None, kpis=False, closed=True, reader="owner").strip("\n")
+    away = standing_away(agent, "owner")        # the ones that it keeps for others: this chat has no other way to them
+    if away:
+        items += ("\n" if items else "") + ("ITEMS THAT YOU KEEP FOR OTHER AGENTS OF YOUR TEAM, which do not steer "
+                                            f"you: {' | '.join(away)}.")
     rows = q("SELECT created, text, 'owner' AS side FROM ui_requests WHERE recipient=? AND kind='message' "
              "UNION ALL SELECT created, text, 'agent' AS side FROM owner_reports WHERE agent=? "
              "ORDER BY created DESC, side LIMIT ?", (agent, agent, CONVERSATION_RECAP))

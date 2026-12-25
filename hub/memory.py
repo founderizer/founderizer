@@ -1770,7 +1770,9 @@ def history_standing(r):
     (lanes/agent-kpis.md, spec 7.4), and the parent reads it with see_history(what="kpis")."""
     if r["kind"] == "kpi":
         return []
-    text = f"{iref(r['id'])} {r['kind']}" + (" for the team" if r["scope"] == "team" else "") + \
+    names = standing_names(r)
+    whom = "" if r["scope"] != "team" else " for the team" if names is None else f" for {', '.join(names)}"
+    text = f"{iref(r['id'])} {r['kind']}{whom}" + \
         f" from {r['author']}: {r['words']}" + \
         (f"\nMeasure: {r['measure']}" + (f", {item_number(r['number'])}" if r["number"] is not None else "") if r["measure"]
          else "") + (f"\nHow: {r['how']}" if r["how"] else "")

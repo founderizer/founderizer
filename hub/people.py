@@ -1233,7 +1233,7 @@ def switch_unsteer_rows(r, t0):
     person's own sessions keep it; the open tasks of other people are the Vault route's, which restarts them."""
     in_transaction("switch_unsteer_rows")
     said = standing_end_say(r, None, ended=False)
-    for name in [r["agent"]] + (team_below(r["agent"]) if r["scope"] == "team" else []):
+    for name in standing_reach(r):
         if role_of(name) == "manager":
             continue
         for t in DB.execute(f"SELECT id, owner, scope_person, source_conversation FROM tasks WHERE owner=? AND "

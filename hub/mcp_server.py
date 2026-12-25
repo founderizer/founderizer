@@ -1770,47 +1770,51 @@ TOOLS = [
      "or another agent asks for it, or when your own work shows you need it. With source, words are that message's "
      "own words as written there, and the item is its author's; without source it is your own, also when another "
      "agent asked. It steers your work "
-     "inside your access and never gives access, money or a credential. Every new session of yours starts with it, "
-     "and the owner reads one line about an item that a person gives. Your items are yours to keep in order: end "
-     "one that is done, and one that you wrote whole into the place that its work reads (end_standing, with that "
-     "place in why). An item that somebody else gave keeps its author's words. An answer for one ticket or one task is "
-     "no lasting wish: reply to the message that asked; a fact that colleagues need later goes in a knowledge file.",
+     "inside your access and never gives access, money or a credential. Every new session of yours starts with it. End "
+     "one that is done (end_standing). An answer for one ticket or one task is no lasting wish: reply to the message "
+     "that asked; a fact that colleagues need later goes in a knowledge file.",
      S({"words": {"type": "string", "description": "The instruction in one sentence"},
         "scope": {"type": "string", "enum": list(STANDING_SCOPES),
-                  "description": "agent: it steers you; team: it steers you and every agent of your team"},
+                  "description": "agent: it steers you; team: you and every agent of your team"},
+        "agents": {"type": "array", "items": {"type": "string"},
+                   "description": "With scope team: the agents it is for, if not your whole team. Only their "
+                                  "sessions start with it and hear of it: add yourself if it is for you too"},
         "source": {"type": "string", "description": "The message the words came from: M-12 (the owner's) or "
                                                     "CM-41 (a person's)"},
-        "can_wait": {"type": "boolean", "description": "false for a hold or a safety limit: the other sessions that it "
-                                                       "steers hear of it at once, also in mid-step. true for a plain "
-                                                       "rule: with their next read or fleet call. Required for scope "
-                                                       "team, else false. What a person gave is told at once"},
+        "can_wait": {"type": "boolean", "description": "false for a hold, a safety limit or, in scope agent, what "
+                                                       "someone else asked: the other sessions that it steers hear of "
+                                                       "it at once, also mid-step. true for a plain rule: with their "
+                                                       "next read or fleet call. Required for scope team. Left out, "
+                                                       "only your own rule for yourself waits"},
         "task_id": TASK_ID}, ["words", "scope"])),
     ("all", "set_target", t_set_target,
      "Keep a standing target: what to reach, as a measure, a number, a date and how it is measured, from your own data "
      "or because the owner, a person whose role allows it or another agent set it. check names one of your wake-up "
      "rules whose check prints lines: its first line \"progress <number>\" records the progress at each run, and the "
-     "target takes its progress only from it. With id, change one of your own targets, or give its progress when it "
-     "has no check. What a target that somebody else gave says changes only on the message that asks for it, named in "
-     "asked_by, and the owner reads one line about a change that a person asks for.",
+     "target takes its progress only from it. With id, change one of your own targets or its progress. What a target "
+     "that somebody else gave says changes only on the message that asks for it (asked_by).",
      S({"measure": {"type": "string", "description": "What is measured, for example: tickets with a first draft "
                                                      "within 2 hours, in percent"},
         "number": {"type": "number", "description": "The number to reach"},
-        "due": {"type": "string", "description": "By when: an ISO date, for example 2026-11-30. No date: it stands "
-                                                 "until it is ended"},
+        "due": {"type": "string", "description": "By when, for example 2026-11-30. No date: it stands until it is "
+                                                 "ended"},
         "how": {"type": "string", "description": "How it is measured: the source of the data"},
         "check": {"type": "integer", "description": "The wake-up rule whose check prints its progress"},
         "scope": {"type": "string", "enum": list(STANDING_SCOPES),
-                  "description": "agent: it steers you; team: it steers you and every agent of your team"},
+                  "description": "agent: it steers you; team: you and every agent of your team"},
+        "agents": {"type": "array", "items": {"type": "string"},
+                   "description": "With scope team: the agents it is for, as in keep_instruction"},
         "source": {"type": "string", "description": "The message it came from: M-12 or CM-41"},
         "words": {"type": "string", "description": "The target in one sentence: with source, the author's own words "
                                                    "as written there"},
-        "id": {"type": "string", "description": "One of your targets to change, for example I-8"},
+        "id": {"type": "string", "description": "Your target to change, for example I-8"},
         "asked_by": {"type": "string", "description": "With id: the message that asks for the change, M-12 or "
                                                       "CM-41. New words are its own words"},
         "progress": {"type": "number", "description": "Where it stands now, for a target with no check"},
         "can_wait": {"type": "boolean", "description": "true: the other sessions hear of it, or of its change, with "
-                                                       "their next read or fleet call. false: at once. Required for a "
-                                                       "new one of scope team, else false"},
+                                                       "their next read or fleet call. false: at once, as in scope "
+                                                       "agent for what someone else asked. Required for a new team "
+                                                       "target. Left out, only your own for yourself waits"},
         "task_id": TASK_ID})),
     ("all", "set_kpi", t_set_kpi,
      "Set, change or link a KPI of an agent below you: one to three each, a number "
@@ -1839,18 +1843,20 @@ TOOLS = [
     ("all", "end_standing", t_end_standing,
      "End one of your standing items when its author, a person whose role allows it or the owner asks, when a "
      "target is reached, or when you wrote it whole into the place that its work reads (a duty's words, a skill "
-     "or a file), with that place in why. asked_by names the message that asked (M-12 or CM-41); without it, you asked. The "
-     "fleet manager ends any agent's item when the owner asks.",
+     "or a file), with that place in why. The fleet manager ends any agent's item when the owner asks.",
      S({"id": {"type": "string", "description": "The item, for example I-7"},
-        "why": {"type": "string", "description": "Why it ends, in one line: the owner reads it"},
-        "asked_by": {"type": "string", "description": "The message that asked for its end: M-12 or CM-41"},
-        "can_wait": {"type": "boolean", "description": "false for the end of a hold or a safety limit: the other "
-                                                       "sessions hear of it at once. true for a plain rule: with their "
-                                                       "next read or fleet call. Required for scope team, else false"},
+        "why": {"type": "string", "description": "Why it ends, in one line that the owner reads"},
+        "asked_by": {"type": "string", "description": "The message that asked for its end, M-12 or CM-41. None: you "
+                                                      "asked"},
+        "can_wait": {"type": "boolean", "description": "false for the end of a hold, a safety limit or, in scope "
+                                                       "agent, what someone else asked: the other sessions hear of it "
+                                                       "at once. true for a plain rule: with their next read or fleet "
+                                                       "call. Required for scope team. Left out, only the end of your "
+                                                       "own rule for yourself waits"},
         "task_id": TASK_ID}, ["id", "why"])),
     ("all", "see_standing", t_see_standing,
-     "See the standing items that steer you now: your own and your leads' items for their team. A lead also sees the "
-     "items of its team's agents, and the fleet manager every item of the fleet.",
+     "See the standing items that steer you now: your own and your leads' items for their team. A lead also sees its "
+     "items for others and those of its team's agents, and the fleet manager every item of the fleet.",
      S({"task_id": TASK_ID})),
     ("all", "set_reminder", t_set_reminder,
      "Come back to this at a time you name. In a task session it parks that task: nothing nudges it and no session "
