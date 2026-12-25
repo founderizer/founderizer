@@ -955,9 +955,9 @@ class Conversations(Base):
                 waits=True)
         self.assertEqual(self.inbound(text="Yes, 7781 goes back to my card.", account="discord-studio", sender=KIM,
                                       chat="dm-9")[0], "stored")
-        self.assertIn("7781 goes back", self.ok("read_messages", here))
+        read = self.ok("read_messages", here)
+        self.assertIn("7781 goes back", read)
         # the session's own records of that read: the call, and its answer
-        read = hub.q1("SELECT detail FROM calls WHERE task=? AND name='read_messages'", (tid,))["detail"]
         for seq, kind, data in ((1, "tool_call", {"title": "fleet: read_messages", "kind": "read", "server": "fleet"}),
                                 (2, "tool_call_update", {"output": read}),
                                 (3, "agent_message", {"text": "I plan the refund."})):
@@ -2356,7 +2356,7 @@ class Conversations(Base):
             self.assertEqual(kept, ("{}", hub.REMOVED_WORDS) if gone else ('{"text": "Hi"}', detail), (heads, detail))
 
     def test_a_calls_record_keeps_a_reads_answer_start_a_send_whole_and_no_value_of_a_refused_call(self):
-        """F14 piece 7: the record of a done call keeps the first GOOGLE_CALL_KEEP characters of a read's answer, so
+        """F14 piece 7: the record of a done call keeps the first GOOGLE_CALL_KEEP characters of an answer, so
         that the owner's database and their copy of it do not grow with each read (with the whole answers, `calls`
         was 157 of the 446 MiB of the owner's hub database). What left the building stays whole, because a new session reads it
         before it repeats a send (outward_done), and so does the answer about a standing item, which a removal finds by
@@ -2369,18 +2369,18 @@ class Conversations(Base):
         words. The bug: the hub keeps a refused call's file text in its records, or its words carry the names whole."""
         end = "\n" + "w " * hub.GOOGLE_CALL_KEEP
         longer = [(r, n, (lambda fn: lambda agent, a: fn(agent, a) + end)(fn)
-                   if n in ("read_messages", "message_contact", "keep_instruction") else fn, d, s)
+                   if n in ("see_responsibilities", "message_contact", "keep_instruction") else fn, d, s)
                   for r, n, fn, d, s in hub.TOOLS]
         self.person("Kim", "manager", KIM, app="discord")
         tid, here = self.normal_task(title="Plan the refunds")
         sent = str(uuid.uuid4())
         with patch.object(hub, "TOOLS", longer):
-            said = {"read_messages": self.ok("read_messages", here),
+            said = {"see_responsibilities": self.ok("see_responsibilities", here),
                     "message_contact": self.ok("message_contact", here, person="Kim", text="May I refund Ana?",
                                                request_id=sent),
                     "keep_instruction": self.ok("keep_instruction", here, words="Refunds wait for Kim", scope="agent")}
         kept = {r["name"]: r["detail"] for r in hub.q("SELECT name, detail FROM calls WHERE ok=1 ORDER BY id")}
-        self.assertEqual(kept["read_messages"], said["read_messages"][:hub.GOOGLE_CALL_KEEP])
+        self.assertEqual(kept["see_responsibilities"], said["see_responsibilities"][:hub.GOOGLE_CALL_KEEP])
         for name in ("message_contact", "keep_instruction"):
             self.assertGreater(len(said[name]), hub.GOOGLE_CALL_KEEP)
             self.assertEqual(kept[name], said[name], name)
@@ -2416,6 +2416,70 @@ class Conversations(Base):
         self.assertEqual((len(shapes[0]), shapes[0]["[more]"]), (hub.REFUSED_ARG_NAMES + 1, "[453 names]"))
         self.assertEqual(sorted(k for k in shapes[1] if len(k) > hub.REFUSED_ARG_NAME + 3), [])
         self.assertIn("[1 characters]", shapes[1].values())
+
+    # The reads of the hub's own records whose done call keeps a short first line (B-868), each with its arguments
+    SHORT = {"search_history": {"query": "refunds"}, "read_messages": {}, "read_history": {"ref": "T-1"},
+             "recall": {"about": "refunds"}, "see_standing": {}, "list_my_tasks": {},
+             "see_earlier_work": {"search": "refunds"}, "backlog_get": {"id": "B-1"},
+             "enable_capabilities": {"packs": ["backlog"]}}
+
+    def answering(self, names, answer):
+        """The tools `names` answer answer(), through call_tool."""
+        return patch.object(hub, "TOOLS", [(r, n, (lambda agent, a: answer()) if n in names else fn, d, s)
+                                           for r, n, fn, d, s in hub.TOOLS])
+
+    def newest_call(self):
+        return hub.q1("SELECT name, ok, args, detail FROM calls ORDER BY id DESC LIMIT 1")
+
+    def test_a_read_of_the_hubs_own_records_keeps_a_short_first_line_of_its_answer(self):
+        """B-868: a done call of each tool of SHORT keeps its arguments, and of its answer the first line only, at
+        most 300 characters, whether the answer has many lines or is one long one, and also when call_capability calls
+        the tool (it calls neither read_messages nor enable_capabilities). The bug: the record keeps 4,000 characters
+        of an answer that the session can read again, about 45 MB of text a day."""
+        tid, here = self.normal_task(title="Plan the refunds")
+        first = "2 records of yours match, the best first:"
+        many, one = first + "\n" + "word word\n" * 400, "word " * 800
+        self.assertGreaterEqual(min(len(many), len(one)), 4000)
+        for name, args in self.SHORT.items():
+            for answer, line in ((many, first), (one, one[:300])):
+                for through in (False,) if name in ("read_messages", "enable_capabilities") else (False, True):
+                    with self.subTest(name, one=answer is one, through=through), \
+                            self.answering(self.SHORT, lambda: answer):
+                        said, error = hub.call_tool("studio", *(("call_capability", {"name": name, "arguments": args})
+                                                                if through else (name, args)), here)
+                        self.assertFalse(error, said)
+                        self.assertTrue(said.startswith(answer), said[:200])        # the session gets all of it
+                        row = self.newest_call()
+                        self.assertEqual((row["name"], row["ok"], row["detail"]), (name, 1, line))
+                        self.assertEqual({k: v for k, v in json.loads(row["args"]).items() if k != "task_id"}, args)
+
+    def test_the_other_records_of_a_call_keep_what_they_kept(self):
+        """B-868 changes the done calls of SHORT only. A refusal of the same tools keeps its first 800 characters, also
+        over more than one line. see_team, see_capacity and see_responsibilities show a moment that nobody can read
+        again, and keep 4,000. deliver_result does too, and a read of a sealed file its whole first line. The bug: the
+        short line takes the reason of a refusal, or the only copy of an answer."""
+        tid, here = self.normal_task(title="Plan the refunds")
+        long = "word word\n" * 500
+
+        def refuse():
+            raise hub.ToolError(long)
+        for name, args in self.SHORT.items():
+            with self.subTest(name), self.answering(self.SHORT, refuse):
+                self.assertTrue(self.tool(name, here, **args)[1])
+                row = self.newest_call()
+                self.assertEqual((row["name"], row["ok"], row["detail"]), (name, 0, long[:800]))
+        for name, agent, context, args in (
+                ("see_team", "manager", None, {}), ("see_capacity", "manager", None, {}),
+                ("see_responsibilities", "studio", here, {}),
+                ("deliver_result", "studio", here, {"outcome": "completed", "what_was_done": "The plan."})):
+            with self.subTest(name), self.answering((name,), lambda: long):
+                self.ok(name, context, agent, **args)
+                row = self.newest_call()
+                self.assertEqual((row["name"], row["ok"], row["detail"]), (name, 1, long[:4000]))
+        sealed = "word " * 200
+        with self.answering(("read_output",), lambda: sealed + "\nThe text of the file."):
+            self.ok("read_output", here, task="T-1", path="plan.md")
+        self.assertEqual(self.newest_call()["detail"], sealed)
 
     def test_the_refused_calls_of_before_lose_their_argument_values_and_a_done_call_keeps_its_own(self):
         """The sweep of the records that a hub of an older release kept (refused_args_sweep), up to the newest call at

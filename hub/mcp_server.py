@@ -3467,6 +3467,15 @@ CALLS_KEPT_WHOLE = OUTWARD_TOOLS + ("keep_instruction", "set_target", "end_stand
 # characters of its text here, for RAW_KEEP after its task, also after the owner had deleted the file
 # (settle_knowledge_reads cut those of before).
 CALLS_FIRST_LINE = ("read_attachment", "read_output", "read_page", "page_data", "read_knowledge", "search_knowledge")
+# The tools whose done call's record keeps the first line of the answer only, and of it at most CALLS_LINE_KEEP
+# characters (call_tool, B-868): each one reads what the hub keeps in its own place, where a session can read it again,
+# and nothing reads this copy. With GOOGLE_CALL_KEEP characters of each answer, the copies took about 45 MB a day in
+# December 2026. A person's removal still leaves none of their words in the record of a read_messages: they stand on its
+# second line, which is not kept, or behind the marker that begins its first (removed_other_work_rows). see_team,
+# see_responsibilities and see_capacity are not in this list: they show a moment, which nobody can read again.
+CALLS_SHORT_LINE = ("search_history", "read_messages", "read_history", "recall", "see_standing", "list_my_tasks",
+                    "see_earlier_work", "backlog_get", "enable_capabilities")
+CALLS_LINE_KEEP = 300                   # characters of that line
 KNOWLEDGE_READS_CUT = "knowledge_reads_cut"     # kv: settle_knowledge_reads cut the knowledge reads of before
 REFUSED_ARG_NAMES, REFUSED_ARG_NAME = 50, 64       # call_refused_args: the names that it keeps, and each name's length
 REFUSED_ID_TOOLS = ("write_notes",)     # the tools whose refused record keeps its request id (call_refused_args)
@@ -3842,6 +3851,8 @@ def call_tool(agent, name, args, context=None):
                             # sealed keeps its first line only (CALLS_FIRST_LINE: which file, and what the session
                             # got), so that no copy of its text or of a one-time line stays here
                             said.split("\n", 1)[0] if name in CALLS_FIRST_LINE else
+                            # the hub's own records, which a session can read again: a short first line
+                            cut_whole(said.split("\n", 1)[0], CALLS_LINE_KEEP) if name in CALLS_SHORT_LINE else
                             # review plan R1: a verdict and its pair's stay apart in the record too
                             "[verdict kept apart]" if name == "review_verdict" else
                             said if name in CALLS_KEPT_WHOLE else cut_whole(said, GOOGLE_CALL_KEEP), window, own,
