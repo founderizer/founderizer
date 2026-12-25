@@ -1770,22 +1770,23 @@ TOOLS = [
      "or another agent asks for it, or when your own work shows you need it. With source, words are that message's "
      "own words as written there, and the item is its author's; without source it is your own, also when another "
      "agent asked. It steers your work "
-     "inside your access and never gives access, money or a credential. Every new session of yours starts with it. End "
+     "inside your access and never gives access, money or a credential. Every new session that it steers starts with "
+     "it. End "
      "one that is done (end_standing). An answer for one ticket or one task is no lasting wish: reply to the message "
      "that asked; a fact that colleagues need later goes in a knowledge file.",
      S({"words": {"type": "string", "description": "The instruction in one sentence"},
         "scope": {"type": "string", "enum": list(STANDING_SCOPES),
                   "description": "agent: it steers you; team: you and every agent of your team"},
         "agents": {"type": "array", "items": {"type": "string"},
-                   "description": "With scope team: the agents it is for, if not your whole team. Only their "
-                                  "sessions start with it and hear of it: add yourself if it is for you too"},
+                   "description": "With scope team: the agents it is for, if not your whole team; add yourself if it "
+                                  "is for you too. The same words with other agents, or [\"whole team\"], change that"},
         "source": {"type": "string", "description": "The message the words came from: M-12 (the owner's) or "
                                                     "CM-41 (a person's)"},
         "can_wait": {"type": "boolean", "description": "false for a hold, a safety limit or, in scope agent, what "
                                                        "someone else asked: the other sessions that it steers hear of "
                                                        "it at once, also mid-step. true for a plain rule: with their "
-                                                       "next read or fleet call. Required for scope team. Left out, "
-                                                       "only your own rule for yourself waits"},
+                                                       "next read or fleet call. Give it for scope team and, in a "
+                                                       "task, for your own item"},
         "task_id": TASK_ID}, ["words", "scope"])),
     ("all", "set_target", t_set_target,
      "Keep a standing target: what to reach, as a measure, a number, a date and how it is measured, from your own data "
@@ -1803,7 +1804,7 @@ TOOLS = [
         "scope": {"type": "string", "enum": list(STANDING_SCOPES),
                   "description": "agent: it steers you; team: you and every agent of your team"},
         "agents": {"type": "array", "items": {"type": "string"},
-                   "description": "With scope team: the agents it is for, as in keep_instruction"},
+                   "description": "With scope team, or to change them with id: as in keep_instruction"},
         "source": {"type": "string", "description": "The message it came from: M-12 or CM-41"},
         "words": {"type": "string", "description": "The target in one sentence: with source, the author's own words "
                                                    "as written there"},
@@ -1811,10 +1812,10 @@ TOOLS = [
         "asked_by": {"type": "string", "description": "With id: the message that asks for the change, M-12 or "
                                                       "CM-41. New words are its own words"},
         "progress": {"type": "number", "description": "Where it stands now, for a target with no check"},
-        "can_wait": {"type": "boolean", "description": "true: the other sessions hear of it, or of its change, with "
-                                                       "their next read or fleet call. false: at once, as in scope "
-                                                       "agent for what someone else asked. Required for a new team "
-                                                       "target. Left out, only your own for yourself waits"},
+        "can_wait": {"type": "boolean", "description": "false for a safety limit or, in scope agent, what someone else "
+                                                       "asked: the other sessions hear of it at once. true: with their "
+                                                       "next read or fleet call. Give it for a new team target or its "
+                                                       "agents and, in a task, for your own target"},
         "task_id": TASK_ID})),
     ("all", "set_kpi", t_set_kpi,
      "Set, change or link a KPI of an agent below you: one to three each, a number "
@@ -1851,8 +1852,8 @@ TOOLS = [
         "can_wait": {"type": "boolean", "description": "false for the end of a hold, a safety limit or, in scope "
                                                        "agent, what someone else asked: the other sessions hear of it "
                                                        "at once. true for a plain rule: with their next read or fleet "
-                                                       "call. Required for scope team. Left out, only the end of your "
-                                                       "own rule for yourself waits"},
+                                                       "call. Give it for scope team and, in a task, for your "
+                                                       "own item"},
         "task_id": TASK_ID}, ["id", "why"])),
     ("all", "see_standing", t_see_standing,
      "See the standing items that steer you now: your own and your leads' items for their team. A lead also sees its "
@@ -3782,8 +3783,10 @@ def call_tool(agent, name, args, context=None):
         for field in AGENT_NAME_FIELDS.get(name, ()):      # "Customer Support", "Nova" and "nova": one agent
             if isinstance(args.get(field), str):
                 args[field] = agent_called(args[field]) or args[field]
-            elif isinstance(args.get(field), list):
-                args[field] = [agent_called(v) or v if isinstance(v, str) else v for v in args[field]]
+            elif isinstance(args.get(field), list):         # but "whole team" is a word of an item's own (WHOLE_TEAM)
+                word = WHOLE_TEAM if name in ("keep_instruction", "set_target") else None
+                args[field] = [agent_called(v) or v if isinstance(v, str) and agent_words(v) != word else v
+                               for v in args[field]]
         for r, tname, fn, desc, schema in TOOLS:
             if tname == name and (role_offers(role, r, name) or answering):     # ANSWER_TOOLS replaces the role's
                 # These wait for an answer, a helper or Google, or read many files (search_knowledge): not under LOCK.

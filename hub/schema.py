@@ -1441,6 +1441,7 @@ def t_read_messages(agent, a, beside=None):
             rows = [r for r in rows if ((r["kind"] != "task" and not json.loads(r["extra"] or "{}").get("steer")) or
                     json.loads(r["extra"] or "{}").get("attempt", 1) == t["attempt"]) and not takeover_held(r) and
                     (beside is None or r["kind"] != "task")]
+            rows = standing_true_rows(agent, rows)          # none says that an item steers it, which does not now
             # counted here, under the lock that marks them read, so none comes between; 400: a message's own first line
             # and its Handoff line
             if beside is not None and \

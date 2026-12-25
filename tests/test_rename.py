@@ -712,7 +712,7 @@ class Columns(unittest.TestCase):
         "conversation_brief:": "a conversation",
         "labels_filled:": "a kind of rows of the start's label fill: tasks or messages (b5-privacy.md, R1)",
         "outcome_seen:": "the first turn end after an unread question of an outcome check (an event id)",
-        "deliver_files:": "a task", "deliver_secret:": "a task",
+        "deliver_files:": "a task", "deliver_secret:": "a task", "deliver_held:": "a task",
         "deliver_running:": "a task", "desktop_click:": "a Mac", "desktop_seen:": "a Mac", "desktop_told:": "a Mac",
         "desktop_linked:": "a Mac",
         "door_mode:": "a server of the door", "door_host:": "a host of the door", "door_untaken:": "a host of the door",

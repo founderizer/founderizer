@@ -2291,8 +2291,9 @@ class UiTeamRoutes:
         return self.json(200, result, {"Cache-Control": "no-store"})
 
     def ui_standing(self, query):
-        """GET /ui/standing: the standing items, newest first (AUTONOMY.md P3); with agent, the ones that steer it: its
-        own and the team items of the agents above it that are for it (standing_named)."""
+        """GET /ui/standing: the standing items, newest first (AUTONOMY.md P3); with agent, the ones that it keeps, also
+        a team item that is for others alone, and the team items of the agents above it that are for it
+        (standing_named). `steers` of an item names the agents that it steers."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
@@ -2309,11 +2310,17 @@ class UiTeamRoutes:
             holders = [agent] + line_above(agent) if agent else None
             if agent and agent not in agents() and not q1("SELECT 1 FROM standing WHERE agent=?", (agent,)):
                 return self.json(404, refusal_words.answer("no_such_agent"))
-            rows = q("SELECT * FROM standing WHERE (?=0 OR id<?)"
-                     + (f" AND (agent=? OR (scope='team' AND agent IN ({','.join('?' * len(holders))}) AND "
-                        "(only_for IS NULL OR instr(only_for, ?) > 0)))"
-                        if agent else "") + " ORDER BY id DESC LIMIT ?",
-                     (before, before, *((agent, *holders, json.dumps(agent)) if agent else ()), limit + 1))
+            # with agent, whole pages until enough of them are for it: only standing_named reads the names of an item
+            rows, at, size = [], before, (STANDING_PAGE if agent else limit) + 1
+            while len(rows) <= limit:
+                page = q("SELECT * FROM standing WHERE (?=0 OR id<?)"
+                         + (f" AND (agent=? OR (scope='team' AND agent IN ({','.join('?' * len(holders))})))"
+                            if agent else "") + " ORDER BY id DESC LIMIT ?",
+                         (at, at, *((agent, *holders) if agent else ()), size))
+                rows += [r for r in page if not agent or r["agent"] == agent or standing_named(r, agent)]
+                if len(page) < size:
+                    break
+                at = page[-1]["id"]
             result = {"db": generation, "standing": [standing_view(r) for r in rows[:limit]],
                       "next": rows[limit]["id"] + 1 if len(rows) > limit else None}
         return self.json(200, scrub(result), {"Cache-Control": "no-store"})

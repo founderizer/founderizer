@@ -1127,13 +1127,14 @@ def waiting_say_rows(agent, task_id):
     and a notice whose task ended before its read waits again. Its words are the duty's as it stands now, and a duty
     that this agent no longer holds, or that was retired, needs no notice at all.
 
-    Only a duty's notice, and a KPI's change that an agent above its parent made (KPIs version 2, 4.4; kpi_change_row),
-    as written, while the agent is still that KPI's parent: any other message written under no task was written for
-    nobody's task, and a task session must not read it -- the board's answer to a person's question was one. While
-    people.apart is on, a session whose label is a person's (apart_task_person) reads neither: both hold words of the
-    owner's work or of the line's, and both wait for a session that is no person's, such as a task that the duty's
-    watch starts (b5-privacy.md; the way-up design's open point 4). A notice filed under a person's task before the
-    switch went on stays there."""
+    Only a duty's notice, a KPI's change that an agent above its parent made (KPIs version 2, 4.4; kpi_change_row), as
+    written, while the agent is still that KPI's parent, and the end of a team item that this agent kept for another
+    one alone, which was deleted, for a session that reads it (standing_left_reads): any other message written under
+    no task was written for nobody's task, and a task session must not read it -- the board's answer to a person's
+    question was one. While people.apart is on, a session whose label is a person's (apart_task_person) reads
+    neither of the first two: both hold words of the owner's work or of the line's, and both wait for a session
+    that is no person's, such as a task that the duty's watch starts (b5-privacy.md; the way-up design's open point
+    4). A notice filed under a person's task before the switch went on stays there."""
     in_transaction("waiting_say_rows")
     if role_of(agent) not in ("worker", "lead"):
         return
@@ -1142,10 +1143,18 @@ def waiting_say_rows(agent, task_id):
     # this is one read of the event_task index and not a look at every ended task's messages at each session start.
     for e in read_rows("SELECT id, extra FROM events WHERE task IS NULL AND kind='say' AND agent=? AND "
                        "read_at IS NULL AND (json_extract(extra, '$.duty') IS NOT NULL OR "
-                       "json_extract(extra, '$.kpi_note') IS NOT NULL)", (agent,)):
+                       "json_extract(extra, '$.kpi_note') IS NOT NULL OR "
+                       "json_extract(extra, '$.standing_left') IS NOT NULL)", (agent,)):
         x = json.loads(e["extra"])
         if apart is None:           # read once, and only when a notice waits; a browser step (R7b) reads none either,
             apart = apart_task_person(task_id) is not None or browser_step(task_id)     # whatever the switch says
+        if "standing_left" in x:
+            r = read_row("SELECT * FROM standing WHERE id=?", (x["standing"],))
+            if not r or r["agent"] != agent:
+                DB.execute("UPDATE events SET read_at=? WHERE id=?", (t0, e["id"]))
+            elif standing_left_reads(r, task_id):
+                DB.execute("UPDATE events SET task=? WHERE id=?", (task_id, e["id"]))
+            continue
         if "kpi_note" in x:         # KPIs version 2 (4.4): a change from above, as written, while it is the parent
             if personal is None:    # spec 7.4: no KPI where a person's words drive: it waits for another task
                 personal = apart or conversation_opened(task_id, lambda tid: read_row(

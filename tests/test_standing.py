@@ -176,7 +176,8 @@ class Base(OwnerAPI):
 class Keeping(Base):
     def test_an_item_reaches_the_next_session_and_every_other_running_one(self):
         second = self.new_task("solo", title="Close the old plans")
-        text = self.ok("solo", "keep_instruction", words="Answer every customer in Spanish", scope="agent")
+        text = self.ok("solo", "keep_instruction", words="Answer every customer in Spanish", scope="agent",
+                       can_wait=False)
         self.assertIn("Kept as I-1", text)
         r = self.item(1)
         self.assertEqual((r["agent"], r["scope"], r["kind"], r["author_kind"], r["author"], r["ended"]),
@@ -342,9 +343,9 @@ class Keeping(Base):
             self.assertIn(f"It now reaches {len(team)} agents: {', '.join(hub.shown_role(x) for x in team)}. An item "
                           f"for fewer of them names them in agents.", said)
         self.assertLessEqual(hub.standing_fit("lead"), hub.STANDING_MARK)
-        order = ("Put yours in order: end one that is done; end a team item that is for some agents only, and keep "
-                 "it again with their names in agents; write the rule of one duty into that duty's words, and end "
-                 "the item with that place in why.")
+        order = ("Put yours in order: end one that is done; give a team item that is for some agents only their names, "
+                 "with the same words and agents, or for a target with its id and agents; write the rule of one duty "
+                 "into that duty's words, and end the item with that place in why.")
         self.assertIn(f"The items that steer {hub.shown_role('hand')} now take {hub.standing_fit('hand'):,} characters "
                       f"at each start. {order}", said)
         with patch.object(hub, "STANDING_MARK", 100):       # more than one agent past the mark
@@ -533,7 +534,7 @@ class Provenance(Base):
         self.assertIn("A session that a person's message drives",
                       self.refused("hand", "keep_instruction", task=part, words="close the plans under 10 euros "
                                    "yourself", scope="agent", source=f"M-{event}"))
-        self.ok("hand", "keep_instruction", task=driven, words="Answer Lucas in French", scope="agent")
+        self.ok("hand", "keep_instruction", task=driven, words="Answer Lucas in French", scope="agent", can_wait=False)
 
     def test_a_customer_s_message_gives_no_item_changes_none_and_ends_none(self):
         """A customer's message became a standing item in the task that their conversation's ask_team opened, and it
@@ -798,7 +799,7 @@ class Ending(Base):
     def test_its_agent_ends_it_and_the_record_says_who_asked(self):
         item = self.keep()
         second = self.new_task("hand", title="Another ticket")
-        text = self.ok("hand", "end_standing", id=f"I-{item}", why="the customers write in English now")
+        text = self.ok("hand", "end_standing", id=f"I-{item}", why="the customers write in English now", can_wait=False)
         self.assertIn(f"I-{item} ended.", text)
         r = self.item(item)
         self.assertEqual((r["ended"], r["ended_by"], r["ended_why"]),

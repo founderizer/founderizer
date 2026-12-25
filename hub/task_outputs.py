@@ -2295,6 +2295,17 @@ DELIVER_RUNNING = ("{task} is not delivered yet: your session has {calls} runnin
                    "then deliver. If you are done without it, call deliver_result again: it goes through.")
 # kv: "<attempt>:<id>,<id>": the requests that the last refusal of a delivery of that attempt named (lost_secret_cards)
 DELIVER_SECRET = "deliver_secret:"
+# kv: the attempt of a task whose completed delivery was refused once, for one of these reasons or for news of a
+# standing item that its session had not read: no such news holds a result of that attempt back again
+DELIVER_HELD = "deliver_held:"
+DELIVER_UNREAD = ("{task} is not delivered yet: your session has not read the news of {items}. Call read_messages, "
+                  "check your result against it, then call deliver_result again: it goes through.")
+# what a refusal for another reason says of the other two, so that one refusal names all that hold the result back
+DELIVER_RUNNING_BESIDE = (" Your session also has {calls} running in its background, and a delivery stops it with "
+                          "the session: wait for its end notice, which comes to this session by itself, unless you "
+                          "are done without it.")
+DELIVER_UNREAD_BESIDE = (" Your session has not read the news of {items} either: call read_messages, and check your "
+                         "result against it.")
 
 
 def lost_secret_cards(task_id):
@@ -2407,24 +2418,40 @@ def deliver_result(agent, a, files_said=None, repos=()):
         raise ToolError(f"{tref(tid)} has subtask results that you have not checked: "
                         f"{', '.join(tref(r['id']) for r in unchecked)}. Check each with check_result first: after "
                         f"you deliver, nobody can.")
-    # A request for a secret that only this task waits on leaves Needs you unanswered when it ends (secret_waits_end),
-    # and the worker cannot close it itself (withdraw_need is the manager's): a delivery of any outcome is refused
-    # while those requests are not the ones that the last refusal of this attempt named, so one that the task asked
-    # after it, or one left when the owner answered another, is named too; the same ones again go through, as decision
-    # 41's refusal below (a wall would hold a task that the owner never answers), and its requester is told
+    # Three things hold a delivery back, and one refusal names all that are there, so that the next call goes through:
+    # - A request for a secret that only this task waits on leaves Needs you unanswered when it ends (secret_waits_end),
+    #   and the worker cannot close it itself (withdraw_need is the manager's): a delivery of any outcome is refused
+    #   while those requests are not the ones that the last refusal of this attempt named, so one that the task asked
+    #   after it, or one left when the owner answered another, is named too; the same ones again go through, as decision
+    #   41's refusal below (a wall would hold a task that the owner never answers), and its requester is told.
+    # - AUTONOMY.md decision 41: a completed delivery while a subagent or a workflow of the session runs is refused once
+    #   in each attempt, and the next one goes through: an end notice that never matches its call keeps it open until
+    #   the session ends, so a second refusal would be a wall (failed and rejected always go through).
+    # - News of a standing item, such as a hold, that the session of a completed delivery has not read, because it can
+    #   have no other fleet call after that news, and the task closed with the hold unread. After any of these refusals
+    #   of a completed result no news holds one of that attempt back again. The refusal names the items, and the news
+    #   stays unread until read_messages gives it: a refusal stays in the log and with its call, and the removal of a
+    #   person, who can have given the item, finds no copy of its words there (removed_standing_rows).
+    checks = files_said is None and outcome == "completed"
     lost = lost_secret_cards(tid) if files_said is None else []
     mark = f"{t['attempt']}:" + ",".join(str(i) for i, _ in lost)
-    if lost and kv_get(DELIVER_SECRET + str(tid)) != mark:
-        kv_set(DELIVER_SECRET + str(tid), mark)
-        raise ToolError(lost_secret_words(tid, lost, told=not case_line_task(t)))
-    # AUTONOMY.md decision 41: a completed delivery while a subagent or a workflow of the session runs is refused once
-    # in each attempt, and the next one goes through: an end notice that never matches its call keeps it open until
-    # the session ends, so a second refusal would be a wall (failed and rejected always go through)
+    asks = bool(lost) and kv_get(DELIVER_SECRET + str(tid)) != mark
     running = open_agents(t)
-    if files_said is None and outcome == "completed" and running and \
-            kv_get(f"deliver_running:{tid}") != str(t["attempt"]):
-        kv_set(f"deliver_running:{tid}", t["attempt"])
-        raise ToolError(DELIVER_RUNNING.format(task=tref(tid), calls="; ".join(running)))
+    stops = checks and bool(running) and kv_get(f"deliver_running:{tid}") != str(t["attempt"])
+    unread = standing_unread(t) if checks and kv_get(DELIVER_HELD + str(tid)) != str(t["attempt"]) else []
+    if asks or stops or unread:
+        if checks:          # a failed result, refused for a secret, was not held back for news
+            kv_set(DELIVER_HELD + str(tid), t["attempt"])
+        if asks:
+            kv_set(DELIVER_SECRET + str(tid), mark)
+        if stops:
+            kv_set(f"deliver_running:{tid}", t["attempt"])
+        calls, items = "; ".join(running), ", ".join(iref(i) for i in unread)
+        beside = DELIVER_UNREAD_BESIDE.format(items=items) if unread else ""
+        raise ToolError(lost_secret_words(tid, lost, told=not case_line_task(t))
+                        + (DELIVER_RUNNING_BESIDE.format(calls=calls) if stops else "") + beside if asks else
+                        DELIVER_RUNNING.format(task=tref(tid), calls=calls) + beside if stops else
+                        DELIVER_UNREAD.format(task=tref(tid), items=items))
     if files_said is None:
         return t
     # before the first write of them; a check for keys that fails loses the lesson, and the delivery stands

@@ -1096,9 +1096,10 @@ SWITCH_WRITES = ("keep_instruction", "set_target", "set_duty", "save_trigger", "
 # The first words of the hub's answer to each such call that wrote a row: they name the row (standing_keep,
 # target_update, t_set_duty and the receipt of its repeat, wakeups.receipt_text, t_attach_watch, t_write_knowledge,
 # t_write_skill). The calls record keeps them: keep_instruction and set_target whole (CALLS_KEPT_WHOLE), each other
-# write's first GOOGLE_CALL_KEEP characters. set_target's "I-<n> stands as:" is a change of an item, not its keeping.
+# write's first GOOGLE_CALL_KEEP characters. A change of an item, not its keeping, is set_target's "I-<n> stands as:"
+# and keep_instruction's "I-<n> already says this. It is for", with the same words for other agents.
 SWITCH_HEADS = {
-    "keep_instruction": re.compile(r"Kept as I-([1-9][0-9]*)\."),
+    "keep_instruction": re.compile(r"(?:Kept as I-([1-9][0-9]*)\.|I-([1-9][0-9]*) already says this\. It is for )"),
     "set_target": re.compile(r"(?:Kept as I-([1-9][0-9]*)\.|I-([1-9][0-9]*) stands as: )"),
     "set_duty": re.compile(r"(?:Saved R-([1-9][0-9]*) \(|R-([1-9][0-9]*) saved\.)"),
     "save_trigger": re.compile(r"(?:Created|Changed) trigger ([1-9][0-9]*) \(revision "),
@@ -1262,9 +1263,10 @@ def apart_switch_rows(t0):
       person's label, the author P-<id> that keep_instruction gives a person's wish after the switch, so that it steers
       only their sessions (standing_steers). The open tasks of no person that it steered are told that it no longer
       steers them (switch_unsteer_rows). One that is the person's own already changes nothing and is not named.
-      Nothing ends and nothing is deleted. A target of another author that such a session changed (set_target with
-      id) is only named. Its head "I-<n> stands as:" is also the answer to a report of progress alone, which the head
-      cannot tell apart, so such a target can be named for a progress report.
+      Nothing ends and nothing is deleted. An item that such a session only changed (a target with set_target and
+      id, or whom an item is for: standing_names_change) is only named. The head "I-<n> stands as:" is also the
+      answer to a report of progress alone, which the head cannot tell apart, so such a target can be named for a
+      progress report.
     - A duty that such a session created or changed is paused, with its watches (duty_state_rows, the hub's own pause;
       never a delete or a retire), an owner's duty too: it runs with the person's words. One that was paused already
       is named, and its active watches pause. A wake-up rule that such a session saved, created or changed, and one
@@ -1408,9 +1410,10 @@ def apart_switch_rows(t0):
             lines.append(f"{what}, kept from {switch_who(f['person'])} as the agent's own: "
                          + ("it now steers no session." if name == SWITCH_LEFT else
                             f"it is {name}'s own now, and steers only {name}'s sessions."))
-        elif r["kind"] == "target" and "changed" in f["how"]:
-            lines.append(f"{what}, changed from {switch_who(f['person'])}: it did not change. Read it: its number "
-                         f"or its words can be that person's.")
+        elif "changed" in f["how"]:
+            lines.append(f"{what}, changed from {switch_who(f['person'])}: it did not change. Read it: "
+                         + ("its number, its words or whom it is for" if r["kind"] == "target" else "whom it is for")
+                         + " can be that person's.")
         else:
             continue
         done.add(f"item:{item}")
