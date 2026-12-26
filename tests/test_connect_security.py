@@ -186,7 +186,8 @@ def load_tests(_loader, _tests, _pattern):
         own = [c for c in case.__mro__ if c.__module__ == __name__]
         return sorted({n for c in own for n in vars(c) if n.startswith("test_")})
     return unittest.TestSuite([case(n) for case in (GrantBypass, OldHelper, McpCallback, GoogleCallback,
-                                                    MicrosoftCallback, ReadLevel, CatalogGate) for n in names(case)])
+                                                    MicrosoftCallback, BoundCase, ReadLevel, CatalogGate)
+                               for n in names(case)])
 
 
 class Connected(test_mcp.HubSide):
@@ -626,7 +627,7 @@ class MicrosoftCallback(unittest.TestCase):
         for name in names:
             with self.subTest(name):
                 result = unittest.TestResult()
-                unittest.TestSuite([self.case(name)]).run(result)
+                self.case(name).run(result)     # not in a TestSuite: its end runs this module's cleanups
                 for _, text in result.failures + result.errors:
                     self.fail(text)
                 self.assertEqual((result.testsRun, result.skipped), (1, []))
@@ -650,6 +651,20 @@ class MicrosoftCallback(unittest.TestCase):
             case.assertEqual(case.finish(state, case.GOOD)[0], 200)
         self.case.test_identity = check
         self.run_bound(["test_identity"])
+
+
+class BoundCase(unittest.TestCase):
+    def test_a_bound_case_does_not_end_the_module(self):
+        """MicrosoftCallback.run_bound, also while no Microsoft part is there to bind. After the module's cleanups, the
+        next tests of this file would use the real home folder (leftovers.scratch_home)."""
+        ran, ended = [], []
+        callback = MicrosoftCallback("test_the_callback_s_rules")
+        callback.case = type("Bound", (unittest.TestCase,), {"__module__": __name__,
+                                                             "test_one": lambda case: ran.append(case)})
+        # a list of its own: a run that ends the module here must not take this file's scratch home away
+        with patch.object(unittest.case, "_module_cleanups", [(ended.append, ("ended",), {})]):
+            callback.run_bound(["test_one"])
+        self.assertEqual((len(ran), ended), (1, []))
 
 
 # ---- the level read, when it is there
@@ -821,10 +836,49 @@ class CatalogGate(unittest.TestCase):
         probe = Probe("runTest")
         result = unittest.TestResult()
         probe.run(result)       # not in a TestSuite: its end runs this module's cleanups, scratch_home's too
+        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)     # first: a skip can hide an error
         if result.skipped:
             self.skipTest(result.skipped[0][1])
-        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
         self.assertEqual(len(set(folders)), 2)
+        for folder in folders:
+            self.assertFalse(Path(folder).exists(), folder)
+
+    def test_a_catalog_install_that_fails_to_start_removes_its_temp_folder(self):
+        if not isinstance(self.at, CatalogInstall):
+            self.skipTest("only CatalogInstall owns a temp folder")
+        made = []
+
+        class Broken(CatalogInstall):
+            def restart(self):
+                made.append((self.folder, Path(self.folder).is_dir()))
+                raise RuntimeError("the proxy does not start")
+
+        with self.assertRaisesRegex(RuntimeError, "the proxy does not start"):
+            Broken()
+        (folder, was_there), = made
+        self.addCleanup(shutil.rmtree, folder, True)        # when this test fails, it leaves none either
+        self.assertTrue(was_there, folder)
+        self.assertFalse(Path(folder).exists(), folder)
+
+    def test_the_subtests_of_the_changed_schema_remove_their_temp_folders(self):
+        if not isinstance(self.at, CatalogInstall):
+            self.skipTest("only CatalogInstall owns a temp folder")
+        folders = []
+
+        class Noted(CatalogInstall):
+            def __init__(self):
+                super().__init__()
+                folders.append(self.folder)
+
+        result = unittest.TestResult()
+        with patch.dict(BIND, catalog=Noted):       # not in a TestSuite, as above
+            CatalogGate("test_a_changed_schema_switches_the_tool_off_and_says_so").run(result)
+        for folder in folders:
+            self.addCleanup(shutil.rmtree, folder, True)    # when this test fails, it leaves none either
+        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+        if result.skipped:
+            self.skipTest(result.skipped[0][1])
+        self.assertGreater(len(set(folders)), 1, "only setUp made an installation, and no subtest")
         for folder in folders:
             self.assertFalse(Path(folder).exists(), folder)
 

@@ -125,6 +125,8 @@ class Vault:
         with self.lock:
             for child, _, _ in self.children:
                 child.kill()
+        if self.thread.is_alive():
+            raise AssertionError("the stand-in vault's thread still runs 10 s after its close")
 
     def ops(self):
         return [request.get("op") for request in self.asked]
@@ -291,6 +293,7 @@ class ApiHelper(Capacity):
         try:
             for thread in self.threads:
                 thread.join(30)
+                self.assertFalse(thread.is_alive(), "a call of this test still runs after 30 s")
             for helper in self.helpers:         # each request thread sent its report, before the hub closes
                 until(lambda: helper.outside == 0, 30)
         finally:
@@ -610,6 +613,25 @@ class ApiHelper(Capacity):
                           [f"{ref}: request job {second}: HTTP 200"]))
 
 
+def wait_in_accept(thread, sock):
+    """Wait until `thread` sleeps in the kernel's accept() of `sock`. A close before that ends the thread on Linux too,
+    so a test of the close would show nothing. Where the system does not say in which call a thread sleeps (macOS, which
+    has no /proc), there is no wait: on macOS a close alone ends an accept()."""
+    calls = {"x86_64": ("43", "288"), "aarch64": ("202", "242")}.get(os.uname().machine)     # accept and accept4
+    path = f"/proc/self/task/{thread.native_id}/syscall"
+    if not calls or not os.path.exists(path):
+        return
+    end = time.monotonic() + 10
+    while True:
+        with open(path, encoding="ascii") as f:
+            now = f.read().split()          # the call that it sleeps in, then the call's arguments; or "running"
+        if now[0] in calls and int(now[1], 16) == sock.fileno():
+            return
+        if time.monotonic() > end:
+            raise AssertionError(f"the stand-in server's thread is not in accept() after 10 s: {now[:2]}")
+        time.sleep(0.005)
+
+
 class StandIn(unittest.TestCase):
     def test_a_closed_vault_takes_no_connection_of_a_later_test(self):
         """Its thread ends with it. A thread that went on in accept() answered in place of a later test's vault, and
@@ -617,10 +639,11 @@ class StandIn(unittest.TestCase):
         folder = Path(tempfile.mkdtemp(prefix="fa-"))
         self.addCleanup(shutil.rmtree, folder, True)
         vault = Vault(str(folder / "v.sock"))
+        self.addCleanup(vault.close)                        # it closes the vault once more, as a test and its cleanup do
+        wait_in_accept(vault.thread, vault.sock)
         self.assertTrue(vault.thread.is_alive())
         vault.close()
         self.assertFalse(vault.thread.is_alive())
-        vault.close()                                       # a test that closed it, and then its cleanup
 
 
 class Reports(unittest.TestCase):

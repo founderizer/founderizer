@@ -441,12 +441,16 @@ SERVER_ENDS = ("server exited", "lost server")
 # list. Only an answer on this process's own socket sets the pid, so the server of another socket is never meant. A
 # process that starts while the socket is gone knows no pid yet, and reads "no server".
 HIDDEN = "the tmux server runs, but its socket is gone"
-SERVER = {"pid": None, "told": False}       # told: that server was told to make its socket again (ask_session)
+# told: that server was told to make its socket again (ask_session); start: its start (own_server)
+SERVER = {"pid": None, "start": None, "told": False}
 
 
 def server_answered(pid):
     """Remember the server that answered now: its #{pid}, as tmux printed it."""
-    SERVER.update(pid=int(pid) if pid.strip().isdigit() else None, told=False)
+    pid, start = int(pid) if pid.strip().isdigit() else None, None
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        start = pid and start_of(pid)
+    SERVER.update(pid=pid, start=start, told=False)
 
 
 def server_runs():
@@ -535,6 +539,216 @@ def score_server(session):
             f.write(str(SESSION_OOM_SCORE))
     except (OSError, ValueError):
         pass
+
+
+# **A command that the system ends for lack of memory ends alone, and its session goes on.** tmux (since 3.4) gives each
+# window a scope of its own in the user's systemd: tmux-spawn-<uuid>.scope. By systemd's default (OOMPolicy=stop) the
+# end of one process for lack of memory ends its whole scope: a test that took too much memory ended the agent's program
+# beside it, and the task started again (20 windows of 14 tasks from 12 to 22 December 2026). With WINDOW_RULE the
+# session goes on and reads how its command ended. The limits are the kernel's and stay as they are, and so does its
+# choice: the largest process of all that share the full limit, in whichever window it runs. What is left of a window
+# whose own program ended is then the helper's to end (Helper.sweep_killed).
+#
+# The rule is one drop-in for each unit whose name begins with "tmux-spawn-", in the runtime folder of this user's
+# systemd: nothing of it is in a home, and the next start of the server clears it. Before that it goes together with the
+# code that has it (Helper.settle_rule), and by hand, as its own text says, where no helper ran when that code went, or
+# where one started again at once. Each checkout has a file of its own, so none takes away or puts back another's: the
+# rule holds while one of them has it. systemd has the key for a scope since 253. The tmux of each supported system with
+# an older one (Ubuntu 22.04, Debian 12) makes no scopes, so nothing changes there.
+WINDOW_RULE_FOLDER = "tmux-spawn-.scope.d"
+WINDOW_RULE = "# Founderizer writes this file (fleet.py set_window_rule) at each start of this user's helper.\n" \
+              "# To undo it: delete it, then run  systemctl --user daemon-reload\n" \
+              "[Scope]\nOOMPolicy=continue\n"
+WINDOW_RULE_WAIT = 40   # seconds for another process of this user to finish with the rule: more than systemctl_user's
+WINDOW_RULE_AGAIN = 10  # seconds between two tries of a rule that systemd did not read (Helper.sweep_rule)
+# where tmux puts a window's scope: in app.slice/app-tmux.slice (3.4), in app.slice (3.6), or in no slice at all
+WINDOW_SCOPES = ("*.slice/*.slice/tmux-spawn-*.scope", "*.slice/tmux-spawn-*.scope", "tmux-spawn-*.scope")
+WINDOWS_EVERY = 1       # seconds between two looks for new windows (learn_windows)
+KILLED_EVERY = 0.2      # seconds between two looks for what is left (Helper.keep_looking)
+LEFT_GRACE = 5          # seconds between the SIGTERM and the SIGKILL to what is left, as in end_processes
+PINS_AT_ONCE = 200      # processes that signal_scope holds open at a time: a program may often open 1,024 files only
+
+
+def window_rule_name():
+    """The file of this checkout's WINDOW_RULE."""
+    return f"50-fleet-memory-{hashlib.sha256(os.path.realpath(KIT).encode()).hexdigest()[:12]}.conf"
+
+
+@contextlib.contextmanager
+def window_rule_folder():
+    """The folder where this user's systemd reads WINDOW_RULE, open, and for one process and one thread at a time.
+    Each step to it is opened without following a link and has to be this user's, so nothing is written or removed
+    anywhere else. Raises OSError, also when another one keeps it for WINDOW_RULE_WAIT seconds."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    at = os.open(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", flags)
+    try:
+        for part in (None, "systemd", "user", WINDOW_RULE_FOLDER):
+            if part:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=at)
+                below = os.open(part, flags, dir_fd=at)
+                os.close(at)
+                at = below
+            found = os.fstat(at)
+            if found.st_uid != os.getuid() or not part and found.st_mode & 0o022:
+                raise PermissionError(errno.EPERM, "not a folder of this user alone", part)
+        deadline = time.monotonic() + WINDOW_RULE_WAIT
+        while True:
+            try:
+                fcntl.flock(at, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+            time.sleep(0.1)
+        yield at
+    finally:
+        os.close(at)                # and with it the lock
+
+
+def set_window_rule(has_code, again):
+    """This checkout's WINDOW_RULE is there when has_code() says that its code has the rule, and else it goes; then
+    systemd reads that, and the windows that run already follow it too. `again`: systemd reads it also when the file is
+    as it should be. (what has_code said, or None where it was not asked or failed; True or False: systemd read it, or
+    None where there was nothing to do.) has_code is asked while no other one can change the rule, so an answer from
+    before another one's change never undoes that change."""
+    has, name = None, window_rule_name()
+    try:
+        with window_rule_folder() as folder:
+            has = has_code()
+            there = name in os.listdir(folder)
+            if has == there and not again:
+                return has, None
+            if has:                 # a new file of its own name first: what is behind a link stays as it is
+                new = f".{name}.{secrets.token_hex(8)}"
+                fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                             dir_fd=folder)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(WINDOW_RULE)
+                    os.rename(new, name, src_dir_fd=folder, dst_dir_fd=folder)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.unlink(new, dir_fd=folder)
+                    raise
+            elif there:
+                os.unlink(name, dir_fd=folder)
+            return has, systemctl_user("daemon-reload")[0] == 0
+    except OSError:
+        return has, False
+
+
+def stat_field(pid, field):
+    """One number of the kernel's line on process `pid` (`field` as in proc_pid_stat(5), from 4 on). None when the
+    process ended, or is not this user's to see (hidepid); each other failure to read it raises OSError."""
+    try:
+        with open(os.path.join(PROC, str(pid), "stat"), "rb") as f:
+            return int(f.read().rpartition(b")")[2].split()[field - 3])     # the name before ")" can hold spaces
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def parent_of(pid):
+    """The pid of the parent of process `pid`, or None (stat_field)."""
+    return stat_field(pid, 4)
+
+
+def start_of(pid):
+    """When process `pid` started, in the kernel's ticks, or None (stat_field): a later one with its number has
+    another."""
+    return stat_field(pid, 22)
+
+
+def own_server():
+    """The pid of the tmux server that answered this helper last, while that very process runs: its number and its
+    start. None when it ended, whatever has its number by now, and where one of the two cannot be read."""
+    known = dict(SERVER)
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        if known["start"] is not None and start_of(known["pid"]) == known["start"]:
+            return known["pid"]
+    return None
+
+
+def memory_ran_out(folder):
+    """True when the system ended a process of the kernel's group `folder`, or of a group in it, for lack of memory
+    (oom_kill of its memory.events). False too where that cannot be read: such a group ended."""
+    try:
+        with open(os.path.join(folder, "memory.events"), encoding="ascii") as f:
+            return re.search(r"(?m)^oom_kill [1-9]", f.read()) is not None
+    except OSError:
+        return False
+
+
+def scope_pids(folder):
+    """The processes in the scope `folder`, by the kernel's own list: one that hides itself from /proc is in it, and so
+    is one in a group in the scope. Each is in it once, also one that moved to another group while the lists were read.
+    Raises OSError or ValueError when it cannot be read."""
+    pids = {}
+    for name in glob.glob(os.path.join(folder, "**", "cgroup.procs"), recursive=True):
+        with open(name, encoding="ascii") as f:
+            pids.update((int(pid), None) for pid in f.read().split() if pid != "0")     # 0: one that has no pid here
+    return list(pids)
+
+
+def learn_windows(own):
+    """Add each new window of this helper's own tmux server to `own`, {the kernel's folder of its scope: a pidfd of the
+    window's own program}: that program is the child of the server in the scope. It is taken only when it still runs
+    after its parent and its scope were read, and the server too, so both are of that very process. A scope of which one
+    of these is not sure is not added: another server's window, one whose own program ended before, and one that cannot
+    be read or that hides its own program."""
+    server, me = own_server(), os.getuid()
+    if not server:
+        return
+    group = os.path.join(lifecycle.USER_SLICE, f"user-{me}.slice", f"user@{me}.service")
+    for folder in [folder for scopes in WINDOW_SCOPES for folder in glob.glob(os.path.join(group, scopes))]:
+        if folder in own:
+            continue
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            for pid in scope_pids(folder):
+                if parent_of(pid) != server:
+                    continue
+                fd = os.pidfd_open(pid)
+                try:
+                    if parent_of(pid) == server and pid in scope_pids(folder) and not pid_exited(fd) \
+                            and own_server() == server:
+                        own[folder], fd = fd, None
+                        break
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+
+
+def signal_scope(folder, sign):
+    """Send `sign` to each process in the scope `folder`, and return how many that were. They are pinned first,
+    PINS_AT_ONCE at a time, and the list is read once more after that: a number that another process has by now is not
+    in it, and one that a process gets later is not the pinned one. None, and no signal from then on, where this helper
+    itself, its tmux server or a program that the server started is among them. The server is the one that answered
+    last, by its number alone: what cannot be read of it (own_server) never makes it one that ended. And none where no
+    server is known. Raises OSError or ValueError when one of them cannot be read or pinned."""
+    def lives(listed, asked):
+        server = SERVER["pid"]
+        return server is None or os.getpid() in listed or server in listed \
+            or any(parent_of(pid) == server for pid in asked)
+    pids, count = scope_pids(folder), 0
+    if lives(pids, pids):
+        return None
+    for at in range(0, len(pids), PINS_AT_ONCE):
+        fds = {}
+        try:
+            for pid in pids[at:at + PINS_AT_ONCE]:
+                with contextlib.suppress(ProcessLookupError):
+                    fds[pid] = os.pidfd_open(pid)
+            still = set(scope_pids(folder))
+            if lives(still, fds):
+                return None
+            for fd in [fd for pid, fd in fds.items() if pid in still]:
+                count += 1
+                with contextlib.suppress(OSError):      # it ended, or is not this user's to end
+                    signal.pidfd_send_signal(fd, sign)
+        finally:
+            for fd in fds.values():
+                os.close(fd)
+    return count
 
 
 SOCKET_WAIT = 5         # seconds for a server to make its socket again, or to end
@@ -11973,6 +12187,123 @@ class Helper:
         them is left; False where systemd has not said that a unit ended, and then the sweep tries again."""
         return steps_end(task, attempt)
 
+    def own_windows(self):
+        """True where this helper looks after WINDOW_RULE: on Linux, where a process can be pinned (pidfd), and as its
+        agent's own OS user (own_user), because the rule and the scopes are that user's."""
+        return sys.platform.startswith("linux") and hasattr(os, "pidfd_open") \
+            and hasattr(signal, "pidfd_send_signal") and self.own_user()
+
+    def guard_windows(self):
+        """WINDOW_RULE, and the two threads that keep it (sweep_rule) and that end what is then left of a window
+        (sweep_killed): two, because systemd's answer can take long while the memory is short. The rule is here too
+        only what the checkout's code says (rule_in_checkout): that code can be older by now than this helper's own."""
+        if not self.own_windows():
+            return
+        self.rule_unread = not set_window_rule(self.rule_in_checkout, True)[1]
+        self.rule_at = time.monotonic()
+        if self.rule_unread:
+            self.say("systemd did not read the rule for a lack of memory: until a later try works, a command that the "
+                     "system ends for it can still end its whole session")
+        for name, look in (("killed-windows", self.sweep_killed), ("window-rule", self.sweep_rule)):
+            threading.Thread(target=self.keep_looking, args=(look,), name=name, daemon=True).start()
+
+    def keep_looking(self, look):
+        """A thread that runs `look` every KILLED_EVERY seconds for the life of the helper. Not in the helper's loop,
+        whose step can take minutes: what is left of a window keeps the memory that was short."""
+        while True:
+            time.sleep(KILLED_EVERY)
+            with contextlib.suppress(Exception):        # the next look tries again
+                look()
+
+    def sweep_killed(self):
+        """**Nothing is left of a window whose own program ended, once the system ended something in it for lack of
+        memory.** Since WINDOW_RULE systemd leaves such a rest alone, for example a test in a group of its own that
+        keeps the memory that was short, or an AI program whose runner is gone. So the helper ends each process of the
+        window's scope itself: SIGTERM at the first look that finds it, and SIGKILL at each look from LEFT_GRACE seconds
+        later on. It starts no program for that and asks neither systemd nor the hub nor tmux, which can take long, or
+        fail, while the memory is short.
+
+        **Only a window that is surely this helper's, and only once its own program surely ended**: the helper pinned
+        that program while it ran (learn_windows), so no number that is used again and no change of the tmux server
+        makes a living window look like a rest. A task's window, a chat's, a conversation's and the manager's are all
+        the same to it. Every other scope stays as it is: a window of another tmux server, and one whose own program
+        ended while no helper ran or in the moment before the first look at it (WINDOWS_EVERY). A rest that cannot be
+        ended for LEFT_GRACE seconds is said once."""
+        own, told = self.__dict__.setdefault("own_scopes", {}), self.__dict__.setdefault("killed_told", {})
+        failed = self.__dict__.setdefault("killed_failed", {})      # {folder: since when, or None once that is said}
+        now = time.monotonic()
+        if now - self.__dict__.get("windows_at", -WINDOWS_EVERY) >= WINDOWS_EVERY:
+            self.windows_at = now
+            learn_windows(own)
+        for folder, fd in list(own.items()):
+            if not pid_exited(fd):
+                continue
+            with contextlib.suppress(OSError, ValueError, IndexError):      # the next look tries again
+                try:
+                    os.stat(folder)
+                except FileNotFoundError:           # systemd cleared it, and no other window ever has its name
+                    os.close(own.pop(folder))
+                    told.pop(folder, None)
+                    failed.pop(folder, None)
+                    continue
+                if not memory_ran_out(folder) or folder in told and now - told[folder] < LEFT_GRACE:
+                    continue
+                try:
+                    count = signal_scope(folder, signal.SIGKILL if folder in told else signal.SIGTERM)
+                    failed.pop(folder, None)
+                except (OSError, ValueError, IndexError) as e:
+                    since = failed.setdefault(folder, now)
+                    if since is not None and now - since >= LEFT_GRACE:     # one read can fail as a process ends
+                        failed[folder] = None
+                        self.say(f"{os.path.basename(folder)}: the system ended a process in it for lack of memory, "
+                                 f"and what is left in it could not be ended yet: {e!r}. It is tried again")
+                    continue
+                if count and folder not in told:
+                    told[folder] = now
+                    self.say(f"{os.path.basename(folder)}: the system ended a process in it for lack of memory, and "
+                             f"its session is over: what is left in it is ended (processes: {count})")
+
+    def rule_in_checkout(self):
+        """True when the checkout's code has WINDOW_RULE now. Raises OSError when it cannot be read."""
+        with open(os.path.join(KIT, "fleet.py"), encoding="utf-8", errors="replace") as f:
+            return WINDOW_RULE_FOLDER in f.read()
+
+    def settle_rule(self):
+        """**WINDOW_RULE is there as long as the checkout's code has it.** Code without it (a release that takes it
+        back) does not end what is left of a window either: then the rule goes, and systemd ends such a window whole
+        again. It comes back with the code: a session that works in this checkout can have put an older file there. A
+        change that failed, or that systemd did not read, is said once and stays open (rule_unread)."""
+        if not self.own_windows():
+            return
+        open_before = self.__dict__.get("rule_unread", False)
+        has, read = set_window_rule(self.rule_in_checkout, open_before)
+        if read is None:
+            return
+        self.rule_unread = not read
+        if has is not None and (read or not open_before):
+            self.say(f"the checkout's code has {'the' if has else 'no'} rule for a lack of memory, so the rule "
+                     f"{'comes back' if has else 'goes'}" + ("" if read else ", but that failed: it is tried again"))
+
+    def sweep_rule(self):
+        """settle_rule, once after each change of the checkout's code, whatever moved it: a task's start
+        (sync_checkout), an installer, a person or a session; and every WINDOW_RULE_AGAIN seconds while a change is
+        open (rule_unread). Not while the time of the file is within 2 seconds of now: one that git still writes does
+        not have all its lines."""
+        at, now = os.stat(os.path.join(KIT, "fleet.py")).st_mtime, time.monotonic()
+        if abs(time.time() - at) <= 2:
+            return
+        again = self.__dict__.get("rule_unread") and now - self.__dict__.get("rule_at", now) >= WINDOW_RULE_AGAIN
+        if at != self.__dict__.get("rule_seen") or again:
+            self.rule_at = now
+            self.settle_rule()
+            self.rule_seen = at
+
+    def start_again(self):
+        """The restart that an update asks for (Lifecycle.apply), once the checkout moved. First settle_rule, because
+        sweep_rule's next look can come too late for it. True when the restart was asked for."""
+        self.settle_rule()
+        return self.lifecycle.restart_service()
+
     def sweep_steps(self):
         """**No browser step outlives its session** (B5 piece 4): at each poll, each step whose task is not open, or
         whose task's window is gone or runs another attempt, ends (step_end). At the first poll of each start of
@@ -20834,6 +21165,7 @@ def cmd_run(args):
     claim_checkout(agent)
     h = Helper(agent, conf)
     threading.Thread(target=empty_trash, args=(agent,), name="empty-trash", daemon=True).start()
+    h.guard_windows()               # before its first window; the windows that run already get the rule here
     if not ensure_session(h.session):
         score_server(h.session)     # a server from before this helper: each window that it starts from now on
     # The helper's start runs the manager session once. With a key it needs its credential, so the start waits in the
@@ -20862,6 +21194,7 @@ def cmd_run(args):
                             read_key=lambda: account_key(agent, conf),    # the key of a model account, for its check
                             places=lambda: h.browser_places,    # D6: its server's browser places, by the hub
                             ended=collector.sign_in_ended,      # a sign-in that the provider ended is none
+                            restart=h.start_again,
                             hub=HUB, kit_lock=h.kit_lock)       # serialize checkout take() with send_outputs
     collector.over_changed = h.lifecycle.report_soon    # and the account read's new word on it is reported at once
     threading.Thread(target=h.lifecycle.run_forever, name="machine-status", daemon=True).start()

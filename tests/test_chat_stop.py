@@ -2455,9 +2455,9 @@ class TempCleanup(unittest.TestCase):
         probe = Probe("runTest")
         result = unittest.TestResult()
         probe.run(result)       # not in a TestSuite: its end runs this module's cleanups, scratch_home's too
+        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)     # first: a skip can hide an error
         if result.skipped:
             self.skipTest(result.skipped[0][1])
-        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
         self.assertEqual(len(set(folders)), 2)
         for folder in folders:
             self.assertFalse(os.path.exists(folder), folder)

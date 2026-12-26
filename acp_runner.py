@@ -1227,6 +1227,8 @@ class Runner:
                     self.records.send()
                     print("Fleet: waiting for the helper's signal that the agent's tools are there", flush=True)
                     if self.next_line(until=self.unlisted) is None:
+                        if self.client.proc.poll() is not None and not self.stopping.is_set():
+                            raise Ended("the agent ended before its tools were there")
                         text = None
                     elif self.adapter.settle:
                         self._wait_settle(self.adapter.settle)     # the program's own last step has no sign
@@ -1279,6 +1281,9 @@ class Runner:
                 self._flush_signals()
                 if self.stopping.is_set():
                     break
+                if self.client.proc.poll() is not None:
+                    self.log.write("error", text="the agent ended before its next prompt went")
+                    break                   # as in next_line: a turn could only fail now
                 self.state.set(state="running")
                 self.log.write("prompt", text=shown, bytes=len(text.encode("utf-8")))
                 print("Fleet: the agent is working. Ctrl-C stops the turn.", flush=True)
@@ -1427,7 +1432,9 @@ class Runner:
     def next_line(self, until=None):
         """The next prompt: the next typed line, and every line already queued behind it, as one prompt (plan C5).
         Lines that waited while a turn ran each asked for a read, so one turn reads them all. until: a
-        threading.Event that ends the wait with None, as a stop does."""
+        threading.Event that ends the wait with None, as a stop does. None too once the program ended: between two
+        turns nothing else says so. A line that comes then runs no turn, which could only fail: what it asks to read
+        stays unread in the hub, and the next session reads it."""
         while not self.stopping.is_set() and not (until is not None and until.is_set()):
             self._flush_signals()
             if self.stopping.is_set():
@@ -1435,7 +1442,12 @@ class Runner:
             try:
                 line = self.lines.get(timeout=0.1)
             except queue.Empty:
-                continue
+                line = ""
+            if self.client.proc.poll() is not None:
+                self._flush_signals()       # a window that closes ends its program too, and that is no fault
+                if not self.stopping.is_set():
+                    self.log.write("error", text="the agent ended while its session waited for a line")
+                return None
             if line is None:
                 return None
             if not line.strip():

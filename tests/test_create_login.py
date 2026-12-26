@@ -2,8 +2,10 @@
 save_key: that vault reads a key from one field of a Chrome page and saves it the same way. The hub side through the
 real tools, owner routes and helper routes; the helper side with a stand-in vault. In-process hub and temporary Git
 repositories. No vault, no browser, no real login and no AI call."""
+import contextlib
 import hashlib
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -255,10 +257,11 @@ class CreateLogin(Capacity):
         head = self.sha()
         hub.CFG["job_wait"] = 5
         seen, failed = [], []
-        thread = threading.Thread(target=self.machine, args=(RID, "create", seen, failed))
+        thread = threading.Thread(target=self.machine, args=(RID, "create", seen, failed), daemon=True)
         thread.start()
         text, error = self.ask()
-        thread.join()
+        thread.join(60)
+        self.assertFalse(thread.is_alive(), "the machine's thread still runs after 60 s")
         self.assertEqual(failed, [])
         self.assertEqual((text, error), (
             f'Saved a new login as {MADE} ("Shop newsletter"). The vault made its password; you never see it. Nothing '
@@ -674,10 +677,11 @@ class SaveKey(CreateLogin):
         head = self.sha()
         hub.CFG["job_wait"] = 5
         seen, failed = [], []
-        thread = threading.Thread(target=self.machine, args=(KID, "capture", seen, failed))
+        thread = threading.Thread(target=self.machine, args=(KID, "capture", seen, failed), daemon=True)
         thread.start()
         text, error = self.save()                           # the machine answers while the tool waits
-        thread.join()
+        thread.join(60)
+        self.assertFalse(thread.is_alive(), "the machine's thread still runs after 60 s")
         self.assertEqual(failed, [])
         self.assertEqual((text, error), (
             f'Saved the key as {MADE} ("Shop API key"). The vault read it from the page; its value did not pass the hub. '
@@ -877,6 +881,25 @@ class SaveKey(CreateLogin):
         self.assertEqual(self.opens(self.sign_in_job(), creation=1)[0], 200)    # and used in this task
 
 
+def wait_in_accept(thread, sock):
+    """Wait until `thread` sleeps in the kernel's accept() of `sock`. A close before that ends the thread on Linux too,
+    so a test of the close would show nothing. Where the system does not say in which call a thread sleeps (macOS, which
+    has no /proc), there is no wait: on macOS a close alone ends an accept()."""
+    calls = {"x86_64": ("43", "288"), "aarch64": ("202", "242")}.get(os.uname().machine)     # accept and accept4
+    path = f"/proc/self/task/{thread.native_id}/syscall"
+    if not calls or not os.path.exists(path):
+        return
+    end = time.monotonic() + 10
+    while True:
+        with open(path, encoding="ascii") as f:
+            now = f.read().split()          # the call that it sleeps in, then the call's arguments; or "running"
+        if now[0] in calls and int(now[1], 16) == sock.fileno():
+            return
+        if time.monotonic() > end:
+            raise AssertionError(f"the stand-in server's thread is not in accept() after 10 s: {now[:2]}")
+        time.sleep(0.005)
+
+
 class HelperSide(unittest.TestCase):
     """fleet.py: the helper passes a job number to the vault and gets a name back. A stand-in vault on a socket."""
     def setUp(self):
@@ -893,11 +916,11 @@ class HelperSide(unittest.TestCase):
         fleet.write_private(fleet.key_file("mac"), "k" * 43 + "\n")
 
     def vault(self, answer, status=None):
-        """A vault that answers status, and one other request with `answer` (None: it closes without a word)."""
+        """A vault that answers status, and one other request with `answer` (None: it closes without a word).
+        Returns its socket and its thread, which the test's cleanup ends."""
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(self.sock)
         server.listen(4)
-        self.addCleanup(server.close)
 
         def serve():
             while True:
@@ -913,7 +936,27 @@ class HelperSide(unittest.TestCase):
                         if request["op"] == "status" else answer
                     if reply is not None:
                         conn.sendall((json.dumps(reply) + "\n").encode())
-        threading.Thread(target=serve, daemon=True).start()
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(self.close_vault, server, thread)
+        return server, thread
+
+    def close_vault(self, server, thread):
+        # On Linux a close alone leaves the accept() of serve() running, and it then takes the connections of a later
+        # test's socket that gets the same descriptor number (#531): the shutdown ends it. On macOS a shutdown of a
+        # listener is an error, and the close is enough.
+        with contextlib.suppress(OSError):
+            server.shutdown(socket.SHUT_RDWR)
+        server.close()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the stand-in vault's thread still runs 10 s after its close")
+
+    def test_a_closed_stand_in_vault_ends_its_thread(self):
+        server, thread = self.vault({"ok": True, "v": 2, "job": 7, "login": MADE})
+        wait_in_accept(thread, server)
+        self.assertTrue(thread.is_alive())
+        self.close_vault(server, thread)
+        self.assertFalse(thread.is_alive())                         # and the test's cleanup closes it once more
 
     def test_only_a_job_number_goes_to_the_vault_and_only_a_name_comes_back(self):
         self.vault({"ok": True, "v": 2, "job": 7, "login": MADE.upper().replace("BWS", "bws")})
