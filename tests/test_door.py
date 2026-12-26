@@ -4836,6 +4836,66 @@ class GitHubFacts(DoorCase):
                 f"it.", ""])
         self.assertEqual(self.gitops("list", "apps/x"), "failed: apps/x is no folder at HEAD")
 
+    def test_a_single_file_that_the_door_holds_back_by_its_path_gives_no_text_in_any_form(self):
+        """A password as plain text has no form that the filter knows, so read, list and find gave such a file. The door
+        holds one file back by its path (door_targets.HELD_PATHS, B-1129): read refuses it before it asks GitHub for it,
+        list and find name it nowhere and count it with the files that they leave out, also where a folder holds nothing
+        else (the commit that takes it away: Prunes). The file beside it still comes, a path that is not exactly the one
+        is not held, and a path below Secrets/ is refused as before. The bugs: its text, a line or its name in an
+        answer, or a listing that says that its folder is not there."""
+        held, beside = "live/proxy/password", "live/proxy/squid.conf"
+        near = ("live/proxy/password.md", "live/proxy/Password", "live/proxy2/password", "proxy/password")
+        tree = {held: "word-held\n", beside: "http_port 3128  # word-beside\n", "live/alone/password": "word-alone\n",
+                "live/Secrets/password": "word-secrets\n", **{path: "word-near\n" for path in near}}
+        self.head_tarball(tree)
+        digests = frozenset(hashlib.sha256(path.encode()).hexdigest() for path in (held, "live/alone/password"))
+        patcher = patch.object(door_targets, "HELD_PATHS", digests, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        why = "failed: {} is held back: the door gives nothing of this file"
+        for args in (("read", held), ("list", held), ("find", "word-held", held)):
+            with self.subTest(args=args):
+                before = len(self.calls)
+                self.assertEqual(self.gitops(*args), why.format(held))
+                self.assertFalse([url for _m, url, _d in self.calls[before:] if "/contents/" in url])
+        self.assertEqual(self.gitops("read", beside), tree[beside])
+        for path in near:
+            with self.subTest(near=path):
+                self.assertEqual(self.gitops("read", path), tree[path])
+        left = "1 more file {} is left out: read does not give it (a file that the filter keeps back, a link, or a " \
+               "file of over 1 MB).\n"
+        self.assertEqual(self.gitops("list", "live/proxy"), "live/proxy/Password\nlive/proxy/password.md\n"
+                         "live/proxy/squid.conf\n" + left.format("below live/proxy"))
+        self.assertEqual(self.gitops("list", "live/alone"), "No file below live/alone is one that read gives.\n" +
+                         left.format("below live/alone"))
+        self.assertEqual(self.gitops("find", "word-beside", "live/proxy"), f"{beside}:1: {tree[beside]}"
+                         "1 more file below live/proxy was not searched: read does not give it.\n")
+        for folder in ((), ("live",), ("live/proxy",), ("live/alone",)):
+            nothing = self.gitops("find", "no-file-holds-this", *folder)
+            for word in ("word-held", "word-alone"):
+                with self.subTest(word=word, folder=folder):
+                    self.assertEqual(self.gitops("find", word, *folder), nothing)
+            for said in (nothing, self.gitops("list", *folder)):
+                self.assertFalse([line for line in said.split("\n") if line.startswith((held + ":", "live/alone/"))
+                                  or line == held], said)
+        self.assertEqual(self.gitops("read", "live/Secrets/password"),
+                         "failed: live/Secrets/password is a secret path of the GitOps repository")
+        self.assertEqual(self.gitops("list", "live/Secrets"), "failed: each path below live/Secrets is a secret path "
+                         "of the GitOps repository or in the exposure register")
+        # the render box asks the same rule (door_render.closed): a chart or a folder that can read the file is closed
+        self.assertEqual([door_render.hidden_path(path, []) for path in (held, beside) + near],
+                         [True] + [False] * (1 + len(near)))
+
+    def test_the_shipped_door_holds_back_one_path_by_its_digest(self):
+        """The code holds the path by a SHA-256, because no published byte names it, and it is none of the tests' paths:
+        with the table as it ships, a file of another folder that is named password comes as before (the names are the
+        second part of B-1129)."""
+        self.assertIsInstance(door_targets.HELD_PATHS, frozenset)
+        self.assertEqual(len(door_targets.HELD_PATHS), 1)
+        self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in door_targets.HELD_PATHS))
+        self.head_tarball({"live/proxy/password": "word-plain\n"})
+        self.assertEqual(self.gitops("read", "live/proxy/password"), "word-plain\n")
+
     def test_a_listing_and_a_search_stop_at_their_limits(self):
         """2000 names at most and 200 lines, each with the count of the rest, and each line cut to 200 characters
         around the words, a cut marked, with each character that is not printable shown as U+FFFD, so that no line of a
@@ -5396,6 +5456,61 @@ class Prunes(Signed, DoorCase):
         self.assertIn("own call, which it answers for: a prune in shop of what its own commits",
                       self.door.record.after(0)[-1]["why"])
         self.assertEqual(json.loads(slurp(self.root + door.REMOVED_FILE, "r"))["one-org/cluster"], {})
+
+    def test_a_file_that_the_door_holds_back_goes_in_a_commit_that_only_deletes_and_in_no_other(self):
+        """A file of door_targets.HELD_PATHS can be taken out of the repository through the door (B-1129): a commit that
+        sends no byte at all may delete it, alone or with other files, and neither its answer nor the door's record
+        holds a word or the size of the file. Each commit that writes it is refused, also where another file goes, and
+        so is each that deletes it and writes another file, which could be its new name or a copy. The bugs: a delete
+        that is refused, a text of the owner's file in the answer, a new text at the path, or a rule of Secrets/, of
+        _config/ or of the exposure register that a delete now passes."""
+        held, other, new = "live/proxy/password", "apps/shop/old.yaml", "live/proxy/password-2"
+        text = "word-held\n" * 777
+        self.head(held, text)
+        self.head(other, OLD_CONFIG)
+        secret = ["live/Secrets/password", "live/_config/password", "apps/legacy/password"]
+        digests = frozenset(hashlib.sha256(path.encode()).hexdigest() for path in [held] + secret)
+        patcher = patch.object(door_targets, "HELD_PATHS", digests, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        def push(files, mode="100644"):
+            self.calls.clear()
+            return self.call(ONE, "gitops:one-org/cluster", "push", content=json.dumps({"message": "m", "files": [
+                {"path": path, "delete": True} if data is None else
+                {"path": path, "mode": mode, "content": base64.b64encode(data.encode()).decode()}
+                for path, data in files]}).encode())
+        no = f"{held} is held back: the door gives nothing of this file"
+        for what, files, mode in (("a new text", [(held, "new\n")], "100644"),
+                                  ("the same text", [(held, text)], "100644"),
+                                  ("another mode", [(held, text)], "100755"), ("no text", [(held, "")], "100644"),
+                                  ("a new text, and a delete", [(held, "new\n"), (other, None)], "100644"),
+                                  ("a delete, and a new text", [(other, None), (held, "new\n")], "100644"),
+                                  ("a new name", [(held, None), (new, text)], "100644"),
+                                  ("a new name, first", [(new, text), (held, None)], "100644"),
+                                  ("gone, with an empty file", [(held, None), (new, "")], "100644")):
+            with self.subTest(refused=what):
+                got = push(files, mode)
+                self.assertEqual((got["ok"], got["kind"], got["why"]), (False, "refused", no), got)
+                self.assertFalse([url for method, url, _d in self.calls if method != "GET"])
+        for path, why in zip(secret, ["is a secret path of the GitOps repository"] * 2 +
+                             ["is in the exposure register"]):
+            with self.subTest(still=path):
+                self.assertEqual(push([(path, None)])["why"], f"{path} {why}")
+        for what, files in (("alone", [(held, None)]), ("with another", [(other, None), (held, None)])):
+            with self.subTest(taken=what):
+                got = push(files)
+                self.assertEqual((got["ok"], got["kind"]), (True, "own"), got)
+                line = self.door.record.after(0)[-1]
+                self.assertEqual((line["outcome"], line["why"]), (
+                    "done", f"ops-one's own call, which it answers for: {files[0][0]} is deleted"), line)
+                sent = [data for method, url, data in self.calls if method == "POST" and url.endswith("/git/trees")]
+                self.assertEqual([entry for tree in sent for entry in tree["tree"]], [
+                    {"path": path, "mode": "100644", "type": "blob", "sha": None} for path, _data in files])
+                self.assertFalse([url for _m, url, _d in self.calls if url.endswith("/git/blobs")])
+                for said in (json.dumps(got), json.dumps(line)):
+                    self.assertNotIn("word-held", said)
+                    self.assertNotIn(str(len(text)), said)
 
     def test_a_skipped_job_is_not_read_and_a_log_that_comes_late_is_read_again(self):
         "12 November 2026, the first live listing: the skipped sync job has no log, and GitHub answered 404 for it."
@@ -10016,12 +10131,18 @@ class Rendered(RenderCase):
             "    path: monitoring/stack\n", "    path: monitoring/stack\n    helm:\n      parameters:\n"
             f"        - name: image.tag\n          value: {token}\n")
         sub = {"monitoring/stack/files/db.yaml": f"kind: Secret\nstringData:\n  pw: {token}\n"}
+        one = "monitoring/stack/files/password"
+        patcher = patch.object(door_targets, "HELD_PATHS", frozenset({hashlib.sha256(one.encode()).hexdigest()}),
+                               create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         live = CLUSTER["_config/cluster/stack-argocd.yaml"].replace(
             "    path: monitoring/stack\n", "    path: monitoring/stack\n    helm:\n      valueFiles:\n"
             "        - ../../values/live.yaml\n")
         trees = {"a file of a secret path": (dict(CLUSTER, **{"monitoring/stack/_config/token.txt": token + "\n"}), {}),
                  "a file of the exposure register": (dict(CLUSTER, **{"monitoring/stack/apps/legacy/token.txt": token}),
                                                      {}),
+                 "a file that the door holds back by its path": (dict(CLUSTER, **{one: token + "\n"}), {}),
                  "a link in the chart to a secret path": (dict(CLUSTER, **{"live/Secrets/token.txt": token}),
                                                           {"monitoring/stack/files": "../../live/Secrets"}),
                  "a values file that is a link to a secret path": (
@@ -10046,6 +10167,12 @@ class Rendered(RenderCase):
                     if "deployment.yaml" in str(files):             # the door widens nothing there
                         self.assertEqual(d.kind, "refused", d)
                         self.assertIn("can read a path that the door gives no agent", d.why)
+        # the commit that takes the held file away: the chart that wrote its text into an object stays closed for it
+        text = 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: held\ndata:\n' \
+               '  a: {{ .Files.Get "files/password" | default "none" | quote }}\n'
+        d = self.push({one: None}, dict(CLUSTER, **{one: token + "\n", "monitoring/stack/templates/held.yaml": text}))
+        self.assertEqual((d.kind, d.why), ("own", f"{one} is deleted"), (d, self.last))
+        self.assertTrue(self.last["units"]["helm:monitoring/stack"]["closed"])
         # A Kustomize folder whose resource is a link to a secret path
         tree = dict(CLUSTER, **{"live/Secrets/config.yaml": json.dumps(CONFIG) + "\n"})
         self.push({"knative/kustomization.yaml": CLUSTER["knative/kustomization.yaml"] + "namePrefix: a-\n"}, tree,

@@ -3858,11 +3858,12 @@ class GitHub:
         kinds are the tree's at the head, which read takes too (head_entries); a path that read refuses by its name
         (door_targets.read_path_refused) is passed over, and not counted, as read never says whether it is there. The
         answer is the count of the other files below the folder, whose names nobody gets: a link or a submodule, a file
-        of over CONTENTS_MOST bytes, a name that is not one line of printable text, a file that the filter keeps back
-        (door_targets.read_text), and a file of the tree whose bytes the tarball does not hold as they are. The bytes
-        come from the tarball of the head (one read, as Door.render reads it, with its caps), a member only when git's
-        hash of its bytes is the tree's sha of that file: git archive writes a file as .gitattributes says (another
-        encoding, a substitution), and read gives the file's own bytes. A folder with no such path is NoFolder."""
+        of over CONTENTS_MOST bytes, a name that is not one line of printable text, a single file that the door holds
+        back by its path (door_targets.held_path), one that the filter keeps back (door_targets.read_text), and a file
+        of the tree whose bytes the tarball does not hold as they are. The bytes come from the tarball of the head (one
+        read, as Door.render reads it, with its caps), a member only when git's hash of its bytes is the tree's sha of
+        that file: git archive writes a file as .gitattributes says (another encoding, a substitution), and read gives
+        the file's own bytes. A folder with no such path is NoFolder."""
         head = self.head(self.branch())
         try:
             tree = self.at_head(head)["tree"]
@@ -3872,7 +3873,7 @@ class GitHub:
             raise door_providers.Stop(f"{tree}, so the door cannot list or search its files: read them one by one")
         prefix = folder + "/" if folder else ""
         below = {path: entry for path, entry in tree.items() if path.startswith(prefix) and entry["kind"] != "folder"
-                 and not door_targets.read_path_refused(path, access)}
+                 and (door_targets.held_path(path) or not door_targets.read_path_refused(path, access))}
         if folder and not below:
             raise NoFolder(f"{folder} is no folder at HEAD" + (": put words of more than one part in quotes"
                                                                if search else ""),
@@ -3882,7 +3883,7 @@ class GitHub:
         for path, entry in below.items():
             size, sha = entry.get("size"), entry.get("sha")
             if entry["kind"] != "file" or not isinstance(size, int) or size > CONTENTS_MOST or \
-                    not isinstance(sha, str) or not path.isprintable():
+                    not isinstance(sha, str) or not path.isprintable() or door_targets.held_path(path):
                 left += 1
             else:
                 wanted[path] = sha

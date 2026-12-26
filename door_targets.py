@@ -2398,18 +2398,33 @@ def quantity(text):
 
 # ---------------------------------------------------------------- the GitOps repository
 
-def gitops_path_refused(path, access):
+# Single files of a GitOps repository that the door gives nobody, each by the SHA-256 of its path as git writes it: the
+# path is one of the owner's business, which no published byte names (as WORKFLOW_FORM_REPOS). The filter of a read
+# knows a secret by its form (kept_back), and a file of plain text has none, so the door keeps such a file back by its
+# path, as it does each path below Secrets/. The one commit that may name it takes it away: one that only deletes.
+HELD_PATHS = frozenset({"32417f162cb02d171cf27648e4bc17261bf73303294a5373e967c373c7823781"})
+
+
+def held_path(path):
+    """True for one of HELD_PATHS, in any GitOps repository. Its name alone is no secret: read refuses it by its path
+    and says so, and list and find count it with the files that they leave out (door.GitHub.head_files)."""
+    return hashlib.sha256(path.encode("utf-8", "surrogatepass")).hexdigest() in HELD_PATHS
+
+
+def gitops_path_refused(path, access, deletes=False):
     if path.startswith("_config/") or "/_config/" in path:
         return f"{path} is a secret path of the GitOps repository"
-    return source_path_refused(path, access)
+    return source_path_refused(path, access, deletes)
 
 
-def source_path_refused(path, access):
+def source_path_refused(path, access, deletes=False):
     """Why a read of the sources gives no name of this path, and a fix of one writes no such file, or None:
     gitops_path_refused without its rule on _config, where a repository can keep its Applications. Such a read gives
     the form of a source alone (door_render.source_report), and the box, not the agent, writes the fix."""
     if re.search(r"(^|/)Secrets/", path):
         return f"{path} is a secret path of the GitOps repository"
+    if held_path(path) and not deletes:
+        return f"{path} is held back: the door gives nothing of this file"
     if any(glob_match(path, p) for p in (access.get("exposure") or [])):
         return f"{path} is in the exposure register"
     return None
@@ -3055,6 +3070,9 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
         lookups = dict(lookups, base_file=lambda p: at_base[p] if p in at_base else at_base.setdefault(p, base(p)))
     # checks: the call waits for the runs that the commit's push starts, and the agent learns how they ended
     plan = {"repo": repo, "files": files, "message": message, "branch": entry.get("branch"), "checks": True}
+    # A file of HELD_PATHS goes only in a commit that sends no byte at all: with a written file beside it, the commit
+    # could be a new name or a copy of it.
+    deletes = all(data is None for _path, data, _mode in files)
     for path, data, mode in files:
         if mode in ("120000", "160000") or never_path(path):
             return refused(f"{path} is under the commit rules", target=target)
@@ -3066,7 +3084,7 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
         if path.casefold() == DOOR_DECLARATION:
             return refused(f"{path} names the files that the door writes itself: a person changes it, outside the "
                            f"door", target=target)
-        why = gitops_path_refused(path, access)
+        why = gitops_path_refused(path, access, deletes)
         if why:
             return refused(why, target=target)
         why = run_file_refused([(path, data, mode)])
