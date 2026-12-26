@@ -1016,6 +1016,7 @@ class UiTeamRoutes:
                 raise Refusal(502, code="google_refused", names={"reason": google_why(e)}) from None
             return {"pending": p, "client": client, "got": got, "email": email}
 
+        @login_change("Google connect")         # one change, also when the secret of the app is a new one too
         def act(body, done):
             p, client, got, email = done["pending"], done["client"], done["got"], done["email"]
             saved, bad = google_saved()

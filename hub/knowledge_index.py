@@ -267,6 +267,7 @@ def fingerprint_label(login, kind):
     return f"{login.lower() if login.lower().startswith('bws://') else login} {kind}"
 
 
+@login_change("saved")
 def register_fingerprints(login, items, newest=False):
     """Store the fingerprints of one login that are not there yet. (stored, known).
 

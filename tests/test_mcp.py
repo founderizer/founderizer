@@ -6,6 +6,7 @@ server on 127.0.0.1, so no call leaves this machine. Temporary folders and local
 python3 -m unittest -v test_mcp
 """
 
+import collections
 import contextlib
 import hashlib
 import io
@@ -667,8 +668,11 @@ class HubSide(OwnerAPI):
 
         # in a fleet whose one agent is the manager, which holds no app, the Connect says the next step (a customer
         # of 21 November 2026): the save of a server that signs in leaves it to this line
-        with patch.object(hub, "grant_fits", lambda agent, entry, team=None: False):
+        with patch.object(hub, "grant_fits", lambda agent, entry, team=None: False), \
+                patch.object(hub, "FULL_COPIES", collections.Counter()):
             code, done = self.post("/ui/mcp/finish", state=start["state"], code=CODE)
+            self.assertEqual(hub.FULL_COPIES["tool connect"], 1, "a Connect is one change of the logins, and no renewal")
+            self.assertEqual(hub.FULL_COPIES["renewed by the hub"], 0)
         self.assertEqual(code, 200, done)
         self.assertEqual((done["connected"], done["replaced"], done["server"], done["tools"]),
                          (True, False, "crm-mcp", ["crm_orders"]))

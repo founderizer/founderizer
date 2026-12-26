@@ -77,9 +77,10 @@ def practice_key():
                 q1("SELECT 1 FROM secrets WHERE label=?", (SITE_KEY,)):
             return shown["key"]
         key, salt = secrets.token_urlsafe(24), secrets.token_hex(16)
-        q("DELETE FROM secrets WHERE label=?", (SITE_KEY,))
-        ins("INSERT INTO secrets(label,salt,hash,len,username,tag) VALUES(?,?,?,?,'',?)",
-            (SITE_KEY, salt, hashlib.sha256((salt + key).encode()).hexdigest(), len(key), scan_tag_here(key)))
+        with login_change("practice key"):
+            q("DELETE FROM secrets WHERE label=?", (SITE_KEY,))
+            ins("INSERT INTO secrets(label,salt,hash,len,username,tag) VALUES(?,?,?,?,'',?)",
+                (SITE_KEY, salt, hashlib.sha256((salt + key).encode()).hexdigest(), len(key), scan_tag_here(key)))
         shown.update(key=key, at=t0)
     return key
 

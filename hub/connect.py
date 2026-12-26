@@ -290,9 +290,13 @@ CURSOR_RESET_KEYS = ("db_id", "fleet_id", "os_user_kept")
 # of an app that is new or asks for everything, is no fault of the journal and has a number of its own. A read that
 # names no cursor at all is in none. The line holds counts, times and names from the code only.
 #
-# The copies are counted in memory, as cursor_delta runs at each read of the apps, and a planned stop of the hub keeps
-# them in state_counts (full_copies_kept). There the trigger cursor_copies_reset counts the reset rows, which leave the
-# journal with its limit in less than an hour. No row of the count has the scope '': the phone gets those.
+# It says too how often the registered logins changed, and by what: after each change, an app loads its older history
+# again (login_change, hub/scrub.py). A class that it does not name had none.
+#
+# The copies are counted in memory, as cursor_delta runs at each read of the apps, and so are the changes of the logins.
+# A planned stop of the hub keeps both in state_counts (full_copies_kept). There the trigger cursor_copies_reset counts
+# the reset rows, which leave the journal with its limit in less than an hour. No row of the count has the scope '': the
+# phone gets those.
 FULL_COPIES = collections.Counter()     # why: copies since the last line or start (under FULL_COPIES_LOCK)
 FULL_COPIES_LOCK = threading.Lock()     # for one look or change of the two: no other lock is taken under it
 LOGIN_MARK = [None]                     # the newest mark that cursor_mask gave
@@ -316,6 +320,7 @@ def full_copies_kept():
     """Inside LOCK, at a stop that the hub planned (error_reports_stopping): the copies counted in memory go into
     state_counts, for the line of this hour, which the next process writes. A name that a line left at 0 stays out. A
     write that fails loses them, as the process ends here: the line then says that they are not counted."""
+    login_look()
     with FULL_COPIES_LOCK:
         counts = [*(+FULL_COPIES).items(), ("stop", 1)]
         FULL_COPIES.clear()
@@ -330,6 +335,7 @@ def full_copies_line(t0):
     so its row names fewer causes where the line is longer, and says how many it leaves out."""
     if not q(COPIES_DUE + " LIMIT 1", (t0 // 3600 * 3600, t0)):
         return
+    login_look()
     with area("quiet"), transaction():
         since = read_row("SELECT n FROM state_counts WHERE kind='copies_since'")
         with FULL_COPIES_LOCK:
@@ -338,6 +344,7 @@ def full_copies_line(t0):
         for row in DB.execute("SELECT kind,scope,n FROM state_counts WHERE kind IN ('copies','copies_reset')"):
             (copies if row["kind"] == "copies" else resets)[row["scope"]] += row["n"]
         whole, moves, stops = (copies.pop(name, 0) for name in ("from 0", "login mark", "stop"))
+        logins = {name: n for name in LOGIN_CHANGES if (n := copies.pop(name, 0))}
         starts = resets["hub start"]
         sent = [*FULL_COPY_CAUSES, *(name for name, _ in copies.most_common() if name not in FULL_COPY_CAUSES)]
         wrote = [name for name, _ in resets.most_common()]
@@ -354,11 +361,14 @@ def full_copies_line(t0):
                 said.append(f"and {left} other{'' if left == 1 else 's'}")
             return ", ".join(said)
 
-        def line_of(most):      # with so many causes by name: first those of the copies, then those of the rows
-            rows = f" ({by_cause(resets, wrote, max(most - len(sent), 0))})" if wrote else ""
+        def line_of(most):      # with so many causes by name: first the copies', then the logins', then the rows'
+            named = max(most - len(sent), 0)
+            kinds = f" ({by_cause(logins, [*logins], named)})" if logins else ""
+            rows = f" ({by_cause(resets, wrote, max(named - len(logins), 0))})" if wrote else ""
             return (f"{span}: {sum(copies.values())} sent to apps ({by_cause(copies, sent, most)}). Reads from 0: "
-                    f"{whole}. Login mark moved: {moves}. Reset rows written: {sum(resets.values())}{rows}.")
-        most = len(sent) + len(wrote)
+                    f"{whole}. Logins changed: {sum(logins.values())}{kinds}. Login mark moved: {moves} (can be too "
+                    f"high). Reset rows written: {sum(resets.values())}{rows}.")
+        most = len(sent) + len(logins) + len(wrote)
         line = short = line_of(most)
         while len(short) > LOG_MOST and most:
             most -= 1
@@ -720,6 +730,7 @@ def state_cursor_schema():
                        "VALUES('reset','state','reset',?,?)", (reset_cause("hub start"), now()))
             DB.execute("UPDATE state_cursor_meta SET boot=?", (boot,))
     CURSOR_DB, CURSOR_RECORDED = DB, CURSOR_EXTERNAL
+    login_look()                # what the first change of this process is compared with
 
 
 def cursor_flush_external():
@@ -752,7 +763,8 @@ def cursor_mask(logins):
     """The mark of these registered logins (secret_key), with which scrub masked a snapshot: a client keeps the rows of
     older blocks across a snapshot of the same database only while it holds the same mark, because those rows were
     masked with the logins of before. A digest of salted digests: it says no login. The hourly count has how often it
-    moved from one snapshot to the next (full_copies_line)."""
+    moved from one snapshot to the next (full_copies_line), which can be more often than the logins changed: a slow
+    snapshot that ends after a newer one moves it back, and the next one moves it again (login_change counts those)."""
     mark = hashlib.sha256(json.dumps(logins).encode()).hexdigest()[:16]
     with FULL_COPIES_LOCK:
         FULL_COPIES["login mark"] += LOGIN_MARK[0] not in (None, mark)

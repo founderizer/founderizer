@@ -2765,9 +2765,10 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 length = int(f.get("len") or 0)
             except (TypeError, ValueError):
                 length = 0
-            q("DELETE FROM secrets WHERE label=?", (f["label"],))
-            ins("INSERT INTO secrets(label,salt,hash,len,username) VALUES(?,?,?,?,?)",
-                (f["label"], f["salt"], f["hash"], length if length >= 8 else None, f.get("username") or ""))
+            with login_change("saved"):
+                q("DELETE FROM secrets WHERE label=?", (f["label"],))
+                ins("INSERT INTO secrets(label,salt,hash,len,username) VALUES(?,?,?,?,?)",
+                    (f["label"], f["salt"], f["hash"], length if length >= 8 else None, f.get("username") or ""))
             log("owner", f"registered the fingerprint of login \"{f['label']}\"")
             return self.json(200, {"ok": True})
         if parts == ["site", "login"]:

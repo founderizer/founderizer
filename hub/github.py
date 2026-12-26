@@ -1284,16 +1284,17 @@ def mcp_fingerprints(name, token, client_secret, rotated=False):
         salt = fingerprint_salt(fingerprint_label("mcp", kind))
         items.append({"kind": kind, "len": len(value), "hash": hashlib.sha256((salt + value).encode()).hexdigest(),
                       "tag": scan_tag_here(value)})
-    if items:
-        register_fingerprints("mcp", items)
-    if rotated:
-        # A server that rotates its refresh token gives a new one at each refresh, and the one before ends then: only
-        # the newest MCP_TOKEN_ROWS of the server's token stay, so the logins do not grow with each refresh, and each
-        # text is not searched again for every token that the server ever gave. A Connect (no rotation) drops none:
-        # the token before may still be valid at the server.
-        salt = fingerprint_salt(fingerprint_label("mcp", f"token {name}"))
-        q("DELETE FROM secrets WHERE salt=? AND id NOT IN (SELECT id FROM secrets WHERE salt=? ORDER BY id DESC "
-          "LIMIT ?)", (salt, salt, MCP_TOKEN_ROWS))
+    with login_change("renewed by the hub" if rotated else "tool connect"):
+        if items:
+            register_fingerprints("mcp", items)
+        if rotated:
+            # A server that rotates its refresh token gives a new one at each refresh, and the one before ends then:
+            # only the newest MCP_TOKEN_ROWS of the server's token stay, so the logins do not grow with each refresh,
+            # and each text is not searched again for every token that the server ever gave. A Connect (no rotation)
+            # drops none: the token before may still be valid at the server.
+            salt = fingerprint_salt(fingerprint_label("mcp", f"token {name}"))
+            q("DELETE FROM secrets WHERE salt=? AND id NOT IN (SELECT id FROM secrets WHERE salt=? ORDER BY id DESC "
+              "LIMIT ?)", (salt, salt, MCP_TOKEN_ROWS))
 
 
 def mcp_why(e):

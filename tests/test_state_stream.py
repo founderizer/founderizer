@@ -9,6 +9,7 @@ import itertools
 import json
 import os
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -778,12 +779,12 @@ class FullCopies(CursorFixture):
     HOUR = 1_800_000_000        # 2027-01-15 08:00:00 UTC
     SPAN = "Full copies, 2027-01-15 08:00:00 to 2027-01-15 09:00:00 UTC"
     NONE = ("0 sent to apps (reset row 0, more than 512 marks 0, external change 0, cursor too old 0). Reads from 0: 0. "
-            "Login mark moved: 0. Reset rows written: 0.")
+            "Logins changed: 0. Login mark moved: 0 (can be too high). Reset rows written: 0.")
 
     def setUp(self):
         super().setUp()
         for name, empty in (("FULL_COPIES", collections.Counter), ("LOGIN_MARK", lambda: [None]),
-                            ("CURSOR_CAUSES", dict)):
+                            ("CURSOR_CAUSES", dict), ("LOGINS_SEEN", lambda: [hub.secret_key()])):
             new = patch.object(hub, name, empty(), create=True)
             new.start()
             self.addCleanup(new.stop)
@@ -918,6 +919,7 @@ class FullCopies(CursorFixture):
             with hub.LOCK:
                 hub.error_reports_stopping()
         getattr(hub, "FULL_COPIES", {}).clear()
+        hub.LOGINS_SEEN[0] = None
         with patch.dict(hub.CHANGE, boot=f"boot-{next(self.boots)}"):
             hub.state_cursor_schema()
 
@@ -927,7 +929,8 @@ class FullCopies(CursorFixture):
         self.assertTrue(self.read())
         self.assertEqual(self.line(), f"{self.SPAN}, cut by 1 start of the hub: 2 sent to apps (reset row 1, more than "
                          "512 marks 0, external change 0, cursor too old 0, another database 1). Reads from 0: 0. "
-                         "Login mark moved: 0. Reset rows written: 1 (hub start 1).")
+                         "Logins changed: 0. Login mark moved: 0 (can be too high). Reset rows written: 1 (hub start "
+                         "1).")
 
     def test_an_hour_that_a_crash_cut_says_that_the_copies_before_it_are_not_counted(self):
         self.read(db="previous-database")
@@ -956,7 +959,7 @@ class FullCopies(CursorFixture):
         line = self.line()
         self.assertNotIn(marker, line)
         self.assertNotIn(marker[:9], line)
-        self.assertIn("Login mark moved: 2.", line)
+        self.assertIn("Login mark moved: 2 (can be too high).", line)
         self.assertRegex(line, r"Reset rows written: 3 \((kv|mcp_forget|no cause named) 1, .* 1, .* 1\)\.$")
 
     def rows(self):
@@ -1057,6 +1060,154 @@ class FullCopies(CursorFixture):
         self.assertIsNone(hub.kv_get("error_reports_running"))
         self.assertIn(", cut by 1 start of the hub (1 with the copies before it not counted): 0 sent to apps ",
                       self.line())
+
+    # ---- the changes of the registered logins (B-1064)
+    CLASSES = ("renewed by the hub", "tool connect", "Google connect", "saved", "practice key", "removed", "any other")
+    REF = "bws://" + "0" * 8 + "-0000-0000-0000-" + "0" * 12
+    hours = 0
+
+    def logins(self):
+        """The changes of the registered logins since the last look at them, by their class: the line of a next hour."""
+        self.hours += 1
+        line = self.at_time(self.HOUR + 3600 * self.hours)
+        said = re.search(r"\. Logins changed: (\d+)(?: \(([^)]*)\))?\. Login mark moved: \d+ \(can be too high\)\. ",
+                         line)
+        self.assertIsNotNone(said, "the line has no count of the logins' changes")
+        counts = {name: int(n) for name, n in (part.rsplit(" ", 1) for part in (said[2] or "").split(", ") if part)}
+        self.assertEqual([*counts], [name for name in self.CLASSES if name in counts])
+        self.assertEqual(sum(counts.values()), int(said[1]))
+        return counts
+
+    def tool(self):
+        hub.mcp_store({"servers": {"crm": {"client_id": "cid", "refresh_token": "refresh-token-0000", "connected_at": 1,
+                                           "token_endpoint": "https://mcp.example.org/token"}}})
+        hub.mcp_fingerprints("crm", "refresh-token-0000", None)
+
+    def renew(self, token):
+        """The hub renews the tool's sign-in, and the tool's server gives this refresh token."""
+        hub.MCP["tokens"].clear()
+        with patch.object(hub.mcp, "refresh", return_value={"access_token": "access-of-" + token, "refresh_token": token,
+                                                            "expires_at": int(hub.now()) + 3600}):
+            hub.mcp_access("crm")
+
+    @staticmethod
+    def item(digit):
+        return [{"kind": "password", "len": 12, "hash": digit * 64}]
+
+    def test_a_sign_in_that_the_hub_renews_is_one_change_also_when_an_old_row_goes_out(self):
+        self.tool()
+        self.assertEqual(self.logins(), {"tool connect": 1})
+        held = []
+        for n in range(1, 8):
+            self.renew(f"refresh-token-{n:04}")
+            held.append(hub.q1("SELECT COUNT(*) n FROM secrets")["n"])
+            self.assertEqual(self.logins(), {"renewed by the hub": 1}, f"renewal {n}")
+        self.assertEqual(held[-4:], [held[2]] * 4)      # from the fourth on, one row in and one out
+        self.renew("refresh-token-0007")                # the server gave the token that it had
+        self.assertEqual(self.logins(), {})
+        for n in range(8, 11):
+            self.renew(f"refresh-token-{n:04}")
+        self.assertEqual(self.logins(), {"renewed by the hub": 3})
+
+    def test_each_other_change_of_the_logins_is_one_of_its_own_class(self):
+        def post(digit):
+            code, said = self.request("/secrets", {"label": "a-made-up-login", "salt": "0" * 16, "hash": digit * 64,
+                                                   "len": 12, "username": "somebody"})
+            self.assertEqual(code, 200, said)
+        for what, change, name in (
+                ("a tool's first Connect", self.tool, "tool connect"),
+                ("a Google connect", lambda: hub.google_fingerprints(
+                    "somebody@example.org", "google-refresh-token-0001", "google-client-secret-0001"), "Google connect"),
+                ("a new secret of the Google app, with no Connect", lambda: hub.google_fingerprints(
+                    "", None, "google-client-secret-0002"), "any other"),
+                ("a new login", lambda: hub.register_fingerprints(self.REF, self.item("a")), "saved"),
+                ("a changed login", lambda: hub.register_fingerprints(self.REF, self.item("b"), newest=True), "saved"),
+                ("a new login with the owner's form", lambda: post("c"), "saved"),
+                ("a changed login with the owner's form", lambda: post("d"), "saved"),
+                ("the practice key", hub.practice_key, "practice key"),
+                ("a removed login", lambda: hub.q("DELETE FROM secrets WHERE id=(SELECT MIN(id) FROM secrets)"),
+                 "removed"),
+                ("a write that says no cause", lambda: hub.q(
+                    "UPDATE secrets SET hash=? WHERE id=(SELECT MAX(id) FROM secrets)", ("e" * 64,)), "any other")):
+            with self.subTest(what):
+                change()
+                self.assertEqual(self.logins(), {name: 1})
+
+    def test_a_write_that_leaves_the_logins_as_they_are_is_no_change(self):
+        self.tool()
+        hub.google_fingerprints("somebody@example.org", "google-refresh-token-0001", "google-client-secret-0001")
+        hub.practice_key()
+        hub.register_fingerprints(self.REF, self.item("a"), newest=True)
+        self.logins()
+        tag = f"{hub.SCAN_VERSION}:{'0' * 16}:{'0' * 2 * hub.SCAN_MARKS}:0"
+        for what, write in (
+                ("a search tag", lambda: hub.q("UPDATE secrets SET tag=? WHERE id=(SELECT MIN(id) FROM secrets)", (tag,))),
+                ("a login with its search tag", lambda: hub.register_fingerprints(
+                    self.REF, [dict(self.item("a")[0], tag=tag)])),
+                ("the same value again, as the newest row", lambda: hub.register_fingerprints(
+                    self.REF, self.item("a"), newest=True)),
+                ("the same Google connect", lambda: hub.google_fingerprints(
+                    "somebody@example.org", "google-refresh-token-0001", "google-client-secret-0001")),
+                ("the same tool", lambda: hub.mcp_fingerprints("crm", "refresh-token-0000", None)),
+                ("the practice key that is there", hub.practice_key)):
+            with self.subTest(what):
+                write()
+                self.assertEqual(self.logins(), {})
+
+    def test_a_new_login_while_a_slow_copy_runs_is_one_change(self):
+        real, inside, go, first = hub.scrub, threading.Event(), threading.Event(), []
+
+        def slow(value, *args, **kwargs):
+            if threading.current_thread() is not threading.main_thread() and not first:
+                first.append(1)
+                inside.set()
+                go.wait(5)
+            return real(value, *args, **kwargs)
+        self.state()
+        with patch.object(hub, "scrub", slow):
+            copy_of_before = threading.Thread(target=self.state)
+            copy_of_before.start()
+            self.assertTrue(inside.wait(5))
+            hub.register_fingerprints(self.REF, self.item("a"))
+            self.state()                                # a newer copy ends first
+            go.set()
+            copy_of_before.join(5)
+        self.state()
+        self.assertGreater(hub.FULL_COPIES["login mark"], 1, "the slow copy did not move the mark back")
+        self.assertEqual(self.logins(), {"saved": 1})
+
+    def test_a_planned_stop_of_the_hub_keeps_the_changes_of_the_logins(self):
+        self.tool()
+        self.renew("refresh-token-0001")
+        hub.q("DELETE FROM secrets WHERE id=(SELECT MIN(id) FROM secrets)")     # the stop is the first look after it
+        self.restart(planned=True)
+        self.renew("refresh-token-0002")
+        self.assertEqual(self.logins(), {"renewed by the hub": 2, "tool connect": 1, "removed": 1})
+        self.assertEqual(self.logins(), {}, "a change counted twice")
+
+    def test_writes_that_a_transaction_takes_back_are_no_change_of_the_logins(self):
+        with self.assertRaises(ZeroDivisionError), hub.transaction():
+            hub.register_fingerprints(self.REF, self.item("a"))
+            1 / 0
+        self.assertEqual(self.logins(), {})
+        with hub.transaction():
+            hub.register_fingerprints(self.REF, self.item("a"))
+        self.assertEqual(self.logins(), {"any other": 1})       # counted after the commit, where no writer names it
+
+    def test_a_fault_of_the_count_stops_no_write_of_a_login(self):
+        with patch.object(hub, "secret_key", side_effect=sqlite3.OperationalError("made up")):
+            hub.register_fingerprints(self.REF, self.item("a"))
+        self.assertEqual(self.logins(), {"any other": 1})
+
+    def test_the_line_names_the_classes_of_the_logins_and_nothing_of_a_login(self):
+        marker = "zq-marker-7f3a"
+        hub.register_fingerprints(marker, [{"kind": marker, "len": 14, "hash": "a" * 64}])
+        hub.google_fingerprints(marker + "@example.org", marker + "-token", marker + "-secret")
+        hub.mcp_fingerprints(marker, marker + "-tool", None, rotated=True)
+        line = self.line()
+        self.assertIn(" Logins changed: 3 (renewed by the hub 1, Google connect 1, saved 1). ", line)
+        self.assertNotIn(marker[:9], line)
+        self.assertNotIn("a" * 8, line)
 
     def test_a_pass_of_the_timers_writes_the_line(self):
         for at in (self.HOUR + 1800, self.HOUR + 3601, self.HOUR + 3606):

@@ -743,7 +743,9 @@ def google_fingerprints(email, refresh_token, client_secret=None):
         salt = fingerprint_salt(fingerprint_label("google", kind))
         items.append({"kind": kind, "len": len(value), "hash": hashlib.sha256((salt + value).encode()).hexdigest(),
                       "tag": scan_tag_here(value)})
-    register_fingerprints("google", items)
+    # with no refresh token it is no Connect: Founderizer's app has a new secret, which the hub read (google_keep_secret)
+    with login_change("Google connect" if refresh_token else "any other"):
+        register_fingerprints("google", items)
 
 
 def google_token_source(entry):

@@ -3,6 +3,7 @@ ten tools, their receipts and guards, and the one-time links. A fake of the goog
 data in the contract's shapes, so no network call happens. Temporary folders and local git repositories only; no real
 Google, hub, ~/.fleet or AI call."""
 import base64
+import collections
 import hashlib
 import http.client
 import io
@@ -2051,7 +2052,10 @@ class GoogleHub(OwnerAPI):
                 hub.google_keep_secret(APP_ID, newer)
         self.fake.during["exchange"] = meanwhile
         self.fake.email, self.fake.refresh_token = EMAIL2, REFRESH2
-        code, data = self.finish(start["state"])
+        with patch.object(hub, "FULL_COPIES", collections.Counter()):
+            code, data = self.finish(start["state"])
+            # this finish writes two logins, the app's secret and the account's token, and it is one change of them
+            self.assertEqual((hub.FULL_COPIES["Google connect"], hub.FULL_COPIES["any other"]), (1, 0))
         self.assertEqual(code, 200, data)
         self.assertEqual(self.opened()["clients"], {APP_ID: newer})
         self.assertTrue(hub.secret_hit(newer))

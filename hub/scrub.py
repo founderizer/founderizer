@@ -70,6 +70,50 @@ def secret_key():
     return key
 
 
+# Why the registered logins changed, for the hourly count (full_copies_line; B-1064). A change of them moves the login
+# mark (cursor_mask), and an app then loads its older history again. The mark is taken at a read of the state, so it says
+# neither why it moved nor how often: a slow read that ends after a newer one gives an older mark, and the next one moves
+# again. So a change is counted where it is written, in the class that its writer names, with FULL_COPIES in memory.
+LOGIN_CHANGES = ("renewed by the hub", "tool connect", "Google connect", "saved", "practice key", "removed", "any other")
+LOGINS_SEEN = [None]            # under LOCK: the registered logins (secret_key) at the last look
+LOGINS_NAMED = [False]          # under LOCK: a login_change runs, whose name its inner ones take
+
+
+def login_look(cause=None):
+    """Inside LOCK: count one change when the registered logins are not those of the last look, in the class `cause`.
+    With no cause, the change is one that no writer named: "removed" when logins went and none came, else "any other",
+    and two of them between two looks are one. The first look of a process has nothing to compare with.
+
+    Rows that an open transaction wrote can still go back, so it leaves them to the next look. An error of the records
+    stops no write of a login: the next look has its change."""
+    if getattr(TX, "open", 0):
+        return
+    with contextlib.suppress(sqlite3.Error):
+        logins = secret_key()
+        before, LOGINS_SEEN[0] = LOGINS_SEEN[0], logins
+        if before not in (None, logins):
+            gone = len(logins) < len(before) and not collections.Counter(logins) - collections.Counter(before)
+            full_copy(cause or ("removed" if gone else "any other"))
+
+
+@contextlib.contextmanager
+def login_change(cause):
+    """The writes of one change of the registered logins, in one hold of LOCK. They count as one change of the class
+    `cause` (LOGIN_CHANGES), also when they are several rows, and as none when they leave the logins and their order as
+    they were (a search tag, the same value again). The outermost one names the change."""
+    with LOCK:
+        if LOGINS_NAMED[0]:
+            yield
+            return
+        login_look()            # what a write with no name changed before this one
+        LOGINS_NAMED[0] = True
+        try:
+            yield
+        finally:
+            LOGINS_NAMED[0] = False
+            login_look(cause)
+
+
 # No login that the hub finds is shorter: fingerprint_items and POST /secrets take a length of 8 or more, a row
 # without a length matches letter-and-digit tokens of 8 or more, and a JSON escape only makes a login longer.
 LOGIN_LEAST = 8
