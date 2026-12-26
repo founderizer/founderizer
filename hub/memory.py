@@ -3456,7 +3456,10 @@ def t_read_output(agent, a):
     Known limit: a task id names its folder for ever. After a restore of an older database, settle_task_numbers keeps
     each new task's number above every folder on the ref, so no new task takes a lost task's folder; a lost task has no
     row, so its folder is read by no session through this tool."""
-    tid = parse_task(a.get("task") or "")
+    if a.get("task") in (None, ""):
+        raise ToolError("read_output needs task: the task that sent the files, for example task T-7, and path for one "
+                        "file of its folder. Nothing was read.")
+    tid = parse_task(a["task"])
     ref, folder = tref(tid), f"outputs/{tref(tid)}/"
     path = str(a.get("path") or "").strip()
     path = path[len(folder):] if path.startswith(folder) else path

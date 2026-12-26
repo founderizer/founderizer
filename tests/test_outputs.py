@@ -1411,8 +1411,8 @@ class ReadOutput(Outputs):
             self.assertTrue(result["isError"], result)
             self.assertEqual(self.words(result), f"read_output was refused and nothing happened: task_id is this "
                                                  f"session's own task, T-{own}, never another task. read_output does "
-                                                 f"not take task_id: call it again with the fields that its "
-                                                 f"description lists. This is not a STOP: go on with your task.")
+                                                 f"not take task_id: call it again with the task that sent the "
+                                                 f"files in task. This is not a STOP: go on with your task.")
         noted = hub.rpc("studio", {"id": 1, "method": "tools/call", "params": {"name": "report_progress", "arguments": {
             "task_id": self.ref, "note": "x"}}}, {}, ("test-generation", f"T-{own}", "1"))["result"]
         self.assertTrue(noted["isError"], noted)

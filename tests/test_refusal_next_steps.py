@@ -50,17 +50,21 @@ class NextStep(unittest.TestCase):
 
     def test_a_message_to_a_task_that_is_not_linked_names_the_one_that_is(self):
         alone = hub.unlinked_task_text("T-9", "vps", [])
-        self.assertEqual(alone, "T-9 is no open task of vps that the hub links to yours, so nothing was sent: call "
-                                "message_agent again without to_task, which reaches vps's chat.")
-        one = hub.unlinked_task_text("T-9", "vps", ["T-4"])
-        self.assertIn("call message_agent again with to_task T-4, or without to_task to reach vps's chat.", one)
-        self.assertNotIn("linked ones", one)
-        two = hub.unlinked_task_text("T-9", "vps", ["T-4", "T-5"])
-        self.assertIn("with to_task T-4 (the linked ones: T-4, T-5), or without", two)
+        self.assertEqual(alone, "T-9 is no open task of vps that the hub links to yours, so nothing was sent. A "
+                                "message without to_task lands in vps's chat, in no task. If your words are not for "
+                                "that place, go on without them.")
+        one = hub.unlinked_task_text("T-9", "vps", [("T-4", "Fix the build")], "ask your requester")
+        self.assertIn("Only if your words are for T-4, call message_agent again with to_task T-4; if not, ask your "
+                      "requester.", one)
+        self.assertNotIn("again without it", one)       # that call goes into T-4, never to the chat
+        two = hub.unlinked_task_text("T-9", "vps", [("T-4", "Fix the build"), ("T-5", "Read the logs")])
+        self.assertIn("It links 2: T-4 (Fix the build); T-5 (Read the logs). Call message_agent again with the same "
+                      "words and, in to_task, the task that they are for. Leaving to_task out", two)
         several = hub.several_links_text("vps", [("T-4", "Fix the build"), ("T-5", "Read the logs")])
         self.assertEqual(several, "Your message could go to 2 tasks of vps: T-4 (Fix the build); T-5 (Read the logs). "
-                                  "Name one in to_task: nothing was sent, so call message_agent again with the same "
-                                  "words and to_task T-4, or another of those ids if the words are for that task.")
+                                  "Nothing was sent. Call message_agent again with the same words and, in to_task, the "
+                                  "task that they are for. Leaving to_task out does not reach vps's chat: if the words "
+                                  "are for none of these tasks, go on without them.")
 
     def test_a_backlog_link_of_the_wrong_kind_is_written_out_as_it_should_be(self):
         wrong = hub.backlog_link_kinds("add_links", "worked_by", "need")

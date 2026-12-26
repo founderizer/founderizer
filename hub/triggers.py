@@ -65,10 +65,26 @@ def trigger_schedule(value):
     return {"kind": kind, "time": hhmm, "days": days, "timezone": zone}
 
 
+TRIGGER_TASK_FIELDS = ("title", "details", "done_when", "needs", "goal_id")
+
+
+def trigger_task_differs(value):
+    """What a rule's task lacks, and what it has that no rule takes, for the refusal below."""
+    given = value if isinstance(value, dict) else {}
+    lacks = [k for k in TRIGGER_TASK_FIELDS if k not in given]
+    extra = sorted(clip(str(k), 40) for k in given if k not in TRIGGER_TASK_FIELDS)[:5]
+    return "; ".join(([f"this one lacks {', '.join(lacks)}"] if lacks else []) +
+                     (["goal_id is null only for a rule with no goal: to keep a goal, send its goal_id again"]
+                      if "goal_id" in lacks else []) +
+                     ([f"it does not take {', '.join(extra)}"] if extra else []))
+
+
 def trigger_task(value):
-    """The task that each run starts. All five fields are required; the texts are stored like goal texts."""
-    if not isinstance(value, dict) or set(value) != {"title", "details", "done_when", "needs", "goal_id"}:
-        raise ValueError("task needs exactly title, details, done_when, needs and goal_id")
+    """The task that each run starts. All five fields are required; the texts are stored like goal texts. A rule with no
+    goal says so with goal_id null: a change gives the whole task, and one that left goal_id out would take the rule
+    from its goal in silence."""
+    if not isinstance(value, dict) or set(value) != set(TRIGGER_TASK_FIELDS):
+        raise ValueError(f"task needs exactly title, details, done_when, needs and goal_id: {trigger_task_differs(value)}")
     details = value["details"].replace("\r\n", "\n").strip() if isinstance(value["details"], str) else None
     if details is None or len(details) > 8000:
         raise ValueError("task.details must be text of at most 8000 characters")

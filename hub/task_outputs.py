@@ -2338,6 +2338,18 @@ def lost_secret_words(task_id, lost, told=True):
             f"request{' leaves' if one else 's leave'} Needs you" + (", and your requester is told." if told else "."))
 
 
+def completed_lacks(ref, where, how):
+    """The refusal of a completed result with no where_output_is or no how_checked: which one this call left empty, and
+    the call that delivers. No schema can say "required when completed" for one outcome alone (the AI services take no
+    condition at the top of a tool's schema), so the fields' own words say it, and this."""
+    lacks = [name for name, given in (("where_output_is", where), ("how_checked", how)) if not given]
+    says = {"where_output_is": "where_output_is says the file, commit or link, or that there is none",
+            "how_checked": "how_checked says how you checked the work against its done-when line"}
+    return (f"{ref} is not delivered yet: a completed result needs where_output_is and how_checked, and this call has "
+            f"no {' and no '.join(lacks)}. Call deliver_result again with the same fields and "
+            f"{' and '.join(lacks)}: {', and '.join(says[name] for name in lacks)}.")
+
+
 def t_deliver_result(agent, a):
     """deliver_result, called without LOCK (call_tool): it waits for the session's helper to send the files of the
     task's outputs folder, which the hub commits before the task closes (deliver_outputs). Every refusal comes before
@@ -2389,7 +2401,7 @@ def deliver_result(agent, a, files_said=None, repos=()):
     if not what:
         raise ToolError("Say what was done (or, for failed or rejected, the reason).")
     if outcome == "completed" and (not where or not how):
-        raise ToolError("A completed result needs where_output_is and how_checked.")
+        raise ToolError(completed_lacks(tref(tid), where, how))
     guard(agent, what, where, how, learned or "", prevents or "", tried or "", note, topic or "", plain or "")
     fence(agent, tid)                   # again here: a cancel or a Stop can land while the helper sends the files
     gate(agent, tid, "deliver_result", a)

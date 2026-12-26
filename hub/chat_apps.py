@@ -4309,35 +4309,109 @@ def same_work_note(agent, owner, tid, a, f):
             f"work, {say}.")
 
 
-def unlinked_task_text(want, to, linked):
+def linked_words(titled):
+    """The linked tasks that a refusal of message_agent lists: [(ref, title)] of each, with the words of its hold
+    (held_word) as a third for one that stands still, and as a fourth where the words for one that takes no message go
+    (no_message_word)."""
+    return "; ".join(f"{ref} ({title})" + "".join(f", {words}" for words in more if words)
+                     for ref, title, *more in titled)
+
+
+def held_note(titled):
+    """The last sentence of such a refusal when a task that it lists stands still, or nothing."""
+    return " One that is paused or stopped reads them when it goes on, and answers nothing before that." \
+        if any(t[2] for t in titled if len(t) > 2) else ""
+
+
+def chat_window_reads(to):
+    """True when a message to the worker or lead `to` that no task of it takes reaches its chat window; message_agent
+    refuses the others (chat_unreadable, and a Shell box that is off on a runtime with no chat for it)."""
+    return bool(owner_chat(agents().get(to) or {}, to))
+
+
+def no_message_word(to):
+    """What a refusal's list says of a linked task of `to` that takes no message (takes_no_message): naming it is
+    allowed, and its words do not go into it (agent_delivery)."""
+    return f"whose messages {to}'s chat reads" if chat_window_reads(to) else "which takes no message now"
+
+
+def name_one(to, titled, instead):
+    """The next call of a refusal that lists several linked tasks (`titled`, linked_words): the same words with one of
+    them in to_task. A listed task that takes no message (no_message_word) is one of them only for words that may go to
+    the chat that reads them, and none when no chat does: words that are for a task alone must not land in a chat."""
+    marked = [t[0] for t in titled if len(t) > 3 and t[3]]
+    refs, one = " or ".join(marked), len(marked) == 1
+    if marked and not chat_window_reads(to):
+        if len(marked) == len(titled):
+            return f"None of them takes a message now, and no chat of {to} does: {instead}."
+        note = f" Do not name {refs}: {'it takes' if one else 'they take'} no message now."
+    else:
+        note = f" Naming {refs} sends them to {to}'s chat, not into the task: do that only if they may go to that " \
+               f"chat." if marked else ""
+    return (f"Call message_agent again with the same words and, in to_task, the task that they are for.{note} Leaving "
+            f"to_task out does not reach {to}'s chat: if the words are for none of these tasks, {instead}." +
+            held_note(titled))
+
+
+def go_on_without(agent, tid):
+    """What a refusal of message_agent names for words that are for none of the linked tasks. No call of such a session
+    takes them to the colleague's chat, so it names none: the session goes on without them, or a task's session asks
+    (wait_next) and the manager, which has no requester, gives them a task of their own. A task whose requester limits
+    where its words may go says so in its own words alone, which the hub does not read, and each other tool of its
+    session carries words too: after a refusal, sessions put the same words into a question or a report (26 December
+    2026). So a task's session that has those tools reads the last sentence."""
+    if not tid:
+        return "go on without them" + (", or give them a task of their own" if role_of(agent) == "manager" else "")
+    return f"go on without them, or {wait_next(agent)}" + ("" if shell_off(agent) else ONE_PLACE_ONLY)
+
+
+ONE_PLACE_ONLY = (". If your words may go to one place only, repeat them nowhere else: in no message, question, "
+                  "report, note, task or result")
+
+
+def unlinked_task_text(want, to, titled=(), instead="go on without them", place="chat"):
     """message_agent's refusal of a to_task, `want`, that is no task of `to` linked to the sender's: the tasks that
-    are (`linked`, their refs), and the call that sends the words."""
-    if not linked:
-        return (f"{want} is no open task of {to} that the hub links to yours, so nothing was sent: call message_agent "
-                f"again without to_task, which reaches {to}'s chat.")
-    others = f" (the linked ones: {', '.join(linked)})" if len(linked) > 1 else ""
-    return (f"{want} is no open task of {to} that the hub links to yours, so nothing was sent: call message_agent "
-            f"again with to_task {linked[0]}{others}, or without to_task to reach {to}'s chat.")
+    are (`titled`, linked_words), and the call that sends the words to one of them. `place` is where a message to `to`
+    lands when no linked task takes it, or None for nowhere. The text says that as a fact and never as the next call:
+    with one linked task a message without to_task goes into it, and with several it is refused (linked_choice). Until
+    26 December 2026 the text offered that call always, as the way to the chat, and words went into a task that they
+    were not for. instead: go_on_without."""
+    said = f"{want} is no open task of {to} that the hub links to yours, so nothing was sent"
+    if not titled and not place:
+        return f"{said}. No chat of {to} takes messages now either: {instead}."
+    if not titled:
+        return (f"{said}. A message without to_task lands in {to}'s {place}, in no task. If your words are not for that "
+                f"place, {instead}.")
+    if len(titled) == 1:
+        return (f"{said}. The one that it links is {linked_words(titled)}. A message without to_task goes into that "
+                f"task too, not to {to}'s chat. Only if your words are for {titled[0][0]}, call message_agent again "
+                f"with to_task {titled[0][0]}; if not, {instead}." + held_note(titled))
+    return f"{said}. It links {len(titled)}: {linked_words(titled)}. {name_one(to, titled, instead)}"
 
 
-def several_links_text(to, titled):
-    """message_agent's refusal when the words could go to several linked tasks of `to`: [(ref, title)] of each, with
-    the words of its hold (held_word) as a third for one that stands still, and the call that names one."""
-    return (f"Your message could go to {len(titled)} tasks of {to}: "
-            + "; ".join(f"{ref} ({title})" + "".join(f", {words}" for words in held) for ref, title, *held in titled)
-            + f". Name one in to_task: nothing was sent, so call message_agent again with the same words and to_task "
-              f"{titled[0][0]}, or another of those ids if the words are for that task."
-            + (" One that is paused or stopped reads them when it goes on, and answers nothing before that."
-               if any(len(t) > 2 for t in titled) else ""))
+def several_links_text(to, titled, instead="go on without them"):
+    """message_agent's refusal when the words could go to several linked tasks of `to` (`titled`, linked_words) and
+    name none. It names no task as the example of the next call: a sender copies the example, also for words that are
+    for none of them. instead: go_on_without."""
+    return (f"Your message could go to {len(titled)} tasks of {to}: {linked_words(titled)}. Nothing was sent. "
+            f"{name_one(to, titled, instead)}")
 
 
 def still_last(links):
     """[(task id, its lasting_hold or None)] of the linked tasks `links`: first the ones that go on, each in its old
-    order, because a refusal's example for the next call is the first one. From 22 to 25 December 2026 one refusal in
+    order, because a sender takes the first one that a refusal lists. From 22 to 25 December 2026 one refusal in
     three named a task there that stood still. A task whose messages the chat window reads (takes_no_message) stands
     still for no message."""
     return sorted(((x, None if takes_no_message(x) else lasting_hold(x)) for x in links),
                   key=lambda r: r[1] is not None)
+
+
+def linked_titles(to, links):
+    """The linked tasks `links` of `to` as the refusals list them (linked_words): the ones that go on first
+    (still_last)."""
+    return [(tref(x), cut_whole(q1("SELECT title FROM tasks WHERE id=?", (x,))["title"], 60),
+             held_word(h) if h else "", no_message_word(to) if takes_no_message(x) else "")
+            for x, h in still_last(links)]
 
 
 def linked_choice(agent, tid, to, to_task):
@@ -4354,12 +4428,15 @@ def linked_choice(agent, tid, to, to_task):
             # that already ran under another task of its own could only start a second session of the same agent.
             links[want] = (None, REQUESTER_LIMIT)
         if want not in links:
-            raise ToolError(unlinked_task_text(tref(want), to, [tref(x) for x, _ in still_last(links)]))
+            # one linked task whose messages the chat window reads (takes_no_message) leaves the way to the chat open
+            open_way = len(links) == 1 and takes_no_message(next(iter(links)))
+            raise ToolError(unlinked_task_text(tref(want), to, () if open_way else linked_titles(to, links),
+                                               go_on_without(agent, tid),
+                                               "standing session" if role_of(to) == "manager" else
+                                               "chat" if chat_window_reads(to) else None))
         links = {want: links[want]}
     if len(links) > 1:
-        raise ToolError(several_links_text(to, [(tref(x), cut_whole(q1('SELECT title FROM tasks WHERE id=?', (x,))
-                                                                     ['title'], 60), *([held_word(h)] if h else ()))
-                                                for x, h in still_last(links)]))
+        raise ToolError(several_links_text(to, linked_titles(to, links), go_on_without(agent, tid)))
     if not links:
         return None
     (task, (relation, limit)), = links.items()

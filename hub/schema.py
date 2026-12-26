@@ -2640,6 +2640,12 @@ def task_start_text(agent, task_id, resume=False, note="", row=None, opening=Non
 
 
 TASK_DETAILS_CHARS = 6000       # the most of a task's details that its start carries; list_my_tasks has the rest
+# After the Details line of a task's start when its one line lost line breaks or spaces of the details: sessions copied
+# lists, code and exact words from that line (26 December 2026). It names the text that it is about, the details alone.
+DETAILS_ONE_LINE = "\n(Only the details stand on one line here, without their own line breaks and spaces"
+DETAILS_READ = (". Before you copy from them, read them as they were written with list_my_tasks, and keep the spaces that "
+                "a line begins with.)")
+DETAILS_NO_READ = ": no line break or space in them is exact.)"        # a session that has no list_my_tasks
 
 
 def cut_shown(text, most):
@@ -2681,7 +2687,8 @@ def task_itself(task_id, closed=False):
     """The task as list_my_tasks gives it, in its own start (plan P9.4): its title, its requester, its done-when line
     and its details, so that a session needs no call to learn its task, and the files of the owner's message that it
     comes from (task_files) and the page that the owner wrote it on (message_about_of_task), which list_my_tasks does
-    not give. Its first fleet call marks it started
+    not give. It names list_my_tasks only to a session that has it: a narrowed person's task (SCOPE_TOOLS) and a run
+    of a duty with a person (W1_RUN_TOOLS) have not. Its first fleet call marks it started
     (task_started), and deliver_result keeps its last note. A goal's own words and limits are not here: they are read
     when the worker asks, so a goal that the manager corrects after the task was given out reads as corrected.
     closed: a session whose Shell box is off, which has no report_progress (support plan F1).
@@ -2692,10 +2699,12 @@ def task_itself(task_id, closed=False):
     if not t:
         return f"Your task is {tref(task_id)}." + (
             f" Call the fleet tool list_my_tasks with task_id \"{tref(task_id)}\".")
+    lists = task_scope(t) is None and not w1_run_task(t)        # whether its session holds list_my_tasks
     raw = t["details"] or ""
     line = " ".join(raw.split())
     kept = details_kept(raw, TASK_DETAILS_CHARS) if len(line) > TASK_DETAILS_CHARS else raw
-    said = " ".join(mask_message(kept).split())         # each line of them on its own, a JSON line in its words
+    visible = mask_message(kept)                        # each line of them on its own, a JSON line in its words
+    said = " ".join(visible.split())                    # what of their spaces is lost is read here, never in raw
     if said == " ".join(kept.split()):                  # no login: the bytes as they always were
         shown, more = cut_whole(line, TASK_DETAILS_CHARS), len(line) > TASK_DETAILS_CHARS
     else:
@@ -2720,7 +2729,9 @@ def task_itself(task_id, closed=False):
         "SELECT repo, branch, sha FROM task_repo_refs WHERE task=? AND direction='in' ORDER BY repo", (task_id,))]
     return (f'Your task is {tref(task_id)}, from {t["requester"]}: "{mask_secrets(str(t["title"]))}". Done when: '
             f'{mask_secrets(str(t["done_when"]))}'
-            + (f"\nDetails: {shown}" + (" ... (list_my_tasks gives the rest)" if more else "")
+            + (f"\nDetails: {shown}" + ((" ... (list_my_tasks gives the rest)" if lists else " ... (cut here)")
+                                         if more else "")
+               + (DETAILS_ONE_LINE + (DETAILS_READ if lists else DETAILS_NO_READ) if said != visible.strip() else "")
                if line else "")
             + "".join(f"\n{mask_secrets(h)}" for h in handed)
             + (f"\n{page}" if page else "")
@@ -2728,7 +2739,7 @@ def task_itself(task_id, closed=False):
             + (f"\n{used}" if used else "")
             + attachment_words(files)
             + (f"\n{summary}" if summary else "")       # a report's task: its reporter's summary, as data
-            + ((f'\nIt belongs to {gref(goal["id"])} "{aim}".' if closed else
+            + ((f'\nIt belongs to {gref(goal["id"])} "{aim}".' if closed or not lists else
                 f'\nIt belongs to {gref(goal["id"])} "{aim}": list_my_tasks gives that goal\'s words, its '
                 f'plan step and its limits as they stand now, and they hold for this task.') if goal else "")
             + (TASK_ITSELF_CLOSED_END if closed else

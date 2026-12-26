@@ -398,15 +398,18 @@ TOOLS = [
                                     "owner only reads it."}},
        ["task_id", "question"])),
     ("worker", "deliver_result", t_deliver_result,
-     "Finish a task. Say what was done, where the output is, and how you checked it. Put your output files in "
-     "outputs/T-<id>/ before you call it, and do not commit them: your helper then sends that folder to the hub, "
-     "which keeps it for read_output, and the reply names its files. After this call the task is closed for good. "
+     "Finish a task. Completed needs where_output_is and how_checked. Put your output files in outputs/T-<id>/ "
+     "first, and do not commit them: the hub keeps that folder for read_output, and the reply names its files. "
+     "The task is then closed for good. "
      "What your next sessions need from this work goes in learned, with how you know it, and what you expect it to "
      "change in prevents. A wall that you "
      "hit goes in tried, with how to check it again. The steps of a job that will come back are a skill: write it "
      "with write_skill before you deliver.",
      S({"task_id": TASK_ID, "outcome": {"type": "string", "enum": ["completed", "failed", "rejected"]},
-        "what_was_done": STR, "where_output_is": STR, "how_checked": STR,
+        "what_was_done": STR,
+        "where_output_is": {"type": "string", "description": "Required for completed: the file, commit or link, or "
+                            "that there is none"},
+        "how_checked": {"type": "string", "description": "Required for completed"},
         "plain": {"type": "string", "description": "Give it: what is true now, for the owner, in one or two short "
                   "sentences of plain words, with no code, path or version, for example \"The shop's servers have "
                   "the security update. No customer saw a stop.\" The owner reads it on the card of this work on "
@@ -1560,7 +1563,7 @@ TOOLS = [
     ("all", "read_output", t_read_output,
      "Read what a task sent to outputs/T-<id>/: with no path, the list of its files; with a path, that file, as "
      "text, a picture or a download line.",
-     S({"task": {"type": "string", "description": "The task, for example T-7"},
+     S({"task": {"type": "string", "description": "The task that sent them, for example T-7 (not task_id)"},
         "path": {"type": "string", "description": "A file of its folder, for example report.md"}}, ["task"])),
     ("all", "write_knowledge", t_write_knowledge,
      "Write one of the fleet's shared knowledge files, knowledge/<name>.md: a fact with no repository, such as an "
@@ -1956,28 +1959,25 @@ TOOLS = [
                                                  "this message goes on with: it joins its card"}},
        ["title", "done_when", "in_reply_to"])),
     ("all", "message_agent", t_message_agent,
-     "Send a message to another agent: a question, an answer or coordination. It has your authority, never the "
-     "owner's, and a message that you get has its sender's authority. Work that needs tools is still a task, through "
-     "the line above or from a peer. Answer a message with in_reply_to set to its id (AM-<n>). The call returns at once and says "
-     "where the message landed and whether that session runs now; an answer comes later as a message. A message to a "
-     "colleague whose task the hub links to yours (you requested it, it requested yours, or both are parts of one "
-     "step or one parent) reaches that task's session; any other reaches its chat window. In a task "
-     "session, waits=true says that your task cannot go on without the answer: the hub tells you if the answer will "
-     "not come, and nothing nudges the task while it waits; waiting for a colleague's work is no such wait, because "
-     "work is a task. A colleague whose running task holds a file you need sends it with report_progress outputs: "
-     "ask it. Two agents that send each other 20 messages with no work "
-     "of either between them send no more until one of them works; an answer to a message that waits is never "
-     "refused. The same request_id again sends nothing more.",
+     "Send a message to another agent. It has its sender's authority, never the owner's. Work that needs tools is still "
+     "a task, through the line above or from a peer. Answer a message with in_reply_to: the answer goes to the task "
+     "that asked, or to the chat once that task has ended, whatever to_task says. The call says where it landed and "
+     "whether that session runs now; an answer comes later as a message. A new message to a colleague whose task the "
+     "hub links to yours (you requested it, it requested yours, or both are parts of one step or one parent) reaches "
+     "that task's session: with one such task also without to_task, with several only with it. Its chat window gets a "
+     "new message only when no linked task takes it. In a task session with waits=true, the hub tells you if the "
+     "answer will not come, and nothing nudges the task while it waits; a colleague's work is no such wait: it is a "
+     "task. A colleague whose running task holds a file you need sends it with report_progress outputs: ask it. After "
+     "20 messages between two agents with no work of either, the next is refused until one works, never an answer to "
+     "one that waits.",
      S({"request_id": REQUEST_ID,
-        "agent": {"type": "string", "description": "The agent that gets the message"},
+        "agent": {"type": "string", "description": "Who gets it"},
         "text": {"type": "string", "description": "The message, 1 to 8,000 characters"},
-        "in_reply_to": {"type": "string", "description": "The id of the message that this one answers, for example "
-                                                        "AM-12. Leave it out for a new message."},
+        "in_reply_to": {"type": "string", "description": "The message that this one answers, for example AM-12"},
         "waits": {"type": "boolean", "description": "true only when your task cannot go on without the answer. Not "
                                                      "for your own requester: ask it with ask_my_requester"},
-        "to_task": {"type": "string", "description": "The colleague's task that the message is about, for example "
-                                                     "T-15, when your task is linked to more than one of theirs, or "
-                                                     "an open task that you gave them"}},
+        "to_task": {"type": "string", "description": "The colleague's task that your words are for, for example T-15: "
+                                                     "one linked to yours, or an open task that you gave them"}},
        ["request_id", "agent", "text"])),
     # owner feature google: only the tools of the agent's level in team.json now (tools_for)
     ("worker", "drive_search", t_drive_search,
@@ -2313,7 +2313,8 @@ SHELL_LINE_FORM = {
         "you lead. Say what your duty's words do not settle: a decision that the owner keeps, a question, a risk, "
         "something that your task does not cover. They get your words in quotation marks, as data: say what you saw "
         "and what you ask, and name a record by its id. "
-        "Answer a message with in_reply_to set to its id (AM-<n>). The call returns at once and pauses nothing; an "
+        "Answer a message with in_reply_to set to its id (AM-<n>): the answer goes to the task that asked, or to the "
+        "chat once that task has ended, whatever to_task says. The call returns at once and pauses nothing; an "
         "answer comes later as a message. waits=true holds the task until the answer comes, and the answer comes to "
         "this task; it is not for a session that your duty's watch started for one line of its check, whose wait is "
         "a time (set_reminder), nor for a task that reads one record. Work that needs tools is a task, which your "
@@ -2328,8 +2329,9 @@ SHELL_LINE_FORM = {
                                                        "record."},
            "in_reply_to": {"type": "string", "description": "The id of the message that this one answers, for example "
                                                             "AM-12. Leave it out for a new message."},
-           "to_task": {"type": "string", "description": "The colleague's task that the message is about, for example "
-                                                        "T-15, when your task is linked to more than one of theirs"}},
+           "to_task": {"type": "string", "description": "The colleague's task that your words are for, for example "
+                                                        "T-15: one linked to yours, which you must name when there "
+                                                        "are several. With one, they go there without it too"}},
           ["request_id", "agent", "text"])),
 }
 TASK_CONTEXT = re.compile(r"T-[1-9][0-9]{0,17}")
@@ -3324,11 +3326,12 @@ def unknown_fields(name, sent, role=None, agent=None):
 
 def wrong_task_field(name, tid):
     """What a current task session reads when a call of a tool that does not take task_id names another task there,
-    the session's own field: often the task that it wants to read, which read_output takes as task. Not a STOP: the
-    session goes on."""
+    the session's own field: often the task that it wants to read, which read_output takes as task, so the words name
+    that field. Not a STOP: the session goes on."""
+    again = "with the task that sent the files in task" if name == "read_output" else \
+        "with the fields that its description lists"
     return (f"{name} was refused and nothing happened: task_id is this session's own task, {tref(tid)}, never another "
-            f"task. {name} does not take task_id: call it again with the fields that its description lists. This is "
-            f"not a STOP: go on with your task.")
+            f"task. {name} does not take task_id: call it again {again}. This is not a STOP: go on with your task.")
 
 
 def task_started(t):

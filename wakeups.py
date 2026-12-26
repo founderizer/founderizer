@@ -1014,13 +1014,12 @@ TOOL_SPECS = (
      "Create a wake-up rule, or change one (with trigger_id and base_revision; give only the fields that change). A "
      "rule wakes an agent on its schedule: you by default; the manager sets rules for any agent, and its own wake-up "
      "is an inbox message. Without a check, each time starts its task, which costs model tokens. With a check, your "
-     "code runs first, outside every AI session, on your own machine as your user with your read keys, and a quiet "
-     "run is free: only an agent itself saves the code of its checks.\n"
+     "code runs first, outside every AI session, on your machine as your user with your read keys, and a quiet run "
+     "is free: only an agent itself saves the code of its checks.\n"
      "schedule: {\"kind\":\"every\",\"minutes\":15}, {\"kind\":\"once\",\"at\":\"2026-10-14T09:00\","
      "\"timezone\":\"Europe/Madrid\"}, {\"kind\":\"daily\",\"time\":\"09:00\",\"days\":[\"mon\"] or null,"
      "\"timezone\":...}, or {\"kind\":\"monthly\",\"day\":1,\"time\":\"09:00\",\"timezone\":...}.\n"
-     "task: {\"title\", \"details\", \"done_when\", \"needs\": \"none\", \"browser\" or \"screen\", \"goal_id\": a "
-     "goal number or null}.\n"
+     "task: all five fields. A change replaces it whole: give each value that stays again, goal_id too.\n"
      "check: {\"code\": a Python 3 program, \"args\": an optional JSON object of at most 4 KiB, "
      "\"timeout_seconds\": optional}. The program prints one line for each item that needs the agent now, beginning "
      "with the item's own id. Only lines that its last run did not print wake the agent: as a new task, or as a "
@@ -1029,26 +1028,28 @@ TOOL_SPECS = (
      "run in a row wakes the agent with the end of its error output. The program gets one argument, the JSON "
      "{\"trigger\", \"run\", \"args\"}, and runs with "
      "python3 -I in an empty folder. Never put a secret in code or args. In a change, a check without code "
-     "keeps the saved code, and \"check\": null removes it. Your machine runs the code only from its own store: "
-     "also write the program, byte for byte, to ~/fleet-checks/<its SHA-256>.py on your "
-     "machine.\n"
+     "keeps the saved code, and \"check\": null removes it. Your machine runs only its own copy: "
+     "also write the program, byte for byte, to ~/fleet-checks/<its SHA-256>.py there.\n"
      "send, in place of task and check: a ready text that the hub sends at each time, with no session.",
      obj({"request_id": REQUEST_ID, "trigger_id": TRIGGER_ID, "base_revision": BASE,
-          "agent": {"type": "string", "description": "The agent that the rule wakes. Default: you."},
-          "schedule": {"type": "object", "description": "When the rule runs."},
-          "task": {"type": "object", "description": "What the agent does when the rule wakes it. The owner reads "
-                                                    "its title on a card of their Tasks page at each run: a few "
-                                                    "plain words, at most 50 characters, with no code, and an "
-                                                    "agent by its name."},
+          "agent": {"type": "string", "description": "The agent that it wakes. Default: you."},
+          "schedule": {"type": "object", "description": "When it runs."},
+          "task": {"type": "object",
+                   "description": "What the agent does then. The owner reads its title on a card at each run: a few plain "
+                                  "words, at most 50 characters, with no code, and an agent by its name.",
+                   "properties": {"title": {"type": "string"}, "details": {"type": "string"},
+                                  "done_when": {"type": "string"},
+                                  "needs": {"type": "string", "enum": ["none", "browser", "screen"]},
+                                  "goal_id": {"description": "7 for G-7; null only for no goal"}},
+                   "required": ["title", "details", "done_when", "needs", "goal_id"]},
           "check": {"description": READ_WORDS + INPUT_WORDS},
           "send": {"type": "object",
                    "description": "{\"to\": \"owner\" or one of "
                                   "your Telegram groups or channels (its title, @username or number), \"text\": the "
-                                  "message in Markdown}. At each time the hub sends the text word for word, and no "
-                                  "session starts; every sends at most once an hour. Only the "
-                                  "manager, or a task that the owner asked you for in your own chat, saves or changes "
-                                  "one to the owner. Write a rule with task instead when the text must be written at "
-                                  "the time from live data."},
+                                  "message in Markdown}. The hub sends it word for word; every sends at most once "
+                                  "an hour. Only the manager, or a task that the owner asked you for in your own "
+                                  "chat, saves or changes one to the owner. For live data, write a rule with "
+                                  "task."},
           "task_id": TASK_ID}, ["request_id"])),
     ("change_trigger",
      "Pause, resume or delete a wake-up rule that you may change, or run its check once now (check_now never starts "
