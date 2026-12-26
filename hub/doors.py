@@ -3464,12 +3464,18 @@ BACKUP_DB_GZIP = f"records/{BACKUP_DB}.gz"
 BACKUP_POINTER = "which only a newer hub reads: update this hub, then restore this copy again"
 BACKUP_POINTER_MAX = 64 * 1024      # a larger BACKUP_DB of a packed copy is refused at a restore (packed_stated)
 # How xz packs records: LZMA2's settings, with a preset for the rest. A fleet's records say much again from far back: xz
-# finds it 4 MiB back, and gzip 32 KiB. Of one real fleet's 3.8 GB the member had 21 % with xz, and 32 % with gzip.
-# depth 1 is the quickest search: depth 4 takes half as much time again for a member 7 % smaller, and the client waits.
-COPY_XZ = {"preset": 1, "dict_size": 4 * 1024 * 1024, "depth": 1}
-COPY_BLOCK = 8 * 1024 * 1024        # the bytes of the records in one .xz file of the member (XzPacker)
-COPY_PACKERS = 2                    # the threads that pack them; each needs 32 MiB for these settings
-COPY_XZ_MEMORY = 16 * 1024 * 1024   # what a restore takes at most to unpack one (XzMember): these settings need 5 MiB
+# finds it 12 MiB back, and gzip 32 KiB. The next larger dictionary of xz's form has 16 MiB, and a restore needs more
+# than COPY_XZ_MEMORY for it, here and on each hub of an older release. A block knows nothing of the one in front of it,
+# so it is longer than the dictionary. depth 1 is the quickest search, and the client waits 600 seconds for the first
+# byte: with depth 4, 11.1 GB of records needed 616 on a server with two processors, for a member some 7 % smaller. On a
+# slow server with two processors, 10.8 GB needed 890 with depth 1: there the time ends the copies first, at some 8 GB.
+COPY_XZ = {"preset": 1, "dict_size": 12 * 1024 * 1024, "depth": 1}
+COPY_BLOCK = 32 * 1024 * 1024       # the bytes of the records in one .xz file of the member (XzPacker)
+COPY_PACKERS = 2                    # the threads that pack them; each needs 100 MiB for these settings
+COPY_XZ_MEMORY = 16 * 1024 * 1024   # what a restore takes at most to unpack one (XzMember): these settings need 13 MiB
+# The most .xz files that a restore takes in one member (XzMember): the largest records in blocks of 8 MiB, which the
+# first releases with this form packed (24 December 2026). Not COPY_BLOCK: their copies stay good when that one changes.
+COPY_XZ_FILES = COPY_UNPACK_ZIP64 // (8 * 1024 * 1024)
 # kv: {bytes, db, at, packing} of the last records that a packed copy could not hold (records_packed), and the seconds
 # for which copy_too_large answers with it: an app asks each hour after a failure, and each try costs the hub minutes of
 # packing
@@ -4455,9 +4461,10 @@ class XzPacker:
     """The packer of xz's form: `compress(piece)` takes the next bytes of the records and gives what is packed of them
     so far, and `flush()` gives the rest. Each COPY_BLOCK bytes of the records become one whole .xz file, and the files
     are one after the other in the order of the records, which `xz -d` reads as one. So COPY_PACKERS threads pack at the
-    same time, each its own block, with Python's interpreter free for the hub's other threads: for 10 GB of records, one
-    thread alone needs some nine of the ten minutes that the client waits. Of the records, at most COPY_PACKERS + 1
-    blocks are in memory. An error of a thread comes out of the next call here, so no copy has a part missing."""
+    same time, each its own block, with Python's interpreter free for the hub's other threads but for some 20 ms at the
+    start of a block and some 10 at its end: for 10 GB of records, one thread alone needs some nine of the ten minutes
+    that the client waits. Of the records, at most COPY_PACKERS + 1 blocks are in memory. An error of a thread comes out
+    of the next call here, so no copy has a part missing."""
 
     def __init__(self):
         self.pool = concurrent.futures.ThreadPoolExecutor(COPY_PACKERS, "copy-packer")
@@ -4811,7 +4818,7 @@ class XzMember(GzipMember):
     """The same of the member in xz's form: whole .xz files, one directly after the other to the last byte of `entry`
     (XzPacker). The form also allows zeros after a file, and no hub writes them: they are refused here, as any other
     bytes. A file whose head asks for more than COPY_XZ_MEMORY to unpack it is refused before it gets that memory. So is
-    a member of more files than the largest copy has blocks: an empty file costs 32 bytes, and the hub a little time."""
+    a member of more than COPY_XZ_FILES files: an empty file costs 32 bytes, and the hub a little time."""
 
     def __init__(self, entry):
         super().__init__(entry)
@@ -4821,7 +4828,7 @@ class XzMember(GzipMember):
     def next(self, left):
         """The next .xz file of the member, whose first bytes are `left`."""
         self.files += 1
-        if self.files > COPY_UNPACK_ZIP64 // COPY_BLOCK:
+        if self.files > COPY_XZ_FILES:
             raise ValueError("more .xz files than a copy has")
         self.inflate, self.left = lzma.LZMADecompressor(lzma.FORMAT_XZ, COPY_XZ_MEMORY), left
 
