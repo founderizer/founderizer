@@ -8545,9 +8545,29 @@ def tokens_file_secrets(path):
     return tokens_file_values(path) or []
 
 
+def each_name(names, change):
+    """change() on each key of a dict that is a text, in their order, and no two of them alike: a changed name that is
+    taken gets a number behind it, so no entry goes. A name that change() leaves as it is stays exactly that."""
+    changed = [change(name) if isinstance(name, str) else name for name in names]
+    if changed == names:
+        return names
+    taken, numbers, out = {new for old, new in zip(names, changed) if new == old}, {}, []
+    for old, new in zip(names, changed):
+        if new != old:
+            first, number = new, numbers.get(new, 1)
+            while new in taken:
+                number += 1
+                new = f"{first} {number}"
+            numbers[first] = number
+            taken.add(new)
+        out.append(new)
+    return out
+
+
 def each_text(value, change):
-    """A copy of `value` with change() on each text in it, a key of a dict too; a tuple becomes a list (what goes to
-    the hub is JSON). A walk with a list of its own, not a recursion: no depth raises RecursionError here."""
+    """A copy of `value` with change() on each text in it, a key of a dict too (each_name); a tuple becomes a list
+    (what goes to the hub is JSON). A walk with a list of its own, not a recursion: no depth raises RecursionError
+    here."""
     if isinstance(value, str):
         return change(value)
     if not isinstance(value, (dict, list, tuple)):
@@ -8556,24 +8576,77 @@ def each_text(value, change):
     work = [(value, top)]
     while work:
         source, target = work.pop()
-        for key, item in (source.items() if isinstance(source, dict) else enumerate(source)):
+        names = each_name(list(source), change) if isinstance(source, dict) else range(len(source))
+        for name, item in zip(names, source.values() if isinstance(source, dict) else source):
             if isinstance(item, (dict, list, tuple)):
                 child = {} if isinstance(item, dict) else []
                 work.append((item, child))
             else:
                 child = change(item) if isinstance(item, str) else item
             if isinstance(target, dict):
-                target[change(key) if isinstance(key, str) else key] = child
+                target[name] = child
             else:
                 target.append(child)
     return top
 
 
+# A Stripe secret key in a session's record (T-17618): a command can print a key that is no token of the session, and
+# the hub masks only the logins that are registered there. So a record loses each secret and restricted key, live and
+# test, by its form, before it is cut and before it leaves (SessionMask.value): the start with no letter or digit
+# before it (an escape of a JSON text or a URL and a terminal's colour end in one, and a key can stand directly behind
+# another), and 16 letters and digits or more, or 8 with a digit among them, as a cut leaves a key. A program can
+# colour a part of a key (grep --color=always sk_live_), so the form is looked for in the text without its colour
+# codes, and the mark takes the place of the key with the codes inside it. A permission request keeps a key
+# (SessionMask.apply): the hub refuses a request that a mask changed, and it must see an owner's registered key to
+# refuse that one itself.
+# In doubt a record loses a word and keeps no key: `sk_test_integration20261225`, alone, is masked. The limits: up to 7
+# characters after the start can stay at a cut, and up to 15 when they are all letters, because a cut key and a word
+# such as sk_test_invented are the same text there (only older keys: those that go on with 51 are not affected). The
+# rest of a key that lost its start is not found.
+STRIPE_START = re.compile(r"[rs]k_(?:live|test)_")
+STRIPE_REST = re.compile(r"[A-Za-z0-9]{16,}|(?=[A-Za-z]*[0-9])[A-Za-z0-9]{8,}")
+STRIPE_EDGE = re.compile(r"(?<![A-Za-z0-9])|(?<=\\[nrtbfv])|(?<=\\u[0-9A-Fa-f]{4})|(?<=%[0-9A-Fa-f]{2})|"
+                         r"(?<=[0-9;\[][mK])")
+# A terminal's colour code, raw or as the text of a JSON string (\u001b) or a Python one (\x1b), also inside another.
+COLOUR_CODE = re.compile(r"(?:\x1b|(?<!\\)\\+(?:u001|x1)[bB])\[[0-9;]*[mK]")
+
+
+def places(text):
+    """A function that says where character n of `text` without its colour codes stands in `text`: asked in rising
+    order, it reads the text once."""
+    codes, passed = COLOUR_CODE.finditer(text), 0
+    code = next(codes, None)
+
+    def place(n):
+        nonlocal code, passed
+        while code and code.start() - passed <= n:
+            passed += len(code[0])
+            code = next(codes, None)
+        return n + passed
+    return place
+
+
+def without_stripe_keys(text):
+    """The text with each Stripe secret key as its mark (see above)."""
+    plain = COLOUR_CODE.sub("", text) if any(sign in text for sign in ("\x1b[", "1b[", "1B[")) else text
+    if "k_live_" not in plain and "k_test_" not in plain:
+        return text
+    place, parts, at, behind = places(text), [], 0, 0
+    starts = [found.start() for found in STRIPE_START.finditer(plain)]
+    for start, following in zip(starts, starts[1:] + [len(plain)]):
+        rest = STRIPE_REST.match(plain, start + len("sk_live_"), following)     # not into the key directly behind it
+        if rest and (start == behind or STRIPE_EDGE.match(text, place(start))):
+            parts += [text[at:place(start)], SESSION_MASKED.format("STRIPE_SECRET_KEY")]
+            behind = rest.end()
+            at = place(behind - 1) + 1
+    return "".join(parts) + text[at:]
+
+
 class SessionMask:
     """The mask of one session's own tokens (see above). `environ`: the session's variables (session_secrets), whose
     FLEET_GIT_TOKENS_FILE it reads again each time that file changes; `pairs`: more (variable, value) pairs that the
-    helper knows of the session (its credential, a minted token). A mask with no value gives each value back as it
-    is."""
+    helper knows of the session (its credential, a minted token). apply is for a permission request, and a mask with
+    no value gives it back as it is; value is for a record."""
 
     def __init__(self, environ=None, pairs=()):
         environ = environ or {}
@@ -8701,8 +8774,8 @@ class SessionMask:
         return (out, sorted(hit)) if self.forms or hit else (value, [])
 
     def value(self, value):
-        """The masked copy alone (apply)."""
-        return self.apply(value)[0]
+        """The masked copy of what goes into a record: apply, and no Stripe secret key either (without_stripe_keys)."""
+        return each_text(self.apply(value)[0], without_stripe_keys)
 
 
 def cut_parts(text, value, mark):

@@ -756,7 +756,7 @@ class Runner:
         self.argv, self.prompt, self.mcp_url, self.cwd, self.runtime = argv, prompt, mcp_url, cwd, runtime
         self.headers = [{"name": "Authorization", "value": f"Bearer {token}"}] if token else []     # owner API 1.12
         self.records, self.permission, self.lines = records, permission, lines
-        self.mask = mask.value if mask is not None else (lambda value: value)
+        self.mask = (lambda value: mask.apply(value)[0]) if mask is not None else (lambda value: value)
         self.system, self.model, self.effort, self.auth, self.stored = system, model, effort, auth, stored
         self.label = label or runtime
         self.servers, self.usage, self.policy = list(servers), usage, policy
