@@ -4011,8 +4011,9 @@ def copy_fits(zip64=False):
     (507, copy_no_room, with what is free and what the copy needs, its files and that reserve, as the Mac app writes a
     size: so the words never say that the disk has more than the copy needs). The two are the records' file and the zip,
     at most two times the records and the tasks' files. In a packed copy they are the records' file and its member,
-    of at most RESTORE_UNPACK, and then, with the records' file gone, that member and the zip, which is never more. A
-    disk whose room the system does not say is not refused."""
+    of at most RESTORE_UNPACK, and then, with the records' file gone, that member and the zip, which holds it and the
+    copy's other files. Records that hardly get smaller bring these two near the two that are counted, or a few MiB
+    past them at most, for which COPY_RESERVE has room. A disk whose room the system does not say is not refused."""
     records = q1("PRAGMA page_count")[0] * q1("PRAGMA page_size")[0]
     packed = records > COPY_FORMAT_MAX - BACKUP_OUTPUTS_SPARE and not zip64
     if packed and (records > COPY_UNPACK_ZIP64 or copy_too_large(records)):
@@ -4122,13 +4123,16 @@ def records_file(source, folder):
     return path
 
 
-def file_digest(path):
-    """(the size, the SHA-256) of the file at `path`, read in pieces of COPY_PIECE: never whole in memory."""
+def file_digest(path, into=None):
+    """(the size, the SHA-256) of the file at `path`, read in pieces of COPY_PIECE: never whole in memory. With `into`,
+    a file open for writing, each piece goes there too: the two are then of the bytes that it got."""
     digest, size = hashlib.sha256(), 0
     with open(path, "rb") as f:
         for piece in iter(lambda: f.read(COPY_PIECE), b""):
             digest.update(piece)
             size += len(piece)
+            if into is not None:
+                into.write(piece)
     return size, digest.hexdigest()
 
 
@@ -4228,7 +4232,8 @@ def backup_outputs(facts, config, member):
     rows = read_rows("SELECT path, sha256, size, lost FROM task_output_files ORDER BY task DESC, path")
     # The numbers that are known only later stand at their largest here, a few bytes of margin: the records' size
     # (backup_packed sums the file that it writes from the pinned read), and the counts of `outputs`, which
-    # backup_readable can still lower (files, bytes) or raise (left, at most every row).
+    # backup_readable can still lower (files, bytes) or raise (left, at most every row). It also raises `bytes` where
+    # the size in a row is too small. No bound here counts that; copy_over_restore asks the bounds of the whole copy.
     rest = copy_manifest(dict(facts, outputs={"files": BACKUP_OUTPUTS_FILES, "bytes": BACKUP_OUTPUTS_BYTES,
                                       "left": len(rows)}),
                          (2 ** 63 - 1, "0" * 64), config, member, [])
@@ -4297,18 +4302,20 @@ def backup_readable(stored):
     marks it `lost` (outputs_not_copied): else one such file refused every later copy, and nothing cleared it (the R15
     second reader's B2-2, round 2). A store whose key cannot be read now (503) refuses the copy: that fault passes, and
     a copy without those files would lose them on a new machine. So each file is read twice, here and into the zip:
-    fleet.json, which names every file of the copy, comes first in it."""
+    fleet.json, which names every file of the copy, comes first in it. The size here is the one of the bytes that the
+    store gave, and not the one of the file's row (blob_size, one read of the blob's head at the delivery): with a wrong
+    size in the row, fleet.json stated that one, and a restore on a new machine refused each later copy with the
+    file."""
     kept, lost = [], 0
-    for one in stored:
+    for path, sha, _size in stored:
         try:
-            for _piece in blob_pieces(one[1]):
-                pass
+            size = sum(map(len, blob_pieces(sha)))
         except BlobFault as e:
             if e.status == 503:
                 raise Refusal(503, f"a task's delivered file cannot be read now ({e}), so no copy was made") from None
             lost += 1
             continue
-        kept.append(one)
+        kept.append((path, sha, size))
     if lost:
         print(f"WARNING: a copy of the fleet left out {lost} delivered file(s) that the hub's store no longer holds "
               f"whole.", flush=True)
@@ -4328,6 +4335,11 @@ def backup_packed(read, folder, zip64=False):
     records of more than ZIP64_LIMIT bytes (F14 piece 8), or records that pack to more, which are packed once more; a
     copy inside it is the copy of before, byte for byte. For any other client it has no Zip64: a copy that would need
     it is refused (copy_over_format), and records too large for that are in a packed copy (records_packed).
+    fleet.json is the zip's first file and states the size and the SHA-256 of each file that a restore reads. So the hub
+    has the two of the records' file from a read of it, and those of a packed member from its writing, before it reads
+    the file for the zip. A disk can give other bytes then and report no fault: a copy whose zip got other bytes than
+    fleet.json states is refused (503). A packed copy's records are read once, for their own sums and for their member:
+    bytes that the disk gives wrong there are in both, and nothing here sees them.
     A task's
     delivered file of the store goes in when its blob reads whole (backup_readable). backup_read's pins of those files
     end here, also when it fails."""
@@ -4342,9 +4354,8 @@ def backup_packed(read, folder, zip64=False):
             finally:
                 records_let_go(pinned)
         stored, lost = backup_readable(stored)
-        if lost:
-            facts = dict(facts, outputs={"files": len(stored), "bytes": sum(size for _, _, size in stored),
-                                         "left": facts["outputs"]["left"] + lost})
+        facts = dict(facts, outputs={"files": len(stored), "bytes": sum(size for _, _, size in stored),
+                                     "left": facts["outputs"]["left"] + lost})
         member, small = central_member(export), None
         if "packed" in facts:
             small = os.path.join(folder, COPY_PACKED)
@@ -4354,6 +4365,16 @@ def backup_packed(read, folder, zip64=False):
         manifest = copy_manifest(facts, (size, digest), config, member, stored)
         notes = restore_notes(manifest).encode()
         packed = os.path.join(folder, COPY_ZIP)
+
+        def put(zf, info, path, stated, large=False):
+            with zf.open(info, "w", force_zip64=large and zip64) as entry:
+                sums = file_digest(path, entry)
+            if sums != stated:          # after the member's end, where zipfile raises its own error of a size
+                print("WARNING: no copy of the fleet was made: the disk gave other bytes of "
+                      f"{getattr(info, 'filename', info)} than fleet.json states (stated: {stated[0]} bytes, read: "
+                      f"{sums[0]} bytes).", flush=True)
+                raise Refusal(503, "Your server's disk gave wrong data while Founderizer made this backup, so no "
+                                   "backup was made. Try again. If it happens again, the disk may be failing.")
 
         def pack(out, large):
             # The zip's own level counts only for a member that is opened by its name, the packed one: its bytes do not
@@ -4372,12 +4393,9 @@ def backup_packed(read, folder, zip64=False):
                         continue
                     # a member written in pieces has its Zip64 header only when it is asked for at its start; with
                     # no Zip64 (zip64 false), records past the bound raise zipfile's RuntimeError at their end
-                    with open(records, "rb") as source, zf.open(info, "w", force_zip64=large and zip64) as entry:
-                        for piece in iter(lambda: source.read(COPY_PIECE), b""):
-                            entry.write(piece)
+                    put(zf, info, records, (size, digest), large)
                 if small:
-                    with open(small, "rb") as source, zf.open(facts["packed"]["name"], "w") as entry:
-                        shutil.copyfileobj(source, entry, COPY_PIECE)
+                    put(zf, facts["packed"]["name"], small, (facts["packed"]["bytes"], facts["packed"]["sha256"]))
                 for path, sha, _size in stored:     # R15: each in pieces from the store, never whole in memory
                     info = zipfile.ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
                     info.compress_type = zipfile.ZIP_DEFLATED
@@ -4740,14 +4758,20 @@ def packed_stated(manifest, stated, zf):
     what a hub makes, whatever the room on the disk: a member of at most RESTORE_UNPACK bytes, and records of at most
     COPY_UNPACK_ZIP64.
 
-    The member's name says its form: xz's, or gzip's, which the packed copies of the first releases have."""
+    The member's name says its form: xz's, or gzip's, which the packed copies of the first releases have. No hub writes
+    a member of one of these names that `packed` does not name. It can hold another fleet than the one that would come
+    back, so a copy with it is refused too."""
+    says, there = manifest.get("packed"), zf.namelist()
+    named, whole = (says.get("name"), says.get("records")) if isinstance(says, dict) else (None, None)
+    for name in (BACKUP_DB_PACKED, BACKUP_DB_GZIP):
+        if name in there and name != named:
+            raise Refusal(422, f"this copy carries {name}, and its {BACKUP_MANIFEST} does not say that the records are "
+                               f"there")
     if "packed" not in manifest:
         return None
-    says = manifest["packed"]
-    whole = says.get("records") if isinstance(says, dict) else None
-    name = BACKUP_DB_GZIP if isinstance(says, dict) and says.get("name") == BACKUP_DB_GZIP else BACKUP_DB_PACKED
+    name = BACKUP_DB_GZIP if named == BACKUP_DB_GZIP else BACKUP_DB_PACKED      # another name: no such member
     if not isinstance(whole, dict) or set(says) != {"name", "bytes", "sha256", "records"} or \
-            set(whole) != {"bytes", "sha256"} or says["name"] != name or \
+            set(whole) != {"bytes", "sha256"} or \
             any(type(one["bytes"]) is not int or not 1 <= one["bytes"] <= most or not isinstance(one["sha256"], str) or
                 not BLOB_SHA.fullmatch(one["sha256"])
                 for one, most in ((says, RESTORE_UNPACK), (whole, COPY_UNPACK_ZIP64))) or \

@@ -96,9 +96,8 @@ class Attachments(test_ui_api.OwnerAPI):
 
     def call(self, method, path, data=None, headers=None):
         req = urllib.request.Request(self.base + path, data=data, headers=headers or {}, method=method)
-        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with op.open(req, timeout=5) as r:
+            with test_ui_api.LOCAL.open(req, timeout=5) as r:
                 return r.status, r.read(), dict(r.headers)
         except urllib.error.HTTPError as r:
             with r:

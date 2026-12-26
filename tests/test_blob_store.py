@@ -633,6 +633,27 @@ class Copies(OwnerAPI):
         hub.BLOB_KEY.update(key=None, dir=None)
         self.assertNotIn(f"outputs/T-{tid}/report.md", bundle["config"])
 
+    def test_a_copy_states_the_size_of_the_bytes_that_the_store_gives_and_not_the_one_of_the_files_row(self):
+        """The size in a file's row is the one of the stored file's head, read once at its delivery (blob_size). A disk
+        that gave one other bit there, and reported no fault, made a row with a wrong size. fleet.json stated it; the
+        client kept the copy, because its zip is whole; and a restore on a new machine refused it, and each later one.
+        The hub reads the file whole for the copy, so fleet.json states what it counted, here in three pieces."""
+        text = b"# Report\n\nDone.\n" * (hub.BLOB_PIECE // 7)
+        tid = self.delivered({"report.md": text})
+        name = f"outputs/T-{tid}/report.md"
+        for wrong in (len(text) - 1, len(text) + 1):
+            with self.subTest(wrong=wrong):
+                hub.q("UPDATE task_output_files SET size=? WHERE path=?", (wrong, name))
+                path, manifest = hub.backup_bundle(tempfile.mkdtemp(dir=self.tmp.name))
+                self.assertEqual((manifest["files"][name]["bytes"], manifest["outputs"]),
+                                 (len(text), {"files": 1, "bytes": len(text), "left": 0}))
+                other = Path(tempfile.mkdtemp(dir=self.tmp.name))
+                with patch.dict(hub.CFG, {"blob_dir": str(other / "blobs")}):
+                    hub.BLOB_KEY.update(key=None, dir=None)
+                    hub.read_bundle(path, str(other / "records"))
+                    self.assertEqual(hub.blob_bytes(hashlib.sha256(text).hexdigest()), text)
+                hub.BLOB_KEY.update(key=None, dir=None)
+
     def test_a_copy_is_refused_while_an_owner_file_of_the_store_cannot_be_read(self):
         """The bug (the R15 second reader's M2): a copy left out an owner's knowledge file whose blob or key the store
         could not read at that moment, and said nothing; its restore, which makes the copy's files the store's whole,

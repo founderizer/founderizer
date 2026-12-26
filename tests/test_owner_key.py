@@ -36,7 +36,7 @@ import hubsetup
 import onboard
 import owner_mcp
 from leftovers import ROOT, hub_source, parent_pipe
-from test_ui_api import OwnerAPI
+from test_ui_api import LOCAL, OwnerAPI
 
 MAC, STRANGER, PHONE = "127.0.0.1", "127.0.0.9", "127.0.0.5"    # the owner's computer (OwnerAPI), another, a phone
 KEY, OTHER_KEY = "mac-key-" + "a" * 35, "mac-key-" + "b" * 35
@@ -105,9 +105,8 @@ class WithKeyFolder(OwnerAPI):
             head["Authorization"] = "Bearer " + token
         request = urllib.request.Request(self.base + path, data=None if body is None else json.dumps(body).encode(),
                                          method=method or ("GET" if body is None else "POST"), headers=head)
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with opener.open(request, timeout=self.patience) as answer:
+            with LOCAL.open(request, timeout=self.patience) as answer:
                 status, raw = answer.status, answer.read()
         except urllib.error.HTTPError as answer:
             with answer:

@@ -528,6 +528,11 @@ class SourceHandler(hub.Handler):
 # machine, where a call that starts git can take longer than this with nothing wrong in the hub.
 PATIENCE = float(os.environ.get("FLEET_TEST_PATIENCE") or 5)
 
+# Opens each request to a test's hub, through no proxy. A new opener for each request reads the certificates of the
+# machine each time, for its HTTPS part: 26 ms, where a plain request takes 1, and a third of the time of a module such
+# as test_contacts_v2. An opener keeps nothing of a request, and threads can share it.
+LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def session_bearer(agent, kind, task=None, attempt=None, generation=None):
     """{"Authorization": ...} of one session of `agent` (owner API 1.12): a credential that the hub keeps as its own
@@ -826,9 +831,8 @@ class OwnerAPI(unittest.TestCase):
             headers["X-Test-Source"] = source           # the caller's address (SourceHandler)
         req = urllib.request.Request(self.base + path,
             data=json.dumps(body).encode() if body is not None else None, headers=headers)
-        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with op.open(req, timeout=getattr(self, "patience", PATIENCE)) as response:      # (a class can borrow this)
+            with LOCAL.open(req, timeout=getattr(self, "patience", PATIENCE)) as response:   # (a class can borrow this)
                 return response.status, json.load(response)
         except urllib.error.HTTPError as response:
             with response:
@@ -1979,7 +1983,7 @@ class LockedAnswers(unittest.TestCase):
 
     def raw(self, path, method="GET"):
         ask = urllib.request.Request(self.base + path, method=method)
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(ask, timeout=PATIENCE) as answer:
+        with LOCAL.open(ask, timeout=PATIENCE) as answer:
             return answer.status, answer.read()
 
     def test_a_large_answer_that_goes_out_under_the_lock_is_noted(self):

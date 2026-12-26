@@ -31,6 +31,8 @@ def setUpModule():
 
 SESSION = "0b7d5a8e-3c1f-4e2a-9d6b-1f2e3d4c5b6a"
 SECRET = "Zq7Lm2Xc9Vb4Nn8K"
+# One for all requests: a new opener reads the certificates of the machine each time (test_ui_api.LOCAL).
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class Runtime(unittest.TestCase):
@@ -76,9 +78,8 @@ class Runtime(unittest.TestCase):
             headers["X-Fleet-Client"] = client
         req = urllib.request.Request(self.base + path, data=json.dumps(body).encode() if body is not None else None,
                                      headers=headers, method=method)
-        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with op.open(req, timeout=10) as response:
+            with OPENER.open(req, timeout=10) as response:
                 return response.status, json.load(response)
         except urllib.error.HTTPError as response:
             with response:
@@ -110,7 +111,7 @@ class Runtime(unittest.TestCase):
 
     def delivered(self, agent):
         req = urllib.request.Request(self.base + f"/events/{agent}?delivery=1&after=0&wait=0")
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10) as response:
+        with OPENER.open(req, timeout=10) as response:
             return json.load(response)["events"]
 
     def alive(self, agent, *windows, seen=0):

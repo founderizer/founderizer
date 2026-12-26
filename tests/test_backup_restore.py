@@ -67,6 +67,12 @@ ZIP64_FIXTURE = os.path.join(ROOT, "app", "Tests", "FleetOwnerAPITests", "Fixtur
 ZIP64_FIXTURE_WRITE = "--zip64-fixture"
 LARGE_RECORDS = (1 << 31) + (64 << 20)
 TASK_FILE = ("outputs/T-4/report.md", b"# October report\n\nTen orders, and no complaint.\n")
+# What the owner reads when the disk gave other bytes of a copy's file than those that its fleet.json states
+OTHER_BYTES = ("Your server's disk gave wrong data while Founderizer made this backup, so no backup was made. Try "
+               "again. If it happens again, the disk may be failing.")
+# and the hub's log, whole: the file's name in the copy, its size on the disk, and the size that the disk gave
+OTHER_BYTES_LOG = ("WARNING: no copy of the fleet was made: the disk gave other bytes of {} than fleet.json states "
+                   "(stated: {} bytes, read: {} bytes).\n")
 
 
 # What a used hub holds in `~/.fleet`, and what no copy of it may ever carry. Every one of these is the shape of
@@ -307,6 +313,29 @@ class Fixture(OwnerAPI):
                 size += len(piece)
                 f.write(piece)
             return r.status, dict(r.headers), size, digest.hexdigest(), path
+
+    @staticmethod
+    @contextlib.contextmanager
+    def other_bytes(name, turn, short=False):
+        """A disk that gives other bytes at one read and reports no fault. The hub's read number `turn` of the file
+        `name` in a copy's folder has another last byte than the file, or with `short` no last byte, and each other read
+        has the file's own. Gives the list of these reads, for a test that asks whether the fault was there: of each one
+        the file's size and the size that it gave."""
+        reads, real = [], open
+
+        def opened(file, mode="r", *args, **kwargs):
+            if mode == "rb" and os.path.basename(str(file)) == name:
+                size = os.path.getsize(file)
+                reads.append((size, size))
+                if len(reads) == turn:
+                    with real(file, "rb") as f:
+                        data = f.read()
+                    data = data[:-1] + (b"" if short else bytes([data[-1] ^ 1]))
+                    reads[-1] = size, len(data)
+                    return io.BytesIO(data)
+            return real(file, mode, *args, **kwargs)
+        with patch.object(hub, "open", opened, create=True):
+            yield reads
 
     @staticmethod
     def room(free, asked=None):
@@ -841,6 +870,90 @@ class Copy(Fixture):
         for info in zipfile.ZipFile(io.BytesIO(data)).infolist():
             self.assertEqual((info.extra, info.extract_version, info.create_version), (b"", 20, 20), info.filename)
         self.bundle(data)
+
+    def test_a_copy_has_the_bytes_that_zipfile_writes_of_its_files(self):
+        """A copy that is no packed one is, byte for byte, the zip that each hub wrote before: its files in one order,
+        each with the date of 1980 and packed at zlib's usual level, and Zip64 only where zipfile itself needs it. So
+        the test writes the zip again with zipfile alone, from files that it compares first: fleet.json with its facts
+        as sorted JSON, RESTORE.md with the text that the hub makes of them, and each other one with its size and
+        SHA-256 there. The bugs that it catches: a piece of the records that is written twice, changed or not at all; a
+        member that is stored, in another place or with another date; the records, an owner's file or a delivered file
+        packed at another level."""
+        self.work()
+        outputs = ["outputs/T-4/report.md", "outputs/T-4/table.md"]
+        for path in outputs[::-1]:
+            text = (f"# {path}\n" + " ".join(str(n * n) for n in range(2000))).encode()     # other bytes at each level
+            hub.q("INSERT INTO task_output_files(task, path, sha256, size, updated_at) VALUES(4,?,?,?,?)",
+                  (path, hub.blob_put(text), len(text), hub.now()))
+        hub.commit_kit_file("knowledge/owner/brand.md", text, "a longer text")      # and an owner's file of that kind
+        vault = {"store": "sealed"}, {"in": hub.CENTRAL_MEMBER, "vault": True}
+        order = ["fleet.json", "RESTORE.md", "fleet.sqlite3", *("config/" + path for path in hub.owner_files()),
+                 "vault/central.json", *outputs]
+        for zip64, limit in ((False, zipfile.ZIP64_LIMIT), (True, zipfile.ZIP64_LIMIT), (True, 16 * 1024)):
+            with self.subTest(zip64=zip64, limit=limit), patch.object(zipfile, "ZIP64_LIMIT", limit), \
+                    patch.object(hub, "central_backup", lambda: vault):
+                code, _headers, data = self.download(zip64=zip64)
+                self.assertEqual(code, 200, data[:300])
+                again = io.BytesIO()
+                with zipfile.ZipFile(io.BytesIO(data)) as zf, zipfile.ZipFile(again, "w") as other:
+                    self.assertEqual(zf.namelist(), order)
+                    self.assertGreater(zf.getinfo("fleet.sqlite3").file_size, hub.COPY_PIECE)
+                    manifest = json.loads(zf.read("fleet.json"))
+                    self.assertEqual((zf.read("fleet.json"), zf.read("RESTORE.md")),
+                                     (json.dumps(manifest, indent=2, sort_keys=True).encode(),
+                                      hub.restore_notes(manifest).encode()))
+                    stated = manifest["files"]
+                    self.assertEqual(sorted(stated), sorted(order[2:]))
+                    for name in order:
+                        body, info = zf.read(name), zipfile.ZipInfo(name)       # its date is that of 1980
+                        if name in stated:
+                            self.assertEqual({"bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()},
+                                             stated[name], name)
+                        info.compress_type = zipfile.ZIP_DEFLATED
+                        other.writestr(info, body)
+                self.assertTrue(again.getvalue() == data, "the copy is not the zip that zipfile writes of its files")
+
+    def test_a_copy_whose_records_the_disk_gives_differently_is_refused(self):
+        """fleet.json comes first in the zip and states the SHA-256 of the records, so the hub reads their file two
+        times: for that sum, and into the zip. A disk can give other bytes the second time and report no fault. The zip
+        of them is whole, so the app kept that copy, and each restore refused it: the owner learned it on the day when
+        the old machine was gone. Now there is no copy, nothing of it stays, and the next one is whole. In the second
+        case the disk gives a byte less, so the log's two sizes differ. The third case is a copy that is packed once
+        more, with Zip64, which reads the records a third time. The bugs that it catches: no look at the bytes that go
+        into the zip; one at their size alone, or at the file once more after the zip has them; none at the second
+        packing; a log that states the one size for the other."""
+        self.work()
+        code, _headers, data = self.download()
+        self.assertEqual(code, 200)
+        self.bundle(data)
+        served, real, written = hub.kv_get("backup_served"), zipfile._get_compressor, hub.records_file
+
+        def stored_blocks(compress_type, compresslevel=None):       # records that pack to more than they are
+            if compress_type == zipfile.ZIP_DEFLATED:
+                return zlib.compressobj(0, zlib.DEFLATED, -15)
+            return real(compress_type, compresslevel)
+
+        def at_the_bound(source, folder):       # and the bound is their own size, whatever rows the copies before added
+            path = written(source, folder)
+            zipfile.ZIP64_LIMIT = os.path.getsize(path)
+            return path
+        for zip64, turn, short, packs, writes in ((False, 2, False, real, written), (True, 2, True, real, written),
+                                                  (True, 3, False, stored_blocks, at_the_bound)):
+            with self.subTest(zip64=zip64, turn=turn), patch.object(zipfile, "ZIP64_LIMIT", zipfile.ZIP64_LIMIT), \
+                    patch.object(zipfile, "_get_compressor", packs), patch.object(hub, "records_file", writes):
+                with self.other_bytes("records", turn, short) as reads, \
+                        contextlib.redirect_stdout(io.StringIO()) as said:
+                    code, _headers, body = self.download(zip64=zip64)
+                self.assertEqual((len(reads), reads[-1][0] - reads[-1][1]), (turn, short))
+                self.assertEqual(code, 503, body[:300])
+                self.assertEqual(json.loads(body), {"error": OTHER_BYTES})
+                self.assertEqual(said.getvalue(), OTHER_BYTES_LOG.format("fleet.sqlite3", *reads[-1]))
+                self.assertEqual((self.copy_files(), hub.kv_get("backup_served")), ([], served))
+                with contextlib.redirect_stdout(io.StringIO()) as said:
+                    code, _headers, data = self.download(zip64=zip64)
+                self.assertEqual((code, said.getvalue()), (200, ""))
+                self.bundle(data)
+                served = hub.kv_get("backup_served")
 
     def test_no_copy_is_asked_for_inside_a_write(self):
         """SQLite's backup answers "busy" to a source that is in a write, and Python asks it again for ever."""

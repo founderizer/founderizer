@@ -30,7 +30,7 @@ import zlib
 
 import hub
 import leftovers
-from test_ui_api import OwnerAPI
+from test_ui_api import LOCAL, OwnerAPI
 
 BRIDGE = "127.0.0.2"            # the hub machine's address: the bridge runs there
 APP_SOURCES = Path(leftovers.ROOT) / "app" / "Sources"     # the apps' code, which the published repository never has
@@ -146,7 +146,7 @@ class ChatApps(OwnerAPI):
                                      headers={"Content-Type": "application/octet-stream", "X-Test-Source": BRIDGE,
                                               "Authorization": f"Bearer {self.key}"})
         try:
-            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30) as answer:
+            with LOCAL.open(req, timeout=30) as answer:
                 return answer.status, json.load(answer)
         except urllib.error.HTTPError as answer:
             with answer:
@@ -260,7 +260,7 @@ class ChatApps(OwnerAPI):
                          **({"Content-Type": "application/json"} if body is not None else {}), **hdr},
             )
             with self.assertRaises(urllib.error.HTTPError) as cm:
-                urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5)
+                LOCAL.open(req, timeout=5)
             with cm.exception as e:
                 self.assertEqual(e.code, 409, path)
                 self.assertEqual(json.load(e)["db"], "test-generation")
@@ -286,7 +286,7 @@ class ChatApps(OwnerAPI):
                 headers={"X-Test-Source": studio_src, "Content-Type": "application/json", **hdr},
             )
             with self.assertRaises(urllib.error.HTTPError) as cm:
-                urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5)
+                LOCAL.open(req, timeout=5)
             with cm.exception as e:
                 self.assertEqual(e.code, 409, path)
         self.assertEqual(hub.q1("SELECT state FROM holds WHERE id=?", (hid,))["state"], "requested")
@@ -2763,9 +2763,8 @@ class AgentFiles(ChatApps):
     def raw(self, method, path, data=None, headers=None, source="127.0.0.3"):
         req = urllib.request.Request(self.base + path, data=data, method=method,
                                      headers=dict({"X-Test-Source": source}, **(headers or {})))
-        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with op.open(req, timeout=30) as r:
+            with LOCAL.open(req, timeout=30) as r:
                 return r.status, r.read(), dict(r.headers)
         except urllib.error.HTTPError as r:
             with r:

@@ -411,6 +411,15 @@ class Outputs(OwnerAPI):
         thread.start()
         self.addCleanup(thread.join, 15)
 
+    def checked(self, body):
+        """The hub's answer to the files that a helper sends, when the hub's check of them has ended too. It ends after
+        the answer, and a send of the same delivery that comes before that gets what the first one got, or no answer."""
+        answer = self.request("/helper/outputs/vps", body, source=VPS)
+        check = hub.OUTPUTS_CHECKS.get(body["outputs"])
+        if check:
+            self.assertTrue(check[0].wait(10))
+        return answer
+
     def blob_helper(self):
         """The agent's helper of R15 (fleet.Helper.send_outputs): it sends each file's bytes in pieces to PUT
         /helper/blobs/vps/<sha256> first, then their list by SHA-256. Its thread, to join after the delivery."""
@@ -936,21 +945,19 @@ class Delivery(Outputs):
                      f"outputs/{self.ref}/..\\..\\team.json", f"outputs/{self.ref}\u2215..\u2215team.json",
                      f"outputs/{self.ref}/\u212anowledge.md", f"outputs/{self.ref}/x.md\n", f"outputs/{self.ref}/x\0.md"):
             with self.subTest(path=path):
-                code, data = self.request("/helper/outputs/vps", {"outputs": token, "task": self.ref,
-                                                                  "files": [{"path": path, "data": "eA=="}]}, source=VPS)
+                code, data = self.checked({"outputs": token, "task": self.ref,
+                                           "files": [{"path": path, "data": "eA=="}]})
                 self.assertEqual(code, 400, data)
-        code, data = self.request("/helper/outputs/vps", {"outputs": token, "task": self.ref,
-                                                          "files": [{"path": f"outputs/{self.ref}/x.md", "data": "%%"}]},
-                                  source=VPS)
+        code, data = self.checked({"outputs": token, "task": self.ref,
+                                   "files": [{"path": f"outputs/{self.ref}/x.md", "data": "%%"}]})
         self.assertEqual((code, data["error"]), (400, f"outputs/{self.ref}/x.md: data must be base64"))
         # a delivery that is refused is not searched for logins, also not its files before the refused one
         good = {"path": f"outputs/{self.ref}/long.md", "data": base64.b64encode(b"w" * 200000).decode()}
         with patch.object(hub.LoginSearch, "file", side_effect=AssertionError("searched")), \
                 patch.object(hub.LoginSearch, "flush", side_effect=AssertionError("searched")), \
                 patch.object(hub, "secret_hit", side_effect=AssertionError("searched")):
-            code, data = self.request("/helper/outputs/vps", {"outputs": token, "task": self.ref,
-                                                              "files": [good, {"path": "team.json", "data": "eA=="}]},
-                                      source=VPS)
+            code, data = self.checked({"outputs": token, "task": self.ref,
+                                       "files": [good, {"path": "team.json", "data": "eA=="}]})
         self.assertEqual(code, 400, data)
         self.assertEqual(self.request("/helper/outputs/vps", {"outputs": token, "task": self.ref, "files": []},
                                       source=TEAM["addresses"]["hub"])[0], 403)       # another machine
@@ -970,9 +977,8 @@ class Delivery(Outputs):
         names = [f"outputs/{self.ref}/{name}" for name in ("AGENTS.md", "notes/agents.md", "Agents.MD/plan.md",
                                                             "report.md", "agents.md.txt", "__pycache__/a.pyc",
                                                             "sub/__pycache__/b.pyc")]
-        code, data = self.request("/helper/outputs/vps", {"outputs": token, "task": self.ref,
-                                                          "files": [{"path": n, "data": "eA=="} for n in names]},
-                                  source=VPS)
+        code, data = self.checked({"outputs": token, "task": self.ref,
+                                   "files": [{"path": n, "data": "eA=="} for n in names]})
         self.assertEqual((code, data), (200, {"taken": True}))
         answer = hub.OUTPUTS[token]["answer"]
         self.assertEqual(sorted(answer["files"]), [f"outputs/{self.ref}/agents.md.txt", f"outputs/{self.ref}/report.md"])
